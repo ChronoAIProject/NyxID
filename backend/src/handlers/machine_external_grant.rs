@@ -1,5 +1,4 @@
-//! Human-only Machine resource grant management. Route registration is deferred
-//! until the coordinated external authority protocol and delegated denials land.
+//! Human-only Machine external grant management for API keys and OAuth consents.
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -12,7 +11,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -173,59 +172,12 @@ impl GrantReadResponse {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MachineGrantListQuery {
-    pub cursor: Option<String>,
-    pub limit: Option<i64>,
-}
-
-#[derive(Serialize)]
-pub struct MachineGrantListResponse {
-    pub external_grants: Vec<GrantResponse>,
-    pub next_cursor: Option<String>,
-}
-
-/// Additive replacement for the existing per-Machine owner list route.
-/// Route registration is owned by the integration coordinator.
-pub async fn list_machine(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Path(machine): Path<String>,
-    Query(query): Query<MachineGrantListQuery>,
-) -> AppResult<Json<MachineGrantListResponse>> {
-    let user = owner(&auth)?;
-    let page = grants::list_for_machine_page(
-        &state.db,
-        &user,
-        &machine,
-        query.cursor.as_deref(),
-        query.limit.unwrap_or(100),
-    )
-    .await?;
-    Ok(Json(MachineGrantListResponse {
-        external_grants: page.grants.into_iter().map(Into::into).collect(),
-        next_cursor: page.next_cursor,
-    }))
-}
 fn owner(auth: &AuthUser) -> AppResult<String> {
     super::login_client_context::require_first_party_human(auth)?;
     Ok(auth.user_id.to_string())
 }
 fn changed() -> AppError {
     AppError::Conflict("Machine grant changed; reload and review the current grant".into())
-}
-fn audit(state: &AppState, user: &str, row: &MachineExternalGrant, action: &str) {
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(user.into()),
-        action.into(),
-        Some(serde_json::json!({"grant_id":row.id,"revision":row.revision})),
-        None,
-        None,
-        None,
-        None,
-    );
 }
 
 pub async fn get_key(
@@ -285,7 +237,6 @@ pub async fn put_key(
             ));
         }
     };
-    audit(&state, &user, &row, "machine_external_grant_changed");
     Ok(Json(row.into()))
 }
 pub async fn revoke_key(
@@ -302,7 +253,6 @@ pub async fn revoke_key(
         return Err(changed());
     }
     let row = grants::revoke(&state.db, &user, &old.id, body.expected_revision).await?;
-    audit(&state, &user, &row, "machine_external_grant_revoked");
     Ok(Json(row.into()))
 }
 pub async fn get_oauth(
@@ -340,7 +290,6 @@ pub async fn put_oauth(
         &body.selection,
     )
     .await?;
-    audit(&state, &user, &row, "machine_external_grant_changed");
     Ok(Json(row.into()))
 }
 pub async fn revoke_oauth(
@@ -357,6 +306,5 @@ pub async fn revoke_oauth(
         return Err(changed());
     }
     let row = grants::revoke(&state.db, &user, &old.id, body.expected_revision).await?;
-    audit(&state, &user, &row, "machine_external_grant_revoked");
     Ok(Json(row.into()))
 }

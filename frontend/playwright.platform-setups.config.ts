@@ -1,19 +1,18 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, sharedPlaywright } from "./playwright.shared";
 
 // Real main.tsx (including StrictMode), router and dashboard; only HTTP is faked.
 // Never reuse another checkout's server or forward fixture misses to a backend.
 export default defineConfig({
+  ...sharedPlaywright,
   testDir: "./e2e",
   testMatch: "platform-setups.spec.ts",
   workers: 1,
-  retries: 0,
-  forbidOnly: !!process.env.CI,
   timeout: 30_000,
   expect: { timeout: 8_000 },
-  reporter: [["list"]],
   outputDir: "./test-results/platform-setups",
   use: {
-    ...devices["Desktop Chrome"],
+    ...desktopChrome,
     baseURL: "http://localhost:4634",
     locale: "en-US",
     serviceWorkers: "block",

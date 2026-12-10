@@ -77,7 +77,7 @@ pub fn legacy_companion(node: &Node) -> bool {
 }
 
 pub async fn owner_node(db: &Database, actor: &str, id: &str) -> AppResult<Node> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, id, "update").await?;
+    super::node_service::guard_retired_hosted_node_mutation(db, id, "update").await?;
     let node = super::node_service::get_node_by_id(db, id)
         .await?
         .filter(|n| n.is_active && n.machine.as_ref().is_some_and(|m| m.enabled()))
@@ -100,7 +100,7 @@ pub async fn get(db: &Database, node: &Node) -> AppResult<MachineUpdate> {
 }
 
 pub async fn policy(db: &Database, node: &Node, automatic: bool) -> AppResult<()> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, &node.id, "update").await?;
+    super::node_service::guard_retired_hosted_node_mutation(db, &node.id, "update").await?;
     // Ownership transfer cannot inherit an earlier owner's automatic-update consent.
     if let Some(mut previous) = db
         .collection::<MachineUpdate>(COLLECTION_NAME)
@@ -169,7 +169,7 @@ pub async fn begin(
     manual: bool,
     provenance: &super::nyxbot_watch_service::ReportProvenance,
 ) -> AppResult<MachineUpdate> {
-    super::remote_machine_service::guard_legacy_node_mutation(db, &node.id, "update").await?;
+    super::node_service::guard_retired_hosted_node_mutation(db, &node.id, "update").await?;
     if automatic && !idle(db, &node.id).await? {
         return Err(AppError::Conflict("Machine is busy".into()));
     }
@@ -216,11 +216,34 @@ pub async fn begin(
         watch.extend(provenance.fields());
         watch
     });
+    let intent = super::audit_service::required::intent_preserving_actor(
+        &super::audit_service::AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        "machine_update_requested",
+        Some(serde_json::json!({
+            "node_id": super::audit_service::required::text(
+                super::audit_service::required::TextField::Identifier,
+                &node.id,
+            ),
+            "target_version": super::audit_service::required::text(
+                super::audit_service::required::TextField::Identifier,
+                TARGET,
+            ),
+            "automatic": automatic,
+            "manual_step": manual,
+        })),
+    )?;
     let mut session = db.client().start_session().await?;
     let database = db.clone();
     let previous_attempt = row.attempt_id.clone();
     let row = session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run(
             (
                 database,
@@ -229,8 +252,9 @@ pub async fn begin(
                 update,
                 watch,
                 actor.to_owned(),
+                intent,
             ),
-            |session, (database, previous_attempt, filter, update, watch, actor)| {
+            |session, (database, previous_attempt, filter, update, watch, actor, intent)| {
                 Box::pin(async move {
                     let result: AppResult<MachineUpdate> = async {
                         if let Some(id) = &previous_attempt {
@@ -283,6 +307,12 @@ pub async fn begin(
                                 .session(&mut *session)
                                 .await?;
                         }
+                        super::security_effect_service::enqueue_in_session(
+                            database,
+                            session,
+                            std::slice::from_ref(intent),
+                        )
+                        .await?;
                         Ok(row)
                     }
                     .await;
@@ -292,18 +322,6 @@ pub async fn begin(
         )
         .await
         .map_err(transactions::map_transaction_error)?;
-    super::audit_service::log_async(
-        db.clone(),
-        Some(actor.into()),
-        "machine_update_requested".into(),
-        Some(
-            serde_json::json!({"node_id":node.id,"target_version":TARGET,"automatic":automatic,"manual_step":manual}),
-        ),
-        None,
-        None,
-        None,
-        None,
-    );
     Ok(row)
 }
 

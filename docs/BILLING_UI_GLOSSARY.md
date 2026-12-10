@@ -352,6 +352,10 @@ The existing Metrics selector and allowance gauges remain inside the breakdown.
 Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
+Selected allowance groups remain selected when their periods refresh while the
+service, metric, recurrence and constituent allowance IDs remain the same.
+Period dates and response order do not affect selection. Clearing the selection
+leaves it empty after refresh.
 
 Queries are scoped to the signed-in identity and selected billing owner. Benefit
 and organization wallet reads refresh every 30 seconds while the page is visible.
@@ -393,7 +397,7 @@ not "you have no wallet", since `GET /billing/wallet` auto-provisions when Lago 
 | UI element                                 | Meaning                                                                                                                                                                                                                                                            |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **"Add credits through hosted checkout."** | Enrolled wallets open Stripe for an untaxed prepayment; other wallets use Lago-managed checkout. NyxID never touches card data.                                                                                                                                                                                      |
-| **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. |
+| **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. The exact decimal value must represent a whole credit before conversion to a JavaScript number. Fractional text is invalid even when floating-point conversion rounds it to a whole credit. Invalid input has no subtotal and cannot continue to payment. |
 | **Continue to payment**                    | `POST /billing/topup` with a fresh browser-generated UUID as `idempotency_key`, then **navigates the current tab** to the hosted `checkout_url` (`openExternal` = `window.location.assign`, `lib/navigation.ts:4-6`). Clicking it does not mean payment succeeded. |
 
 | Concept                     | Meaning                                                                                                                                                                                                |

@@ -41,6 +41,12 @@ const METADATA_ONLY_RETENTION_HOURS: i64 = 72;
 const MAX_LABEL_LEN: usize = 128;
 const MAX_EVENT_ID_LEN: usize = 128;
 
+mod replay_claim;
+
+#[cfg(test)]
+#[path = "trigger_service/replay_tests.rs"]
+mod replay_tests;
+
 #[derive(Debug)]
 pub struct CreateInput {
     pub source: TriggerSource,
@@ -86,6 +92,7 @@ crate::errors::redacted_debug!(CreatedTrigger, UpdatedTrigger, RotatedDeliverySe
 #[cfg(test)]
 tokio::task_local! {
     static UPDATE_COMMITTED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static REPLAY_CONFIGURATION_READ: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub enum WebhookAdmission {
@@ -398,6 +405,14 @@ pub(crate) async fn list_schedules_for_owner(
 }
 
 pub async fn get_for_actor(db: &Database, actor_user_id: &str, id: &str) -> AppResult<Trigger> {
+    Ok(get_for_actor_with_access(db, actor_user_id, id).await?.0)
+}
+
+pub async fn get_for_actor_with_access(
+    db: &Database,
+    actor_user_id: &str,
+    id: &str,
+) -> AppResult<(Trigger, crate::services::org_service::OwnerAccess)> {
     let trigger = db
         .collection::<Trigger>(TRIGGERS)
         .find_one(doc! { "_id": id })
@@ -409,7 +424,7 @@ pub async fn get_for_actor(db: &Database, actor_user_id: &str, id: &str) -> AppR
     if !access.can_read() {
         return Err(AppError::TriggerNotFound);
     }
-    Ok(trigger)
+    Ok((trigger, access))
 }
 
 pub async fn ensure_actor_can_write(
@@ -1317,35 +1332,52 @@ pub async fn list_deliveries(
     Ok((deliveries, total))
 }
 
+#[derive(Clone, Copy)]
+pub struct ReplayExpectation<'a> {
+    pub actor_id: &'a str,
+    pub revision: i64,
+    pub attempts: u32,
+}
+
 pub async fn redeliver(
     db: &Database,
     encryption_keys: &EncryptionKeys,
     trigger: &Trigger,
     event_id: &str,
     max_body_bytes: usize,
+    expectation: Option<ReplayExpectation<'_>>,
 ) -> AppResult<TriggerDeliveryRecord> {
     if !matches!(trigger.delivery, TriggerDelivery::Webhook { .. }) {
         return Err(AppError::TriggerDeliveryUnsupported);
     }
+    check_replay_revision(trigger, expectation)?;
     let trigger = ensure_delivery_key_id(db, trigger.clone()).await?;
+    check_replay_revision(&trigger, expectation)?;
     let record = db
         .collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
-        .find_one(doc! { "trigger_id": &trigger.id, "event_id": event_id })
+        .find_one(doc! {
+            "trigger_id": &trigger.id,
+            "event_id": event_id,
+            "expires_at": { "$gt": bson::DateTime::now() },
+        })
         .await?
         .ok_or(AppError::TriggerDeliveryRecordNotFound)?;
     let body = super::trigger_record_service::envelope(encryption_keys, &record).await?;
-    db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
-        .update_one(
-            doc! { "_id": &record.id, "trigger_id": &trigger.id },
-            doc! {
-                "$set": {
-                    "status": "pending",
-                    "updated_at": bson::DateTime::from_chrono(Utc::now()),
-                },
-                "$unset": { "delivered_at": "" },
-            },
-        )
-        .await?;
+    // Decryption may wait on a key provider. Re-read live authority and the
+    // exact configuration before claiming the selected delivery attempt.
+    let trigger = if let Some(expected) = expectation {
+        let live = ensure_actor_can_write(db, expected.actor_id, &trigger.id).await?;
+        check_replay_revision(&live, expectation)?;
+        live
+    } else {
+        trigger
+    };
+    #[cfg(test)]
+    if let Ok((entered, release)) = REPLAY_CONFIGURATION_READ.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    replay_claim::claim(db, &trigger, &record, expectation).await?;
     let outcome = deliver_webhook_body(
         encryption_keys,
         &trigger,
@@ -1361,7 +1393,17 @@ pub async fn redeliver(
     db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
         .find_one(doc! { "_id": &record.id })
         .await?
-        .ok_or(AppError::TriggerDeliveryRecordNotFound)
+        .ok_or_else(|| AppError::Internal("Delivery result disappeared after sending".into()))
+}
+
+fn check_replay_revision(
+    trigger: &Trigger,
+    expectation: Option<ReplayExpectation<'_>>,
+) -> AppResult<()> {
+    if expectation.is_some_and(|value| value.revision != trigger.updated_at.timestamp_millis()) {
+        return Err(replay_claim::configuration_changed());
+    }
+    Ok(())
 }
 
 async fn ensure_delivery_key_id(db: &Database, trigger: Trigger) -> AppResult<Trigger> {
@@ -1529,7 +1571,7 @@ fn validate_verification(verification: &TriggerVerification) -> AppResult<()> {
     Ok(())
 }
 
-fn validate_label(label: &str) -> AppResult<String> {
+pub(crate) fn validate_label(label: &str) -> AppResult<String> {
     let label = label.trim();
     if label.is_empty() || label.len() > MAX_LABEL_LEN {
         return Err(AppError::ValidationError(
@@ -1822,7 +1864,7 @@ mod tests {
         verify_ingress(&strict, &live, &headers, None, body)
             .await
             .unwrap();
-        let replayed = redeliver(&db, &strict, &live, "before-cutover", 1024 * 1024)
+        let replayed = redeliver(&db, &strict, &live, "before-cutover", 1024 * 1024, None)
             .await
             .unwrap();
         assert_eq!(replayed.status, TriggerDeliveryRecordStatus::Delivered);
@@ -1932,7 +1974,7 @@ mod tests {
         db.drop().await.unwrap();
     }
 
-    async fn webhook_trigger(keys: &EncryptionKeys, url: String) -> Trigger {
+    pub(super) async fn webhook_trigger(keys: &EncryptionKeys, url: String) -> Trigger {
         let mut trigger = trigger(
             TriggerVerification::Token {
                 location: TriggerTokenLocation::Bearer,
@@ -2127,6 +2169,7 @@ mod tests {
                 &trigger,
                 "event-1",
                 256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+                None,
             )
             .await,
             Err(AppError::TriggerDeliveryRecordNotFound)
@@ -2174,24 +2217,100 @@ mod tests {
         .await
         .unwrap();
 
+        let revision = trigger.updated_at.timestamp_millis();
+        let expectation = ReplayExpectation {
+            actor_id: &trigger.user_id,
+            revision,
+            attempts: 0,
+        };
+        assert!(matches!(
+            redeliver(
+                &db,
+                &keys,
+                &trigger,
+                "event-1",
+                256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+                Some(ReplayExpectation {
+                    revision: revision - 1,
+                    ..expectation
+                }),
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
+            .update_one(
+                doc! { "trigger_id": &trigger.id, "event_id": "event-1" },
+                doc! { "$set": { "status": "failed" } },
+            )
+            .await
+            .unwrap();
         let updated = redeliver(
             &db,
             &keys,
             &trigger,
             "event-1",
             256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+            Some(expectation),
         )
         .await
         .expect("redeliver retained envelope");
         assert_eq!(updated.status, TriggerDeliveryRecordStatus::Delivered);
         assert_eq!(updated.attempts, 1);
         assert!(updated.delivered_at.is_some());
+        let admitted_trigger = get_for_actor(&db, &trigger.user_id, &trigger.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            admitted_trigger.updated_at.timestamp_millis(),
+            trigger.updated_at.timestamp_millis(),
+            "replay preserves the configuration generation used by active runs"
+        );
+        let admission = db
+            .collection::<bson::Document>(TRIGGERS)
+            .find_one(doc! {"_id": &trigger.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.get_i64("run_version").unwrap(), 1);
         let (headers, body) = rx.recv().await.unwrap();
         assert_eq!(headers["X-NyxID-Event"], "trigger.event");
         assert_eq!(headers["X-NyxID-Delivery-Id"], "event-1");
         assert_eq!(headers["X-NyxID-Key-Id"], "key_fixture");
         let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(envelope["payload"]["action"], "opened");
+        assert!(matches!(
+            redeliver(
+                &db,
+                &keys,
+                &trigger,
+                "event-1",
+                256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+                Some(expectation),
+            )
+            .await,
+            Err(AppError::Conflict(_))
+        ));
+        db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
+            .update_one(
+                doc! { "_id": &updated.id },
+                doc! { "$set": { "expires_at": bson::DateTime::now() } },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            redeliver(
+                &db,
+                &keys,
+                &trigger,
+                "event-1",
+                256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+                Some(expectation),
+            )
+            .await,
+            Err(AppError::TriggerDeliveryRecordNotFound)
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2240,6 +2359,7 @@ mod tests {
             &trigger,
             "event-legacy",
             256 * 1024 + TRIGGER_ENVELOPE_OVERHEAD_BYTES,
+            None,
         )
         .await
         .expect("redeliver legacy trigger");

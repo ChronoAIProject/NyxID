@@ -136,8 +136,11 @@ Chromium's sandbox under both browser identities. It additionally requires
 the supervisor's protected credential files and configured key service. Container
 preflight uses disposable public sentinels, without generating node credentials;
 registered native probes check the actual node and sibling-profile custody.
-Missing or failed custody gives `node_custody_unverified`: repair protected
-storage and rerun the probe before requesting new separated access.
+Missing or failed custody gives `node_custody_unverified` with a fixed check
+and role diagnostic (without paths or secret values); inspect
+`nyxid node machine status`, repair protected storage, and rerun the probe
+before requesting new separated access (see
+[Credential custody and worker identities](NYXID_NODE.md#credential-custody-and-worker-identities)).
 Every mechanism needs a positive observation; absent fields, unknown versions
 and v1/v2/v3 reports are insufficient for new automatic/required assignments. The
 browser probe executes the real managed binary with a fresh private profile,

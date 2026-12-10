@@ -184,7 +184,35 @@ After rollback, the old key is active and the new key remains previous: both sup
 
 ### Memory Protection
 
-Key-provider DEKs and several caller buffers use `Zeroizing`, which overwrites their owned memory on drop. `EncryptionKeys::decrypt` currently returns an ordinary `Vec<u8>`; some callers copy plaintext into ordinary strings, including proxy credentials. End-to-end plaintext lifetime hardening is tracked in #1933. Zeroizing an owned buffer does not erase copies made by transport libraries or protect a live process from memory access.
+The server and shared `service-adapters` and `cloud-auth` crates use guarded owners for key-provider DEKs, converted record-field reads, proxy credentials, identity/delegation headers, Meta/WhatsApp token responses, push-token caches and attachment bytes. `Zeroizing`, `SecretText`, `SecretHeaders` and `SecretJson` clear their owned plaintext on drop. Header removals clear superseded values; vector growth moves String pointers while their byte allocations retain their owners. Named secret types have redaction tests or compile-time checks that reject `Debug`/`Display` implementations. These checks do not establish that arbitrary errors or process memory are safe to log.
+
+Supported HTTP and WebSocket body handoffs transfer the guarded allocation through `Bytes::from_owner`. Other libraries and domain representations require plaintext copies or keyed state. This inventory covers the server and the shared crates; zeroization does not erase those copies or protect a live process from memory access.
+
+| Secret category | Guarded application owner | Necessary plaintext exposure | Transport or domain consumer |
+|---|---|---|---|
+| Key-provider DEKs and record-field plaintext | `Zeroizing<Vec<u8>>` / `Zeroizing<String>`; `crypto::guarded_utf8` transfers decoded allocations | Cryptographic/parser scratch state and the consumers below | Context-bound record readers and recipient-specific protocol decoders |
+| Proxy credentials, identity/delegation JWTs and header lists | `SecretText`, `SecretHeaders`, `Zeroizing<String>` | reqwest/tungstenite `HeaderValue` owns header bytes; sensitive headers redact Debug but do not clear those bytes | Direct HTTP/WS and node HTTP/WS request construction; execution-authority header projection |
+| URLs and immediate protocol formatting | Guarded credential inputs; `SecretText` at converted URL/query boundaries | Parsed reqwest `Url`, URL encoding, and immediate `format!` URL/header strings | Channel, voice and social token protocols, including `handlers/assistant.rs` authorization forwarding |
+| HTTP authentication helpers | Guarded token inputs where the caller supplies them | reqwest `bearer_auth` formats a bearer string; `basic_auth` formats and Base64-encodes plaintext | HTTP authentication headers, HTTP encoders, TLS and connection buffers |
+| Node text frames and Discord IDENTIFY/RESUME | Guarded JSON/text moved into `Bytes::from_owner` | Tungstenite 0.29.0 copies payloads into ordinary `out_buffer: Vec<u8>` and drains it without zeroizing; server node frames are unmasked, while Discord client frames use reversible RFC 6455 XOR masking | Axum/tungstenite frame writer, node WebSocket writer and Discord Gateway authentication |
+| Opaque node binary frames | Existing stream/tunnel byte owners | Opaque proxy-upload, WebSocket, SSH and Machine binary data | `NodeOutboundMessage::Binary`; server-injected credential protocol envelopes use guarded text |
+| Meta/WhatsApp resolved OAuth credentials | Bounded `Zeroizing<Vec<u8>>` response accumulation (scrubbing replaced buffers on growth) and `SecretJson` token/page-token results | reqwest response chunks, parser scratch buffers and downstream request headers | Graph token exchange, managed onboarding and page-token selection |
+| FCM/APNs cached provider tokens | `Zeroizing<String>` cached and returned tokens | JWT signing state and HTTP authorization headers; FCM assertion/private PEM and APNs key-file bytes retain their existing local representations | FCM token exchange and FCM/APNs notification requests; refresh margins and TTL are unchanged |
+| Agent Key/device/login-code delivery | `DeliveryResponse.credential: Zeroizing<String>` | Serde response writer, HTTP response body and receiving client | Direct Agent Key poll, auth-device poll and one-time login-code redemption; JSON/OpenAPI fields remain strings |
+| Credential-bearing HTTP bodies and replay data | `SecretJson`, `SecretText`, guarded byte buffers; supported bodies retain their owner through `Bytes::from_owner` | Serde/parser scratch buffers and reqwest JSON/form/multipart writers | OAuth/provider requests, platform entry setup and CMA creation replay |
+| Revocation material and webhook signing keys | Guarded capability/credential owners | `hmac` 0.12 keyed state has no zeroizing ownership interface | OAuth revocation token fingerprinting and webhook request signing |
+| AWS session tokens | Guarded cloud-auth credentials and signed-header owners | aws-sigv4 credential/session-token state and encoded headers | AWS SigV4 request signing |
+| MFA TOTP secret | Guarded decrypted field | totp-rs decoded secret and algorithm state | TOTP verification and code generation |
+| Retained execution-proposal effects/results | Guarded encrypted-field read buffer | Domain-deserialized effect/result strings, headers and JSON | Permission proposal dispatch/resume/readback and model input; v1/v2 authority bytes retain their contract |
+| NyxBot event/recovery JSON, trigger payloads and reattach input | Guarded encrypted-field read buffers | Domain JSON, callback content strings and reattach input representations | NyxBot event context/recovery, trigger delivery and conversation reattachment |
+| Tool-result and learning-record content | Guarded encrypted-field read buffers | Parsed/rendered JSON, scope/interface/body strings and prompt representations | Tool-result renderers, learning review and skill authoring |
+| Platform setup facts and waiting guest content | Guarded encrypted fields until decode | `SetupFacts` business fields and `WaitingGuest` message/routing fields | Platform setup and guest-admission domain models |
+| Platform public upstream session handle | Guarded session-field read until extraction | `PreparedPublicTurn.upstream_session_id: Option<String>` retains the existing owned-string contract | Platform public turn preparation and upstream execution |
+| Attachment/upload bytes and extracted text | Guarded decrypted/assembled bytes; `Extracted` clears owned text and section labels | Base64/image/parser scratch buffers, domain text and model/transport representations | Assistant attachment preview/download, upload egress, PDF vision and published collaboration images |
+
+Tungstenite 0.29.0 takes ownership of the guarded `Bytes::from_owner(Zeroizing<String>)` text payload, then copies its bytes into the unzeroized frame output buffer described above. WebSocket masking is reversible and does not provide memory protection. Its `trace!` calls format `Frame` through `Debug` and `Display`, which can expose payload bytes, including hexadecimal payload dumps. The default `EnvFilter` in `backend/src/main.rs` is `nyxid=info,tower_http=info`, so Tungstenite trace logging is disabled by default. `RUST_LOG` can override that filter; deployments handling credentials must never enable `tungstenite=trace` or unscoped `RUST_LOG=trace`.
+
+Raw unbound AES operations are confined to `crypto`; production readers use the record-field API with the existing contextual or explicitly historical-AAD contract. The [raw-AES guard](../scripts/raw-aes/check.py) enforces the reviewed source/receiver inventory and compiler visibility. The listed library and domain representations remain lifetime boundaries.
 
 ---
 
@@ -253,7 +281,7 @@ Before changing JWT or AES source material, export and adopt the unchanged indep
 | Storage            | AES-256-GCM encrypted in `user_provider_tokens` |
 | Refresh strategy   | Lazy refresh with 5-minute buffer before expiry |
 | Refresh failure    | Status set to `refresh_failed` with error msg |
-| Memory protection  | Guarded converted reads; ordinary copies remain (see Memory Protection) |
+| Memory protection  | Guarded converted reads, caches and transport owners; exposure inventory in Memory Protection |
 | Disconnect cleanup | Status set to `revoked`, encrypted fields nulled |
 
 ### Session Tokens
@@ -326,7 +354,11 @@ Private IPs (`10.x`, `172.16-31.x`, `192.168.x`, `127.x`) and `localhost` are al
 
 ### Path Traversal Prevention
 
-Proxy paths containing `..` or `//` are rejected to prevent path traversal attacks against downstream services.
+Proxy paths are validated on the original encoded request URI before Axum wildcard decoding (`handlers/proxy.rs`) and again when building outbound direct, node-routed, or generic MCP proxy paths (`proxy_service::validate_requested_proxy_path`).
+
+- **Allowed:** Colons (`:`) within path segments (for example, Google Sheets A1 ranges such as `values/A1:E2` and AIP custom-method suffixes such as `values/Sheet1!A1:append`) and percent-encoded byte sequences that decode to valid UTF-8 text (including non-ASCII sheet or resource names such as `%E8%B4%B9%E7%94%A8!A1:Q3` and `%27Sheet%27%21A1%3AE2`).
+- **Rejected (`400 Invalid proxy path`):** Raw or percent-encoded (including nested encoding up to 8 layers, and paths that still mutate beyond 8 layers) dot-segments (`.` and `..`), `/` (`%2f`), backslashes (`\` and `%5c`), duplicate slashes (`//`, including scheme-prefixed or protocol-relative URLs such as `https://...` and `//host/...`), query or fragment delimiters (`?`, `#`, `%3f`, `%23`), NUL and control characters (ASCII controls `0x00`–`0x1F`, `0x7F` and Unicode C1 controls), and percent-encoded byte sequences that do not decode to valid UTF-8.
+- **Policy- and scope-governed paths:** Services with an explicit `proxy_operation_policy`, destination routing, or specialist operation scopes additionally canonicalize through `proxy_authorization::CanonicalPath` (rejecting residual `%` on REST captures and literal MCP generic paths, matching declared templates and parameter constraints, and deterministically percent-encoding parameter values while preserving only declared custom-method suffixes). Both REST and generic MCP policy-encoded paths retain their pre-policy literal identity for scope, destructive-effect, and execution-permission admission checks.
 
 ### Header Allowlists
 
@@ -336,7 +368,7 @@ Proxy paths containing `..` or `//` are rejected to prevent path traversal attac
 Caller `Authorization` and `Cookie` are stripped; credential injection builds downstream authentication separately. See `ALLOWED_FORWARD_HEADERS` and `ALLOWED_FORWARD_HEADER_PREFIXES` in `proxy_service.rs` for the authoritative request list and signer-managed exclusions.
 
 **Response headers returned to client:**
-`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
+`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
 
 
 ### Body Size Limit
@@ -420,6 +452,34 @@ Acceptance is not completion. The global token-copy admission subsystem is remov
 Audit/billing evidence and required Machine lifecycle/fencing records are retained unmodified. No automatic audit purge ships today; deleting or re-signing chain rows is not part of personal erasure.
 
 ### Admin Action Audit Logging
+
+New authoritative audit rows go through the chained append path in
+[audit_chain_service.rs](../backend/src/services/audit_chain_service.rs).
+Commit metadata-only `security_effect_intents` with the source mutation for
+admin account, role, group, and invite changes, service-account management and
+credential grants, Agent Key credential bindings, organization membership
+and invitation changes, OAuth broker binding/consent revocations, machine
+capability/context-mode configuration, saved-login creation/replacement/deletion,
+external Machine grant creation/edit/revocation, machine settings, pairing
+decisions and update requests, Telegram platform-binding
+review/denial/revocation, node lifecycle changes (registration-token creation,
+auth-token rotation, owner/admin/NyxBot node deletion, admin disconnect clearing
+a live owner record, ownership transfer, pending-credential
+creation/cancellation, service-binding creation/priority update/deletion, and
+device onboarding creation/revocation), catalog service
+creation/update/deactivation (including platform-key, credential, inference,
+default-header, billing-price and skill-curation changes), and connection
+credential-binding, platform-connection activation/cosmetics and per-user
+default-header changes.
+The relay chains each stable audit UUID once and deletes the intent on receipt.
+Preserve the original bounded non-secret audit facts. See the
+[audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)
+and the [organization audit trail](ORG_MODEL.md#audit-trail).
+
+Revocations commit CAE notification intents with the source write. Validate
+and pin destination addresses. An ambiguous dispatch stays uncertain, and
+terminal CAE rows expire 30 days after completion. Integrity exposes bounded
+queue health.
 
 All admin user management actions are recorded in the audit log with:
 
@@ -820,7 +880,7 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 |--------------------------------|-------------|--------------------------------------|
 | User passwords                 | Critical    | Argon2id hashing (never stored plain)|
 | Provider OAuth client secrets  | Critical    | AES-256-GCM encryption              |
-| User provider tokens           | Critical    | AES-256-GCM encryption; partial plaintext zeroization    |
+| User provider tokens           | Critical    | AES-256-GCM encryption; guarded plaintext owners (see Memory Protection)    |
 | Service master credentials     | Critical    | AES-256-GCM encryption              |
 | Per-user service credentials   | Critical    | AES-256-GCM encryption              |
 | MFA secrets                    | Critical    | AES-256-GCM encryption              |
@@ -842,13 +902,13 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 | CSRF                            | SameSite cookies, OAuth state parameter              |
 | SSRF via proxy                  | Cloud metadata blocklist, scheme validation           |
 | SSRF via OAuth redirect         | No-redirect HTTP client for token exchange           |
-| Path traversal via proxy        | Reject `..` and `//` in paths                        |
+| Path traversal via proxy        | Validate original and forwarded proxy paths against raw/nested traversal, separators, controls, invalid UTF-8, and scheme/host injection |
 | Header injection                | Request/response header allowlists                   |
 | CRLF injection via identity     | `sanitize_header_value()` strips CR/LF/NUL           |
 | Injection key manipulation      | Blocked injection keys list for sensitive headers    |
 | Token replay (identity JWT)     | 60-second TTL, per-service audience, unique JTI      |
 | Token replay (refresh token)    | Single-use rotation with `replaced_by` chain         |
-| Credential leakage in memory | Owned key buffers use zeroization; ordinary plaintext copies remain (see Memory Protection) |
+| Credential leakage in memory | Guarded server/shared-crate owners clear on drop; documented exposures remain (see Memory Protection) |
 | Credential leakage in logs | Identified secret-bearing types have redacted Debug; this is not a repository-wide logging guarantee |
 | Error message info leakage      | Internal errors never expose details in responses    |
 | Provider error leakage | Provider paths use sanitization/metadata rules; proxy diagnostics exclude upstream bodies. Inspect each path; there is no universal 200-character guarantee |
@@ -917,7 +977,7 @@ Summary of security controls by identifier (from the architecture plan):
 |--------|--------------------------------------------|---------------------------------------------|
 | SEC-H2 | No-redirect HTTP client for token exchange | `reqwest::Client` with `redirect::Policy::none()` |
 | SEC-M1 | CRLF injection prevention                 | `sanitize_header_value()` in identity_service |
-| SEC-M3 | Partial plaintext zeroization | Some proxy buffers use Zeroizing; later ordinary copies remain and are tracked in #1933 |
+| SEC-M3 | Guarded server plaintext owners | Record readers, caches and supported transport handoffs retain guarded owners; exposure inventory in Memory Protection |
 | SEC-M5 | Provider error containment | Path-specific sanitization; proxy diagnostics use metadata only |
 | CR-4/5/6 | N+1 query prevention                    | Batch `$in` queries for provider lookups    |
 | CR-15  | Required provider enforcement              | 400 error for missing required provider tokens |

@@ -1529,6 +1529,7 @@ fn owner_continuation_v3_requires_independent_proof_and_handoff_readers() {
     let capability =
         crate::services::execution_permission_dispatch::proposals::continuation::READINESS;
     assert_eq!(capability, "permissions:execution-owner-continuation-v3");
+
     let mut replicas = vec![row(&a, now), row(&b, now)];
     assert!(assess(&replicas, &a, capability, false, now).ready);
     replicas[1].capabilities.retain(|c| c != capability);
@@ -1540,4 +1541,11 @@ fn owner_continuation_v3_requires_independent_proof_and_handoff_readers() {
         .capabilities
         .push("permissions:execution-owner-continuation-v2".into());
     assert!(!assess(&replicas, &a, capability, false, now).ready);
+}
+
+#[test]
+fn owner_continuation_v2_requires_batch_and_effect_evidence_readers() {
+    // Retain the WS7 regression selector while checking the canonical v3
+    // rollout: v2 readers cannot authorize its independent-proof handoff.
+    owner_continuation_v3_requires_independent_proof_and_handoff_readers();
 }

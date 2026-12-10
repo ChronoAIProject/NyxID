@@ -4,7 +4,7 @@ import test from "node:test";
 import { URL, fileURLToPath } from "node:url";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 import { agentSchema } from "./agentContracts";
-import { GUEST_ACCESS_LABEL } from "./orgGuestContracts";
+import { GUEST_ACCESS_LABEL, orgGuestSettingsKey } from "./orgGuestContracts";
 type Element = { type: any; props: Record<string, any> };
 const elements = (r: any): Element[] =>
   r && typeof r === "object" && r.props
@@ -55,6 +55,7 @@ function setup(legacy = false, language: "en" | "zh-CN" | "zh-TW" = "en") {
     },
   };
   const session: any = {
+    epoch: 7,
     key: ["test"],
     active: true,
     readable: true,
@@ -105,7 +106,7 @@ function setup(legacy = false, language: "en" | "zh-CN" | "zh-TW" = "en") {
     "../groups/useCollaborationSession": {
       useCollaborationSession: () => session,
     },
-    "./orgGuestContracts": { GUEST_ACCESS_LABEL },
+    "./orgGuestContracts": { GUEST_ACCESS_LABEL, orgGuestSettingsKey },
   });
   const module = harness.load(
     fileURLToPath(new URL("./OrgGuestControls.tsx", import.meta.url)),

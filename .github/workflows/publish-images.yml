@@ -400,6 +400,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: write
     environment:
       name: production
       url: https://nyxid.ai
@@ -436,6 +437,7 @@ jobs:
           NYXID_CHECK_ACCOUNT: ${{ secrets.NYXID_CHECK_ACCOUNT }}
           NYXID_CHECK_ALERT_URL: ${{ secrets.NYXID_CHECK_ALERT_URL }}
           NYXID_ROLLBACK_PAIR: ${{ vars.NYXID_ROLLBACK_PAIR }}
+          NYXID_DEFER_ACCEPTANCE_SUMMARY: "true"
         run: python3 .github/scripts/post_deploy_check.py production
 
       - name: Archive deployment check result
@@ -444,6 +446,27 @@ jobs:
         with:
           name: nyxbot-production-${{ steps.nyxbot.outputs.outcome }}-${{ github.run_attempt }}${{ steps.nyxbot.outputs.image_suffix }}
           path: ${{ runner.temp }}/nyxbot-deploy.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Summarize and record release acceptance
+        if: ${{ !cancelled() }}
+        id: acceptance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NYXID_DEPLOY_TARGET: ${{ secrets.NYXID_DEPLOY_TARGET }}
+          NYXID_CHECK_SECRETS_CONFIGURED: ${{ secrets.NYXID_CHECK_ACCOUNT != '' && secrets.NYXID_CHECK_ALERT_URL != '' }}
+          ROLLOUT_DEPLOYED: ${{ steps.rollout.outputs.deployed }}
+          ROLLOUT_SUPERSEDED: ${{ steps.rollout.outputs.superseded }}
+          ROLLOUT_SUPERSEDED_COMMIT: ${{ steps.rollout.outputs.superseded_commit }}
+        run: python3 .github/scripts/deploy_acceptance.py summarize production
+
+      - name: Archive release acceptance report
+        if: ${{ !cancelled() && steps.acceptance.outputs.archive_ready == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-acceptance-production-${{ steps.acceptance.outputs.verdict }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-acceptance.json
           retention-days: 90
           if-no-files-found: error
 

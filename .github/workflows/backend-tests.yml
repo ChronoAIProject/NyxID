@@ -37,17 +37,22 @@ jobs:
   build:
     name: Build test archive
     runs-on: ubuntu-24.04
-    # Instrumentation can spend nearly 90 minutes compiling on a standard
-    # runner; retain time for inventory and archive uploads after compilation.
-    timeout-minutes: ${{ inputs.coverage && 120 || 90 }}
+    # Both modes can approach 90 minutes under swap I/O pressure. Include
+    # headroom for runner setup, compilation, inventory and archive uploads.
+    timeout-minutes: 120
+    env:
+      # Bound competing compiler/codegen work on 16 GiB runners. Scheduling
+      # does not change artifacts; ci-rust-cache already hashes this as 2.
+      CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install system dependencies
         # A healthy but slow Ubuntu mirror can take over five minutes for indexes.
         timeout-minutes: 10
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: ${{ inputs.coverage && 'llvm-tools-preview' || '' }}
       - uses: ./.github/actions/ci-rust-cache
         with:
@@ -59,7 +64,7 @@ jobs:
         run: bash .github/scripts/prepare-backend-runner.sh
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.1,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
+          tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
       - name: Check RCI backend boundary
         if: '!inputs.coverage'
         run: bash scripts/check-rci-backend-boundary.sh
@@ -137,7 +142,9 @@ jobs:
         # A healthy but slow Ubuntu mirror can take over five minutes for indexes.
         timeout-minutes: 10
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.146
@@ -148,7 +155,7 @@ jobs:
         run: bash .github/scripts/start-test-mongodb.sh
       - name: Billing route coverage smoke
         run: >-
-          python3 .github/scripts/ci_resources.py billing-smoke
+          python3 .github/scripts/ci_resources.py --mongodb billing-smoke
           cargo nextest run --archive-file backend-tests.tar.zst
           --workspace-remap "$GITHUB_WORKSPACE" --profile ci --no-capture
           --no-tests=fail -E 'test(=billing_integration_tests::billing_route_coverage_smoke)'
@@ -182,15 +189,21 @@ jobs:
         # A healthy but slow Ubuntu mirror can take over five minutes for indexes.
         timeout-minutes: 10
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: ${{ inputs.coverage && 'llvm-tools-preview' || '' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.1,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
+          tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-archive
+      - name: Discard reports from earlier executions
+        # An extracted archive, cache or failed setup must never supply evidence
+        # for this run. Do this before launching either nextest command.
+        run: |
+          rm -f target/nextest/ci/junit.xml shard-evidence/junit.xml
       - name: Start transaction-capable MongoDB
         run: bash .github/scripts/start-test-mongodb.sh
       # Keep the current num-cpus budget and exclusive-test overrides. Each
@@ -199,7 +212,7 @@ jobs:
         id: ordinary-tests
         if: '!inputs.coverage'
         run: >-
-          python3 .github/scripts/ci_resources.py backend-test
+          python3 .github/scripts/ci_resources.py --mongodb backend-test
           cargo nextest run --archive-file backend-tests.tar.zst
           --workspace-remap "$GITHUB_WORKSPACE" --profile ci
           --partition hash:${{ matrix.shard }}/$SHARD_COUNT --test-threads num-cpus
@@ -210,7 +223,7 @@ jobs:
           # Pinned nextest requires this extraction destination to exist on a
           # fresh runner; archive execution must not depend on a prior build.
           mkdir -p target/llvm-cov-target
-          python3 .github/scripts/ci_resources.py coverage-test \
+          python3 .github/scripts/ci_resources.py --mongodb coverage-test \
             cargo llvm-cov nextest --archive-file backend-tests.tar.zst \
             --workspace-remap "$GITHUB_WORKSPACE" --profile ci \
             --partition hash:${{ matrix.shard }}/$SHARD_COUNT --test-threads num-cpus --no-report
@@ -224,6 +237,10 @@ jobs:
           TEST_OUTCOME: ${{ inputs.coverage && steps.coverage-tests.outcome || steps.ordinary-tests.outcome }}
         run: |
           mkdir -p shard-evidence
+          case "$TEST_OUTCOME" in
+            success|failure|cancelled) ;;
+            *) echo 'Tests did not execute; no shard evidence to stage.'; exit 0 ;;
+          esac
           if [ ! -f target/nextest/ci/junit.xml ]; then
             if [ "$TEST_OUTCOME" = success ]; then
               echo '::error::Successful nextest run did not produce junit.xml'
@@ -358,14 +375,15 @@ jobs:
           name: test-results-backend
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         if: inputs.coverage
         with:
+          toolchain: '1.100.1'
           components: llvm-tools-preview
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         if: inputs.coverage
         with:
-          tool: cargo-llvm-cov@0.9.1
+          tool: cargo-llvm-cov@0.9.4
       # Merge raw counters against the single instrumented archive. Averaging
       # per-shard percentages would lose cross-shard coverage and is forbidden.
       - name: Export head coverage

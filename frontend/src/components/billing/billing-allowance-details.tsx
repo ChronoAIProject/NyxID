@@ -12,6 +12,12 @@ import { BillingMetricPicker } from "./billing-metric-picker";
 
 type AllowanceGroup = [string, UserAllowanceBalance[]];
 
+function allowanceSelectionId(rows: readonly UserAllowanceBalance[]): string {
+  const { service_id, metric, recurrence } = rows[0]!.allowance;
+  const allowanceIds = [...new Set(rows.map((row) => row.allowance.id))].sort();
+  return JSON.stringify([service_id, metric, recurrence, allowanceIds]);
+}
+
 function UsedGauge({
   used,
   reserved = 0,
@@ -176,18 +182,22 @@ export function BillingAllowanceDetails({
   families: { name: string; units: AllowanceGroup[] }[];
 }) {
   useUiTranslation();
-  const groups = families.flatMap((family) => family.units);
-  const [selectedKeys, setSelectedKeys] = useState<string[]>(() =>
-    groups[0] ? [groups[0][0]] : [],
+  const groups = families.flatMap((family) => family.units).map(([periodKey, rows]) => ({
+    periodKey,
+    selectionId: allowanceSelectionId(rows),
+    rows,
+  }));
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    groups[0] ? [groups[0].selectionId] : [],
   );
-  const selected = groups.filter(([key]) => selectedKeys.includes(key));
+  const selected = groups.filter((group) => selectedIds.includes(group.selectionId));
   if (!groups.length) return null;
   return (
     <div className="allowance-explorer">
       <BillingMetricPicker
-        values={selected.map(([key]) => key)}
-        onChange={setSelectedKeys}
-        options={groups.map(([key, rows]) => {
+        values={selected.map(({ selectionId }) => selectionId)}
+        onChange={setSelectedIds}
+        options={groups.map(({ selectionId, rows }) => {
           const balance = rows[0]!;
           const exhausted = rows.filter(
             (row) =>
@@ -197,11 +207,11 @@ export function BillingAllowanceDetails({
           const recurrence = balance.allowance.recurrence.replaceAll("_", " ");
           const label = billingMetricLabel(balance.allowance.metric);
           const sameMetricWindows = groups.filter(
-            ([, other]) =>
+            ({ rows: other }) =>
               other[0]!.allowance.metric === balance.allowance.metric,
           ).length;
           return {
-            id: key,
+            id: selectionId,
             label:
               sameMetricWindows > 1
                 ? `${label} · ${recurrence} · ${timestamp(balance.period_start)}`
@@ -214,8 +224,8 @@ export function BillingAllowanceDetails({
         {selected.length === 0 ? (
           <p className="empty-inline">{translateUi("Select metrics to inspect allowance balances.")}</p>
         ) : (
-          selected.map(([key, rows]) => (
-            <div className="allowance-inspector" key={key}>
+          selected.map(({ periodKey, rows }) => (
+            <div className="allowance-inspector" key={periodKey}>
               <AllowanceGroupDetails rows={rows} />
             </div>
           ))

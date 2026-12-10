@@ -1,5 +1,7 @@
 import "@/i18n";
-import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, within, waitFor } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { DialogFocusReturnContext } from "@/components/ui/dialog-focus-return";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-client";
@@ -79,11 +81,20 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
       stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 } }) }));
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByRole("spinbutton")).toHaveValue(25);
+    const input = dialog.getByRole("spinbutton");
+    const submit = dialog.getByRole("button", { name: "Continue to payment" });
+    expect(input).toHaveValue(25);
     expect(dialog.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
     expect(dialog.getByText(/Top-ups are untaxed prepayments/)).toBeVisible();
-    await user.click(dialog.getByRole("button", { name: "US$50" }));
-    await user.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    for (const value of ["12", "501", "25.0000000000000001"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(submit, value).toBeDisabled();
+    }
+    const preset = dialog.getByRole("button", { name: "US$50" });
+    await user.click(preset);
+    expect(preset).toHaveAttribute("aria-pressed", "true");
+    expect(dialog.getByText("62 credits · Subtotal: USD 49.60")).toBeVisible();
+    await user.click(submit);
     expect(onTopUp).toHaveBeenLastCalledWith(62);
     await user.click(dialog.getByRole("button", { name: "Cancel" }));
     await user.click(screen.getByRole("button", { name: "Add credits" }));
@@ -138,6 +149,57 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
     }
   });
 
+  it.each(["20.0000000000000001", "19.9999999999999999"])(
+    "rejects fractional credit text that rounds to an integer before checkout (%s)",
+    async (value) => {
+      const user = userEvent.setup();
+      const onTopUp = vi.fn().mockResolvedValue(undefined);
+      render(actions({ onTopUp, topUpOpen: true }));
+      const dialog = within(screen.getByRole("dialog"));
+      const input = dialog.getByRole("spinbutton", { name: "Or enter credits" }) as HTMLInputElement;
+      const submit = dialog.getByRole("button", { name: "Continue to payment" });
+
+      fireEvent.change(input, { target: { value } });
+      expect(input.value).toBe(value);
+      expect(submit).toBeDisabled();
+      const subtotal = document.getElementById(input.getAttribute("aria-describedby") ?? "");
+      expect(subtotal).toHaveTextContent(/^—$/);
+      expect(dialog.getAllByRole("button", { name: /^US\$/ })).toHaveLength(4);
+      expect(dialog.queryByRole("button", { name: /^US\$/, pressed: true })).not.toBeInTheDocument();
+
+      await user.click(submit);
+      expect(onTopUp).not.toHaveBeenCalled();
+      expect(profileMocks.update).not.toHaveBeenCalled();
+      expect(profileMocks.sync).not.toHaveBeenCalled();
+      expect(profileMocks.provision).not.toHaveBeenCalled();
+    },
+  );
+
+  it("restores a consistent preview and checkout after an invalid fractional entry", async () => {
+    const user = userEvent.setup();
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    render(actions({ onTopUp, topUpOpen: true }));
+    const dialog = within(screen.getByRole("dialog"));
+    const input = dialog.getByRole("spinbutton") as HTMLInputElement;
+    const submit = dialog.getByRole("button", { name: "Continue to payment" });
+
+    fireEvent.change(input, { target: { value: "20.0000000000000001" } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(input, { target: { value: "20.0" } });
+    expect(input.value).toBe("20.0");
+    expect(dialog.getByText("20 credits · Subtotal: USD 20.00")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "US$20", pressed: true })).toBeVisible();
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    expect(onTopUp).toHaveBeenCalledExactlyOnceWith(20);
+
+    await user.click(dialog.getByRole("button", { name: "US$50" }));
+    expect(dialog.getByRole("button", { name: "US$50", pressed: true })).toBeVisible();
+    expect(dialog.getByText("50 credits · Subtotal: USD 50.00")).toBeVisible();
+    await user.click(submit);
+    expect(onTopUp).toHaveBeenNthCalledWith(2, 50);
+  });
+
   it("resets after cancel/reopen and external opening while preserving pending edits", async () => {
     const user = userEvent.setup();
     const view = render(actions());
@@ -157,6 +219,60 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     view.rerender(actions({ topUpOpen: true }));
     expect(screen.getByRole("spinbutton")).toHaveValue(20);
+  });
+});
+
+function DetailCheckout({ panel = false, target = "available", initiallyOpen = false, onTopUp = vi.fn() }: {
+  readonly panel?: boolean;
+  readonly target?: "available" | "hidden" | "disabled" | "removed";
+  readonly initiallyOpen?: boolean;
+  readonly onTopUp?: (amount: number) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(initiallyOpen);
+  const invoker = useRef<HTMLElement | null>(null);
+  return <DialogFocusReturnContext value={panel}>
+    <button data-assistant-account-fallback="menu">Account fallback</button>
+    {target !== "removed" && <button hidden={target === "hidden"} disabled={target === "disabled"}
+      onClick={(event) => { invoker.current = event.currentTarget; setOpen(true); }}>Detail Add credits</button>}
+    <div hidden={!initiallyOpen}>{actions({ topUpOpen: open, onTopUpOpenChange: setOpen, topUpInvokerRef: invoker, onTopUp })}</div>
+  </DialogFocusReturnContext>;
+}
+
+describe("controlled Add credits focus return", () => {
+  it.each([false, true])("returns to an explicit detail invoker without requiring click focus (panel=%s)", async panel => {
+    const onTopUp = vi.fn();
+    profileMocks.query.mockReturnValue({ data: { ...emptyProfile, version: 1, lago_sync_status: "pending_retry" }, isLoading: false });
+    render(<DetailCheckout panel={panel} onTopUp={onTopUp} />);
+    const invoker = screen.getByRole("button", { name: "Detail Add credits" });
+    expect(invoker).not.toHaveFocus();
+    // A real click activation need not focus its button (e.g. Safari).
+    fireEvent.click(invoker);
+    const dialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    expect(await dialog.findByRole("alert")).toHaveTextContent("not ready for payment");
+    await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(invoker).toHaveFocus());
+    expect(onTopUp).not.toHaveBeenCalled();
+    fireEvent.click(invoker);
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(invoker).toHaveFocus());
+  });
+
+  it.each(["hidden", "disabled", "removed"] as const)("retains the account fallback when the explicit invoker becomes %s", async target => {
+    const view = render(<DetailCheckout panel />);
+    fireEvent.click(screen.getByRole("button", { name: "Detail Add credits" }));
+    await screen.findByRole("dialog");
+    view.rerender(<DetailCheckout panel target={target} />);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Account fallback" })).toHaveFocus());
+  });
+
+  it("preserves the registered summary fallback for an initial controlled open without an invoker", async () => {
+    render(<DetailCheckout initiallyOpen />);
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add credits" })).toHaveFocus());
   });
 });
 

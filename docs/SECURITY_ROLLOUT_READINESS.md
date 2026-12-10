@@ -240,6 +240,8 @@ feature flags requires deployment readiness:
 | `permissions:execution-authoring-v2` | B1 personal external-key, standalone LLM, native-key, watch and human voice-task proposals. Default connected waits never become background work; external background execution requires explicit async opt-in. Required for person/org/global activation alongside the existing capabilities. |
 | `permissions:execution-authoring-private-conversations-v1` | Optional v3 assistant proposal reader/writer and explicit across-private-conversations choice. Gates v3 creation, decisions, resume and send; does not become a prerequisite for existing cohort activation or v1/v2 sources. Every live reader and worker must advertise support. |
 | `permissions:execution-owner-continuation-v3` | Optional personal owner private/channel success-to-model handoff with independent original decision proofs, atomically joined handoffs, receipt reconciliation and v2 original-root covered-dispatch evidence. Gates eligible fresh personal owner root evidence, continuation-capable retained dispatch and atomic release after model preparation. Version-0 original/prospective-union intent and mixed-wake refusal commit with normal named-event admission before optional readiness work; only observed readiness promotes/joins an eligible v3 handoff. Fresh otherwise authorized effects on prior v2-marked or unmarked legacy roots retain one-send receipt-only behavior while optional readiness is unavailable; existing positive pending continuations refuse. Every reader, admission, dispatch, settlement and recovery worker must support v3; v1/v2 support is insufficient. Startup installs the versioned release indexes before advertisement. Disable execution cohorts and drain/cancel pending continuations and marked original tasks on upgraded workers before binary rollback; old binaries must not rejoin activated work. See [exact resume and recovery](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery). |
+| `permissions:execution-supervisor-write-v5` | Personal supervisor ledger-write protocol for both unmarked v1 and marked v2 owner-chat-only approvals. Durable activation and support from every live decision writer gate creation, delivery, DM decisions and final dispatch. Unready unmarked work uses ordinary PerRequest approval; marked work refuses execution. Disable marked admission and drain pending owner-chat reviews on upgraded binaries before rollback so an older decision writer cannot persist a false Allow/Deny. See [verified-owner channel proposals](EXECUTION_PERMISSIONS.md#verified-owner-channel-proposals-v4) for admission, decision, send, readback and rollback boundaries. |
+
 | `permissions:execution-enrollment-v1` | Broad enrollment snapshot, scoped hints and live admission integration. Advertised by production heartbeats with complete auth/admission and Phase B integration. Required for global/org activation and clear-that-enables. |
 | `assistant:org-instruction-v1` | Exact owner instruction or a single-use owner card before covered org credential effects, in every access mode. |
 | `assistant:hosted-connect-intent-v1` | New assistant MCP and Plugins links persist immutable personal/platform intent; completion always enforces an existing lock. |
@@ -317,27 +319,30 @@ To stop edits, disable the flag. Saved lists, request revisions and reusable gra
 
 ## Required approval and delivery
 
-A user with no explicit global preference defaults to **Writes only**: reads
-pass, while writes and destructive operations require approval. This holds on
-the first execution, before notification settings exist. Lazy channel creation,
-including tool approval, leaves the preference absent and uses a 300-second
-timeout. Explicit stored true means **All requests**; stored false means **Off**.
-Existing booleans are never reinterpreted or migrated. The earlier unreleased
-W9.3 build also wrote true lazily, without provenance: those rows keep true until
-the owner deliberately chooses Writes only. Missing preference fields now mean
-Writes only; missing timeout fields retain the legacy 30-second timeout.
+A user with no stored global preference has global approval **Off**: no
+operation needs approval because of the global setting, so a new account works
+with no configuration. Approval applies only after the owner chooses it.
+Explicit stored `approval_required=true` means **All requests** and stored false
+means **Off**. **Writes only** (reads pass; writes and destructive operations
+require approval) is stored as `approval_writes_only=true` with
+`approval_required` absent. A stored boolean always wins over the Writes only
+marker, so replicas that read only the boolean agree on All requests and Off.
+Lazy channel creation, including tool approval, stores neither field and uses a
+300-second timeout; missing timeout fields retain the legacy 30-second timeout.
 Per-service and org policies, Deny effects, auto-connected exemptions, Session
 bypass, guest restrictions, and scheduled/durable checks keep their precedence.
 
-**All-replica cutover is mandatory.** Main-era replicas treat an absent channel
-or preference as not-required and can execute a new user's writes unapproved.
-The earlier unreleased W9.3 build instead requires all verbs and persists true
-on lazy creation. Drain both versions from all ingress, internal routes and
-workers; upgrade every participating replica before accepting new-user
-programmatic traffic under the writes-only guarantee. Capability diagnostics do
-not prove an old process is gone. A rollback reopens the old missing-preference
-behavior; drain affected traffic before rolling back. Do not backfill booleans
-as a substitute for completing the cutover.
+Existing stored booleans keep their meaning, including the unmarked true rows
+from the unreleased W9.3 build. A Writes only choice made before the marker
+existed was stored as an absent preference and cannot be told apart from never
+choosing, so those accounts read Off; an owner who wants Writes only selects it
+again. There is no backfill.
+
+Replicas without the marker reader treat an absent preference, and the marker,
+as Writes only. During a rolling upgrade they are therefore stricter for
+accounts without a stored preference, and a rollback restores Writes only for
+those accounts. A Writes only choice saved through such a replica leaves no
+marker and reads Off after the upgrade.
 
 When approval is required, a pending request is persisted before notifications
 are attempted. Missing registration, absent provider credentials, invalidated
@@ -351,8 +356,8 @@ Notification settings distinguish these facts:
 
 | Field | Meaning |
 | --- | --- |
-| `global_approval_mode` | `writes_only`, `all`, or `off`; preserves the distinct unset default. |
-| `approval_required` | Compatibility flag: true for writes-only/all, false for off. Legacy boolean updates explicitly select all/off. |
+| `global_approval_mode` | `off` (also the unset default), `writes_only`, or `all`. |
+| `approval_required` | Compatibility flag: true for writes-only/all, false for off (including the unset default). Legacy boolean updates explicitly select all/off. |
 | `approval_suspended` | Always false on this implementation; retained for older clients. |
 | `approval_web_available` | Explicit true confirms this server implements required web decisions without delivery. |
 | `approval_delivery_configured` | An enabled registration has matching initialized provider configuration. Delivery may still fail. |

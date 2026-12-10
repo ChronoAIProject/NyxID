@@ -141,11 +141,23 @@ export function useNyxAgentAssistantChat({
     // this page) starts here reaches the thread row first: `streaming`.
     refetchInterval: (query) => {
       if (query.state.data?.conversation.gallery_skill?.state === "queued" || query.state.data?.conversation.gallery_skillset?.state === "queued") return 2000;
-      // An owner can decide a proxy approval outside this thread.
+      // An owner can decide a proxy approval outside this thread. Inspect both
+      // React Query's snapshot and the transport cache (which `send()` updates
+      // directly) so a pending approval never misses its settlement poll.
       const oldestDeadline = Date.now() - 15_000;
-      if (query.state.data?.approvals.some((row) =>
-        (!row.status || row.status === "pending") && Date.parse(row.expires_at) >= oldestDeadline
-      )) return 2000;
+      const hasPendingApproval = (
+        rows: readonly { readonly status?: string; readonly expires_at: string; readonly execution_proposal?: { readonly state: string } | null }[] | undefined,
+      ) =>
+        rows?.some((row) => {
+          if (row.status && row.status !== "pending") return false;
+          if (row.execution_proposal && row.execution_proposal.state !== "pending") return false;
+          const deadline = Date.parse(row.expires_at);
+          return !Number.isFinite(deadline) || deadline >= oldestDeadline;
+        }) ?? false;
+      if (
+        hasPendingApproval(query.state.data?.approvals) ||
+        hasPendingApproval(nyxAgentTransport.getHistory(selectedConversationId)?.approvals)
+      ) return 2000;
       return streaming || nyxAgentTransport.hasUnsettledInterruption(selectedConversationId) || query.state.data?.conversation.active_turn
         ? (live ? 5000 : 2000)
         : query.state.data?.cma_operations.some(isCmaOperationPending)
@@ -294,17 +306,30 @@ export function useNyxAgentAssistantChat({
     }
   });
 
-  const approvalDecision = useDecideApproval();
+  const { mutateAsync: submitApprovalDecision } = useDecideApproval();
   const decideApproval = useCallback(
     async (requestId: string, approved: boolean) => {
       try {
-        await approvalDecision.mutateAsync({ requestId, approved });
+        const result = await submitApprovalDecision({ requestId, approved });
+        if (selectedConversationId) {
+          const status =
+            result.status === "approved" ||
+            result.status === "rejected" ||
+            result.status === "expired" ||
+            result.status === "cancelled"
+              ? result.status
+              : approved
+                ? "approved"
+                : "rejected";
+          nyxAgentTransport.recordApprovalDecision(selectedConversationId, requestId, status);
+        }
       } finally {
-        await queryClient.invalidateQueries({ queryKey: historyKey });
+        await queryClient.invalidateQueries({
+          queryKey: nyxBotQueryKeys.history(userId, selectedConversationId),
+        }, { cancelRefetch: false });
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [approvalDecision.mutateAsync, queryClient, selectedConversationId, userId],
+    [submitApprovalDecision, queryClient, selectedConversationId, userId],
   );
 
   return {

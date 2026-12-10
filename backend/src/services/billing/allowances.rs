@@ -634,13 +634,6 @@ async fn resolve_service(db: &mongodb::Database, reference: &str) -> AppResult<A
             "service_ref is required".to_string(),
         ));
     }
-    if reference == super::machine_runtime::SKU {
-        return Ok(AllowanceTarget {
-            id: reference.into(),
-            slug: reference.into(),
-            catalog: None,
-        });
-    }
     let service = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
         .find_one(doc! { "$or": [{ "_id": reference }, { "slug": reference }] })
@@ -649,29 +642,18 @@ async fn resolve_service(db: &mongodb::Database, reference: &str) -> AppResult<A
     Ok(AllowanceTarget {
         id: service.id.clone(),
         slug: service.slug.clone(),
-        catalog: Some(service),
+        catalog: service,
     })
 }
 
-/// Runtime is a logical Billing SKU, never a credential-bearing catalog row.
 struct AllowanceTarget {
     id: String,
     slug: String,
-    catalog: Option<DownstreamService>,
+    catalog: DownstreamService,
 }
 impl AllowanceTarget {
     fn metric(&self, requested: Option<BillingMetric>) -> AppResult<BillingMetric> {
-        match self.catalog.as_ref() {
-            Some(service) => super::metric_resolution::allowance_metric(service, requested),
-            None if requested
-                .is_none_or(|metric| metric == BillingMetric::MachineRunningSeconds) =>
-            {
-                Ok(BillingMetric::MachineRunningSeconds)
-            }
-            None => Err(AppError::ValidationError(
-                "Remote Machine runtime allowances require machine_running_seconds".into(),
-            )),
-        }
+        super::metric_resolution::allowance_metric(&self.catalog, requested)
     }
 }
 
@@ -805,71 +787,6 @@ mod tests {
                 "{case}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn machine_runtime_allowance_is_a_logical_sku_without_catalog_credentials() {
-        let db =
-            crate::test_utils::connect_transaction_test_database("runtime_allowance_authoring")
-                .await;
-        let target = resolve_service(&db, super::super::machine_runtime::SKU)
-            .await
-            .unwrap();
-        assert!(target.catalog.is_none());
-        assert_eq!(
-            target.metric(None).unwrap(),
-            BillingMetric::MachineRunningSeconds
-        );
-        assert!(target.metric(Some(BillingMetric::VoiceSeconds)).is_err());
-        let row = create_allowance(
-            &db,
-            CreateAllowanceInput {
-                service_ref: super::super::machine_runtime::SKU.into(),
-                metric: Some(BillingMetric::MachineRunningSeconds),
-                quantity: 3600,
-                recurrence: AllowanceRecurrence::Daily,
-                target_kind: BillingTargetKind::AllUsers,
-                target_user_ids: vec![],
-                target_org_ids: vec![],
-                target_group_ids: vec![],
-                created_by: Uuid::new_v4().to_string(),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(row.service_slug, super::super::machine_runtime::SKU);
-        assert_eq!(
-            db.collection::<bson::Document>(DOWNSTREAM_SERVICES)
-                .count_documents(doc! {})
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(
-            update_allowance(
-                &db,
-                &row.id,
-                UpdateAllowanceInput {
-                    metric: Some(BillingMetric::VoiceSeconds),
-                    ..Default::default()
-                }
-            )
-            .await
-            .is_err()
-        );
-        let updated = update_allowance(
-            &db,
-            &row.id,
-            UpdateAllowanceInput {
-                quantity: Some(7200),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(updated.metric, BillingMetric::MachineRunningSeconds);
-        assert_eq!(updated.quantity, 7200);
-        db.drop().await.unwrap();
     }
 
     #[test]

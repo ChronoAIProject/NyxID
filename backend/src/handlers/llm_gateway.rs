@@ -1100,12 +1100,12 @@ async fn llm_proxy_request_inner(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(body),
-                vec![], // no identity headers for LLM proxy
+                vec![].into(), // no identity headers for LLM proxy
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -2106,12 +2106,12 @@ async fn gateway_provider_request(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(final_body_bytes),
-                vec![],
+                vec![].into(),
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -3432,8 +3432,9 @@ mod tests {
             );
         }
 
-        // The ordinary read above is safe, but a caller-supplied method
-        // override must require write approval before any provider work.
+        // The ordinary read above is safe. Under Writes only, a caller-supplied
+        // method override must require write approval before any provider work.
+        crate::test_utils::set_test_writes_only_approval(&db, &owner).await;
         db.collection::<crate::models::user::User>("users")
             .insert_one(crate::test_utils::test_user(
                 &owner,

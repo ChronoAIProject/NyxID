@@ -177,9 +177,13 @@ UUID `attachment_id`, requiring exactly one via `oneOf` and dispatch validation.
 Use body for model-authored content and attachment_id for existing uploaded or
 downloaded files; declared parameters remain unchanged. Lookup errors log a warning
 and preserve unchanged schemas, and ineligible callers or listings without
-candidates perform no attachment-schema reads. Both system overlays and
-Catalog-Manager-created rows qualify; instance-mounted specs, generic proxy,
-node routes and async operations do not. This does not set `attachment_input`
+candidates perform no attachment-schema reads. Both system overlays (including connections that inherit an active system
+catalog's own default hosted overlay URL, whose matching published `Binary`
+operations rebind to their stored `ServiceEndpoint` rows) and
+Catalog-Manager-created rows qualify; custom or remote instance-mounted specs,
+generic proxy, node routes and async operations do not. Binary MCP uploads refuse
+empty decoded base64 bodies and empty resolved attachment payloads before
+dispatch. This does not set `attachment_input`
 or change the stored schema, contract digest, `/mcp/config`, exact descriptors
 or ordinary MCP discovery. Direct and meta dispatch inject authorized bytes
 server-side, bind owner confirmation to the file and request, and revalidate at
@@ -202,7 +206,7 @@ and both credential bindings. NyxBot receives the status and successful file
 token. Denial, a stopped turn and changed authority prevent dispatch.
 
 The mandatory archive card preserves ordinary personal service approval policy.
-With the absent/default Writes-only preference in Nyxmode, Allow on that card
+With an explicit Writes only preference in Nyxmode, Allow on that card
 can be followed by separate ordinary approvals for Lark `upload_prepare` and
 `upload_all`. Each request evaluates its own policy once through the normal
 proxy pipeline. Explicit deny effects, grants and live user/turn gates still
@@ -498,6 +502,12 @@ nyxid catalog endpoints <slug>          # parsed OpenAPI endpoints
 ---
 
 ## Hosted Catalog Overlay Specs
+
+Startup migration `migrate_legacy_api_spec_url` removes the obsolete
+`api_spec_url` field when both fields exist and renames it where only the
+legacy field exists. Catalog updates clear the legacy stored field. The API
+continues to accept the legacy alias on input. See the
+[database migration](../backend/src/db.rs).
 
 Most official upstream APIs either publish no OpenAPI document, publish one far broader than agents need, or publish one far above the 5MB fetch limit. For those, NyxID ships small hand-curated OpenAPI 3.1 overlays in-tree under `backend/specs/catalog/` and serves them publicly at:
 

@@ -24,6 +24,13 @@ future linked contributions. Startup indexes cover each registered owner field:
 transfer actor/source/destination, funding donor/organization, and purchased-lot
 owner/source.
 
+`billing_country_tax_states` stores prospective readiness, ISO country, owner and
+immutable provider-operation metadata; it contains no raw buyer address, name,
+UEN or GST ID. `billing_lago_customer_claims` stores transient shared outbound
+claim tokens and deadlines. Personal erasure and organization deletion remove
+both collections. Account export includes the readiness allowlist and excludes
+internal claims, provider-operation payloads and coordination fields.
+
 `billing_wallet_setups` contains only recoverable personal setup coordination,
 uses the owner erasure admission fence and local inventory cleanup, and is excluded
 from account exports as transient coordination. Its provider dispatch receipts
@@ -275,10 +282,11 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 9 and includes personal group tasks,
-Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
-revision is 10. It adds one to the base revision for personal
-`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
+The base local inventory revision is 10 and includes personal group tasks,
+Browser SSO stores, crash reports, `billing_wallet_setups`,
+`billing_country_tax_states` and `billing_lago_customer_claims`. The effective
+revision is 11. It adds one to the base revision for personal
+`zoho_lark_transfers` receipts. Completed jobs below revision 11 receive combined
 local inventory repair under their surviving admission barrier; removal of a
 receipt leaves the external Drive file with its owner.
 
@@ -414,7 +422,7 @@ or authority for blanket deletion.
 | Machine / saved login | Owner-confirmed Machine lifecycle, saved logins and setup/desktop/update metadata. Preserve signed remote deletion basis, version fences and outbox until cleanup resolves. | Jobs, operations, billing and lifecycle evidence remain as required by existing retention and remote revocation. Admin removal does not silently erase workspaces. |
 | Oracle | Pool `user_id` is owner; worker `owner_user_id` can be a person contributing to an org pool. Revoke that worker while preserving the pool. Reuse tombstone/cleanup contract for personally owned pools. | Snapshot/profile creator, task submitter and command creator are attribution. Existing pool-bound encrypted formats, terminal history/TTL and tombstone owner history remain valid. |
 | Channel bots / connections | Bot polymorphic owner plus conversation/message joins. Use webhook deregistration and durable connection-backed retry semantics before credential purge. Release a person's NyxBot link/route through existing owner APIs. | Preserve org bots and their other consumers. Sender/recipient/creator fields alone do not confer ownership. Delivery, usage and settlement evidence need their existing lifecycle. |
-| Assistant / NyxBot | Person-owned conversations, short-lived `assistant_resources` source locators, attachments (including upload variants), messages, agents, groups, learning bodies, checkpoints, settings, watches and encrypted deliveries. Local cleanup includes `assistant_invocations`, `assistant_invocation_turns`, `lark_base_writes`, `lark_base_write_photos` and `channel_text_deliveries` by exact `user_id`. Channel media selectors/outcomes and ingestion receipts are embedded in owner-owned `nyxbot_events`, `assistant_messages` and `assistant_attachments`; all upload roots and chunks share the attachment collection. Media admission, upload commits and Base ledger claims contend on the durable owner-erasure fence. Base ledger cleanup removes active and terminal local metadata; it does not delete records or uploaded files already sent to an external Lark/Feishu Base. Join child records to authoritative owner, then delete in bounded batches. | Shared authored/published learning, group members and messages need their actual owner and publication contract. A creator reference alone must not destroy shared content. `assistant_uploads` is not a collection. |
+| Assistant / NyxBot | Person-owned conversations, short-lived `assistant_resources` source locators, attachments (including upload variants), messages, agents, groups, learning bodies, checkpoints, settings, watches and encrypted deliveries. Local cleanup includes `assistant_invocations`, `assistant_invocation_turns`, `lark_base_writes`, `lark_base_write_photos` and `channel_text_deliveries` by exact `user_id`. Channel media selectors/outcomes and ingestion receipts are embedded in owner-owned `nyxbot_events`, `assistant_messages` and `assistant_attachments`; all upload roots and chunks share the attachment collection. Media admission, upload commits and Base ledger claims contend on the durable owner-erasure fence. Base ledger cleanup removes active and terminal local metadata; it does not delete records or uploaded files already sent to an external Lark/Feishu Base. Join child records to authoritative owner, then delete in bounded batches. Personal erasure removes local assistant records only and does not delete [upstream NyxAgent sessions](../chat/08-nyxagent-engine.md#persistence-and-execution). | Shared authored/published learning, group members and messages need their actual owner and publication contract. A creator reference alone must not destroy shared content. `assistant_uploads` is not a collection. |
 | Platform surfaces | Reuse personal-owner retirement, installation/binding/setup/public-session/turn cleanup and credential-owner lifecycle. | Sponsor, payer, initiating actor and manager ingress receipts can represent someone else's shared service or retained effect. Preserve shared bot funding/configuration and mandatory cleanup. Shared `platform_help_libraries`, `platform_help_revisions` and `platform_help_assignments` belong to the platform publication lifecycle; `published_by` is attribution, not personal ownership, so erasing a publisher preserves reviewed content used by other bots. |
 | Services / clients / service accounts | Resolve canonical owner; use explicit legacy fallback only where its model contract permits. Deactivate authored OAuth clients through their lifecycle and retain consent-revocation receipts; follow service-account child tokens and grants. | Creator on platform catalog, provider and feature settings is attribution. Shared services are transferred or retired by their manager contract, not deleted by creator search. |
 | Organization membership | Remove/revoke the person's memberships and pending registrations/invites with last-admin fencing. | Preserve org user, wallets, resources, role scopes and other memberships. Never dissolve an org implicitly. |
@@ -531,6 +539,8 @@ backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_link
 backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
 backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
 backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+backend/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country_tax_states | owner_id
+backend/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
 backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
 backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
 backend/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
@@ -568,7 +578,7 @@ backend/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_g
 backend/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
 backend/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
 backend/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
-backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates, QUOTE_COLLECTION=machine_runtime_quotes, RUN_COLLECTION=machine_runtime_runs, INTERVAL_COLLECTION=machine_runtime_intervals, HEAD_COLLECTION=machine_runtime_heads | owner_id
+backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates | (platform-owned)
 backend/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
 backend/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
 backend/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
@@ -610,10 +620,6 @@ backend/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turn
 backend/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
 backend/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
 backend/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
-backend/src/models/remote_machine.rs: COLLECTION_NAME=managed_machines | owner_id
-backend/src/models/remote_machine_event.rs: COLLECTION_NAME=machine_lifecycle_events | owner_id
-backend/src/models/remote_machine_operation.rs: COLLECTION_NAME=machine_operations | owner_id
-backend/src/models/remote_machine_outbox.rs: COLLECTION_NAME=machine_effect_outbox | owner_id
 backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
 backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
 backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
@@ -922,7 +928,7 @@ exports still retain their query timeouts and report unavailable subsections.
 | `invite_codes.usages.user_id` | **SmallOrResourceBounded**: invite_code_service stores signup invite configuration with embedded usage entries, not a separate per-request stream; max_uses controls redeemable uses. |
 | `invocation_diagnostics.actor_user_id` | **ShortTtl**: invocation_diagnostic_service::HANDLE_TTL_SECS=60; diagnostic handles expire from creation. |
 | `login_approvals.user_id` | **ShortTtl**: login_approval_service::begin caps request-bound approval expiry at ten minutes. |
-| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: remote_machine_events::record_investigation upserts one finding per controlled-resource identity; recurring sweeps refresh last_seen_at rather than append events. No TTL is claimed for unresolved findings. |
+| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: machine_orphan_inventory is read-only after hosted Remote Machines retirement; no code writes new findings, and existing investigation rows stay bounded to historical records. |
 | `mfa_challenges.user_id` | **ShortTtl**: token_service::insert_mfa_pending_session_with_method writes a five-minute pending session. |
 | `oauth_consent_requests.user_id` | **ShortTtl**: oauth_consent_request_service::create fixes expires_at at 24 hours. |
 | `openclaw_channel_mappings.nyxid_user_id` | **SmallOrResourceBounded**: openclaw_channel_service::upsert_mapping updates the current channel/external-user binding instead of creating a row per message. |
@@ -985,3 +991,39 @@ are retained. Base local inventory revision 7 covers these stores. The
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
 reconciles completed revision-6 and revision-7 jobs under the surviving admission
 barrier. The production source scan includes all six collections.
+
+## Retired hosted Remote Machine collections
+
+Hosted Remote Machines are retired, and no application code reads or writes the
+eight retired collections removed from `personal_data_registry::ENTRIES`:
+
+- Financial billing evidence (retained, excluded from personal export):
+  `machine_runtime_quotes`, `machine_runtime_runs`, `machine_runtime_intervals`,
+  and `machine_runtime_heads`.
+- Machine lifecycle and bootstrap evidence (retained, excluded from personal
+  export): `machine_effect_outbox`, `machine_lifecycle_events`,
+  `machine_operations`, and `managed_machine_bootstrap_deliveries`.
+
+Existing rows in these eight collections stay untouched in MongoDB with their
+retained disposition; no migration or collection drop is performed.
+
+### Operator resolution for `machine_lifecycle_reconciliation_required`
+
+`personal_erasure_service::machine` inspects retained `managed_machines` rows
+read-only in bounded pages. Accounts with no rows—or only rows already marked
+`resource_state: "deleted"`, `cleanup_state: "complete"`,
+`authorization_state: "revoked"`, `writer_admitted: false`, and a non-empty
+`cleanup_evidence_digest`—complete cleanly. Admin-initiated deletion completes
+with the retained-workspace exception. Owner-initiated deletion stops in
+`operator_action` (`machine_lifecycle_reconciliation_required`) when a retained
+row is not deleted and complete.
+
+To resolve `machine_lifecycle_reconciliation_required`:
+
+1. Inspect the owner's remaining non-deleted `managed_machines` row(s) and
+   manually remove the machine's storage volume.
+2. Record completion on the `managed_machines` row (`resource_state: "deleted"`,
+   `cleanup_state: "complete"`, `authorization_state: "revoked"`,
+   `writer_admitted: false`, and a non-empty `cleanup_evidence_digest`).
+3. Retry the `machine` erasure domain using the job ID, current retry
+   generation, and a fresh idempotency key.

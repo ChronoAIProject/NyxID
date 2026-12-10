@@ -35,7 +35,7 @@ test("every billing request is an explicit GET, with no body, provisioning, topu
     `/billing/allowances?owner_id=${ORG_ADMIN}`, "/orgs",
   ]);
   assert.equal(requests.some(({ path }) => path === "/billing/wallet" || /topup|checkout/.test(path)), false);
-  assert.deepEqual(Object.keys(api).sort(), ["allowances", "grants", "organizations", "readiness", "usage", "wallet"]);
+  assert.deepEqual(Object.keys(api).sort(), ["allowances", "bill", "documentLink", "grants", "invoices", "organizations", "readiness", "topups", "usage", "wallet"]);
 });
 
 test("wallet absence is explicit null and an old server 404 never falls back to provisioning GET", async () => {
@@ -48,6 +48,28 @@ test("wallet absence is explicit null and an old server 404 never falls back to 
   assert.deepEqual(paths, ["/billing/wallet/view"]);
   assert.deepEqual(await createBillingApi(async () => null).wallet(), { kind: "ready", data: null });
   assert.equal((await createBillingApi(async () => walletFixture).wallet()).kind, "ready");
+});
+
+test("read-only records validate owner, page, and secure document paths and exclude checkout data", async () => {
+  const owner = { accountId: "person", organizationId: ORG_ADMIN };
+  const row = { id: "synthetic-order", amount_credits: 20, status: "pending", created_at: "2026-12-07T00:00:00Z", checkout_url: "https://example.test/checkout" };
+  const reply = { owner_id: ORG_ADMIN, page: 1, per_page: 10, total: 1, topups: [row] };
+  const receipt = { kind: "stripeReceipt" as const, id: row.id };
+  const api = createBillingApi(async (path, options) => {
+    assert.equal(options.method, "GET");
+    if (path === `/billing/topups/${row.id}/document?owner_id=${ORG_ADMIN}`) return { file_url: "https://invoice.stripe.com/test" };
+    assert.equal(path, `/billing/topups?page=1&per_page=10&owner_id=${ORG_ADMIN}`);
+    return reply;
+  });
+  const result = await api.topups(owner, 1);
+  assert.equal(result.kind, "ready");
+  if (result.kind === "ready") assert.equal("checkout_url" in result.data.topups[0]!, false);
+  assert.equal((await api.documentLink(receipt, owner)).kind, "ready");
+  await assert.rejects(createBillingApi(async () => ({ ...reply, owner_id: "person" })).topups(owner, 1), /different billing account/);
+  await assert.rejects(createBillingApi(async () => ({ ...reply, page: 2 })).topups(owner, 1), /different billing page/);
+  await assert.rejects(createBillingApi(async () => usageFixture).usage("30d", undefined, owner), /different billing account/);
+  await assert.rejects(createBillingApi(async () => ({ file_url: "https://user@example.test/receipt" })).documentLink(receipt, owner));
+  assert.throws(() => api.documentLink({ ...receipt, id: "../checkout" }, owner));
 });
 
 test("invalid selectors are rejected before a request can be sent", async () => {

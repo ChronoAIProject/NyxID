@@ -3,8 +3,6 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { isEligibleMachineSpecialist } from "@/lib/machine-agent-eligibility";
 import { useAuthStore } from "@/stores/auth-store";
 import { Label, FieldHelp } from "@/components/ui/label";
-import { useRemoteMachineAdmission } from "@/hooks/use-remote-machine-admission";
-import { RemoteMachineCreate } from "@/components/machines/remote-machine-create";
 import { MachineSeparationSupport } from "@/components/shared/machine-isolation";
 import { useVerifiedUpdaterImage } from "@/hooks/use-machines";
 import { useEffect, useRef, useState } from "react";
@@ -28,7 +26,6 @@ import {
 } from "@/components/ui/grouped-fields";
 import { GroupedDialogActions } from "@/components/ui/grouped-form";
 import { GroupedPage, GroupedDecisionDraft } from "@/components/ui/grouped-dialog";
-import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -95,23 +92,17 @@ export function MachineSetupPage() {
 
 function MachineSetupContent() {
   useUiTranslation();
-  const guard = useGroupedDraftGuard();
   const search = useSearch({ strict: false }) as {
     setup?: string;
-    where?: "hosted" | MachineChoices["where"];
+    where?: MachineChoices["where"];
   };
   const navigate = useNavigate();
-  const remoteAdmission = useRemoteMachineAdmission();
   const initialSelfHostedWhere: MachineChoices["where"] | undefined =
     search.where === "this_computer" ||
     search.where === "vm" ||
     search.where === "docker"
       ? search.where
       : undefined;
-  const [hostedSelected, setHosted] = useState(
-    !search.setup && !initialSelfHostedWhere,
-  );
-  const hosted = hostedSelected && remoteAdmission;
   const [id, setId] = useState(search.setup);
   const setup = useMachineSetup(id);
   const create = useCreateMachineSetup();
@@ -135,11 +126,6 @@ function MachineSetupContent() {
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: initialDefaults,
   });
-  useEffect(() => {
-    if (!remoteAdmission && form.formState.isDirty && hostedSelected) {
-      setHosted(false);
-    }
-  }, [remoteAdmission, form.formState.isDirty, hostedSelected]);
   const prefilled = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (
@@ -231,47 +217,23 @@ function MachineSetupContent() {
         description={translateUi("Choose where the machine runs.")}
       />
       <Tabs
-        value={hosted ? "hosted" : where}
-        onValueChange={async (value) => {
-          if (
-            (value === "hosted") !== Boolean(hosted) &&
-            guard &&
-            !(await guard.confirmDiscard())
-          )
-            return;
-          setHosted(value === "hosted");
-          if (value === "hosted") {
-            const resetBaseline: MachineChoices = {
-              ...baseline.current,
-              where: initialSelfHostedWhere ?? "this_computer",
-            };
-            baseline.current = resetBaseline;
-            form.reset(resetBaseline);
-            setError(undefined);
-          } else {
-            const wasDirty = form.formState.isDirty;
-            const nextBaseline: MachineChoices = {
-              ...baseline.current,
-              where: value as MachineChoices["where"],
-            };
-            baseline.current = nextBaseline;
-            form.reset(nextBaseline, {
-              keepDirtyValues: true,
-              keepDirty: wasDirty,
-              keepErrors: true,
-              keepTouched: true,
-            });
-          }
+        value={where}
+        onValueChange={(value) => {
+          const wasDirty = form.formState.isDirty;
+          const nextBaseline: MachineChoices = {
+            ...baseline.current,
+            where: value as MachineChoices["where"],
+          };
+          baseline.current = nextBaseline;
+          form.reset(nextBaseline, {
+            keepDirtyValues: true,
+            keepDirty: wasDirty,
+            keepErrors: true,
+            keepTouched: true,
+          });
         }}
       >
         <TabsList aria-label={translateUi("Choose where the machine runs.")}>
-          {remoteAdmission && (
-            <TabsTrigger
-              value="hosted"
-              disabled={locked}
-              className="px-2 sm:px-3"
-            >{translateUi("Managed by NyxID")}</TabsTrigger>
-          )}
           <TabsTrigger
             value="this_computer"
             disabled={locked}
@@ -286,28 +248,15 @@ function MachineSetupContent() {
         </TabsList>
       </Tabs>
       <div className="space-y-1">
-        {!hosted && <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>}
-        <p className="text-14 text-muted-foreground">{hosted
-          ? translateUi("NyxID creates and runs this machine for you. Review the workspace and billing terms below.")
-          : {
-              this_computer: translateUi("Connect this computer by running the setup command on it."),
-              vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
-              docker: translateUi("Run the setup command on your Docker host to start a machine container."),
-            }[where]}</p>
+        <h2 className="type-card-title">{organizationOwned ? translateUi("Organization connection") : translateUi("Personal connection")}</h2>
+        <p className="text-14 text-muted-foreground">{{
+          this_computer: translateUi("Connect this computer by running the setup command on it."),
+          vm: translateUi("Connect a VM you already manage by running the setup command inside it."),
+          docker: translateUi("Run the setup command on your Docker host to start a machine container."),
+        }[where]}</p>
       </div>
-      {!hosted && <SetupSafety docker={where === "docker"} />}
-      {hosted ? (
-        <RemoteMachineCreate
-          onCancel={() => void navigate({ to: "/assistant/machines" })}
-          onCreated={(machineId, operationId) =>
-            void navigate({
-              to: "/assistant/machines",
-              search: { machine: machineId, operation: operationId },
-            })
-          }
-        />
-      ) : (
-        <Form {...form}>
+      <SetupSafety docker={where === "docker"} />
+      <Form {...form}>
           <form onSubmit={form.handleSubmit(submit)} className="space-y-6">
             <GroupedList title={translateUi("Machine")}>
               <FormField
@@ -505,8 +454,7 @@ function MachineSetupContent() {
             )}
           </form>
         </Form>
-      )}
-      {!hosted && command ? (
+      {command ? (
         <GroupedList
           title={translateUi("Run on your machine")}
           footer={translateUi("Single-use command, shown only here. Do not paste it into chat. It expires in 15 minutes.")}
@@ -550,6 +498,9 @@ function MachinePairContent() {
   const preview = useMachinePairPreview();
   const decision = useMachinePairDecision();
   const status = useMachineSetup(decision.data?.id);
+  const pairing = status.data ?? decision.data;
+  const pairingStatus = pairing?.status;
+  const machineConnected = pairingStatus === "connected" || pairingStatus === "selection_required";
   async function review(event: React.FormEvent) {
     event.preventDefault();
     setDetails(await preview.mutateAsync(code));
@@ -636,10 +587,31 @@ function MachinePairContent() {
                   </Label>
                 </GroupedRow>
               </>
+            ) : machineConnected ? (
+              <>
+                <GroupedRow>
+                  <div role="status">
+                    <p className="font-medium">{translateUi("Machine connected")}</p>
+                    <p className="text-text-secondary">
+                      {pairingStatus === "selection_required"
+                        ? translateUi("Choose a workspace mode to finish setting up agent access.")
+                        : translateUi("Review which agents can use this machine and approve any permissions they still need.")}
+                    </p>
+                  </div>
+                </GroupedRow>
+                <GroupedRow asChild interactive>
+                  <Link
+                    to="/assistant/machines"
+                    search={pairing?.id ? { machine: pairing.id, section: "access" } : {}}
+                  >
+                    {translateUi("Review machine access")}
+                  </Link>
+                </GroupedRow>
+              </>
             ) : (
               <GroupedRow>
                 <p role="status">
-                  {translateUi(states[status.data?.status ?? decision.data.status] ?? "Waiting for the machine…")}
+                  {translateUi(states[pairingStatus ?? ""] ?? "Waiting for the machine…")}
                 </p>
               </GroupedRow>
             )}

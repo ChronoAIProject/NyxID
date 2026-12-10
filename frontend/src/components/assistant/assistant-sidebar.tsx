@@ -22,8 +22,8 @@ import { useAppForm } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { nyxAgentTitleSchema } from "@/schemas/assistant-nyxagent";
 import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
-import { AgentStatusDot } from "@/components/assistant/nyxbot-agent-panels";
 import { AgentAvatar, AgentAvatarStack } from "@/components/assistant/nyxbot-agent-avatar";
+import { AgentStatusDot } from "@/components/assistant/nyxbot-agent-panels";
 import {
   ROSTER_ACTIVITY_LABELS,
   type AgentRosterMood,
@@ -117,11 +117,27 @@ function PinnedChatMarker() {
   return <Pin role="img" aria-label={translateUi("Pinned chat")} className="h-3 w-3 shrink-0 text-text-tertiary" />;
 }
 
-function GroupLabel({ children }: { readonly children: string }) {
+/*
+ * Sidebar rows (DESIGN.md "Assistant sidebar"): every row's content starts
+ * 20 px from the sidebar edge (10 px column padding + 10 px row padding), rows
+ * are 14 px text, and the open page tints lilac with a violet icon.
+ */
+const NAV_ROW =
+  "assistant-ui flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-[7px] text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep motion-reduce:active:scale-100";
+const NAV_ROW_ON = "bg-lilac-soft type-row-title text-violet-deep";
+const NAV_ROW_OFF = "type-body text-muted-foreground hover:bg-overlay hover:text-foreground";
+// Mockup icons: 18 px; the open page's icon turns violet with a soft tinted fill.
+const NAV_ICON = (on: boolean) =>
+  cn("size-[18px] shrink-0", on ? "text-violet-deep [--nav-glyph-fill:color-mix(in_srgb,var(--color-violet)_22%,transparent)]" : "text-current");
+const LABEL_ROW = "flex min-h-0 items-center px-2.5 pt-3 pb-1.5 type-group-label uppercase tracking-[1.4px] text-faint";
+
+function GroupLabel({ children, action }: { readonly children: string; readonly action?: ReactNode }) {
   useUiTranslation();
   return (
-    <div className="shell-group-label">
-      {children}
+    // A label holding an action (AGENTS +) is 40 px, as in the mockup.
+    <div className={cn(LABEL_ROW, action && "pb-2.5")}>
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      {action}
     </div>
   );
 }
@@ -130,10 +146,22 @@ function GroupLabel({ children }: { readonly children: string }) {
 function OwnerLabel({ children }: { readonly children: ReactNode }) {
   useUiTranslation();
   return (
-    <p className="-ml-2 shell-group-label">
+    <p className={LABEL_ROW}>
       {children}
     </p>
   );
+}
+
+/** Two initials for the account avatar: "Dannick Young" becomes "DY". */
+function accountInitials(name: string | null | undefined, email: string | null | undefined): string {
+  const source = (name ?? "").trim() || (email ?? "").split("@")[0] || "";
+  const words = source.split(/[\s._-]+/u).filter(Boolean);
+  const letters = words.length > 1 ? [words[0], words[words.length - 1]] : [source];
+  return letters
+    .map((word) => [...(word ?? "")][0] ?? "")
+    .join("")
+    .slice(0, 2)
+    .toLocaleUpperCase();
 }
 
 /** Workspace destination that is visible per the mockup but not yet built. */
@@ -216,6 +244,14 @@ function ConversationRow({
       : "",
   );
   const draftPreview = draft.replace(/\s+/g, " ").trim().slice(0, 80);
+  // Today's threads show the time, older ones a short date (mockup thread list).
+  const shownAtIso = conversation.channel?.thread_id ? conversation.created_at : conversation.last_message_at;
+  const shownAtDate = new Date(shownAtIso);
+  const shownAt = Number.isNaN(shownAtDate.getTime())
+    ? ""
+    : shownAtDate.toDateString() === new Date().toDateString()
+      ? shownAtDate.toLocaleTimeString(getFormattingLocale(), { hour: "numeric", minute: "2-digit" })
+      : shownAtDate.toLocaleDateString(getFormattingLocale(), { month: "short", day: "numeric" });
   // A chat app thread is named after its chat (group name, or the person).
   const shownTitle = conversationDisplayTitle(conversation);
   const showDraft = !active && draftPreview.length > 0;
@@ -241,7 +277,7 @@ function ConversationRow({
   return (
     <div
       className={cn(
-        "group relative flex items-center rounded-lg transition-colors",
+        "group relative flex items-center rounded-[10px] transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.985]",
         active ? "bg-overlay-strong" : "hover:bg-overlay",
       )}
     >
@@ -253,11 +289,13 @@ function ConversationRow({
         aria-describedby={[platform ? channelDescriptionId : null, showDraft ? draftPreviewId : null].filter(Boolean).join(" ") || undefined}
         title={conversation.title}
         className={cn(
-          "w-full overflow-hidden px-2 py-1 text-left transition-colors",
-          showDetails && "py-2.5",
-          active
-            ? "type-active-nav-item text-foreground"
-            : "type-nav-item text-muted-foreground group-hover:text-foreground",
+          "assistant-ui w-full overflow-hidden rounded-[10px] px-2.5 py-[7px] text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
+          showDetails && "py-[9px]",
+          showDetails
+            ? "type-row-title text-foreground"
+            : active
+              ? "type-row-title text-foreground"
+              : "type-body text-muted-foreground group-hover:text-foreground",
           "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
           "group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
           menuOpen && TITLE_FADE,
@@ -276,19 +314,19 @@ function ConversationRow({
           {unread ? (
             <span aria-hidden="true" data-unread-marker="" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
           ) : null}
+          {/* Threads panel: the time sits at the end of the title line (mockup). */}
+          {showDetails && !conversation.active_turn && shownAt ? (
+            <time dateTime={shownAtIso} className="ml-1 shrink-0 type-account-email tabular-nums text-faint">{shownAt}</time>
+          ) : null}
         </span>
         {showDetails ? (
-          <span className="mt-1 flex items-center justify-between gap-2 type-secondary text-text-tertiary">
+          <span className="mt-0.5 flex items-center justify-between gap-2 type-secondary tracking-[0.01em] text-muted-foreground">
             <span className="min-w-0 flex-1">
               {showDraft ? draftLine : <span className="flex flex-wrap items-center gap-x-1.5">
-                {conversation.active_turn ? translateUi("Working") : (
-                  <time dateTime={conversation.channel?.thread_id ? conversation.created_at : conversation.last_message_at}>
-                    {Number.isNaN(Date.parse(conversation.channel?.thread_id ? conversation.created_at : conversation.last_message_at)) ? "" : new Date(conversation.channel?.thread_id ? conversation.created_at : conversation.last_message_at)
-                      .toLocaleDateString(getFormattingLocale(), { month: "short", day: "numeric" })}
-                  </time>
-                )}
+                {conversation.active_turn ? <span>{translateUi("Working")}</span> : null}
+                {conversation.active_turn && conversation.message_count !== undefined ? <span aria-hidden="true">·</span> : null}
                 {conversation.message_count !== undefined ? (
-                  <><span aria-hidden="true">·</span><span>{translateUi("{{count}} messages", { count: conversation.message_count })}</span></>
+                  <span>{translateUi("{{count}} messages", { count: conversation.message_count })}</span>
                 ) : null}
               </span>}
             </span>
@@ -582,6 +620,7 @@ function AgentRow({
   activeThreadId,
   renderThread,
   threadColumnEnabled = true,
+  resetVersion,
 }: {
   readonly agent: AssistantAgent;
   readonly selected: boolean;
@@ -589,6 +628,7 @@ function AgentRow({
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const activity = useAgentAvatarsEnabled()
@@ -610,6 +650,15 @@ function AgentRow({
     : { own: [], bots: [] };
   const ordered = pinnedConversationsFirst(threads.own, pinnedIds);
   const [showAllThreads, setShowAllThreads] = useState(false);
+  const [wasSelected, setWasSelected] = useState(selected);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
+  // Reset disclosure before rendering a new selection, keeping the row mounted.
+  if (wasSelected !== selected || lastResetVersion !== resetVersion) {
+    setWasSelected(selected);
+    setLastResetVersion(resetVersion);
+    setFolded(undefined);
+    setShowAllThreads(false);
+  }
   const threadListId = useId();
   const ownerUserId = useAuthStore((state) => state.user?.id ?? null);
   const draftedConversationIds = useAssistantDraftStore(
@@ -676,7 +725,7 @@ function AgentRow({
         className={cn(
           "group relative",
           // Pinned, it fades the rows sliding under it instead of slicing them.
-          expanded && "sticky top-0 z-10 bg-sidebar after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:hidden after:h-4 after:bg-gradient-to-b after:from-sidebar after:to-transparent data-[stuck]:after:block",
+          expanded && "sticky top-0 z-10 bg-background after:pointer-events-none after:absolute after:inset-x-0 after:top-full after:hidden after:h-4 after:bg-gradient-to-b after:from-background after:to-transparent data-[stuck]:after:block",
         )}
       >
         <HandleTooltip handle={handle}>
@@ -707,22 +756,14 @@ function AgentRow({
             className={cn(
               // The whole row highlights (also while its options button is
               // hovered); only its content fades under that button.
-              "assistant-agent-row flex w-full items-center rounded-lg py-1 pl-3 pr-2 text-left transition-colors group-hover:bg-sidebar-hover",
+              "assistant-ui assistant-agent-row flex w-full items-center rounded-[10px] py-[7px] pl-2.5 pr-2.5 text-left transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong group-hover:bg-overlay active:scale-[0.985] active:duration-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
               highlighted
-                ? "bg-overlay-strong type-active-nav-item text-foreground"
-                : "type-nav-item text-muted-foreground group-hover:text-foreground",
+                ? "bg-lilac-soft type-row-title text-violet-deep group-hover:bg-lilac-soft"
+                : "type-body text-muted-foreground group-hover:text-foreground",
               agent.status === "destroyed" && "opacity-50",
             )}
           >
-            <span
-              className={cn(
-                // -my-1/py-1 grow the masked box past the avatar, so the fade
-                // never clips the status dot that overhangs it.
-                "-my-1 flex min-w-0 flex-1 items-center gap-2 py-1",
-                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
-                menuOpen && TITLE_FADE,
-              )}
-            >
+            <span className="-my-1 flex min-w-0 flex-1 items-center gap-2.5 py-1">
               <span className="relative flex shrink-0">
                 <AgentAvatar agent={agent} size="sm" mood={activity} />
                 {nyxbot || (activity && activity !== "idle") ? null : (
@@ -736,6 +777,12 @@ function AgentRow({
                   />
                 )}
               </span>
+              {/* Keep the avatar outside the text fade's compositing layer. */}
+              <span className={cn(
+                "flex min-w-0 flex-1 items-center gap-2.5",
+                hasMenu && "[@media(hover:none)]:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))] group-hover:[mask-image:linear-gradient(to_right,#000_calc(100%_-_3rem),transparent_calc(100%_-_1.75rem))]",
+                menuOpen && TITLE_FADE,
+              )}>
               <span className="flex min-w-0 flex-1 items-center gap-1">
                 <span className="min-w-0 truncate">{name}</span>
                 {!threadsColumn ? <ChevronRight
@@ -757,10 +804,11 @@ function AgentRow({
                 </span>
               ))}
               {pending > 0 ? (
-                <span className="shrink-0 rounded-md border border-warning/30 bg-warning/10 px-1.5 type-group-label text-warning">
+                <span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-quiet px-1.5 type-assistant-count text-ask dark:bg-line">
                   {pending}
                 </span>
               ) : null}
+              </span>
             </span>
           </button>
         </HandleTooltip>
@@ -806,6 +854,7 @@ function AgentRow({
       {expanded && (agent.can_use !== false || canReadGuestHistory) ? (
         // The guide line runs down from the avatar's centre.
         <div
+          key={resetVersion}
           role="group"
           aria-label={translateUi("Threads with {{value1}}", { value1: name })}
           className="mb-1 ml-[22px] mt-0.5 space-y-px border-l border-border/60 pl-1"
@@ -863,32 +912,43 @@ function AgentsSection({
   activeThreadId,
   renderThread,
   threadColumnEnabled = true,
+  createMenu,
+  resetVersion,
 }: {
   readonly model: SidebarAgents;
+  /** The + beside the AGENTS label (personal agent, organization agent, crew). */
+  readonly createMenu?: ReactNode;
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
   readonly threadColumnEnabled?: boolean;
+  readonly resetVersion: number;
 }) {
   useUiTranslation();
   const [showDestroyed, setShowDestroyed] = useState(false);
+  const [lastResetVersion, setLastResetVersion] = useState(resetVersion);
+  if (lastResetVersion !== resetVersion) {
+    setLastResetVersion(resetVersion);
+    setShowDestroyed(false);
+  }
   const destroyed = model.agents.filter((agent) => agent.status === "destroyed");
   const visible = model.agents
     .filter((agent) => showDestroyed || agent.status !== "destroyed")
     // NyxBot pinned first; the server already orders the rest.
     .sort((a, b) => Number(b.kind === "nyxbot") - Number(a.kind === "nyxbot"));
   return (
-    <div className="shell-nav-stack">
+    <div className="flex flex-col">
+      <GroupLabel action={createMenu}>{translateUi("Agents")}</GroupLabel>
       <AgentsLoadState model={model} />
-      <GroupLabel>{translateUi("Agents")}</GroupLabel>
       {visible.map((agent) => (
         <AgentRow
-          key={`${agent.id}:${agent.id === model.selectedAgentId}`}
+          key={agent.id}
           agent={agent}
           selected={agent.id === model.selectedAgentId}
           model={model}
           activeThreadId={activeThreadId}
           renderThread={renderThread}
           threadColumnEnabled={threadColumnEnabled}
+          resetVersion={resetVersion}
         />
       ))}
       {destroyed.length ? (
@@ -897,7 +957,7 @@ function AgentsSection({
             type="button"
             aria-pressed={showDestroyed}
             onClick={() => setShowDestroyed((value) => !value)}
-            className="w-full rounded-lg px-3 py-1.5 text-left text-13 text-text-tertiary transition-colors hover:bg-overlay hover:text-muted-foreground"
+            className="w-full rounded-[10px] px-2.5 py-1.5 text-left text-13 text-faint transition-colors hover:bg-overlay hover:text-muted-foreground"
           >
             {showDestroyed ? translateUi("Hide destroyed") : translateUi("Show destroyed ({{value1}})", { value1: String(destroyed.length) })}
           </button>
@@ -934,7 +994,7 @@ function AgentsLoadState({ model, compact = false }: {
     <span role="status" aria-label={label} className={RAIL_BUTTON}>
       {model.loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
     </span>
-  ) : <p role="status" className="px-3 py-1.5 text-13 text-text-tertiary">{label}</p>;
+  ) : <p role="status" className="px-2.5 py-1.5 text-13 text-faint">{label}</p>;
 }
 
 /**
@@ -970,7 +1030,7 @@ function CreateAgentMenu({
               <Plus aria-hidden="true" className="h-4 w-4" />
             </button>
           ) : (
-            /* Styled like a Workspace destination. */
+            /* The + at the end of the AGENTS label. */
             <button
               ref={trigger}
               type="button"
@@ -978,10 +1038,12 @@ function CreateAgentMenu({
               // drawer would unmount them.
               data-keep-drawer-open=""
               data-tour="create-agent"
-              className="mb-0.5 flex w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left shell-nav-item text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground data-[state=open]:bg-overlay data-[state=open]:text-foreground"
+              data-icon-button=""
+              aria-label={translateUi("Create new agent")}
+              title={translateUi("Create new agent")}
+              className="-my-1 ml-auto grid h-[22px] w-[22px] shrink-0 place-items-center rounded-[7px] text-faint normal-case tracking-normal transition-[background-color,color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] data-[state=open]:bg-overlay data-[state=open]:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
             >
-              <Plus aria-hidden="true" className="h-4 w-4 shrink-0 text-text-tertiary" />
-              <span className="truncate">{translateUi("Create new agent")}</span>
+              <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
             </button>
           )}
         </DropdownMenuTrigger>
@@ -1012,7 +1074,7 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   // Crew creation remains available in the create menu and on the home page.
   if (!sections.size) return null;
   return (
-    <div className="shell-nav-stack">
+    <div className="flex flex-col">
       {[...sections.entries()].map(([owner, groups]) => {
         const label = `${owner === "personal" ? "Personal" : (groups[0]?.owner?.name ?? "Organization")} crews`;
         return (
@@ -1031,14 +1093,9 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
                   aria-label={translateUi("{{value1}}, group with {{value2}}{{value3}}", { value1: group.name, value2: group.members
                     .map((member) => agentTitle(member))
                     .join(", "), value3: `${working ? translateUi(", {{value}} working", { value: working }) : ""}${unread ? translateUi(", unread") : ""}` })}
-                  className={cn(
-                    "group flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left shell-nav-item transition-colors",
-                    selected
-                      ? "bg-overlay-strong font-medium text-foreground"
-                      : "text-muted-foreground hover:bg-sidebar-hover hover:text-foreground",
-                  )}
+                  className={cn("group", NAV_ROW, selected ? NAV_ROW_ON : NAV_ROW_OFF)}
                 >
-                  <AgentAvatarStack agents={group.members} size="xs" max={3} ring="ring-sidebar group-hover:ring-sidebar-hover" />
+                  <AgentAvatarStack agents={group.members} size="xs" max={3} ring="ring-background" />
                   <span className="min-w-0 flex-1 truncate">{group.name}</span>
                   {unread ? (
                     <span aria-hidden="true" data-unread-marker="" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
@@ -1113,6 +1170,7 @@ export function AssistantSidebar({
   const workspacePreview = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_PREVIEW);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
+  const nyxbotAgent = agents?.agents.find((agent) => agent.kind === "nyxbot");
   const [deleteTarget, setDeleteTarget] = useState<Conversation | undefined>();
   const [renameTarget, setRenameTarget] = useState<Conversation | undefined>();
   const [threadPreviewVersion, setThreadPreviewVersion] = useState(0);
@@ -1212,13 +1270,20 @@ export function AssistantSidebar({
         </p> : notice ? <p role="status" className="px-2 py-1 type-secondary text-text-tertiary">{notice}</p> : undefined} /> : <>
       {/* One scroll area for the whole column; the account button stays put. */}
       {/* Always a visible scrollbar, so the column reads as scrollable. */}
-      <div data-scroll-fade="" className="min-h-0 flex-1 overflow-y-scroll overscroll-contain">
-      {/* NyxAgent mode starts chats from the NyxBot home and each agent's
-          own "New chat"; the generic button belongs to the earlier engines. */}
+      <div data-scroll-fade="" className="min-h-0 flex-1 overflow-y-scroll overscroll-contain px-2.5">
+      {/* NyxAgent mode: "New chat" starts a thread with NyxBot. */}
       {agents ? (
-        <div className="pt-1" />
+        nyxbotAgent && nyxbotAgent.status !== "destroyed" && nyxbotAgent.can_use !== false ? (
+          <button
+            type="button"
+            onClick={() => agents.onNewThread(nyxbotAgent.id)}
+            className="assistant-ui mb-2.5 flex h-10 w-full items-center gap-2.5 rounded-[12px] border border-quiet-edge bg-quiet px-[9px] text-left type-row-title text-foreground shadow-quiet transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-quiet-hover active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]"
+          >
+            {translateUi("New chat")}
+          </button>
+        ) : <div className="pt-1" />
       ) : (
-        <div className="p-2.5">
+        <div className="pb-2.5">
           {/* No loading state: "New chat" is navigation only — it issues no
               requests. The conversation is allocated lazily by the first send. */}
           <Button
@@ -1232,7 +1297,7 @@ export function AssistantSidebar({
       )}
 
       <GroupLabel>{translateUi("Workspace")}</GroupLabel>
-      <div className="shell-nav-stack px-2">
+      <div className="flex flex-col">
         {agents?.onHome ? (
           <button
             type="button"
@@ -1241,23 +1306,17 @@ export function AssistantSidebar({
               agents.onHome?.();
             }}
             aria-current={agents.homeActive ? "page" : undefined}
-            className={`flex w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left shell-nav-item transition-colors ${
-              agents.homeActive
-                ? "bg-overlay-strong font-medium text-foreground"
-                : "text-muted-foreground hover:bg-overlay hover:text-foreground"
-            }`}
+            className={cn(NAV_ROW, agents.homeActive ? NAV_ROW_ON : NAV_ROW_OFF)}
           >
-            <HomeGlyph
-              className={`h-4 w-4 shrink-0 ${agents.homeActive ? "text-nyx-secondary-400" : "text-text-tertiary"}`}
-            />
+            <HomeGlyph className={NAV_ICON(Boolean(agents.homeActive))} />
             <span className="truncate">{translateUi("Home")}</span>
           </button>
         ) : (
           <Link
             to="/assistant"
-            className="flex items-center gap-3 rounded-lg px-3 py-1.5 shell-nav-item text-muted-foreground hover:bg-overlay hover:text-foreground"
+            className={cn(NAV_ROW, NAV_ROW_OFF)}
           >
-            <HomeGlyph className="h-4 w-4" />{translateUi("Home")}</Link>
+            <HomeGlyph className={NAV_ICON(false)} />{translateUi("Home")}</Link>
         )}
         {(
           [
@@ -1281,36 +1340,18 @@ export function AssistantSidebar({
             to={item.to}
             data-tour={item.view}
             aria-current={activeView === item.view ? "page" : undefined}
-            className={cn(
-              "flex w-full items-center gap-3 rounded-lg px-3 py-1.5 shell-nav-item transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-input-focus",
-              activeView === item.view
-                ? "bg-overlay-strong font-medium text-foreground"
-                : "text-muted-foreground hover:bg-overlay hover:text-foreground",
-            )}
+            className={cn(NAV_ROW, activeView === item.view ? NAV_ROW_ON : NAV_ROW_OFF)}
           >
-            <item.icon
-              className={cn(
-                "h-4 w-4 shrink-0",
-                activeView === item.view
-                  ? "text-nyx-secondary-400"
-                  : "text-text-tertiary",
-              )}
-            />
+            <item.icon className={NAV_ICON(activeView === item.view)} />
             <span className="truncate">{item.label}</span>
           </Link>
         ))}
         <Link
           to="/assistant/plugins"
           aria-current={pluginsActive ? "page" : undefined}
-          className={`flex w-full items-center gap-3 rounded-lg px-3 py-1.5 shell-nav-item transition-colors ${
-            pluginsActive
-              ? "bg-overlay-strong font-medium text-foreground"
-              : "text-muted-foreground hover:bg-overlay hover:text-foreground"
-          }`}
+          className={cn(NAV_ROW, pluginsActive ? NAV_ROW_ON : NAV_ROW_OFF)}
         >
-          <PluginsGlyph
-            className={`h-4 w-4 shrink-0 ${pluginsActive ? "text-nyx-secondary-400" : "text-text-tertiary"}`}
-          />
+          <PluginsGlyph className={NAV_ICON(pluginsActive)} />
           <span className="truncate">{translateUi("Plugins")}</span>
         </Link>
         {workspacePreview ? (
@@ -1328,18 +1369,12 @@ export function AssistantSidebar({
           to="/assistant/approvals"
           data-tour="approvals"
           aria-current={approvalsActive ? "page" : undefined}
-          className={`flex w-full items-center gap-3 rounded-lg px-3 py-1.5 shell-nav-item transition-colors ${
-            approvalsActive
-              ? "bg-overlay-strong font-medium text-foreground"
-              : "text-muted-foreground hover:bg-overlay hover:text-foreground"
-          }`}
+          className={cn(NAV_ROW, approvalsActive ? NAV_ROW_ON : NAV_ROW_OFF)}
         >
-          <ApprovalsGlyph
-            className={`h-4 w-4 shrink-0 ${approvalsActive ? "text-nyx-secondary-400" : "text-text-tertiary"}`}
-          />
+          <ApprovalsGlyph className={NAV_ICON(approvalsActive)} />
           <span className="min-w-0 flex-1 truncate">{translateUi("Approvals")}</span>
           {(counts.data?.pendingApprovals ?? 0) > 0 && (
-            <span className="rounded-md border border-warning/30 bg-warning/10 px-1.5 type-group-label text-warning">
+            <span className="grid h-5 min-w-5 place-items-center rounded-full bg-quiet px-1.5 type-assistant-count text-ask dark:bg-line">
               {counts.data?.pendingApprovals}
             </span>
           )}
@@ -1357,7 +1392,7 @@ export function AssistantSidebar({
           {notice}
         </p>
       ) : null}
-      <nav aria-label={translateUi("Agents and conversations")} className="@container px-2 pb-3">
+      <nav aria-label={translateUi("Agents and conversations")} className="@container pb-3">
         {pinError ? (
           <p role="alert" className="px-2 py-1 type-secondary text-destructive">
             {pinError === "load"
@@ -1367,9 +1402,10 @@ export function AssistantSidebar({
         ) : null}
         {agents ? (
           <>
-            <CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />
             <AgentsSection
-              key={`${user?.id}:${activeView}:${threadPreviewVersion}`}
+              createMenu={<CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />}
+              key={`${user?.id}:${activeView}`}
+              resetVersion={threadPreviewVersion}
               model={agents}
               activeThreadId={activeConversationId}
               renderThread={renderRow}
@@ -1381,16 +1417,14 @@ export function AssistantSidebar({
         {/* The earlier engines' chats; NyxAgent mode lists threads under agents. */}
         {!agents ? (
           <>
-            <div className="-mx-2">
-              <GroupLabel>{translateUi("Chats")}</GroupLabel>
-            </div>
-            <div className="shell-nav-stack">{pinnedConversationsFirst(conversations, pinnedIds).map((thread) => renderRow(thread))}</div>
+            <GroupLabel>{translateUi("Chats")}</GroupLabel>
+            <div className="flex flex-col">{pinnedConversationsFirst(conversations, pinnedIds).map((thread) => renderRow(thread))}</div>
           </>
         ) : null}
       </nav>
       </div>
 
-      <div className="shrink-0 border-t border-border/60 p-2">
+      <div className="mx-2.5 mt-1.5 shrink-0 border-t border-line pt-1.5 pb-0.5">
         <AssistantAccountMenu align="start" side="top">
           <button
             type="button"
@@ -1398,18 +1432,18 @@ export function AssistantSidebar({
             data-keep-drawer-open=""
             data-assistant-account-fallback="menu"
             className={cn(
-              "shell-user-block w-full transition-colors hover:bg-overlay",
-              Boolean(accountPanel.panel) && "bg-overlay-strong font-medium text-foreground",
+              "assistant-ui flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-1 text-left transition-colors hover:bg-overlay focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep",
+              Boolean(accountPanel.panel) && "bg-overlay-strong",
             )}
           >
-            <div className="shell-user-avatar border border-hairline bg-overlay-strong">
-              <User className="h-3.5 w-3.5 text-text-tertiary" />
+            <div aria-hidden="true" className="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] bg-lilac type-avatar-initials-large text-[#17171A]">
+              {accountInitials(user?.display_name, user?.email) || <User className="h-3.5 w-3.5" />}
             </div>
             <div className="shell-user-copy">
-              <p className="truncate shell-user-name">
+              <p className="truncate type-account-name text-foreground">
                 {user?.display_name ?? translateUi("User")}
               </p>
-              <p className="truncate shell-user-email">
+              <p className="truncate type-secondary tracking-[0.01em] text-faint">
                 {user?.email ?? ""}
               </p>
             </div>

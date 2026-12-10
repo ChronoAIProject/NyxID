@@ -455,6 +455,7 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
 
   const send = () => {
     guard();
+    options.beforeSend?.();
     return assistantConnection.observe(() => fetch(buildApiUrl(path), {
       method,
       headers,

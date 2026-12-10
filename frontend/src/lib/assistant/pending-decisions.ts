@@ -6,6 +6,23 @@ import type {
 import type { SharedConsent } from "@/schemas/assistant-sharing";
 import type { z } from "zod";
 import type { authoredSkillPreviewSchema } from "@/schemas/agent-skills";
+import type { ApprovalDecision } from "@/types/assistant";
+
+/** Listing reads preserve DB status; elapsed requests settle locally without a write. */
+export function chatApprovalDecision(request: NyxAgentApproval, now: number): ApprovalDecision | null {
+  switch (request.status) {
+    case "approved": return "approved";
+    case "rejected": return "denied";
+    case "expired": return "expired";
+    case "cancelled": return "cancelled";
+    default: return Date.parse(request.expires_at) <= now ? "expired" : null;
+  }
+}
+
+export function pendingChatApproval(request: NyxAgentApproval, now: number): boolean {
+  return chatApprovalDecision(request, now) === null &&
+    (!request.execution_proposal || request.execution_proposal.state === "pending");
+}
 
 export type AuthoredDecisionPreview = { readonly data?: z.infer<typeof authoredSkillPreviewSchema> };
 
@@ -17,7 +34,7 @@ export type PendingChatDecision =
 export function ownerConfirmationBypassed(row: NyxAgentAcknowledgement, accessMode?: NyxAgentAccessMode): boolean {
   const archive = row.kind === "action" && (row.confirmation?.mandatory === "zoho_lark_archive" ||
     row.tool_name === "nyx__archive_zoho_attachment");
-  return !archive && !row.confirmation?.image_publication && accessMode === "autopilot" && row.decider === "user" &&
+  return !archive && !row.confirmation?.image_publication && !row.machine_context && accessMode === "autopilot" && row.decider === "user" &&
     !["org_connection", "delegation"].includes(row.confirmation?.reason ?? "");
 }
 
@@ -56,8 +73,7 @@ export function pendingChatDecisions({ acknowledgements, approvals, consents, au
     }
   }
   for (const request of approvals) {
-    const expiry = Date.parse(request.expires_at);
-    if ((!request.status || request.status === "pending") && (!Number.isFinite(expiry) || expiry > now) &&
+    if (pendingChatApproval(request, now) &&
       (!request.execution_proposal || (request.execution_proposal.state === "pending" && request.execution_proposal.supported && request.execution_proposal.can_decide))) {
       decisions.push({ id: `approval:${request.id}`, kind: "approval", request });
     }

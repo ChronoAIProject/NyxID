@@ -17,6 +17,8 @@ export const screenModules = {
     require("../features/account/LanguageSettingsScreen"),
   notificationSettings: (): typeof import("../features/account/NotificationSettingsScreen") =>
     require("../features/account/NotificationSettingsScreen"),
+  nyxbotLimits: (): typeof import("../features/account/NyxbotLimitsScreen") =>
+    require("../features/account/NyxbotLimitsScreen"),
   openSourceNotices: (): typeof import("../features/account/OpenSourceNoticesScreen") =>
     require("../features/account/OpenSourceNoticesScreen"),
   privacySettings: (): typeof import("../features/account/PrivacySettingsScreen") =>
@@ -35,6 +37,10 @@ export const screenModules = {
     require("../features/assistant/AssistantDetailsScreen"),
   automations: (): typeof import("../features/automations/AutomationsScreen") =>
     require("../features/automations/AutomationsScreen"),
+  automationPreferences: (): typeof import("../features/automations/AutomationPreferencesScreen") =>
+    require("../features/automations/AutomationPreferencesScreen"),
+  automationWebhookDeliveries: (): typeof import("../features/automations/AutomationWebhookDeliveriesScreen") =>
+    require("../features/automations/AutomationWebhookDeliveriesScreen"),
   usageCredits: (): typeof import("../features/billing/UsageCreditsScreen") =>
     require("../features/billing/UsageCreditsScreen"),
   agentMachines: (): typeof import("../features/machines/AgentMachinesScreen") =>
@@ -57,6 +63,8 @@ export const screenModules = {
     require("../features/plugins/PluginConnectionHistory"),
   pluginSkills: (): typeof import("../features/plugins/PluginSkills") =>
     require("../features/plugins/PluginSkills"),
+  skillDraft: (): typeof import("../features/plugins/SkillDraftPage") =>
+    require("../features/plugins/SkillDraftPage"),
   quickAccessSettings: (): typeof import("../features/quickAccess/QuickAccessSettingsScreen") =>
     require("../features/quickAccess/QuickAccessSettingsScreen"),
   sshTerminal: (): typeof import("../features/ssh/SshTerminalScreen") =>

@@ -60,6 +60,32 @@ const titles = new Set();
 const sitemap = await fs.readFile(path.join(dist, "sitemap.xml"), "utf8");
 const llms = await fs.readFile(path.join(dist, "llms.txt"), "utf8");
 const failures = [];
+const googleFontImport = /@import\s*(?:url\(\s*)?["']?(?:https?:)?\/\/fonts\.googleapis\.com\b/i;
+const expectedFontFamilies = [
+  "Host Grotesk:wght@300..800",
+  "JetBrains Mono:wght@400;500",
+  "Mona Sans:wght@400;500;600;700",
+  "Noto Sans SC:wght@400;500;700",
+];
+function verifyFontLoading(doc, label) {
+  const families = new Set();
+  for (const link of doc.head.querySelectorAll('link[rel="stylesheet"][href]')) {
+    const url = new URL(link.getAttribute("href"), PUBLIC_ORIGIN);
+    if (url.origin !== "https://fonts.googleapis.com") continue;
+    assert.ok(!link.hasAttribute("onload"), `${label}: font loading must not use inline onload`);
+    for (const family of url.searchParams.getAll("family")) families.add(family);
+  }
+  assert.deepEqual([...families].sort(), [...expectedFontFamilies].sort(),
+    `${label}: load the existing fonts through ordinary HTML stylesheets`);
+  for (const style of doc.querySelectorAll("style"))
+    assert.ok(!googleFontImport.test(style.textContent),
+      `${label}: external fonts must not be imported into application CSS`);
+}
+for (const entry of ["index.html", "app.html"]) {
+  const doc = new Window().document;
+  doc.write(await fs.readFile(path.join(dist, entry), "utf8"));
+  verifyFontLoading(doc, entry);
+}
 assert.equal(
   llms.includes("- [Service status]("),
   release.visibility.footerStatus,
@@ -89,6 +115,7 @@ for (const page of release.pages) {
     verifyMarkdownContract(page.path, md);
     const doc = new Window().document;
     doc.write(html);
+    verifyFontLoading(doc, page.path);
     if (page.file.startsWith("__public/")) {
       const styles = [...doc.head.querySelectorAll('link[rel="stylesheet"][href^="/assets/"]')];
       assert.ok(styles.length > 0, `${page.path}: static body must have styles before JavaScript loads`);
@@ -124,9 +151,9 @@ for (const page of release.pages) {
       assert.equal(doc.querySelectorAll("#foot").length, 1);
     }
     if (page.route === "/integrations") {
-      assert.equal(doc.querySelectorAll(".stc-map-tile").length, 13,
-        `${page.path}: static Tools introduction must include the channel and app tiles`);
-      assert.equal(doc.querySelector(".stc-map-tile small")?.textContent,
+      assert.equal(doc.querySelectorAll(".stc-orbit-node").length, 17,
+        `${page.path}: static Tools introduction must include the orbit's chat apps and tools`);
+      assert.equal(doc.querySelector(".stc-orbit-node small")?.textContent,
         page.locale === "zh" ? "即将上线" : "Coming soon");
     }
     assert.equal(doc.querySelectorAll("title").length, 1);
@@ -347,7 +374,10 @@ async function scan(dir) {
   for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) await scan(file);
-    else if (/\.(js|json|map|md|html|xml|txt)$/.test(file)) {
+    else if (file.endsWith(".css")) {
+      if (googleFontImport.test(await fs.readFile(file, "utf8")))
+        failures.push(`${path.relative(dist, file)} imports external Google Fonts into application CSS`);
+    } else if (/\.(js|json|map|md|html|xml|txt)$/.test(file)) {
       const text = await fs.readFile(file, "utf8");
       if (/\.js$/.test(file))
         for (const feature of retainedDisabledFeatureCode(
@@ -380,6 +410,7 @@ const report = {
     "body",
     "locale",
     "head",
+    "font-loading",
     "hreflang",
     "schema",
     "markdown",

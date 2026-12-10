@@ -147,7 +147,7 @@ Each `update` flag writes one account setting:
 
 | Flag | Settings field | Effect |
 |---|---|---|
-| `--approval-mode <mode>` | `global_approval_mode` | Global approval preference: `writes_only` (the default; approval for writes and destructive operations only), `all` or `off`. |
+| `--approval-mode <mode>` | `global_approval_mode` | Global approval preference: `off` (the default), `writes_only` (approval for writes and destructive operations only) or `all`. |
 | `--approval-push <bool>` | `push_enabled` | Account-wide push switch. `false` stops every push to your devices, not only approvals (NyxBot Notifications included). `true` requires a registered device. |
 | `--approval-telegram <bool>` | `telegram_enabled` | Account-wide switch for the NyxID Telegram bot's notices, not only approvals. `true` requires a linked Telegram account. |
 | `--approval-email <bool>` | `approval_required` | Legacy global approval toggle, kept for compatibility: `true` selects **All requests**, `false` selects **Off**. It does not send email; NyxID has no email notification channel. Cannot be combined with `--approval-mode`. |

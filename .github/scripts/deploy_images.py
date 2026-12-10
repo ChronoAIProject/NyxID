@@ -123,7 +123,9 @@ def load_target(name, raw):
 
 
 class NewerCommit(Exception):
-    pass
+    def __init__(self, message, commit=""):
+        super().__init__(message)
+        self.commit = commit
 
 
 def resolve_commit(app, observed):
@@ -148,7 +150,7 @@ def already_current(app, observed, target):
     if ancestor == full:
         return False
     if ancestor == target:
-        raise NewerCommit(f"{app.role} already runs newer commit {observed}")
+        raise NewerCommit(f"{app.role} already runs newer commit {observed}", full)
     raise DeployError(f"{app.role} commit {observed} and candidate {target[:12]} have diverged")
 
 
@@ -219,6 +221,7 @@ class Rollout:
             self.redactions.add(apps.path.rstrip("/"))
         self.redactions |= {quote_plus(value) for value in self.redactions}
         self.applied_digests = {}
+        self.superseded_commit = ""
         self.status = {}
         self.last_error = ""
 
@@ -379,6 +382,7 @@ class Rollout:
                 self.applied_digests = digests
             self.remaining()
         except NewerCommit as error:
+            self.superseded_commit = error.commit
             print(self.redact(f"Skipping further {self.target.name} updates for {sha[:12]}: {error}."))
             return
         except DeployError as error:
@@ -421,11 +425,14 @@ def main():
         rollout = Rollout(target)
         previous = rollout.run(os.getenv("GITHUB_SHA", ""), os.getenv(credentials + "_ID"),
                                os.getenv(credentials + "_SECRET"))
-        if previous is not None and os.getenv("GITHUB_OUTPUT"):
+        if os.getenv("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print("deployed=true", f"previous={previous}", sep="\n", file=output)
-                for role, digest in rollout.applied_digests.items():
-                    print(f"{role}_digest={digest}", file=output)
+                if previous is not None:
+                    print("deployed=true", f"previous={previous}", sep="\n", file=output)
+                    for role, digest in rollout.applied_digests.items():
+                        print(f"{role}_digest={digest}", file=output)
+                elif rollout.superseded_commit:
+                    print("superseded=true", f"superseded_commit={rollout.superseded_commit}", sep="\n", file=output)
     except DeployError as exc:
         sys.exit(f"Deploy failed: {exc}")
 

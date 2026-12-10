@@ -2610,6 +2610,7 @@ mod tests {
     #[test]
     fn error_codes_unique() {
         let codes = vec![
+            AppError::CreditTransferUnsupported("".into()).error_code(),
             AppError::MonitoringUnavailable.error_code(),
             AppError::MonitoringNotConfigured.error_code(),
             AppError::DiagnosticNotReady.error_code(),

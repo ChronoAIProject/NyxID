@@ -798,6 +798,8 @@ pub(crate) const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
     "cache-control",
     "etag",
     "last-modified",
+    "expires",
+    "vary",
     "x-request-id",
     "x-correlation-id",
     "accept-ranges",

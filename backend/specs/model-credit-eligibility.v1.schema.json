@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nyxid:model-credit-eligibility:v1",
+  "title": "Model credit eligibility v1",
+  "$defs": {
+    "credits": {
+      "type": "string",
+      "description": "Exact Credits, positive and at most 1000000, representable in picocredits (10^-12 Credits). Extra trailing fractional zeros and exact decimal exponent notation are accepted."
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "connection_id",
+        "protocol",
+        "model",
+        "maximum_credits"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "connection_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "protocol": {
+          "const": "openai_chat"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+        },
+        "maximum_credits": {
+          "$ref": "#/$defs/credits"
+        },
+        "request_body": {
+          "type": "string",
+          "maxLength": 8192,
+          "description": "Exact UTF-8 Chat Completions JSON body, at most 8192 bytes, with the same model. Omission returns unsupported/request_bound_required. The whole request envelope is limited to 16384 bytes.",
+          "x-maxUtf8Bytes": 8192
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "status",
+        "reason",
+        "observed_at",
+        "maximum_credits",
+        "pricing_revision"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "status": {
+          "enum": [
+            "eligible",
+            "insufficient",
+            "unsupported",
+            "temporarily_unverifiable"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "maximum_credits": {
+          "$ref": "#/$defs/credits"
+        },
+        "pricing_revision": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

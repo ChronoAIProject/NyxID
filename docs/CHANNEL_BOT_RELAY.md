@@ -819,8 +819,11 @@ successful relay reply or connected relay WebSocket does not establish native
 CMA acceptance. The owner may choose **Retry native gateway now** in bot settings
 or agent details, or use NyxBot's `nyxid__retry_channel_gateway`. The human-only
 REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`;
-it preserves owner verification, live org-admin authority, gateway flag,
-idle-turn and release/drain fences, and limits attempts to once per ten minutes.
+it requires a first-party human with write access to the bot, preserves live
+org-admin authority, gateway flag, idle-turn and release/drain fences, and limits
+attempts to once per ten minutes. Owner verification is not required to retry
+Discord native intake (including organization-specialist bindings and bots that
+fell back before pairing), because changing transport grants no sender authority.
 Refusal leaves the relay in place; re-linking agents does not itself retry.
 The retained native source identity is diagnostic, not a transport selection:
 followed-thread answers admitted on the direct relay still use the relay.
@@ -1667,9 +1670,19 @@ canonical, `identity.channel_bot_id` is the stable internal Bot identity, and
 `identity.bot_username` is the current platform username/mailbox address when
 available. Usernames remain complete through 1,024 bytes; oversized values are
 omitted with `bot_username_omitted=true`. Editable labels/names are JSON-escaped
-display data bounded to 80 characters before encoding. Conversation kind, follow
-status, verified sender kind/classification and original-message eligibility are
-separate structured fields. This context grants no authority or ACL changes.
+display data bounded to 80 characters before encoding; control characters are
+removed from `display.sender_name` and whitespace is collapsed. On Discord
+(Gateway messages, interactions, and native gateway intake), sender display
+names prefer `global_name` and fall back to `username`; per-guild `member.nick`
+is not used. Conversation kind, follow
+status, verified sender kind/classification, original-message eligibility, and
+optional `sender.id` are separate structured fields. When available,
+`sender.id` is a stable, keyed, bot-scoped opaque value (`sender_<24 hex>`) so
+two senders sharing a display name or the same last four ID digits stay
+distinguishable without exposing raw platform user IDs. Contexts without
+`sender_id` (legacy rows or when the key is unavailable) omit `sender.id` and
+its guidance sentence; Meta async-watch lineage clears `sender_id` alongside
+display labels. This context grants no authority or ACL changes.
 
 An optional `source_message` contains the original native `platform_message_id`
 and `platform_chat_id`, with `platform_thread_id` when a native thread/topic is
@@ -1890,6 +1903,11 @@ relay Gateway diagnostics. The Channel Bots **Ingestion** column and cards show
 `Gateway connected`, `Gateway <state>`, or `Gateway` when no state is available
 (#2155); `webhook_registered` continues to describe only webhook registration.
 Other platforms retain their webhook registration or polling labels.
+
+Each bot card opens its details through a link named for the destination and bot.
+Delete is a separate sibling button with its own accessible name and confirmation
+dialog. Activating Delete keeps the user on the Channel Bots list.
+
 Each bot's `user_id` identifies its personal or organization owner. `scope=all`
 requires the same admin access as individual organization listings: member-only,
 viewer-only and revoked memberships do not contribute bots. Memberships pointing
@@ -2517,7 +2535,11 @@ under **Bot → Privileged Gateway Intents** in the Discord Developer Portal.
 Verified applications need Discord approval. The bot-token field shows this
 step before submission. NyxID checks the current application with that token
 before saving a bot for the pending chat setup watch. The same link accepts
-a new submission after the owner enables the intent. Interactions-only setup
+a new submission after the owner enables the intent. Regular web and CLI Discord
+bot registrations (`POST /api/v1/channel-bots`) run the same `/applications/@me`
+check; when Message Content Intent is off, registration still succeeds (the bot
+works on interactions or the relay) and returns an additive `setup_warning` with
+Discord Developer Portal instructions. Interactions-only setup
 uses the ordinary bot credential check.
 
 Completion means the bot was saved successfully. Some platforms still need
@@ -2618,7 +2640,7 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 | GET | `/api/v1/admin/channel-bots/{id}/health` | Admin |
 | GET | `/api/v1/admin/channel-bots/webhook-rejections` | Admin; per-platform counters of unauthenticated rejections |
 
-CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action, and `nyxid channel-bot show <id>` appends the same block.
+CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action for managers; Member and Viewer responses print only mode and status. `nyxid channel-bot show <id>` appends the same role-specific block and displays `-` for an omitted credential source.
 
 **Diagnostics.** Only authenticated deliveries write the bot row:
 - `last_inbound_at`/`last_inbound_source` and `last_webhook_at` are stamped after billing admission.
@@ -2629,6 +2651,22 @@ CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended 
 Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) never touch a bot. They are counted per platform in `channel_webhook_rejections`, with at most one write per platform and reason every 30 seconds on each replica.
 
 Verify and Resubscribe finish with a live read-only check: NyxID's callback must be a valid webhook in `GET /2/webhooks`, and every selected event must be subscribed with the bot's tag in `GET /2/activity/subscriptions`. A missing subscription persists `registered: false` with `subscription_missing` or `webhook_missing`. Missing platform webhook credentials on Resubscribe persist `webhook_unconfigured`.
+
+<a id="read-projections"></a>
+
+**Read projections.** Owner, organization Admin and both platform-admin Health
+routes (`GET /api/v1/admin/channel-bots` and
+`GET /api/v1/admin/channel-bots/{id}/health`) include the full management
+diagnostics and recovery advice. Diagnostic visibility is independent of
+`can_write`: platform admins retain the evidence with `can_write: false` because
+they cannot perform owner recovery actions. Member and Viewer user Health responses
+contain only `id`, `platform`, `label`, `platform_bot_username`, `user_id`, `mode`,
+`status`, `webhook_registered` and `can_write: false`. Stored errors, polling
+counters/timestamps, diagnostics, NyxBot setup/restore evidence and recovery advice
+are omitted. The web read-only detail shows the shared bot status; diagnostic and
+recovery cards require management rights. See [bot detail and list projections](chat/09-nyxbot-orchestrator.md#guest-settings-and-binding-recovery).
+The explicit `?org_id=` bot list reuses its resolved owner access to choose the
+projection; only a mixed-owner `?scope=all` page needs batch owner resolution.
 
 **Failure codes and actions.** One recommendation function (`services/channel_bot_health.rs`) serves Health, the `channel_bot_failed` audit and the owner notice:
 
@@ -2993,14 +3031,23 @@ CMA parked after 4014.
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
 when `channel:discord-gateway` is off, direct bots report `interactions_only`
-with no intake error. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
+with no intake error unless an active direct channel carries
+`gateway_native_activation: discord_message_content_required`, in which case
+intake reports `state: message_content_required`,
+`code: discord_message_content_required`, `block_reason: message_content_required`,
+and a `verify` recommendation with Developer Portal instructions. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
 (`readiness_unavailable`). Loading uses at most seven batched reads independent
 of bot count: channels, releases and leases; two flag-resolution reads; and two
 fleet-readiness reads. Native-only lists skip relay flag/readiness reads.
 
 Adopting a native Discord binding sets the stored delivery status to
 `unconfirmed` and the error to `discord_native_intake_unconfirmed`, replacing
-any previous delivery error. After adoption, the delivery sweep writes this
+any previous delivery error, and clears any stored `discord_gateway_*`
+`diagnostics.failure_reason` in the same transaction. Health reads also ignore
+relay `discord_gateway_*` failure reasons whenever `discord_intake.receiving_side`
+is `native_gateway`, so stale relay diagnostics from earlier sessions or older
+replicas cannot hide native connection failures or mark a healthy native bot as
+needing attention. After adoption, the delivery sweep writes this
 diagnostic only when the stored delivery error is null, absent or intake-only.
 It preserves any unrelated delivery failure recorded after adoption.
 
@@ -3026,6 +3073,20 @@ folds it into the existing bot fence write.
 - `discord_native_intake_unconfirmed`: native intake owns the bot, but NyxID has
   no authenticated event for this hand-over. Check CMA intake; `selected` alone
   cannot make the bot healthy.
+- `discord_native_intake_blocked`: native intake owns the bot, and the stored
+  CMA `gateway_native_activation` state indicates CMA did not start the bot
+  (`capacity_exceeded`, `not_selected`, `admissions_paused`, `disabled`,
+  `routing_required`, or `provider_unavailable`) with no newer authenticated
+  native inbound. `state` is `not_started`, `block_reason` names the CMA state,
+  and Health returns a `contact_admin` recommendation explaining it. Like
+  `discord_native_connection_down`, the delivery sweep does not write this code
+  into stored `delivery_error`.
+- `discord_message_content_required`: native Discord selection was refused
+  because Message Content Intent is off. While no live relay connection is
+  confirmed (including when `channel:discord-gateway` is off), Health reports
+  `Needs attention` with Developer Portal and retry guidance, channel listings
+  preserve the specific `gateway_fallback_reason`, and the delivery sweep does
+  not write this code into stored `delivery_error`.
 - `discord_native_connection_down`: the existing native delivery sweep's
   bounded `GET /channels/{ref}` uses connection reports from a serving instance
   reporting an acquired lease. Released, lost, contended and unknown leases
@@ -3052,8 +3113,10 @@ folds it into the existing bot fence write.
 Channel listings expose `discord_intake` independently of delivery status. A
 stored delivery failure unrelated to intake takes precedence in the delivery
 fields over every native intake code. Otherwise, native intake advice sets the
-delivery status to `failing` for a down connection or `unconfirmed` for a
-binding awaiting its first authenticated event.
+delivery status to `failing` for a down connection, blocked native activation, or
+Message Content refusal, or `unconfirmed` for a binding awaiting its first
+authenticated event. Direct fallback listings preserve the specific
+`gateway_fallback_reason` for `discord_message_content_required`.
 
 The existing 30-second release sweep repairs up to ten stale direct setup rows
 per pass, rotating by its last repair check. It cleans only failed attempt keys

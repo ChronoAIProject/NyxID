@@ -108,6 +108,8 @@ values. They configure the public landing's app and API destinations together;
 both unset hides that section. See [catalog listing and launch](SKILL_TEMPLATES.md#listing-and-launch-fence)
 for origin validation, anonymous fetch bounds, CORS and cache behavior. Add the
 public site's exact origin to the backend's existing `CORS_ALLOWED_ORIGINS`.
+The dev image workflow supplies both build arguments as `https://staging.nyxid.ai`
+for the frontend image; staging serves the app and public catalog API on that origin.
 
 ## Request-bound resource reads
 
@@ -137,59 +139,16 @@ feature flag does not protect admitted work from a process replacement.
 503 after drain begins. Use it for traffic readiness. `GET /health` retains its
 existing liveness response, including 200 throughout the drain.
 
-## Remote Machine backend Kubernetes authentication
+## Private worker metrics
 
 | Variable | Default | Description |
-|---|---|---|
-| `NYXID_REMOTE_MACHINE_KUBE_AUTH_MODE` | `token_file` only when unset | Exact `token_file` or `google_metadata`. Blank/unknown/padded values fail; no cross-mode fallback. |
-| `NYXID_REMOTE_MACHINE_KUBE_API` | *(none)* | Actual target Kubernetes/GKE HTTPS API; required in both modes. Credentials, query and fragment in the URL are rejected. |
-| `NYXID_REMOTE_MACHINE_KUBE_TOKEN_FILE` | *(none)* | Required absolute path in `token_file` only. Protected regular file, at most 64 KiB, re-read per request to support rotation. Ignored in `google_metadata`. |
-| `NYXID_REMOTE_MACHINE_KUBE_CA_FILE` | System trust | Optional PEM CA for the target API, both modes; invalid/unreadable CA fails configuration. TLS and hostname verification stay enabled. |
+| --- | --- | --- |
+| `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
-`google_metadata` is explicitly for the trusted backend Google identity. It uses
-the fixed Google metadata token endpoint and `Metadata-Flavor: Google`, directly
-without proxy/redirect, caches by positive `expires_in` and refreshes early under
-a shared single-flight cache. Limits: 1-second connect, 3-second request,
-5-second acquisition including wait, 64 KiB response, 16 KiB token, integer
-TTL 1–86400 seconds, refresh `min(60 seconds, TTL/10)` before conservative expiry,
-one-second failed-refresh cooldown. Failures reject and permit later retries;
-there is no expired/stale credential or unauthenticated fallback. There is no
-production metadata URL environment override. KMS ADC settings above are
-unrelated. KubeletCollector retains its independent credentials.
-
-Readiness checks the selected configuration, then existing async API probes
-exercise actual credentials/authorization; metadata mode never requires a token
-file. Managed bootstrap still uses a Pod-bound Kubernetes token with audience
-`nyxid-remote-machine-v1`. Tokens remain backend-only; untrusted metadata/network
-restrictions are not relaxed. The backend's Google service account is distinct from the
-Kubernetes `nyxid-machine-manager` ServiceAccount. Verify the Google principal,
-its target permissions, API connectivity and CA in the deployment environment. See
-[Remote Machine deployment](../deploy/remote-machine/README.md) for the distinction,
-local-fixture limits and pending environment acceptance. No IAM/RBAC changes
-are supplied or authorized by this configuration support.
-
-### Remote Machine runtime, funding and bootstrap verification
-
-Missing or invalid required values do not stop the server; they keep managed
-Machine admission closed and appear as platform readiness blockers. The
-signed-ticket verification settings below are not part of that readiness report:
-an invalid or incomplete key makes bootstrap verification unavailable (an error is
-logged) without appearing as a readiness blocker.
-
-| Variable | Requirement | Default | Description |
-|---|---|---|---|
-| `NYXID_REMOTE_MACHINE_IMAGE_DIGEST` | Required | *(none)* | Runtime image pinned by digest, `<image>@sha256:<64 hex>`. Absent or invalid values report `runtime_image_reference_missing_or_invalid`. |
-| `NYXID_REMOTE_MACHINE_BOOTSTRAP_BASE_URL` | Defaulted | `BASE_URL` | HTTPS origin that managed Machines use to bootstrap; credentials, query and fragment are rejected (`bootstrap_origin_invalid`). |
-| `NYXID_REMOTE_MACHINE_FUNDING_WINDOW_SECONDS` | Defaulted | `120` | Funded runtime window length, clamped to 60–300 seconds; unparseable values use the default. |
-| `NYXID_REMOTE_MACHINE_FUNDING_RENEWAL_MARGIN_SECONDS` | Defaulted | `45` | Renewal margin before a window ends, clamped to 20 seconds through half the window; unparseable values use the default. |
-| `NYXID_REMOTE_MACHINE_STORAGE_CLASS` | Optional | Cluster default | Unset or blank omits the PVC `storageClassName`; a configured name must be a valid, existing StorageClass. |
-| `NYXID_REMOTE_MACHINE_RUNTIME_CLASS` | Optional | Node default | Unset or blank omits `runtimeClassName`. |
-| `NYXID_REMOTE_MACHINE_PROVIDER_PUBLIC_KEY_FILE`, `NYXID_REMOTE_MACHINE_PROVIDER_ISSUER` | Mode-specific | *(none)* | Signed workload-ticket verification, used only when `NYXID_REMOTE_MACHINE_KUBE_API` is unset. Set both or neither; one alone or an invalid key keeps admission closed. When `NYXID_REMOTE_MACHINE_KUBE_API` is set, bootstrap uses Kubernetes TokenReview and ignores both. |
-| `NYXID_REMOTE_MACHINE_CONTROLLER_NAMESPACE`, `NYXID_REMOTE_MACHINE_CONTROLLER_DEPLOYMENT`, `NYXID_REMOTE_MACHINE_CONTROLLER_IMAGE_DIGEST`, `NYXID_REMOTE_MACHINE_CONTROLLER_CONTAINER` | Optional | *(none)* | Sandbox controller health on the admin platform view only; the first three are needed together (`sha256:<64 lowercase hex>` digest), the container is optional. Not a lifecycle prerequisite. |
-| `NYXID_REMOTE_MACHINE_KUBELET_ENDPOINTS`, `NYXID_REMOTE_MACHINE_KUBELET_CA_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_TOKEN_FILE`, `NYXID_REMOTE_MACHINE_KUBELET_AUDIENCE` | Optional | *(none)* | Direct kubelet Pod-storage collector. Unset or blank endpoints disable it; once endpoints (a JSON map of node name to HTTPS origin) are set, the other three are required. |
-
-See [Remote Machine deployment](../deploy/remote-machine/README.md) for the
-matching approved-runtime ConfigMap values.
+Scrapes read only process-local worker observations and never affect business
+readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
+for the six metric families, restart/drain semantics, Pod discovery and rollout
+acceptance and the deployment and monitoring owners’ verification responsibilities.
 
 ## Cluster coordination
 
@@ -203,7 +162,6 @@ listener through a public Service, ingress, or load balancer.
 | `INSTANCE_NAME` | `POD_NAME`, `HOSTNAME`, or `nyxid-backend` | Process label; any value is supported, including shared names or generated Deployment pod names. Generation IDs separately fence ownership and leases. No readiness naming convention is required. |
 | `SECURITY_ROLLOUT_REPLICAS` | *(empty)* | Optional comma-separated diagnostic roster, still parsed/published for old binaries. Absent, missing, duplicate or differing names never refuse this binary. A matching roster with drained=true makes first recording immediate; otherwise support settles for 90 seconds. No configuration is required. See [security readiness](SECURITY_ROLLOUT_READINESS.md). |
 | `SECURITY_ROLLOUT_DRAINED` | `false` | Optional legacy diagnostic assertion, still published for old binaries. False/absent is advisory here and does not block serving, flag enables, publication or automatic activation. True plus a clean roster enables immediate recording. This does not change independent data-migration drain requirements. |
-| `METRICS_BIND_ADDR` | *(unset, disabled)* | IP socket address for the separate, unauthenticated worker metrics listener. Use `127.0.0.1:9091` for local inspection or a collector-reachable pod interface protected by NetworkPolicy. Invalid values (including empty) and bind failures log an error and leave metrics offline. See [per-pod scraping](DEPLOYMENT.md#private-worker-metrics). |
 | `INTERNAL_BIND_ADDR` | `127.0.0.1:3002` | Bind address for the private authenticated listener. Multi-replica deployments must bind it to a peer-reachable interface, such as `0.0.0.0:3002` inside a pod network. |
 | `INTERNAL_ADVERTISE_URL` | `POD_IP`, detected local IP, `HOSTNAME`, then `127.0.0.1` | Peer-reachable base URL stored in ownership records. NyxID detects a local routable IP when `POD_IP` is unset and `INTERNAL_BIND_ADDR` is non-loopback. Every generated URL uses the port from `INTERNAL_BIND_ADDR`. Set this variable to override detection with an internal pod IP or private DNS URL. Never set the public ingress URL. |
 | `INTERNAL_DISPATCH_HMAC_KEY` | legacy derivation from `ENCRYPTION_KEY`, then JWT PEM | Optional 32-byte hex override (64 hex characters) used during legacy HMAC preparation. A configured `HMAC_KEYSET_PATH` is authoritative after adoption. All replicas must retain the same final domain key; changing an override against a durable pin fails startup. |
@@ -296,6 +254,14 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 | `LAGO_PLAN_CODE` | `starter` | Lago plan code used by owner wallet provisioning/backfill when creating the owner's subscription. |
 | `LAGO_PAYMENT_PROVIDER_CODE` | *(empty)* | Links newly provisioned customers to a payment provider for Lago-managed checkout. Leave unset when provisioning a Stripe purchase wallet. Legacy checkout requires a linked provider. |
 | `BILLING_STRIPE_PURCHASES` | *(empty)* | Untaxed prepayment settings as JSON: `mode`, `account_id`, `portal_configuration_id`, `offer_version`, `unit_amount_minor`, `maximum_subtotal_minor`. Unknown keys (including purchase-tax settings) are invalid. Enrollment is per wallet. See [Stripe-owned credit purchases](BILLING_OPERATIONS.md#stripe-owned-credit-purchases). |
+| `BILLING_STRIPE_CHECKOUT_BUYER_DETAILS` | `false` | Optional Flow B company/UEN and tax-ID collection on newly created orders. Stored per-order parameter versions govern recovery. Upgrade every replica before enabling and obtain separately authorized live Stripe Sandbox form/receipt evidence. See [buyer details in Checkout](BILLING_OPERATIONS.md#optional-buyer-details-in-checkout). |
+| `BILLING_AUTO_SG_GST_TAX_ASSIGNMENT` | `false` | Enables prospective Singapore usage-tax readiness and conditional customer assignment. Unresolved country policy blocks new wallet-funded usage and quotes; benefit-only funding and admitted settlement retain their contracts. See [country readiness](BILLING_OPERATIONS.md#prospective-singapore-country-tax-readiness). |
+| `BILLING_AUTO_SG_GST_TAX_CODE` | *(empty)* | Explicit existing Lago tax code authorized for conditional assignment. Independent of invoice-presentation `BILLING_SG_GST_TAX_CODES`. |
+| `BILLING_AUTO_SG_GST_EXPECTED_RATE_PERCENT` | *(empty)* | Positive exact decimal percentage, at most 12 fractional digits; must match the live tax definition and conditional provider guard. |
+| `BILLING_AUTO_SG_GST_SELLER_ENTITY_CODES` | *(empty)* | Comma-separated allowlist of Singapore GST seller billing-entity codes. Missing/invalid policy remains unresolved with zero assignment. |
+| `LAGO_CUSTOMER_TAX_ASSIGNMENT_API_KEY` | *(empty)* | Dedicated Lago bearer credential for the conditional extension, redacted from configuration debug output. |
+| `LAGO_CUSTOMER_TAX_ASSIGNMENT_SECRET` | *(empty)* | At least 32-byte secret for `X-NyxID-Customer-Tax-Assignment-Key`, separate from the Lago bearer credential; redacted from configuration debug output. |
+| `NYXID_BILLING_STRIPE_TEST_ENDPOINT` | *(unset)* | Isolated synthetic-provider testing only: debug builds with `ENVIRONMENT=development` accept an explicit `http://127.0.0.1:<nonzero-port>/v1/` URL without userinfo, query or fragment. Other supplied values and all release/production overrides are rejected. Unset uses the pinned public Stripe API. |
 | `BILLING_STRIPE_PURCHASE_KEY` | *(empty)* | Stripe API credential for the configured account and mode. |
 | `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` | *(empty)* | Endpoint signing secret for `/api/v1/webhooks/stripe-billing`. |
 | `BILLING_STRIPE_PURCHASE_PREVIOUS_WEBHOOK_SECRET` | *(empty)* | Retiring signing secret during a Stripe webhook secret rotation. |
@@ -652,9 +618,7 @@ Requires all four values. Create a Services ID and key at the [Apple Developer p
 
 The approval system works without Telegram -- users can always approve/reject via the web UI. Telegram delivery requires `TELEGRAM_BOT_TOKEN`.
 
-A missing global preference defaults to **Writes only**: read operations can proceed; write and destructive operations require approval. Explicit stored true selects **All requests**, false selects **Off**. Lazy settings/channel and tool-approval creation leave the preference absent. Existing stored booleans keep their meaning, including unmarked true rows from the unreleased W9.3 build. Users can deliberately reset to Writes only through settings. This default has no environment toggle, and notification availability never suspends required approval.
-
-Drain and upgrade **every** backend replica and participating worker before accepting traffic under the new-user writes-only guarantee. Main-era replicas allow writes when the preference is missing; earlier W9.3 replicas gate reads and lazily persist true. Mixed versions therefore do not implement the guarantee. Publish the three-choice clients after backend cutover, and drain affected traffic before rollback. See [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery).
+A missing global preference means approval is **Off**; owners choose **Writes only** or **All requests** in settings. This default has no environment toggle, and notification availability never suspends required approval. Storage, migration and rolling-upgrade behavior are described in [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery).
 
 **Telegram delivery modes:** When `TELEGRAM_WEBHOOK_URL` (and `TELEGRAM_WEBHOOK_SECRET`) are set, the backend registers a webhook with Telegram at startup. When only `TELEGRAM_BOT_TOKEN` is set (no webhook URL), the backend automatically falls back to `getUpdates` long polling -- ideal for local development without ngrok or tunnels.
 
@@ -749,17 +713,17 @@ approval page; the backend returns 404 for a same-origin target to avoid a loop.
 HTTP local development retains the ordinary web verification QR without a tap target. See the
 [mobile app-link runbook](../mobile/docs/APP_LINKS.md) for rollout and device checks.
 
-## SMTP (Reserved; currently unused)
+## SMTP (Registration verification)
 
 | Variable | Description |
 |----------|-------------|
 | `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
+| `SMTP_PORT` | SMTP server port, defaults to `587`. Port `465` uses implicit TLS. Other ports require STARTTLS, except port `1025` in development for Mailpit. |
 | `SMTP_USERNAME` | SMTP authentication username |
 | `SMTP_PASSWORD` | SMTP authentication password |
 | `SMTP_FROM_ADDRESS` | Sender address for outbound email |
 
-These variables are reserved for a future mail transport. The current NyxID server does not send email, so setting them has no effect on account verification or password-reset delivery. For development, Mailpit is provided via Docker Compose (SMTP on `localhost:1025`, web UI at `http://localhost:8025`).
+Set `SMTP_HOST` and `SMTP_FROM_ADDRESS` to enable password signup verification mail when `AUTO_VERIFY_EMAIL=false`. Set both credential variables if the relay requires authentication. The development Mailpit listener on port `1025` uses plaintext SMTP without credentials. Mailpit's Docker Compose inbox is at `http://localhost:8025`. Set `FRONTEND_URL` to the Studio origin reachable from the recipient's browser. Verification delivery is best effort and delivery failures are logged without the recipient or token. Password-reset delivery is an operator integration.
 
 ## Credential Nodes (Optional)
 
@@ -850,6 +814,7 @@ the code again.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMAIL_AUTH_ENABLED` | `false` | Show the email/password auth UI on `/login` and `/register` and accept `POST /api/v1/auth/register`. Defaults to **false**. Existing accounts, including prepared reviewer accounts, can use `/login?enable_email=true` to display the existing email/password login form without enabling email registration. This query parameter only controls form visibility; normal password, MFA and session checks apply. The self-host quickstart in `README.md` writes this to `true` automatically. The login API is never gated. Accepts: `true`/`1`/`yes`/`on` → enabled; anything else → disabled. |
+| `AUTO_VERIFY_EMAIL` | `false` | Development convenience for new email/password registrations. Mark password signups verified at creation and skip generating a verification token and sending registration verification mail. |
 
 ## Channel Bot Relay
 
@@ -857,6 +822,8 @@ Channel relay is a first-class metadata-only gateway under ADR-013. See [CHANNEL
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_PER_SECOND` | `10` | Rate limit per resolved outbound message for edits |
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_BURST` | `20` | Burst capacity for edits per outbound message |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_PER_SECOND` | `1` | Shared per-conversation proactive send rate, checked before authentication; deliberately lower than replies because unsolicited messages are a spam surface |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_BURST` | `5` | Burst capacity for proactive sends, including retries/idempotent replays |
 | `CHANNEL_MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum bytes per inbound download or outbound attachment; enforced while reading. Only `/channel-relay/send`, `/reply` and `/thread-reply` accept JSON up to `ceil(cap / 3) * 4 + 65536` bytes for base64; `/reply` and `/thread-reply` accept at least 2 MiB. |
@@ -959,8 +926,7 @@ remediation work.
 
 `CONTEXTUAL_RECORD_WRITES` defaults to `false`. Converted encrypted-field writers preserve the exact legacy encrypted format
 and omit contextual version markers during reader staging. Node registration,
-rotation, transfer and managed activation use that compatibility path. Sensitive
-header edits require writer cutover and never fall back to new plaintext storage.
+rotation, transfer and managed activation use that compatibility path. All configured default-header writes require writer cutover and never fall back to new plaintext storage. Static startup catalog seeds keep their compatible plaintext form while contextual writes are off and use record-bound encrypted storage when they are on.
 Existing legacy readers remain available through `ALLOW_LEGACY_RECORD_READS=true`.
 
 Startup validates both settings together. The supported modes are:

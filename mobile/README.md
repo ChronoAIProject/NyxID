@@ -2,6 +2,22 @@
 
 The native workspace for the [NyxID](../) auth/SSO platform, built around persisted assistant conversations, service connections, agents, and approvals. It uses the existing NyxID backend and retains the mobile QR login, push notification, and secure session flows.
 
+### Studio and developer management
+
+**Settings → Open Studio** opens the configured NyxID website at `/dashboard`. The website uses its own signed-in session. Sign in there with the same account to manage the resources you use on mobile.
+
+| Task | Where to continue in Studio | Access |
+| --- | --- | --- |
+| Manage Agent Keys | **AI Services → Agent Keys** (`/keys?tab=nyxid`). Mobile also supports creating and selecting an eligible key during its device or terminal sign-in flow. | Studio shows the keys the current account can access and enforces owner permissions for changes. |
+| Manage Service Pools | **AI Services → Service Pools** (`/keys?tab=pools`). | Web selects the personal or organization scope and enforces pool permissions. |
+| Browse or manage Tools | **Tools** (`/tools`). Authorized managers can open **Admin → Tools** (`/admin/tools`). | The directory follows tool visibility. Management requires platform admin or the Tools Manager capability and the applicable tool permissions. |
+| Manage credential nodes | **Nodes** (`/nodes`), then select the node. | Node visibility follows the signed-in account and its organization access. Credential changes require management authority over that node. Mobile **Machines** handles machine workflows. |
+| Manage personal OAuth apps | **Developer Apps** (`/developer/apps`). | The personal page manages the current account's apps. |
+| Manage organization OAuth apps or service accounts | From mobile, open **Settings → Account & security → Organizations**, choose the organization, then select **Developer Apps** or **Service Accounts**. The corresponding Web routes are `/orgs/<id>?tab=developer-apps` and `/orgs/<id>?tab=service-accounts`. | Active owner or admin for that organization. The mobile app reloads membership before opening either page. Web independently checks its current session and enforces object-level restrictions. |
+| Open platform administration | Follow the **Admin** entries visible in Studio. | Platform operator provides read access and platform admin provides write access. Individual capabilities can grant scoped access such as Usage, Feature Flags or Tools. |
+
+On return from Studio, mobile invalidates its organization and machine inventory caches for the active account. On return from an organization developer page, mobile reloads membership and refreshes cached workspace permissions. The resulting role controls which organization actions are visible. The original access and change results are available in the Web page.
+
 The first Web-to-RN increment and remaining migration work are documented in [RN Web parity scope](docs/RN_WEB_PARITY.md).
 
 [Native integration](docs/NATIVE_INTEGRATION.md) documents OAuth recovery, push, link associations, the certificate-mode SSH terminal, external owners and physical-device verification.
@@ -31,7 +47,7 @@ The first Web-to-RN increment and remaining migration work are documented in [RN
 | --- | --- |
 | Framework | Expo SDK 55 + React Native 0.83 |
 | Language | TypeScript (strict, `noUncheckedIndexedAccess`) |
-| State | TanStack Query + React Context |
+| State | TanStack Query, React Context, and Zustand for assistant drafts |
 | Storage | `expo-secure-store` (tokens), AsyncStorage (preferences) |
 | Push | `expo-notifications` (APNs on iOS, FCM on Android) |
 | Telemetry | PostHog (opt-in, configurable per profile) |
@@ -437,10 +453,28 @@ All under `/api/v1` on the configured `*_API_BASE_URL`. The workspace API famili
 - Universal Links: when `*_UNIVERSAL_LINK_HOST` is set, that host is added to iOS `associatedDomains` and Android's intent filter. The configured host list and shared `shared/native-app-links.json` paths include device login. Android HTTPS filters remain profile-local opt-in through `*_ANDROID_HTTPS_APP_LINKS=true` after every selected host serves Asset Links. See [App links](docs/APP_LINKS.md) for the built-in login-link flow and server setup.
 - React Navigation accepts the configured app scheme and every embedded API/frontend origin plus the link host; the universal-link settings are the same for both domain sets (see [Domain migration](docs/DOMAIN_MIGRATION.md)).
 
+The `expo-notifications@55.0.17` Swift backport serializes delegate-registry
+mutation, invokes delegates outside the lock, preserves each unhandled response
+for replay, and completes each notification response once. After a frozen install,
+run its regression suite from `mobile/` on macOS with Swift Command Line Tools:
+
+```sh
+node --test scripts/notification-manager.test.js
+```
+
+The runner compiles the installed `NotificationCenterManager.swift` unchanged
+under Thread Sanitizer, substituting only the Expo/UIKit result type and
+UserNotifications framework types. It checks selective pending-response replay,
+reentrant and concurrent registration/removal, and response completion, including
+200 concurrent dispatch cycles. The macOS iOS dependency CI job runs this suite;
+the ordinary test command skips it on non-macOS hosts. It needs no Xcode app,
+simulator, signing or notification service. Real APNs delivery and iOS application
+lifecycle integration remain separate device checks.
+
 ## Session
 
 - Access + refresh tokens persist in `SecureStore` (iOS Keychain / Android EncryptedSharedPreferences).
-- Cold start restores the session and routes to `Assistant` if valid, `Auth` otherwise.
+- Cold start reads the saved session before choosing `Assistant` or `Auth`. If secure storage is temporarily unavailable, the app retries in the foreground. After six seconds the user can keep waiting or open sign-in manually.
 - 401 after refresh failure triggers a full sign-out (state + storage + push deregistration).
 
 ## Key source files

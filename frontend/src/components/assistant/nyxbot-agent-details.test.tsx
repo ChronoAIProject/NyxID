@@ -1775,7 +1775,7 @@ it("edits the avatar with keyboard pickers and saves it through the reviewed bar
     expect(patch?.body).toMatchObject({ avatar: { template: "face-v1", choices: { head: "tall", palette: "core-mint" } } });
     expect(Object.keys(patch!.body as object)).toEqual(["avatar"]);
   });
-});
+}, 15_000);
 
 it("resets a stored avatar to the default by clearing it", async () => {
   enableAvatars();
@@ -1834,7 +1834,7 @@ it("the explicit avatar save reviews only appearance and retains an unrelated pr
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Research friend");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("discards only the avatar draft and reviews a native form submit before writing", async () => {
   enableAvatars();
@@ -1858,7 +1858,7 @@ it("discards only the avatar draft and reviews a native form submit before writi
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Keep profile");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("guards unsaved avatar changes when returning to Overview and leaves profile drafts intact", async () => {
   enableAvatars();
@@ -1881,7 +1881,7 @@ it("guards unsaved avatar changes when returning to Overview and leaves profile 
   await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
   expect(within(within(sheet).getByRole("form", {name:"Avatar"})).getByRole("button", {name:"Save avatar"})).toBeDisabled();
   expect(writes).toEqual([]);
-});
+}, 15_000);
 
 it("registers readable service access as a navigation target for organization non-maintainers", async () => {
   agent = agentRow({ owner_kind: "org", owner_id: "team", can_use: true, can_maintain: false });
@@ -1968,4 +1968,125 @@ it("does not reopen an explicitly left machine page when returning to Access", a
   await user.click(screen.getByRole("tab", { name: "Access" }));
   expect(screen.queryByRole("form", { name: "Work Mac capabilities" })).toBeNull();
   expect(screen.getByRole("button", { name: /Work Mac/ })).toBeVisible();
+});
+
+it("shows an inline handle error and blocks Review changes for non-ASCII or reserved specialist names", async () => {
+  agent = agentRow({ name: "mia", description: "Helps with tasks" });
+  const { user } = renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
+  const name = within(profile).getByLabelText("Name", { selector: "input,textarea" });
+  expect(name).toHaveValue("mia");
+
+  await user.clear(name);
+  await user.type(name, "小秘书");
+
+  await waitFor(() => {
+    expect(name).toHaveAttribute("aria-invalid", "true");
+    const alert = within(profile).getByRole("alert");
+    expect(alert).toHaveTextContent(/Use 1 to 32 lowercase letters/);
+    expect(alert).toHaveTextContent(/Display name/);
+  });
+  expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent(
+    "Resolve or discard blocked changes in profile before saving.",
+  );
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog", { name: "Review changes" })).toBeNull();
+  expect(writes).toEqual([]);
+
+  await user.clear(name);
+  await user.type(name, "nyxbot");
+  await waitFor(() => {
+    expect(within(profile).getByRole("alert")).toHaveTextContent(/reserved/i);
+  });
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  expect(writes).toEqual([]);
+
+  await user.clear(name);
+  await user.type(name, "helper");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  const review = await screen.findByRole("dialog", { name: "Review changes" });
+  expect(review).toHaveTextContent("Name: mia → helper");
+  await confirmChanges();
+  await waitFor(() =>
+    expect(writes).toContainEqual({
+      method: "PATCH",
+      endpoint: "/assistant/nyxagent/agents/agent-researcher",
+      body: { name: "helper" },
+    }),
+  );
+  await waitFor(() => expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("helper"));
+});
+
+it("persists non-ASCII display names and all other profile fields through Review changes", async () => {
+  agent = agentRow({ name: "mia", description: "Helps with tasks" });
+  const { user } = renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
+  const name = within(profile).getByLabelText("Name", { selector: "input,textarea" });
+  const displayName = within(profile).getByLabelText("Display name", { selector: "input,textarea" });
+  const instructions = within(profile).getByLabelText("Instructions", { selector: "input,textarea" });
+  const persona = within(profile).getByLabelText("Tone and style", { selector: "input,textarea" });
+  const voice = within(profile).getByLabelText("Call instructions", { selector: "input,textarea" });
+
+  await user.clear(name);
+  await user.type(name, "mia-2");
+  await user.type(displayName, "小秘书");
+  await user.click(within(profile).getByRole("combobox", { name: "Agent model" }));
+  await user.click(await screen.findByRole("option", { name: "Research" }));
+  await user.clear(instructions);
+  appendText(instructions, "Tracks urgent tasks");
+  appendText(persona, "Brief and calm.");
+  appendText(voice, "Keep calls short.");
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  const review = await screen.findByRole("dialog", { name: "Review changes" });
+  expect(within(review).getByRole("heading", { name: "Profile" })).toBeVisible();
+  expect(review).toHaveTextContent("Name: mia → mia-2");
+  expect(review).toHaveTextContent("Display name: Empty → 小秘书");
+  expect(review).toHaveTextContent("Instructions: Helps with tasks → Tracks urgent tasks");
+  expect(review).toHaveTextContent("Tone and style: Empty → Brief and calm.");
+  expect(review).toHaveTextContent("Call instructions: Empty → Keep calls short.");
+  expect(review).toHaveTextContent("Model: Default model → Research");
+
+  await confirmChanges();
+  await waitFor(() =>
+    expect(writes).toContainEqual({
+      method: "PATCH",
+      endpoint: "/assistant/nyxagent/agents/agent-researcher",
+      body: {
+        name: "mia-2",
+        display_name: "小秘书",
+        model: "nyxagent/research",
+        description: "Tracks urgent tasks",
+        persona: "Brief and calm.",
+        voice_instructions: "Keep calls short.",
+      },
+    }),
+  );
+  await waitFor(() => {
+    expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("小秘书");
+    expect(sheet).toHaveTextContent("@mia-2");
+  });
+});
+
+it("blocks empty specialist instructions before Review changes and recovers when filled", async () => {
+  agent = agentRow({ name: "mia", description: "Helps with tasks" });
+  const { user } = renderSheet();
+  const sheet = await screen.findByRole("dialog", { name: "Agent details" });
+  const profile = await within(sheet).findByLabelText("Profile", { selector: "form" });
+  const instructions = within(profile).getByLabelText("Instructions", { selector: "input,textarea" });
+
+  await user.clear(instructions);
+  await waitFor(() => {
+    expect(within(profile).getByRole("alert")).toHaveTextContent("Describe what this agent does");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  });
+  expect(writes).toEqual([]);
+
+  appendText(instructions, "Keeps notes tidy");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled());
 });

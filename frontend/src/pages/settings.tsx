@@ -1,6 +1,7 @@
 import { SegmentedControl, SegmentedControlList, SegmentedControlTrigger } from "@/components/ui/segmented-control";
 import { useSectionSearchParam } from "@/hooks/use-section-search-param";
 import { ACCOUNT_FIELD_LABELS } from "@/lib/account-settings-sections";
+import { ResendVerification } from "@/components/auth/resend-verification";
 import { SectionPages } from "@/components/ui/section-pages";
 import { SectionWorkspace } from "@/components/ui/section-workspace";
 import { useSectionLayout } from "@/hooks/use-section-layout";
@@ -334,15 +335,8 @@ function ProfileForm({ user }: { readonly user: User }) {
             />
           </GroupedRow>
           {!user.email_verified && (
-            <GroupedRow asChild interactive>
-              <button
-                type="button"
-                onClick={() =>
-                  toast.info(
-                    translateUi("Email resend is not yet available on this server."),
-                  )
-                }
-              >{translateUi("Resend verification email")}</button>
+            <GroupedRow>
+              <ResendVerification key={user.id} email={user.email} />
             </GroupedRow>
           )}
           <GroupedRow asChild interactive>

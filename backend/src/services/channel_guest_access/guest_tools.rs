@@ -169,8 +169,10 @@ pub(crate) async fn execute_records_in_session(
         )
         .session(&mut *session)
         .await?
-        .and_then(|channel| channel.approval_required);
-    if GlobalApprovalMode::from_stored(preference).requires(&verb(request.action())) {
+        .map_or(GlobalApprovalMode::Off, |channel| {
+            GlobalApprovalMode::of_channel(&channel)
+        });
+    if preference.requires(&verb(request.action())) {
         return Err(AppError::Forbidden(
             "The owner's approval settings require approval for this operation".into(),
         ));

@@ -558,6 +558,11 @@ function WorkspaceNavigator() {
         options={{ title: t("Skill history") }}
       />
       <ContentStack.Screen
+        name="SkillDraft"
+        getComponent={() => screenModules.skillDraft().SkillDraftPage}
+        options={{ title: t("Edit skill draft") }}
+      />
+      <ContentStack.Screen
         name="AuthoredSkillReview"
         getComponent={() => screenModules.nativeAuthoredSkillReview().AuthoredSkillPage}
         options={{ title: t("Review skill draft") }}
@@ -571,6 +576,11 @@ function WorkspaceNavigator() {
         name="AutomationRuns"
         getComponent={() => screenModules.automations().AutomationRunsScreen}
         options={{ title: t("Run history") }}
+      />
+      <ContentStack.Screen
+        name="AutomationWebhookDeliveries"
+        getComponent={() => screenModules.automationWebhookDeliveries().AutomationWebhookDeliveriesScreen}
+        options={{ title: t("Webhook deliveries") }}
       />
       <ContentStack.Screen
         name="AutomationRunDetail"
@@ -745,6 +755,16 @@ function SettingsSheetRoute({
             options={{ title: t("Notifications") }}
           />
           <SheetStack.Screen
+            name="AutomationPreferences"
+            getComponent={() => screenModules.automationPreferences().AutomationPreferencesScreen}
+            options={{ title: t("Automation preferences") }}
+          />
+          <SheetStack.Screen
+            name="NyxbotLimits"
+            getComponent={() => screenModules.nyxbotLimits().NyxbotLimitsScreen}
+            options={{ title: t("NyxBot limits") }}
+          />
+          <SheetStack.Screen
             name="DisplaySettings"
             getComponent={() => screenModules.displaySettings().DisplaySettingsScreen}
             options={{ title: t("Display") }}
@@ -877,14 +897,17 @@ export function AppNavigator({
   renderWorkspace: (children: React.ReactNode) => React.ReactElement;
 }) {
   const { t } = useAppLanguage();
-  const { isAuthenticated, isRestoring } = useAuthSession();
+  const { isAuthenticated, isRestoring, openSignInAfterDelay } = useAuthSession();
   const reducedMotion = useReducedMotion();
   const { colors } = useTheme();
   if (isRestoring)
     return (
       <FullScreenLoading
         title={t("Signing you in…")}
-        subtitle={translateApp("Restoring your secure session")}
+        subtitle={openSignInAfterDelay
+          ? t("Reading your saved sign-in is taking longer than usual.")
+          : t("Restoring your secure session")}
+        action={openSignInAfterDelay && { label: t("Sign in manually"), onPress: openSignInAfterDelay }}
       />
     );
   return (

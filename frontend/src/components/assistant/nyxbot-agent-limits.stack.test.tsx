@@ -23,7 +23,7 @@ vi.mock("@/hooks/use-orgs",() => ({
 }));
 vi.mock("@/hooks/use-agent-grant-services",() => ({useAgentGrantServices:() => ({data:[],isPending:false})}));
 vi.mock("@/hooks/use-platform-models",() => ({usePlatformModels:() => ({data:{pages:[]}})}));
-vi.mock("./machine-grant-picker",() => ({MachineGrantPicker:() => null}));
+vi.mock("./machine-grant-picker",() => ({MachineGrantPicker:() => null,useMachineGrantRows:() => ({rows:[],availableRows:[],pending:false,inventory:{}})}));
 vi.mock("./automation-preferences",() => ({AutomationPreferences:() => showNestedPopovers ? <NestedPanelPopovers/> : null}));
 vi.mock("./notification-preferences",() => ({NotificationPreferences:() => null}));
 vi.mock("./platform-personal-bindings",() => ({PlatformPersonalBindings:() => null}));
@@ -141,11 +141,11 @@ it.each([
   const user=userEvent.setup();
   const creation=await screen.findByRole("dialog",{name:"New agent"});
   const name=within(creation).getByRole("textbox",{name:"Name"});
-  const role=within(creation).getByRole("textbox",{name:"Role"});
+  const role=within(creation).getByRole("textbox",{name:"What should it do?"});
   await user.type(name,"researcher");
   await user.type(role,"Research public issues");
   const change=await within(creation).findByRole("button",{name:"Change limit"});
-  expect(within(creation).getByRole("button",{name:"Create agent"})).toBeDisabled();
+  expect(within(creation).getByRole("button",{name:"Create researcher"})).toBeDisabled();
   await user.click(change);
   let panel=await screen.findByRole("dialog",{name:owner === "org" ? "Organization agents" : "Tasks & specialists"});
   expect(screen.queryByRole("dialog",{name:"Discard unsaved changes?"})).not.toBeInTheDocument();
@@ -175,6 +175,6 @@ it.each([
   await waitFor(() => expect(change).toHaveFocus());
   expect(name).toHaveValue("researcher");
   expect(role).toHaveValue("Research public issues");
-  expect(within(creation).getByRole("button",{name:"Create agent"})).toBeEnabled();
+  expect(within(creation).getByRole("button",{name:"Create researcher"})).toBeEnabled();
   expect(close).not.toHaveBeenCalled();
 });

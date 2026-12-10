@@ -17,6 +17,15 @@ pub fn failure_reason(code: &str, transport: &str) -> String {
         discord::NATIVE_UNCONFIRMED => Some(
             "no authenticated native event is confirmed for this hand-over; selection does not prove a connected session",
         ),
+        discord::NATIVE_BLOCKED => Some(
+            "the Agent Event Gateway did not start native Discord intake; check channel health for the activation state",
+        ),
+        discord::NATIVE_CONNECTION_DOWN => Some(
+            "the Agent Event Gateway reported that its native Discord connection is down or stale",
+        ),
+        discord::MESSAGE_CONTENT_REQUIRED => Some(
+            "Message Content Intent is off in the Discord Developer Portal, so native Discord intake was refused",
+        ),
         discord::RELAY_STOPPED => Some("NyxID's Discord relay session is stopped"),
         discord::RELAY_BLOCKED => Some(
             "NyxID's Discord relay intake is blocked; check channel health for the setup, release or readiness reason",

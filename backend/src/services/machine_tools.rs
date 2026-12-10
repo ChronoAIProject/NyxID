@@ -56,7 +56,7 @@ pub fn definitions() -> Vec<McpToolDefinition> {
         (
             "exec",
             "Execute a shell command or run code such as Python on the owner's machine, in the assignment's workspace. Configured shared_legacy works even when separation is unavailable and uses the command user's full OS permissions; a separated assignment refuses execution when its context is unavailable. Full isolation requires a separate machine container or VM. Use background for long jobs. Connected services use NYXID_GATEWAY_URL and NYXID_GATEWAY_TOKEN; never request real credentials.",
-            json!({"services":{"type":"array","items":{"type":"string"},"maxItems":32,"default":[],"description":"Only these accessible service or pool slugs/IDs may be used by this job. Pools support buffered SDK/JSON requests; streamed uploads and private git require a concrete connected service."},"command":{"type":"string"},"cwd":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"stdin":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":86400,"default":120},"background":{"type":"boolean"}}),
+            json!({"services":{"type":"array","items":{"type":"string"},"maxItems":32,"default":[],"description":"Only these accessible service or pool slugs/IDs may be used by this job. Pools support buffered SDK/JSON requests; streamed uploads and private git require a concrete connected service."},"command":{"type":"string"},"cwd":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Temporary environment variables for this command; values of 8 or more bytes are redacted from this job's output."},"stdin":{"type":"string"},"timeout_secs":{"type":"integer","minimum":1,"maximum":86400,"default":120},"background":{"type":"boolean"}}),
             vec!["command"],
         ),
         (
@@ -338,5 +338,20 @@ mod result_tests {
         assert_eq!(value["exit_code"], 17);
         assert_eq!(value["truncated"], true);
         assert!(value.to_string().len() <= nyxid_machine::MAX_RESULT_BYTES);
+    }
+
+    #[test]
+    fn machine_exec_env_schema_documents_job_output_redaction() {
+        for defs in [definitions(), external_definitions()] {
+            let exec = defs
+                .iter()
+                .find(|tool| tool.name == "nyx__machine_exec")
+                .expect("nyx__machine_exec definition");
+            let description = exec.input_schema["properties"]["env"]["description"]
+                .as_str()
+                .expect("env description");
+            assert!(description.contains("8 or more bytes"));
+            assert!(description.contains("redacted"));
+        }
     }
 }

@@ -35,7 +35,7 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
     respond({status:'ok',visible:document.visibilityState === 'visible',point:{x:innerWidth/2,y:innerHeight/2,width:innerWidth,height:innerHeight,visible_rect:{left:0,top:0,right:innerWidth,bottom:innerHeight}}}); return;
   }
   NyxIdBrowser.act(request).then(snapshot => respond({status: 'ok', snapshot}), error => {
-    const reason = /^(stale_ref|element_disabled|protected_input|input_not_writable|invalid_text|input_refused|invalid_option|key_not_supported|action_not_supported|overlay_mismatch)/.test(error.message)
+    const reason = /^(stale_ref|element_disabled|protected_input|input_not_writable|invalid_text|input_refused|invalid_option|select_not_applied|key_not_supported|action_not_supported|overlay_mismatch)/.test(error.message)
       ? error.message : 'browser_action_failed';
     respond({status: 'refused', reason});
   });

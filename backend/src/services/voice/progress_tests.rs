@@ -536,6 +536,7 @@ async fn voice_2083_progress_coalesces_latest_evidence_and_never_tool_errors_as_
                 },
                 provider_detail: None,
             }),
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: Some(Utc::now()),
         }];
@@ -1471,9 +1472,8 @@ async fn voice_loads_selected_bot_profile_and_service_guidance_for_all_clients()
         assert!(context.contains("never permissions or approval"));
     }
     assert!(!selected.delegation.contains("<|SpawnThinking|>"));
-    // The same selected Bot supplies guidance for both a web session and an
-    // arbitrary key-authorized voice client. No device/service identity may
-    // choose a different prompt or service-specific workflow.
+    // Bot guidance is identical across clients; spoken End belongs only to
+    // first-party calls, so remove exactly that instruction when comparing.
     let key_client = crate::models::assistant_voice_session::VoiceClientKey {
         key_id: "generic-voice-client-key".into(),
         credential_id: None,
@@ -1482,7 +1482,12 @@ async fn voice_loads_selected_bot_profile_and_service_guidance_for_all_clients()
     };
     call.client_key = Some(key_client);
     let client_context = initial_context(&state.db, &call).await.unwrap();
-    assert_eq!(client_context.live, selected.live);
+    assert!(selected.live.contains(HANGUP_INSTRUCTIONS));
+    assert!(!client_context.live.contains(HANGUP_INSTRUCTIONS));
+    assert_eq!(
+        client_context.live,
+        selected.live.replacen(HANGUP_INSTRUCTIONS, "", 1)
+    );
     assert_eq!(client_context.delegation, selected.delegation);
     state.db.drop().await.unwrap();
 }
