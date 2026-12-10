@@ -16,7 +16,7 @@ use crate::handlers::admin_helpers::{require_admin, require_admin_or_operator};
 use crate::handlers::node_admin::{
     NodeDispatchInfo, NodeMetricsInfo, build_dispatch_info, build_metrics_info,
 };
-use crate::models::node::{Node, NodeMetadata, NodeStatus};
+use crate::models::node::{Node, NodeMetadata};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::AuthUser;
 use crate::services::node_ws_manager::{NodeCapabilitiesFlags, NodeWsManager};
@@ -256,20 +256,21 @@ pub async fn admin_disconnect_node(
     require_admin(&state, &auth_user).await?;
     node_service::guard_retired_hosted_node_mutation(&state.db, &node_id, "disconnect").await?;
 
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    let intent = audit_service::required::intent_preserving_actor(
+        &actor,
+        "admin_node_disconnected",
+        Some(serde_json::json!({
+            "node_id": audit_service::required::text(
+                audit_service::required::TextField::Identifier,
+                &node_id,
+            ),
+        })),
+    )?;
     let was_connected = state
         .node_dispatch
-        .disconnect(&node_id, 4000, "admin disconnected node")
+        .disconnect_with_audit(&node_id, 4000, "admin disconnected node", Some(intent))
         .await?;
-    if was_connected {
-        node_service::set_node_status(&state.db, &node_id, NodeStatus::Offline).await?;
-    }
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "admin_node_disconnected",
-        Some(serde_json::json!({ "node_id": &node_id })),
-    );
 
     // Only emit when a real disconnect actually happened. Posting to
     // /disconnect for an already-offline node (or a typo / nonexistent
@@ -303,18 +304,19 @@ pub async fn admin_delete_node(
     require_admin(&state, &auth_user).await?;
     node_service::guard_retired_hosted_node_mutation(&state.db, &node_id, "delete").await?;
 
-    node_service::admin_delete_node(&state.db, &node_id).await?;
-    let _ = state
+    node_service::admin_delete_node_with_audit(
+        &state.db,
+        &node_id,
+        Some(audit_service::AuditActor::from_auth_user(&auth_user)),
+    )
+    .await?;
+    if let Err(error) = state
         .node_dispatch
         .disconnect(&node_id, 4006, "node deleted by admin")
-        .await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "admin_node_deleted",
-        Some(serde_json::json!({ "node_id": &node_id })),
-    );
+        .await
+    {
+        tracing::warn!(node_id = %node_id, %error, "Failed to close admin-deleted node connection");
+    }
 
     emit_event(
         state.telemetry.as_deref(),

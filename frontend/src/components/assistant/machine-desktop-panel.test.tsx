@@ -469,8 +469,16 @@ function decodeInputFrames(socket: Socket) {
         tool: string;
         arguments: Record<string, unknown>;
       };
-      return { kind: bytes[4], sequence, ...body };
+      return { kind: bytes[4], sequence, byteLength: bytes.length - 30, ...body };
     });
+}
+
+function pasteText(target: HTMLElement, text: string) {
+  fireEvent.paste(target, {
+    clipboardData: {
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+    },
+  });
 }
 
 function setupInteractiveCanvas(
@@ -656,4 +664,218 @@ it("preserves exact frame sequence order for Ctrl+L followed immediately by URL 
   expect(frames.map((frame) => frame.sequence)).toEqual(
     frames.map((_, index) => BigInt(index + 1)),
   );
+});
+
+it("splits a 9,383-character paste into ordered node-safe frames without truncating", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  const marker = "HANDOVER-END-SIGN-OFF-3426";
+  const text = `${"a".repeat(9383 - marker.length)}${marker}`;
+  expect(text).toHaveLength(9383);
+
+  pasteText(canvas, text);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBe(2);
+  expect(frames.every((frame) => frame.kind === 2)).toBe(true);
+  expect(frames.map((frame) => frame.sequence)).toEqual([1n, 2n]);
+  expect(frames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(text);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("refuses an over-limit paste without sending any frames and shows the size and limit", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  pasteText(canvas, "x".repeat(16385));
+
+  expect(socket.send).not.toHaveBeenCalled();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?385/);
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(alert).toHaveTextContent(/smaller parts/i);
+});
+
+it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+
+  pasteText(canvas, "");
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const payload = `${"line\n".repeat(1638)}🌿交接日志é"${"\\".repeat(100)}END`;
+  pasteText(canvas, payload);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBeGreaterThanOrEqual(2);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(payload);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("tracks bytes already typed in the current field across heartbeats and resets on Enter", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+
+  pasteText(canvas, "a".repeat(10000));
+  const sentAfterFirst = socket.send.mock.calls.length;
+  expect(sentAfterFirst).toBe(2);
+
+  // Periodic owner heartbeat state message must not reset the field tracker.
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterFirst);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/8,?000/);
+  expect(alert).toHaveTextContent(/6,?384/);
+  expect(alert).toHaveTextContent(/16,?384/);
+
+  // Pressing Enter flushes owner_text on the node and clears the notice.
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const sentAfterEnter = socket.send.mock.calls.length;
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterEnter + 1);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("surfaces node input refusal frames while in control without disconnecting the panel", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+
+  const makeRefusal = (payload: Record<string, unknown>) =>
+    desktopPacket(11, new TextEncoder().encode(JSON.stringify(payload)), 5n);
+
+  // Ignored when this viewer is not controlling the desktop.
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "paste_not_accepted",
+        code: 12407,
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/did not accept pasted text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "input_refused",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+});
+
+it("warns without sending partial chunks when the WebSocket buffer is full", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  socket.bufferedAmount = 70000;
+  pasteText(screen.getByLabelText(/Machine screen/), "a".repeat(9383));
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent(/busy/i);
 });
