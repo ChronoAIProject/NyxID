@@ -949,7 +949,12 @@ NyxID uploads remain downloadable and machine-transferable but are explicitly
 marked unviewable by that agent. This protocol version, not a guessed package
 version, is the compatibility boundary. The shared byte budget admits four full
 browser uploads concurrently when otherwise idle; two parser workers may run
-concurrently per replica. Budget waits are cancellable.
+concurrently per replica. Budget waits are cancellable. Every upload writes the
+owner's erasure fence and its conversation or group in one transaction, so
+overlapping writes by the same person (two tabs, a channel upload) abort it with a
+write conflict before anything is stored. The upload then runs the transaction
+again, up to six attempts pausing at most 620 ms in total, before returning the
+conflict.
 
 ### Retention rollout
 
