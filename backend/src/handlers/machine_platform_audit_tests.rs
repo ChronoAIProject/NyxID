@@ -2543,3 +2543,5 @@ async fn machine_settings_concurrent_delete_loser_returns_404_with_no_audit() {
     drop_test_database(&other_db).await;
     f.drop().await;
 }
+
+mod receipt_regression;

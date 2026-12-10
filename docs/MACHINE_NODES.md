@@ -958,6 +958,22 @@ machine's disk. Owner takeover (D15) stays available for everything else.
     origins, a masked username hint and whether a password and TOTP are set.
   - Replacement is atomic.
   - Deleting the owner purges the owner's saved logins.
+  - The new-login form assigns one request ID when a valid submission first
+    leaves the form. For up to 24 hours from that ID's issue time, the
+    authenticated actor and selected owner can recover a committed create by
+    repeating the same validated input with that ID. A retry returns current
+    write-only metadata for the original login, including later replacements.
+    A changed input conflicts with the original create. An expired ID or
+    deleted login is unavailable. The original login's deletion retains its
+    receipt through the retry window so a repeated submission cannot recreate it.
+  - The open form retains the ID after an uncertain response or an unsupported
+    replica response. It clears its credentials on success or dismissal.
+    Opening another form starts another operation. Refresh the list before
+    abandoning an uncertain attempt and starting another. Changing the owner
+    or authenticated session closes the current attempt.
+  - The keyed creation contract is in [Saved logins](API.md#saved-logins).
+    Owner and acting-person erasure remove the corresponding create receipts
+    after write admission closes.
   - Secret-bearing structs have redacted `Debug` and use `Zeroizing`.
 - **Who may use a login.** NyxBot may use all the owner's saved logins.
   Specialists may use only the logins granted to them:

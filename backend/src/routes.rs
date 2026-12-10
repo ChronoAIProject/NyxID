@@ -3862,6 +3862,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::saved_logins::list).post(handlers::saved_logins::create),
         )
         .route(
+            "/saved-logins/creations",
+            post(handlers::saved_logins::create_keyed),
+        )
+        .route(
             "/saved-logins/{id}",
             axum::routing::put(handlers::saved_logins::replace)
                 .delete(handlers::saved_logins::delete),

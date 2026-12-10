@@ -1371,6 +1371,8 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
         )
         .await?;
 
+    crate::services::saved_login_service::receipt_indexes::ensure_indexes(db).await?;
+
     // Agent Key login credentials and exchanges.
     let credentials = db.collection::<crate::models::api_key_credential::ApiKeyCredential>(
         crate::models::api_key_credential::COLLECTION_NAME,

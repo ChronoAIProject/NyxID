@@ -216,6 +216,7 @@ pub mod machine_desktop;
 pub mod machine_job;
 pub mod machine_receipt;
 pub mod saved_login;
+pub(crate) mod saved_login_create_receipt;
 
 pub mod machine_setup;
 pub mod machine_update;

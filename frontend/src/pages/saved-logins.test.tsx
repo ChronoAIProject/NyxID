@@ -27,7 +27,7 @@ vi.mock("@/hooks/use-saved-logins", () => ({
       },
     ],
   }),
-  saveLogin: mock.save,
+  replaceSavedLogin: mock.save,
   useDeleteSavedLogin: () => ({ mutateAsync: mock.remove }),
 }));
 afterEach(() => {

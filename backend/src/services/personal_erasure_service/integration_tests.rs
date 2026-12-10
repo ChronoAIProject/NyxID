@@ -4,6 +4,8 @@ use super::*;
 use crate::models::user::UserType;
 use crate::test_utils::{test_app_state, test_user};
 
+mod saved_login_receipts;
+
 async fn step(state: &crate::AppState) {
     state
         .db
@@ -57,8 +59,8 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 
 #[tokio::test]
 async fn revisions_six_through_ten_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 10);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 11);
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 11);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 12);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
     for _ in 0..4 {
@@ -223,7 +225,7 @@ async fn revisions_six_through_ten_completed_jobs_reconcile_combined_inventory_o
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(11));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(12));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})
