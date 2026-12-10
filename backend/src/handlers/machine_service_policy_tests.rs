@@ -597,3 +597,333 @@ async fn execution_permission_machine_actual_http_has_one_send_and_fences_origin
         }
     }
 }
+
+#[tokio::test]
+async fn machine_gateway_session_rewrites_location_and_forwards_response_metadata() {
+    use wiremock::matchers::path;
+
+    let f = orchestrator_fixture("machine_gateway_session_headers").await;
+    let n = node(&f, &f.owner).await;
+    let server = MockServer::start().await;
+    let origin = server.uri();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/item"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"ticket77-v1\"")
+                .insert_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                .insert_header("accept-ranges", "bytes")
+                .insert_header("vary", "Accept-Encoding")
+                .insert_header("expires", "Thu, 01 Dec 2030 16:00:00 GMT")
+                .insert_header("content-language", "en-US")
+                .insert_header("set-cookie", "sid=secret")
+                .insert_header("www-authenticate", "Bearer realm=\"api\"")
+                .insert_header("proxy-authenticate", "Basic")
+                .insert_header("link", "<https://example.invalid/next>; rel=\"next\"")
+                .set_body_string("payload"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/not-modified"))
+        .respond_with(
+            ResponseTemplate::new(304)
+                .insert_header("etag", "\"ticket77-v1\"")
+                .insert_header("cache-control", "max-age=60")
+                .insert_header("vary", "Accept-Encoding")
+                .insert_header("expires", "Thu, 01 Dec 2030 16:00:00 GMT"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/partial"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 65536-131088/131089")
+                .insert_header("accept-ranges", "bytes")
+                .set_body_string("chunk"),
+        )
+        .mount(&server)
+        .await;
+    for (route, status, location) in [
+        ("loc-path-abs", 201, "/api/v2/tickets/727".to_owned()),
+        (
+            "loc-abs",
+            201,
+            format!("{origin}/api/v2/tickets/728?view=full"),
+        ),
+        ("loc-rel", 201, "tickets/729".to_owned()),
+        ("loc-outside-base", 201, "/other/727".to_owned()),
+        (
+            "loc-prefix-collision",
+            201,
+            "/api/v20/tickets/727".to_owned(),
+        ),
+        ("loc-rel-escape", 201, "../other-service/secret".to_owned()),
+        (
+            "loc-ext-201",
+            201,
+            "https://files.example.invalid/ticket/727".to_owned(),
+        ),
+        (
+            "loc-ext-302",
+            302,
+            "https://files.example.invalid/archive?sig=abc%2f%FF".to_owned(),
+        ),
+        (
+            "loc-loopback-302",
+            302,
+            "http://127.0.0.1:54321/s/other/secret".to_owned(),
+        ),
+        (
+            "loc-proto-rel-302",
+            302,
+            "//files.example.invalid/archive".to_owned(),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/v2/{route}")))
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("location", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let slug = "tickets";
+    let base_url = format!("{origin}/api/v2");
+    let service_id = connected(&f.state.db, &f.owner, slug, &base_url).await;
+    f.state
+        .db
+        .collection::<Document>("api_keys")
+        .update_one(
+            doc! {"_id": &f.chat.api_key_id},
+            doc! {"$addToSet": {"allowed_service_ids": &service_id}},
+        )
+        .await
+        .unwrap();
+    set_mode(&f, AccessMode::Autopilot).await;
+    let chat = acks::for_key(&f.state.db, &f.owner, Some(&f.chat.api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let (task, mut requests) = peer(&f, &n, json!({"status":"running"})).await;
+    let result = Box::pin(crate::handlers::machine_tools::call(
+        &f.state,
+        &chat,
+        "nyx__machine_exec",
+        json!({"machine": n.id, "command": "curl", "services": [service_id], "timeout_secs": 120}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result["status"], "running");
+    let issued = requests.recv().await.unwrap();
+    let job_id = issued.parameters["job_id"].as_str().unwrap().to_owned();
+    let secret =
+        node_service::get_node_signing_secret(&f.state.db, &f.state.encryption_keys, &n.id)
+            .await
+            .unwrap();
+    let row = f
+        .state
+        .db
+        .collection::<Document>(JOBS)
+        .find_one(doc! {"_id": &job_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let authority_binding = row.get_document("machine_authority").ok().map(|authority| {
+        json!({
+            "context_id": authority.get_str("context_id").unwrap(),
+            "revision": authority.get_i64("revision").unwrap(),
+            "lease_id": authority.get_str("lease_id").unwrap(),
+        })
+    });
+
+    let (sender, outbound) = mpsc::channel(32);
+    let session = Session::new(sender);
+
+    struct SessionCaller<'a> {
+        f: &'a Fixture,
+        session: &'a Arc<Session>,
+        outbound: mpsc::Receiver<NodeOutboundMessage>,
+        node: &'a crate::models::node::Node,
+        secret: &'a [u8],
+        job_id: &'a str,
+        authority_binding: &'a Option<serde_json::Value>,
+    }
+
+    impl SessionCaller<'_> {
+        async fn call(
+            &mut self,
+            http_method: &str,
+            gateway_path: &str,
+        ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+            let id = uuid::Uuid::new_v4();
+            let mut parameters = json!({
+                "job_id": self.job_id,
+                "conversation_id": self.f.row.id,
+                "runtime_id": self.node.machine.as_ref().unwrap().runtime_id,
+                "method": http_method,
+                "path": gateway_path,
+                "headers": [],
+            });
+            if let Some(binding) = self.authority_binding {
+                parameters["authority_binding"] = binding.clone();
+            }
+            let mut req = nyxid_machine::Request {
+                version: 1,
+                authority: None,
+                external_authority: None,
+                request_id: id.to_string(),
+                node_id: self.node.id.clone(),
+                operation: nyxid_machine::Operation::ServiceCall,
+                parameters,
+                timestamp: chrono::Utc::now().timestamp(),
+                nonce: uuid::Uuid::new_v4().to_string(),
+                signature: String::new(),
+            };
+            req.signature = nyxid_machine::signing::sign(&req, self.secret);
+            self.session
+                .start(self.f.state.clone(), &self.node.id, req)
+                .await;
+            self.session
+                .receive(Frame {
+                    kind: Kind::GatewayUpload,
+                    end: true,
+                    id,
+                    sequence: 0,
+                    bytes: &[],
+                })
+                .await;
+            let meta: serde_json::Value = loop {
+                match self.outbound.recv().await.unwrap() {
+                    NodeOutboundMessage::Text(text) => {
+                        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if v["type"] == "machine_service_response"
+                            && v["request_id"] == id.to_string()
+                        {
+                            break v;
+                        }
+                    }
+                    _ => continue,
+                }
+            };
+            let status = meta["status"].as_u64().unwrap() as u16;
+            let headers = meta["headers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    (
+                        p[0].as_str().unwrap().to_owned(),
+                        p[1].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            let mut body = Vec::new();
+            loop {
+                if let NodeOutboundMessage::Binary(bytes) = self.outbound.recv().await.unwrap() {
+                    let frame = Frame::decode(&bytes).unwrap();
+                    if frame.id != id {
+                        continue;
+                    }
+                    assert_eq!(frame.kind, Kind::GatewayDownload);
+                    body.extend_from_slice(frame.bytes);
+                    if frame.end {
+                        break;
+                    }
+                }
+            }
+            (status, headers, body)
+        }
+    }
+
+    let mut caller = SessionCaller {
+        f: &f,
+        session: &session,
+        outbound,
+        node: &n,
+        secret: &secret,
+        job_id: &job_id,
+        authority_binding: &authority_binding,
+    };
+
+    let (status, headers, body) = caller.call("GET", "/s/tickets/item").await;
+    assert_eq!(status, 200);
+    assert_eq!(body, b"payload");
+    fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    assert_eq!(header_val(&headers, "etag"), Some("\"ticket77-v1\""));
+    assert_eq!(
+        header_val(&headers, "last-modified"),
+        Some("Wed, 21 Oct 2015 07:28:00 GMT")
+    );
+    assert_eq!(header_val(&headers, "accept-ranges"), Some("bytes"));
+    assert_eq!(header_val(&headers, "vary"), Some("Accept-Encoding"));
+    assert_eq!(
+        header_val(&headers, "expires"),
+        Some("Thu, 01 Dec 2030 16:00:00 GMT")
+    );
+    assert_eq!(header_val(&headers, "content-language"), Some("en-US"));
+    for forbidden in [
+        "set-cookie",
+        "www-authenticate",
+        "proxy-authenticate",
+        "link",
+    ] {
+        assert_eq!(
+            header_val(&headers, forbidden),
+            None,
+            "server hop must drop {forbidden}"
+        );
+    }
+
+    let (status, headers, body) = caller.call("GET", "/s/tickets/not-modified").await;
+    assert_eq!(status, 304);
+    assert!(body.is_empty());
+    assert_eq!(header_val(&headers, "etag"), Some("\"ticket77-v1\""));
+    assert_eq!(header_val(&headers, "vary"), Some("Accept-Encoding"));
+
+    let (status, headers, body) = caller.call("GET", "/s/tickets/partial").await;
+    assert_eq!(status, 206);
+    assert_eq!(body, b"chunk");
+    assert_eq!(
+        header_val(&headers, "content-range"),
+        Some("bytes 65536-131088/131089")
+    );
+    assert_eq!(header_val(&headers, "accept-ranges"), Some("bytes"));
+
+    for (route, expected_status, expected_location) in [
+        ("loc-path-abs", 201, Some("/s/tickets/tickets/727")),
+        ("loc-abs", 201, Some("/s/tickets/tickets/728?view=full")),
+        ("loc-rel", 201, Some("/s/tickets/tickets/729")),
+        ("loc-outside-base", 201, None),
+        ("loc-prefix-collision", 201, None),
+        ("loc-rel-escape", 201, None),
+        ("loc-ext-201", 201, None),
+        (
+            "loc-ext-302",
+            302,
+            Some("https://files.example.invalid/archive?sig=abc%2f%FF"),
+        ),
+        ("loc-loopback-302", 302, None),
+        ("loc-proto-rel-302", 302, None),
+    ] {
+        let (status, headers, _) = caller.call("POST", &format!("/s/tickets/{route}")).await;
+        assert_eq!(status, expected_status, "route={route}");
+        assert_eq!(
+            header_val(&headers, "location"),
+            expected_location,
+            "route={route} headers={headers:?}"
+        );
+    }
+
+    session.close().await;
+    task.abort();
+    f.state.db.drop().await.unwrap();
+}
