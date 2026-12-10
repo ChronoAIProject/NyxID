@@ -1175,7 +1175,7 @@ pub(crate) async fn estimate_layer_reservations(
     Ok(reservations)
 }
 
-async fn fresh_rate(
+pub(super) async fn fresh_rate(
     db: &mongodb::Database,
     lago_metric_code: &str,
     model: Option<&str>,

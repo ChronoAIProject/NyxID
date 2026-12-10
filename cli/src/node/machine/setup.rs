@@ -36,8 +36,8 @@ pub struct Setup {
     pub roots: Vec<PathBuf>,
     #[arg(long)]
     pub allow_root: bool,
-    #[arg(long, value_enum, default_value = "standard")]
-    pub computer_mode: super::commands::Mode,
+    #[arg(long, value_enum)]
+    pub computer_mode: Option<super::commands::Mode>,
     #[arg(long)]
     pub cua_driver: Option<PathBuf>,
     /// Linux VM: create separate browser/agent users and a system supervisor (run with sudo).
@@ -449,9 +449,21 @@ pub async fn run(mut args: Setup) -> Result<()> {
         )?);
         persist_setup_choice(&directory, &mut existing, choice)?;
     }
+    let existing_managed = existing
+        .as_ref()
+        .and_then(|config| config.machine.managed_browser.clone());
+    let existing_cua_driver = existing
+        .as_ref()
+        .and_then(|config| config.machine.cua_driver.clone())
+        .filter(|path| path.is_file());
+    let existing_computer_mode = existing.as_ref().map(|config| config.machine.computer_mode);
+    let existing_allow_root = existing
+        .as_ref()
+        .is_some_and(|config| config.machine.allow_root);
+    let rerun = existing.is_some();
     #[cfg(target_os = "linux")]
     if args.browser.unwrap_or(args.computer) && !args.skip_browser_policy {
-        super::browser_layout::Layout::detect(&browser_binary()?)?;
+        super::browser_layout::Layout::detect(&resolve_browser_binary(existing_managed.as_ref())?)?;
     }
     eprintln!(
         "Agents act with their OS user's access; prompt injection is possible. Use a separate machine container or VM per agent for full isolation."
@@ -527,14 +539,19 @@ pub async fn run(mut args: Setup) -> Result<()> {
     } else {
         directory.join("managed-desktop")
     };
-    let cua_driver = if (args.computer || args.browser == Some(true))
-        && separated
-        && args.cua_driver.is_none()
-    {
+    let cua_driver = if args.cua_driver.is_some() {
+        args.cua_driver
+    } else if let Some(existing_driver) = existing_cua_driver {
+        Some(existing_driver)
+    } else if (args.computer || args.browser == Some(true)) && separated {
         Some(super::cua::install(Path::new("/opt/nyxid/cua")).await?)
     } else {
-        args.cua_driver
+        None
     };
+    let computer_mode = args.computer_mode.unwrap_or(match existing_computer_mode {
+        Some(nyxid_machine::ComputerMode::Unrestricted) => super::commands::Mode::Unrestricted,
+        _ => super::commands::Mode::Standard,
+    });
     super::commands::run(
         super::commands::Commands::Enable(super::commands::Enable {
             shell,
@@ -542,8 +559,8 @@ pub async fn run(mut args: Setup) -> Result<()> {
             computer: args.computer,
             browser: args.browser,
             roots: args.roots,
-            computer_mode: args.computer_mode,
-            allow_root: args.allow_root,
+            computer_mode,
+            allow_root: args.allow_root || existing_allow_root,
             cua_driver,
         }),
         directory.to_str(),
@@ -551,9 +568,14 @@ pub async fn run(mut args: Setup) -> Result<()> {
     )
     .await?;
     if args.browser.unwrap_or(args.computer) && !args.skip_browser_policy {
-        let port = browser_port(profile.unwrap_or("default"));
+        let port = existing_managed
+            .as_ref()
+            .map(|config| config.update_port)
+            .filter(|port| *port != 0)
+            .unwrap_or_else(|| browser_port(profile.unwrap_or("default")));
+        let selected_browser = resolve_browser_binary(existing_managed.as_ref())?;
         let installed = if unsafe { libc::geteuid() } == 0 {
-            install_browser(port)?;
+            install_browser_for(&selected_browser, port)?;
             true
         } else {
             eprintln!(
@@ -562,20 +584,19 @@ pub async fn run(mut args: Setup) -> Result<()> {
             browser_installer(
                 &std::env::current_exe()?,
                 port,
-                cfg!(target_os = "linux")
-                    .then(browser_binary)
-                    .transpose()?
-                    .as_deref(),
+                cfg!(target_os = "linux").then_some(selected_browser.as_path()),
             )
             .status()
             .is_ok_and(|s| s.success())
         };
         if installed {
-            let binary = browser_binary()?;
             let mut config = crate::node::config::NodeConfig::load(&config_path)?;
             config.machine.managed_browser = Some(nyxid_machine::config::ManagedBrowserConfig {
-                binary,
-                data_dir,
+                binary: selected_browser,
+                data_dir: existing_managed
+                    .as_ref()
+                    .map(|config| config.data_dir.clone())
+                    .unwrap_or(data_dir),
                 update_port: port,
                 container: args.container,
             });
@@ -642,8 +663,12 @@ pub async fn run(mut args: Setup) -> Result<()> {
                 args.computer || args.browser == Some(true),
             )?;
         } else {
-            crate::node::daemon::install(directory.to_str(), profile, None, false)?;
-            crate::node::daemon::start(directory.to_str(), profile)?;
+            crate::node::daemon::install(directory.to_str(), profile, None, rerun)?;
+            if rerun {
+                crate::node::daemon::restart(directory.to_str(), profile)?;
+            } else {
+                crate::node::daemon::start(directory.to_str(), profile)?;
+            }
         }
     }
     if !args.no_daemon && !args.container {
@@ -737,6 +762,19 @@ pub fn browser_port(profile: &str) -> u16 {
     28000 + u16::from_be_bytes([digest[0], digest[1]]) % 10000
 }
 
+fn resolve_browser_binary(
+    existing: Option<&nyxid_machine::config::ManagedBrowserConfig>,
+) -> Result<PathBuf> {
+    if cfg!(target_os = "linux")
+        && std::env::var_os("NYXID_MACHINE_BROWSER").is_none()
+        && let Some(binary) = existing.map(|config| config.binary.as_path())
+        && select_browser_binary(Some(binary), &[]).is_ok()
+    {
+        return Ok(binary.to_owned());
+    }
+    browser_binary()
+}
+
 fn browser_binary() -> Result<PathBuf> {
     let paths: &[&str] = if cfg!(target_os = "macos") {
         &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
@@ -799,48 +837,11 @@ fn browser_installer(
 }
 
 pub fn install_browser(port: u16) -> Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
-        bail!("Managed browser installation needs administrator access");
-    }
-    if port == 0 {
-        bail!("Managed extension update port must be fixed");
-    }
-    let layout = if cfg!(target_os = "linux") {
-        super::browser_layout::Layout::detect(&browser_binary()?)?
-    } else {
-        super::browser_layout::Layout::GoogleChrome
-    };
-    let installed = install_supervisor_binary()?;
-    super::browser::install(
-        Path::new("/"),
-        &installed,
-        &format!("http://127.0.0.1:{port}/update.xml"),
-        cfg!(target_os = "macos"),
-        layout,
-    )?;
-    if cfg!(target_os = "linux") && std::env::var_os("NYXID_MACHINE_CONTAINER").is_some() {
-        let secure = super::process::Identity::resolve(Some("browser"))?;
-        let dev = super::process::Identity::resolve(Some("devbrowser"))?;
-        super::browser::install_container_policies(Path::new("/"), layout, secure.gid, dev.gid)?;
-    }
-    Ok(())
+    install_browser_for(&browser_binary()?, port)
 }
 
-fn install_supervisor_binary() -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let directory = Path::new("/opt/nyxid/bin");
-    std::fs::create_dir_all(directory)?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
-    let path = directory.join("nyxid");
-    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::copy(
-        &mut std::fs::File::open(std::env::current_exe()?)?,
-        &mut temp,
-    )?;
-    temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    temp.persist(&path)?;
-    Ok(path)
+pub fn install_browser_for(browser: &Path, port: u16) -> Result<()> {
+    super::browser::install_system_browser_for(browser, port)
 }
 
 fn provision_users(
@@ -882,6 +883,7 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
     let suffix = profile.unwrap_or("default");
     let unit = format!("nyxid-machine-{suffix}.service");
     let mut display = String::new();
+    let mut after_units = String::from("network-online.target");
     if computer {
         for binary in [
             "Xvfb",
@@ -915,7 +917,9 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
             .parent()
             .context("invalid node directory")?
             .join("desktop/Xauthority");
-        super::browser::create_xauthority(&authority, &browser, number)?;
+        if !authority.exists() {
+            super::browser::create_xauthority(&authority, &browser, number)?;
+        }
         let display_unit = format!("nyxid-display-{suffix}.service");
         let contents = format!(
             "[Unit]\nDescription=NyxID isolated display\n[Service]\nUser={browser}\nExecStart=/usr/bin/Xvfb :{number} -screen 0 1280x800x24 -nolisten tcp -auth {}\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n",
@@ -954,7 +958,9 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
         let dev_number = number + 1000;
         let dev_identity = super::process::Identity::resolve(Some(dev))?;
         let dev_authority = dev_identity.home.join(".Xauthority");
-        super::browser::create_xauthority(&dev_authority, dev, dev_number)?;
+        if !dev_authority.exists() {
+            super::browser::create_xauthority(&dev_authority, dev, dev_number)?;
+        }
         let dev_display_unit = format!("nyxid-dev-display-{suffix}.service");
         let dev_session_unit = format!("nyxid-dev-desktop-{suffix}.service");
         std::fs::write(
@@ -974,6 +980,9 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
         display.push_str(&format!(
             "Environment=NYXID_DEV_DISPLAY=:{dev_number}\nEnvironment=NYXID_DEV_XAUTHORITY={}\n",
             dev_authority.display()
+        ));
+        after_units.push_str(&format!(
+            " {display_unit} {session_unit} {dev_display_unit} {dev_session_unit}"
         ));
         let status = std::process::Command::new("systemctl")
             .args(["daemon-reload"])
@@ -996,14 +1005,15 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
         }
     }
     let contents = format!(
-        "[Unit]\nDescription=NyxID machine supervisor\nAfter=network-online.target\n[Service]\nType=simple\nExecStart={} node start --config {}\n{display}Restart=on-failure\nUMask=0077\nLimitCORE=0\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=NyxID machine supervisor\nAfter={after_units}\n[Service]\nType=simple\nKillMode=mixed\nExecStart={} node start --config {}\n{display}Restart=on-failure\nUMask=0077\nLimitCORE=0\n[Install]\nWantedBy=multi-user.target\n",
         systemd_quote(&binary)?,
         systemd_quote(directory)?
     );
     std::fs::write(Path::new("/etc/systemd/system").join(&unit), contents)?;
     for args in [
         vec!["daemon-reload"],
-        vec!["enable", "--now", unit.as_str()],
+        vec!["enable", unit.as_str()],
+        vec!["restart", unit.as_str()],
     ] {
         if !std::process::Command::new("systemctl")
             .args(args)

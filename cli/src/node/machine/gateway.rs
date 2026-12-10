@@ -501,6 +501,7 @@ async fn forward_inner(
                 .into_response());
         }
     }
+    let request_method = request.method().as_str().to_owned();
     let header_timeout = if path.starts_with("/git/") {
         nyxid_machine::GIT_UPLOAD_TIMEOUT_SECS
     } else {
@@ -669,6 +670,7 @@ async fn forward_inner(
         gateway: gateway.clone(),
         id,
         upload,
+        send_cancel: true,
     };
     let start = match tokio::time::timeout(Duration::from_secs(header_timeout), start_rx).await {
         Ok(Ok(start)) => start,
@@ -684,19 +686,15 @@ async fn forward_inner(
     if let Some(headers) = start["headers"].as_array() {
         for pair in headers {
             if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str())
-                && matches!(
-                    key,
-                    "content-type"
-                        | "content-encoding"
-                        | "content-length"
-                        | "cache-control"
-                        | "retry-after"
-                        | "content-disposition"
-                )
+                && nyxid_machine::gateway::should_forward_response_header(key, status)
             {
                 builder = builder.header(key, value);
             }
         }
+    }
+    if nyxid_machine::gateway::is_bodyless_response(&request_method, status) {
+        cleanup.finish_without_cancel().await;
+        return Ok(builder.body(Body::empty())?);
     }
     let stream = futures::stream::unfold(
         (body_rx, false, cleanup),
@@ -726,10 +724,21 @@ struct StreamCleanup {
     gateway: Arc<Gateway>,
     id: Uuid,
     upload: tokio::task::JoinHandle<()>,
+    send_cancel: bool,
+}
+impl StreamCleanup {
+    async fn finish_without_cancel(mut self) {
+        self.send_cancel = false;
+        self.upload.abort();
+        self.gateway.pending.lock().await.remove(&self.id);
+    }
 }
 impl Drop for StreamCleanup {
     fn drop(&mut self) {
         self.upload.abort();
+        if !self.send_cancel {
+            return;
+        }
         let gateway = self.gateway.clone();
         let id = self.id;
         tokio::spawn(async move {
@@ -1082,6 +1091,304 @@ mod tests {
         .await
         .unwrap();
         assert!(!gateway.pending.lock().await.contains_key(&uuid));
+        jobs.cancel_all().await;
+        gateway.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn gateway_forwards_response_metadata_and_handles_304_206_201_and_head() {
+        let (_temp, jobs, gateway, env, _id) = live_job().await;
+        let (tx, mut rx) = mpsc::channel(32);
+        gateway.connect(tx).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let token = env["NYXID_GATEWAY_TOKEN"].clone();
+
+        // 1. 200 OK: forward allowed metadata (including Content-Encoding + Content-Length)
+        //    and strip hop-by-hop, credential-bearing, CORS and Link headers.
+        let url = format!("{}/s/fixture/item", gateway.url);
+        let req = client.get(&url).bearer_auth(&token);
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        let uuid = Uuid::parse_str(&open.request_id).unwrap();
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 200,
+                    "headers": [
+                        ["content-type", "application/json"],
+                        ["content-encoding", "gzip"],
+                        ["content-length", "4"],
+                        ["content-language", "en-US"],
+                        ["content-disposition", "inline"],
+                        ["cache-control", "max-age=60"],
+                        ["etag", "\"ticket77-v1\""],
+                        ["last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"],
+                        ["accept-ranges", "bytes"],
+                        ["vary", "Accept-Encoding"],
+                        ["vary", "Accept-Language"],
+                        ["expires", "Thu, 01 Dec 2030 16:00:00 GMT"],
+                        ["retry-after", "5"],
+                        ["set-cookie", "sid=secret"],
+                        ["www-authenticate", "Bearer realm=\"api\""],
+                        ["proxy-authenticate", "Basic"],
+                        ["link", "<https://api.example/next>; rel=\"next\""],
+                        ["connection", "keep-alive"],
+                        ["transfer-encoding", "chunked"],
+                        ["access-control-allow-origin", "*"]
+                    ]
+                }),
+            )
+            .await;
+        gateway
+            .chunk(Frame {
+                kind: Kind::GatewayDownload,
+                end: false,
+                id: uuid,
+                sequence: 0,
+                bytes: b"body",
+            })
+            .await;
+        gateway
+            .chunk(Frame {
+                kind: Kind::GatewayDownload,
+                end: true,
+                id: uuid,
+                sequence: 1,
+                bytes: &[],
+            })
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["etag"], "\"ticket77-v1\"");
+        assert_eq!(
+            response.headers()["last-modified"],
+            "Wed, 21 Oct 2015 07:28:00 GMT"
+        );
+        assert_eq!(response.headers()["accept-ranges"], "bytes");
+        assert_eq!(response.headers()["content-language"], "en-US");
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        assert_eq!(response.headers()["content-length"], "4");
+        assert_eq!(
+            response.headers()["expires"],
+            "Thu, 01 Dec 2030 16:00:00 GMT"
+        );
+        let vary: Vec<_> = response
+            .headers()
+            .get_all("vary")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vary, vec!["Accept-Encoding", "Accept-Language"]);
+        for forbidden in [
+            "set-cookie",
+            "www-authenticate",
+            "proxy-authenticate",
+            "link",
+            "access-control-allow-origin",
+        ] {
+            assert!(
+                !response.headers().contains_key(forbidden),
+                "must drop {forbidden}"
+            );
+        }
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"body");
+
+        // 2. 304 Not Modified with ETag and representation Content-Length: no body framing error
+        //    and no spurious GatewayCancel sent to the server.
+        let req = client
+            .get(&url)
+            .bearer_auth(&token)
+            .header("if-none-match", "\"ticket77-v1\"");
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        let uuid = Uuid::parse_str(&open.request_id).unwrap();
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 304,
+                    "headers": [
+                        ["etag", "\"ticket77-v1\""],
+                        ["cache-control", "max-age=60"],
+                        ["vary", "Accept-Encoding"],
+                        ["expires", "Thu, 01 Dec 2030 16:00:00 GMT"],
+                        ["content-length", "1234"]
+                    ]
+                }),
+            )
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 304);
+        assert_eq!(response.headers()["etag"], "\"ticket77-v1\"");
+        assert_eq!(response.headers()["vary"], "Accept-Encoding");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"");
+        // Drain upload frames and ensure no GatewayCancel is emitted for this 304.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(msg) = rx.try_recv() {
+            if let NodeWsMessage::Binary(bytes) = msg {
+                let frame = Frame::decode(&bytes).unwrap();
+                assert!(
+                    !(frame.id == uuid && frame.kind == Kind::GatewayCancel),
+                    "bodyless 304 must not send GatewayCancel"
+                );
+            }
+        }
+        assert!(!gateway.pending.lock().await.contains_key(&uuid));
+
+        // 3. 206 Partial Content with Content-Range + Accept-Ranges + Content-Length.
+        let req = client
+            .get(&url)
+            .bearer_auth(&token)
+            .header("range", "bytes=5-9");
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        let uuid = Uuid::parse_str(&open.request_id).unwrap();
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 206,
+                    "headers": [
+                        ["content-type", "application/octet-stream"],
+                        ["content-range", "bytes 5-9/10"],
+                        ["accept-ranges", "bytes"],
+                        ["content-length", "5"]
+                    ]
+                }),
+            )
+            .await;
+        gateway
+            .chunk(Frame {
+                kind: Kind::GatewayDownload,
+                end: false,
+                id: uuid,
+                sequence: 0,
+                bytes: b"56789",
+            })
+            .await;
+        gateway
+            .chunk(Frame {
+                kind: Kind::GatewayDownload,
+                end: true,
+                id: uuid,
+                sequence: 1,
+                bytes: &[],
+            })
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["content-range"], "bytes 5-9/10");
+        assert_eq!(response.headers()["accept-ranges"], "bytes");
+        assert_eq!(response.headers()["content-length"], "5");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"56789");
+
+        // 4. 201 Created with Location, Operation-Location and Content-Location.
+        let req = client.post(&url).bearer_auth(&token);
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        let uuid = Uuid::parse_str(&open.request_id).unwrap();
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 201,
+                    "headers": [
+                        ["location", "/s/fixture/tickets/727"],
+                        ["operation-location", "/s/fixture/ops/1"],
+                        ["content-location", "/s/fixture/tickets/727"],
+                        ["content-length", "0"]
+                    ]
+                }),
+            )
+            .await;
+        gateway
+            .chunk(Frame {
+                kind: Kind::GatewayDownload,
+                end: true,
+                id: uuid,
+                sequence: 0,
+                bytes: &[],
+            })
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["location"], "/s/fixture/tickets/727");
+        assert_eq!(response.headers()["operation-location"], "/s/fixture/ops/1");
+        assert_eq!(
+            response.headers()["content-location"],
+            "/s/fixture/tickets/727"
+        );
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"");
+
+        // 5. 204 No Content drops forbidden Content-Length; HEAD keeps representation Content-Length.
+        let req = client.delete(&url).bearer_auth(&token);
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 204,
+                    "headers": [["etag", "\"deleted\""], ["content-length", "99"]]
+                }),
+            )
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 204);
+        assert_eq!(response.headers()["etag"], "\"deleted\"");
+        assert!(!response.headers().contains_key("content-length"));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"");
+
+        let req = client.head(&url).bearer_auth(&token);
+        let call = tokio::spawn(async move { req.send().await.unwrap() });
+        let open: nyxid_machine::Request = loop {
+            if let Some(NodeWsMessage::Text(text)) = rx.recv().await {
+                break serde_json::from_str(&text).unwrap();
+            }
+        };
+        gateway
+            .response(
+                &open.request_id,
+                json!({
+                    "status": 200,
+                    "headers": [
+                        ["etag", "\"head-v1\""],
+                        ["accept-ranges", "bytes"],
+                        ["content-length", "131089"]
+                    ]
+                }),
+            )
+            .await;
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["etag"], "\"head-v1\"");
+        assert_eq!(response.headers()["content-length"], "131089");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"");
+
         jobs.cancel_all().await;
         gateway.disconnect().await;
     }

@@ -678,3 +678,446 @@ it("labels an unattributed persisted context as Unknown agent", () => {
   fireEvent.click(screen.getByRole("combobox", { name: "Desktop context" }));
   expect(screen.getByRole("option", { name: /Unknown agent · Owner session/ })).toBeInTheDocument();
 });
+
+function decodeInputFrames(socket: Socket) {
+  return socket.send.mock.calls
+    .map((call) => call[0])
+    .filter((value): value is ArrayBuffer => value instanceof ArrayBuffer)
+    .map((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const sequence = new DataView(buffer).getBigUint64(22);
+      const body = JSON.parse(new TextDecoder().decode(bytes.slice(30))) as {
+        tool: string;
+        arguments: Record<string, unknown>;
+      };
+      return { kind: bytes[4], sequence, byteLength: bytes.length - 30, ...body };
+    });
+}
+
+function pasteText(target: HTMLElement, text: string) {
+  fireEvent.paste(target, {
+    clipboardData: {
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+    },
+  });
+}
+
+async function setupInteractiveCanvas(
+  rect = { left: 0, top: 0, width: 390, height: 244, right: 390, bottom: 244, x: 0, y: 0, toJSON: () => ({}) },
+) {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect as DOMRect);
+  const captured = new Set<number>();
+  const setPointerCapture = vi.fn((id: number) => {
+    captured.add(id);
+  });
+  const releasePointerCapture = vi.fn((id: number) => {
+    captured.delete(id);
+  });
+  const hasPointerCapture = vi.fn((id: number) => captured.has(id));
+  canvas.setPointerCapture = setPointerCapture;
+  canvas.releasePointerCapture = releasePointerCapture;
+  canvas.hasPointerCapture = hasPointerCapture;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  await drawFullFrame(socket, setupPresentation(canvas));
+  return { socket, canvas, setPointerCapture, releasePointerCapture };
+}
+
+async function grantControl(socket: Socket, canvas: HTMLElement) {
+  await drawFullFrame(socket, setupPresentation(canvas));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  socket.send.mockClear();
+}
+
+it("disables browser touch scrolling only on the controlled canvas and turns a narrow-screen touch swipe into one drag", async () => {
+  const { socket, canvas, setPointerCapture, releasePointerCapture } = await setupInteractiveCanvas();
+  const section = canvas.closest("section")!;
+
+  // View-only mode keeps default touch-action so the page can scroll over the canvas.
+  expect(canvas).not.toHaveClass("touch-none");
+  expect(section).not.toHaveClass("touch-none");
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(decodeInputFrames(socket)).toEqual([]);
+
+  // Taking control disables touch-action on the canvas alone, not on surrounding UI.
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  expect(canvas).toHaveClass("touch-none", "select-none");
+  expect(section).not.toHaveClass("touch-none");
+
+  // 48 CSS px horizontal touch drag on a 390 px screen becomes one drag from start to end.
+  fireEvent.pointerDown(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  expect(setPointerCapture).toHaveBeenCalledWith(7);
+  // Secondary finger down/up/cancel must not abort or overwrite the active primary drag.
+  fireEvent.pointerDown(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false, button: 0, clientX: 50, clientY: 50 });
+  fireEvent.pointerCancel(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false });
+  fireEvent.pointerMove(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(releasePointerCapture).toHaveBeenCalledWith(7);
+
+  const dragFrames = decodeInputFrames(socket);
+  expect(dragFrames).toHaveLength(1);
+  expect(dragFrames[0]!.tool).toBe("drag");
+  expect(dragFrames[0]!.arguments).toMatchObject({
+    button: "left",
+  });
+  expect(dragFrames[0]!.arguments.from_x as number).toBeCloseTo((169 / 390) * 1280, 1);
+  expect(dragFrames[0]!.arguments.to_x as number).toBeCloseTo((217 / 390) * 1280, 1);
+
+  // A touch tap (with slight 3 CSS px finger roll) stays one click; long-press prevents contextmenu.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 100, clientY: 100 });
+  fireEvent.pointerUp(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 103, clientY: 101 });
+  const tapFrames = decodeInputFrames(socket);
+  expect(tapFrames).toHaveLength(1);
+  expect(tapFrames[0]!.tool).toBe("click");
+  expect(tapFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  canvas.dispatchEvent(contextMenu);
+  expect(contextMenu.defaultPrevented).toBe(true);
+  fireEvent.pointerUp(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const longPressFrames = decodeInputFrames(socket);
+  expect(longPressFrames).toHaveLength(1);
+  expect(longPressFrames[0]!.tool).toBe("click");
+  expect(longPressFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  // Handing back restores default touch scrolling over the canvas.
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  expect(canvas).not.toHaveClass("touch-none");
+});
+
+it("sends exactly one count=1 click per physical press for single, double and triple clicks across mouse and touch", async () => {
+  const { socket, canvas } = await setupInteractiveCanvas({
+    left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  // Mouse double-click fires two pointerdown/pointerup pairs plus dblclick:
+  // must emit exactly two count=1 frames and never an extra count=2 frame.
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.doubleClick(canvas, { clientX: 200, clientY: 150 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, args: f.arguments }))).toEqual([
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+  ]);
+
+  // Mouse triple-click emits exactly three count=1 frames.
+  socket.send.mockClear();
+  for (let n = 0; n < 3; n++) {
+    fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    if (n === 1) fireEvent.doubleClick(canvas, { clientX: 240, clientY: 180 });
+  }
+  expect(decodeInputFrames(socket).map((f) => f.arguments.count)).toEqual([1, 1, 1]);
+
+  // Touch double-tap emits exactly two count=1 frames even when the browser synthesizes dblclick.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.doubleClick(canvas, { clientX: 301, clientY: 220 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, count: f.arguments.count }))).toEqual([
+    { tool: "click", count: 1 },
+    { tool: "click", count: 1 },
+  ]);
+});
+
+it("preserves exact frame sequence order for Ctrl+L followed immediately by URL text and Enter", async () => {
+  const { socket, canvas } = await setupInteractiveCanvas();
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  const url = "http://127.0.0.1:36729/ticket";
+  fireEvent.keyDown(canvas, { key: "Control", ctrlKey: true });
+  fireEvent.keyDown(canvas, { key: "l", ctrlKey: true });
+  for (const ch of url) {
+    fireEvent.keyDown(canvas, { key: ch, shiftKey: ch === ":" });
+  }
+  fireEvent.keyDown(canvas, { key: "Enter" });
+
+  const frames = decodeInputFrames(socket);
+  expect(frames[0]).toMatchObject({
+    kind: 2,
+    sequence: 1n,
+    tool: "hotkey",
+    arguments: { keys: ["CTRL", "L"] },
+  });
+  const textFrames = frames.slice(1, -1);
+  expect(textFrames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(textFrames.map((frame) => frame.arguments.text).join("")).toBe(url);
+  expect(frames.at(-1)).toMatchObject({
+    tool: "press_key",
+    arguments: { key: "ENTER" },
+  });
+  expect(frames.map((frame) => frame.sequence)).toEqual(
+    frames.map((_, index) => BigInt(index + 1)),
+  );
+});
+
+it("splits a 9,383-character paste into ordered node-safe frames without truncating", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+  const marker = "HANDOVER-END-SIGN-OFF-3426";
+  const text = `${"a".repeat(9383 - marker.length)}${marker}`;
+  expect(text).toHaveLength(9383);
+
+  pasteText(canvas, text);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBe(2);
+  expect(frames.every((frame) => frame.kind === 2)).toBe(true);
+  expect(frames.map((frame) => frame.sequence)).toEqual([1n, 2n]);
+  expect(frames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(text);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("refuses an over-limit paste without sending any frames and shows the size and limit", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+  pasteText(canvas, "x".repeat(16385));
+
+  expect(socket.send).not.toHaveBeenCalled();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?385/);
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(alert).toHaveTextContent(/smaller parts/i);
+});
+
+it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+
+  pasteText(canvas, "");
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const payload = `${"line\n".repeat(1638)}🌿交接日志é"${"\\".repeat(100)}END`;
+  pasteText(canvas, payload);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBeGreaterThanOrEqual(2);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(payload);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("tracks bytes already typed in the current field across heartbeats and resets on Enter", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+
+  pasteText(canvas, "a".repeat(10000));
+  const sentAfterFirst = socket.send.mock.calls.length;
+  expect(sentAfterFirst).toBe(2);
+
+  // Periodic owner heartbeat state message must not reset the field tracker.
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterFirst);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/8,?000/);
+  expect(alert).toHaveTextContent(/6,?384/);
+  expect(alert).toHaveTextContent(/16,?384/);
+
+  // Pressing Enter flushes owner_text on the node and clears the notice.
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const sentAfterEnter = socket.send.mock.calls.length;
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterEnter + 1);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("surfaces node input refusal frames while in control without disconnecting the panel", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await drawFullFrame(socket, setupPresentation(canvas));
+
+  const makeRefusal = (payload: Record<string, unknown>) =>
+    desktopPacket(11, new TextEncoder().encode(JSON.stringify(payload)), 5n);
+
+  // Ignored when this viewer is not controlling the desktop.
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "paste_not_accepted",
+        code: 12407,
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/did not accept pasted text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "input_refused",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+});
+
+it("warns without sending partial chunks when the WebSocket buffer is full", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+  socket.bufferedAmount = 70000;
+  pasteText(canvas, "a".repeat(9383));
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent(/busy/i);
+});

@@ -8,6 +8,7 @@ use tokio::sync::watch;
 
 const FOCUS_VERIFY_ATTEMPTS: usize = 6;
 const FOCUS_VERIFY_DELAY: Duration = Duration::from_millis(35);
+pub(super) const SELECT_VERIFY_ATTEMPTS: usize = 6;
 const INPUT_SETTLE_DELAY: Duration = Duration::from_millis(35);
 
 impl Runtime {
@@ -195,6 +196,58 @@ where
         }
         let steps = input_steps(action, parameters, &prepared, false)?;
         send_input(steps).await?;
+    } else if action == "select" {
+        let Some(select_token) = prepared["select_token"].as_str().map(str::to_owned) else {
+            return Ok(json!({
+                "status": "refused",
+                "reason": "select_not_applied: browser extension is out of date and could not verify selection; restart the node to refresh it, or rerun `nyxid node setup --machine --browser` on native installs to update managed browser policies",
+            }));
+        };
+        let already_selected = prepared["already_selected"] == true;
+        if !already_selected {
+            let steps = input_steps(action, parameters, &prepared, true)?;
+            send_input(steps).await?;
+        }
+        let mut verify = parameters.clone();
+        if let Some(object) = verify.as_object_mut() {
+            object.remove("text");
+            object.remove("key");
+            object.remove("value");
+        }
+        verify["action"] = json!("_verify_select");
+        verify["tab_id"] = tab_id.clone();
+        verify["select_token"] = json!(select_token);
+        let max_attempts = if already_selected {
+            1
+        } else {
+            SELECT_VERIFY_ATTEMPTS
+        };
+        for attempt in 0..max_attempts {
+            if cancelled() {
+                bail!("browser input cancelled");
+            }
+            if !already_selected {
+                tokio::time::sleep(settle_delay).await;
+                if cancelled() {
+                    bail!("browser input cancelled");
+                }
+            }
+            let last = attempt + 1 == max_attempts;
+            verify["finish"] = json!(last);
+            let verified = send_extension(verify.clone()).await?;
+            if verified["status"] != "ok" {
+                return Ok(verified);
+            }
+            if verified["matched"] == true {
+                break;
+            }
+            if last {
+                return Ok(json!({
+                    "status": "refused",
+                    "reason": select_refusal_reason(&verified),
+                }));
+            }
+        }
     } else {
         let steps = input_steps(action, parameters, &prepared, true)?;
         send_input(steps).await?;
@@ -272,7 +325,9 @@ fn input_steps(
             for _ in 0..option {
                 steps.push(("press_key", json!({"key":"DOWN"})));
             }
-            steps.push(("press_key", json!({"key":"ENTER"})));
+            if prepared["listbox"] != true {
+                steps.push(("press_key", json!({"key":"ENTER"})));
+            }
         }
         _ => {}
     }
@@ -284,6 +339,20 @@ fn key(value: &str) -> String {
         .strip_prefix("Arrow")
         .unwrap_or(value)
         .to_ascii_uppercase()
+}
+
+pub(super) fn select_refusal_reason(verified: &Value) -> &'static str {
+    if verified["value_matched"] != true {
+        "select_not_applied: selected option did not match requested value; observe before retrying"
+    } else if verified["input_fired"] != true && verified["change_fired"] != true {
+        "select_not_applied: select input and change events did not fire; observe before retrying"
+    } else if verified["input_fired"] != true {
+        "select_not_applied: select input event did not fire; observe before retrying"
+    } else if verified["change_fired"] != true {
+        "select_not_applied: select change event did not fire; observe before retrying"
+    } else {
+        "select_not_applied: selection could not be confirmed; observe before retrying"
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +936,447 @@ mod tests {
             assert_eq!(pairs, vec![("note".to_owned(), "approved 42".to_owned())]);
         }
         server.abort();
+    }
+
+    fn ready_select(option: u64, already_selected: bool, listbox: bool) -> Value {
+        json!({
+            "status": "ready",
+            "tab_id": "42",
+            "focused": true,
+            "text_entry": false,
+            "option": option,
+            "already_selected": already_selected,
+            "select_token": "tok-select-1",
+            "listbox": listbox,
+            "point": {
+                "x": 100.5,
+                "y": 18.5,
+                "screen_x": 1.0,
+                "screen_y": 1.0,
+                "ui_x": 4.0,
+                "ui_y": 87.0,
+                "dpr": 1.0
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn secure_select_verifies_value_and_events_and_submits_high_with_disabled_option() {
+        use axum::{Router, routing::get};
+
+        let posts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = posts.clone();
+        let app = Router::new().route(
+            "/priority-form",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html")],
+                    r#"<!doctype html><form method="post" action="/priority-form"><select name="priority" aria-label="Priority"><option>Normal</option><option disabled>Retired</option><option>High</option><option>Urgent</option></select><button type="submit">Submit</button></form>"#,
+                )
+            })
+            .post(move |body: String| {
+                let recorded = recorded.clone();
+                async move {
+                    recorded.lock().unwrap().push(body);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/html")],
+                        "<!doctype html><title>Saved</title><h1>Saved</h1>",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let form_url = format!("http://{}/priority-form", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        struct SelectState {
+            options: Vec<(&'static str, bool)>,
+            selected_index: usize,
+            expected_value: String,
+            input_fired: bool,
+            change_fired: bool,
+        }
+        let state = Arc::new(Mutex::new(SelectState {
+            options: vec![
+                ("Normal", false),
+                ("Retired", true),
+                ("High", false),
+                ("Urgent", false),
+            ],
+            selected_index: 0,
+            expected_value: String::new(),
+            input_fired: false,
+            change_fired: false,
+        }));
+        let ext_requests = Arc::new(Mutex::new(Vec::new()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let run_extension = {
+            let state = state.clone();
+            let ext_requests = ext_requests.clone();
+            let form_url = form_url.clone();
+            move |req: Value| {
+                let state = state.clone();
+                let ext_requests = ext_requests.clone();
+                let form_url = form_url.clone();
+                async move {
+                    ext_requests.lock().unwrap().push(req.clone());
+                    let mut s = state.lock().unwrap();
+                    match req["action"].as_str().unwrap() {
+                        "_prepare" if req["input_action"] == "select" => {
+                            let target = req["value"].as_str().unwrap();
+                            let enabled: Vec<(usize, &str)> = s
+                                .options
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (_, disabled))| !disabled)
+                                .map(|(i, (val, _))| (i, *val))
+                                .collect();
+                            let Some(enabled_pos) =
+                                enabled.iter().position(|(_, val)| *val == target)
+                            else {
+                                return Ok(json!({
+                                    "status": "refused",
+                                    "reason": "invalid_option: option is disabled",
+                                }));
+                            };
+                            let (dom_idx, _) = enabled[enabled_pos];
+                            s.expected_value = target.to_owned();
+                            s.input_fired = false;
+                            s.change_fired = false;
+                            Ok(ready_select(
+                                enabled_pos as u64,
+                                s.selected_index == dom_idx,
+                                false,
+                            ))
+                        }
+                        "_prepare" => Ok(json!({
+                            "status": "ready",
+                            "tab_id": "42",
+                            "focused": true,
+                            "text_entry": false,
+                            "point": {
+                                "x": 100.5, "y": 42.5,
+                                "screen_x": 1.0, "screen_y": 1.0,
+                                "ui_x": 4.0, "ui_y": 87.0, "dpr": 1.0
+                            }
+                        })),
+                        "_verify_select" => {
+                            let (current, disabled) = s.options[s.selected_index];
+                            let value_matched = !disabled && current == s.expected_value;
+                            let matched = value_matched && s.input_fired && s.change_fired;
+                            Ok(json!({
+                                "status": "ok",
+                                "tab_id": "42",
+                                "matched": matched,
+                                "value_matched": value_matched,
+                                "input_fired": s.input_fired,
+                                "change_fired": s.change_fired,
+                                "already_selected": false,
+                            }))
+                        }
+                        "snapshot" => Ok(json!({
+                            "status": "ok",
+                            "snapshot": {"url": form_url, "tab_id": "42"}
+                        })),
+                        other => panic!("unexpected extension action: {other}"),
+                    }
+                }
+            }
+        };
+
+        let run_input = {
+            let state = state.clone();
+            let client = client.clone();
+            let form_url = form_url.clone();
+            move |steps: Vec<(&'static str, Value)>| {
+                let state = state.clone();
+                let client = client.clone();
+                let form_url = form_url.clone();
+                async move {
+                    let mut submit_body = None;
+                    {
+                        let mut s = state.lock().unwrap();
+                        let enabled_dom_indices: Vec<usize> = s
+                            .options
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, disabled))| !disabled)
+                            .map(|(i, _)| i)
+                            .collect();
+                        let mut popup_open = false;
+                        let mut highlighted_enabled = 0usize;
+                        for (tool, args) in steps {
+                            match tool {
+                                "click" => {
+                                    let y = args["y"].as_f64().unwrap();
+                                    if (y - 106.5).abs() < 1.0 {
+                                        popup_open = true;
+                                        highlighted_enabled = enabled_dom_indices
+                                            .iter()
+                                            .position(|&i| i == s.selected_index)
+                                            .unwrap_or(0);
+                                    } else if (y - 130.5).abs() < 1.0 {
+                                        submit_body = Some(format!(
+                                            "priority={}",
+                                            s.options[s.selected_index].0
+                                        ));
+                                    }
+                                }
+                                "press_key" if popup_open => match args["key"].as_str().unwrap() {
+                                    "HOME" => highlighted_enabled = 0,
+                                    "DOWN" => {
+                                        highlighted_enabled = (highlighted_enabled + 1)
+                                            .min(enabled_dom_indices.len() - 1);
+                                    }
+                                    "ENTER" => {
+                                        popup_open = false;
+                                        let next = enabled_dom_indices[highlighted_enabled];
+                                        if next != s.selected_index {
+                                            s.selected_index = next;
+                                            s.input_fired = true;
+                                            s.change_fired = true;
+                                        }
+                                    }
+                                    other => panic!("unexpected key: {other}"),
+                                },
+                                other => panic!("unexpected step: {other}"),
+                            }
+                        }
+                    }
+                    if let Some(body) = submit_body {
+                        let response = client
+                            .post(&form_url)
+                            .header(
+                                reqwest::header::CONTENT_TYPE,
+                                "application/x-www-form-urlencoded",
+                            )
+                            .body(body)
+                            .send()
+                            .await
+                            .unwrap();
+                        assert!(response.status().is_success());
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        let selected = execute_secure_action(
+            &json!({"action": "select", "ref": "f0:priority", "value": "High"}),
+            run_extension.clone(),
+            run_input.clone(),
+            || false,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected["status"], "ok");
+        assert_eq!(selected["input_mode"], "trusted");
+        assert!(
+            ext_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|req| req["action"] == "_verify_select"
+                    && req["select_token"] == "tok-select-1"),
+            "select must confirm value and events through _verify_select before returning ok"
+        );
+
+        let clicked = execute_secure_action(
+            &json!({"action": "click", "ref": "f0:submit"}),
+            run_extension,
+            run_input,
+            || false,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(clicked["status"], "ok");
+
+        let received = posts.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0], "priority=High");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn secure_select_refuses_when_value_mismatches_or_events_do_not_fire() {
+        for (value_matched, input_fired, change_fired, expected_fragment) in [
+            (false, true, true, "did not match"),
+            (true, false, false, "input and change"),
+            (true, true, false, "change event"),
+            (true, false, true, "input event"),
+        ] {
+            let calls = Arc::new(Mutex::new(0usize));
+            let params = json!({"action": "select", "ref": "f0:priority", "value": "High"});
+            let result = execute_secure_action(
+                &params,
+                move |req| {
+                    let calls = calls.clone();
+                    async move {
+                        *calls.lock().unwrap() += 1;
+                        match req["action"].as_str().unwrap() {
+                            "_prepare" => Ok(ready_select(1, false, false)),
+                            "_verify_select" => Ok(json!({
+                                "status": "ok",
+                                "tab_id": "42",
+                                "matched": false,
+                                "value_matched": value_matched,
+                                "input_fired": input_fired,
+                                "change_fired": change_fired,
+                                "already_selected": false,
+                            })),
+                            other => panic!("must not snapshot on refused select, got {other}"),
+                        }
+                    }
+                },
+                |_steps| async move { Ok(()) },
+                || false,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["status"], "refused", "{result}");
+            let reason = result["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("select_not_applied:") && reason.contains(expected_fragment),
+                "unexpected refusal reason: {reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secure_select_refuses_disabled_option_without_sending_input() {
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let result = execute_secure_action(
+            &json!({"action": "select", "ref": "f0:priority", "value": "Retired"}),
+            |_req| async move {
+                Ok(json!({
+                    "status": "refused",
+                    "reason": "invalid_option: option is disabled",
+                }))
+            },
+            |steps| {
+                let batches = batches.clone();
+                async move {
+                    batches.lock().unwrap().push(steps);
+                    Ok(())
+                }
+            },
+            || false,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "refused");
+        assert_eq!(result["reason"], "invalid_option: option is disabled");
+        assert!(batches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn secure_select_confirms_already_selected_option_without_sending_keys() {
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(VecDeque::from([
+            ready_select(0, true, false),
+            json!({
+                "status": "ok",
+                "tab_id": "42",
+                "matched": true,
+                "value_matched": true,
+                "input_fired": false,
+                "change_fired": false,
+                "already_selected": true,
+            }),
+            json!({"status": "ok", "snapshot": {"url": "http://127.0.0.1:4100/form", "tab_id": "42"}}),
+        ])));
+        let result = execute_secure_action(
+            &json!({"action": "select", "ref": "f0:priority", "value": "Normal"}),
+            |_req| {
+                let replies = replies.clone();
+                async move { Ok(replies.lock().unwrap().pop_front().unwrap()) }
+            },
+            |steps| {
+                let batches = batches.clone();
+                async move {
+                    batches.lock().unwrap().push(steps);
+                    Ok(())
+                }
+            },
+            || false,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["input_mode"], "trusted");
+        assert!(
+            batches.lock().unwrap().is_empty(),
+            "already-selected option must not send popup keystrokes"
+        );
+    }
+
+    #[test]
+    fn listbox_select_steps_omit_enter_to_avoid_submitting_form() {
+        let steps = input_steps(
+            "select",
+            &json!({"action": "select", "ref": "f0:priority", "value": "High"}),
+            &ready_select(1, false, true),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                ("click", json!({"x": 105.5, "y": 106.5})),
+                ("press_key", json!({"key": "HOME"})),
+                ("press_key", json!({"key": "DOWN"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn secure_select_refuses_when_extension_omits_select_token() {
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let mut stale_prepared = ready(true, Some(false));
+        stale_prepared["option"] = json!(1);
+        let result = execute_secure_action(
+            &json!({"action": "select", "ref": "f0:priority", "value": "High"}),
+            move |_req| {
+                let stale_prepared = stale_prepared.clone();
+                async move { Ok(stale_prepared) }
+            },
+            |steps| {
+                let batches = batches.clone();
+                async move {
+                    batches.lock().unwrap().push(steps);
+                    Ok(())
+                }
+            },
+            || false,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "refused");
+        let reason = result["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("select_not_applied:")
+                && reason.contains("out of date")
+                && reason.contains("restart the node")
+                && reason.contains("nyxid node setup --machine --browser"),
+            "missing-token refusal must explain how to update the extension, got: {reason}"
+        );
+        assert!(batches.lock().unwrap().is_empty());
     }
 }

@@ -41,7 +41,7 @@
       ref: ref(element), role: role(element), label: label(element),
       ...(element instanceof HTMLInputElement ? {kind: element.type, protected: secret(element)} : {}),
       ...(element.disabled ? {disabled: true} : {}),
-      ...(element instanceof HTMLSelectElement ? {options: Array.from(element.options).slice(0, 12).map(option => ({label: clip(option.label), value: clip(option.value)}))} : {}),
+      ...(element instanceof HTMLSelectElement ? {options: Array.from(element.options).slice(0, 12).map(option => ({label: clip(option.label), value: clip(option.value), ...(optionDisabled(option) ? {disabled: true} : {})}))} : {}),
     }));
     let text = '', textMore = false;
     const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -82,7 +82,101 @@
       element.matches('textarea') ||
       (element instanceof HTMLInputElement &&
         ['text','email','tel','url','search','number','password'].includes(element.type)));
-  function prepare(request) {
+  const optionDisabled = option =>
+    Boolean(option.disabled || option.closest?.('optgroup[disabled]'));
+  const optionHidden = option => {
+    if (option.hidden || option.closest?.('optgroup[hidden]')) return true;
+    try {
+      return getComputedStyle(option)?.display === 'none';
+    } catch {
+      return false;
+    }
+  };
+  function selectOption(element, value) {
+    if (!(element instanceof HTMLSelectElement) || typeof value !== 'string') {
+      throw new Error('invalid_option');
+    }
+    const options = Array.from(element.options);
+    const selectable = options.filter(option => !optionDisabled(option) && !optionHidden(option));
+    const enabledIndex = selectable.findIndex(option => option.value === value);
+    if (enabledIndex < 0) {
+      if (options.some(option => option.value === value && optionDisabled(option))) {
+        throw new Error('invalid_option: option is disabled');
+      }
+      throw new Error('invalid_option');
+    }
+    const option = selectable[enabledIndex];
+    const domIndex = options.indexOf(option);
+    const current = options[element.selectedIndex];
+    return {
+      option,
+      domIndex,
+      enabledIndex,
+      alreadySelected: current === option && element.value === option.value,
+      listbox: Boolean(element.multiple) || Number(element.size) > 1,
+    };
+  }
+  const pendingSelects = new Map();
+  function clearSelectWatch(token) {
+    const state = pendingSelects.get(token);
+    if (!state) return null;
+    clearTimeout(state.timer);
+    state.element.removeEventListener('input', state.onInput);
+    state.element.removeEventListener('change', state.onChange);
+    pendingSelects.delete(token);
+    return state;
+  }
+  function armSelectWatch(element, choice) {
+    for (const [token, existing] of pendingSelects) {
+      if (existing.element === element || pendingSelects.size >= 16) clearSelectWatch(token);
+    }
+    const token = crypto.randomUUID();
+    const state = {
+      element,
+      expectedValue: choice.option.value,
+      alreadySelected: choice.alreadySelected,
+      inputFired: false,
+      changeFired: false,
+      onInput() { state.inputFired = true; },
+      onChange() { state.changeFired = true; },
+      timer: setTimeout(() => clearSelectWatch(token), 30000),
+    };
+    state.timer?.unref?.();
+    element.addEventListener('input', state.onInput);
+    element.addEventListener('change', state.onChange);
+    pendingSelects.set(token, state);
+    return token;
+  }
+  function verifySelect(request) {
+    const token = request.select_token;
+    const state = typeof token === 'string' ? pendingSelects.get(token) : null;
+    if (!state) throw new Error('select_not_applied: selection verification token expired');
+    const element = state.element;
+    if (!element.isConnected) {
+      clearSelectWatch(token);
+      throw new Error('stale_ref: select element disconnected');
+    }
+    if (element.disabled) {
+      clearSelectWatch(token);
+      throw new Error('element_disabled');
+    }
+    const selected = element.options[element.selectedIndex];
+    const valueMatched = Boolean(selected) &&
+      !optionDisabled(selected) &&
+      selected.value === state.expectedValue &&
+      element.value === state.expectedValue;
+    const eventsFired = state.alreadySelected || (state.inputFired && state.changeFired);
+    const matched = valueMatched && eventsFired;
+    if (matched || request.finish) clearSelectWatch(token);
+    return {
+      matched,
+      value_matched: valueMatched,
+      input_fired: state.inputFired,
+      change_fired: state.changeFired,
+      already_selected: state.alreadySelected,
+    };
+  }
+  function prepare(request, armSelect = false) {
     const action = request.input_action;
     const element = request.ref ? target(request.ref) : document.activeElement;
     if (!element || !visible(element)) throw new Error('stale_ref');
@@ -100,17 +194,19 @@
       element.focus({preventScroll:true});
       if (document.activeElement !== element) throw new Error('input_not_writable: target cannot receive keys');
     }
-    let option;
-    if (action === 'select') {
-      if (!(element instanceof HTMLSelectElement)) throw new Error('invalid_option');
-      option = Array.from(element.options).findIndex(o => o.value === request.value && !o.disabled);
-      if (option < 0) throw new Error('invalid_option');
-    }
+    const choice = action === 'select' ? selectOption(element, request.value) : null;
+    const point = geometry(element);
+    const selectToken = choice && armSelect ? armSelectWatch(element, choice) : undefined;
     return {
-      point: geometry(element),
+      point,
       focused: document.visibilityState === 'visible' && document.hasFocus() && document.activeElement === element,
       text_entry: textEntry(element),
-      ...(option !== undefined ? {option} : {}),
+      ...(choice ? {
+        option: choice.enabledIndex,
+        already_selected: choice.alreadySelected,
+        listbox: choice.listbox,
+        ...(selectToken ? {select_token: selectToken} : {}),
+      } : {}),
     };
   }
   function target(id) {
@@ -129,7 +225,8 @@
   async function act(request) {
     if (['click','type','select','press'].includes(request.action)) prepare({...request,input_action:request.action});
     switch (request.action) {
-      case "_prepare": prepare(request); await painted(); return prepare(request);
+      case "_prepare": prepare(request, false); await painted(); return prepare(request, true);
+      case "_verify_select": return verifySelect(request);
       case "_visibility": return {x:innerWidth/2,y:innerHeight/2,width:innerWidth,height:innerHeight,visible_rect:{left:0,top:0,right:innerWidth,bottom:innerHeight}};
       case '_history': {
         if (!['back', 'forward'].includes(request.direction)) throw new Error('action_not_supported');
@@ -156,10 +253,27 @@
       }
       case 'select': {
         const element = target(request.ref);
-        if (!(element instanceof HTMLSelectElement) || typeof request.value !== 'string' || !Array.from(element.options).some(o => o.value === request.value && !o.disabled)) throw new Error('invalid_option');
-        element.value = request.value;
-        element.dispatchEvent(new Event('input', {bubbles: true}));
-        element.dispatchEvent(new Event('change', {bubbles: true}));
+        const choice = selectOption(element, request.value);
+        let inputFired = false, changeFired = false;
+        const onInput = () => { inputFired = true; };
+        const onChange = () => { changeFired = true; };
+        element.addEventListener('input', onInput);
+        element.addEventListener('change', onChange);
+        try {
+          element.selectedIndex = choice.domIndex;
+          element.dispatchEvent(new Event('input', {bubbles: true}));
+          element.dispatchEvent(new Event('change', {bubbles: true}));
+        } finally {
+          element.removeEventListener('input', onInput);
+          element.removeEventListener('change', onChange);
+        }
+        const selected = element.options[element.selectedIndex];
+        if (!selected || optionDisabled(selected) || selected.value !== choice.option.value || element.value !== choice.option.value) {
+          throw new Error('select_not_applied: selected option did not match requested value');
+        }
+        if (!inputFired || !changeFired) {
+          throw new Error('select_not_applied: select input and change events did not fire');
+        }
         break;
       }
       case 'press': {

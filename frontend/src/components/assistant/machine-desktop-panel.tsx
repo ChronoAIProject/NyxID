@@ -24,14 +24,122 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  DESKTOP_INPUT_MAX_BYTES,
+  DESKTOP_OWNER_FIELD_MAX_BYTES,
+  DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
+  OwnerFieldTracker,
   desktopFrame,
   desktopInput,
+  desktopInputError,
   desktopUrl,
   desktopPoint,
+  desktopPointerRelease,
   desktopKey,
   desktopActivity,
+  planDesktopPaste,
   type DesktopActivity,
+  type DesktopInputErrorReason,
+  type DesktopPointerStart,
 } from "@/lib/machine-desktop";
+import { getFormattingLocale } from "@/lib/formatting-locale";
+
+type InputNotice =
+  | {
+      readonly kind: "paste_too_large";
+      readonly bytes: number;
+      readonly limitBytes: number;
+    }
+  | {
+      readonly kind: "paste_field_remaining";
+      readonly bytes: number;
+      readonly remainingBytes: number;
+      readonly limitBytes: number;
+    }
+  | { readonly kind: "socket_busy" }
+  | {
+      readonly kind: "node_refused";
+      readonly inputTool: string;
+      readonly reason: DesktopInputErrorReason;
+      readonly limitBytes?: number;
+    };
+
+function formatInputNotice(notice: InputNotice): string {
+  const locale = getFormattingLocale();
+  const formatBytes = (value: number) => value.toLocaleString(locale);
+  switch (notice.kind) {
+    case "paste_too_large":
+      return translateUi(
+        "Paste is too large ({{bytes}} bytes; limit is {{limit}} bytes). Nothing was sent. Paste the text in smaller parts.",
+        {
+          bytes: formatBytes(notice.bytes),
+          limit: formatBytes(notice.limitBytes),
+        },
+      );
+    case "paste_field_remaining":
+      return translateUi(
+        "Paste is too large for the current field ({{bytes}} bytes; {{remaining}} of {{limit}} bytes left). Nothing was sent. Click the field or press a key, or paste in smaller parts.",
+        {
+          bytes: formatBytes(notice.bytes),
+          remaining: formatBytes(notice.remainingBytes),
+          limit: formatBytes(notice.limitBytes),
+        },
+      );
+    case "socket_busy":
+      return translateUi(
+        "The desktop connection is busy. Nothing was sent. Wait a moment and paste again.",
+      );
+    case "node_refused": {
+      if (notice.reason === "field_limit_exceeded") {
+        return translateUi(
+          "The machine refused text input because the current field reached its {{limit}}-byte limit. Check what was entered, then click the field or press a key before pasting the rest.",
+          {
+            limit: formatBytes(
+              notice.limitBytes ?? DESKTOP_OWNER_FIELD_MAX_BYTES,
+            ),
+          },
+        );
+      }
+      if (
+        notice.reason === "text_limit_exceeded" ||
+        notice.reason === "input_limit_exceeded"
+      ) {
+        const fallback =
+          notice.reason === "text_limit_exceeded"
+            ? DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES
+            : DESKTOP_INPUT_MAX_BYTES;
+        return translateUi(
+          "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.",
+          {
+            limit: formatBytes(notice.limitBytes ?? fallback),
+          },
+        );
+      }
+      if (notice.reason === "redactor_full") {
+        return translateUi(
+          "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.",
+        );
+      }
+      if (notice.reason === "input_queue_full") {
+        return translateUi(
+          "The machine's input queue is full and refused an input event. Wait a moment, check the remote field, and retry.",
+        );
+      }
+      if (notice.reason === "paste_not_accepted") {
+        return translateUi(
+          "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.",
+        );
+      }
+      if (notice.inputTool === "type_text") {
+        return translateUi(
+          "The machine refused text input. Check the remote field before submitting so partial text is not sent.",
+        );
+      }
+      return translateUi(
+        "The machine refused an input event. Check the remote screen before continuing.",
+      );
+    }
+  }
+}
 
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
 export type DesktopStatus = "live" | "attention" | "offline";
@@ -136,19 +244,14 @@ export function MachineDesktopPanel({
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
   const sequence = useRef(0n);
+  const fieldTracker = useRef(new OwnerFieldTracker());
   const lastMove = useRef(0);
   const granted = useRef(false);
   const controlIntent = useRef(false);
   const send = useRef<(value: string | ArrayBuffer) => boolean>(() => false);
   const pressedKeys = useRef(new Set<string>());
   const composing = useRef(false);
-  const pointer = useRef<{
-    x: number;
-    y: number;
-    at: number;
-    id: number;
-    button: string;
-  } | null>(null);
+  const pointer = useRef<(DesktopPointerStart & { readonly id: number }) | null>(null);
   const [display, setDisplay] = useState<"secure" | "dev">(initialDisplay);
   const [contextId, setContextId] = useState<string | undefined>(
     initialContextId ?? undefined,
@@ -166,6 +269,7 @@ export function MachineDesktopPanel({
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
   const [error, setError] = useState<string>();
+  const [inputNotice, setInputNotice] = useState<InputNotice>();
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
     if (connected) return;
@@ -216,6 +320,8 @@ export function MachineDesktopPanel({
     if (type === "hand_back") {
       controlIntent.current = false;
       granted.current = false;
+      fieldTracker.current.reset();
+      setInputNotice(undefined);
       pointer.current = null;
       pressedKeys.current.clear();
       composing.current = false;
@@ -232,6 +338,7 @@ export function MachineDesktopPanel({
     setInterruption(undefined);
     setWaitingNetwork(false);
     setError(undefined);
+    setInputNotice(undefined);
     setStalled(false);
     let retryTimer: number | undefined;
     let cleanupSocket: (() => void) | undefined;
@@ -267,6 +374,7 @@ export function MachineDesktopPanel({
       );
       session.current = "";
       sequence.current = 0n;
+      fieldTracker.current.reset();
       pointer.current = null;
       ws.binaryType = "arraybuffer";
       socket.current = ws;
@@ -277,7 +385,9 @@ export function MachineDesktopPanel({
       let drawnAt: number | undefined;
       const dropControl = () => {
         granted.current = false;
-        if (pointer.current && target?.hasPointerCapture(pointer.current.id)) {
+        fieldTracker.current.reset();
+        setInputNotice(undefined);
+        if (pointer.current && target?.hasPointerCapture?.(pointer.current.id)) {
           target.releasePointerCapture(pointer.current.id);
         }
         pointer.current = null;
@@ -364,6 +474,18 @@ export function MachineDesktopPanel({
         if (disposed) return;
         if (event.data instanceof ArrayBuffer) {
           if (!session.current) return;
+          const refusal = desktopInputError(event.data, session.current);
+          if (refusal) {
+            if (granted.current) {
+              setInputNotice({
+                kind: "node_refused",
+                inputTool: refusal.inputTool,
+                reason: refusal.reason,
+                limitBytes: refusal.limitBytes,
+              });
+            }
+            return;
+          }
           const update = desktopActivity(event.data, session.current);
           if (update) {
             activity = update;
@@ -432,12 +554,15 @@ export function MachineDesktopPanel({
             ) {
               if (typeof message.name === "string") setMachineName(message.name);
               session.current = message.session_id;
+              sequence.current = 0n;
+              fieldTracker.current.reset();
               established = true;
               window.clearTimeout(errorTimer);
               watchStatus();
               setConnected(true);
               setStalled(false);
               setError(undefined);
+              setInputNotice(undefined);
               setInterruption(undefined);
               firstFrameTimer = window.setTimeout(() => {
                 if (disposed) return;
@@ -464,7 +589,10 @@ export function MachineDesktopPanel({
               const allowed = controlIntent.current && drawnAt !== undefined &&
                 message.controls && message.controller === "owner";
               if (allowed) {
-                granted.current = true;
+                if (!granted.current) {
+                  granted.current = true;
+                  fieldTracker.current.reset();
+                }
                 setControls(true);
               } else if (granted.current) {
                 controlIntent.current = false;
@@ -564,15 +692,83 @@ export function MachineDesktopPanel({
         socket.current?.readyState !== WebSocket.OPEN ||
         socket.current.bufferedAmount > 65536
       )
-        return;
-      if (!session.current) return;
+        return false;
+      if (!session.current) return false;
       let frame: ArrayBuffer;
       try {
         frame = desktopInput(session.current, sequence.current + 1n, tool, args);
       } catch {
+        return false;
+      }
+      if (!send.current(frame)) return false;
+      sequence.current++;
+      const resetsField =
+        tool === "click" ||
+        tool === "drag" ||
+        tool === "hotkey" ||
+        (tool === "press_key" && args.key !== "BACKSPACE");
+      fieldTracker.current.record(tool, args);
+      if (resetsField) {
+        setInputNotice((current) =>
+          current?.kind === "paste_field_remaining" ||
+          (current?.kind === "node_refused" &&
+            current.reason === "field_limit_exceeded")
+            ? undefined
+            : current,
+        );
+      }
+      return true;
+    },
+    [],
+  );
+  const sendText = useCallback(
+    (text: string) => {
+      if (!granted.current) return;
+      const plan = planDesktopPaste(text, fieldTracker.current.bytes);
+      if (plan.kind === "empty") return;
+      if (plan.kind === "too_large") {
+        setInputNotice(
+          plan.usedFieldBytes > 0 && plan.bytes <= plan.limitBytes
+            ? {
+                kind: "paste_field_remaining",
+                bytes: plan.bytes,
+                remainingBytes: plan.remainingBytes,
+                limitBytes: plan.limitBytes,
+              }
+            : {
+                kind: "paste_too_large",
+                bytes: plan.bytes,
+                limitBytes: plan.limitBytes,
+              },
+        );
         return;
       }
-      if (send.current(frame)) sequence.current++;
+      const ws = socket.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN || !session.current) return;
+      if (ws.bufferedAmount > 65536) {
+        setInputNotice({ kind: "socket_busy" });
+        return;
+      }
+      const baseSequence = sequence.current;
+      let frames: ArrayBuffer[];
+      try {
+        frames = plan.chunks.map((chunk, index) =>
+          desktopInput(
+            session.current,
+            baseSequence + BigInt(index + 1),
+            "type_text",
+            { text: chunk },
+          ),
+        );
+      } catch {
+        return;
+      }
+      for (let i = 0; i < frames.length; i++) {
+        if (!send.current(frames[i]!)) return;
+        sequence.current = baseSequence + BigInt(i + 1);
+        fieldTracker.current.record("type_text", { text: plan.chunks[i]! });
+      }
+      setInputNotice(undefined);
     },
     [],
   );
@@ -588,6 +784,9 @@ export function MachineDesktopPanel({
         )
       : undefined;
   };
+  useEffect(() => {
+    if (!controls) pointer.current = null;
+  }, [controls]);
   useEffect(() => {
     const target = canvas.current;
     if (!target || !controls) return;
@@ -755,8 +954,9 @@ export function MachineDesktopPanel({
           height={800}
           tabIndex={controls ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
-          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair" : "cursor-default"}`}
+          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
+            if (event.pointerType === "touch") return;
             const position = point(event);
             if (
               position &&
@@ -769,14 +969,21 @@ export function MachineDesktopPanel({
           }}
           onPointerDown={(event) => {
             const position = point(event);
-            if (!granted.current || !position) return;
+            if (!granted.current || !position || event.isPrimary === false || pointer.current) return;
             event.preventDefault();
             event.currentTarget.focus();
-            event.currentTarget.setPointerCapture(event.pointerId);
+            try {
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+            } catch {
+              /* Synthetic or ended pointers cannot be captured. */
+            }
             pointer.current = {
               ...position,
+              clientX: event.clientX,
+              clientY: event.clientY,
               at: performance.now(),
               id: event.pointerId,
+              pointerType: event.pointerType,
               button:
                 event.button === 2
                   ? "right"
@@ -787,48 +994,41 @@ export function MachineDesktopPanel({
           }}
           onPointerUp={(event) => {
             const start = pointer.current;
-            pointer.current = null;
             if (!start || start.id !== event.pointerId) return;
-            event.currentTarget.releasePointerCapture(event.pointerId);
+            pointer.current = null;
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
             const end = point(event);
             if (!end) return;
-            if (Math.hypot(end.x - start.x, end.y - start.y) > 4)
-              input("drag", {
-                from_x: start.x,
-                from_y: start.y,
-                to_x: end.x,
-                to_y: end.y,
-                button: start.button,
-                duration_ms: Math.min(
-                  10000,
-                  Math.round(performance.now() - start.at),
-                ),
-              });
-            else input("click", { ...end, button: start.button, count: 1 });
+            const action = desktopPointerRelease(
+              start,
+              end,
+              event.clientX,
+              event.clientY,
+              performance.now(),
+            );
+            input(action.tool, action.args);
           }}
-          onPointerCancel={() => {
+          onPointerCancel={(event) => {
+            if (pointer.current?.id !== event.pointerId) return;
             pointer.current = null;
-          }}
-          onDoubleClick={(event) => {
-            const position = point(event);
-            if (position)
-              input("click", { ...position, button: "left", count: 2 });
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
           }}
           onContextMenu={(event) => {
             if (controls) event.preventDefault();
           }}
           onCompositionStart={() => { composing.current = granted.current; }}
           onCompositionEnd={(event) => {
-            if (composing.current && event.data)
-              input("type_text", { text: event.data });
+            if (composing.current && event.data) sendText(event.data);
             composing.current = false;
           }}
           onPaste={(event) => {
             if (controls) {
               event.preventDefault();
-              input("type_text", {
-                text: event.clipboardData.getData("text/plain").slice(0, 8192),
-              });
+              sendText(event.clipboardData.getData("text/plain"));
             }
           }}
           onKeyDown={(event) => {
@@ -861,7 +1061,7 @@ export function MachineDesktopPanel({
               !event.metaKey &&
               !event.altKey
             )
-              input("type_text", { text: event.key });
+              sendText(event.key);
             else if (modifiers.length)
               input("hotkey", { keys: [...modifiers, desktopKey(event.key)] });
             else input("press_key", { key: desktopKey(event.key) });
@@ -897,6 +1097,23 @@ export function MachineDesktopPanel({
           </p>
         ) : null}
       </div>
+      {!collapsed && inputNotice && connected && !error ? (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive"
+        >
+          <p className="min-w-0 flex-1">{formatInputNotice(inputNotice)}</p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-6 shrink-0 px-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => setInputNotice(undefined)}
+          >
+            {translateUi("Dismiss")}
+          </Button>
+        </div>
+      ) : null}
       {!collapsed && action && !controls && controller === "agent" ? (
         <p className="text-muted-foreground" aria-live="polite">{translateUi("Agent action: ")}{action}
         </p>

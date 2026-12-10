@@ -1,5 +1,6 @@
 /// <reference types="vitest/config" />
 import { defineConfig, type Plugin } from "vite"
+import coverageThresholds from "./coverage-thresholds.json" with { type: "json" }
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import path from "path"
@@ -331,9 +332,8 @@ export default defineConfig({
       // Run locally with `npm run test:coverage` and read per-file line % from
       // the text table.
       //
-      // Ratchet plan (W21 coverage push, issues #782-#787): raise FE lines to
-      // 30% by quarter end as those issues land. Keep this number and the CI
-      // PR-comment baseline in sync; bump only — never lower to force a pass.
+      // The shared threshold is also used by CI's coverage report and gate.
+      // See docs/TEST_COVERAGE_PLAN.md for the measured baseline and ratchet.
       provider: "v8",
       // `json-summary` feeds the CI delta comment + threshold gate; `lcov` is
       // the artifact + Codecov-compatible format; `text`/`html` are for humans.
@@ -341,9 +341,7 @@ export default defineConfig({
       reportsDirectory: "./coverage",
       // Fail the run (and therefore CI) when line coverage drops below the
       // enforced gate. Mirrors `cargo llvm-cov --fail-under-lines` for Rust.
-      thresholds: {
-        lines: 15,
-      },
+      thresholds: coverageThresholds,
       include: ["src/**/*.{ts,tsx}"],
       exclude: [
         "src/**/*.test.{ts,tsx}",
