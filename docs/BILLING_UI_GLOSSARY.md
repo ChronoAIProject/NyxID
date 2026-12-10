@@ -352,6 +352,10 @@ The existing Metrics selector and allowance gauges remain inside the breakdown.
 Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
+Selected allowance groups remain selected when their periods refresh while the
+service, metric, recurrence and constituent allowance IDs remain the same.
+Period dates and response order do not affect selection. Clearing the selection
+leaves it empty after refresh.
 
 Queries are scoped to the signed-in identity and selected billing owner. Benefit
 and organization wallet reads refresh every 30 seconds while the page is visible.
