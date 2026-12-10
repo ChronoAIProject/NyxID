@@ -16,7 +16,7 @@ function elements(root: Element): Element[] {
       ),
   ];
 }
-function setup(passwordAccount: boolean) {
+function setup(passwordAccount: boolean, verified = false) {
   let focus: () => (() => void) | void = () => {};
   let confirm: (() => void) | undefined;
   let failure = false;
@@ -28,6 +28,7 @@ function setup(passwordAccount: boolean) {
   const profile = {
     id: "account",
     email: "test@example.test",
+    email_verified: verified,
     display_name: "Test",
     mfa_enabled: true,
     has_password: passwordAccount,
@@ -35,6 +36,7 @@ function setup(passwordAccount: boolean) {
   };
   const jsx = (type: unknown, props: Element["props"]) => ({ type, props });
   const harness = hookHarness<Element>({
+    "../auth/ResendVerificationEmail": { ResendVerificationEmail: "ResendVerificationEmail" },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "@react-navigation/native": {
       useFocusEffect: (fn: typeof focus) => {
@@ -155,6 +157,16 @@ function setup(passwordAccount: boolean) {
     },
   };
 }
+
+test("Settings exposes email recovery only for an unverified profile", () => {
+  for (const verified of [false, true]) {
+    const env = setup(true, verified);
+    const resend = elements(env.harness.value()).find(node => node.type === "ResendVerificationEmail");
+    assert.equal(Boolean(resend), !verified);
+    if (resend) assert.equal(resend.props.email, "test@example.test");
+    env.harness.unmount();
+  }
+});
 
 test("password MFA disable requires both code and password and failed verification preserves enabled state", async () => {
   const env = setup(true);

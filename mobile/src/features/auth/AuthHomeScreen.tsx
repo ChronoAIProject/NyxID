@@ -7,6 +7,8 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { mfaPrompt } from "./mfaPrompt";
 import { accountWebUrl } from "../account/accountWebHandoff";
+import { useAccountWebsite } from "../account/useAccountWebsite";
+import { ResendVerificationEmail } from "./ResendVerificationEmail";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as WebBrowser from "expo-web-browser";
 import { useIsFocused } from "@react-navigation/native";
@@ -44,7 +46,7 @@ import {
 } from "./socialCallback";
 import { socialProviders, type SocialProvider } from "../../lib/auth/socialProviders";
 import { capture } from "../../lib/telemetry";
-import { getFrontendUrl } from "../../lib/env";
+import { getFrontendUrl, NYXID_APP_SCHEME } from "../../lib/env";
 import { useAuthTheme } from "./useAuthTheme";
 import { AuthTextInput } from "./AuthTextInput";
 import type { ThemeColors } from "../../theme/mobileTheme";
@@ -208,6 +210,7 @@ export function AuthHomeScreen({ navigation, route }: Props) {
   const [registrationNotice, setRegistrationNotice] = useLocalizedState<string | null>(null);
   const [registrationPending, setRegistrationPending] = useState(false);
   const registrationLock = useRef(false);
+  const { openWebsite, waitingForReturn, confirmReturn } = useAccountWebsite();
   const { signInWithSession } = useAuthSession();
   const isMountedRef = useRef(true);
   const emailLoginLock = useRef(false);
@@ -305,19 +308,26 @@ export function AuthHomeScreen({ navigation, route }: Props) {
   );
 
   useEffect(() => {
-    void Linking.getInitialURL().then((url) => {
-      if (!url) return;
+    const handleUrl = (url: string) => {
+      if (NYXID_APP_SCHEME === "nyxid" && url === "nyxid://auth/registration-return") {
+        setRegistrationNotice(() => translateApp("Sign in with the email and password you registered."));
+        if (Platform.OS === "ios" && registrationLock.current) {
+          void WebBrowser.dismissBrowser().catch(() => {});
+        }
+        return;
+      }
       void handleSocialCallback(url);
+    };
+    void Linking.getInitialURL().then((url) => {
+      if (url && isMountedRef.current) handleUrl(url);
     });
 
-    const subscription = Linking.addEventListener("url", ({ url }) => {
-      void handleSocialCallback(url);
-    });
+    const subscription = Linking.addEventListener("url", ({ url }) => handleUrl(url));
 
     return () => {
       subscription.remove();
     };
-  }, [handleSocialCallback]);
+  }, [handleSocialCallback, setRegistrationNotice]);
 
   const startSocialLogin = async (provider: SocialProvider) => {
     if (socialLoginLock.current || emailLoginLock.current) {
@@ -464,25 +474,43 @@ export function AuthHomeScreen({ navigation, route }: Props) {
   const launchInputLayout = useLaunchInput("login_email", focused && !!loginConfig?.emailAuthEnabled &&
     !mfaChallenge && !isAnyPending && !registrationPending, "auth-email");
   const openRegistration = async () => {
-    if (!loginConfig?.emailAuthEnabled || isAnyPending || mfaChallenge || registrationPending || registrationLock.current) return;
+    if (
+      !focusedRef.current ||
+      !loginConfig?.emailAuthEnabled ||
+      emailLoginLock.current ||
+      socialLoginLock.current ||
+      mfaChallenge ||
+      registrationLock.current
+    ) return;
+
+    const generation = authSessionGeneration();
+    const current = () =>
+      isMountedRef.current &&
+      focusedRef.current &&
+      authSessionGeneration() === generation;
     registrationLock.current = true;
     setRegistrationPending(true);
-    setRegistrationNotice(
-      () => (translateApp(
-        "Registration opens on the NyxID website. Close the browser to return here and sign in after verifying your email.",
-      )),
+    setRegistrationNotice(() =>
+      translateApp(
+        "Complete registration on the NyxID website and follow any verification instructions. Then return here to sign in.",
+      ),
     );
     try {
-      await WebBrowser.openBrowserAsync(
-        accountWebUrl(getFrontendUrl(), "/register"),
+      const returned = await openWebsite(
+        accountWebUrl(getFrontendUrl(), NYXID_APP_SCHEME === "nyxid" ? "/register?from=mobile" : "/register"),
       );
-      if (isMountedRef.current) setRegistrationNotice(
-          () => (translateApp(
-            "Returned from registration. Registration is not verified by closing the browser. Complete any email verification, then sign in below.",
-          )),
+      if (returned && current()) {
+        setRegistrationNotice(() =>
+          translateApp(
+            "Back from the NyxID website. Sign in here after you finish creating your account.",
+          ),
         );
+      }
     } catch (error) {
-      setLoginError(() => (resolveAuthError(error)));
+      if (current()) {
+        setRegistrationNotice(null);
+        setLoginError(() => resolveAuthError(error));
+      }
     } finally {
       registrationLock.current = false;
       if (isMountedRef.current) setRegistrationPending(false);
@@ -686,7 +714,21 @@ export function AuthHomeScreen({ navigation, route }: Props) {
             </Pressable>
           ) : null}
 
+          {waitingForReturn && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={translateApp("I'm back")}
+              onPress={confirmReturn}
+              style={styles.createAccountLink}
+            >
+              <Text style={styles.legalLink}>{translateApp("I'm back")}</Text>
+            </Pressable>
+          )}
+
           {/* Legal */}
+          {!mfaChallenge && (
+            <ResendVerificationEmail email={email} disabled={isAnyPending || registrationPending} />
+          )}
           <Text style={styles.legal}><Translation message="By continuing, you agree to {{terms}} and {{privacy}}." values={{ terms: <Text
               style={styles.legalLink}
               onPress={() => {
