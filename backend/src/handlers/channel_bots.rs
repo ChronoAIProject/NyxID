@@ -397,6 +397,8 @@ pub struct ChannelBotDiagnosticsResponse {
 
 #[derive(Debug)]
 pub struct ChannelBotHealthResponse {
+    /// Wire visibility is independent of permission to run owner recovery actions.
+    include_diagnostics: bool,
     pub answer_delivery: Option<crate::services::channel_bot_health::answer::Delivery>,
     pub discord_intake: Option<crate::services::channel_bot_health::discord::Intake>,
     pub diagnostics: ChannelBotDiagnosticsResponse,
@@ -429,7 +431,7 @@ impl serde::Serialize for ChannelBotHealthResponse {
         use serde::ser::SerializeStruct;
         let mut response = serializer.serialize_struct(
             "ChannelBotHealthResponse",
-            if self.can_write { 23 } else { 9 },
+            if self.include_diagnostics { 23 } else { 9 },
         )?;
         response.serialize_field("id", &self.id)?;
         response.serialize_field("platform", &self.platform)?;
@@ -440,7 +442,7 @@ impl serde::Serialize for ChannelBotHealthResponse {
         response.serialize_field("status", &self.status)?;
         response.serialize_field("webhook_registered", &self.webhook_registered)?;
         response.serialize_field("can_write", &self.can_write)?;
-        if self.can_write {
+        if self.include_diagnostics {
             if let Some(value) = &self.answer_delivery {
                 response.serialize_field("answer_delivery", value)?;
             }
@@ -686,6 +688,7 @@ fn health_with_intake(
         diagnostics.failure_reason = None;
     }
     ChannelBotHealthResponse {
+        include_diagnostics: true,
         answer_delivery: facts.answer_delivery,
         discord_intake: facts.discord_intake.clone(),
         id: bot.id.clone(),
@@ -1124,7 +1127,7 @@ async fn resolve_list_owner(
     state: &AppState,
     auth: &AuthUser,
     org_id: Option<&str>,
-) -> AppResult<String> {
+) -> AppResult<(String, bool)> {
     let actor = auth.user_id.to_string();
     if let Some(org_id) = org_id {
         let access = org_service::resolve_owner_access(&state.db, &actor, org_id).await?;
@@ -1136,9 +1139,9 @@ async fn resolve_list_owner(
                 "member access to the target org is required to list its channel bots".to_string(),
             ));
         }
-        Ok(org_id.to_string())
+        Ok((org_id.to_string(), access.can_write()))
     } else {
-        Ok(actor.to_string())
+        Ok((actor, true))
     }
 }
 
@@ -1617,38 +1620,51 @@ pub async fn list_bots(
             "scope and org_id cannot be combined".to_string(),
         ));
     }
-    let mut bots = match query.scope {
+    let (mut bots, single_owner_can_manage) = match query.scope {
         Some(ChannelBotListScope::All) => {
-            if super::login_client_context::require_first_party_human(&auth_user).is_ok() {
+            let bots = if super::login_client_context::require_first_party_human(&auth_user).is_ok()
+            {
                 channel_bot_service::list_accessible_bots(&state.db, &actor).await?
             } else {
                 channel_bot_service::list_all_bots(&state.db, &actor).await?
-            }
+            };
+            (bots, None)
         }
-        Some(ChannelBotListScope::User) => {
-            channel_bot_service::list_bots(&state.db, &actor).await?
-        }
+        Some(ChannelBotListScope::User) => (
+            channel_bot_service::list_bots(&state.db, &actor).await?,
+            Some(true),
+        ),
         None => {
-            let owner_id = resolve_list_owner(&state, &auth_user, query.org_id.as_deref()).await?;
-            channel_bot_service::list_bots(&state.db, &owner_id).await?
+            let (owner_id, can_manage) =
+                resolve_list_owner(&state, &auth_user, query.org_id.as_deref()).await?;
+            (
+                channel_bot_service::list_bots(&state.db, &owner_id).await?,
+                Some(can_manage),
+            )
         }
     };
     channel_bot_service::apply_manager_configuration_status(&state.db, &mut bots).await?;
     let total = bots.len() as u64;
-    let owners = crate::services::org_agent_service::owners_for_page(
-        &state.db,
-        &actor,
-        bots.iter().map(|bot| bot.user_id.as_str()).collect(),
-    )
-    .await?;
+    let owners = if single_owner_can_manage.is_none() {
+        crate::services::org_agent_service::owners_for_page(
+            &state.db,
+            &actor,
+            bots.iter().map(|bot| bot.user_id.as_str()).collect(),
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
     let items = bots
         .iter()
         .map(|bot| {
             let mut item = bot_to_item(bot);
-            let can_manage = bot.user_id == actor
-                || owners
-                    .get(&bot.user_id)
-                    .is_some_and(|(access, _)| access.can_write());
+            let can_manage = single_owner_can_manage.unwrap_or_else(|| {
+                bot.user_id == actor
+                    || owners
+                        .get(&bot.user_id)
+                        .is_some_and(|(access, _)| access.can_write())
+            });
             if !can_manage {
                 item.credential_source = None;
                 item.gateway_state = None;
@@ -1848,7 +1864,9 @@ pub async fn health(
         .await?
         .can_write();
     let gateway = channel_bot_service::gateway_linked(&state.db, &bot.id).await?;
-    Ok(Json(health_loaded(&state, &bot, gateway, can_write).await?))
+    let mut response = health_loaded(&state, &bot, gateway, can_write).await?;
+    response.include_diagnostics = can_write;
+    Ok(Json(response))
 }
 
 /// POST /api/v1/channel-bots/{id}/resubscribe
@@ -2207,9 +2225,21 @@ mod tests {
         }
         let gateway = serde_json::to_value(health_for(&bot, true, false)).unwrap();
         assert!(gateway.get("discord_intake").is_none());
-        assert!(gateway.get("recommended_action").is_none());
-        assert!(gateway.get("diagnostics").is_none());
+        assert!(gateway.get("recommended_action").is_some());
+        assert!(gateway.get("diagnostics").is_some());
         assert_eq!(gateway["can_write"], false);
+    }
+
+    #[test]
+    fn member_health_projection_is_separate_from_recovery_permission() {
+        let bot = make_telegram_bot();
+        let mut response = health_for(&bot, true, false);
+        response.include_diagnostics = false;
+        let member = serde_json::to_value(response).unwrap();
+        assert_eq!(member.as_object().unwrap().len(), 9);
+        assert!(member.get("recommended_action").is_none());
+        assert!(member.get("diagnostics").is_none());
+        assert_eq!(member["can_write"], false);
     }
 
     #[tokio::test]

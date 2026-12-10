@@ -84,6 +84,25 @@ def run():
     admin_health = call('GET', path + '/health', token=admin)
     assert admin_health['error'] == 'private-diagnostic' and admin_health['poll_error_count'] == 4
     assert admin_health['diagnostics']['last_webhook_error']['reason'] == 'private-health-error'
+    # Platform operators may inspect evidence without owner recovery rights.
+    # The restore marker is evidence only; this fixture performs no recovery.
+    db.nyxbot_channels.update_one({'_id': channel_id}, {'$set': {'org_restore_claim_id': 'fixture-restore'}})
+    platform_health = call('GET', '/api/v1/admin/channel-bots/' + bot_id + '/health', token=admin)
+    platform_list = call('GET', '/api/v1/admin/channel-bots?platform=lark', token=admin)
+    platform_row = next(row for row in platform_list if row['id'] == bot_id)
+    for health in (platform_health, platform_row):
+        assert health['can_write'] is False
+        assert health['error'] == 'private-diagnostic' and health['poll_error_count'] == 4
+        assert health['diagnostics'] == admin_health['diagnostics']
+        assert health['recommended_action'] == admin_health['recommended_action']
+        assert health['recommended_action_text'] == admin_health['recommended_action_text']
+        assert health['nyxbot_restore_state'] == 'in_flight'
+        assert 'include_diagnostics' not in health
+    checks.append('platform-admin detail and list retain diagnostics and in-flight restore evidence with can_write false')
+    for role in ('member', 'viewer'):
+        call('GET', '/api/v1/admin/channel-bots/' + bot_id + '/health', token=callers[role], statuses=(403,))
+        call('GET', '/api/v1/admin/channel-bots', token=callers[role], statuses=(403,))
+    checks.append('Member and Viewer cannot obtain the platform-admin diagnostic projection')
     allowed = {'id', 'platform', 'label', 'platform_bot_username', 'status', 'is_active', 'webhook_registered',
                'user_id', 'created_at', 'updated_at', 'can_manage'}
     for role in ('member', 'viewer'):
