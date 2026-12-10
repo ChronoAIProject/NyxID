@@ -2719,6 +2719,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "platform_manager_ingress_receipts: PlatformManagerIngress contains opaque sender, execution payer and recovery identities. Non-TTL admission receipts fence replay and pending delivery; they contain no message body and survive as restricted access/recovery bookkeeping.",
     },
     Entry {
+        collection: "gemini_call_signatures",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::SecretMaterial),
+        export_selector: ExportSelector::None,
+        why: "gemini_call_signatures holds private provider continuation state for the acting person. Account erasure deletes it and exports exclude the secret.",
+    },
+    Entry {
         collection: "platform_model_attempts",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("platform-wide configuration or coordination"),

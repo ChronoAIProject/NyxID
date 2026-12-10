@@ -1,0 +1,11 @@
+{
+  "candidates": [{
+    "content": {"role": "model", "parts": [
+      {"text": "Checking.", "thoughtSignature": "text-only-fixture"},
+      {"functionCall": {"name": "weather", "args": {"city": "Oslo"}}, "thoughtSignature": "opaque-call-fixture"},
+      {"functionCall": {"name": "weather", "args": {"city": "Lima"}}}
+    ]},
+    "finishReason": "STOP"
+  }],
+  "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}
+}

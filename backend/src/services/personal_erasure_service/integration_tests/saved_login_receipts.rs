@@ -48,7 +48,10 @@ async fn prior_revision_reconciles_receipts_by_owner_and_actor() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(job.get_i32("local_inventory_revision"), Ok(12));
+    assert_eq!(
+        job.get_i32("local_inventory_revision"),
+        Ok(local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)
+    );
     assert!(!worker::reconcile_completed_once(&state).await.unwrap());
     db.drop().await.unwrap();
 }

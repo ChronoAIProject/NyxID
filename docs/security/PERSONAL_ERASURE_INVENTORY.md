@@ -291,12 +291,14 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 11 and includes personal group tasks,
+The base local inventory revision is 12 and includes personal group tasks,
 Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
-`saved_login_create_receipts`. The effective revision is 12. It adds one to the
+`saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
+acting person's `user_id` using the owner-first unique index. Account exports
+exclude these private provider signatures as secret material. The effective revision is 13. It adds one to the
 base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
-revision 12 receive combined local inventory repair under their surviving
+revision 13 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
