@@ -178,21 +178,10 @@ pub async fn put(
                 .into(),
         ));
     }
-    let revision = Box::pin(access::configure(
+    Box::pin(access::configure(
         &state.db, &actor, &agent, &node, selection,
     ))
-    .await?
-    .revision;
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(actor.clone()),
-        "machine_capabilities_changed".into(),
-        Some(serde_json::json!({"agent_id":agent,"node_id":node,"revision":revision})),
-        None,
-        None,
-        None,
-        None,
-    );
+    .await?;
     Ok(Json(Box::pin(options(&state, &actor, &agent)).await?))
 }
 
@@ -326,9 +315,55 @@ pub async fn request_context(
 /// Apply a graphical owner-card decision through the same fenced transaction
 /// as the assistant tool path. The stored typed payload is the authority for
 /// this operation; request data is never re-read from the client.
+#[cfg(test)]
 pub async fn apply_human_context_action(
     state: &AppState,
     actor: &str,
+    action: &crate::models::machine_access::HumanContextAction,
+) -> AppResult<()> {
+    validate_human_context_mode(action)?;
+    Box::pin(access::configure_human_context(&state.db, actor, action)).await?;
+    Ok(())
+}
+
+/// Atomically decide and apply a graphical owner machine-context card on Allow.
+pub(crate) async fn decide_and_apply_human_context(
+    state: &AppState,
+    auth: &AuthUser,
+    conversation_id: &str,
+    card: crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+) -> AppResult<crate::models::assistant_acknowledgement::AssistantAcknowledgement> {
+    if card.status != "pending" || card.expires_at <= chrono::Utc::now() {
+        return Err(AppError::Conflict(
+            "Acknowledgement is no longer pending".into(),
+        ));
+    }
+    let actor = auth.user_id.to_string();
+    let action = card
+        .machine_context
+        .as_ref()
+        .ok_or_else(|| AppError::NotFound("Acknowledgement not found".into()))?;
+    validate_human_context_mode(action)?;
+    let prepared = Box::pin(access::prepare_configure(
+        &state.db,
+        &actor,
+        &action.agent_id,
+        &action.node_id,
+        &action.selection,
+    ))
+    .await?;
+    let row = crate::services::assistant_acknowledgement_service::decide_and_apply_machine_context(
+        &state.db,
+        &crate::services::audit_service::AuditActor::from_auth_user(auth),
+        conversation_id,
+        &card.id,
+        prepared,
+    )
+    .await?;
+    Ok(row)
+}
+
+fn validate_human_context_mode(
     action: &crate::models::machine_access::HumanContextAction,
 ) -> AppResult<()> {
     if !action.selection.mode.as_deref().is_some_and(|mode| {
@@ -341,30 +376,6 @@ pub async fn apply_human_context_action(
             "An explicit machine separation choice is required".into(),
         ));
     }
-    let policy = Box::pin(access::configure(
-        &state.db,
-        actor,
-        &action.agent_id,
-        &action.node_id,
-        action.selection.clone(),
-    ))
-    .await?;
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(actor.to_owned()),
-        "machine_context_mode_changed".into(),
-        Some(serde_json::json!({
-            "agent_id": action.agent_id,
-            "node_id": action.node_id,
-            "mode": action.selection.mode,
-            "revision": policy.revision,
-            "source": "human_action_card"
-        })),
-        None,
-        None,
-        None,
-        None,
-    );
     Ok(())
 }
 
@@ -631,16 +642,6 @@ pub async fn native(
         )
         .await;
     }
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(chat.user_id.clone()),
-        "machine_capabilities_changed".into(),
-        Some(json!({"agent_id":agent.id,"node_id":node,"revision":policy.revision})),
-        None,
-        None,
-        None,
-        None,
-    );
     Ok((
         json!({"revision":policy.revision,"machine":node,"revocation":"Earlier commands stop after machine acknowledgement or the reported recovery time. Reconnect and refresh machine status; browser cleanup requires acknowledgement"}),
         false,

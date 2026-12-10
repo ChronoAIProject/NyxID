@@ -1159,10 +1159,16 @@ async fn connect_and_serve(
         config.server.proxy_max_body_size.into(),
     );
     if let Some(machine) = &machine {
-        capabilities.insert(
-            "machine".into(),
-            serde_json::to_value(machine.profile().await)?,
-        );
+        let profile = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                writer_task.abort();
+                let _ = writer_task.await;
+                return Ok(None);
+            }
+            profile = machine.profile() => profile,
+        };
+        capabilities.insert("machine".into(), serde_json::to_value(profile)?);
     }
     if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
         let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());
@@ -1264,8 +1270,11 @@ async fn connect_and_serve(
                     machine.report_connected();
                     let ready = machine.updater_ready();
                     let updater = serde_json::json!(machine.updater_status());
+                    let custody_changed =
+                        machine.reconcile_live_custody(&mut caps_msg["capabilities"]["machine"]);
                     if caps_msg["capabilities"]["machine"]["updater_ready"] != ready
                         || caps_msg["capabilities"]["machine"]["updater"] != updater
+                        || custody_changed
                     {
                         caps_msg["capabilities"]["machine"]["updater"] = updater;
                         caps_msg["capabilities"]["machine"]["updater_ready"] =

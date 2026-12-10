@@ -188,7 +188,8 @@ fn ensure_verify_material_present(
 
 #[derive(Debug, Serialize)]
 pub struct ChannelBotItem {
-    pub credential_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<String>,
     pub id: String,
     pub platform: String,
     pub label: String,
@@ -251,6 +252,30 @@ pub struct ChannelBotDetailResponse {
     /// echoed back so the UI can render the list under the link.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_setup_scopes: Option<Vec<String>>,
+}
+
+/// Non-admin reads are an allowlist. New management fields cannot accidentally
+/// enter this projection through the full response's flattened provider maps.
+#[derive(Debug, Serialize)]
+pub struct ChannelBotMemberResponse {
+    pub id: String,
+    pub platform: String,
+    pub label: String,
+    pub platform_bot_username: String,
+    pub status: String,
+    pub is_active: bool,
+    pub webhook_registered: bool,
+    pub user_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub can_manage: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum ChannelBotReadResponse {
+    Management(Box<ChannelBotDetailResponse>),
+    Member(ChannelBotMemberResponse),
 }
 
 #[derive(Serialize)]
@@ -370,11 +395,11 @@ pub struct ChannelBotDiagnosticsResponse {
     pub failure_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ChannelBotHealthResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Wire visibility is independent of permission to run owner recovery actions.
+    include_diagnostics: bool,
     pub answer_delivery: Option<crate::services::channel_bot_health::answer::Delivery>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord_intake: Option<crate::services::channel_bot_health::discord::Intake>,
     pub diagnostics: ChannelBotDiagnosticsResponse,
     pub id: String,
@@ -391,19 +416,64 @@ pub struct ChannelBotHealthResponse {
     pub error: Option<String>,
     pub recommended_action: &'static str,
     pub recommended_action_text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub recommendation_cause: Option<String>,
     /// Whether the caller may run the recovery action (owner write access).
     pub can_write: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_setup_diagnostic:
         Option<crate::services::channel_bot_health::nyxbot::SetupDiagnostic>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_last_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub nyxbot_restore_state: Option<String>,
+}
+
+impl serde::Serialize for ChannelBotHealthResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut response = serializer.serialize_struct(
+            "ChannelBotHealthResponse",
+            if self.include_diagnostics { 23 } else { 9 },
+        )?;
+        response.serialize_field("id", &self.id)?;
+        response.serialize_field("platform", &self.platform)?;
+        response.serialize_field("label", &self.label)?;
+        response.serialize_field("platform_bot_username", &self.platform_bot_username)?;
+        response.serialize_field("user_id", &self.user_id)?;
+        response.serialize_field("mode", &self.mode)?;
+        response.serialize_field("status", &self.status)?;
+        response.serialize_field("webhook_registered", &self.webhook_registered)?;
+        response.serialize_field("can_write", &self.can_write)?;
+        if self.include_diagnostics {
+            if let Some(value) = &self.answer_delivery {
+                response.serialize_field("answer_delivery", value)?;
+            }
+            if let Some(value) = &self.discord_intake {
+                response.serialize_field("discord_intake", value)?;
+            }
+            response.serialize_field("diagnostics", &self.diagnostics)?;
+            response.serialize_field("poll_error_count", &self.poll_error_count)?;
+            response.serialize_field("last_polled_at", &self.last_polled_at)?;
+            response.serialize_field("next_poll_at", &self.next_poll_at)?;
+            response.serialize_field("error", &self.error)?;
+            response.serialize_field("recommended_action", &self.recommended_action)?;
+            response.serialize_field("recommended_action_text", &self.recommended_action_text)?;
+            if let Some(value) = &self.recommendation_cause {
+                response.serialize_field("recommendation_cause", value)?;
+            }
+            if let Some(value) = &self.nyxbot_status {
+                response.serialize_field("nyxbot_status", value)?;
+            }
+            if let Some(value) = &self.nyxbot_setup_diagnostic {
+                response.serialize_field("nyxbot_setup_diagnostic", value)?;
+            }
+            if let Some(value) = &self.nyxbot_last_error {
+                response.serialize_field("nyxbot_last_error", value)?;
+            }
+            if let Some(value) = &self.nyxbot_restore_state {
+                response.serialize_field("nyxbot_restore_state", value)?;
+            }
+        }
+        response.end()
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -618,6 +688,7 @@ fn health_with_intake(
         diagnostics.failure_reason = None;
     }
     ChannelBotHealthResponse {
+        include_diagnostics: true,
         answer_delivery: facts.answer_delivery,
         discord_intake: facts.discord_intake.clone(),
         id: bot.id.clone(),
@@ -1056,7 +1127,7 @@ async fn resolve_list_owner(
     state: &AppState,
     auth: &AuthUser,
     org_id: Option<&str>,
-) -> AppResult<String> {
+) -> AppResult<(String, bool)> {
     let actor = auth.user_id.to_string();
     if let Some(org_id) = org_id {
         let access = org_service::resolve_owner_access(&state.db, &actor, org_id).await?;
@@ -1068,9 +1139,9 @@ async fn resolve_list_owner(
                 "member access to the target org is required to list its channel bots".to_string(),
             ));
         }
-        Ok(org_id.to_string())
+        Ok((org_id.to_string(), access.can_write()))
     } else {
-        Ok(actor.to_string())
+        Ok((actor, true))
     }
 }
 
@@ -1108,7 +1179,7 @@ fn discord_gateway_state(bot: &crate::models::channel_bot::ChannelBot) -> Option
 
 fn bot_to_item(bot: &crate::models::channel_bot::ChannelBot) -> ChannelBotItem {
     ChannelBotItem {
-        credential_source: bot.credential_source.clone(),
+        credential_source: Some(bot.credential_source.clone()),
         id: bot.id.clone(),
         platform: bot.platform.clone(),
         label: bot.label.clone(),
@@ -1549,25 +1620,58 @@ pub async fn list_bots(
             "scope and org_id cannot be combined".to_string(),
         ));
     }
-    let mut bots = match query.scope {
+    let (mut bots, single_owner_can_manage) = match query.scope {
         Some(ChannelBotListScope::All) => {
-            if super::login_client_context::require_first_party_human(&auth_user).is_ok() {
+            let bots = if super::login_client_context::require_first_party_human(&auth_user).is_ok()
+            {
                 channel_bot_service::list_accessible_bots(&state.db, &actor).await?
             } else {
                 channel_bot_service::list_all_bots(&state.db, &actor).await?
-            }
+            };
+            (bots, None)
         }
-        Some(ChannelBotListScope::User) => {
-            channel_bot_service::list_bots(&state.db, &actor).await?
-        }
+        Some(ChannelBotListScope::User) => (
+            channel_bot_service::list_bots(&state.db, &actor).await?,
+            Some(true),
+        ),
         None => {
-            let owner_id = resolve_list_owner(&state, &auth_user, query.org_id.as_deref()).await?;
-            channel_bot_service::list_bots(&state.db, &owner_id).await?
+            let (owner_id, can_manage) =
+                resolve_list_owner(&state, &auth_user, query.org_id.as_deref()).await?;
+            (
+                channel_bot_service::list_bots(&state.db, &owner_id).await?,
+                Some(can_manage),
+            )
         }
     };
     channel_bot_service::apply_manager_configuration_status(&state.db, &mut bots).await?;
     let total = bots.len() as u64;
-    let items = bots.iter().map(bot_to_item).collect();
+    let owners = if single_owner_can_manage.is_none() {
+        crate::services::org_agent_service::owners_for_page(
+            &state.db,
+            &actor,
+            bots.iter().map(|bot| bot.user_id.as_str()).collect(),
+        )
+        .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let items = bots
+        .iter()
+        .map(|bot| {
+            let mut item = bot_to_item(bot);
+            let can_manage = single_owner_can_manage.unwrap_or_else(|| {
+                bot.user_id == actor
+                    || owners
+                        .get(&bot.user_id)
+                        .is_some_and(|(access, _)| access.can_write())
+            });
+            if !can_manage {
+                item.credential_source = None;
+                item.gateway_state = None;
+            }
+            item
+        })
+        .collect();
     Ok(Json(ChannelBotListResponse { bots: items, total }))
 }
 
@@ -1576,9 +1680,35 @@ pub async fn get_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Path(bot_id): Path<String>,
-) -> AppResult<Json<ChannelBotDetailResponse>> {
+) -> AppResult<Json<ChannelBotReadResponse>> {
     let actor = auth_user.user_id.to_string();
     let (_owner_id, mut bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    let access = org_service::resolve_owner_access(&state.db, &actor, &bot.user_id).await?;
+    if !access.can_read() {
+        return Err(AppError::ChannelBotNotFound(bot_id));
+    }
+    channel_bot_service::apply_manager_configuration_status(
+        &state.db,
+        std::slice::from_mut(&mut bot),
+    )
+    .await?;
+    if !access.can_write() {
+        return Ok(Json(ChannelBotReadResponse::Member(
+            ChannelBotMemberResponse {
+                id: bot.id,
+                platform: bot.platform,
+                label: bot.label,
+                platform_bot_username: bot.platform_bot_username,
+                status: bot.status,
+                is_active: bot.is_active,
+                webhook_registered: bot.webhook_registered,
+                user_id: bot.user_id,
+                created_at: bot.created_at.to_rfc3339(),
+                updated_at: bot.updated_at.to_rfc3339(),
+                can_manage: false,
+            },
+        )));
+    }
     let adapter = resolve_adapter(&bot.platform, &state.token_exchange_cache)?;
 
     // Count active conversations for this bot
@@ -1592,53 +1722,50 @@ pub async fn get_bot(
         .await?;
 
     let (permission_setup_url, permission_setup_scopes) = lark_permission_payload(&bot);
-    channel_bot_service::apply_manager_configuration_status(
-        &state.db,
-        std::slice::from_mut(&mut bot),
-    )
-    .await?;
 
-    Ok(Json(ChannelBotDetailResponse {
-        gateway_state: discord_gateway_state(&bot),
-        last_verification: crate::services::channel_verification_service::current(
-            &state.db,
-            adapter.as_ref(),
-            &bot,
-        )
-        .await?
-        .map(Into::into),
-        connection: ChannelConnectionState::new(&bot, adapter.as_ref(), &state.config),
-        credential_source: bot.credential_source.clone(),
-        managed_setup: bot.managed_setup.as_ref().map(Into::into),
-        platform_config: adapter.registration().configuration(&bot)?,
-        webhook_url: channel_bot_service::webhook_url(&state.config.base_url, &bot),
-        webhook_secret_label: adapter.registration().webhook_secret_label,
-        setup_instructions: if matches!(
-            bot.credential_source.as_str(),
-            "platform" | "telegram_manager"
-        ) {
-            &[]
-        } else {
-            adapter.registration().setup_instructions
+    Ok(Json(ChannelBotReadResponse::Management(Box::new(
+        ChannelBotDetailResponse {
+            gateway_state: discord_gateway_state(&bot),
+            last_verification: crate::services::channel_verification_service::current(
+                &state.db,
+                adapter.as_ref(),
+                &bot,
+            )
+            .await?
+            .map(Into::into),
+            connection: ChannelConnectionState::new(&bot, adapter.as_ref(), &state.config),
+            credential_source: bot.credential_source.clone(),
+            managed_setup: bot.managed_setup.as_ref().map(Into::into),
+            platform_config: adapter.registration().configuration(&bot)?,
+            webhook_url: channel_bot_service::webhook_url(&state.config.base_url, &bot),
+            webhook_secret_label: adapter.registration().webhook_secret_label,
+            setup_instructions: if matches!(
+                bot.credential_source.as_str(),
+                "platform" | "telegram_manager"
+            ) {
+                &[]
+            } else {
+                adapter.registration().setup_instructions
+            },
+            id: bot.id,
+            platform: bot.platform,
+            label: bot.label,
+            platform_bot_id: bot.platform_bot_id,
+            platform_bot_username: bot.platform_bot_username,
+            webhook_registered: bot.webhook_registered,
+            status: bot.status,
+            is_active: bot.is_active,
+            app_secret_configured: bot.app_secret_encrypted.is_some(),
+            lark_verification_token_configured: bot.lark_verification_token_encrypted.is_some(),
+            lark_encrypt_key_configured: bot.lark_encrypt_key_encrypted.is_some(),
+            conversations_count,
+            created_at: bot.created_at.to_rfc3339(),
+            updated_at: bot.updated_at.to_rfc3339(),
+            user_id: bot.user_id,
+            permission_setup_url,
+            permission_setup_scopes,
         },
-        id: bot.id,
-        platform: bot.platform,
-        label: bot.label,
-        platform_bot_id: bot.platform_bot_id,
-        platform_bot_username: bot.platform_bot_username,
-        webhook_registered: bot.webhook_registered,
-        status: bot.status,
-        is_active: bot.is_active,
-        app_secret_configured: bot.app_secret_encrypted.is_some(),
-        lark_verification_token_configured: bot.lark_verification_token_encrypted.is_some(),
-        lark_encrypt_key_configured: bot.lark_encrypt_key_encrypted.is_some(),
-        conversations_count,
-        created_at: bot.created_at.to_rfc3339(),
-        updated_at: bot.updated_at.to_rfc3339(),
-        user_id: bot.user_id,
-        permission_setup_url,
-        permission_setup_scopes,
-    }))
+    ))))
 }
 
 /// DELETE /api/v1/channel-bots/{id}
@@ -1727,12 +1854,19 @@ pub async fn health(
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<ChannelBotHealthResponse>> {
     let actor = auth_user.user_id.to_string();
-    let (owner, bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    let (owner, mut bot) = resolve_bot_owner_for_read(&state, &actor, &bot_id).await?;
+    channel_bot_service::apply_manager_configuration_status(
+        &state.db,
+        std::slice::from_mut(&mut bot),
+    )
+    .await?;
     let can_write = org_service::resolve_owner_access(&state.db, &actor, &owner)
         .await?
         .can_write();
     let gateway = channel_bot_service::gateway_linked(&state.db, &bot.id).await?;
-    Ok(Json(health_loaded(&state, &bot, gateway, can_write).await?))
+    let mut response = health_loaded(&state, &bot, gateway, can_write).await?;
+    response.include_diagnostics = can_write;
+    Ok(Json(response))
 }
 
 /// POST /api/v1/channel-bots/{id}/resubscribe
@@ -2091,8 +2225,21 @@ mod tests {
         }
         let gateway = serde_json::to_value(health_for(&bot, true, false)).unwrap();
         assert!(gateway.get("discord_intake").is_none());
-        assert_eq!(gateway["recommended_action"], "gateway");
+        assert!(gateway.get("recommended_action").is_some());
+        assert!(gateway.get("diagnostics").is_some());
         assert_eq!(gateway["can_write"], false);
+    }
+
+    #[test]
+    fn member_health_projection_is_separate_from_recovery_permission() {
+        let bot = make_telegram_bot();
+        let mut response = health_for(&bot, true, false);
+        response.include_diagnostics = false;
+        let member = serde_json::to_value(response).unwrap();
+        assert_eq!(member.as_object().unwrap().len(), 9);
+        assert!(member.get("recommended_action").is_none());
+        assert!(member.get("diagnostics").is_none());
+        assert_eq!(member["can_write"], false);
     }
 
     #[tokio::test]
@@ -2268,6 +2415,10 @@ mod tests {
             .unwrap();
             let Json(detail) = get_bot(State(state.clone()), auth(), id()).await.unwrap();
             let Json(health) = health(State(state.clone()), auth(), id()).await.unwrap();
+            let detail = match detail {
+                ChannelBotReadResponse::Management(detail) => detail,
+                _ => panic!("owner must receive management detail"),
+            };
             assert_eq!(verified.status, detail.status);
             assert_eq!(verified.webhook_registered, detail.webhook_registered);
             assert_eq!(verified.status, health.status);

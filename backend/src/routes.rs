@@ -3252,6 +3252,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::agent_skills::preview_attached),
         )
         .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/files",
+            get(handlers::agent_skills::instructions),
+        )
+        .route(
             "/nyxagent/agents/{id}/skills/{skill_id}/preload",
             put(handlers::agent_skills::set_preload),
         )

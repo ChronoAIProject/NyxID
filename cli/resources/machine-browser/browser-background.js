@@ -202,6 +202,15 @@ const NyxIdBrowserBackground = (() => {
         return {status:'ready',tab_id:String(tab.id),...prepared};
       } catch {return {status:'refused',reason:'overlay_mismatch'};}
     }
+    if (action==='_verify_select') {
+      try {
+        const response=await send(tab,target.frame,{...request,ref:target.ref});
+        if (response?.status!=='ok') return response || {status:'refused',reason:'select_not_applied: could not verify selected option'};
+        return {status:'ok',tab_id:String(tab.id),...response.snapshot};
+      } catch {
+        return {status:'refused',reason:'select_not_applied: target frame did not confirm selection; observe before retrying'};
+      }
+    }
     const navigation=['navigate','back','forward','tabs_new','tabs_switch','tabs_close'].includes(action);
     let effect;
     if (!navigation && !['tabs','wait','snapshot'].includes(action)) {

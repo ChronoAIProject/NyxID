@@ -14,7 +14,13 @@ use crate::{
     crypto::aes::EncryptionKeys,
     errors::{AppError, AppResult},
     models::saved_login::{COLLECTION_NAME, SavedLogin},
-    services::org_service,
+    services::{
+        audit_service::{
+            AuditActor,
+            required::{self, TextField},
+        },
+        org_service, security_effect_service,
+    },
 };
 
 #[derive(Deserialize)]
@@ -130,6 +136,7 @@ pub async fn get(db: &Database, actor: &str, id: &str) -> AppResult<SavedLogin> 
     Ok(login)
 }
 
+#[cfg(test)]
 pub async fn put(
     db: &Database,
     keys: &EncryptionKeys,
@@ -138,7 +145,33 @@ pub async fn put(
     id: Option<&str>,
     input: Input,
 ) -> AppResult<SavedLogin> {
-    authorize(db, actor, owner).await?;
+    put_for_actor(
+        db,
+        keys,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        owner,
+        id,
+        input,
+    )
+    .await
+}
+
+pub async fn put_for_actor(
+    db: &Database,
+    keys: &EncryptionKeys,
+    actor: &AuditActor,
+    owner: &str,
+    id: Option<&str>,
+    input: Input,
+) -> AppResult<SavedLogin> {
+    let actor_id = actor.user_id.as_str();
+    authorize(db, actor_id, owner).await?;
     validate(&input)?;
     let existing_source = if let Some(id) = id {
         Some(
@@ -217,6 +250,24 @@ pub async fn put(
         updated_at: now,
         last_used_at: existing.as_ref().and_then(|row| row.last_used_at),
     };
+    let intent = if id.is_some() {
+        required::intent_preserving_actor(
+            actor,
+            "saved_login_replaced",
+            Some(serde_json::json!({
+                "login_id": required::text(TextField::Identifier, &login.id),
+            })),
+        )?
+    } else {
+        required::intent_preserving_actor(
+            actor,
+            "saved_login_created",
+            Some(serde_json::json!({
+                "login_id": required::text(TextField::Identifier, &login.id),
+                "owner_id": required::text(TextField::Identifier, &login.user_id),
+            })),
+        )?
+    };
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
@@ -224,8 +275,8 @@ pub async fn put(
         .write_concern(mongodb::options::WriteConcern::majority())
         .await?;
     let result: AppResult<()> = async {
-        super::erasure_admission::fence_in_session(db, actor, &mut session).await?;
-        if owner != actor {
+        super::erasure_admission::fence_in_session(db, actor_id, &mut session).await?;
+        if owner != actor_id {
             super::erasure_admission::fence_in_session(db, owner, &mut session).await?;
         }
         if id.is_some() {
@@ -246,6 +297,7 @@ pub async fn put(
                 .session(&mut session)
                 .await?;
         }
+        security_effect_service::enqueue_in_session(db, &mut session, &[intent]).await?;
         Ok(())
     }
     .await;
@@ -253,19 +305,47 @@ pub async fn put(
     Ok(login)
 }
 
+#[cfg(test)]
 pub async fn delete(db: &Database, actor: &str, id: &str) -> AppResult<()> {
-    let login = get(db, actor, id).await?;
+    delete_for_actor(
+        db,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        id,
+    )
+    .await
+}
+
+pub async fn delete_for_actor(db: &Database, actor: &AuditActor, id: &str) -> AppResult<()> {
+    let login = get(db, &actor.user_id, id).await?;
+    let intent = required::intent_preserving_actor(
+        actor,
+        "saved_login_deleted",
+        Some(serde_json::json!({
+            "login_id": required::text(TextField::Identifier, id),
+        })),
+    )?;
     let db = db.clone();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {
-                db.collection::<SavedLogin>(COLLECTION_NAME)
+                let deleted = db
+                    .collection::<SavedLogin>(COLLECTION_NAME)
                     .delete_one(doc! {"_id":&id,"user_id":&login.user_id})
                     .session(&mut *session)
                     .await?;
+                if deleted.deleted_count != 1 {
+                    return Err(AppError::NotFound("Saved login not found".into()));
+                }
                 Box::pin(super::machine_access_service::quarantine_login_in_session(
                     &db, &id, session,
                 ))
@@ -285,6 +365,12 @@ pub async fn delete(db: &Database, actor: &str, id: &str) -> AppResult<()> {
                     doc! {"$set":{"status":"expired"}},
                 )
                 .session(&mut *session)
+                .await?;
+                security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
                 .await?;
                 Ok(())
             })

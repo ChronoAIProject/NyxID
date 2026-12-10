@@ -137,6 +137,79 @@ export function desktopPoint(
   return { x, y };
 }
 
+export const POINTER_DRAG_THRESHOLD_PX = 4;
+export const TOUCH_DRAG_SLOP_CSS_PX = 8;
+
+export interface DesktopPointerStart {
+  readonly x: number;
+  readonly y: number;
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly at: number;
+  readonly pointerType: string;
+  readonly button: "left" | "middle" | "right";
+}
+
+export type DesktopPointerAction =
+  | {
+      readonly tool: "click";
+      readonly args: {
+        readonly x: number;
+        readonly y: number;
+        readonly button: "left" | "middle" | "right";
+        readonly count: 1;
+      };
+    }
+  | {
+      readonly tool: "drag";
+      readonly args: {
+        readonly from_x: number;
+        readonly from_y: number;
+        readonly to_x: number;
+        readonly to_y: number;
+        readonly button: "left" | "middle" | "right";
+        readonly duration_ms: number;
+      };
+    };
+
+/**
+ * Classify a completed pointer press/release as one click (count: 1) or one
+ * drag. Touch uses CSS-pixel slop so minor finger roll on a narrow viewport
+ * does not turn a tap into a tiny drag in scaled capture coordinates.
+ */
+export function desktopPointerRelease(
+  start: DesktopPointerStart,
+  end: { readonly x: number; readonly y: number },
+  clientX: number,
+  clientY: number,
+  now: number,
+): DesktopPointerAction {
+  const isDrag =
+    start.pointerType === "touch"
+      ? Math.hypot(clientX - start.clientX, clientY - start.clientY) >
+          TOUCH_DRAG_SLOP_CSS_PX &&
+        Math.hypot(end.x - start.x, end.y - start.y) > POINTER_DRAG_THRESHOLD_PX
+      : Math.hypot(end.x - start.x, end.y - start.y) >
+        POINTER_DRAG_THRESHOLD_PX;
+  if (isDrag) {
+    return {
+      tool: "drag",
+      args: {
+        from_x: start.x,
+        from_y: start.y,
+        to_x: end.x,
+        to_y: end.y,
+        button: start.button,
+        duration_ms: Math.min(10000, Math.max(0, Math.round(now - start.at))),
+      },
+    };
+  }
+  return {
+    tool: "click",
+    args: { ...end, button: start.button, count: 1 },
+  };
+}
+
 export function desktopKey(key: string): string {
   const names: Record<string, string> = {
     ArrowLeft: "LEFT",
