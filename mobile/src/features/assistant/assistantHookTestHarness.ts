@@ -92,6 +92,23 @@ export function hookHarness<T>(
     useLayoutEffect: (run: Effect["run"], dependencies?: unknown[]) => {
       react.useEffect(run, dependencies);
     },
+    useSyncExternalStore: <V>(
+      subscribe: (notify: () => void) => () => void,
+      getSnapshot: () => V,
+    ): V => {
+      const renderedSnapshot = getSnapshot();
+      const snapshot = react.useRef(renderedSnapshot);
+      snapshot.current = renderedSnapshot;
+      react.useEffect(() => {
+        function onChange() {
+          if (!Object.is(getSnapshot(), snapshot.current)) dirty = true;
+        }
+        const unsubscribe = subscribe(onChange);
+        onChange();
+        return unsubscribe;
+      }, [subscribe, getSnapshot]);
+      return renderedSnapshot;
+    },
     useCallback: <V>(callback: V, dependencies: unknown[]) => {
       const i = cursor++;
       const previous = slots[i] as
