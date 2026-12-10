@@ -1,94 +1,15 @@
+import { api, authored, calls, failure, fetchMock, json, pin, proposals, replies, show, signIn } from "./agent-skills.request-fixture";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { GroupedFormScope, GroupedFormBar } from "@/components/ui/grouped-form";
-import type { ComponentProps } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { AgentSkills } from "./agent-skills";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { User } from "@/types/api";
 import { advanceAuthRevision } from "@/lib/auth-revision";
-
-// The real hooks, schemas and request path (assistantJson -> fetch -> ApiError);
-// only fetch, routing and the signed-in user are stubbed.
-vi.mock("@tanstack/react-router", () => ({
-  Link: ({ to, search, ...props }: ComponentProps<"a"> & { to: string; search?: Record<string, string> }) =>
-    <a href={to + (search ? `?${new URLSearchParams(search)}` : "")} {...props} />,
-}));
-
-const api = "/api/v1/assistant/nyxagent/agents/agent";
-const pin = { source: "ornn", skill_id: "skill-id", name: "research", version: "1.0.0", sha256: "a".repeat(64), dependencies: [] };
-const authored = {
-  source: "authored", id: "draft-1", agent_id: "agent", status: "pending", revision: 0, config_revision: 0,
-  agent_skills_revision: 4, evidence_count: 0, body_bytes: 120, created_at: "2026-10-01T00:00:00Z",
-  updated_at: "2026-10-01T00:00:00Z", card_conversation_id: "home-thread",
-  draft: {
-    schema_version: 1, kind: "improve", name: "research", description: "Research guide", skill_md: "# Research",
-    files: [], rationale: "Owner edit", safety_notes: "None",
-    base_skill: { source: "ornn", skill_id: "skill-id", name: "research", version: "1.0.0", sha256: "a".repeat(64) },
-  },
-};
-type Reply = { status: number; body: unknown };
-let replies: Record<string, Reply[]>;
-let proposals: unknown[];
-type MockFetch = (url: string, init?: RequestInit) => Promise<Response>;
-let fetchMock: ReturnType<typeof vi.fn<MockFetch>>;
-
-const json = ({ status, body }: Reply) =>
-  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-const failure = (status: number, error: string, message: string): Reply =>
-  ({ status, body: { error, error_code: 1000, message } });
-
-function signIn(features: string[]) {
-  useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: features } } as unknown as User });
-}
-
-beforeEach(() => {
-  onlineManager.setOnline(true);
-  globalThis.__nyxidAssistantHttpMock = undefined;
-  signIn([FEATURE_FLAG.AGENT_LEARNING]);
-  replies = {};
-  proposals = [];
-  fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-    const key = `${init?.method ?? "GET"} ${url}`;
-    const queued = replies[key]?.shift();
-    if (queued) return json(queued);
-    if (key === `GET ${api}/skills`) {
-      return json({ status: 200, body: { agent_id: "agent", revision: 4, skills: [pin], metadata: { "skill-id": { description: "Research guide", size_bytes: 1000 } } } });
-    }
-    if (key === `GET ${api}/skills/history`) return json({ status: 200, body: { items: [] } });
-    if (key === `POST ${api}/skills/skill-id/improve`) {
-      proposals = [authored];
-      return json({ status: 201, body: { proposal_id: "draft-1", acknowledgement_id: "card-1" } });
-    }
-    if (key === `GET ${api}/learning/proposals`) return json({ status: 200, body: { proposals } });
-    if (key === `PUT ${api}/learning/proposals/draft-1`) return json({ status: 200, body: { status: "updated" } });
-    if (url.includes("/skills/catalog")) return json({ status: 200, body: { page: 1, total_pages: 1, items: [] } });
-    return json({ status: 404, body: { error: "not_found", error_code: 1004, message: "Not found" } });
-  });
-  vi.stubGlobal("fetch", fetchMock);
-});
-afterEach(() => {
-  cleanup();
-  onlineManager.setOnline(true);
-  vi.unstubAllGlobals();
-  useAuthStore.setState({ user: null });
-});
-
-async function show(readOnly = false) {
-  // Match app-entry.tsx: authority reads must override the one-minute cache.
-  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { staleTime: 60_000, retry: false, gcTime: 0 }, mutations: { retry: false } } })}>
-    <AgentSkills agentId="agent" readOnly={readOnly} />
-  </QueryClientProvider>);
-  const name = await screen.findByText("research");
-  await userEvent.setup().click(name.closest("button")!);
-}
-
-function calls(method: string, url: string) {
-  return fetchMock.mock.calls.filter(([u, init]) => u === url && ((init as RequestInit | undefined)?.method ?? "GET") === method);
-}
 
 it("reads every pinned instruction file without creating a draft or changing the pin", async () => {
   const user = userEvent.setup();
@@ -384,36 +305,6 @@ it("turns preloading off without removing or re-pinning the skill", async () => 
     ),
   ).toEqual({ expected_revision: 4, paths: [] });
   expect(calls("PUT", `${api}/skills`)).toHaveLength(0);
-});
-
-it("tests a pin only on request and shows what the agent reads", async () => {
-  const user = userEvent.setup();
-  replies[`GET ${api}/skills/skill-id/preview`] = [{
-    status: 200,
-    body: { skill_id: "skill-id", name: "research", version: "1.0.0", sha256: "a".repeat(64), disabled: false, description: "Research guide", size_bytes: 1000, readable: true, excerpt: "# Research\nStep one" },
-  }];
-  await show();
-  await screen.findByText("Research guide", { selector: "[data-grouped-footer] > p" });
-  expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(0);
-  await user.click(screen.getByRole("button", { name: "Check access to research" }));
-  expect(await screen.findByText("Package readable: the agent reads research 1.0.0 (1,000 bytes).")).toBeVisible();
-  expect(screen.getByLabelText("research SKILL.md excerpt")).toHaveTextContent("# Research Step one");
-  expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(1);
-});
-
-it("reports a disabled pin and a failed test", async () => {
-  const user = userEvent.setup();
-  replies[`GET ${api}/skills/skill-id/preview`] = [
-    { status: 200, body: { skill_id: "skill-id", name: "research", version: "1.0.0", sha256: "a".repeat(64), disabled: true, description: "Research guide", size_bytes: 1000, readable: false, excerpt: "" } },
-    failure(409, "conflict", "Ornn now serves different content for this pinned version; reattach the skill"),
-  ];
-  await show();
-  await user.click(await screen.findByRole("button", { name: "Check access to research" }));
-  expect(await screen.findByText("research 1.0.0 is disabled, so the agent does not read it. Enable it to use it again.")).toBeVisible();
-  // A second click on the same pin runs the test again.
-  await user.click(screen.getByRole("button", { name: "Check access to research" }));
-  expect(await screen.findByText("Could not read skill: Ornn now serves different content for this pinned version; reattach the skill")).toBeVisible();
-  expect(calls("GET", `${api}/skills/skill-id/preview`)).toHaveLength(2);
 });
 
 it("labels each history event and shows per-pin disabled state", async () => {
