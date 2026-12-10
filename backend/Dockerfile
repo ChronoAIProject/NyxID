@@ -28,7 +28,7 @@ COPY scripts/docker-dependency-recipe.py /recipe.py
 RUN python /recipe.py /input /recipe
 
 # Build only dependencies; usable as --target dependencies for cache checks.
-FROM rust:1.93-bookworm AS dependencies
+FROM rust:1.100.1-bookworm AS dependencies
 WORKDIR /build
 
 # Keep the dependency compile bounded while allowing two compiler jobs.
@@ -70,16 +70,16 @@ COPY --from=dependency-recipe /input/ ./
 # Remove the dummy build artifacts (forces recompilation of our code only).
 # Drop the cloud-auth artifacts too so its real source is recompiled.
 RUN rm -rf backend/src cloud-auth/src service-adapters/src machine/src machine-updater/src permissions/src \
-    target/release/deps/nyxid_machine_updater-* target/release/deps/libnyxid_machine_updater* \
+    target/release/build/nyxid \
+    target/release/build/nyxid-cloud-auth \
+    target/release/build/nyxid-service-adapters \
+    target/release/build/nyxid-machine \
+    target/release/build/nyxid-machine-updater \
+    target/release/build/nyxid-permissions \
     target/release/libnyxid_machine_updater.* \
-    target/release/deps/nyxid_permissions-* \
     target/release/libnyxid_permissions.* \
-    target/release/deps/nyxid_machine-* \
     target/release/libnyxid_machine.* \
-    target/release/deps/nyxid_service_adapters-* \
     target/release/libnyxid_service_adapters.* \
-    target/release/deps/nyxid-* \
-    target/release/deps/nyxid_cloud_auth-* \
     target/release/libnyxid_cloud_auth.* \
     target/release/nyxid-server
 

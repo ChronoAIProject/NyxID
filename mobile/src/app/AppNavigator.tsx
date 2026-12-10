@@ -49,6 +49,8 @@ import { DisplaySettingsScreen } from "../features/account/DisplaySettingsScreen
 import { VoiceSettingsScreen } from "../features/account/VoiceSettingsScreen";
 import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettingsScreen";
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
+import { AutomationPreferencesScreen } from "../features/automations/AutomationPreferencesScreen";
+import { AutomationWebhookDeliveriesScreen } from "../features/automations/AutomationWebhookDeliveriesScreen";
 import { NyxbotLimitsScreen } from "../features/account/NyxbotLimitsScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
@@ -622,6 +624,11 @@ function WorkspaceNavigator() {
         options={{ title: t("Run history") }}
       />
       <ContentStack.Screen
+        name="AutomationWebhookDeliveries"
+        component={AutomationWebhookDeliveriesScreen}
+        options={{ title: t("Webhook deliveries") }}
+      />
+      <ContentStack.Screen
         name="AutomationRunDetail"
         component={AutomationRunDetailScreen}
         options={{ title: t("Run") }}
@@ -794,6 +801,11 @@ function SettingsSheetRoute({
             options={{ title: t("Notifications") }}
           />
           <SheetStack.Screen
+            name="AutomationPreferences"
+            component={AutomationPreferencesScreen}
+            options={{ title: t("Automation preferences") }}
+          />
+          <SheetStack.Screen
             name="NyxbotLimits"
             component={NyxbotLimitsScreen}
             options={{ title: t("NyxBot limits") }}
@@ -931,14 +943,17 @@ export function AppNavigator({
   renderWorkspace: (children: React.ReactNode) => React.ReactElement;
 }) {
   const { t } = useAppLanguage();
-  const { isAuthenticated, isRestoring } = useAuthSession();
+  const { isAuthenticated, isRestoring, openSignInAfterDelay } = useAuthSession();
   const reducedMotion = useReducedMotion();
   const { colors } = useTheme();
   if (isRestoring)
     return (
       <FullScreenLoading
         title={t("Signing you in…")}
-        subtitle={translateApp("Restoring your secure session")}
+        subtitle={openSignInAfterDelay
+          ? t("Reading your saved sign-in is taking longer than usual.")
+          : t("Restoring your secure session")}
+        action={openSignInAfterDelay && { label: t("Sign in manually"), onPress: openSignInAfterDelay }}
       />
     );
   return (

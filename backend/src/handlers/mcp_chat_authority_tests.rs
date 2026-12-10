@@ -6323,13 +6323,7 @@ async fn sheets_put_requires_one_action_card_then_one_service_approval() {
         .await;
     sheets_connection(&f, &server.uri()).await;
     set_access_mode(&f, crate::models::assistant_settings::AccessMode::Nyxmode).await;
-    db.collection::<bson::Document>(crate::models::notification_channel::COLLECTION_NAME)
-        .update_one(
-            doc! {"user_id": &f.owner},
-            doc! {"$unset": {"approval_required": ""}},
-        )
-        .await
-        .unwrap();
+    crate::test_utils::set_test_writes_only_approval(db, &f.owner).await;
     flags::mutate(
         db,
         feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
@@ -9612,4 +9606,367 @@ async fn agent_operation_grant_discover_set_round_trips_query_limits_on_first_su
     assert_eq!(refusal["details"]["reason"], "scope_endpoint_unavailable");
     assert!(!refusal.to_string().contains("private-sentinel"));
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn literal_explicit_rule_reveals_mounted_spec_operation_and_enforces_single_camera() {
+    use crate::models::{
+        agent_operation_scope::OperationSelection, assistant_agent::AgentGrants,
+        downstream_service::ProxyOperationRule,
+    };
+    use crate::services::{
+        agent_operation_scope_service as scopes,
+        api_docs_service::{SpecCacheTestGuard, cache_test_spec},
+        assistant_team_service as team,
+    };
+    use axum::http::Request;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    const SPEC_URL: &str = "https://cameras.example.test/openapi.json";
+    let _cache_guard = SpecCacheTestGuard::acquire();
+    let f = boxed_chat_fixture("literal_rule_camera_visibility").await;
+    crate::test_utils::set_agent_operation_scopes_enabled(&f.state.db, &f.owner, true).await;
+
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |req: Request<axum::body::Body>| {
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                seen.lock()
+                    .unwrap()
+                    .push((req.method().to_string(), req.uri().path().to_string()));
+                Json(json!({"ok": true, "path": req.uri().path()}))
+            }
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let spec_for = |param: &str| {
+        let snapshot_path = format!("/api/{{{param}}}/latest.jpg");
+        let reboot_path = format!("/api/{{{param}}}/reboot");
+        json!({
+            "openapi": "3.1.0",
+            "info": { "title": "On-prem Cameras", "version": "1.0.0" },
+            "paths": {
+                snapshot_path: {
+                    "get": {
+                        "operationId": "camera_snapshot",
+                        "summary": "Fetch latest snapshot for a camera",
+                        "parameters": [{
+                            "name": param,
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                reboot_path: {
+                    "post": {
+                        "operationId": "camera_reboot",
+                        "summary": "Reboot a camera",
+                        "parameters": [{
+                            "name": param,
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }],
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": { "type": "object" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+    cache_test_spec(SPEC_URL, Some(&f.owner), spec_for("camera"));
+
+    let endpoint_id = uuid::Uuid::new_v4().to_string();
+    let service_id = uuid::Uuid::new_v4().to_string();
+    f.state
+        .db
+        .collection(crate::models::user_endpoint::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_user_endpoint(
+            &endpoint_id,
+            &f.owner,
+            "Cameras",
+            &base_url,
+            Some(SPEC_URL),
+            None,
+        ))
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection(crate::models::user_service::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_user_service(
+            &service_id,
+            &f.owner,
+            "cameras",
+            &endpoint_id,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+
+    team::set_grants(
+        &f.state.db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![service_id.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    scopes::set(
+        &f.state.db,
+        &f.owner,
+        &f.chat.agent_id,
+        &service_id,
+        &OperationSelection {
+            expected_revision: 0,
+            all_operations: false,
+            endpoint_ids: vec![],
+            rules: vec![ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door/latest.jpg".into(),
+                ..Default::default()
+            }],
+            contract_digest: None,
+            inputs: Default::default(),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+
+    let auth = authenticate(&f).await;
+
+    let list_tools = |auth: &McpAuthContext| {
+        let state = f.state.clone();
+        let auth = auth.clone();
+        async move {
+            let response = handle_tools_list(
+                &state,
+                &auth,
+                None,
+                &JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "tools/list".into(),
+                    params: None,
+                },
+            )
+            .await;
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            value["result"]["tools"].as_array().unwrap().clone()
+        }
+    };
+
+    // 1. Tool is listed for the specialist (and unrelated spec op stays hidden).
+    let tools = list_tools(&auth).await;
+    let snapshot_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "cameras__camera_snapshot")
+        .expect("literal explicit rule must list matching templated spec operation");
+    assert!(
+        snapshot_tool["inputSchema"]["properties"]
+            .get("camera")
+            .is_some(),
+        "advertised parameter schema must stay unchanged"
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool["name"] == "cameras__camera_reboot"),
+        "unmatched spec operation must stay hidden"
+    );
+
+    // Tool search also lists the snapshot tool and hides reboot.
+    let searched = result(
+        direct_call(&f, &auth, "nyx__search_tools", json!({"query": "camera"})).await,
+        false,
+    )
+    .await;
+    let matches = searched["matches"].as_array().unwrap();
+    assert!(
+        matches
+            .iter()
+            .any(|tool| tool["name"] == "cameras__camera_snapshot")
+    );
+    assert!(
+        !matches
+            .iter()
+            .any(|tool| tool["name"] == "cameras__camera_reboot")
+    );
+
+    // REST user-endpoint operations discovery also reflects the same visibility.
+    let credential = credentials::load_for_conversation(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    let disc_response = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/endpoints/{endpoint_id}/openapi-endpoints"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", credential.raw_key.as_str()),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc_response.status().as_u16(), 200);
+    let disc_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(disc_response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ops = disc_body["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["path"], "/api/{camera}/latest.jpg");
+
+    // 2. Call with camera=front_door reaches downstream mock with exact path.
+    let ok = result(
+        call(
+            &f,
+            &auth,
+            "cameras__camera_snapshot",
+            json!({"camera": "front_door"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert_eq!(ok["ok"], true);
+    assert_eq!(ok["path"], "/api/front_door/latest.jpg");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("GET".to_string(), "/api/front_door/latest.jpg".to_string())]
+    );
+
+    // 3. Call with camera=back_door is refused before any downstream request.
+    let expected_refusal = "API key scope forbidden: Specialist operation scope denied this call. Allowed operations: GET /api/front_door/latest.jpg. Use nyx__search_tools for the full allowed list.";
+    for universal in [true, false] {
+        let response = if universal {
+            call(
+                &f,
+                &auth,
+                "cameras__camera_snapshot",
+                json!({"camera": "back_door"}),
+            )
+            .await
+        } else {
+            direct_call(
+                &f,
+                &auth,
+                "cameras__camera_snapshot",
+                json!({"camera": "back_door"}),
+            )
+            .await
+        };
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert_eq!(
+            body["result"]["content"][0]["text"].as_str().unwrap(),
+            expected_refusal
+        );
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "refused camera=back_door calls must never reach downstream mock"
+    );
+
+    // 4. Mounted spec renames {camera} to {cam}: tool stays listed, front_door still works, back_door stays refused.
+    cache_test_spec(SPEC_URL, Some(&f.owner), spec_for("cam"));
+    let renamed_tools = list_tools(&auth).await;
+    let renamed_snapshot = renamed_tools
+        .iter()
+        .find(|tool| tool["name"] == "cameras__camera_snapshot")
+        .expect("renaming {camera} to {cam} in mounted spec must keep tool listed");
+    assert!(
+        renamed_snapshot["inputSchema"]["properties"]
+            .get("cam")
+            .is_some()
+    );
+    let ok_renamed = result(
+        call(
+            &f,
+            &auth,
+            "cameras__camera_snapshot",
+            json!({"cam": "front_door"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert_eq!(ok_renamed["ok"], true);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let refused_renamed = call(
+        &f,
+        &auth,
+        "cameras__camera_snapshot",
+        json!({"cam": "back_door"}),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(refused_renamed.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(
+        body["result"]["content"][0]["text"].as_str().unwrap(),
+        expected_refusal
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "back_door must still be refused after mounted spec renames variable"
+    );
+
+    server.abort();
+    f.state.db.drop().await.unwrap();
 }

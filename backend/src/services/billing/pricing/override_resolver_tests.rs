@@ -1128,12 +1128,6 @@ fn immutable_codes_cover_every_mechanism_and_labelled_pattern_copy() {
             },
             "cma_sandbox_disk_gib_seconds_v1_ov_abcdef012345",
         ),
-        (
-            OverrideTargetKey::RemoteMachineProfile {
-                profile_version: "v1".into(),
-            },
-            "remote_machine_running_seconds_ov_abcdef012345",
-        ),
     ] {
         let code = scoped_override_metric_code(&target, "s", 1, "abcdef012345").unwrap();
         assert_eq!(code, expected);
@@ -1411,9 +1405,6 @@ fn every_new_serde_contract_roundtrips_with_nested_variants() {
         },
         OverrideTargetKey::CmaSandboxCard {
             metric: Some(CmaSandboxMetric::DiskGibSeconds),
-        },
-        OverrideTargetKey::RemoteMachineProfile {
-            profile_version: "v".into(),
         },
         OverrideTargetKey::LegacyServiceSlot {
             service_id: "s".into(),

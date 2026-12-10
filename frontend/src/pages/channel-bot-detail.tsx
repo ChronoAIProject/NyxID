@@ -1189,7 +1189,7 @@ export function ChannelBotDetailPage() {
   const ownerOrg = ownerOrgId
     ? (orgs ?? []).find((o) => o.id === ownerOrgId)
     : undefined;
-  const memberReadOnly = ownerOrg?.your_role === "member";
+  const memberReadOnly = bot?.can_manage === false || ownerOrg?.your_role === "member" || ownerOrg?.your_role === "viewer";
   const activitySummary = useChannelActivities("bot", botId, activityTypes.length > 0 && !memberReadOnly);
   const { data: apiKeys } = useApiKeys({ orgId: ownerOrgId, enabled: Boolean(bot) && !memberReadOnly });
   const deleteMutation = useDeleteChannelBot();
@@ -1273,7 +1273,6 @@ export function ChannelBotDetailPage() {
       <DetailRow label={translateUi("Bot Username")} value={bot.platform_bot_username || "-"} />
       <DetailRow label={translateUi("Status")} value={statusLabel(bot.status)} />
     </DetailSection>
-    <ChannelBotHealthCard botId={bot.id} />
   </div>;
 
   return (

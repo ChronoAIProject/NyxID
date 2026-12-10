@@ -18,7 +18,7 @@ COPY machine-updater/Cargo.toml machine-updater/Cargo.toml
 COPY scripts/docker-dependency-recipe.py /recipe.py
 RUN python3 /recipe.py /input /recipe
 
-FROM rust:1.98.1-alpine AS dependencies
+FROM rust:1.100.1-alpine AS dependencies
 RUN apk add --no-cache build-base cmake clang lld perl linux-headers python3
 WORKDIR /build
 # GitHub-hosted runners used by this image have four vCPUs. Override to match
@@ -98,7 +98,10 @@ RUN find target/release -depth \( -name 'nyxid-machine*' -o -name 'nyxid_machine
         cli/src/machine_updater/mod.rs cli/src/tls.rs cli/src/commands/update_attestation.rs
 RUN cargo test --locked --release -p nyxid-machine-updater --no-run --message-format=json > /tmp/tests.json \
     && python3 -c 'import json,shutil; [shutil.copy(v["executable"],"/updater-tests") for l in open("/tmp/tests.json") if (v:=json.loads(l)).get("executable") and v.get("profile",{}).get("test") and v.get("target",{}).get("kind")==["bin"]]' \
-    && test -s /updater-tests
+    && test -s /updater-tests \
+    && mkdir -p /test-dep-info \
+    && find target/release/build/nyxid-machine target/release/build/nyxid-machine-updater -name 'nyxid_machine*.d' -exec cp {} /test-dep-info/ \; \
+    && test -n "$(ls -A /test-dep-info)"
 
 FROM alpine:3.22 AS e2e
 RUN apk add --no-cache nodejs npm openssl && npm install --prefix /test ws
@@ -112,7 +115,7 @@ ENTRYPOINT ["sh", "/test/driver.sh"]
 # diagnostics to either runtime image. These stages reuse the image builds.
 FROM scratch AS build-inputs
 COPY --from=builder /build/target/release/nyxid-machine-updater.d /production/
-COPY --from=tests-build /build/target/release/deps/nyxid_machine*.d /test/
+COPY --from=tests-build /test-dep-info/ /test/
 
 # Keep the shell-free production image as the default build target.
 FROM production AS final

@@ -7,7 +7,6 @@ impl AppError {
         let counted = match self {
             Self::BadRequest(_)
             | Self::CmaJsonContentTypeRequired
-            | Self::CmaSandboxProvenanceRequired
             | Self::CredentialUnavailable(_)
             | Self::RequestBodyTooLarge { .. }
             | Self::Forbidden(_)

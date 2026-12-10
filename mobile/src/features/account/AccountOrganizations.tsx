@@ -3,7 +3,6 @@ import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
 import { useRef, useState } from "react";
 import { Alert } from "react-native";
-import * as WebBrowser from "expo-web-browser";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { SkeletonRows } from "../../components/Skeleton";
 import { Notice } from "../../components/workspace/WorkspaceUI";
@@ -21,7 +20,14 @@ import {
   useAccountSecurityRefresh,
   type AccountSecurityTicket,
 } from "./useAccountSecurityRefresh";
-import { accountWebUrl, ORGANIZATION_WEB_ACTIONS } from "./accountWebHandoff";
+import {
+  accountWebUrl,
+  canManageOrganization,
+  managementWebUrl,
+  ORGANIZATION_DEVELOPER_WEB_ACTIONS,
+  ORGANIZATION_WEB_ACTIONS,
+} from "./accountWebHandoff";
+import { useAccountWebsite } from "./useAccountWebsite";
 
 export function AccountOrganizations({
   accountId,
@@ -32,6 +38,7 @@ export function AccountOrganizations({
 }) {
   useAppLanguage();
   const client = useQueryClient();
+  const { openWebsite, waitingForReturn, confirmReturn } = useAccountWebsite();
   const { isConnected } = useNetworkStatus();
   const key = ["account", "organizations", accountId];
   const orgs = useQuery({
@@ -73,8 +80,7 @@ export function AccountOrganizations({
   const selected = !orgs.isError
     ? orgs.data?.find((org) => org.id === selectedId)
     : undefined;
-  const admin =
-    selected?.your_role === "owner" || selected?.your_role === "admin";
+  const admin = canManageOrganization(selected?.your_role);
   async function mutate(
     kind: "create" | "join",
     ticket: AccountSecurityTicket = current.capture(),
@@ -109,33 +115,74 @@ export function AccountOrganizations({
       setBusy(false);
     }
   }
+  async function refreshAfterBrowser() {
+    const ticket = current.capture();
+    const listed = await refresh();
+    if (ticket.isCurrent())
+      setMessage(() => ({
+        message: listed
+          ? translateApp(
+              "Returned from the website. Membership refreshed; no browser action is assumed completed.",
+            )
+          : translateApp(
+              "Returned from the website. Membership could not reload; pull to refresh.",
+            ),
+        tone: listed ? "info" : "error",
+      }));
+  }
   async function openOrganization(tab: string) {
     if (!selected || locked.current || !current()) return;
     locked.current = true;
     setBusy(true);
     setMessage(null);
     try {
-      await WebBrowser.openBrowserAsync(
+      const returned = await openWebsite(
         accountWebUrl(
           getFrontendUrl(),
           `/orgs/${encodeURIComponent(selected.id)}?tab=${tab}`,
         ),
       );
       // Closing the browser is only a return signal. Read live memberships again.
-      if (current()) {
-        const listed = await refresh();
-        if (current())
-          setMessage(() => ({
-            message: listed
-              ? translateApp(
-                  "Returned from the website. Membership refreshed; no browser action is assumed completed.",
-                )
-              : translateApp(
-                  "Returned from the website. Membership could not reload; pull to refresh.",
-                ),
-            tone: listed ? "info" : "error",
-          }));
+      if (returned && current()) await refreshAfterBrowser();
+    } catch (error) {
+      if (current())
+        setMessage(() => ({ message: resolveErrorMessage(error), tone: "error" }));
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
+  }
+  async function openDeveloperTab(
+    tab: (typeof ORGANIZATION_DEVELOPER_WEB_ACTIONS)[number]["tab"],
+  ) {
+    const ticket = current.capture();
+    if (!selected || !admin || locked.current || !ticket.isCurrent()) return;
+    const orgId = selected.id;
+    locked.current = true;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const memberships = await accountApi.organizations(accountId);
+      if (!ticket.isCurrent()) return;
+      client.setQueryData(key, memberships);
+      const membership = memberships.find((org) => org.id === orgId);
+      if (!canManageOrganization(membership?.your_role)) {
+        setMessage(() => ({
+          message: translateApp(
+            "Your organization role no longer allows this action.",
+          ),
+          tone: "error",
+        }));
+        return;
       }
+      const returned = await openWebsite(
+        managementWebUrl(
+          getFrontendUrl(),
+          `/orgs/${encodeURIComponent(orgId)}?tab=${tab}`,
+        ),
+      );
+      // Closing the browser is only a return signal. Read live memberships again.
+      if (returned && current()) await refreshAfterBrowser();
     } catch (error) {
       if (current())
         setMessage(() => ({ message: resolveErrorMessage(error), tone: "error" }));
@@ -162,6 +209,13 @@ export function AccountOrganizations({
   return (
     <>
       {message ? <Notice {...message} /> : null}
+      {waitingForReturn && (
+        <SettingsRow
+          tone="action"
+          label={translateApp("I'm back")}
+          onPress={confirmReturn}
+        />
+      )}
       {orgs.isPending ? (
         <SkeletonRows
           rows={2}
@@ -245,6 +299,17 @@ export function AccountOrganizations({
               onPress={() => void openOrganization(action.tab)}
             />
           ))}
+          {admin &&
+            ORGANIZATION_DEVELOPER_WEB_ACTIONS.map((action) => (
+              <SettingsRow
+                key={action.tab}
+                label={action.label}
+                value={translateApp("Website")}
+                accessibilityRole="link"
+                disabled={disabled}
+                onPress={() => void openDeveloperTab(action.tab)}
+              />
+            ))}
         </SettingsGroup>
       ) : null}
       <SettingsGroup title={translateApp("Create organization")} inset={false}>

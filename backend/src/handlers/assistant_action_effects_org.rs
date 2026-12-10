@@ -3487,7 +3487,8 @@ mod wave4_effect_tests {
         for (legacy, mode) in [
             (Some(true), None),
             (None, Some(GlobalApprovalMode::All)),
-            (Some(false), None),
+            // Off is the unset default, so the first update must ask for a different mode.
+            (None, Some(GlobalApprovalMode::WritesOnly)),
         ] {
             let actor = uuid::Uuid::new_v4().to_string();
             let request = || AssistantNotificationsUpdateRequest {
@@ -3538,7 +3539,7 @@ mod wave4_effect_tests {
             )
             .await
             .unwrap();
-            assert_eq!(current.global_approval_mode, GlobalApprovalMode::WritesOnly);
+            assert_eq!(current.global_approval_mode, GlobalApprovalMode::Off);
             // Once the actual effect commits, the interrupted receipt can recover.
             let Json(applied) = notifications::update_settings(
                 State(state.clone()),
@@ -3557,7 +3558,7 @@ mod wave4_effect_tests {
             .unwrap();
             assert_eq!(
                 applied.global_approval_mode,
-                mode.unwrap_or_else(|| GlobalApprovalMode::from_stored(legacy))
+                mode.unwrap_or_else(|| GlobalApprovalMode::from_stored(legacy, None))
             );
             let Json(replayed) = update_notifications_action(
                 State(state.clone()),

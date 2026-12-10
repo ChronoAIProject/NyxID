@@ -112,16 +112,16 @@ pub async fn update_key(
             Ok(body) => body,
             Err(rejection) => return Ok(rejection.into_response()),
         };
-    let (committed, request_id) = catalog_skill_service::replace_refs_at_current_revision(
-        &state.db,
-        &id,
-        &actor,
-        body.recommended_skill_refs,
-    )
-    .await?;
-    if committed.changed {
-        super::catalog_curation::audit_change(&state, &auth, &id, committed.revision, &request_id);
-    }
+    let audit_actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    let (committed, _request_id) =
+        catalog_skill_service::replace_refs_at_current_revision_with_audit(
+            &state.db,
+            &id,
+            &actor,
+            body.recommended_skill_refs,
+            Some(&audit_actor),
+        )
+        .await?;
     let metadata =
         CatalogMetadata::from_committed(committed.service, committed.state, committed.revision);
     let response = super::service_account_key_reads::KeyReadResponse::ServiceAccount(Box::new(

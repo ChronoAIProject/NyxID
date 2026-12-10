@@ -551,12 +551,12 @@ fn apply_outbound_headers(
 
 pub(crate) fn build_effective_outbound_headers(
     target: &ProxyTarget,
-    outbound_headers: Vec<(String, String)>,
+    outbound_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated_headers: &[(String, String)],
     extra_outbound_headers: &[(String, String)],
 ) -> SecretHeaders {
-    let mut outbound_headers = SecretHeaders::from(outbound_headers);
+    let mut outbound_headers = outbound_headers.into();
     if let Some(ref user_agent) = target.service.custom_user_agent {
         outbound_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
         outbound_headers.push(("user-agent".to_string(), user_agent.clone()));
@@ -1383,12 +1383,13 @@ pub(crate) fn prepare_node_request(
     target: &ProxyTarget,
     path: &str,
     query: Option<&str>,
-    mut base_headers: Vec<(String, String)>,
+    base_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated: &[DelegatedCredential],
     caller_token: Option<&str>,
     extra_outbound_headers: &[(String, String)],
 ) -> AppResult<PreparedNodeRequest> {
+    let mut base_headers = base_headers.into();
     target.require_credential_materialized()?;
     if target.apex_binding.is_some() {
         return Err(super::apex_oauth_service::reconnect());
@@ -1403,7 +1404,10 @@ pub(crate) fn prepare_node_request(
         SecretText::concat(&["/", &prepared.path])
     };
     if let Some(token) = forwarded_caller_token(target, caller_token, extra_outbound_headers) {
-        base_headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        base_headers.push_secret((
+            "authorization".into(),
+            nyxid_service_adapters::SecretText::concat(&["Bearer ", token]).into_zeroizing(),
+        ));
     }
     let mut headers = build_effective_outbound_headers(
         target,
@@ -4586,6 +4590,7 @@ fn build_minimal_downstream_service(
         },
         requires_user_credential: !platform_managed_catalog_service,
         is_active: true,
+        deactivation_cleanup_pending_at: None,
         created_by: "system".to_string(),
         caller_token_approved_destinations: Default::default(),
         approved_private_base_url: None,
@@ -4711,7 +4716,7 @@ pub async fn forward_request(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     // The caller's raw NyxID access token, used when auth_method is "nyxid_token".
     caller_token: Option<&str>,
@@ -4734,7 +4739,7 @@ pub async fn forward_request(
         caller_token,
         token_exchange_cache,
         cloud_response_cache,
-        Vec::new(),
+        Vec::new().into(),
         _billing_egress_permit,
     )
     .await
@@ -4828,12 +4833,12 @@ pub(crate) fn forward_request_with_extra_outbound_headers<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
     forward_request_with_egress_guard(
@@ -4864,12 +4869,12 @@ pub(crate) fn forward_request_with_egress_guard<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
@@ -4905,12 +4910,12 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
     resource_proof: Option<&'a super::resource_request_proof::ReadProofIssuer<'a>>,
@@ -5052,12 +5057,12 @@ async fn forward_request_with_egress_guard_inner(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&str>,
     token_exchange_cache: &TokenExchangeCache,
     cloud_response_cache: &CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
     resource_proof: Option<&super::resource_request_proof::ReadProofIssuer<'_>>,
@@ -5520,7 +5525,11 @@ async fn forward_request_with_egress_guard_inner(
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
-    let response = if let Some(guard) = egress_guard.filter(|guard| guard.has_guest_data()) {
+    // Finish local preparation before any one-use dispatch barrier. A refused
+    // supervisor occurrence cannot mark another permit or request as dispatched.
+    let mut request = request.build()?;
+    let guest_guard = egress_guard.filter(|guard| guard.has_guest_data());
+    if let Some(guard) = guest_guard {
         if dispatch_guard.is_some() || resource_proof.is_some()
             || target.execution_permission.is_some() || target.execution_request.is_some()
         {
@@ -5528,108 +5537,51 @@ async fn forward_request_with_egress_guard_inner(
                 super::channel_guest_access::policy::denied(),
             ));
         }
-        let request = request.build()?;
-        guard.authorize_guest_request(&request)
-            .await
+        guard.authorize_guest_request(&request).await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await?
-    } else if let Some(guard) = dispatch_guard {
-        let mut request = request.build()?;
-        if let Some(proof) = resource_proof {
-            proof
-                .attach(&mut request)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        guard
-            .prepare_request(&mut request)
-            .await
-            .map_err(ForwardRequestError::PreDispatchRejected)?;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        if let Some(context) = &target.execution_request {
-            context.native_dispatched();
-        }
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        let response = result?;
-        guard
-            .observe_response(response)
-            .await
-            .map_err(|_| ForwardRequestError::OutcomeUnknown)?
     } else if let Some(proof) = resource_proof {
-        let mut request = request.build()?;
-        proof
-            .attach(&mut request)
-            .await
-            .map_err(ForwardRequestError::PreDispatchRejected)?;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        if let Some(context) = &target.execution_request {
-            context.native_dispatched();
-        }
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        result?
+        proof.attach(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(origin) = target.execution_request.as_ref().and_then(|c| c.supervisor())
+        && egress_guard.and_then(|g|g.supervisor_occurrence()) != Some(origin.marked.operation_id.as_str())
+    {
+        return Err(ForwardRequestError::PreDispatchRejected(AppError::Forbidden(
+            "The independent original-chat write decision is required".into()
+        )));
+    }
+    if let Some(guard) = egress_guard {
+        guard.claim_supervisor(&request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(guard) = dispatch_guard.as_ref() {
+        guard.prepare_request(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(permit) = &target.execution_permission {
+        permit.before_send(target).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(context) = &target.execution_request {
+        context.native_dispatched();
+    }
+    begin_fixed_transfer_dispatch(egress_guard).await?;
+    let follow = guest_guard.is_none() && dispatch_guard.is_none() && resource_proof.is_none()
+        && target.execution_permission.is_none()
+        && !egress_guard.is_some_and(|g| g.has_supervisor()) && redirects == Redirects::SameOrigin
+        && target.target_id.is_none() && target.auth_method != "github_git"
+        && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
+        && !super::telegram_new_api::original_bot_api_request(request.url());
+    let result = if follow {
+        return_or_follow_same_origin(target, client, request, path, egress_guard).await
     } else {
-        let result = if let Some(permit) = &target.execution_permission {
-            // A local builder failure is not a provider attempt. Finish all
-            // request preparation before committing the one-use send barrier.
-            let request = request.build()?;
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-            if let Some(context) = &target.execution_request {
-                context.native_dispatched();
-            }
-            begin_fixed_transfer_dispatch(egress_guard).await?;
-            { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
-        } else {
-            let request = request.build()?;
-            if let Some(context) = &target.execution_request {
-                context.native_dispatched();
-            }
-            if redirects == Redirects::SameOrigin
-                && target.target_id.is_none() && target.auth_method != "github_git"
-                && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
-                && !super::telegram_new_api::original_bot_api_request(request.url())
-            {
-                return_or_follow_same_origin(target, client, request, path, egress_guard).await
-            } else {
-                begin_fixed_transfer_dispatch(egress_guard).await?;
-                { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
-            }
-        };
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        result?
+        super::assistant_nyxagent_runtime::upstream_dispatched();
+        client.execute(request).await.map_err(ForwardRequestError::from)
+
     };
+    if let Some(permit) = &target.execution_permission {
+        permit.complete(result.is_ok()).await.map_err(ForwardRequestError::Application)?;
+    }
+    let response = result?;
+    let response = if let Some(guard) = dispatch_guard {
+        guard.observe_response(response).await.map_err(|_| ForwardRequestError::OutcomeUnknown)?
+    } else { response };
 
     if super::credential_verification::checking() {
         return super::credential_verification::observe(response).await.map_err(ForwardRequestError::Application);
@@ -5957,6 +5909,65 @@ mod tests {
     }
 
     #[test]
+    fn guarded_identity_headers_keep_direct_duplicates_and_node_bearer_bytes() {
+        let dummy = "nyx1955-dummy-proxy-identity";
+        let mut target = make_proxy_target("https://example.test".into());
+        target.auth_method = "none".into();
+        target.service.forward_access_token = true;
+        let identity = SecretHeaders::from(vec![
+            ("X-NyxID-Identity-Token".into(), "first".into()),
+            ("x-nyxid-identity-token".into(), dummy.into()),
+        ]);
+        let direct = build_effective_outbound_headers(&target, vec![], &identity, &[], &[]);
+        let request = apply_outbound_headers(Client::new().get("https://example.test"), &direct)
+            .unwrap()
+            .build()
+            .unwrap();
+        let values: Vec<_> = request
+            .headers()
+            .get_all("x-nyxid-identity-token")
+            .iter()
+            .collect();
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert!(values.iter().all(|value| value.is_sensitive()));
+        assert!(!format!("{request:?}").contains(dummy));
+        let node = prepare_node_request(
+            &target,
+            "/operation",
+            None,
+            SecretHeaders::default(),
+            &identity,
+            &[],
+            Some(dummy),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            node.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert_eq!(
+            node.headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            "Bearer nyx1955-dummy-proxy-identity"
+        );
+        assert!(!format!("{:?}", node.headers).contains(dummy));
+    }
+
+    #[test]
     fn actual_http_request_debug_redacts_injected_defaults_and_custom_credentials() {
         let secret = "distinctive-injected-header-6ac3";
         let mut target = make_proxy_target("https://example.invalid".into());
@@ -6012,12 +6023,12 @@ mod tests {
                 None,
                 HeaderMap::new(),
                 ProxyBody::Buffered(None),
-                vec![],
+                vec![].into(),
                 vec![],
                 None,
                 &empty_token_cache(),
                 &empty_response_cache(),
-                vec![],
+                vec![].into(),
                 crate::services::billing::route_inventory::enforce_billing_egress_classification(
                     Some(
                         crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
@@ -6644,7 +6655,7 @@ mod tests {
             query,
             headers,
             body,
-            identity_headers,
+            identity_headers.into(),
             delegated_credentials,
             caller_token,
             token_exchange_cache,
@@ -8431,6 +8442,7 @@ mod tests {
                 service_category: "internal".to_string(),
                 requires_user_credential: false,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -9481,7 +9493,7 @@ mod tests {
                     None,
                     reqwest::header::HeaderMap::new(),
                     ProxyBody::Buffered(None),
-                    vec![],
+                    vec![].into(),
                     vec![],
                     None,
                     &empty_token_cache(),
@@ -9564,12 +9576,12 @@ mod tests {
             None,
             reqwest::header::HeaderMap::new(),
             ProxyBody::Buffered(None),
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &empty_token_cache(),
             &empty_response_cache(),
-            vec![],
+            vec![].into(),
             crate::services::billing::route_inventory::internal_node_dispatch_permit(),
             None,
             None,
@@ -10154,6 +10166,7 @@ mod tests {
                 service_category: "external".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -10567,6 +10580,7 @@ mod tests {
                 service_category: "external".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -10820,6 +10834,7 @@ mod tests {
                 service_category: "connection".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -11084,6 +11099,7 @@ mod tests {
             service_category: "connection".into(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".into(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

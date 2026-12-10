@@ -2965,13 +2965,6 @@ pub enum NodeCommands {
     /// Internal bounded access observation; emits no credential or provider data.
     #[command(hide = true)]
     CustodyProbe,
-    /// Prepare the protected recipient request for managed platform attestation.
-    #[command(hide = true)]
-    ManagedPrepare(crate::node::managed_runtime::Prepare),
-    /// Internal fixed-image bootstrap; credentials are delivered sealed to this
-    /// Pod's private key and never accepted from an ordinary registration token.
-    #[command(hide = true)]
-    ManagedStart(crate::node::managed_runtime::Start),
     /// Register, enable machine access and start its daemon in one step.
     Setup(crate::node::machine::setup::Setup),
     #[command(hide = true)]
@@ -2979,6 +2972,8 @@ pub enum NodeCommands {
         #[arg(long)]
         port: u16,
     },
+    #[command(hide = true)]
+    MachineBrowserPin,
     /// Manage this node's opt-in machine capabilities.
     Machine {
         #[command(subcommand)]
@@ -2995,6 +2990,8 @@ pub enum NodeCommands {
         profile: std::path::PathBuf,
         #[arg(long)]
         force: bool,
+        #[arg(long = "clear-id")]
+        clear_ids: Vec<String>,
     },
     /// Install or run the independent verified machine updater.
     MachineUpdater {
@@ -5464,7 +5461,7 @@ pub enum NotificationCommands {
     },
     /// Update notification settings
     Update {
-        /// Global approval: writes_only (default), all, or off
+        /// Global approval: off (default), writes_only, or all
         #[arg(long, value_parser = ["writes_only", "all", "off"], conflicts_with = "approval_email")]
         approval_mode: Option<String>,
         /// Legacy global approval toggle: true = all requests, false = off

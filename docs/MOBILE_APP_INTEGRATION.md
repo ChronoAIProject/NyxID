@@ -12,9 +12,11 @@ This guide is for mobile app developers building the NyxID iOS/Android app. It c
   - [FCM Setup (Android)](#fcm-setup-android)
   - [APNs Setup (iOS)](#apns-setup-ios)
 - [Authentication](#authentication)
+  - [Registration in the browser](#registration-in-the-browser)
   - [Login](#login)
   - [Token Refresh](#token-refresh)
   - [Logout](#logout)
+- [Organization management](#organization-management)
 - [Push Notification Setup](#push-notification-setup)
   - [Platform Setup (FCM / APNs)](#platform-setup-fcm--apns)
   - [Registering a Device Token](#registering-a-device-token)
@@ -145,6 +147,15 @@ At startup, the backend:
 
 The mobile app uses email/password login to obtain a JWT access token and refresh token in the JSON response. The app should store them securely and send the access token in the `Authorization` header on subsequent requests.
 
+### Registration in the browser
+
+When email registration is enabled, **Create account** opens the registration page on the configured NyxID website. Follow the verification instructions when prompted. After confirming the email address, **Return to the NyxID app** opens builds that use the standard `nyxid` scheme on iOS and Android. Users can also return to the app manually, including in builds with a custom scheme. Sign in from the app with the registered credentials to establish a native session.
+
+**Resend verification email** is available from email sign-in, including when
+new registration is disabled, and from the unverified email row in Account &
+security. Delivery, expiry, limits, and feedback follow the
+[public recovery contract](API.md#post-apiv1authresend-verification).
+
 ### Login
 
 ```
@@ -242,6 +253,28 @@ Authorization: Bearer <access_token>
 **Important:** On logout, first deregister this device's push token with `DELETE /api/v1/notifications/devices/current` (body: `platform` and `token`), while the access token is still valid (see [Removing a Device](#removing-a-device)).
 
 ---
+
+## Organization management
+
+In **Account & security**, users can create an organization, join with an invitation code, or select one of their organizations to open its Members page in the browser. Owners and admins can also open Invitations, Role permissions, Approvals, and Settings for that organization. The website and API enforce access using the signed-in account's current role.
+
+After the browser closes on iOS or the app returns to the foreground from the browser on Android, the app reloads the organization's membership data and refreshes the workspace services, agents, and groups queries. The refreshed membership determines the actions shown for the selected organization.
+
+Android also recognizes a return when the NyxID window loses and regains focus
+while remaining resumed, as in multi-window mode, once browser launch is
+acknowledged. A focus cycle completed while launch is pending is discarded;
+a later blur/focus cycle or background/foreground return can still finish the wait.
+A departure during launch remains eligible when focus returns afterward, and
+full background/foreground cycles retain fast-return behavior. An initial focus
+event or browser launch alone does not finish the wait. Unmounting the caller
+cancels its wait. Browser waiting does not disable sign-in or Settings
+navigation; their existing security guards still apply.
+Registration uses the same return detection; it only restores sign-in guidance
+and never assumes that registration or verification succeeded. Both callers show
+**I'm back** while waiting for an Android browser return. This explicit action
+ends the wait even when a genuine focus-only return completed before launch was
+acknowledged. It restores registration guidance or refreshes live memberships
+and releases the caller's controls, without assuming a browser action succeeded.
 
 ## Push Notification Setup
 
@@ -445,7 +478,7 @@ The response has further fields; see [Get Notification Settings](API.md#get-noti
 | `telegram_enabled` | boolean | Account-wide Telegram switch for notices from the NyxID Telegram bot (approvals and other account notices) |
 | `push_enabled` | boolean | Account-wide push switch. When false, the server sends no push of any type (see [Push `type` values](#push-type-values)) |
 | `push_device_count` | number | Number of registered push devices |
-| `global_approval_mode` | string | Global approval preference: `writes_only` (default when no preference is stored), `all`, or `off` |
+| `global_approval_mode` | string | Global approval preference: `off` (default when no preference is stored), `writes_only`, or `all` |
 | `approval_required` | boolean | Compatibility value: `true` for both `writes_only` and `all`, `false` for `off`. Use `global_approval_mode` to tell them apart |
 | `approval_timeout_secs` | number | Seconds before auto-reject (10-300) |
 | `grant_expiry_days` | number | Days before grant expires (1-365) |
@@ -590,7 +623,6 @@ Every push carries a `type` in its data (FCM `data`; top-level keys in the APNs 
 | `channel_bot_failed`, `channel_bot_restored`, `channel_bot_guest_defaults` | Alert. A channel bot stops working, recovers, or NyxID changes an organization bot's guest access defaults. Sent to the owner, or to every admin of an organization bot. | `bot_id`, `recommended_action`, `url` |
 | `mfa_recovery_used` | Alert. An MFA recovery code was used on the account. | none |
 | `mfa_disabled` | Alert. MFA was disabled on the account. | none |
-| `machine_lifecycle` | Alert. A remote machine lifecycle event is recorded. | `machine_id`, `operation_id`, `url` |
 | `machine_control` | Alert. NyxBot asks the owner to take control of a machine. | `url` |
 | `trigger_event` | Alert. A trigger with notification delivery receives an event; the same type also carries machine-update notices and automation notices. | `trigger_label`, `event_id`, `preview` (at most 512 characters) |
 | `device_bind_success`, `device_repeated_fail`, `device_lock_alert` | Alert. A headless device-code binding is approved, reaches repeated failed signed polls, or is locked. | `template` (same value), `hw_id`, `device_label`; `node_id`, `failed_poll_count`, `locked_until` when known |

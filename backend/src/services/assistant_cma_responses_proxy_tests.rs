@@ -6,9 +6,6 @@ use axum::http::Request;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-const CUTOFF_MARKER: &str = "cma-legacy-sandboxes-v1";
-const CUTOFF_COLLECTION: &str = "assistant_migrations";
-
 #[derive(Default)]
 struct ResponsesV2DoubleState {
     commands: HashMap<(String, String), (String, String)>,
@@ -99,15 +96,6 @@ struct ProxyFixture {
 impl ProxyFixture {
     async fn new() -> Self {
         let base = Fixture::new().await;
-        base.db
-            .collection::<bson::Document>(CUTOFF_COLLECTION)
-            .insert_one(doc! {
-                "_id": CUTOFF_MARKER,
-                "cutoff": bson::DateTime::parse_rfc3339_str("2026-01-02T00:00:00Z").unwrap(),
-                "rule": "earliest_creation",
-            })
-            .await
-            .unwrap();
         let endpoint_id = uuid::Uuid::new_v4().to_string();
         let user_service_id = uuid::Uuid::new_v4().to_string();
         let endpoint = crate::test_utils::test_user_endpoint(
@@ -341,15 +329,16 @@ async fn cma_proxy_responses_v2_streaming_tracked_sandbox_preserves_wire_and_ide
 }
 
 #[tokio::test]
-async fn cma_proxy_directly_created_sandbox_readable_but_creation_refused_with_provenance_error() {
+async fn cma_proxy_directly_created_sandbox_readable_and_writable_through_proxy() {
     let f = ProxyFixture::new().await;
+    let double = ResponsesV2Double::default();
     Mock::given(method("GET"))
         .and(path("/api/v1/sandboxes/sbx_direct"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "sbx_direct",
             "owner": &f.base.owner,
             "status": "active",
-            "created_at": "2026-12-01T00:00:00Z"
+            "created_at": "2026-12-08T00:00:00Z"
         })))
         .mount(&f.base.server)
         .await;
@@ -371,6 +360,26 @@ async fn cma_proxy_directly_created_sandbox_readable_but_creation_refused_with_p
         })))
         .mount(&f.base.server)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/responses"))
+        .respond_with(double.clone())
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/agents/agt_direct/responses"))
+        .respond_with(double.clone())
+        .mount(&f.base.server)
+        .await;
+    for post_path in ["/api/v1/agents", "/api/v1/workspaces/wks_direct/agents"] {
+        Mock::given(method("POST"))
+            .and(path(post_path))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "op_direct",
+                "status": "queued"
+            })))
+            .mount(&f.base.server)
+            .await;
+    }
 
     // Reads on the directly created Sandbox and Agent succeed through the proxy.
     for read_path in ["/api/v1/sandboxes/sbx_direct", "/api/v1/agents/agt_direct"] {
@@ -378,63 +387,55 @@ async fn cma_proxy_directly_created_sandbox_readable_but_creation_refused_with_p
         assert_eq!(response.status(), 200, "{read_path}");
     }
 
-    for (route, body) in [
+    for (index, (route, body, expected_status)) in [
         (
             "/api/v2/responses",
             br#"{"conversation":"agt_direct","input":"Reply with OK.","stream":true}"#.as_slice(),
+            200,
         ),
         (
             "/api/v2/agents/agt_direct/responses",
             br#"{"input":"Reply with OK.","stream":true}"#.as_slice(),
+            200,
         ),
         (
             "/api/v1/agents",
             br#"{"name":"direct-child","sandbox_id":"sbx_direct"}"#.as_slice(),
+            202,
         ),
         (
             "/api/v1/agents",
             br#"{"name":"direct-ws-child","workspace_id":"wks_direct"}"#.as_slice(),
+            202,
         ),
-    ] {
-        let error = f
-            .call("POST", route, Some("direct-key"), Some(body))
+        (
+            "/api/v1/workspaces/wks_direct/agents",
+            br#"{"name":"direct-ws-path-child"}"#.as_slice(),
+            202,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("direct-key-{index}");
+        let response = f
+            .call("POST", route, Some(&key), Some(body))
             .await
-            .unwrap_err();
-        assert_eq!(
-            error.status_code(),
-            axum::http::StatusCode::CONFLICT,
-            "{route}"
-        );
-        let response = error.response_body();
-        assert_eq!(response.error, "cma_sandbox_provenance_required", "{route}");
-        assert_eq!(response.error_code, 13700, "{route}");
-        assert!(
-            response
-                .message
-                .starts_with("Sandbox was not created through NyxID"),
-            "{route}: {}",
-            response.message
-        );
-        assert!(
-            response
-                .message
-                .contains("Create the Sandbox through NyxID"),
-            "{route}: {}",
-            response.message
-        );
-        let details = response
-            .details
-            .expect("provenance refusal includes details");
-        assert_eq!(details["reason"], "sandbox_not_created_through_nyxid");
-        assert!(
-            details["hint"]
-                .as_str()
-                .unwrap()
-                .contains("Create the Sandbox through NyxID")
-        );
+            .expect("personally owned linked Sandbox write must succeed");
+        assert_eq!(response.status(), expected_status, "{route}");
     }
 
-    assert_eq!(f.base.post_count().await, 0);
+    assert_eq!(f.base.post_count().await, 5);
+    assert_eq!(
+        f.base
+            .db
+            .collection::<bson::Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0,
+        "linked Sandbox writes must not persist NyxID sandbox rows"
+    );
     f.drop_db().await;
 }
 
@@ -493,6 +494,37 @@ async fn cma_proxy_missing_and_foreign_resources_remain_concealed_not_found() {
         .mount(&f.base.server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_org"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_org",
+            "owner": &f.base.owner,
+            "organization_id": "org_1",
+            "status": "active",
+            "created_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_shared",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_shared",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_org"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_org",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_org",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/api/v1/workspaces/wks_missing"))
         .respond_with(ResponseTemplate::new(404))
         .mount(&f.base.server)
@@ -510,6 +542,14 @@ async fn cma_proxy_missing_and_foreign_resources_remain_concealed_not_found() {
         (
             "/api/v2/responses",
             br#"{"conversation":"agt_foreign","input":"hi","stream":true}"#.as_slice(),
+        ),
+        (
+            "/api/v2/responses",
+            br#"{"conversation":"agt_shared","input":"hi","stream":true}"#.as_slice(),
+        ),
+        (
+            "/api/v2/responses",
+            br#"{"conversation":"agt_org","input":"hi","stream":true}"#.as_slice(),
         ),
         (
             "/api/v2/agents/agt_missing/responses",
@@ -537,6 +577,10 @@ async fn cma_proxy_missing_and_foreign_resources_remain_concealed_not_found() {
         ),
         (
             "/api/v1/agents",
+            br#"{"name":"x","sandbox_id":"sbx_org"}"#.as_slice(),
+        ),
+        (
+            "/api/v1/agents",
             br#"{"name":"x","workspace_id":"wks_missing"}"#.as_slice(),
         ),
     ] {
@@ -552,7 +596,44 @@ async fn cma_proxy_missing_and_foreign_resources_remain_concealed_not_found() {
         let response = error.response_body();
         assert_eq!(response.error, "not_found", "{route}");
         assert_eq!(response.error_code, 1003, "{route}");
+        assert_eq!(response.message, "Not found: Sandbox not found", "{route}");
         assert!(response.details.is_none(), "{route}");
+    }
+
+    // NyxBot Agent registration also conceals foreign, shared, org, and missing Agents.
+    let gateway = CatalogCmaGateway::from_parts(
+        &f.base.db,
+        &f.base.jwt,
+        &f.base.config,
+        &f.base.catalog.id,
+    );
+    for agent_id in [
+        "agt_missing",
+        "agt_forbidden",
+        "agt_foreign",
+        "agt_shared",
+        "agt_org",
+    ] {
+        let error = crate::services::assistant_cma_agent_service::register_live(
+            &f.base.db,
+            &gateway,
+            &f.base.owner,
+            agent_id,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.status_code(),
+            axum::http::StatusCode::NOT_FOUND,
+            "register_live {agent_id}"
+        );
+        assert_eq!(error.error_code(), 1003, "register_live {agent_id}");
+        assert_eq!(
+            error.response_body().message,
+            "Not found: Sandbox not found",
+            "register_live {agent_id}"
+        );
     }
 
     assert_eq!(f.base.post_count().await, 0);
@@ -650,8 +731,8 @@ async fn cma_proxy_responses_v2_stream_false_forwards_to_cma_422_on_eligible_age
     assert_eq!(double.state.lock().unwrap().admitted, 0);
     assert_eq!(double.state.lock().unwrap().stream_required_rejections, 2);
 
-    // Ineligible directly-created Sandbox still stops at provenance before forwarding.
-    let direct_err = f
+    // Personally owned linked Sandbox is also eligible and forwards stream:false to CMA 422.
+    let direct_response = f
         .call(
             "POST",
             "/api/v2/responses",
@@ -659,9 +740,16 @@ async fn cma_proxy_responses_v2_stream_false_forwards_to_cma_422_on_eligible_age
             Some(br#"{"conversation":"agt_direct","input":"Reply with OK.","stream":false}"#),
         )
         .await
-        .unwrap_err();
-    assert_eq!(direct_err.status_code(), axum::http::StatusCode::CONFLICT);
-    assert_eq!(direct_err.error_code(), 13700);
+        .expect("linked personal Sandbox stream:false should forward to CMA");
+    assert_eq!(direct_response.status(), 422);
+    let direct_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(direct_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(direct_json["error"]["code"], "stream_required");
+    assert_eq!(double.state.lock().unwrap().stream_required_rejections, 3);
 
     // Missing Agent stays concealed 404 before forwarding.
     let missing_err = f
@@ -675,7 +763,7 @@ async fn cma_proxy_responses_v2_stream_false_forwards_to_cma_422_on_eligible_age
         .unwrap_err();
     assert_eq!(missing_err.status_code(), axum::http::StatusCode::NOT_FOUND);
     assert_eq!(missing_err.error_code(), 1003);
-    assert_eq!(f.base.post_count().await, 2);
+    assert_eq!(f.base.post_count().await, 3);
     f.drop_db().await;
 }
 
@@ -799,8 +887,7 @@ async fn cma_proxy_account_slot_occupied_409_keeps_pinned_message_and_provides_a
 }
 
 #[tokio::test]
-async fn cma_proxy_provenance_error_throttle_tool_projection_and_keyless_behavior() {
-    assert!(AppError::CmaSandboxProvenanceRequired.counts_for_refusal_throttle());
+async fn cma_proxy_slot_throttle_and_keyless_linked_vs_tracked_behavior() {
     assert!(
         !(AppError::CmaSandboxSlotOccupied {
             message: "cma_sandbox_account_slot_occupied",
@@ -809,34 +896,18 @@ async fn cma_proxy_provenance_error_throttle_tool_projection_and_keyless_behavio
         .counts_for_refusal_throttle()
     );
 
-    let tool_err = crate::services::assistant_account_tools::error_result(
-        AppError::CmaSandboxProvenanceRequired,
-    );
-    assert!(tool_err.is_error);
-    assert_eq!(tool_err.value["error"], "cma_sandbox_provenance_required");
-    assert_eq!(tool_err.value["error_code"], 13700);
-    assert_eq!(
-        tool_err.value["details"]["reason"],
-        "sandbox_not_created_through_nyxid"
-    );
-    assert!(
-        tool_err.value["details"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("Create the Sandbox through NyxID")
-    );
-
-    // Omitting Idempotency-Key on a directly created Sandbox still surfaces provenance 409,
-    // while omitting it on a tracked Sandbox surfaces 400 Idempotency-Key required.
+    // Omitting Idempotency-Key passes through on a linked CMA Sandbox, while
+    // omitting it on a tracked NyxID Sandbox still surfaces 400 Idempotency-Key required.
     let f = ProxyFixture::new().await;
     f.insert_tracked_sandbox("sbx_tracked").await;
+    let double = ResponsesV2Double::default();
     Mock::given(method("GET"))
         .and(path("/api/v1/sandboxes/sbx_direct"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "sbx_direct",
             "owner": &f.base.owner,
             "status": "active",
-            "created_at": "2026-12-01T00:00:00Z"
+            "created_at": "2026-12-08T00:00:00Z"
         })))
         .mount(&f.base.server)
         .await;
@@ -860,6 +931,11 @@ async fn cma_proxy_provenance_error_throttle_tool_projection_and_keyless_behavio
         })))
         .mount(&f.base.server)
         .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/responses"))
+        .respond_with(double)
+        .mount(&f.base.server)
+        .await;
 
     let direct_keyless = f
         .call(
@@ -869,12 +945,8 @@ async fn cma_proxy_provenance_error_throttle_tool_projection_and_keyless_behavio
             Some(br#"{"conversation":"agt_direct","input":"Reply with OK.","stream":true}"#),
         )
         .await
-        .unwrap_err();
-    assert_eq!(
-        direct_keyless.status_code(),
-        axum::http::StatusCode::CONFLICT
-    );
-    assert_eq!(direct_keyless.error_code(), 13700);
+        .expect("keyless request on linked Sandbox passes through");
+    assert_eq!(direct_keyless.status(), 200);
 
     let tracked_keyless = f
         .call(
@@ -894,6 +966,775 @@ async fn cma_proxy_provenance_error_throttle_tool_projection_and_keyless_behavio
         tracked_keyless.response_body().message,
         "Bad request: CMA changes require a stable Idempotency-Key"
     );
+    assert_eq!(f.base.post_count().await, 1);
+    f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_post_cutoff_linked_sandbox_allows_proxy_writes_agent_registration_and_attachment_save() {
+    let f = ProxyFixture::new().await;
+    let double = ResponsesV2Double::default();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "status": "active",
+            "created_at": "2026-12-01T00:00:00Z"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_direct",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_direct",
+            "workspace_id": "wks_direct",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces/wks_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "wks_direct",
+            "sandbox_id": "sbx_direct"
+        })))
+        .mount(&f.base.server)
+        .await;
+    for route in ["/api/v2/responses", "/api/v2/agents/agt_direct/responses"] {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(double.clone())
+            .mount(&f.base.server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "id": "op_direct_agent",
+            "status": "queued"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/sandboxes/sbx_direct/revive"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "status": "reviving"
+        })))
+        .mount(&f.base.server)
+        .await;
+    let payload = b"linked attachment payload";
+    let expected_sha = hex::encode(Sha256::digest(payload));
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agents/agt_direct/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "uploads/linked.txt",
+            "size_bytes": payload.len(),
+            "sha256": expected_sha
+        })))
+        .mount(&f.base.server)
+        .await;
+
+    let resp = f
+        .call(
+            "POST",
+            "/api/v2/agents/agt_direct/responses",
+            Some("linked-resp-stream-true"),
+            Some(br#"{"input":"Reply with OK.","stream":true}"#),
+        )
+        .await
+        .expect("post-cutoff linked Sandbox Responses v2 stream:true must succeed");
+    assert_eq!(resp.status(), 200);
+
+    let resp_false = f
+        .call(
+            "POST",
+            "/api/v2/agents/agt_direct/responses",
+            Some("linked-resp-stream-false"),
+            Some(br#"{"input":"Reply with OK.","stream":false}"#),
+        )
+        .await
+        .expect("post-cutoff linked Sandbox Responses v2 stream:false must forward to CMA");
+    assert_eq!(resp_false.status(), 422);
+
+    let created = f
+        .call(
+            "POST",
+            "/api/v1/agents",
+            Some("linked-create-agent"),
+            Some(br#"{"name":"direct-child","sandbox_id":"sbx_direct"}"#),
+        )
+        .await
+        .expect("Agent creation in post-cutoff linked Sandbox must succeed");
+    assert_eq!(created.status(), 202);
+
+    let revived = f
+        .call(
+            "POST",
+            "/api/v1/sandboxes/sbx_direct/revive",
+            Some("linked-revive"),
+            Some(br#"{}"#),
+        )
+        .await
+        .expect("revive on post-cutoff linked Sandbox must succeed");
+    assert_eq!(revived.status(), 202);
+
+    let gateway = CatalogCmaGateway::from_parts(
+        &f.base.db,
+        &f.base.jwt,
+        &f.base.config,
+        &f.base.catalog.id,
+    );
+    let registered = crate::services::assistant_cma_agent_service::register_live(
+        &f.base.db,
+        &gateway,
+        &f.base.owner,
+        "agt_direct",
+        None,
+    )
+    .await
+    .expect("register_live must accept Agent in post-cutoff linked Sandbox");
+    assert_eq!(registered.cma_agent_id, "agt_direct");
+    assert_eq!(registered.cma_sandbox_id.as_deref(), Some("sbx_direct"));
+    let saved = crate::services::assistant_cma_tools::write_attachment_to_created_parent(
+        &f.base.db,
+        &gateway,
+        &f.base.owner,
+        &registered,
+        "uploads/linked.txt",
+        payload,
+    )
+    .await
+    .expect("attachment save to Agent in linked Sandbox must succeed");
+    assert_eq!(saved.path, "uploads/linked.txt");
+    assert_eq!(saved.size_bytes, payload.len() as u64);
+    f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_linked_sandboxes_never_consume_nyxid_creation_slot() {
+    let f = ProxyFixture::new().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .and(wiremock::matchers::query_param("exclude_retired", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                {
+                    "id": "sbx_direct_one",
+                    "owner": &f.base.owner,
+                    "name": "Direct One",
+                    "status": "active",
+                    "created_at": "2026-12-08T00:00:00Z"
+                },
+                {
+                    "id": "sbx_direct_two",
+                    "owner": &f.base.owner,
+                    "name": "Direct Two",
+                    "status": "paused",
+                    "created_at": "2026-12-08T01:00:00Z"
+                }
+            ],
+            "next": null
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "sbx_nyxid_one",
+            "owner": &f.base.owner,
+            "name": "NyxID Sandbox",
+            "status": "active"
+        })))
+        .mount(&f.base.server)
+        .await;
+
+    let gateway = CatalogCmaGateway::from_parts(
+        &f.base.db,
+        &f.base.jwt,
+        &f.base.config,
+        &f.base.catalog.id,
+    );
+    let before = sandboxes::list_live(&f.base.db, &gateway, &f.base.owner, None)
+        .await
+        .unwrap();
+    assert_eq!(before.occupied, 0);
+    assert_eq!(before.limit, 1);
+    assert!(!before.conflict);
+    assert_eq!(before.sandboxes.len(), 2);
+    assert!(
+        before
+            .sandboxes
+            .iter()
+            .all(|s| s.created_via == sandboxes::SandboxOrigin::Cma && !s.occupies_account_slot)
+    );
+
+    let created = f
+        .call(
+            "POST",
+            "/api/v1/sandboxes",
+            Some("nyxid-slot-1"),
+            Some(br#"{"machine_included":false}"#),
+        )
+        .await
+        .expect("owner with two linked Sandboxes must still create one NyxID Sandbox");
+    assert_eq!(created.status(), 201);
+
+    let second = f
+        .call(
+            "POST",
+            "/api/v1/sandboxes",
+            Some("nyxid-slot-2"),
+            Some(br#"{"machine_included":false}"#),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(second.status_code(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        second.response_body().message,
+        "Conflict: cma_sandbox_account_slot_occupied"
+    );
+    f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_list_and_management_surface_linked_sandboxes_and_refuse_tracked_mutations() {
+    use crate::handlers::assistant_cma_sandboxes::{
+        self as web, Command, CommandRequest, GenerationRequest, LabelRequest, PageQuery,
+    };
+    use axum::extract::{Path, Query, State};
+
+    let f = ProxyFixture::new().await;
+    f.insert_tracked_sandbox("sbx_tracked").await;
+    crate::services::feature_flag_service::set_platform_override(
+        &f.base.db,
+        crate::services::feature_flag_service::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::User(f.base.owner.clone()),
+        true,
+        &f.base.owner,
+    )
+    .await
+    .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .and(wiremock::matchers::query_param("exclude_retired", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                {
+                    "id": "sbx_tracked",
+                    "owner": &f.base.owner,
+                    "name": "Tracked Sandbox",
+                    "status": "active"
+                },
+                {
+                    "id": "sbx_direct",
+                    "owner": &f.base.owner,
+                    "name": "Direct CMA Sandbox",
+                    "status": "active",
+                    "created_at": "2026-12-08T00:00:00Z"
+                },
+                {
+                    "id": "sbx_retired",
+                    "owner": &f.base.owner,
+                    "name": "Old Retired",
+                    "status": "retired",
+                    "retired_at": "2026-12-07T00:00:00Z"
+                },
+                {
+                    "id": "sbx_shared",
+                    "owner": &f.base.owner,
+                    "access": "shared",
+                    "name": "Shared",
+                    "status": "active"
+                },
+                {
+                    "id": "sbx_foreign",
+                    "owner": "other-owner",
+                    "name": "Foreign",
+                    "status": "active"
+                },
+                {
+                    "id": "sbx_org",
+                    "owner": &f.base.owner,
+                    "organization_id": "org_1",
+                    "name": "Org",
+                    "status": "active"
+                }
+            ],
+            "next": null
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_tracked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_tracked",
+            "owner": &f.base.owner,
+            "name": "Tracked Sandbox",
+            "status": "active"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "name": "Direct CMA Sandbox",
+            "status": "active",
+            "created_at": "2026-12-08T00:00:00Z"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "events": [{"id":"ev_1","sequence":1,"type":"status_changed","status":"active"}],
+            "next": null
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_shared",
+            "owner": &f.base.owner,
+            "access": "shared",
+            "status": "active"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_foreign"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_foreign",
+            "owner": "other-owner",
+            "status": "active"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&f.base.server)
+        .await;
+
+    let mut human = crate::test_utils::test_auth_user(&f.base.owner);
+    human.auth_method = crate::mw::auth::AuthMethod::Session;
+    let listed = web::list(
+        State(f.state.clone()),
+        human.clone(),
+        Query(PageQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(listed.inventory_complete);
+    assert_eq!(listed.occupied, 1);
+    assert_eq!(listed.limit, 1);
+    assert!(!listed.conflict);
+    assert_eq!(listed.sandboxes.len(), 2);
+    assert_eq!(listed.sandboxes[0].cma_sandbox_id.as_deref(), Some("sbx_tracked"));
+    assert_eq!(listed.sandboxes[0].created_via, sandboxes::SandboxOrigin::Nyxid);
+    assert!(listed.sandboxes[0].occupies_account_slot);
+    assert_eq!(listed.sandboxes[1].id, "sbx_direct");
+    assert_eq!(listed.sandboxes[1].cma_sandbox_id.as_deref(), Some("sbx_direct"));
+    assert_eq!(listed.sandboxes[1].created_via, sandboxes::SandboxOrigin::Cma);
+    assert!(!listed.sandboxes[1].occupies_account_slot);
+
+    let detail = web::detail(
+        State(f.state.clone()),
+        human.clone(),
+        Path("sbx_direct".into()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(detail.id, "sbx_direct");
+    assert_eq!(detail.created_via, sandboxes::SandboxOrigin::Cma);
+    assert!(!detail.occupies_account_slot);
+
+    let events = web::events(
+        State(f.state.clone()),
+        human.clone(),
+        Path("sbx_direct".into()),
+        Query(PageQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(events.events.len(), 1);
+
+    // Tracked-only management mutations refuse linked CMA Sandboxes with 409.
+    let rename_err = web::label(
+        State(f.state.clone()),
+        human.clone(),
+        Path("sbx_direct".into()),
+        axum::Json(LabelRequest {
+            generation: 1,
+            label: "Renamed".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rename_err.status_code(), axum::http::StatusCode::CONFLICT);
+    assert!(
+        rename_err
+            .response_body()
+            .message
+            .contains("This Sandbox was created at CMA; manage it there")
+    );
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("idempotency-key", "mgmt-key".parse().unwrap());
+    let pause_err = web::commands(
+        State(f.state.clone()),
+        human.clone(),
+        Path("sbx_direct".into()),
+        headers.clone(),
+        axum::Json(CommandRequest {
+            generation: 1,
+            command: Command::Pause,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pause_err.status_code(), axum::http::StatusCode::CONFLICT);
+    assert!(
+        pause_err
+            .response_body()
+            .message
+            .contains("This Sandbox was created at CMA; manage it there")
+    );
+
+    let retire_err = web::retire(
+        State(f.state.clone()),
+        human.clone(),
+        Path("sbx_direct".into()),
+        headers.clone(),
+        axum::Json(GenerationRequest { generation: 1 }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retire_err.status_code(), axum::http::StatusCode::CONFLICT);
+    assert!(
+        retire_err
+            .response_body()
+            .message
+            .contains("This Sandbox was created at CMA; manage it there")
+    );
+
+    // Foreign, shared, and missing Sandboxes stay concealed 404 across all management routes.
+    for hidden_id in ["sbx_shared", "sbx_foreign", "sbx_missing"] {
+        assert_eq!(
+            web::detail(
+                State(f.state.clone()),
+                human.clone(),
+                Path(hidden_id.into()),
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            axum::http::StatusCode::NOT_FOUND,
+            "detail {hidden_id}"
+        );
+        assert_eq!(
+            web::retire(
+                State(f.state.clone()),
+                human.clone(),
+                Path(hidden_id.into()),
+                headers.clone(),
+                axum::Json(GenerationRequest { generation: 1 }),
+            )
+            .await
+            .unwrap_err()
+            .status_code(),
+            axum::http::StatusCode::NOT_FOUND,
+            "retire {hidden_id}"
+        );
+    }
+
     assert_eq!(f.base.post_count().await, 0);
     f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_linked_sandbox_live_recheck_blocks_revoked_ownership_and_retiring_attachment() {
+    let f = ProxyFixture::new().await;
+    let payload = b"hello linked";
+    let sha = hex::encode(Sha256::digest(payload));
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "status": "active",
+            "created_at": "2026-12-08T00:00:00Z"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_direct",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_direct",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agents/agt_direct/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "uploads/a.txt",
+            "size_bytes": payload.len(),
+            "sha256": sha
+        })))
+        .mount(&f.base.server)
+        .await;
+
+    let gateway = CatalogCmaGateway::from_parts(
+        &f.base.db,
+        &f.base.jwt,
+        &f.base.config,
+        &f.base.catalog.id,
+    );
+    let agent = crate::services::assistant_cma_agent_service::register_live(
+        &f.base.db,
+        &gateway,
+        &f.base.owner,
+        "agt_direct",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(agent.sandbox_generation, None);
+
+    // Flip live ownership in CMA to shared: no cached ownership may survive.
+    f.base.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "access": "shared",
+            "status": "active"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_direct",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_direct",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+
+    let err = crate::services::assistant_cma_tools::write_attachment_to_created_parent(
+        &f.base.db,
+        &gateway,
+        &f.base.owner,
+        &agent,
+        "uploads/a.txt",
+        payload,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status_code(), axum::http::StatusCode::NOT_FOUND);
+
+    let proxy_err = f
+        .call(
+            "POST",
+            "/api/v2/responses",
+            Some("revoked-key"),
+            Some(br#"{"conversation":"agt_direct","input":"hi","stream":true}"#),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(proxy_err.status_code(), axum::http::StatusCode::NOT_FOUND);
+
+    // Retiring linked Sandbox blocks attachment save with cma_sandbox_retiring.
+    f.base.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct",
+            "owner": &f.base.owner,
+            "status": "retiring"
+        })))
+        .mount(&f.base.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_direct",
+            "owner": &f.base.owner,
+            "sandbox_id": "sbx_direct",
+            "status": "ready"
+        })))
+        .mount(&f.base.server)
+        .await;
+
+    let retiring_err = crate::services::assistant_cma_tools::write_attachment_to_created_parent(
+        &f.base.db,
+        &gateway,
+        &f.base.owner,
+        &agent,
+        "uploads/a.txt",
+        payload,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retiring_err.status_code(), axum::http::StatusCode::CONFLICT);
+    assert!(retiring_err.to_string().contains("cma_sandbox_retiring"));
+    assert_eq!(f.base.post_count().await, 0);
+    f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_list_resources_tool_surfaces_nyxid_and_linked_sandboxes_and_agents() {
+    use crate::models::downstream_service::DownstreamService;
+    use crate::services::{assistant_authority_tests::orchestrator_fixture, assistant_cma_tools};
+
+    let f = orchestrator_fixture("cma_list_resources_linked").await;
+    let server = wiremock::MockServer::start().await;
+    let db = &f.state.db;
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "cma".into();
+    catalog.base_url = server.uri();
+    catalog.identity_propagation_mode = "jwt".into();
+    db.collection::<DownstreamService>("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    db.collection::<bson::Document>("api_keys")
+        .update_one(
+            doc! {"_id": &f.row.credential_api_key_id},
+            doc! {"$set": {"allow_all_services": true}},
+        )
+        .await
+        .unwrap();
+    crate::services::feature_flag_service::set_platform_override(
+        db,
+        crate::services::feature_flag_service::ASSISTANT_CMA_SANDBOXES_FLAG_KEY,
+        &crate::services::feature_flag_service::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let now = Utc::now();
+    db.collection::<bson::Document>(crate::models::assistant_cma_sandbox::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id": uuid::Uuid::new_v4().to_string(),
+            "user_id": &f.owner,
+            "cma_service_id": &catalog.id,
+            "label": "Tracked Sandbox",
+            "cma_sandbox_id": "sbx_tracked",
+            "occupies_account_slot": true,
+            "admission_state": "associated",
+            "observation_state": "ready",
+            "creation_ref": uuid::Uuid::new_v4().to_string(),
+            "generation": 1_i64,
+            "agent_reference_version": 0_i64,
+            "source": sandboxes::NYXID_CREATED_SOURCE,
+            "submission_state": "confirmed",
+            "created_at": bson::DateTime::from_chrono(now),
+            "updated_at": bson::DateTime::from_chrono(now),
+        })
+        .await
+        .unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes"))
+        .and(wiremock::matchers::query_param("exclude_retired", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                {"id": "sbx_tracked", "owner": &f.owner, "name": "Tracked Sandbox", "status": "active"},
+                {"id": "sbx_direct", "owner": &f.owner, "name": "Direct CMA Sandbox", "status": "active", "created_at": "2026-12-08T00:00:00Z"},
+                {"id": "sbx_shared", "owner": &f.owner, "access": "shared", "name": "Shared Sandbox", "status": "active"}
+            ],
+            "next": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_tracked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_tracked", "owner": &f.owner, "name": "Tracked Sandbox", "status": "active"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/sandboxes/sbx_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "sbx_direct", "owner": &f.owner, "name": "Direct CMA Sandbox", "status": "active", "created_at": "2026-12-08T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "agents": [
+                {"id": "agt_tracked", "owner": &f.owner, "sandbox_id": "sbx_tracked", "title": "Tracked Agent", "status": "ready"},
+                {"id": "agt_direct", "owner": &f.owner, "sandbox_id": "sbx_direct", "title": "Direct Agent", "status": "ready"},
+                {"id": "agt_shared", "owner": &f.owner, "sandbox_id": "sbx_shared", "title": "Shared Agent", "status": "ready"}
+            ],
+            "next": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_tracked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_tracked", "owner": &f.owner, "sandbox_id": "sbx_tracked", "title": "Tracked Agent", "status": "ready"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agents/agt_direct"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "agt_direct", "owner": &f.owner, "sandbox_id": "sbx_direct", "title": "Direct Agent", "status": "ready"
+        })))
+        .mount(&server)
+        .await;
+
+    let result = assistant_cma_tools::execute(
+        &f.tools(),
+        &f.chat,
+        "list_cma_resources",
+        &serde_json::json!({}),
+    )
+    .await
+    .expect("list_cma_resources must succeed with tracked and linked Sandboxes");
+    assert!(!result.is_error);
+    assert!(result.value.to_string().len() <= 64 * 1024);
+
+    let sandboxes_out = result.value["sandboxes"]["sandboxes"].as_array().unwrap();
+    assert_eq!(sandboxes_out.len(), 2);
+    assert_eq!(sandboxes_out[0]["cma_sandbox_id"], "sbx_tracked");
+    assert_eq!(sandboxes_out[0]["created_via"], "nyxid");
+    assert_eq!(sandboxes_out[0]["occupies_account_slot"], true);
+    assert_eq!(sandboxes_out[1]["id"], "sbx_direct");
+    assert_eq!(sandboxes_out[1]["cma_sandbox_id"], "sbx_direct");
+    assert_eq!(sandboxes_out[1]["created_via"], "cma");
+    assert_eq!(sandboxes_out[1]["occupies_account_slot"], false);
+    assert_eq!(result.value["sandboxes"]["occupied"], 1);
+    assert_eq!(result.value["sandboxes"]["limit"], 1);
+
+    let agents_out = result.value["agents"].as_array().unwrap();
+    assert_eq!(agents_out.len(), 2);
+    assert_eq!(agents_out[0]["agent_id"], "agt_tracked");
+    assert_eq!(agents_out[0]["created_via"], "nyxid");
+    assert_eq!(agents_out[1]["agent_id"], "agt_direct");
+    assert_eq!(agents_out[1]["created_via"], "cma");
+    db.drop().await.unwrap();
 }

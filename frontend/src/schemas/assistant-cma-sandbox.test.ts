@@ -35,7 +35,30 @@ describe("CMA environment responses", () => {
     expect(result).not.toHaveProperty("request_ciphertext");
     expect(result).not.toHaveProperty("covered_key");
     expect(result.cancel_creation_available).toBe(false);
+    expect(result.created_via).toBe("nyxid");
     expect(result).not.toHaveProperty("agents");
+  });
+  it("preserves created_via origin and rejects unknown origins", () => {
+    expect(
+      cmaSandboxSchema.parse({
+        ...pending,
+        id: "sbx_direct",
+        cma_sandbox_id: "sbx_direct",
+        occupies_account_slot: false,
+        created_via: "cma",
+      }),
+    ).toMatchObject({
+      id: "sbx_direct",
+      occupies_account_slot: false,
+      created_via: "cma",
+    });
+    expect(
+      cmaSandboxSchema.parse({ ...pending, created_via: "nyxid" }).created_via,
+    ).toBe("nyxid");
+    expect(
+      cmaSandboxSchema.safeParse({ ...pending, created_via: "external" })
+        .success,
+    ).toBe(false);
   });
   it("preserves explicit cancellation eligibility and rejects non-boolean values", () => {
     expect(

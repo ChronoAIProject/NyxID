@@ -54,6 +54,10 @@ export const forgotPasswordSchema = z.object({
 
 export type ForgotPasswordFormData = z.infer<typeof forgotPasswordSchema>;
 
+export const resendVerificationSchema = z.object({
+  email: z.string().trim().email("Invalid email address").max(254, "Invalid email address"),
+});
+
 export const resetPasswordSchema = z
   .object({
     password: z

@@ -56,6 +56,7 @@ function setup({
   getFrontendUrl = () => "https://nyxid.example",
   beforeMount = () => {},
   platform = "ios",
+  opening,
 }: {
   state?: "ready" | "loading" | "error";
   providers?: PublicAuthConfig["socialProviders"];
@@ -63,6 +64,7 @@ function setup({
   getFrontendUrl?: () => string;
   beforeMount?: () => void;
   platform?: "ios" | "android";
+  opening?: Promise<{ type: string }>;
 } = {}) {
   const config: PublicAuthConfig = {
     emailAuthEnabled: emailEnabled,
@@ -85,6 +87,7 @@ function setup({
   let currentConfig = config;
   let configRefetches = 0;
   const appStateListeners: Array<(state: string) => void> = [];
+  const focusListeners = new Map<string, Set<() => void>>();
   const colors = new Proxy(
     { danger: "#f00", dangerTone: { bg: "#fee", border: "#f00" } },
     { get: (target, key) => Reflect.get(target, key) ?? "#111" },
@@ -94,6 +97,7 @@ function setup({
     props,
   });
   const harness = hookHarness<Element>({
+    "./ResendVerificationEmail": { ResendVerificationEmail: "ResendVerificationEmail" },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "../../i18n/LanguageProvider": { useAppLanguage: () => ({ language: appLocale(), t: translateApp }) },
     "expo-crypto": {
@@ -105,7 +109,7 @@ function setup({
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         registrationUrls.push(url);
-        return { type: "dismiss" };
+        return opening ?? { type: platform === "android" ? "opened" : "dismiss" };
       },
       openAuthSessionAsync: async (url: string) => {
         socialUrls.push(url);
@@ -148,10 +152,16 @@ function setup({
       AppState: {
         currentState: "active",
         addEventListener: (
-          _event: string,
+          event: string,
           listener: (state: string) => void,
         ) => {
-          appStateListeners.push(listener);
+          if (event === "blur" || event === "focus") {
+            const callbacks = focusListeners.get(event) ?? new Set();
+            callbacks.add(listener as () => void);
+            focusListeners.set(event, callbacks);
+            return { remove: () => callbacks.delete(listener as () => void) };
+          }
+          if (event === "change") appStateListeners.push(listener);
           return { remove: () => {} };
         },
       },
@@ -214,7 +224,7 @@ function setup({
     "./socialCallback": socialCallback,
     "../../lib/auth/socialProviders": socialProviders,
     "../../lib/telemetry": { capture: () => {} },
-    "../../lib/env": { getFrontendUrl },
+    "../../lib/env": { getFrontendUrl, NYXID_APP_SCHEME: "nyxid" },
     "./useAuthTheme": { useAuthTheme: () => ({ colors }) },
     "./AuthTextInput": { AuthTextInput: "TextInput" },
     "./AuthSubmitButton": { AuthSubmitButton: "AuthSubmitButton" },
@@ -235,6 +245,9 @@ function setup({
       KeyboardScrollView: "KeyboardScrollView",
     },
   });
+  harness.mock("../account/useAccountWebsite", harness.load(
+    fileURLToPath(new URL("../account/useAccountWebsite.ts", import.meta.url)),
+  ));
   const { AuthHomeScreen } = harness.load(
     fileURLToPath(new URL("./AuthHomeScreen.tsx", import.meta.url)),
   ) as { AuthHomeScreen: (props: unknown) => Element };
@@ -282,6 +295,9 @@ function setup({
     socialUrls,
     setOpenSocial: (handler: typeof openSocial) => { openSocial = handler; },
     registrationUrls,
+    emitFocus: (event: string) => {
+      for (const listener of focusListeners.get(event) ?? []) listener();
+    },
     waitlistUrls,
     navigations,
     configRefetches: () => configRefetches,
@@ -301,6 +317,10 @@ function setup({
     },
     background: () => {
       for (const listener of appStateListeners) listener("background");
+      harness.flush();
+    },
+    foreground: () => {
+      for (const listener of appStateListeners) listener("active");
       harness.flush();
     },
   };
@@ -355,6 +375,9 @@ for (const emailEnabled of [false, true]) {
   test(`email login adopts the session when registration is ${emailEnabled ? "enabled" : "disabled"}`, async (t) => {
     const screen = setup({ emailEnabled });
     t.after(screen.harness.unmount);
+    screen.change("Email", "recovery@example.test");
+    const resend = elements(screen.harness.value()).find((node) => node.type === "ResendVerificationEmail");
+    assert.equal(resend?.props.email, "recovery@example.test", "existing accounts can recover even when signup is disabled");
     assert.equal(screen.input("Password").props.secureTextEntry, true);
     assert.equal(screen.social().length, 0);
     assert.equal(screen.submit().props.disabled, true);
@@ -528,7 +551,7 @@ test("Create account opens the configured registration page only when registrati
   assert.equal(registration.props.style.minHeight, 44);
   registration.props.onPress();
   await screen.harness.settle();
-  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register"]);
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register?from=mobile"]);
   assert.equal(
     screen.sessions.length,
     0,
@@ -536,7 +559,7 @@ test("Create account opens the configured registration page only when registrati
   );
   assert.match(
     textContent(screen.harness.value()),
-    /Registration is not verified by closing the browser/,
+    /Back from the NyxID website/,
   );
   assert.deepEqual(screen.calls, []);
   screen.setEmailEnabled(false);
@@ -547,6 +570,39 @@ test("Create account opens the configured registration page only when registrati
     1,
     "a stale registration action cannot bypass the config gate",
   );
+});
+
+test("Android registration waits for the user to return and leaves sign-in to the app", async (t) => {
+  const screen = setup({ platform: "android" });
+  t.after(screen.harness.unmount);
+  const registration = elements(screen.harness.value()).find(
+    (element) => element.props.accessibilityLabel === "Create account",
+  );
+  assert.ok(registration);
+  registration.props.onPress();
+  await screen.harness.settle();
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.example/register?from=mobile"]);
+  screen.foreground();
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Complete registration on the NyxID website/);
+  screen.background();
+  screen.foreground();
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Back from the NyxID website/);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
+});
+
+test("the registration return link shows sign-in guidance without creating a session", async (t) => {
+  const screen = setup();
+  t.after(screen.harness.unmount);
+  screen.openUrl("nyxid://auth/registration-return?token=fixture");
+  assert.doesNotMatch(textContent(screen.harness.value()), /Sign in with the email and password you registered/);
+
+  screen.openUrl("nyxid://auth/registration-return");
+  assert.match(textContent(screen.harness.value()), /Sign in with the email and password you registered/);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
 });
 
 test("registration-disabled social sign-in still verifies MFA, supports recovery and keeps legal links", async (t) => {
@@ -905,7 +961,7 @@ test("registration and waitlist callbacks resolve the domain after import and at
   )!;
   registration.props.onPress();
   await screen.harness.settle();
-  assert.deepEqual(screen.registrationUrls, ["https://nyxid.ai/register"]);
+  assert.deepEqual(screen.registrationUrls, ["https://nyxid.ai/register?from=mobile"]);
   screen.setOpenSocial(async () => ({
     type: "success",
     url: "nyxid://auth/social/callback?status=error&error=social_auth_registration_closed",
@@ -925,8 +981,8 @@ test("registration and waitlist callbacks resolve the domain after import and at
   waitlist.props.onPress();
   await screen.harness.settle();
   assert.deepEqual(screen.registrationUrls, [
-    "https://nyxid.ai/register",
-    "https://old.example/register",
+    "https://nyxid.ai/register?from=mobile",
+    "https://old.example/register?from=mobile",
   ]);
   assert.deepEqual(screen.waitlistUrls, [
     "https://nyxid.ai",
@@ -997,4 +1053,36 @@ test("P1-6 retained login error follows language changes without resubmitting or
     assert.equal(screen.input(translate(language,'Password')).props.invalid,true);
     assert.equal(screen.calls.length,1);assert.equal(screen.input(translate(language,'Email')).props.value,'reviewer@example.test');
   }
+});
+
+
+test("a fast Android registration return has an explicit in-screen way out", async (t) => {
+  const opening = deferred<{ type: string }>();
+  const screen = setup({ platform: "android", opening: opening.promise });
+  t.after(screen.harness.unmount);
+  const find = (label: string) => elements(screen.harness.value()).find(
+    (node) => node.props.accessibilityLabel === label,
+  );
+  find("Create account")!.props.onPress();
+  screen.emitFocus("blur");
+  screen.emitFocus("focus");
+  opening.resolve({ type: "opened" });
+  await screen.harness.settle();
+  assert.match(textContent(screen.harness.value()), /Complete registration/);
+  const back = find("I'm back");
+  assert.ok(back, "the ambiguous fast return must offer a manual return action");
+  assert.ok(!back.props.disabled);
+  back.props.onPress();
+  await screen.harness.settle();
+  assert.equal(find("I'm back"), undefined);
+  assert.match(textContent(screen.harness.value()), /Back from the NyxID website/);
+  const resend = elements(screen.harness.value()).find(
+    (node) => node.type === "ResendVerificationEmail",
+  );
+  assert.equal(resend!.props.disabled, false);
+  find("Create account")!.props.onPress();
+  await screen.harness.settle();
+  assert.equal(screen.registrationUrls.length, 2);
+  assert.deepEqual(screen.sessions, []);
+  assert.deepEqual(screen.calls, []);
 });

@@ -343,17 +343,6 @@ pub async fn run_with_shutdown(
     credential_sender: Arc<SharedCredentialsSender>,
     backend: Arc<SecretBackend>,
 ) {
-    if let Some(binding) = &config.managed_runtime
-        && (super::managed_runtime::validate_existing_config(&config, binding).is_err()
-            || signing_secret
-                .as_ref()
-                .is_none_or(|secret| secret.is_empty()))
-    {
-        tracing::error!(
-            "Managed node startup refused invalid profile, endpoint, or signing material"
-        );
-        return;
-    }
     let in_flight = Arc::new(AtomicUsize::new(0));
     let in_flight_shutdown = in_flight.clone();
     let signing_secret = signing_secret.map(|secret| Arc::new(Zeroizing::new(secret)));
@@ -363,8 +352,6 @@ pub async fn run_with_shutdown(
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
     let storage_backend = config.storage_backend.clone();
-    let managed_binding = config.managed_runtime.clone();
-    let managed_directory = config_dir.clone();
     let pending_poll_shutdown_rx = shutdown_rx.clone();
     let connection_shutdown_rx = shutdown_rx;
     let pending_poll_server_url = config.server.url.clone();
@@ -414,12 +401,7 @@ pub async fn run_with_shutdown(
                 tracing::error!(%error, "Pending credential poll loop terminated unexpectedly");
             }
         }
-        _ = async {
-            tokio::select! {
-                _ = shutdown_signal() => {},
-                _ = super::managed_runtime::wait_for_runtime_end(&managed_directory, managed_binding.as_ref()) => {},
-            }
-        } => {
+        _ = shutdown_signal() => {
             tracing::info!("Shutdown signal received, draining in-flight requests and SSH tunnels...");
             let _ = shutdown_tx.send(true);
             let deadline = tokio::time::Instant::now()
@@ -904,11 +886,10 @@ async fn run_connection_loop(
     // runtime's receipt ledger then returns its original outcome without
     // executing the operation twice.
     let replay_guard = Arc::new(tokio::sync::Mutex::new(ReplayGuard::new()));
-    let mut machine = if config.managed_runtime.is_none()
-        && (config.machine.shell
-            || config.machine.files
-            || config.machine.computer
-            || config.machine.browser_enabled())
+    let machine = if config.machine.shell
+        || config.machine.files
+        || config.machine.computer
+        || config.machine.browser_enabled()
     {
         match super::machine::Runtime::new(&config.machine, &config.node.id, config_dir) {
             Ok(runtime) => Some(runtime),
@@ -939,7 +920,7 @@ async fn run_connection_loop(
             credential_sender,
             in_flight.clone(),
             shutdown.clone(),
-            &mut machine,
+            &machine,
             proxy_uploads.clone(),
             replay_guard.clone(),
             &mut retired,
@@ -985,7 +966,7 @@ async fn connect_and_serve(
     credential_sender: &Arc<SharedCredentialsSender>,
     in_flight: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
-    machine_state: &mut Option<Arc<super::machine::Runtime>>,
+    machine_state: &Option<Arc<super::machine::Runtime>>,
     proxy_uploads: Arc<super::proxy_upload::Uploads>,
     replay_guard: Arc<tokio::sync::Mutex<ReplayGuard>>,
     retired: &mut RetiredSockets,
@@ -996,7 +977,7 @@ async fn connect_and_serve(
     let connect = tokio_tungstenite::connect_async_tls_with_config(
         &config.server.url,
         Some(ws_config),
-        machine_state.is_some() || config.managed_runtime.is_some(),
+        machine_state.is_some(),
         Some(tokio_tungstenite::Connector::Rustls(
             crate::tls::shared_config()?,
         )),
@@ -1017,21 +998,13 @@ async fn connect_and_serve(
         kind: &'static str,
         node_id: &'a str,
         token: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        managed_runtime: Option<&'a nyxid_machine::managed::Binding>,
         retirement_v1: &'a RetiredSockets,
         destination_binding_v1: bool,
-    }
-    if let Some(binding) = &config.managed_runtime {
-        binding
-            .validate()
-            .map_err(|reason| Error::Config(reason.into()))?;
     }
     let auth_msg = serde_json::to_string(&Auth {
         kind: "auth",
         node_id: &config.node.id,
         token: auth_token,
-        managed_runtime: config.managed_runtime.as_ref(),
         retirement_v1: retired,
         destination_binding_v1: true,
     })?;
@@ -1085,16 +1058,6 @@ async fn connect_and_serve(
     let (use_binary_proxy_chunks, server_heartbeat_interval_secs) = match parsed["type"].as_str() {
         Some("auth_ok") => {
             retired.authenticated(&parsed)?;
-            if let Some(binding) = &config.managed_runtime {
-                let accepted = parsed.get("managed_runtime").cloned().and_then(|value| {
-                    serde_json::from_value::<nyxid_machine::managed::Binding>(value).ok()
-                });
-                if accepted.as_ref() != Some(binding) {
-                    return Err(Error::AuthFailed(
-                        "Managed runtime fence was not acknowledged".into(),
-                    ));
-                }
-            }
             let enabled = parsed["capabilities"]["proxy_binary_chunks"]
                 .as_bool()
                 .unwrap_or(false);
@@ -1126,65 +1089,8 @@ async fn connect_and_serve(
         }
     };
 
-    // Managed runtimes may touch the workspace while initializing. Wait for
-    // the backend's exact live generation/epoch acknowledgement before even
-    // constructing them, including a restart with a persisted config. Keep
-    // the admitted runtime across reconnects so existing bounded jobs retain
-    // the ordinary signed-lease behavior.
-    let managed_window = if let Some(binding) = &config.managed_runtime {
-        let window: nyxid_machine::managed::SignedRuntimeWindow = serde_json::from_value(
-            parsed
-                .get("managed_runtime_window")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        )
-        .map_err(|_| Error::AuthFailed("Managed runtime deadline missing".into()))?;
-        let secret = signing_secret
-            .as_ref()
-            .ok_or_else(|| Error::AuthFailed("Managed runtime signing key missing".into()))?;
-        let bytes = zeroize::Zeroizing::new(
-            hex::decode(secret.as_str())
-                .map_err(|_| Error::AuthFailed("Managed runtime signing key invalid".into()))?,
-        );
-        window
-            .verify(binding, &bytes, chrono::Utc::now().timestamp_millis())
-            .map_err(|_| Error::AuthFailed("Managed runtime deadline invalid".into()))?;
-        super::managed_deadline::install_deadline_marker(config_dir, &window.window)
-            .map_err(|_| Error::AuthFailed("Managed runtime deadline is terminal".into()))?;
-        Some(window)
-    } else {
-        None
-    };
-    if config.managed_runtime.is_some() && machine_state.is_none() {
-        super::managed_runtime::admit_workspace()
-            .map_err(|_| Error::Config("Managed workspace admission setup refused".into()))?;
-        *machine_state = Some(
-            super::machine::Runtime::new(&config.machine, &config.node.id, config_dir)
-                .map_err(|_| Error::Config("Managed machine runtime refused startup".into()))?,
-        );
-    }
     let machine = machine_state.clone();
     if let Some(machine) = &machine {
-        if let Some(binding) = &config.managed_runtime {
-            machine
-                .bind_managed_runtime(binding)
-                .map_err(|_| Error::Config("Managed runtime fence mismatch".into()))?;
-            let bytes = zeroize::Zeroizing::new(
-                hex::decode(
-                    signing_secret
-                        .as_ref()
-                        .expect("managed key checked")
-                        .as_str(),
-                )
-                .map_err(|_| Error::AuthFailed("Managed runtime signing key invalid".into()))?,
-            );
-            machine
-                .apply_managed_window(
-                    managed_window.as_ref().expect("managed window checked"),
-                    &bytes,
-                )
-                .map_err(|_| Error::AuthFailed("Managed runtime deadline fenced".into()))?;
-        }
         machine.report_connected();
     }
 
@@ -1253,10 +1159,16 @@ async fn connect_and_serve(
         config.server.proxy_max_body_size.into(),
     );
     if let Some(machine) = &machine {
-        capabilities.insert(
-            "machine".into(),
-            serde_json::to_value(machine.profile().await)?,
-        );
+        let profile = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => {
+                writer_task.abort();
+                let _ = writer_task.await;
+                return Ok(None);
+            }
+            profile = machine.profile() => profile,
+        };
+        capabilities.insert("machine".into(), serde_json::to_value(profile)?);
     }
     if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
         let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());
@@ -1271,35 +1183,6 @@ async fn connect_and_serve(
         "capabilities": capabilities,
     });
     let _ = send_ws_message(&tx, caps_msg.to_string()).await;
-
-    let usage_task = machine
-        .as_ref()
-        .filter(|_| config.managed_runtime.is_some())
-        .map(|machine| {
-            let machine = machine.clone();
-            let sender = tx.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(30));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let machine = machine.clone();
-                    let sample = tokio::task::spawn_blocking(move || machine.managed_usage()).await;
-                    if let Ok(Ok(sample)) = sample
-                        && let Ok(mut value) = serde_json::to_value(sample)
-                    {
-                        value["type"] = serde_json::json!("managed_machine_usage");
-                        if sender
-                            .try_send(NodeWsMessage::Text(value.to_string()))
-                            .is_err()
-                            && sender.is_closed()
-                        {
-                            break;
-                        }
-                    }
-                }
-            })
-        });
 
     // Shared state for the reader loop
     let metrics = Arc::new(NodeMetrics::new());
@@ -1387,8 +1270,11 @@ async fn connect_and_serve(
                     machine.report_connected();
                     let ready = machine.updater_ready();
                     let updater = serde_json::json!(machine.updater_status());
+                    let custody_changed =
+                        machine.reconcile_live_custody(&mut caps_msg["capabilities"]["machine"]);
                     if caps_msg["capabilities"]["machine"]["updater_ready"] != ready
                         || caps_msg["capabilities"]["machine"]["updater"] != updater
+                        || custody_changed
                     {
                         caps_msg["capabilities"]["machine"]["updater"] = updater;
                         caps_msg["capabilities"]["machine"]["updater_ready"] =
@@ -1402,24 +1288,6 @@ async fn connect_and_serve(
                 });
                 if !send_ws_message(&tx, pong.to_string()).await {
                     break false;
-                }
-            }
-            Some("managed_runtime_window") => {
-                if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
-                    let accepted = serde_json::from_value::<
-                        nyxid_machine::managed::SignedRuntimeWindow,
-                    >(parsed["window"].clone())
-                    .ok()
-                    .is_some_and(|window| {
-                        let bytes = zeroize::Zeroizing::new(
-                            hex::decode(secret.as_str()).unwrap_or_default(),
-                        );
-                        machine.apply_managed_window(&window, &bytes).is_ok()
-                    });
-                    if !accepted {
-                        machine.shutdown().await;
-                        break false;
-                    }
                 }
             }
             Some("machine_service_response") => {
@@ -1846,9 +1714,6 @@ async fn connect_and_serve(
     proxy_uploads.disconnect().await;
     if let Some(machine) = &machine {
         machine.disconnect().await;
-    }
-    if let Some(task) = usage_task {
-        task.abort();
     }
     if !writer_finished {
         writer_task.abort();
@@ -5210,83 +5075,6 @@ mod tests {
 
     fn rci_test_config(server_url: String) -> NodeConfig {
         NodeConfig::new(server_url, "node-1".to_string(), "file".to_string())
-    }
-
-    #[tokio::test]
-    async fn managed_handshake_refuses_missing_or_stale_fence_before_runtime_start() {
-        for stale in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let binding = nyxid_machine::managed::Binding {
-                node_id: uuid::Uuid::new_v4().to_string(),
-                sandbox_uid: uuid::Uuid::new_v4().to_string(),
-                pod_uid: uuid::Uuid::new_v4().to_string(),
-                runtime_generation: 1,
-                credential_epoch: 1,
-                writer_fence: uuid::Uuid::new_v4().to_string(),
-                operation_id: uuid::Uuid::new_v4().to_string(),
-                delivery_id: uuid::Uuid::new_v4().to_string(),
-            };
-            let mut config = NodeConfig::new(
-                format!("ws://{}/api/v1/nodes/ws", listener.local_addr().unwrap()),
-                binding.node_id.clone(),
-                "file".into(),
-            );
-            config.managed_runtime = Some(binding.clone());
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let auth = socket.next().await.unwrap().unwrap();
-                let auth: serde_json::Value =
-                    serde_json::from_str(auth.to_text().unwrap()).unwrap();
-                assert_eq!(
-                    auth["managed_runtime"],
-                    serde_json::to_value(&binding).unwrap()
-                );
-                let mut response = serde_json::json!({"type":"auth_ok"});
-                if stale {
-                    let mut old = binding;
-                    old.credential_epoch += 1;
-                    response["managed_runtime"] = serde_json::to_value(old).unwrap();
-                }
-                socket
-                    .send(Message::Text(response.to_string().into()))
-                    .await
-                    .unwrap();
-            });
-            let dir = tempfile::tempdir().unwrap();
-            let encryption = LocalEncryption::load_or_generate(dir.path()).unwrap();
-            let (sender, credentials) =
-                SharedCredentials::new(CredentialStore::from_config(&config, &encryption).unwrap());
-            let (_shutdown, receiver) = watch::channel(false);
-            let mut machine = None;
-            let result = tokio::time::timeout(
-                Duration::from_secs(3),
-                connect_and_serve(
-                    &config,
-                    &dir.path().join("config.toml"),
-                    dir.path(),
-                    "file",
-                    "fixture-auth",
-                    Some(shared_signing_secret(&"a".repeat(64))),
-                    &credentials,
-                    &Arc::new(sender),
-                    Arc::new(AtomicUsize::new(0)),
-                    receiver,
-                    &mut machine,
-                    Arc::new(super::super::proxy_upload::Uploads::default()),
-                    replay_guard(),
-                    &mut RetiredSockets::default(),
-                ),
-            )
-            .await
-            .unwrap();
-            assert!(matches!(result, Err(Error::AuthFailed(_))));
-            assert!(
-                machine.is_none(),
-                "unacknowledged binding must not construct a runtime"
-            );
-            server.await.unwrap();
-        }
     }
 
     fn rci_metadata(pending_id: &str) -> rci_crypto::PendingCredentialCryptoMetadata {

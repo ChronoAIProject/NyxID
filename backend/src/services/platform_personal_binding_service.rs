@@ -30,6 +30,10 @@ pub enum ResolvedPersonalSender {
 
 /// No default: callers must bind the real Part 2 and Part 3 implementations.
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait PersonalLifecycleEffects: Send + Sync {
     async fn capture_stop(
         &self,

@@ -10,9 +10,8 @@ use crate::{
         assistant_agent_credential_service::ASSISTANT_PLATFORM,
         audit_service, channel_adapters, channel_bot_service, channel_routing_service, key_service,
         mcp_service::{McpToolEndpoint, McpToolService, McpToolSource},
-        node_service,
-        node_ws_manager::NodeWsManager,
-        platform_key_service,
+        node_dispatch::NodeDispatch,
+        node_service, platform_key_service,
         provider_token_exchange_service::TokenExchangeCache,
         unified_key_service, user_service_service,
     },
@@ -283,10 +282,14 @@ pub fn virtual_service(chat: &acks::ChatAuthority) -> McpToolService {
                 .into(),
         );
     }
+    let shared = super::assistant_service_execution::is_shared_chat(chat);
     service
         .endpoints
-        .extend(super::assistant_team_tools::agent_endpoints());
-    if super::assistant_service_execution::is_shared_chat(chat) {
+        .extend(super::assistant_team_tools::agent_endpoints_for_chat(
+            chat.is_orchestrator(),
+            chat.is_orchestrator() || shared,
+        ));
+    if shared {
         service.endpoints.retain(|e| {
             matches!(
                 e.name.as_str(),
@@ -521,7 +524,7 @@ pub struct AccountTools<'a> {
     pub config: &'a AppConfig,
     pub jwt_keys: &'a crate::crypto::jwt::JwtKeys,
     pub token_exchange_cache: &'a Arc<TokenExchangeCache>,
-    pub node_manager: &'a NodeWsManager,
+    pub node_dispatch: &'a NodeDispatch,
 }
 
 pub struct ToolResult {
@@ -614,8 +617,7 @@ fn error_result_inner(
         AppError::OperationScope { .. }
         | AppError::SkillDraftValidation(_)
         | AppError::MemoryWrite(_)
-        | AppError::SkillRead(_)
-        | AppError::CmaSandboxProvenanceRequired => {
+        | AppError::SkillRead(_) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,
@@ -878,7 +880,7 @@ impl AccountTools<'_> {
                 });
             }
         }
-        let value = self.dispatch(&chat.user_id, auth, name, args).await?;
+        let value = self.dispatch(chat, auth, name, args).await?;
         if let Some(auto) = gate.auto_allowed() {
             acks::record_auto_allowed(
                 self.db,
@@ -1183,11 +1185,12 @@ impl AccountTools<'_> {
     // with every native account tool, even when the dispatcher itself is boxed.
     fn dispatch<'a>(
         &'a self,
-        user: &'a str,
+        chat: &'a acks::ChatAuthority,
         auth: &'a AuthUser,
         name: &'a str,
         args: &'a Value,
     ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
+        let user = chat.user_id.as_str();
         match name {
             "list_agent_keys"
             | "get_agent_key"
@@ -1207,7 +1210,7 @@ impl AccountTools<'_> {
             "list_my_services" | "set_service_enabled" | "delete_service" => {
                 Box::pin(self.dispatch_services(user, auth, name, args))
             }
-            "list_nodes" | "delete_node" => Box::pin(self.dispatch_nodes(user, name, args)),
+            "list_nodes" | "delete_node" => Box::pin(self.dispatch_nodes(chat, auth, name, args)),
             "list_approval_configs" | "set_approval_mode" | "list_pending_approvals" => {
                 Box::pin(self.dispatch_approvals(user, auth, name, args))
             }
@@ -1614,7 +1617,14 @@ impl AccountTools<'_> {
         }
     }
 
-    async fn dispatch_nodes(&self, user: &str, name: &str, args: &Value) -> AppResult<Value> {
+    async fn dispatch_nodes(
+        &self,
+        chat: &acks::ChatAuthority,
+        auth: &AuthUser,
+        name: &str,
+        args: &Value,
+    ) -> AppResult<Value> {
+        let user = chat.user_id.as_str();
         match name {
             "list_nodes" => {
                 let nodes = node_service::list_user_nodes(self.db, user).await?;
@@ -1633,11 +1643,25 @@ impl AccountTools<'_> {
                 ))
             }
             "delete_node" => {
-                node_service::get_node(self.db, user, text(args, "node_id")).await?;
-                node_service::delete_node(self.db, user, text(args, "node_id")).await?;
-                self.node_manager
-                    .disconnect_connection(text(args, "node_id"), 1000, "Node deleted")
-                    .await;
+                let node_id = text(args, "node_id");
+                let mut actor = audit_service::AuditActor::from_auth_user(auth);
+                if actor.api_key_id.is_none() {
+                    actor.api_key_id = Some(chat.api_key_id.clone());
+                }
+                node_service::delete_node_with_audit(
+                    self.db,
+                    user,
+                    node_id,
+                    node_service::DeleteNodeAudit::Assistant { actor },
+                )
+                .await?;
+                if let Err(error) = self
+                    .node_dispatch
+                    .disconnect(node_id, 4006, "node deleted")
+                    .await
+                {
+                    tracing::warn!(node_id = %node_id, %error, "Failed to close deleted node connection");
+                }
                 Ok(json!({"deleted": true}))
             }
             _ => Err(AppError::NotFound("Account tool not found".into())),
@@ -1819,7 +1843,7 @@ mod search_tests {
             config: &state.config,
             jwt_keys: &state.jwt_keys,
             token_exchange_cache: &state.token_exchange_cache,
-            node_manager: &state.node_ws_manager,
+            node_dispatch: &state.node_dispatch,
         };
         for method in [AuthMethod::Session, AuthMethod::ApiKey] {
             let mut auth = crate::test_utils::test_auth_user(&owner);
@@ -1865,5 +1889,109 @@ mod search_tests {
             0
         );
         state.db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn post_to_chat_description_matches_caller_chat_listing_authority() {
+        let base_chat =
+            |role: crate::models::assistant_conversation::AgentRole| acks::ChatAuthority {
+                turn_usage: None,
+                key_version: 0,
+                voice_parent_conversation_id: None,
+                channel_guest: None,
+                platform_model_context: None,
+                automation_work: None,
+                execution_group_id: None,
+                execution_unsupported: false,
+                execution_voice_task: false,
+                execution_task: None,
+                execution_permission: None,
+                business_system_success: false,
+                collaboration_thread: false,
+                channel_adapter_origin: None,
+                invocation_controlled: false,
+                invocation_id: None,
+                platform_thread: false,
+                platform_origin: None,
+                org_agent_access: None,
+                turn_id: Some("turn-1".into()),
+                turn_stopped: false,
+                turn_live: true,
+                machine_node_ids: vec![],
+                saved_login_ids: vec![],
+                conversation_id: "conv-1".into(),
+                user_id: "owner-1".into(),
+                api_key_id: "key-1".into(),
+                role,
+                agent_id: "agent-1".into(),
+                agent_name: "Camera Specialist".into(),
+                guest: false,
+                confirmation_policy: None,
+                report_to: None,
+                with_nyxbot: false,
+            };
+
+        let specialist = virtual_service(&base_chat(
+            crate::models::assistant_conversation::AgentRole::Subagent,
+        ));
+        assert!(
+            !specialist
+                .endpoints
+                .iter()
+                .any(|e| e.name == "list_channel_chats"),
+            "specialists are deliberately denied nyxid__list_channel_chats"
+        );
+        let specialist_post = specialist
+            .endpoints
+            .iter()
+            .find(|e| e.name == "post_to_chat")
+            .expect("specialists still see post_to_chat");
+        let spec_desc = specialist_post.description.as_deref().unwrap_or_default();
+        let spec_chat_id_desc = specialist_post
+            .request_body_schema
+            .as_ref()
+            .and_then(|s| s["properties"]["chat_id"]["description"].as_str())
+            .unwrap_or_default();
+        assert!(
+            !spec_chat_id_desc.contains("nyxid__list_channel_chats"),
+            "specialist post_to_chat chat_id must not tell it to call unavailable nyxid__list_channel_chats: {spec_chat_id_desc}"
+        );
+        assert!(
+            !spec_chat_id_desc.contains("NyxID named in your instructions"),
+            "specialist post_to_chat chat_id must not falsely claim NyxID names a chat id in instructions: {spec_chat_id_desc}"
+        );
+        assert!(
+            !spec_desc.contains("nyxid__list_channel_chats"),
+            "specialist post_to_chat description must not refer to nyxid__list_channel_chats as callable: {spec_desc}"
+        );
+
+        let nyxbot = virtual_service(&base_chat(
+            crate::models::assistant_conversation::AgentRole::Orchestrator,
+        ));
+        assert!(
+            nyxbot
+                .endpoints
+                .iter()
+                .any(|e| e.name == "list_channel_chats"),
+            "NyxBot sees nyxid__list_channel_chats"
+        );
+        let nyxbot_post = nyxbot
+            .endpoints
+            .iter()
+            .find(|e| e.name == "post_to_chat")
+            .expect("NyxBot sees post_to_chat");
+        let nyxbot_chat_id_desc = nyxbot_post
+            .request_body_schema
+            .as_ref()
+            .and_then(|s| s["properties"]["chat_id"]["description"].as_str())
+            .unwrap_or_default();
+        assert!(
+            nyxbot_chat_id_desc.contains("nyxid__list_channel_chats"),
+            "NyxBot post_to_chat chat_id should still reference nyxid__list_channel_chats: {nyxbot_chat_id_desc}"
+        );
+        assert!(
+            !nyxbot_chat_id_desc.contains("NyxID named in your instructions"),
+            "NyxBot post_to_chat chat_id must not falsely claim NyxID names a chat id in instructions: {nyxbot_chat_id_desc}"
+        );
     }
 }

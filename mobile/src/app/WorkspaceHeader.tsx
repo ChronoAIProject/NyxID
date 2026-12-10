@@ -262,11 +262,7 @@ export function workspaceHeaderOptions({
     );
   const closeButton = () =>
     onClose ? (
-      <WorkspaceHeaderButton
-        close
-        onPress={onClose}
-        disabled={disabled}
-      />
+      <WorkspaceHeaderButton close onPress={onClose} disabled={disabled} />
     ) : null;
   return {
     headerShown: true,

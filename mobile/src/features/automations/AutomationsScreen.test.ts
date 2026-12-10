@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as settleAsyncWork } from "node:timers/promises";
 import { URL, fileURLToPath } from "node:url";
 import { hookHarness } from "../assistant/assistantHookTestHarness";
 import * as presentation from "./automationPresentation";
@@ -18,6 +19,7 @@ const run = {
   outcome: "completed",
   reason: null,
   thread_id: "nyxa-thread",
+  can_cancel: true,
   duration_ms: 450,
 };
 const trigger = automationSchema.parse({
@@ -45,7 +47,6 @@ const trigger = automationSchema.parse({
   updated_at: at,
 });
 type Element = { type: any; props: Record<string, any> };
-const ROOT_STATE = { key: "root" };
 /** Walk the tree, rendering the screen's own hook-free helper components. */
 function elements(root: Element): Element[] {
   if (!root || typeof root !== "object" || !root.props) return [];
@@ -77,13 +78,23 @@ function setup(
 ) {
   const routes: any[] = [];
   const menus: any[] = [];
-  const drafts = new Map<string, string>();
-  const dispatched: any[] = [];
+  const requests: unknown[][] = [];
+  const dialogs: any[][] = [];
+  const invalidations: unknown[] = [];
+  const cancellations: unknown[] = [];
+  let account = "owner";
+  let back = 0;
   const pops: any[] = [];
   const chats: any[] = [];
   const queries: any[] = [];
   let nextPages = 0;
   let refetches = 0;
+  let listState = {
+    isSuccess: true,
+    isFetching: false,
+    dataUpdatedAt: 1,
+    error: undefined as Error | undefined,
+  };
   const cursor = { before: at, before_id: id };
   const response = (data: unknown) => ({
     data,
@@ -100,6 +111,8 @@ function setup(
       Fragment: "Fragment",
     },
     "react-native": {
+      Alert: { alert: (...dialog: any[]) => dialogs.push(dialog) },
+      AppState: { currentState: "active" },
       Pressable: "Pressable",
       StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 1 },
       TextInput: "TextInput",
@@ -126,22 +139,36 @@ function setup(
     },
     "../../app/WorkspaceHeader": {
       useOpenWorkspaceChat: () => (params: any) => chats.push(params),
-      useWorkspaceSheet: () => null,
     },
-    "../../app/workspaceChatNavigation": {
-      workspaceChatNavigationAction: (state: unknown, target: any) =>
-        state === ROOT_STATE ? { type: "RESET_TO_CHAT", target } : null,
+    "../../components/PrimaryButton": { PrimaryButton: "PrimaryButton" },
+    "../../lib/auth/authEpoch": {
+      getAuthEpoch: () => (account === "owner" ? 1 : 2),
     },
-    "../assistant/assistantDraftStore": {
-      assistantDraftKey: (agentId?: string, _c?: string, draftId?: string) =>
-        JSON.stringify(["private", agentId ?? "nyxbot", draftId ?? "new"]),
-      assistantDraftStore: {
-        set: (key: string, value: string) => drafts.set(key, value),
-      },
-    },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => account },
+    "./AutomationEditor": { AutomationEditor: "AutomationEditor" },
     "../../components/workspace/WorkspaceUI": { Notice: "Notice" },
     "../../lib/api/agentsApi": { agentsApi: {} },
-    "../../lib/api/automationsApi": { automationsApi: {} },
+    "../../lib/api/automationsApi": {
+      automationsApi: {
+        runNow: async (target: string, context: any) => {
+          context.beforeSend();
+          requests.push(["run", target, context.expectedAccountId]);
+        },
+        update: async (target: string, update: any, context: any) => {
+          context.beforeSend();
+          requests.push(["update", target, update.status]);
+          return { trigger: { ...trigger, status: update.status } };
+        },
+        remove: async (target: string, context: any) => {
+          context.beforeSend();
+          requests.push(["delete", target]);
+        },
+        cancelRun: async (target: string, runId: string, context: any) => {
+          context.beforeSend();
+          requests.push(["cancel", target, runId]);
+        },
+      },
+    },
     "./automationPresentation": presentation,
     "./automationTime": { ...time, deviceTimezone: () => deviceZone },
     "./AutomationUI": {
@@ -156,9 +183,18 @@ function setup(
       }),
     },
     "@tanstack/react-query": {
+      useQueryClient: () => ({
+        cancelQueries: async (options: unknown) => {
+          cancellations.push(options);
+        },
+        invalidateQueries: async (options: any) => {
+          invalidations.push(options.queryKey);
+        },
+        setQueryData: () => {},
+      }),
       useQuery: (options: any) => {
         queries.push(options);
-        return response(
+        const result = response(
           options.queryKey.includes("agents")
             ? {
                 agents: [
@@ -187,6 +223,10 @@ function setup(
                 ? { timezone: zone }
                 : trigger,
         );
+        return options.queryKey[1] === "automations" &&
+          options.queryKey[2] === "list"
+          ? { ...result, ...listState }
+          : result;
       },
       useInfiniteQuery: (options: any) => {
         queries.push(options);
@@ -213,8 +253,8 @@ function setup(
           routes.push({ name, params: { ...params } }),
         popTo: (name: any, params: any, options: any) =>
           pops.push([name, { ...params }, { ...options }]),
-        getParent: () => ({ getState: () => ROOT_STATE }),
-        dispatch: (action: any) => dispatched.push(action),
+        isFocused: () => true,
+        goBack: () => back++,
       },
     }),
   );
@@ -253,12 +293,22 @@ function setup(
     pops,
     chats,
     menus,
-    drafts,
-    dispatched,
+    requests,
+    dialogs,
+    invalidations,
+    changeAccount: () => {
+      account = "different-account";
+    },
+    wentBack: () => back,
     queries,
     cursor,
     nextPages: () => nextPages,
     refetches: () => refetches,
+    cancellations,
+    setListState: (state: Partial<typeof listState>) => {
+      listState = { ...listState, ...state };
+      harness.render();
+    },
   };
 }
 
@@ -273,12 +323,15 @@ function card(env: ReturnType<typeof setup>, label: string) {
     );
 }
 
-test("the list is cards with a status menu, an agent chip and search, opening details read-only", () => {
+test("the list is cards with a status menu, an agent chip and search, opening the selected automation", () => {
   const env = setup("AutomationsScreen", { params: {} });
   try {
     const row = card(env, "Morning release check")!;
     assert.ok(row);
-    assert.match(row.props.accessibilityLabel, /^Morning release check, Active\./);
+    assert.match(
+      row.props.accessibilityLabel,
+      /^Morning release check, Active\./,
+    );
     assert.match(row.props.accessibilityLabel, /Researcher · Scheduled/);
     row.props.onPress();
     assert.deepEqual(env.routes[0], {
@@ -294,7 +347,10 @@ test("the list is cards with a status menu, an agent chip and search, opening de
     );
     status.onChange("disabled");
     env.harness.flush();
-    assert.match(card(env, "Webhook reminder")!.props.accessibilityLabel, /Paused/);
+    assert.match(
+      card(env, "Webhook reminder")!.props.accessibilityLabel,
+      /Paused/,
+    );
     assert.equal(card(env, "Morning release check"), undefined);
     assert.equal(env.control("Status, Paused").props.active, true);
     env.menus.at(-1).onChange("all");
@@ -308,12 +364,7 @@ test("the list is cards with a status menu, an agent chip and search, opening de
     env.control("Search automations").props.onChangeText("not found");
     env.harness.flush();
     assert.match(env.text(), /No matching automations/);
-    for (const label of [
-      "Create automation",
-      "Automation preferences",
-      "Run now",
-    ])
-      assert.throws(() => env.control(label));
+    assert.equal(env.control("Create automation").props.disabled, false);
     assert.ok(env.all().every((item) => item.type !== "Card"));
   } finally {
     env.harness.unmount();
@@ -384,12 +435,11 @@ test("details are label/value groups with the task, target and confirmation poli
     });
     for (const label of [
       "Edit automation",
-      "Automation actions",
       "Run now",
       "Pause automation",
       "Delete automation",
     ])
-      assert.throws(() => env.control(label));
+      assert.equal(env.control(label).props.disabled, false);
   } finally {
     env.harness.unmount();
   }
@@ -410,62 +460,168 @@ test("automation times read in the phone's local time, never an account time zon
     assert.equal(text.includes("America/Los_Angeles"), false, page);
     assert.ok(text.includes(time.formatAutomationTime(at, deviceZone)), page);
     if (page === "AutomationsScreen")
-      assert.ok(text.includes(`Next ${time.formatAutomationTime(at, deviceZone)}`));
+      assert.ok(
+        text.includes(`Next ${time.formatAutomationTime(at, deviceZone)}`),
+      );
     // 8:00 AM UTC on weekdays is 4:00 PM the same days in Singapore.
     if (page === "AutomationsScreen" || page === "AutomationDetailScreen")
       assert.match(text, /Weekdays at 4:00 PM/);
     if (page === "AutomationDetailScreen")
-      assert.match(text, /Shown in your local time\. This automation follows UTC time/);
+      assert.match(
+        text,
+        /Shown in your local time\. This automation follows UTC time/,
+      );
     env.harness.unmount();
   }
 });
 
-test("Ask NyxBot opens a new main NyxBot chat whose composer holds a one-blank setup message", () => {
+test("native creation opens the editor and the saved automation detail", () => {
   const env = setup("AutomationsScreen", { params: {} });
   try {
-    const ask = env.control("Ask NyxBot");
-    assert.equal(ask.type, "Pressable");
-    ask.props.onPress();
-    ask.props.onPress();
-    // Not a chat pushed over this page: the root chat reset the drawer uses.
-    assert.equal(env.chats.length, 0);
-    assert.equal(env.dispatched.length, 2);
-    const params = env.dispatched.map((action) => action.target.params);
-    for (const [index, action] of env.dispatched.entries()) {
-      assert.equal(action.type, "RESET_TO_CHAT");
-      assert.equal(action.target.kind, "new");
-      const chat = params[index];
-      assert.equal(chat.home, false);
-      assert.equal(chat.draft, true);
-      assert.equal(chat.agentId, undefined);
-      assert.equal(chat.conversationId, undefined);
-      assert.equal(
-        env.drafts.get(`text:${JSON.stringify(["private", "nyxbot", chat.draftId])}`),
-        "Hi NyxBot, help me set up a recurring automation.",
-      );
-    }
-    assert.notEqual(params[0].draftId, params[1].draftId);
+    env.control("Create automation").props.onPress();
+    env.harness.flush();
+    const editor = env.all().find((node) => node.type === "AutomationEditor")!;
+    assert.ok(editor);
+    editor.props.onSaved(trigger);
+    env.harness.flush();
+    assert.deepEqual(env.routes[0], {
+      name: "AutomationDetail",
+      params: { id },
+    });
+    assert.equal(env.invalidations.length, 1);
   } finally {
     env.harness.unmount();
   }
 });
 
-test("Ask NyxBot on a detail page names the automation in its starter message", () => {
+test("uncertain creation requires a successful list refresh before another create", async () => {
+  const env = setup("AutomationsScreen", { params: {} });
+  env.control("Search automations").props.onChangeText("Webhook reminder");
+  env.harness.flush();
+  env.control("Create automation").props.onPress();
+  env.harness.flush();
+  env
+    .all()
+    .find((node) => node.type === "AutomationEditor")!
+    .props.onCreateUncertain();
+  env.harness.flush();
+  assert.equal(env.control("Create automation").props.disabled, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(env.cancellations)), [
+    { queryKey: ["workspace", "automations", "list"], exact: true },
+  ]);
+  await settleAsyncWork();
+  env.harness.flush();
+  assert.equal(env.refetches(), 1);
+  assert.equal(env.routes.length, 0);
+  assert(!env.all().some((node) => node.type === "AutomationEditor"));
+  assert.match(env.text(), /Creation may have completed/);
+  assert.equal(env.control("Search automations").props.value, "");
+  assert.equal(env.control("Create automation").props.disabled, true);
+
+  env.setListState({ isSuccess: false, error: new Error("List unavailable") });
+  assert.equal(env.control("Create automation").props.disabled, true);
+  const retry = env
+    .rows()
+    .find((row) => row.props.accessibilityLabel === "Retry automations");
+  assert.ok(retry);
+  retry.props.onPress();
+  assert.equal(env.refetches(), 2);
+
+  env.setListState({ isSuccess: true, error: undefined, dataUpdatedAt: 2 });
+  assert.equal(env.control("Create automation").props.disabled, false);
+  env.harness.unmount();
+});
+
+test("uncertain-create recovery does not refetch for a replacement account", async () => {
+  const env = setup("AutomationsScreen", { params: {} });
+  try {
+    env.control("Create automation").props.onPress();
+    env.harness.flush();
+    const recovery = env
+      .all()
+      .find((node) => node.type === "AutomationEditor")!
+      .props.onCreateUncertain();
+    env.changeAccount();
+    await recovery;
+    assert.equal(env.refetches(), 0);
+    assert.equal(env.routes.length, 0);
+  } finally {
+    env.harness.unmount();
+  }
+});
+
+test("creation reads the saved owner timezone separately from local display time", () => {
+  const env = setup("AutomationsScreen", {
+    zone: "America/Los_Angeles",
+    deviceZone: "UTC",
+    params: {},
+  });
+  env.control("Create automation").props.onPress();
+  env.harness.flush();
+  const editor = env.all().find((node) => node.type === "AutomationEditor");
+  assert.equal(editor?.props.defaultTimezone, "America/Los_Angeles");
+  assert(env.queries.some((query) => query.queryKey.includes("settings")));
+  env.harness.unmount();
+});
+
+test("native edit opens for the exact row and run now prevents duplicate in-flight requests", async () => {
   const env = setup("AutomationDetailScreen");
   try {
-    const guidance = env
-      .all()
-      .find((item) => item.type?.name === "AutomationGuidance")!;
-    const group = guidance.type(guidance.props);
-    const ask = [group.props.children]
-      .flat()
-      .find((child: any) => child?.props?.label === "Ask NyxBot");
-    ask.props.onPress();
-    const chat = env.dispatched[0].target.params;
-    assert.equal(
-      env.drafts.get(`text:${JSON.stringify(["private", "nyxbot", chat.draftId])}`),
-      'Hi NyxBot, I\'d like to change my automation "Morning release check".',
-    );
+    env.control("Edit automation").props.onPress();
+    env.harness.flush();
+    const editor = env.all().find((node) => node.type === "AutomationEditor")!;
+    assert.equal(editor.props.row.id, id);
+    editor.props.onDismiss();
+    env.harness.flush();
+    const runNow = env.control("Run now");
+    runNow.props.onPress();
+    runNow.props.onPress();
+    await settleAsyncWork();
+    env.harness.flush();
+    assert.deepEqual(env.requests, [["run", id, "owner"]]);
+    assert.match(env.text(), /Run queued/);
+    env.control("Pause automation").props.onPress();
+    await settleAsyncWork();
+    env.harness.flush();
+    assert.deepEqual(env.requests[1], ["update", id, "disabled"]);
+    assert.equal(env.invalidations.length, 2);
+  } finally {
+    env.harness.unmount();
+  }
+});
+
+test("delete requires confirmation and a stale account cannot dispatch it", async () => {
+  const stale = setup("AutomationDetailScreen");
+  try {
+    stale.control("Delete automation").props.onPress();
+    assert.equal(stale.requests.length, 0);
+    stale.changeAccount();
+    stale.dialogs[0]![2][1].onPress();
+    assert.equal(stale.requests.length, 0);
+  } finally {
+    stale.harness.unmount();
+  }
+
+  const current = setup("AutomationDetailScreen");
+  try {
+    current.control("Delete automation").props.onPress();
+    current.dialogs[0]![2][1].onPress();
+    await settleAsyncWork();
+    assert.deepEqual(current.requests, [["delete", id]]);
+    assert.equal(current.wentBack(), 1);
+  } finally {
+    current.harness.unmount();
+  }
+});
+
+test("eligible run detail can request cancellation of the exact run", async () => {
+  const env = setup("AutomationRunDetailScreen");
+  try {
+    env.control("Cancel run").props.onPress();
+    assert.equal(env.requests.length, 0);
+    env.dialogs[0]![2][1].onPress();
+    await settleAsyncWork();
+    assert.deepEqual(env.requests, [["cancel", id, runId]]);
   } finally {
     env.harness.unmount();
   }

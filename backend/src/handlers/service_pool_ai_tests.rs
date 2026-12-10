@@ -14,7 +14,7 @@ use crate::models::downstream_service::{InferenceWireProtocol, ServiceInference}
 use crate::models::user::UserType;
 use crate::services::billing::{BillingIngress, route_inventory::BillingRoutePolicy};
 use crate::test_utils::{
-    connect_transaction_test_database, test_app_state, test_auth_user,
+    connect_service_pool_test_database, test_app_state, test_auth_user,
     test_auto_connected_catalog_service, test_user, test_user_endpoint, test_user_service,
 };
 use crate::{AppState, mw::auth::AuthUser};
@@ -40,8 +40,7 @@ fn anthropic_text_response() -> Value {
 }
 
 async fn fixture(label: &str, backup: ResponseTemplate) -> Fixture {
-    let db = connect_transaction_test_database(label).await;
-    crate::db::ensure_indexes(&db).await.unwrap();
+    let db = connect_service_pool_test_database(label).await;
     let owner = Uuid::new_v4().to_string();
     db.collection::<crate::models::user::User>("users")
         .insert_one(test_user(&owner, UserType::Person))
@@ -905,7 +904,7 @@ async fn pool_ai_codex_node_transport_preserves_headers_and_local_destination() 
         let node = Uuid::new_v4().to_string();
         let now = bson::DateTime::now();
         fixture.state.db.collection::<Document>("nodes").insert_one(doc! {"_id":&node,"user_id":fixture.auth.user_id.to_string(),"name":"Codex node","status":"online","is_active":true,"auth_token_hash":"test","created_at":now,"updated_at":now,"connection_owner":{"instance_name":&fixture.state.replica_identity.instance_name,"generation_id":&fixture.state.replica_identity.generation_id,"connection_id":"socket","internal_base_url":"http://127.0.0.1","claimed_at":now,"renewed_at":now,"expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+chrono::Duration::minutes(5)),"http_cancellation":true}}).await.unwrap();
-        let credentials = crate::services::node_service::prepare_managed_credentials(
+        let credentials = crate::services::node_service::prepare_test_node_credentials(
             &fixture.state.encryption_keys,
             &node,
             &fixture.auth.user_id.to_string(),

@@ -1,5 +1,7 @@
 import Foundation
 
+precondition((peakProcessResidentBytes() ?? 0) > 0)
+
 let histogram = FrameHistogram(started: 100)
 // 120 Hz work becomes over-budget at 10 ms; 60 Hz work at 16 ms is healthy.
 histogram.add(milliseconds: 10, budget: 1000 / 120)
@@ -21,6 +23,12 @@ let overflow = FrameHistogram(started: 0)
 overflow.add(milliseconds: 1400, budget: 16)
 overflow.add(milliseconds: 1300, budget: 16)
 precondition(overflow.result(now: 2000)?["interval_p95_ms"] as? Double == 1400)
+let stalls = FrameHistogram(started: 0)
+for interval in [699.99, 700, 700.01, 1500] {
+  stalls.add(milliseconds: interval, budget: 16)
+}
+precondition(stalls.result(now: 4000)?["long_display_link_interval_count"] as? Int == 2)
+precondition(histogram.result(now: 400)?["long_display_link_interval_count"] as? Int == 0)
 
 // Delivered callbacks are counted over the explicit wall-time observation
 // window, independently of the interval histogram or nominal screen rate.

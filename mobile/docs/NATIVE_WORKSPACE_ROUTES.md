@@ -30,7 +30,8 @@ transient interactions, rather than workspace destinations.
 | Content / Assistant                                                                  | Explicit NyxBot Home or a private chat. `home: true` selects Home; `home: false` and a fresh `draftId` select an empty normal chat.        |
 | Content / AssistantDetails, AssistantTitleEdit, AssistantHistory, AssistantWorkingContext | Grouped chat details with a guarded title edit page and delete, agent-scoped paged history, checkpoint and guarded context reset.      |
 | Content / AssistantContext, GroupChat                                                | Contextual private and crew chats, preserving the primary chat and draft.                                                                  |
-| Content / Automations, AutomationAgentFilter, AutomationDetail, AutomationRuns, AutomationRunDetail | Read-only configured tasks with an agent filter, details, cursor-paged run history and run detail, with exact conversation links. |
+| Content / Automations, AutomationAgentFilter, AutomationDetail, AutomationRuns, AutomationRunDetail | Native automation management, agent filtering, details and cursor-paged history with exact conversation links. |
+| Content / AutomationWebhookDeliveries | Metadata and confirmed replay for retained outbound Webhook deliveries, opened from AutomationDetail. |
 | Content / Machines, MachineDetail, MachinePolicy, MachineActivity                    | Inventory, detail, owner policy, updates, saved logins and machine activity.                                                               |
 | Content / AgentMachines, AgentMachineEditor                                          | Guarded per-agent machine access.                                                                                                          |
 | Content / Plugins, PluginConnections, Services, ServiceSetup, ConnectionHistoryDetail | Plugins, connections, hosted service setup and one recorded connection change.                                                            |
@@ -41,6 +42,7 @@ transient interactions, rather than workspace destinations.
 | Content / Notifications                                                              | The owner's durable NyxBot notification feed (`assistant:notifications` flag): filters All, Needs you, Automations and Chats, cursor paging (a page the server filtered empty but gave a cursor is followed automatically, one hop per distinct cursor and at most five, then Load more is offered; the final empty copy appears only once the server is exhausted), mark all read with the server `as_of` fence; a row opens its thread, crew or automation and is marked read. Canonical `/assistant?panel=notifications` and `/assistant/notifications` address it. |
 | Content / WorkspaceSearch, WorkspaceRecents                                          | Grouped local search and cursor-paged See all, with chat-title search and per-agent filtering.                                             |
 | Sheet / AccountSettings, AccountSecurity, UsageCredits                               | Settings, account/security, display, notifications and usage/credits.                                                                      |
+| Sheet / AutomationPreferences | Personal NyxAgent timezone, minimum schedule interval and run budgets, with a browser link to Studio Triggers for webhook secrets. |
 | Sheet / DeviceLogin, AgentKeyLogin                                                   | QR, terminal and Agent Key sign-in flows with existing write guards.                                                                       |
 | Sheet / TermsOfService, PrivacyPolicy                                                | Signed-in legal documents.                                                                                                                 |
 | Root / Workspace, WorkspaceSheet                                                     | Main signed-in shell and the account/quick-action sheet host above it.                                                                     |
@@ -135,6 +137,8 @@ retains its equivalent Close/backdrop/drag/Back/Escape guards. Sign-out clears
 account state and unmounts editors. `navigationHierarchy.test.ts`,
 `workspaceChatNavigation.test.ts` and the surface/guard tests cover route,
 restoration, transition and dismissal behavior.
+Settings leaf routes confirm native Back even when they have no in-screen
+history; only an active local detail view routes Back through its local callback.
 
 At window widths of at least 768pt without a corner status column, Settings and
 quick-action sheets use a centered card up to 720×860pt with 24pt plus safe-area
@@ -180,11 +184,27 @@ proposal and returns to that entry. Published files and exact version selection
 use the Skills detail routes. The editor follows the draft save and publication
 review contract in [Agent Skills](../../docs/AGENT_SKILLS.md).
 
-Native Automations are read-only by the same user decision. Editor, creation,
-preferences, invoke, toggle, delete and webhook setup paths are removed. The
-feature exposes GET only. Old authoring links resolve to the configured list or
-exact read-only detail. Guidance says “To create, run or change automations,
-ask NyxBot.” Its action opens an empty normal chat without sending text.
+Native Automations use the same first-party human trigger API as Web. The list
+opens the native creation form. Details open the editor and expose Run now,
+Pause or Resume, and Delete. Run details offer cancellation when the server
+marks a run as cancellable. The editor supports schedule and webhook sources,
+delivery and overlap settings, and shows newly issued webhook secrets once.
+New schedules use the saved owner timezone, falling back to the phone timezone
+only when no preference is saved. A refreshed preference updates an untouched
+new draft; an edited timezone and an existing schedule keep their own choice.
+History continues to display in the phone's local time.
+After a dispatched create has an uncertain outcome, the editor disables
+resubmission and returns to the unfiltered task list for review. The list must
+refresh successfully before opening another create form. A confirmed
+validation or authorization refusal remains correctable. Lost one-time webhook
+credentials require rotation in Studio; the native client never repeats a create
+to recover them. The trigger API has no general create-idempotency contract.
+The server enforces owner and agent authority. Mutations refresh authoritative
+list, detail and history reads. A queued run only confirms admission. The run
+history shows its eventual outcome and links to its exact conversation. The
+editor refreshes the task version before PATCH and submits only changed field
+groups. The trigger API does not accept an expected revision on PATCH, so a
+same-field change between the refresh and write can win on either client.
 
 Permission modes remain editable subject to the existing owner/agent-override
 contract. Chat and agent inference configuration is server-owned; native has no

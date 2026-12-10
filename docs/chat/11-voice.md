@@ -1078,7 +1078,8 @@ Only sealed authoritative input segments whose speech starts strictly after
 this boundary qualify: GPT-Live sideband input transcript, or xAI completed input
 transcription. Segments overlapping any assistant playback are discarded.
 Discard segments whose normalized text is contained in nearby assistant output,
-including an echoed “yes”: require
+including an echoed “yes”. Closed command equivalents follow
+[Restart, rejoin and durable End](#restart-rejoin-and-durable-end). Require
 `user.start_ms < output.end_ms + playback_lag_ms + 1500` and
 `user.end_ms > output.start_ms`. Temporal playback overlap always
 rejects input; containment alone cannot reject a reply matching older speech
@@ -1776,6 +1777,48 @@ socket; recovery performs best-effort close, uncertain settlement and a
 `close_unconfirmed` audit. An expired lease is recovered or closed before a new start
 can acquire the person's single live slot.
 
+First-party calls also accept a short, explicit spoken End in English or
+Mandarin, including Traditional Chinese: for example “hang up”/“hangup”, “end this call”,
+“挂吧” or “掛斷電話”. The closed matcher preserves quotes, question marks and
+negations; discussion of hanging up is ordinary conversation. Only a sealed,
+complete, authoritative caller segment can request End. Assistant text, tool
+output, browser captions, unfinished speech and Agent Key calls cannot do so.
+This call control is separate from task Stop and the action-confirmation protocol
+in §11; the farewell delay is not a second confirmation turn.
+
+OpenAI spoken End uses the shared bounded echo guard: reject temporal playback
+overlap and nearby normalized partial-output matches. The guard reuses the
+matcher's closed command forms for `hangup`/`hang up` and Simplified/Traditional
+Mandarin equivalents, preserving English word boundaries. Mandarin command forms
+match anywhere in recent assistant speech after compacting transcription
+whitespace, including inside a longer word such as `掛吧台`. The guard favors
+suppression because a missed echo can end the call. Its window includes the
+observed playback lag plus 1,500 ms after output; a genuine command spoken within
+that tail after matching assistant speech is ignored and must be repeated outside
+the window. Negated, quoted and questioned caller commands remain ineligible for End.
+Each advancing heartbeat atomically stores `playback_advance` with its watermark,
+server timestamp and generation alongside the monotonic playback maximum.
+The hangup tracker samples only a matching watermark/generation pair, so a later
+repeated or lower watermark cannot retime an earlier advance during silence.
+Missing or mismatched samples from older writers add no lag until a new valid
+advance arrives; `heartbeat_at` remains the independent liveness timestamp.
+This sampling rule applies to spoken End; §11 confirmation readback retains its
+separate server-elapsed playback boundary. The comparison uses the existing
+bounded in-memory recent-output buffer and pending output checkpoints. A later
+real command outside that window remains eligible. These checks supplement AEC;
+they do not establish acoustic speaker identity. Grok retains its relay-owned
+input/echo acceptance gate before arming End.
+
+Once armed, NyxID stops admitting new voice delegations and waits for a complete
+post-command assistant utterance to reach the playback watermark, or at most
+five seconds. It then requests `closing` with `end_reason: user_ended` through
+the current session-generation/lease fence and the existing close/settlement
+lifecycle. Accepted background tasks and pending owner cards retain their
+independent lifetimes; spoken End never approves or cancels them. The provider
+is instructed to say one short farewell without tools, not to claim that it has
+already disconnected. Native provider-first closure follows the verified drain
+in [Voice link, startup and mobile lifecycle contracts](#voice-link-startup-and-mobile-lifecycle-contracts).
+
 The voice instruction names NyxBot as the owner's chief of staff and includes the
 selected specialist's bounded profile. Small talk may be answered directly; capability
 questions, current facts, owner data and actions are delegated to the NyxID turn bridge.
@@ -2199,6 +2242,15 @@ still-connecting calls end with a specific localized reason. In
 [AssistantVoiceClient.ts](../../mobile/src/features/assistant/voice/AssistantVoiceClient.ts),
 End is sent before media teardown. A dispatched start POST keeps its own deadline
 and is never aborted by local End; `closeLateStart` ends the exact late session.
+When native provider media closes, capture stops immediately. A verified
+`user_ended` closing snapshot enters an observe-only drain for that exact call;
+it does not send a second End. After a status read, the newest verified session
+generation and control revision win, including a control snapshot received while
+the read was pending or failed. A stale active response cannot replace a newer
+closing snapshot or turn it into a microphone failure. A verified terminal
+snapshot releases the media and restores the ordinary composer. A provider
+failure with no verified End still follows the existing error/End recovery path.
+
 Owned-session recovery re-sends End when needed and polls that session with
 backoff while mounted and active, bounded to 45 seconds per recovery attempt.
 Owner-only active reads include optional `client_request_id`. If a start response
