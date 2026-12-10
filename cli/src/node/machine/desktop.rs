@@ -22,6 +22,8 @@ pub struct Session {
     pub budget: FrameBudget,
     sequence: u64,
     frame_sequence: u64,
+    #[cfg(target_os = "macos")]
+    last_hotkey_at: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -37,6 +39,8 @@ pub(super) fn custody_test_session() -> Session {
         budget: FrameBudget::default(),
         sequence: 0,
         frame_sequence: 0,
+        #[cfg(target_os = "macos")]
+        last_hotkey_at: None,
     }
 }
 
@@ -121,6 +125,8 @@ impl Runtime {
                 budget: FrameBudget::default(),
                 sequence: 0,
                 frame_sequence: 0,
+                #[cfg(target_os = "macos")]
+                last_hotkey_at: None,
             });
         }
         Ok(json!({"session_id":id,"streaming":true}))
@@ -169,6 +175,18 @@ impl Runtime {
             text = Some(std::mem::take(&mut active.owner_text));
         }
         active.refreshed = Instant::now();
+        #[cfg(target_os = "macos")]
+        let (session_id, control_rev, hotkey_settle) = {
+            let settle = native_desktop::input::post_hotkey_settle_delay(
+                active.last_hotkey_at,
+                &tool,
+                Instant::now(),
+            );
+            if native_desktop::input::clears_post_hotkey_settle(&tool) {
+                active.last_hotkey_at = None;
+            }
+            (active.id, active.control_revision, settle)
+        };
         let control = self.control_for(display).subscribe();
         let revision = *control.borrow();
         drop(session);
@@ -203,10 +221,23 @@ impl Runtime {
         #[cfg(target_os = "macos")]
         {
             let mut control = control;
+            if !hotkey_settle.is_zero() {
+                tokio::select! {
+                    biased;
+                    _=control.changed()=>bail!("desktop controller changed"),
+                    _=tokio::time::sleep(hotkey_settle)=>{}
+                }
+                if *control.borrow() != revision {
+                    bail!("desktop controller changed");
+                }
+            }
             args["session"] = json!("nyxid-owner");
             args["target"] = json!({"kind":"desktop","display_id":"primary"});
             if tool == "click" {
                 args["delivery_mode"] = json!("foreground");
+                if args.get("count").is_some() {
+                    args["count"] = json!(native_desktop::input::parse_click_count(&args));
+                }
             }
             let result = tokio::select! {
                 biased;
@@ -215,6 +246,13 @@ impl Runtime {
             };
             if *control.borrow() != revision || result["isError"] == true {
                 bail!("owner input refused");
+            }
+            if tool == "hotkey"
+                && let Some(active) = desktop.session.lock().await.as_mut()
+                && active.id == session_id
+                && active.control_revision == control_rev
+            {
+                active.last_hotkey_at = Some(Instant::now());
             }
         }
         Ok(json!({"accepted":true}))

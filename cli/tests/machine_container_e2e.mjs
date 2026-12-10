@@ -352,6 +352,38 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
    </script>`);
    return;
   }
+  if(req.url.startsWith('/owner-input')){
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner input fixture</title>
+   <style>body{margin:0;padding:40px;font:20px sans-serif}button{font:24px sans-serif;padding:24px 48px}</style>
+   <button id="counter">Count clicks</button>
+   <script>
+    const send=data=>fetch('/event?'+new URLSearchParams(data));
+    const btn=document.querySelector('#counter');
+    btn.addEventListener('click',e=>send({owner_input:'click',detail:e.detail}));
+    btn.addEventListener('dblclick',e=>send({owner_input:'dblclick',detail:e.detail}));
+    window.addEventListener('keydown',e=>send({owner_input:'keydown',key:e.key}));
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){setTimeout(emitReady,10);return;}
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const r=btn.getBoundingClientRect();
+     send({owner_input:'ready',btn_x:Math.round(screenX+uiX+r.left+r.width/2),btn_y:Math.round(screenY+uiY+r.top+r.height/2),body_x:Math.round(screenX+uiX+400),body_y:Math.round(screenY+uiY+260)});
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
+  if(req.url.startsWith('/owner-ticket')){
+   const requested=new URL(req.url,'http://fixture').searchParams.get('trial')??'';
+   const trial=/^[0-9]{1,3}$/.test(requested)?requested:'0';
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner ticket ${trial}</title>
+   <script>
+    window.addEventListener('keydown',e=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_keydown',trial:${JSON.stringify(trial)},key:e.key})));
+    window.addEventListener('load',()=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_load',trial:${JSON.stringify(trial)}})));
+   </script><h1>Ticket ${trial}</h1>`);
+   return;
+  }
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
   if(req.url==='/trusted') {res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Trusted interactions</title><style>body{padding:30px;font:20px sans-serif}button,a,input{display:block;margin:20px}</style>
    <button onclick="if(event.isTrusted && navigator.userActivation.isActive){window.open('/popup');fetch('/event?popup=trusted')}">Open popup</button>
@@ -966,6 +998,84 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:releaseRev});
  }
  console.log('Owner takeover HTML5 drag-and-drop (binary Kind::Input + re-takeover edge drop): passed');
+ // Issues #3411 and #3413: verify exact click counts (double/triple click via
+ // one count=1 frame per press, plus standalone count=2) and immediate typing
+ // after Ctrl+L (0 ms burst) over the production binary Kind::Input path.
+ {
+  const ownerInputStart=performance.now();
+  let inputSeq=100n;
+  const sendOwnerBinary=(rev,tool,args)=>{
+   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:rev,tool,arguments:args});
+   const payload=Buffer.from(JSON.stringify(signedInput));
+   const packet=Buffer.alloc(30+payload.length);
+   packet.write('NYXM');packet[4]=2;packet[5]=0;
+   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+   packet.writeBigUInt64BE(inputSeq++,22);
+   payload.copy(packet,30);
+   socket.send(packet);
+  };
+  const beforeReady=siteEvents.length;
+  const nav=await browser('navigate',{url:`${browserUrl}owner-input`});
+  assert.equal(nav.status,'ok',`owner-input navigate: ${JSON.stringify(nav)}`);
+  await waitFor(()=>siteEvents.slice(beforeReady).some(e=>e.owner_input==='ready'),'owner-input ready',15000);
+  const ready=siteEvents.slice(beforeReady).find(e=>e.owner_input==='ready');
+  const bx=Number(ready.btn_x),by=Number(ready.btn_y),bodyX=Number(ready.body_x),bodyY=Number(ready.body_y);
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:9});
+
+  // Double-click via two count=1 frames -> exactly 2 click events (detail 1, 2) and 1 dblclick.
+  const beforeDbl=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await delay(100);
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await waitFor(()=>siteEvents.slice(beforeDbl).some(e=>e.owner_input==='dblclick'),'owner double-click',5000);
+  await delay(300);
+  const dblClicks=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='click');
+  const dblEvents=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='dblclick');
+  assert.deepEqual(dblClicks.map(e=>e.detail),['1','2'],`double-click count mismatch: ${JSON.stringify(dblClicks)}`);
+  assert.equal(dblEvents.length,1,`expected 1 dblclick: ${JSON.stringify(dblEvents)}`);
+
+  // Triple-click via three count=1 frames after the 500 ms window -> exactly 3 clicks (detail 1, 2, 3).
+  await delay(350);
+  const beforeTriple=siteEvents.length;
+  for(let n=0;n<3;n++){
+   sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+   if(n<2)await delay(80);
+  }
+  await waitFor(()=>siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click').length>=3,'owner triple-click',5000);
+  await delay(250);
+  const tripleClicks=siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click');
+  assert.deepEqual(tripleClicks.map(e=>e.detail),['1','2','3'],`triple-click count mismatch: ${JSON.stringify(tripleClicks)}`);
+
+  // Standalone count=2 frame keeps its two-click meaning for direct/cua callers.
+  await delay(350);
+  const beforeCount2=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:2});
+  await waitFor(()=>siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click').length>=2,'owner standalone count=2',5000);
+  await delay(200);
+  const count2Clicks=siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click');
+  assert.equal(count2Clicks.length,2,`standalone count=2 mismatch: ${JSON.stringify(count2Clicks)}`);
+
+  // Ctrl+L immediately followed (0 ms gap) by character-by-character URL typing + Enter.
+  // Before the post-hotkey settle guard, Chromium dispatched 'h' to the page before
+  // focusing the omnibox and searched 'ttp://...'.
+  for(const trial of ['1','2','3','4']){
+   const targetUrl=`${browserUrl}owner-ticket?trial=${trial}`;
+   const beforeTrial=siteEvents.length;
+   sendOwnerBinary(9,'click',{x:bodyX,y:bodyY,button:'left',count:1});
+   await delay(100);
+   sendOwnerBinary(9,'hotkey',{keys:['CTRL','L']});
+   for(const ch of targetUrl){
+    sendOwnerBinary(9,'type_text',{text:ch});
+    await delay(8);
+   }
+   sendOwnerBinary(9,'press_key',{key:'ENTER'});
+   await waitFor(()=>siteEvents.slice(beforeTrial).some(e=>e.owner_input==='ticket_load'&&e.trial===trial),`Ctrl+L immediate typing trial ${trial}`,10000);
+   const leakedH=siteEvents.slice(beforeTrial).filter(e=>(e.owner_input==='keydown'||e.owner_input==='ticket_keydown')&&e.key==='h');
+   assert.deepEqual(leakedH,[],`trial ${trial} leaked 'h' to page before omnibox focused: ${JSON.stringify(leakedH)}`);
+  }
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:10});
+  console.log(`Owner click counts + Ctrl+L immediate typing (4 trials): passed in ${(performance.now()-ownerInputStart).toFixed(0)} ms`);
+ }
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));

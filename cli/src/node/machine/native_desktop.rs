@@ -144,6 +144,89 @@ fn rgb_from_bgra(
     Ok(rgb)
 }
 
+pub(super) mod input {
+    use serde_json::Value;
+    use std::time::{Duration, Instant};
+
+    /// `click.count` is the number of physical clicks to emit for one frame
+    /// (matching the cua `click` contract). Interactive web/mobile viewers send
+    /// one `count: 1` frame per physical press so single, double and triple
+    /// clicks emit exact press counts while direct/cua `count: 2..=3` callers
+    /// keep their multi-click meaning.
+    pub const CLICK_COUNT_MIN: u64 = 1;
+    pub const CLICK_COUNT_MAX: u64 = 3;
+
+    /// After a hotkey (e.g. `Ctrl+L`, `Ctrl+F`, `Ctrl+T`), Chromium's Aura UI
+    /// forwards the shortcut to the renderer over IPC before running the
+    /// browser accelerator that shifts focus (such as `IDC_FOCUS_LOCATION`
+    /// focusing the omnibox). Because both renderer and omnibox share one X11
+    /// window, XTest/XSync acknowledgement only proves Xvfb queued the event.
+    /// Wait only the remaining fraction of this bounded window before the next
+    /// keyboard frame so immediate typing lands in the newly focused target
+    /// without delaying normal typing or already-spaced input.
+    pub const POST_HOTKEY_SETTLE_MS: u64 = 80;
+
+    #[cfg(any(target_os = "linux", test))]
+    const AUTHORITY_POLL_SLICE_MS: u64 = 25;
+
+    /// Gap between the press/release pairs of one `count: 2..=3` click frame.
+    /// Back-to-back XTest pairs can arrive with one server timestamp, which
+    /// Chromium may not count as separate clicks. 30 ms stays well inside the
+    /// multi-click window (the same idea as xdotool's default click delay).
+    #[cfg(target_os = "linux")]
+    pub const MULTI_CLICK_GAP: Duration = Duration::from_millis(30);
+
+    pub fn parse_click_count(args: &Value) -> u64 {
+        args["count"]
+            .as_u64()
+            .unwrap_or(CLICK_COUNT_MIN)
+            .clamp(CLICK_COUNT_MIN, CLICK_COUNT_MAX)
+    }
+
+    pub fn post_hotkey_settle_delay(
+        last_hotkey_at: Option<Instant>,
+        tool: &str,
+        now: Instant,
+    ) -> Duration {
+        let Some(at) = last_hotkey_at else {
+            return Duration::ZERO;
+        };
+        if !matches!(tool, "type_text" | "press_key" | "hotkey") {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(POST_HOTKEY_SETTLE_MS)
+            .saturating_sub(now.saturating_duration_since(at))
+    }
+
+    pub fn clears_post_hotkey_settle(tool: &str) -> bool {
+        // Incidental pointer hover (`move_cursor`) or wheel scroll must not
+        // cancel a pending post-hotkey settle before the first typed character.
+        matches!(
+            tool,
+            "type_text" | "press_key" | "hotkey" | "click" | "drag"
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn wait_post_hotkey_settle(
+        delay: Duration,
+        mut check_authority: impl FnMut() -> anyhow::Result<()>,
+        mut sleep: impl FnMut(Duration) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut remaining = delay;
+        while !remaining.is_zero() {
+            check_authority()?;
+            let slice = remaining.min(Duration::from_millis(AUTHORITY_POLL_SLICE_MS));
+            sleep(slice)?;
+            remaining -= slice;
+        }
+        if !delay.is_zero() {
+            check_authority()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod drag {
     use anyhow::{Context, Result, bail};
@@ -818,6 +901,143 @@ mod tests {
                 DragAction::Move(193, 280),
                 DragAction::Sleep(Duration::from_millis(25)),
             ]
+        );
+    }
+
+    #[test]
+    fn click_count_preserves_single_and_multi_click_semantics() {
+        use super::input::{CLICK_COUNT_MAX, CLICK_COUNT_MIN, parse_click_count};
+        assert_eq!(parse_click_count(&json!({})), CLICK_COUNT_MIN);
+        assert_eq!(parse_click_count(&json!({"count": null})), CLICK_COUNT_MIN);
+        assert_eq!(parse_click_count(&json!({"count": 0})), CLICK_COUNT_MIN);
+        assert_eq!(parse_click_count(&json!({"count": 1})), 1);
+        assert_eq!(parse_click_count(&json!({"count": 2})), 2);
+        assert_eq!(parse_click_count(&json!({"count": 3})), 3);
+        assert_eq!(parse_click_count(&json!({"count": 4})), CLICK_COUNT_MAX);
+        assert_eq!(parse_click_count(&json!({"count": 99})), CLICK_COUNT_MAX);
+    }
+
+    #[test]
+    fn post_hotkey_settle_guards_immediate_keyboard_input_without_delaying_normal_typing() {
+        use super::input::{
+            POST_HOTKEY_SETTLE_MS, clears_post_hotkey_settle, post_hotkey_settle_delay,
+        };
+        let t0 = Instant::now();
+        // No prior hotkey: zero delay for every tool.
+        for tool in [
+            "type_text",
+            "press_key",
+            "hotkey",
+            "click",
+            "drag",
+            "move_cursor",
+            "scroll",
+        ] {
+            assert_eq!(post_hotkey_settle_delay(None, tool, t0), Duration::ZERO);
+        }
+        // Immediately after a hotkey: keyboard tools wait the bounded settle window.
+        for tool in ["type_text", "press_key", "hotkey"] {
+            assert_eq!(
+                post_hotkey_settle_delay(Some(t0), tool, t0),
+                Duration::from_millis(POST_HOTKEY_SETTLE_MS)
+            );
+            assert_eq!(
+                post_hotkey_settle_delay(Some(t0), tool, t0 + Duration::from_millis(30)),
+                Duration::from_millis(POST_HOTKEY_SETTLE_MS - 30)
+            );
+            assert_eq!(
+                post_hotkey_settle_delay(
+                    Some(t0),
+                    tool,
+                    t0 + Duration::from_millis(POST_HOTKEY_SETTLE_MS),
+                ),
+                Duration::ZERO
+            );
+            assert_eq!(
+                post_hotkey_settle_delay(Some(t0), tool, t0 + Duration::from_millis(130)),
+                Duration::ZERO
+            );
+        }
+        // Pointer/scroll tools never wait on a prior hotkey; incidental cursor motion
+        // or scroll does not clear a pending settle before the first typed character.
+        for tool in ["move_cursor", "scroll", "click", "drag"] {
+            assert_eq!(post_hotkey_settle_delay(Some(t0), tool, t0), Duration::ZERO);
+        }
+        assert!(!clears_post_hotkey_settle("move_cursor"));
+        assert!(!clears_post_hotkey_settle("scroll"));
+        for tool in ["type_text", "press_key", "hotkey", "click", "drag"] {
+            assert!(clears_post_hotkey_settle(tool));
+        }
+    }
+
+    #[test]
+    fn post_hotkey_settle_sleeps_in_authority_checked_slices_and_aborts_on_control_change() {
+        use super::input::{POST_HOTKEY_SETTLE_MS, wait_post_hotkey_settle};
+        let mut sleeps = Vec::new();
+        let mut checks = 0usize;
+        wait_post_hotkey_settle(
+            Duration::from_millis(POST_HOTKEY_SETTLE_MS),
+            || {
+                checks += 1;
+                Ok(())
+            },
+            |slice| {
+                sleeps.push(slice);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+                Duration::from_millis(5),
+            ]
+        );
+        assert_eq!(checks, 5);
+
+        // Zero delay skips sleeping and extra authority polls.
+        let mut zero_sleeps = Vec::new();
+        let mut zero_checks = 0usize;
+        wait_post_hotkey_settle(
+            Duration::ZERO,
+            || {
+                zero_checks += 1;
+                Ok(())
+            },
+            |slice| {
+                zero_sleeps.push(slice);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(zero_sleeps.is_empty());
+        assert_eq!(zero_checks, 0);
+
+        // Losing controller authority mid-settle aborts before injecting the keystroke.
+        let mut aborted_sleeps = Vec::new();
+        let mut abort_checks = 0usize;
+        let err = wait_post_hotkey_settle(
+            Duration::from_millis(POST_HOTKEY_SETTLE_MS),
+            || {
+                abort_checks += 1;
+                if abort_checks > 2 {
+                    anyhow::bail!("desktop controller changed");
+                }
+                Ok(())
+            },
+            |slice| {
+                aborted_sleeps.push(slice);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("desktop controller changed"));
+        assert_eq!(
+            aborted_sleeps,
+            vec![Duration::from_millis(25), Duration::from_millis(25)]
         );
     }
 }

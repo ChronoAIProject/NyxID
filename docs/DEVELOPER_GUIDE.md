@@ -24,7 +24,7 @@ This guide covers common development tasks, codebase conventions, and how to ext
 
 | Tool    | Version | Purpose                       |
 |---------|---------|-------------------------------|
-| Rust    | 1.85+   | Backend compiler (edition 2024)|
+| Rust    | 1.100+  | Backend compiler (edition 2024)|
 | Node.js | 20+     | Frontend build tooling        |
 | Docker  | 24+     | MongoDB + Mailpit             |
 

@@ -148,7 +148,9 @@ class CargoCheckInputsTests(unittest.TestCase):
                 (root / 'backend/src/extra.rs').unlink()
                 (root / 'backend/src/main.rs').write_text('fn main() { println!("{}", leaf::value()); }\n')
                 # Keep the obsolete aggregate .d and an unrelated stale unit .d.
-                (root / 'target/release/deps/stale.d').write_text('stale: missing-input\n')
+                stale_dir = root / 'target/release/build/stale/0000000000000000/out'
+                stale_dir.mkdir(parents=True, exist_ok=True)
+                (stale_dir / 'stale.d').write_text('stale: missing-input\n')
                 current = set(embeds.cargo_check_inputs(cargo('check')))
                 self.assertEqual(current, expected - {root / 'backend/src/extra.rs'})
                 self.assertIn(root / 'backend/src/extra.rs', set(embeds.parse_dep_info(root / 'target/release/nyxid-server.d')))

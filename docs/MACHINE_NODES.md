@@ -595,8 +595,22 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. `Content-Encoding` and `Content-Length` are forwarded together on
-  both relay hops; compressed SDK and git responses keep their original bytes.
+  buffered. Both relay hops share `nyxid-machine`'s end-to-end response-header
+  allowlist (`content-type`, `content-encoding`, `content-length`,
+  `content-language`, `content-disposition`, `cache-control`, `etag`,
+  `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
+  `retry-after`, `location`, `operation-location`, `content-location`), keeping
+  `Content-Encoding` and `Content-Length` together on compressed SDK and git
+  responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Bodyless
+  responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
+  (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
+  `Operation-Location` and `Content-Location` resolve against the service base
+  URL and rewrite same-service targets into gateway coordinates
+  (`/s/{slug}/...` or `/git/{host}/...`), dropping values outside the base path
+  or carrying userinfo or injected credentials; cross-origin `Location` is
+  forwarded verbatim only on 3xx redirects to explicit-scheme, non-loopback,
+  non-metadata targets without userinfo or credentials.
 - **Server-side execution.** NyxID runs the call through the existing proxy
   pipeline (`execute_proxy`) with the identity and authority of the chat key
   whose machine operation started that job: NyxBot's services, or the
@@ -727,7 +741,15 @@ logging to a website and then hand back the control to nyxbot".
     drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
     completes `dragenter`/`dragover`/`drop` even under CPU pressure without
     stalling input), and releases the held button even if controller authority
-    changes or a stop cancels the drag mid-flight.
+    changes or a stop cancels the drag mid-flight. Owner `click` frames treat
+    `count` (clamped `1..=3`) as the number of clicks to emit (matching cua);
+    interactive web and mobile viewers send one `count: 1` frame per physical
+    press or tap so single, double and triple clicks emit exact press counts.
+    Owner keyboard input (`type_text`, `press_key`, `hotkey`) following a
+    `hotkey` waits only the remaining fraction of an 80 ms authority-checked
+    settle window (incidental `move_cursor` and `scroll` do not cancel it) so
+    focus-changing shortcuts such as `Ctrl+L` complete Chromium's renderer IPC
+    and omnibox focus transition before the first typed character arrives.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
@@ -750,7 +772,11 @@ logging to a website and then hand back the control to nyxbot".
     At most once per browser animation frame, it copies the latest composite
     to the visible canvas and draws the current agent cursor. It resizes the
     visible canvas only when the frame dimensions change and cancels pending
-    presentation when the viewer closes or switches sessions.
+    presentation when the viewer closes or switches sessions. While the owner
+    is in control, the canvas sets `touch-action: none` (and `user-select: none`)
+    with guarded pointer capture so touch drags become one `drag` frame without
+    the browser cancelling the pointer for scrolling; view-only mode and
+    surrounding page elements retain normal touch scrolling.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -1190,7 +1216,7 @@ This document describes what shipped. Also update:
   - frontend (Add a machine flow, node details, grants picker);
   - container image build (CI).
 - **Existing tests.** The backend, CLI and frontend suites stay green. Run
-  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.98.1), the frontend lint,
+  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.100.1), the frontend lint,
   tests and build, and `npm run build:wizard` if wizard sources change.
 
 - **Performance (D17).** The measurements are reported and meet the stated
@@ -1367,19 +1393,19 @@ macOS policy-generation and RAM-only capture-volume tests pass.
 
 ### Repeatable checks
 
-Use Rust 1.98.1 and a replica-set MongoDB. Run backend chunks sequentially:
+Use Rust 1.100.1 and a replica-set MongoDB. Run backend chunks sequentially:
 
 ```sh
 export CARGO_INCREMENTAL=0
 export NYXID_TEST_DATABASE_URL='mongodb://127.0.0.1:27024/?directConnection=true'
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
-cargo +1.98.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
-cargo +1.98.1 fmt --all -- --check
-rustup run 1.98.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
+cargo +1.100.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
+cargo +1.100.1 fmt --all -- --check
+rustup run 1.100.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
 git diff --check
-cargo +1.98.1 clippy -j 1 --workspace --all-targets -- -D warnings
+cargo +1.100.1 clippy -j 1 --workspace --all-targets -- -D warnings
 ```
 
 In `frontend/`, run `npm run lint`, `npm test`, `npx tsc -b`, and `npm run build`.
@@ -1400,10 +1426,10 @@ D17's **≥15 fps / ≤100 ms p95**, **≤150 ms takeover**, **≤1 s Stop**, an
 
 ```sh
 export NYXID_MACHINE_STRICT_BENCHMARK=1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
 docker build -f cli/Dockerfile.machine -t nyxid-node-machine:local .
 docker build --build-arg MACHINE_IMAGE=nyxid-node-machine:local -f cli/tests/Dockerfile.machine -t nyxid-machine-e2e:local .
 docker run --rm -e NYXID_MACHINE_STRICT_BENCHMARK=1 --shm-size=256m --security-opt seccomp=cli/resources/machine-container/seccomp.json nyxid-machine-e2e:local
@@ -1463,7 +1489,7 @@ Recording/Accessibility permission for the app launching the test:
 
 ```sh
 NYXID_MACHINE_BENCH_CUA="$HOME/.nyxid-node/cua/cua-driver-rs-0.31.0-darwin-universal/cua-driver" \
-  CARGO_INCREMENTAL=0 cargo +1.98.1 test -j 1 -p nyxid-cli --bin nyxid -- \
+  CARGO_INCREMENTAL=0 cargo +1.100.1 test -j 1 -p nyxid-cli --bin nyxid -- \
   macos_desktop_performance --ignored --nocapture --test-threads 1
 ```
 
