@@ -641,7 +641,7 @@ impl NyxAgentEgress for Egress {
             HttpResponseContext {
                 service_id: service.id.clone(),
                 path: request.relative_path.clone(),
-                nyxagent_admission,
+                admission_origin: row.active_turn.as_ref().filter(|_| nyxagent_admission).map(|turn| turn.origin),
                 model_request: None,
                 response_builder: builder,
                 status,

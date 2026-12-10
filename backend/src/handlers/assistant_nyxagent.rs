@@ -36,7 +36,10 @@ use crate::services::assistant_nyxagent_runtime::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{assistant_conversation::AssistantConversation, assistant_message::AssistantMessage},
+    models::{
+        assistant_conversation::{AssistantConversation, TurnOrigin},
+        assistant_message::AssistantMessage,
+    },
     mw::{auth::AuthUser, rate_limit::DirectChatPermit},
     services::{
         assistant_acknowledgement_service as acknowledgements,
@@ -2576,6 +2579,7 @@ async fn proxy(
         None,
         policy,
         None,
+        TurnOrigin::User,
     )
     .await
 }
@@ -2616,6 +2620,7 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
+    origin: TurnOrigin,
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET"
@@ -2704,7 +2709,7 @@ async fn proxy_raw(
     if method == "POST" && path == "v1/responses" {
         request
             .extensions_mut()
-            .insert(super::proxy::NyxAgentAdmission);
+            .insert(super::proxy::NyxAgentAdmission(origin));
     }
     let mut headers = crate::models::default_request_header::SecretHeaders::default();
     headers.push_secret((
@@ -2732,6 +2737,7 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    origin: TurnOrigin,
     turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
@@ -2744,6 +2750,7 @@ pub(crate) fn http_egress(
         state,
         auth,
         turn_usage: None,
+        origin: TurnOrigin::User,
     })
 }
 
@@ -2755,6 +2762,10 @@ pub(crate) fn turn_http_egress(
     std::sync::Arc::new(HttpNyxAgentEgress {
         state,
         auth,
+        origin: row
+            .active_turn
+            .as_ref()
+            .map_or(TurnOrigin::User, |turn| turn.origin),
         turn_usage: crate::services::billing::turn_usage_identity(row),
     })
 }
@@ -2990,6 +3001,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         request.destination,
                         request.billing_policy,
                         self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                        self.origin,
                     )
                 })
                 .await
@@ -3112,7 +3124,6 @@ pub(crate) async fn start_turn_with_voice(
     let user_id = auth.user_id.to_string();
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
-    use crate::models::assistant_conversation::TurnOrigin;
     use crate::services::security_readiness_service as readiness;
     let team_candidate = matches!(start.origin, TurnOrigin::Orchestrator | TurnOrigin::Group)
         && start.automation_work.is_none()
@@ -3238,6 +3249,7 @@ pub(super) async fn restart_metadata(
                         Some(destination),
                         policy,
                         None,
+                        TurnOrigin::User,
                     )
                 })
                 .await

@@ -56,7 +56,7 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
     let initial = scrape_samples(&jobs, &runtime).await;
-    assert_eq!(initial.len(), 46);
+    assert_eq!(initial.len(), 58);
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
         "turn_sweep",
@@ -159,14 +159,27 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        6
+        9
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 6);
-    assert!(types.iter().all(|line| line.ends_with(" gauge")));
+    assert_eq!(types.len(), 9);
+    assert_eq!(
+        types.iter().filter(|line| line.ends_with(" gauge")).count(),
+        6
+    );
+    for family in ["refusals_total", "exhausted_total", "wait_seconds_total"] {
+        let name = format!("nyxid_assistant_capacity_{family}");
+        assert!(types.contains(&format!("# TYPE {name} counter").as_str()));
+        for origin in ["chat", "trigger", "channel", "event"] {
+            assert_eq!(
+                sample(&initial, &format!("{name}{{origin=\"{origin}\"}}")),
+                0.0
+            );
+        }
+    }
     let mut identities = std::collections::BTreeSet::new();
     for line in initial.lines().filter(|line| !line.starts_with('#')) {
         let (identity, value) = line.split_once(' ').unwrap();
@@ -176,7 +189,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             for label in labels.strip_suffix('}').unwrap().split(',') {
                 let (name, _) = label.split_once('=').unwrap();
                 assert!(
-                    matches!(name, "worker" | "state"),
+                    matches!(name, "worker" | "state" | "origin"),
                     "unexpected label {name}"
                 );
             }
@@ -189,7 +202,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        46
+        58
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {
@@ -742,4 +755,28 @@ async fn metrics_binding_is_opt_in_and_explicit_conflicts_are_errors() {
     drop(occupied);
     let listener = metrics::bind(Some(&address)).await.unwrap().unwrap();
     assert_eq!(listener.local_addr().unwrap().to_string(), address);
+}
+
+#[tokio::test(start_paused = true)]
+async fn capacity_backoff_only_accumulates_elapsed_refusal_sleep() {
+    use crate::models::assistant_conversation::TurnOrigin;
+
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let counters = jobs.capacity.for_turn(TurnOrigin::Trigger);
+    let sleep = counters.backoff(true, tokio::time::sleep(Duration::from_secs(60)));
+    let interrupted = tokio::time::timeout(Duration::from_millis(250), sleep).await;
+    assert!(interrupted.is_err());
+    counters
+        .backoff(false, tokio::time::sleep(Duration::from_secs(10)))
+        .await;
+    counters
+        .backoff(true, tokio::time::sleep(Duration::from_secs(2)))
+        .await;
+    assert_eq!(
+        sample(
+            &scrape(&jobs, &Runtime::default()).await,
+            r#"nyxid_assistant_capacity_wait_seconds_total{origin="trigger"}"#
+        ),
+        2.25
+    );
 }

@@ -23,6 +23,7 @@ async fn setup_cost() -> (AppState, Captures, tokio::task::JoinHandle<()>) {
             let sink = sink.clone();
             async move {
                 sink.lock().await.push(Capture {
+                    peer: None,
                     uri, headers, body, received_at: std::time::Instant::now(),
                 });
                 let delta = json!({"type":"response.output_text.delta","sequence_number":0,"delta":"Partial answer"});
