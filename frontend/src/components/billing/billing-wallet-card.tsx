@@ -348,7 +348,8 @@ function BreakdownRow({
 }
 
 function formatCredits(value: string | number): string {
-  return `${formatExactCredits(typeof value === "string" ? value : legacyCredits(value, "whole"))} credits`;
+  const amount = typeof value === "string" ? value : legacyCredits(value, "whole");
+  return translateUi("{{value}} credits", { value: formatExactCredits(amount) });
 }
 
 function labelize(value: string): string {

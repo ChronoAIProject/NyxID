@@ -133,7 +133,7 @@ function QuantityPanel({
     currentPage * POINTS_PER_PAGE,
     (currentPage + 1) * POINTS_PER_PAGE,
   );
-  const label = empty ? "Quantity" : billingMetricLabel(unit);
+  const label = empty ? translateUi("Quantity") : billingMetricLabel(unit);
   const yMax = Math.max(
     1,
     ...points.flatMap((point) =>
@@ -276,14 +276,23 @@ function QuantityPanel({
   );
 }
 
+export interface QuantityChartSelection {
+  metrics?: string[];
+  comparison?: Dimension;
+}
+
 export function BillingQuantityChart({
   rows,
   catalog,
   overview = false,
+  selection,
+  onSelectionChange,
 }: {
   rows: BillingUsageRow[];
   catalog: BillingCatalog;
   overview?: boolean;
+  selection: QuantityChartSelection;
+  onSelectionChange: (selection: QuantityChartSelection) => void;
 }) {
   useUiTranslation();
   const totals = metricTotals(rows);
@@ -294,12 +303,9 @@ export function BillingQuantityChart({
     ) ??
     metrics[0] ??
     "";
-  const [comparison, setComparison] = useState<Dimension>(() =>
-    overview ? "service" : preferredComparison(catalog, rows, defaultMetric),
-  );
-  const [selectedMetrics, setSelectedMetrics] = useState<string[]>(() =>
-    defaultMetric ? [defaultMetric] : [],
-  );
+  const comparison = selection.comparison ??
+    (overview ? "service" : preferredComparison(catalog, rows, defaultMetric));
+  const selectedMetrics = selection.metrics ?? [defaultMetric];
   const [pickerOpen, setPickerOpen] = useState(false);
   const selected = selectedMetrics.filter((metric) => metrics.includes(metric));
   const units = [...new Set(selected.map(unitFamily))];
@@ -316,7 +322,7 @@ export function BillingQuantityChart({
         open={pickerOpen}
         onOpenChange={setPickerOpen}
         values={selected}
-        onChange={setSelectedMetrics}
+        onChange={(metrics) => onSelectionChange({ ...selection, metrics })}
         options={totals.map(([metric, quantity]) => ({
           id: metric,
           label: billingMetricLabel(metric),
@@ -327,7 +333,7 @@ export function BillingQuantityChart({
           label={translateUi("Compare quantities by")}
           inline
           value={comparison}
-          onChange={(value) => setComparison(value as Dimension)}
+          onChange={(value) => onSelectionChange({ ...selection, comparison: value as Dimension })}
           options={[
             ...(overview ? ["service"] : []),
             "metric",
