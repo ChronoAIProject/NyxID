@@ -41,7 +41,6 @@ import {
   type DesktopActivity,
   type DesktopPointerStart,
 } from "@/lib/machine-desktop";
-import { useAuthStore } from "@/stores/auth-store";
 import { useMachineDesktopPrivacyPause } from "./use-machine-desktop-privacy-pause";
 import { MachineDesktopInputNotice, MachineDesktopPrivacyNotice, type InputNotice } from "./machine-desktop-input-notice";
 
@@ -209,7 +208,6 @@ export function MachineDesktopPanel({
   const [controlError, setControlError] = useState<string>();
   const error = connectionError ?? controlError;
   const [inputNotice, setInputNotice] = useState<InputNotice>();
-  const accountId = useAuthStore((state) => state.user?.id);
   const {
     pause: privacyPause, blocked: privacyBlocked, canHandBack, record: recordPrivacyRefusal,
     request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
