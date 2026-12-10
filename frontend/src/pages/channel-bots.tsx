@@ -149,42 +149,40 @@ function BotCard({
   readonly onDelete: (id: string) => void;
 }) {
   useUiTranslation();
-  const navigate = useNavigate();
   const catalog = useChannelPlatformViews();
   const { getPlatform } = catalog;
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={() => void navigate({ to: "/channel-bots/$botId", params: { botId: bot.id } })}
-      onKeyDown={(e) => { if (e.key === "Enter") void navigate({ to: "/channel-bots/$botId", params: { botId: bot.id } }); }}
-      className="relative rounded-xl border border-border/50 bg-card p-4 transition-colors hover:bg-overlay cursor-pointer"
-    >
-      <div className="absolute right-3 top-3" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          aria-label={translateUi("Delete {{value1}}", { value1: bot.label })}
-          onClick={() => onDelete(bot.id)}
-        >
-          <Trash2 className="h-3.5 w-3.5 text-destructive" />
-        </Button>
-      </div>
-      <p className="pr-10 type-card-title text-foreground truncate">{bot.label}</p>
-      <p className="text-13 text-muted-foreground">{bot.platform_bot_username || translateUi("No username")}</p>
-      <div className="mt-2 flex flex-wrap gap-1.5">
-        {ownerLabel && <Badge variant="secondary">{ownerLabel}</Badge>}
-        <Badge variant="secondary">{getPlatform(bot.platform).label}</Badge>
-        <Badge variant={statusBadgeVariant(bot.status)}>
-          {translateUi(bot.status.split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" "))}
-        </Badge>
-      </div>
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-13 text-muted-foreground">
-        {bot.platform === "discord" ? <DiscordGatewayStatus state={bot.gateway_state} /> : <span>{getPlatform(bot.platform).webhookIngestion === false ? translateUi("Polling") : bot.webhook_registered ? translateUi("Webhook registered") : translateUi("No webhook")}</span>}
-        <span>{formatDate(bot.created_at)}</span>
-      </div>
+    <div className="relative rounded-xl border border-border/50 bg-card transition-colors hover:bg-overlay">
+      <Link
+        to="/channel-bots/$botId"
+        params={{ botId: bot.id }}
+        aria-label={translateUi("View details for {{value1}}", { value1: bot.label })}
+        className="block h-full rounded-xl p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <p className="pr-10 type-card-title text-foreground truncate">{bot.label}</p>
+        <p className="text-13 text-muted-foreground">{bot.platform_bot_username || translateUi("No username")}</p>
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {ownerLabel && <Badge variant="secondary">{ownerLabel}</Badge>}
+          <Badge variant="secondary">{getPlatform(bot.platform).label}</Badge>
+          <Badge variant={statusBadgeVariant(bot.status)}>
+            {translateUi(bot.status.split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" "))}
+          </Badge>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-13 text-muted-foreground">
+          {bot.platform === "discord" ? <DiscordGatewayStatus state={bot.gateway_state} /> : <span>{getPlatform(bot.platform).webhookIngestion === false ? translateUi("Polling") : bot.webhook_registered ? translateUi("Webhook registered") : translateUi("No webhook")}</span>}
+          <span>{formatDate(bot.created_at)}</span>
+        </div>
+      </Link>
+      <Button
+        variant="ghost"
+        size="icon"
+        className="absolute right-3 top-3 z-10 h-7 w-7 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        aria-label={translateUi("Delete {{value1}}", { value1: bot.label })}
+        onClick={() => onDelete(bot.id)}
+      >
+        <Trash2 className="h-3.5 w-3.5 text-destructive" />
+      </Button>
     </div>
   );
 }
