@@ -994,7 +994,7 @@ mod tests {
             assert_eq!(row.model_choice.as_deref(), Some(AUTO));
             assert_eq!(row.context_reset_reason.as_deref(), Some("model_changed"));
             assert!(row.nyxagent_session_id.is_none() && row.nyxagent_last_response_id.is_none());
-            assert_eq!(db.collection::<Document>("audit_logs").count_documents(doc!{"event_type":"assistant_model_changed","event_data.reason":"policy","event_data.preference":AUTO,"event_data.conversation_id":&row.id}).await.unwrap(), (index+1) as u64);
+            assert_eq!(db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME).count_documents(doc!{"event_type":"assistant_model_changed","event_data.reason":"policy","event_data.preference":AUTO,"event_data.conversation_id":&row.id}).await.unwrap(), (index+1) as u64);
             fixture.finish_turn(&row).await;
         }
         super::super::security_readiness_service::stop_test_replica(db).await;
@@ -1184,7 +1184,7 @@ mod tests {
             .unwrap();
         assert!(!raw.contains_key("model_choice"));
         assert_eq!(
-            db.collection::<Document>("audit_logs")
+            db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
                 .count_documents(doc! {"event_type":"assistant_model_changed"})
                 .await
                 .unwrap(),
