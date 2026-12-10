@@ -1,9 +1,10 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, sharedPlaywright } from "./playwright.shared";
 export default defineConfig({
+  ...sharedPlaywright,
   testDir: "./e2e-public",
   fullyParallel: false,
   workers: 1,
-  retries: 0,
   timeout: 45000,
   reporter: [
     ["list"],
@@ -11,7 +12,7 @@ export default defineConfig({
   ],
   use: {
     baseURL: process.env.PUBLIC_TEST_ORIGIN || "http://127.0.0.1:4188",
-    ...devices["Desktop Chrome"],
+    ...desktopChrome,
     contextOptions: { reducedMotion: "reduce" },
     trace: "retain-on-failure",
   },

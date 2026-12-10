@@ -31,7 +31,7 @@ The first Web-to-RN increment and remaining migration work are documented in [RN
 | --- | --- |
 | Framework | Expo SDK 55 + React Native 0.83 |
 | Language | TypeScript (strict, `noUncheckedIndexedAccess`) |
-| State | TanStack Query + React Context |
+| State | TanStack Query, React Context, and Zustand for assistant drafts |
 | Storage | `expo-secure-store` (tokens), AsyncStorage (preferences) |
 | Push | `expo-notifications` (APNs on iOS, FCM on Android) |
 | Telemetry | PostHog (opt-in, configurable per profile) |
@@ -400,7 +400,7 @@ lifecycle integration remain separate device checks.
 ## Session
 
 - Access + refresh tokens persist in `SecureStore` (iOS Keychain / Android EncryptedSharedPreferences).
-- Cold start restores the session and routes to `Assistant` if valid, `Auth` otherwise.
+- Cold start reads the saved session before choosing `Assistant` or `Auth`. If secure storage is temporarily unavailable, the app retries in the foreground. After six seconds the user can keep waiting or open sign-in manually.
 - 401 after refresh failure triggers a full sign-out (state + storage + push deregistration).
 
 ## Key source files

@@ -86,6 +86,7 @@ function setup(
   platform = "ios",
   reducedMotion = false,
   translations: Record<string, string> = {},
+  sharedDraftStore?: ReturnType<typeof createAssistantDraftStore>,
 ) {
   let onAdopt: ((id: string) => void) | undefined;
   let headerOptions: Record<string, any> = {};
@@ -108,6 +109,8 @@ function setup(
   }[] = [];
   const featureQueries: { enabled: boolean }[] = [];
   let epoch = 7;
+  const authListeners = new Set<() => void>();
+  const draftStore = sharedDraftStore ?? createAssistantDraftStore(() => epoch);
   // Ordinary iPhone width: below the persistent-sidebar breakpoint.
   let windowWidth = 390;
   let bellEnabled = false;
@@ -271,7 +274,7 @@ function setup(
     },
     "./assistantDraftStore": {
       assistantDraftKey,
-      assistantDraftStore: createAssistantDraftStore(() => epoch),
+      assistantDraftStore: draftStore,
     },
     "./ChatIdentityHeader": headerModule,
     "react-native-safe-area-context": {
@@ -639,7 +642,15 @@ function setup(
         },
       },
     },
-    "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
+    "../../lib/auth/authEpoch": {
+      getAuthEpoch: () => epoch,
+      subscribeAuthEpoch(listener: () => void) {
+        authListeners.add(listener);
+        return () => {
+          authListeners.delete(listener);
+        };
+      },
+    },
     "../notifications/useNotifications": {
       useNotificationIndicator: () => ({
         enabled: bellEnabled,
@@ -739,6 +750,7 @@ function setup(
     alerts,
     drafts,
     featureQueries,
+    draftStore,
     draft,
     adopt: (id: string) => {
       assistant.conversationId = id;
@@ -806,6 +818,7 @@ function setup(
       all().find((element) => element.type === "AssistantMentionInput")!,
     setEpoch: (value: number) => {
       epoch = value;
+      authListeners.forEach((listener) => listener());
     },
     setFocused: (value: boolean) => {
       focused = value;
@@ -3239,6 +3252,132 @@ test("home composer sends to NyxBot and adoption leaves a normal chat with its o
   x.assistant.openConversation(A);
   x.harness.render();
   assert.equal(x.input().props.value, "Draft for the adopted thread");
+  x.harness.unmount();
+});
+
+test("adopting a first send carries text entered after dispatch to the saved chat", async () => {
+  const x = setup(undefined, false);
+  const admission = deferred<boolean>();
+  const send = x.assistant.send;
+  x.assistant.send = async (...args) => {
+    await send(...args);
+    return admission.promise;
+  };
+  x.input().props.onChangeText("First message");
+  x.harness.flush();
+  x.button("Send message")!.props.onPress();
+  await x.harness.settle();
+  assert.deepEqual(
+    x.events.find(([name]) => name === "send"),
+    ["send", "First message", undefined],
+  );
+  assert.equal(x.input().props.value, "");
+
+  x.input().props.onChangeText("Follow-up typed during the first send");
+  x.harness.flush();
+  x.adopt(A);
+  admission.resolve(true);
+  await x.harness.settle();
+  assert.equal(x.props.route.params.conversationId, A);
+  assert.equal(x.input().props.value, "Follow-up typed during the first send");
+
+  x.props.route.params = { home: true };
+  x.assistant.openConversation();
+  x.harness.render();
+  assert.equal(x.input().props.value, "");
+  x.harness.unmount();
+});
+
+test("a refused send restores its text only if the composer has no newer edits", async () => {
+  for (const newerText of [undefined, "My next message"]) {
+    const x = setup(A, false);
+    const admission = deferred<boolean>();
+    x.assistant.send = () => admission.promise;
+    x.input().props.onChangeText("Keep me if sending fails");
+    x.harness.flush();
+    x.button("Send message")!.props.onPress();
+    await x.harness.settle();
+    assert.equal(x.input().props.value, "");
+
+    if (newerText !== undefined) x.input().props.onChangeText(newerText);
+    x.harness.flush();
+    admission.resolve(false);
+    await x.harness.settle();
+    assert.equal(
+      x.input().props.value,
+      newerText ?? "Keep me if sending fails",
+    );
+    x.harness.unmount();
+  }
+});
+
+test("a refused send from a previous route cannot replace the open chat's draft", async () => {
+  const x = setup(A, false);
+  const admission = deferred<boolean>();
+  x.assistant.send = () => admission.promise;
+  x.input().props.onChangeText("Message from chat A");
+  x.harness.flush();
+  x.button("Send message")!.props.onPress();
+  await x.harness.settle();
+  assert.equal(x.input().props.value, "");
+
+  x.props.route.params = { conversationId: B };
+  x.assistant.openConversation(B);
+  x.harness.render();
+  x.input().props.onChangeText("Draft in chat B");
+  x.harness.flush();
+  admission.resolve(false);
+  await x.harness.settle();
+  assert.equal(x.input().props.value, "Draft in chat B");
+  x.harness.unmount();
+});
+
+test("two mounted surfaces for the same chat observe each other's draft edits", () => {
+  const first = setup(A, false);
+  const second = setup(A, false, "ios", false, {}, first.draftStore);
+  first.input().props.onChangeText("Shared draft");
+  first.harness.flush();
+  second.harness.flush();
+  assert.equal(second.input().props.value, "Shared draft");
+
+  second.input().props.onChangeText("Edited on the second surface");
+  second.harness.flush();
+  first.harness.flush();
+  assert.equal(first.input().props.value, "Edited on the second surface");
+  second.harness.unmount();
+  first.harness.unmount();
+});
+
+test("a new account cannot see a draft or write through the previous composer callback", () => {
+  const x = setup(A, false);
+  const previousComposer = x.input().props.onChangeText;
+  previousComposer("Previous account's private draft");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Previous account's private draft");
+
+  x.setEpoch(8);
+  x.harness.flush();
+  assert.equal(x.input().props.value, "");
+  x.input().props.onChangeText("Current account's private draft");
+  previousComposer("Late native input");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Current account's private draft");
+  x.harness.unmount();
+});
+
+test("switching between accounts with empty drafts renews the native composer generation", () => {
+  const x = setup(A, false);
+  const previous = x.input().props;
+  assert.equal(previous.value, "");
+  x.setEpoch(8);
+  x.harness.flush();
+  const current = x.input().props;
+  assert.equal(current.value, "");
+  assert.notEqual(current.generation, previous.generation);
+  previous.onChangeText("Late text from the previous account");
+  current.onChangeText("Typing in the new account");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Typing in the new account");
   x.harness.unmount();
 });
 

@@ -145,9 +145,18 @@ credential attached to a malformed legacy row.
 
 `PUT /services/{catalog-id}` accepts a write-only master `credential` through the same
 envelope encryption used at catalog creation; the user `/connections/{id}/credential`
-route remains a distinct connection operation. Credential and inference edits, and
-platform configuration creation/update, emit metadata-only audit-chain events.
-No secret value, ciphertext, length, or owner allowlist appears in those events.
+route remains a distinct connection operation. Catalog creation, update, skill-curation
+and deactivation events (`service_created`, `service_updated`, `service_deleted`,
+`service_platform_key_changed`, `service_credential_updated`,
+`service_inference_changed`, `service_default_headers_updated`,
+`service_lane_prices_changed`, `service_platform_price_set` / `_cleared`,
+`catalog_skills_updated`) and connection credential-binding / platform-connection events
+(`service_credential_binding_changed`, `service_enabled`, `service_disabled`,
+`service_updated`, `user_service_default_headers_updated`) commit metadata-only
+`security_effect_intents` inside the same `WriteConcern::majority()` transaction as the
+mutation, and the relay appends each to the hash-chained audit log once. No secret value,
+ciphertext, length, or owner allowlist appears in those events. `service_credential_updated`
+records only when a credential is encrypted and stored or explicitly cleared.
 
 ### Admin catalog editing
 
@@ -173,7 +182,9 @@ Key updates accept `use_platform_key`: true selects an available platform key; f
 requires a fresh credential or the existing OAuth setup path, including the existing
 raw/copy custom-app credential inputs. Explicit platform-bound rows may update
 `label`, `admin_only`, `recommended_skills`, `custom_user_agent`, and
-`default_request_headers`, plus Disable/Enable. Endpoint, auth, node, OpenAPI, identity,
+`default_request_headers`, plus Disable/Enable; multi-field updates commit the
+`UserService`, optional `UserEndpoint`, optional `OrgRoleScope` (`admin_only: false`),
+and audit intents in one transaction. Endpoint, auth, node, OpenAPI, identity,
 forward-token and delegation fields stay locked with a field-naming “Switch to your
 own key to change …” error. Automatic rows remain managed by reconciliation. Switching to platform
 retains the personal `UserApiKey`; it does not silently delete credentials or their

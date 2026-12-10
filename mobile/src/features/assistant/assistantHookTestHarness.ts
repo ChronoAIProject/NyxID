@@ -103,13 +103,19 @@ export function hookHarness<T>(
     useSyncExternalStore: <V>(
       subscribe: (notify: () => void) => () => void,
       getSnapshot: () => V,
-    ) => {
-      const [, update] = react.useState(getSnapshot);
-      react.useLayoutEffect(
-        () => subscribe(() => update(() => getSnapshot())),
-        [subscribe, getSnapshot],
-      );
-      return getSnapshot();
+    ): V => {
+      const renderedSnapshot = getSnapshot();
+      const snapshot = react.useRef(renderedSnapshot);
+      snapshot.current = renderedSnapshot;
+      react.useEffect(() => {
+        function onChange() {
+          if (!Object.is(getSnapshot(), snapshot.current)) dirty = true;
+        }
+        const unsubscribe = subscribe(onChange);
+        onChange();
+        return unsubscribe;
+      }, [subscribe, getSnapshot]);
+      return renderedSnapshot;
     },
     useCallback: <V>(callback: V, dependencies: unknown[]) => {
       const i = cursor++;

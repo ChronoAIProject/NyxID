@@ -597,7 +597,7 @@ test("a shared entry retains an unmounted Settings target and its native Back pa
   assert.deepEqual(next.routes[0], base.routes[0]);
 });
 
-test("removed automation authoring deep links resolve only to read-only pages", () => {
+test("legacy automation shortcuts resolve to the list and exact detail", () => {
   const id = "12345678-1234-4123-8123-123456789abc";
   for (const path of [
     "automations/edit",

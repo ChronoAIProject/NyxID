@@ -39,6 +39,7 @@ vi.mock("@/hooks/use-agent-skills", () => ({
   useSkillVersions: mocks.versions,
   useSkillPreview: mocks.preview,
   useAttachedSkillPreview: mocks.attachedPreview,
+  useSkillInstructions: () => ({ data: undefined, isFetching: false, error: null }),
   useAgentSkillHistory: mocks.history,
   useImproveAgentSkill: () => ({ mutate: vi.fn(), isPending: false, error: null }),
 }));
