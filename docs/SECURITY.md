@@ -368,7 +368,7 @@ Proxy paths are validated on the original encoded request URI before Axum wildca
 Caller `Authorization` and `Cookie` are stripped; credential injection builds downstream authentication separately. See `ALLOWED_FORWARD_HEADERS` and `ALLOWED_FORWARD_HEADER_PREFIXES` in `proxy_service.rs` for the authoritative request list and signer-managed exclusions.
 
 **Response headers returned to client:**
-`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
+`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
 
 
 ### Body Size Limit
@@ -458,7 +458,19 @@ New authoritative audit rows go through the chained append path in
 Commit metadata-only `security_effect_intents` with the source mutation for
 admin account, role, group, and invite changes, service-account management and
 credential grants, Agent Key credential bindings, organization membership
-and invitation changes, and OAuth broker binding/consent revocations.
+and invitation changes, OAuth broker binding/consent revocations, machine
+capability/context-mode configuration, saved-login creation/replacement/deletion,
+external Machine grant creation/edit/revocation, machine settings, pairing
+decisions and update requests, Telegram platform-binding
+review/denial/revocation, node lifecycle changes (registration-token creation,
+auth-token rotation, owner/admin/NyxBot node deletion, admin disconnect clearing
+a live owner record, ownership transfer, pending-credential
+creation/cancellation, service-binding creation/priority update/deletion, and
+device onboarding creation/revocation), catalog service
+creation/update/deactivation (including platform-key, credential, inference,
+default-header, billing-price and skill-curation changes), and connection
+credential-binding, platform-connection activation/cosmetics and per-user
+default-header changes.
 The relay chains each stable audit UUID once and deletes the intent on receipt.
 Preserve the original bounded non-secret audit facts. See the
 [audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)

@@ -718,8 +718,7 @@ pub(crate) fn validate_generated(value: &str) -> AppResult<Option<Vec<u8>>> {
     if count > 7_500 {
         return Err(Diagnostic::size("draft", "characters", 7_500, count).into());
     }
-    let draft: GeneratedProposal =
-        serde_json::from_str(value).map_err(|_| Diagnostic::at("invalid_shape", "draft"))?;
+    let draft = super::assistant_skill_authoring::validation::parse_proposal(value)?;
     if draft.schema_version != 1 {
         return Err(Diagnostic::at("unsupported_schema", "schema_version").into());
     }
@@ -1597,6 +1596,29 @@ pub(crate) mod tests {
         assert!(validate_generated(&value.to_string()).is_err());
         let value = serde_json::json!({"schema_version":1,"kind":"new","name":"x","description":"","skill_md":"x","rationale":"x".repeat(1_001)});
         assert!(validate_generated(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn generated_proposal_requires_the_bounded_object_schema() {
+        let none = r#"{"schema_version":1,"kind":"none"}"#;
+        assert!(validate_generated(none).unwrap().is_none());
+        let valid = serde_json::json!({
+            "schema_version": 1,
+            "kind": "new",
+            "name": "weekly-checklist",
+            "skill_md": "Use the checklist.",
+            "files": [{"path":"references/guide.md", "content":"Review the schedule."}],
+        });
+        assert!(validate_generated(&valid.to_string()).unwrap().is_some());
+        for value in [
+            serde_json::json!([1, "none"]),
+            serde_json::json!({"schema_version":1, "kind":"none", "obsolete":true}),
+            serde_json::json!({"schema_version":1, "kind":"none", "files":[["guide.md", "text"]]}),
+        ] {
+            assert!(validate_generated(&value.to_string()).is_err());
+        }
+        let repeated_version = r#"{"schema_version":1,"schema_version":1,"kind":"none"}"#;
+        assert!(validate_generated(repeated_version).is_err());
     }
 
     #[test]

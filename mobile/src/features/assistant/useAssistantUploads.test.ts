@@ -298,6 +298,7 @@ test("plus chooser routes Camera, Photos and Files to their respective native pi
       x.h.value().choose();
       assert.equal(x.calls.length, 0);
       x.h.flush();
+      assert.equal(x.h.value().pickerVisible, true);
       assert.deepEqual(
         Array.from(
           platform === "ios"
@@ -312,6 +313,7 @@ test("plus chooser routes Camera, Photos and Files to their respective native pi
       x.cameraPermission.resolve({ granted: true });
       await x.h.settle();
       assert.equal(x.calls[0]?.source, source);
+      assert.equal(x.h.value().pickerVisible, true);
       assert.equal(x.calls.length, 1);
       if (source === "photos") {
         assert.deepEqual(Array.from(x.calls[0]!.options.mediaTypes), [
@@ -323,6 +325,7 @@ test("plus chooser routes Camera, Photos and Files to their respective native pi
         x.cameraPicker.resolve({ canceled: true });
       else x.picker.resolve({ canceled: true });
       await x.h.settle();
+      assert.equal(x.h.value().pickerVisible, false);
       assert.deepEqual(x.requests, []);
       x.h.unmount();
     }
@@ -576,19 +579,24 @@ test("camera permission is requested only on use; denied access links to Setting
     x.h.value().choose();
     assert.equal(x.permissionRequests(), 0);
     x.cancelChooser();
+    x.h.flush();
+    assert.equal(x.h.value().pickerVisible, false);
     assert.deepEqual(x.calls, []);
     const picked = x.h.value().pick("camera");
     await x.h.settle();
     assert.equal(x.permissionRequests(), 1);
+    assert.equal(x.h.value().pickerVisible, true);
     x.cameraPermission.resolve({ granted: false });
     await picked;
     await x.h.settle();
     assert.equal(x.alertTitle(), "Allow camera access");
+    assert.equal(x.h.value().pickerVisible, true);
     assert.match(x.h.value().error!, /Camera access is off/);
     assert.equal(x.h.value().picking, false);
     x.choices().find((b) => b.text === "Open Settings")!.onPress!();
     await x.h.settle();
     assert.equal(x.settingsOpened(), 1);
+    assert.equal(x.h.value().pickerVisible, false);
     assert.deepEqual(x.calls, []);
     assert.deepEqual(x.requests, []);
     x.h.unmount();
@@ -844,6 +852,8 @@ test("cold local copies resume only on request, and an evicted unuploaded file r
   assert.equal(missing.h.value().files.length, 0);
   assert.equal(missing.h.value().session.reselect, true);
   const cold = harness("android", r);
+  assert.equal(cold.h.value().session.restoring, true);
+  assert.equal(cold.h.value().pickerVisible, false);
   await cold.h.settle();
   assert.equal(cold.h.value().files[0]?.resumable, true);
   assert.equal(cold.requests.length, 0);

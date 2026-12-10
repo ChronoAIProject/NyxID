@@ -3,6 +3,7 @@ import type { LucideIcon } from "lucide-react";
 import { useWebsite } from "./website-context";
 import { SiteLink } from "./site-link";
 import { SolutionActivation } from "./solution-activation";
+import { SolutionRoute } from "./solution-route";
 import { websiteRelease } from "./release-config";
 import { AppPill, StoryDetails, StoryHero, StoryLink, StoryNext, StoryPage, StorySection, StorySplit } from "./story-page";
 import copy from "./solution-story-copy.json";
@@ -22,9 +23,6 @@ const appIcons: Record<string,string> = {
 import { SolutionsStoryPage } from "./solutions-index";
 export { SolutionsStoryPage };
 
-// A step whose approval slot is empty ("Not needed") is data for the index, not a step to show.
-const isEmptyStep = (title: string) => title === "Not needed" || title === "不需要";
-
 /* One job, in its own words: the conversation, its workflow, what it needs and may do, its questions,
    then the next job. Headings come from the job's copy, so nine pages never share a heading. */
 export function SolutionStoryPage() {
@@ -34,19 +32,20 @@ export function SolutionStoryPage() {
   const next=jobs[(at+1)%jobs.length] ?? job;
   const Icon=icons[job.slug]??Sparkles;
   const available = Boolean(websiteRelease.solutions[job.slug as keyof typeof websiteRelease.solutions]);
-  const steps=job.flow.filter(step=>!isEmptyStep(step.title));
   return <StoryPage className="st-solution-detail">
     <StoryHero eyebrow={<span><SiteLink href={s.siteHref("/solutions")}>{zh ? "工作场景" : "Solutions"}</SiteLink><span className="st-breadcrumb-slash">/</span>{job.categoryLabel}</span>} title={job.title} description={job.description} visual={<div className="st-job-chat"><div className="st-job-chat-head"><Icon size={22} /><b>{job.title}</b><small>{zh ? "示例" : "Example"}</small></div><div className="msgs">{job.messages.map((message,index)=><div key={index} className={`m ${message.kind}`}>{message.text}</div>)}</div></div>}>
       {available ? <SolutionActivation /> : <><p className="st-availability"><strong>{zh ? "暂未开放。" : "Not available yet."}</strong> {zh ? "和我们聊聊如何为你设置。" : "Talk to us about setting it up."}</p><StoryLink primary href={s.siteHref("/contact")}>{zh ? "和我们聊聊" : "Talk it through"}</StoryLink></>}
       <div className="st-job-apps st-apps">{job.apps.filter(app=>!job.permissions.some(p=>p.service===app&&p.kind==="b-no")).map(app=><AppPill key={app} name={app} icon={appIcons[app]} />)}</div>
     </StoryHero>
-    <StorySection id="workflow" title={job.workflowHeading}><ol className={`st-job-flow st-job-flow-${steps.length}`}>{steps.map((step,index)=><li key={step.label}><span className="st-step-number">{String(index+1).padStart(2,"0")} / {step.label}</span><h3>{step.title}</h3><p>{step.text}</p></li>)}</ol></StorySection>
+    <StorySection id="workflow" title={job.workflowHeading}><SolutionRoute key={job.slug} slug={job.slug} flow={job.flow} /></StorySection>
     <StorySection id="before-it-starts"><StorySplit align="start" className="st-job-before">
       <div>
         <h2>{job.setupHeading}</h2>
         <ul className="st-setup-list">{job.setup.map(item=><li key={item}><Check size={16} aria-hidden="true" /><span>{item}</span></li>)}</ul>
         {!available && <StoryDetails summary={zh ? "方案开放情况" : "Setup availability"}><p>{zh ? "这个工作流程暂未开放一键启用，可以先联系我们讨论你的设置。" : "This workflow is not available for one-click setup yet. Talk to us about your setup in the meantime."}</p><SolutionActivation /></StoryDetails>}
-        <p className="st-job-price-note">{pricing[s.language].description} <SiteLink className="st-inline-link" href={s.siteHref("/pricing")}>{zh ? "价格" : "Pricing"}</SiteLink></p>
+        {/* the Pricing line has one exception (X), so it carries the same mark and note as the Pricing page */}
+        <p className="st-job-price-note">{pricing[s.language].description}<span className="st-note-mark" aria-hidden="true">*</span> <SiteLink className="st-inline-link" href={s.siteHref("/pricing")}>{zh ? "价格" : "Pricing"}</SiteLink></p>
+        <p className="st-job-price-footnote"><span className="st-note-mark" aria-hidden="true">*</span> {pricing[s.language].footnote}</p>
       </div>
       <figure className="st-job-permissions">
         <div className="st-receipt"><div className="st-receipt-top"><KeyRound size={18} /><span>{job.title}</span></div>{job.permissions.map((p,index)=><div className="st-permission-row" key={index}><span>{p.service}<small className="st-permission-action">{p.action}</small></span><span className={`st-status ${p.kind==="b-no"?"st-blocked":p.kind==="b-ask"?"st-ask":p.kind==="b-ro"?"st-read-only":"st-allowed"}`}>{p.status}</span></div>)}</div>

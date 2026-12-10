@@ -1,7 +1,12 @@
 mod platform;
-pub use platform::set_platform_connection_active;
 pub use platform::{
-    create_platform_key, switch_credential_binding, update_platform_connection_cosmetics,
+    create_platform_key, switch_credential_binding_for_actor,
+    update_platform_connection_cosmetics_for_actor,
+};
+#[cfg(test)]
+pub use platform::{
+    set_platform_connection_active, set_platform_connection_active_for_actor,
+    switch_credential_binding,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1562,6 +1567,7 @@ async fn create_key_inner(
             service_category: "internal".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: user_id.to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -5692,6 +5698,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: true,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

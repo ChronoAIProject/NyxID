@@ -46,6 +46,26 @@ it("hides a stale owner ask in Full access while keeping specialist requests rou
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
 
+it("keeps a pending machine workspace selection card decidable in Full access", async () => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const card: NyxAgentAcknowledgement = {
+    ...acknowledgement,
+    kind: "action",
+    tool_name: "nyxid__machine_capabilities",
+    summary: "Separate workspace and browser for NyxBot on docker-box.",
+    machine_context: { agent_id: "agent-1", node_id: "node-1", mode: "separated", expected_revision: 1 },
+  };
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={card} accessMode="autopilot" deciding={false} onDecision={decide} />);
+  expect(screen.queryByText(/No longer needed/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Deny" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, status: "used", decided_by: "user" }} accessMode="autopilot" deciding={false} onDecision={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Used · Separate workspace and browser for NyxBot on docker-box.");
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+});
+
 it("shows the selected company, caption and private image before a Full access publish decision", async () => {
   const decide = vi.fn().mockResolvedValue(undefined);
   const preview = {

@@ -51,7 +51,6 @@ plist = "1"
 shlex = "1"
 tar = "0.4"
 flate2 = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 globset = "0.4"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 

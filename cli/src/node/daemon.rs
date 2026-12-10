@@ -663,6 +663,7 @@ Wants=network-online.target
 {dbus_ordering}
 [Service]
 Type=simple
+KillMode=mixed
 {session}ExecStart={exec_start}
 Restart=always
 RestartSec=5

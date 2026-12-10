@@ -546,6 +546,7 @@ async fn relay(
 ) {
     let viewer = uuid::Uuid::new_v4().to_string();
     let mut started = false;
+    let mut node_exchange_ended = false;
     let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
     // Resource/session checks stay independent of every setup and I/O await.
     let authority_ended = async {
@@ -572,6 +573,7 @@ async fn relay(
         .open_machine_desktop(&node.id, &row.session_id, &viewer)
         .await
     else {
+        node_exchange_ended = true;
         return;
     };
     if authority.command(
@@ -582,6 +584,7 @@ async fn relay(
     .await
     .is_err()
     {
+        node_exchange_ended = true;
         return;
     }
     audit(&state, &row, "session_start");
@@ -635,6 +638,7 @@ async fn relay(
                 .await
                 .is_err()
                 {
+                    node_exchange_ended = true;
                     break;
                 }
                 if !send_json(
@@ -662,7 +666,10 @@ async fn relay(
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    node_exchange_ended = true;
+                    break;
+                }
             },
             incoming = socket.next() => {
                 let Some(Ok(message)) = incoming else {
@@ -727,6 +734,7 @@ async fn relay(
                             .machine_desktop_input(&node.id, &viewer, frame)
                             .is_err()
                         {
+                            node_exchange_ended = true;
                             break;
                         }
                     }
@@ -832,6 +840,10 @@ async fn relay(
                             Err(AppError::ValidationError(message)) => json!({
                                 "type":"error", "message":message
                             }),
+                            Err(AppError::NodeOffline(_)) => {
+                                node_exchange_ended = true;
+                                break;
+                            }
                             Err(_) => json!({
                                 "type":"error",
                                 "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
@@ -856,10 +868,37 @@ async fn relay(
     };
     if authority_failed || authority.failed.load(std::sync::atomic::Ordering::Relaxed) {
         close_authority(&mut socket).await;
+    } else if node_exchange_ended
+        && tokio::time::timeout(
+            AUTHORITY_TIMEOUT,
+            state.node_dispatch.confirms_node_offline(&node.id),
+        )
+        .await
+        .unwrap_or(false)
+    {
+        if authority.fresh().await.is_err() {
+            close_authority(&mut socket).await;
+        } else {
+            close_node_offline(&mut socket).await;
+        }
     }
     if started {
         audit(&state, &row, "session_end");
     }
+}
+
+async fn close_node_offline(socket: &mut WebSocket) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        if send_json(socket, json!({"type":"error","code":"node_offline"})).await {
+            let _ = socket
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1013,
+                    reason: "node_offline".into(),
+                })))
+                .await;
+        }
+    })
+    .await;
 }
 
 async fn close_authority(socket: &mut WebSocket) {
@@ -1195,7 +1234,31 @@ mod tests {
         })
         .await
         .unwrap();
-        let _ = socket.close(None).await;
+        f.state.node_ws_manager.unregister_connection(&node.id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut offline_notice = false;
+            while let Some(message) = socket.next().await {
+                match message.unwrap() {
+                    ClientMessage::Text(text) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "error" {
+                            assert_eq!(value["code"], "node_offline");
+                            offline_notice = true;
+                        }
+                    }
+                    ClientMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), 1013);
+                        assert_eq!(frame.reason, "node_offline");
+                        assert!(offline_notice);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("desktop relay ended without the node-offline notice");
+        })
+        .await
+        .unwrap();
         server.abort();
         peer.abort();
         f.state.db.drop().await.unwrap();

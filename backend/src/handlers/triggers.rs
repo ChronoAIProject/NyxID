@@ -131,9 +131,25 @@ pub struct TriggerDeliveryResponse {
 #[derive(Serialize)]
 pub struct ListTriggerDeliveriesResponse {
     pub deliveries: Vec<TriggerDeliveryResponse>,
+    pub webhook: Option<WebhookDeliveryContext>,
     pub page: u64,
     pub per_page: u64,
     pub total: u64,
+}
+
+#[derive(Serialize)]
+pub struct WebhookDeliveryContext {
+    pub trigger_label: String,
+    pub destination_origin: String,
+    pub revision: i64,
+    pub can_redeliver: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplayTriggerDeliveryRequest {
+    pub event_id: String,
+    pub expected_revision: i64,
+    pub expected_attempts: u32,
 }
 
 #[derive(Serialize)]
@@ -426,8 +442,9 @@ pub async fn list_trigger_deliveries(
     Path(id): Path<String>,
     Query(query): Query<ListTriggerDeliveriesQuery>,
 ) -> AppResult<Json<ListTriggerDeliveriesResponse>> {
-    let trigger =
-        trigger_service::get_for_actor(&state.db, &auth_user.user_id.to_string(), &id).await?;
+    let (trigger, access) =
+        trigger_service::get_for_actor_with_access(&state.db, &auth_user.user_id.to_string(), &id)
+            .await?;
     if trigger.source == TriggerSource::Schedule
         || matches!(trigger.delivery, TriggerDelivery::Assistant { .. })
     {
@@ -437,8 +454,22 @@ pub async fn list_trigger_deliveries(
     let per_page = query.per_page.clamp(1, 100);
     let (deliveries, total) =
         trigger_service::list_deliveries(&state.db, &id, page, per_page).await?;
+    let webhook = match &trigger.delivery {
+        TriggerDelivery::Webhook { url } => {
+            reqwest::Url::parse(url)
+                .ok()
+                .map(|destination| WebhookDeliveryContext {
+                    trigger_label: trigger.label.clone(),
+                    destination_origin: destination.origin().ascii_serialization(),
+                    revision: trigger.updated_at.timestamp_millis(),
+                    can_redeliver: access.can_write(),
+                })
+        }
+        _ => None,
+    };
     Ok(Json(ListTriggerDeliveriesResponse {
         deliveries: deliveries.into_iter().map(delivery_response).collect(),
+        webhook,
         page,
         per_page,
         total,
@@ -449,6 +480,38 @@ pub async fn redeliver_trigger_delivery(
     State(state): State<AppState>,
     auth_user: AuthUser,
     Path((id, event_id)): Path<(String, String)>,
+) -> AppResult<Json<RedeliverTriggerResponse>> {
+    replay_delivery(state, auth_user, id, event_id, None).await
+}
+
+pub async fn replay_trigger_delivery(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(request): Json<ReplayTriggerDeliveryRequest>,
+) -> AppResult<Json<RedeliverTriggerResponse>> {
+    require_first_party_human(&auth_user)?;
+    let actor = auth_user.user_id.to_string();
+    replay_delivery(
+        state,
+        auth_user,
+        id,
+        request.event_id,
+        Some(trigger_service::ReplayExpectation {
+            actor_id: &actor,
+            revision: request.expected_revision,
+            attempts: request.expected_attempts,
+        }),
+    )
+    .await
+}
+
+async fn replay_delivery(
+    state: AppState,
+    auth_user: AuthUser,
+    id: String,
+    event_id: String,
+    expectation: Option<trigger_service::ReplayExpectation<'_>>,
 ) -> AppResult<Json<RedeliverTriggerResponse>> {
     let trigger =
         trigger_service::ensure_actor_can_write(&state.db, &auth_user.user_id.to_string(), &id)
@@ -467,6 +530,7 @@ pub async fn redeliver_trigger_delivery(
             .config
             .trigger_payload_max_bytes
             .saturating_add(trigger_service::TRIGGER_ENVELOPE_OVERHEAD_BYTES),
+        expectation,
     )
     .await?;
     audit_service::log_for_user(
@@ -549,7 +613,8 @@ fn delivery_response(record: TriggerDeliveryRecord) -> TriggerDeliveryResponse {
         attempts: record.attempts,
         last_status_code: record.last_status_code,
         failure_reason: record.failure_reason,
-        replay_available: record.envelope_encrypted.is_some(),
+        replay_available: record.envelope_encrypted.is_some()
+            && record.expires_at > chrono::Utc::now(),
         created_at: record.created_at.to_rfc3339(),
         updated_at: record.updated_at.to_rfc3339(),
         delivered_at: record.delivered_at.map(|value| value.to_rfc3339()),
@@ -932,13 +997,16 @@ mod tests {
         assert_eq!(response.total, 1);
         assert_eq!(response.deliveries[0].event_id, "event-id");
         assert!(response.deliveries[0].replay_available);
+        let webhook = response.webhook.expect("webhook context");
+        assert_eq!(webhook.destination_origin, "https://receiver.example.test");
+        assert!(webhook.can_redeliver);
         let serialized = serde_json::to_value(&response.deliveries[0]).unwrap();
         assert!(serialized.get("envelope_encrypted").is_none());
 
         let unauthorized = list_trigger_deliveries(
-            State(state),
+            State(state.clone()),
             test_auth_user(&Uuid::new_v4().to_string()),
-            Path(trigger_id),
+            Path(trigger_id.clone()),
             Query(ListTriggerDeliveriesQuery {
                 page: 1,
                 per_page: 20,
@@ -946,5 +1014,56 @@ mod tests {
         )
         .await;
         assert!(matches!(unauthorized, Err(AppError::TriggerNotFound)));
+
+        use crate::models::org_membership::{MemberScopeSource, OrgMembership, OrgRole};
+        use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
+        let viewer = Uuid::new_v4().to_string();
+        state
+            .db
+            .collection::<User>(USERS)
+            .insert_one(crate::test_utils::test_user(&owner, UserType::Org))
+            .await
+            .unwrap();
+        state
+            .db
+            .collection::<OrgMembership>(crate::models::org_membership::COLLECTION_NAME)
+            .insert_one(OrgMembership {
+                id: Uuid::new_v4().to_string(),
+                org_user_id: owner,
+                member_user_id: viewer.clone(),
+                role: OrgRole::Viewer,
+                scope_source: MemberScopeSource::Override,
+                allowed_service_ids: None,
+                created_at: now,
+                revoked_at: None,
+                eligibility_revision: 0,
+            })
+            .await
+            .unwrap();
+        let Json(view) = list_trigger_deliveries(
+            State(state.clone()),
+            test_auth_user(&viewer),
+            Path(trigger_id.clone()),
+            Query(ListTriggerDeliveriesQuery {
+                page: 1,
+                per_page: 20,
+            }),
+        )
+        .await
+        .expect("viewer can list deliveries");
+        let context = view.webhook.unwrap();
+        assert!(!context.can_redeliver);
+        let blocked = replay_trigger_delivery(
+            State(state),
+            test_auth_user(&viewer),
+            Path(trigger_id),
+            Json(ReplayTriggerDeliveryRequest {
+                event_id: "event-id".into(),
+                expected_revision: context.revision,
+                expected_attempts: 1,
+            }),
+        )
+        .await;
+        assert!(matches!(blocked, Err(AppError::TriggerNotFound)));
     }
 }

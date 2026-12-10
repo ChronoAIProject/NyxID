@@ -32,6 +32,15 @@ impl std::fmt::Debug for VoiceClientKey {
     }
 }
 
+/// Playback evidence belongs to one watermark and one coordinator generation.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PlaybackAdvance {
+    pub watermark_ms: i64,
+    pub generation: i64,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct VoiceSession {
     /// A personal owner marks a call that needs no membership lookup.
@@ -101,6 +110,8 @@ pub struct VoiceSession {
     #[serde(default)]
     pub billing_finalized: bool,
     pub playback_ms: i64,
+    #[serde(default)]
+    pub playback_advance: Option<PlaybackAdvance>,
     #[serde(default)]
     pub inaudible_until_ms: i64,
     pub playback_revision: i64,

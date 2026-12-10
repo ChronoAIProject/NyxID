@@ -1046,6 +1046,11 @@ disclosure in the same settings hierarchy.
 | `channels/adapters` | Feature-gated adapter bindings list |
 | `channels/links` | Personal platform links list |
 
+On iOS and Android, **Settings → NyxBot limits** shows the same five personal
+limits and their server ranges. Saving sends only the edited limits. Each field
+retains the value displayed when its edit began for conflict detection; pristine
+fields follow refreshed server values, including after an edit is reverted.
+
 For example, `/assistant?panel=nyxbot&panelTab=tasks` opens all task limits.
 The section vocabulary is defined once in `nyxbot-settings-sections.ts`; parents
 come from slash paths. Removed/unknown descendants normalize to the nearest

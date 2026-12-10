@@ -8,6 +8,7 @@ pub mod country_tax;
 #[cfg(test)]
 mod diagnostic_tests;
 mod diagnostic_text;
+mod eligibility;
 pub mod funding;
 pub mod funding_links;
 pub mod grants;
@@ -396,6 +397,10 @@ impl BillingService {
 
     pub fn billing_enabled(&self) -> bool {
         self.config.billing_enabled
+    }
+
+    pub(crate) fn llm_body_limit(&self) -> usize {
+        self.config.llm_max_body_size
     }
 
     pub fn resale_enabled(&self) -> bool {

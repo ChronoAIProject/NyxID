@@ -72,12 +72,11 @@ pub(crate) async fn validate_public_http_url_with_limit(
     let resolved_addrs = if let Ok(ip) = normalized_host.parse::<std::net::IpAddr>() {
         vec![std::net::SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((normalized_host.as_str(), port))
+        resolve_public_url_host(&normalized_host, port)
             .await
             .map_err(|e| {
                 AppError::ValidationError(format!("Failed to resolve {field_name} host: {e}"))
             })?
-            .collect()
     };
 
     if resolved_addrs.is_empty() {
@@ -96,6 +95,29 @@ pub(crate) async fn validate_public_http_url_with_limit(
     }
 
     Ok(())
+}
+
+// Test DNS uses the same task-scoped resolver as direct destination checks.
+// Both callers still classify every answer using their ordinary SSRF policy.
+async fn resolve_public_url_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    #[cfg(test)]
+    if let Some(lookup) = crate::test_utils::test_public_url_lookup(host) {
+        return lookup
+            .await
+            .map(|addresses| {
+                addresses
+                    .map(|address| std::net::SocketAddr::new(address.ip(), port))
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
+    }
+    tokio::net::lookup_host((host, port))
+        .await
+        .map(Iterator::collect)
+        .map_err(|error| error.to_string())
 }
 
 /// Validate a user-supplied advisory URL that is stored as display metadata.
@@ -361,6 +383,42 @@ pub(super) fn address_class(ip: IpAddr) -> AddressClass {
 
 pub(crate) fn is_private_or_internal_ip(ip: IpAddr) -> bool {
     address_class(ip) != AddressClass::Public
+}
+
+/// External 3xx redirects forwarded through a machine workspace gateway must
+/// carry an explicit scheme and must not target loopback, unspecified,
+/// link-local, or cloud-metadata addresses on the node host.
+pub(crate) fn is_safe_machine_external_redirect(raw: &str, resolved: &url::Url) -> bool {
+    // Require the scheme in the header bytes themselves. A workspace client
+    // resolves a scheme-relative value (`//host`, or `\\host` in browsers)
+    // against the cleartext loopback gateway.
+    let explicit_scheme = raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || raw
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    if !explicit_scheme {
+        return false;
+    }
+    let Some(host) = resolved.host_str() else {
+        return false;
+    };
+    let normalized = normalize_host(host);
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || is_cloud_metadata_host(&normalized)
+    {
+        return false;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return matches!(
+            address_class(ip),
+            AddressClass::Public | AddressClass::Private
+        );
+    }
+    true
 }
 
 fn is_rfc6598_cgnat(ip: Ipv4Addr) -> bool {
@@ -719,5 +777,53 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn machine_external_redirect_blocks_loopback_metadata_and_protocol_relative() {
+        for safe in [
+            "https://files.example.invalid/archive?sig=abc%2f%FF",
+            "http://10.0.0.5:9000/signed/object",
+            "https://93.184.216.34/download",
+        ] {
+            let parsed = url::Url::parse(safe).unwrap();
+            assert!(
+                super::is_safe_machine_external_redirect(safe, &parsed),
+                "expected safe external redirect: {safe}"
+            );
+        }
+        let proto_rel = url::Url::parse("https://files.example.invalid/archive").unwrap();
+        for scheme_relative in [
+            "//files.example.invalid/archive",
+            "\\\\files.example.invalid/archive",
+            "/\\files.example.invalid/archive",
+        ] {
+            assert!(
+                !super::is_safe_machine_external_redirect(scheme_relative, &proto_rel),
+                "expected scheme-relative redirect to be rejected: {scheme_relative}"
+            );
+        }
+        let upper = "HTTPS://files.example.invalid/archive";
+        assert!(super::is_safe_machine_external_redirect(
+            upper,
+            &url::Url::parse(upper).unwrap()
+        ));
+        for unsafe_url in [
+            "http://127.0.0.1:54321/s/other/secret",
+            "http://localhost:18789/admin",
+            "http://foo.localhost/admin",
+            "http://[::1]:54321/s/other/secret",
+            "http://[::ffff:127.0.0.1]:54321/s/other/secret",
+            "http://0.0.0.0:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[fe80::1]/",
+        ] {
+            let parsed = url::Url::parse(unsafe_url).unwrap();
+            assert!(
+                !super::is_safe_machine_external_redirect(unsafe_url, &parsed),
+                "expected unsafe external redirect to be rejected: {unsafe_url}"
+            );
+        }
     }
 }

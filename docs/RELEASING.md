@@ -320,7 +320,7 @@ Enabling package-manager distribution requires all five steps:
    `installers`, `tap`, `formula`, `npm-scope`, and `publish-jobs`.
 4. Regenerate `.github/workflows/release.yml` with matching cargo-dist **0.30.0**,
    then reapply every hand-maintained `allow-dirty = ["ci"]` customization:
-   checkout SHA pins, `gh release download` dist bootstrap, the `dist manifest`
+   checkout SHA pins, pinned Rust 1.100.1 toolchain (`dtolnay/rust-toolchain`), `gh release download` dist bootstrap, the `dist manifest`
    untagged single-version PR gate, Linux 16G swap, `Swatinem/rust-cache` restore,
    non-interactive apt configuration, `CC=clang` on `aarch64-unknown-linux-gnu`,
    `scripts/dist-build.sh`, `release-integrity-manifest`,

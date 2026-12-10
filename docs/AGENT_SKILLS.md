@@ -332,6 +332,12 @@ No bodies are stored on agents. Removing a pin removes its preload metadata;
 re-pinning or publishing an improved version resets that pin's preload settings.
 Disabling a pin suspends its preload without deleting the selection.
 
+On iOS and Android, open the agent's Skills list and select an attached
+version to manage activation and preload. The activation control requires
+`assistant:skill-pin-disable`. Saving or clearing preload uses the current
+agent skill revision. Skill package previews remain read-only in the app.
+Personal draft editing follows the [native editor contract](#editable-pin-controls-and-routes).
+
 For each owner turn, the host retrieves each selected package once through
 the same live, scoped Ornn reader as `skill_read`, verifies its exact version
 and hash, and adds the complete selected files as quoted, untrusted reference
@@ -434,6 +440,10 @@ Only the owner can review all files and approve on the full card; a chat reply
 such as "allow" never approves publication. Full access publishes and pins
 immediately through the same core and fences, with a linked receipt instead of
 a review card. That receipt permits inspecting and discarding the proposal.
+
+These access-mode rules apply to publication-capable operations. The native
+editor's `/draft` routes stage a draft for owner review in every access mode;
+see [Editable pin controls and routes](#editable-pin-controls-and-routes).
 
 Identical pending, never-dispatched drafts reuse their original proposal/card
 across turns and concurrent threads while the original owner's conversation and
@@ -579,6 +589,33 @@ success alone is not proof of runtime access. Its `readable` field describes
 the enabled pin's availability to the signed-in owner.
 
 Agent pin references include `disabled` (default `false`, omitted while false); disabled pins are excluded from `skill_read` and prompt injection. Writing one requires the default-off `assistant:skill-pin-disable` flag; deploy every backend replica, then the frontend, then enable the flag. Re-enabling a pin through NyxBot follows its effective permission mode. Under `/assistant/nyxagent/agents/{id}`: `GET skills/{skill_id}/preview` tests an attached pin (exact version check plus a SKILL.md read through the agent's reader; `readable: false` while disabled); `POST skills/{skill_id}/improve` starts an authored improve draft from the exact package; `GET skills/history` lists the agent's newest 50 pin changes (with each pin's disabled state) and learning/authoring events to anyone who can read the agent; `POST learning/proposals/{proposal_id}/validate` with `{draft}` dry-runs the proposal's own validator. Proposal edits use `{revision, draft}` with the top-level revision canonical. Draft refusals carry field diagnostics `{rule, field, line?, limit?, actual?, unit?}`. All NyxAgent routes enforce the engine flag and first-party human sessions; writes require maintain access to the agent.
+
+On iOS and Android, a personal agent's attached Skill opens an improve draft
+through `POST skills/{skill_id}/draft` with `{expected_revision, version, sha256}`.
+The server checks the exact enabled owner pin and creates or resumes its editable
+draft. Opening never publishes or attaches, including in Full access; reopening
+retains saved text, revision and the existing review card. A new draft prepares
+an explicit owner review card; reopening repairs a missing card for the saved
+revision without replacing its contents. Organization-owned agents and built-in-only skills
+cannot use this editor. The existing `/improve` operation retains its access-mode
+publication behavior and is not an editor fallback.
+
+The editor confirms the returned proposal's base version and SHA-256. It reads
+draft bodies by exact proposal ID from the learning list and edits `SKILL.md`
+and existing `.md` and `.txt` files one at a time. Each save validates the complete
+draft, sends `{revision, draft}` to
+`PUT learning/proposals/{proposal_id}/draft`, and reads back the saved revision
+and file. Its [raw JSON validation](AGENT_LEARNING.md#current-http-editor-contract)
+precedes draft conversion and saving. This personal-owner save refreshes the
+explicit review card without publishing or attaching in any access mode. A stale
+revision or ambiguous save response requires a reload and retains local text.
+If the same file changed, the editor displays both versions before the owner
+chooses which text to keep.
+Publication review opens the selected proposal in Web Skills and follows the
+existing owner approval rules. Both editor routes require first-party human
+authentication and the existing engine/authoring gates; deploy backend support
+before the mobile client. An unavailable editor route fails without calling a
+publication-capable route.
 
 The durable skill-approval outbox and authored-draft generation claims require
 all backend replicas and assistant workers to run this version before enabling

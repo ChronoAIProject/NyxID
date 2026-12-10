@@ -35,7 +35,7 @@ This guide covers deploying NyxID in development, staging, and production enviro
 
 | Tool       | Version   | Purpose                              |
 |------------|-----------|--------------------------------------|
-| Rust       | 1.85+     | Backend compiler (edition 2024)      |
+| Rust       | 1.100+    | Backend compiler (edition 2024)      |
 | Node.js    | 20+       | Frontend build tooling               |
 | MongoDB    | 7.0+      | Primary database                     |
 | Docker     | 24+       | Container runtime (optional)         |
@@ -182,7 +182,7 @@ attempted and collected even when an earlier check fails or is skipped.
 After both apps serve the candidate, `.github/scripts/post_deploy_check.py`
 reads the live backend and frontend commits before checks begin and again
 before finalizing results. Without an account, it runs the SM-01 suite inside
-a shared 30-second deadline (allowing one retry per request on transport errors
+a shared 60-second deadline (allowing one retry per request on transport errors
 or HTTP 502/503/504, never on 403, other statuses or assertion failures):
 
 - `sm01.backend_health`: `GET /health` (`backend.version_url`) returns HTTP 200
@@ -210,8 +210,9 @@ or HTTP 502/503/504, never on 403, other statuses or assertion failures):
   `app_version` (recorded in evidence without asserting a fixed value).
 - `sm01.frontend_assets`: `GET /` and `GET /assistant` return HTTP 200 HTML
   with `<meta name="nyxid-build-id">` matching `GITHUB_SHA[:12]`, and the entry
-  JS/CSS assets listed in `/build-version.json` return HTTP 200 with non-empty
-  bodies and matching JS/CSS MIME types.
+  JS/CSS assets listed in `/build-version.json` (at most 64, fetched eight at a
+  time and reported in list order) return HTTP 200 with non-empty bodies and
+  matching JS/CSS MIME types.
 
 When check credentials are configured, `nyxbot.turn_and_channel` signs in on
 the backend health URL's HTTPS origin, submits one owner invocation to a fixed

@@ -365,6 +365,66 @@ async fn agent_skill_pin_integrity_and_exact_guid_version() {
 }
 
 #[tokio::test]
+async fn inspect_pinned_files_preserves_identity_and_binary_files_without_mutations() {
+    let mut registry = Registry::new();
+    registry.bytes = archive(&[
+        ("bundle/SKILL.md", "# 核验\n完整正文".as_bytes()),
+        ("bundle/references/rules.md", b"<script>untrusted</script>"),
+        ("bundle/assets/data.bin", &[0xff, 0xfe]),
+    ]);
+    registry.meta = json!({"createdBy":"publisher-id","createdByDisplayName":"Publisher"});
+    let mut pin = registry.reference();
+    pin.disabled = true;
+    let view = inspect_pinned(&registry, &pin).await.unwrap();
+    assert_eq!(view.reference, pin);
+    assert_eq!(view.author.unwrap().id.as_deref(), Some("publisher-id"));
+    assert_eq!(view.files.len(), 3);
+    assert_eq!(view.files[0].path, "SKILL.md");
+    assert_eq!(view.files[0].content.as_deref(), Some("# 核验\n完整正文"));
+    assert_eq!(view.files[1].path, "assets/data.bin");
+    assert!(view.files[1].content.is_none());
+    assert_eq!(
+        view.files[2].content.as_deref(),
+        Some("<script>untrusted</script>")
+    );
+    assert!(
+        registry
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| path.contains(ID) && path.contains("1.0"))
+    );
+}
+
+#[tokio::test]
+async fn inspect_pinned_files_refuses_hidden_changed_and_unsafe_packages() {
+    let hidden = Registry {
+        deny: true,
+        ..Registry::new()
+    };
+    assert!(inspect_pinned(&hidden, &hidden.reference()).await.is_err());
+    let changed = Registry {
+        bad_hash: true,
+        ..Registry::new()
+    };
+    assert!(
+        inspect_pinned(&changed, &changed.reference())
+            .await
+            .is_err()
+    );
+    let unsafe_package = Registry {
+        bytes: archive(&[("SKILL.md", b"guide"), ("../private", b"private")]),
+        ..Registry::new()
+    };
+    assert!(
+        inspect_pinned(&unsafe_package, &unsafe_package.reference())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn agent_skill_invisible_cannot_be_pinned_and_removal_needs_no_ornn() {
     let f = orchestrator_fixture("agent_skill_visibility").await;
     let registry = Registry::new();

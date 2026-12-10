@@ -696,6 +696,32 @@ fn build_grant(
     }
 }
 
+fn grant_audit_intent(
+    user: &str,
+    row: &MachineExternalGrant,
+    event_type: &str,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    use super::audit_service::{
+        AuditActor,
+        required::{self, TextField},
+    };
+    let actor = AuditActor {
+        user_id: user.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    required::intent_preserving_actor(
+        &actor,
+        event_type,
+        Some(serde_json::json!({
+            "grant_id": required::text(TextField::Identifier, &row.id),
+            "revision": row.revision,
+        })),
+    )
+}
+
 pub async fn approve_api_key(
     db: &Database,
     user: &str,
@@ -708,7 +734,7 @@ pub async fn approve_api_key(
     let user = user.to_owned();
     let key_id = key_id.to_owned();
     let selection = selection.clone();
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let (db,user,key_id,selection)=(&db,user.as_str(),key_id.as_str(),&selection);
         transaction_result(async {
             validate_selection_in_session(db,user,selection,session).await?;
@@ -725,6 +751,8 @@ pub async fn approve_api_key(
             let epoch = owner_in_session(db,user,session).await?;
             let row = build_grant(user,ExternalGrantBinding::ApiKey {api_key_id:key_id.into(),api_key_state_version_at_approval:expected_state_version},selection,epoch,None);
             db.collection::<MachineExternalGrant>(COLLECTION_NAME).insert_one(&row).session(&mut *session).await?;
+            let intent = grant_audit_intent(user, &row, "machine_external_grant_changed")?;
+            super::security_effect_service::enqueue_in_session(db, session, &[intent]).await?;
             Ok(row)
         }.await)
     }).await.map_err(map_transaction_error)
@@ -1194,7 +1222,7 @@ async fn edit_inner(
     let user = user.to_owned();
     let id = id.to_owned();
     let selection = selection.clone();
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let (db,user,id,selection)=(&db,user.as_str(),id.as_str(),&selection);transaction_result(async {
         let old=db.collection::<MachineExternalGrant>(COLLECTION_NAME).find_one(doc! {"_id":id,"user_id":user,"status":"active","revision":expected_revision}).session(&mut *session).await?.ok_or_else(conflict)?;
         if old.expires_at<=Utc::now() { return Err(AppError::MachinePermissionRevoked); }
@@ -1224,6 +1252,8 @@ async fn edit_inner(
         let changed=db.collection::<MachineExternalGrant>(COLLECTION_NAME).replace_one(doc! {"_id":id,"user_id":user,"status":"active","revision":expected_revision},&row).session(&mut *session).await?;
         if changed.matched_count!=1 {return Err(conflict());}
         enqueue_grant_revision_in_session(db,user,id,old.revision,row.admission_fence,"grant_changed",session).await?;
+        let intent = grant_audit_intent(user, &row, "machine_external_grant_changed")?;
+        super::security_effect_service::enqueue_in_session(db, session, &[intent]).await?;
         Ok(row)
     }.await)}).await.map_err(map_transaction_error)
 }
@@ -1238,12 +1268,15 @@ pub async fn revoke(
     let db = db.clone();
     let user = user.to_owned();
     let id = id.to_owned();
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let (db,user,id)=(&db,user.as_str(),id.as_str());transaction_result(async {
         owner_in_session(db,user,session).await?;
         let filter=doc! {"_id":id,"user_id":user,"status":"active","revision":expected_revision};
         if invalidate(db,filter,"owner_revoked",session).await?!=1 {return Err(conflict());}
-        db.collection::<MachineExternalGrant>(COLLECTION_NAME).find_one(doc! {"_id":id,"user_id":user}).session(&mut *session).await?.ok_or_else(conflict)
+        let row = db.collection::<MachineExternalGrant>(COLLECTION_NAME).find_one(doc! {"_id":id,"user_id":user}).session(&mut *session).await?.ok_or_else(conflict)?;
+        let intent = grant_audit_intent(user, &row, "machine_external_grant_revoked")?;
+        super::security_effect_service::enqueue_in_session(db, session, &[intent]).await?;
+        Ok(row)
     }.await)}).await.map_err(map_transaction_error)
 }
 
