@@ -49,6 +49,14 @@ macro_rules! llm_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
             (
+                "/credit-eligibility", "/api/v1/llm/credit-eligibility",
+                "handlers::model_credit_eligibility::observe",
+                post(handlers::model_credit_eligibility::observe).route_layer(
+                    DefaultBodyLimit::max(crate::services::model_credit_eligibility::MAX_BODY_SIZE)
+                ),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Read-only funding observation; no downstream request")
+            ),
+            (
                 "/gateway/v1/{*path}",
                 "/api/v1/llm/gateway/v1/{*path}",
                 "handlers::llm_gateway::gateway_request",

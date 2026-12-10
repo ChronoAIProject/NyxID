@@ -352,7 +352,16 @@ pub async fn list_active_for_user(
     now: DateTime<Utc>,
 ) -> AppResult<Vec<CreditGrant>> {
     db.collection::<CreditGrant>(CREDIT_GRANTS)
-        .find(doc! {
+        .find(active_for_user_filter(user_id, now))
+        .sort(doc! { "created_at": 1 })
+        .await?
+        .try_collect()
+        .await
+        .map_err(Into::into)
+}
+
+pub(super) fn active_for_user_filter(user_id: &str, now: DateTime<Utc>) -> Document {
+    doc! {
             "recipient_user_id": user_id,
             "status": "active",
             "revoke_requested_at": Bson::Null,
@@ -363,12 +372,7 @@ pub async fn list_active_for_user(
                 { "expires_at": { "$exists": false } },
                 { "expires_at": { "$gt": bson::DateTime::from_chrono(now) } },
             ],
-        })
-        .sort(doc! { "created_at": 1 })
-        .await?
-        .try_collect()
-        .await
-        .map_err(Into::into)
+    }
 }
 
 /// Reclaim a root allocation and every unspent one-hop contribution under
