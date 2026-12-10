@@ -19,8 +19,12 @@ function setup(
   component: string,
   props: Record<string, unknown>,
   values: Record<string, unknown>,
+  platform = "ios",
+  opening?: Promise<{ type: string }>,
 ) {
   const calls: unknown[][] = [];
+  const appStateListeners = new Set<(state: string) => void>();
+  const focusListeners = new Map<string, Set<() => void>>();
   let allowed = true;
   let activation = 0;
   let beforeDispatch: Promise<void> | null = null;
@@ -60,6 +64,20 @@ function setup(
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "react-native": {
       Switch: "Switch",
+      Platform: { OS: platform },
+      AppState: {
+        currentState: "active",
+        addEventListener: (event: string, listener: (state: string) => void) => {
+          if (event === "blur" || event === "focus") {
+            const callbacks = focusListeners.get(event) ?? new Set();
+            callbacks.add(listener as () => void);
+            focusListeners.set(event, callbacks);
+            return { remove: () => callbacks.delete(listener as () => void) };
+          }
+          if (event === "change") appStateListeners.add(listener);
+          return { remove: () => appStateListeners.delete(listener) };
+        },
+      },
       Alert: {
         alert: (_title: string, _body: string, actions: any[]) => {
           confirm = actions.at(-1).onPress;
@@ -69,14 +87,14 @@ function setup(
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => {
         calls.push(["browser", url]);
-        return { type: "dismiss" };
+        return opening ?? { type: platform === "android" ? "opened" : "dismiss" };
       },
     },
     "@tanstack/react-query": {
       useQuery: ({ queryKey }: { queryKey: string[] }) =>
         values[queryKey.at(-1)!] === PENDING
           ? { isPending: true, refetch }
-          : { data: values[queryKey.at(-1)!], refetch },
+          : { data: values[queryKey.at(-1)!], isFetching: false, refetch },
       useQueryClient: () => ({
         invalidateQueries: async (filter: unknown) => {
           calls.push(["invalidate", filter]);
@@ -144,6 +162,9 @@ function setup(
         }),
     },
   });
+  harness.mock("./useAccountWebsite", harness.load(
+    fileURLToPath(new URL("./useAccountWebsite.ts", import.meta.url)),
+  ));
   const loaded = harness.load(
     fileURLToPath(new URL(`./${component}.tsx`, import.meta.url)),
   ) as Record<string, (props: Record<string, unknown>) => Element>;
@@ -191,6 +212,12 @@ function setup(
     },
     failListReload: () => {
       failListReload = true;
+    },
+    emitFocus: (event: string) => {
+      for (const listener of focusListeners.get(event) ?? []) listener();
+    },
+    emitAppState: (state: string) => {
+      for (const listener of appStateListeners) listener(state);
     },
     values,
   };
@@ -339,6 +366,35 @@ test("organizations expose native create/join and owner-specific browser actions
       (call) => call[0] === "joinOrganization" && call[2] === "nonce",
     ),
   );
+  env.harness.unmount();
+});
+
+test("Android organization handoff refreshes the selected membership and workspace queries on return", async () => {
+  const org = { id: "org-2", slug: "team", display_name: "Team", your_role: "admin" };
+  const env = setup(
+    "AccountOrganizations",
+    { accountId: "person", email: "person@example.test" },
+    { person: [{ ...org, id: "org-1", display_name: "Other team" }, org] },
+    "android",
+  );
+  env.find("Team").props.onPress();
+  env.harness.flush();
+  env.find("Invitations").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.calls, [["browser", "https://nyxid.example/orgs/org-2?tab=invites"]]);
+  env.emitAppState("background");
+  env.values.person = [{ ...org, your_role: "member" }];
+  env.emitAppState("active");
+  await env.harness.settle();
+  assert.deepEqual(env.calls.slice(1).map((call) => JSON.parse(JSON.stringify(call))), [
+    ["reset", { queryKey: ["account", "organizations", "person"] }],
+    ["reset", { queryKey: ["workspace", "services"] }],
+    ["reset", { queryKey: ["workspace", "agents"] }],
+    ["reset", { queryKey: ["workspace", "groups"] }],
+  ]);
+  assert.equal(env.find("Your role").props.value, "member");
+  assert.equal(nodes(env.harness.value()).some((node) => node.props.label === "Invitations"), false);
+  env.find("Members & roles");
   env.harness.unmount();
 });
 
@@ -509,3 +565,36 @@ test("authorizations and memberships load as skeleton groups, not loading rows",
   assert.equal(skeleton?.props.accessibilityLabel, "Loading memberships");
   orgs.harness.unmount();
 });
+
+
+for (const failed of [false, true])
+  test(`manual Android organization return releases a lost focus cycle (refresh fails: ${failed})`, async (t) => {
+    const opening = deferred<{ type: string }>();
+    const env = setup(
+      "AccountOrganizations",
+      { accountId: "owner", email: "person@example.test" },
+      { owner: [{ id: "org", display_name: "Team", your_role: "admin" }] },
+      "android",
+      opening.promise,
+    );
+    t.after(env.harness.unmount);
+    env.find("Team").props.onPress();
+    env.harness.flush();
+    env.find("Invitations").props.onPress();
+    env.emitFocus("blur");
+    env.emitFocus("focus");
+    opening.resolve({ type: "opened" });
+    await env.harness.settle();
+    assert.equal(env.calls.filter((call) => call[0] === "reset").length, 0);
+    const back = env.find("I'm back");
+    assert.ok(!back.props.disabled);
+    if (failed) env.failListReload();
+    back.props.onPress();
+    await env.harness.settle();
+    assert.equal(env.calls.filter((call) => call[0] === "reset").length, 4);
+    assert.equal(env.find("Refresh Memberships").props.disabled, false);
+    assert.equal(env.find("Invitations").props.disabled, false);
+    assert.equal(nodes(env.harness.value()).some((node) => node.props.label === "I'm back"), false);
+    const notice = nodes(env.harness.value()).find((node) => node.type === "Notice");
+    assert.match(notice!.props.message, failed ? /could not reload/ : /Membership refreshed/);
+  });

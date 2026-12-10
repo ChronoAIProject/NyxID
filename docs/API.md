@@ -324,7 +324,7 @@ See also [API_DISCOVERY.md](./API_DISCOVERY.md) for the operator workflow around
 
 #### POST /api/v1/auth/register
 
-Create a new user account.
+Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delivery configured and `AUTO_VERIFY_EMAIL` disabled, a newly created account receives a verification link. Duplicate registrations and already-redeemed invite codes receive the same response shape and guidance as a new registration.
 
 **Auth:** None
 
@@ -335,6 +335,8 @@ Create a new user account.
 | `email`        | string | Yes      | Valid email address                       |
 | `password`     | string | Yes      | 8-128 characters                          |
 | `display_name` | string | No       | User display name                         |
+| `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
+| `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
 
 ```json
 {
@@ -349,12 +351,14 @@ Create a new user account.
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "message": "Registration successful. Please verify your email."
+  "message": "If a new account was created, check your inbox for a verification link.",
+  "email_verification_enabled": true
 }
 ```
 
+`email_verification_enabled` describes the instance's verification delivery mode. Delivery runs after account creation and may fail independently of registration. When the field is false, sign-in guidance is returned.
+
 **Errors:**
-- `1004 conflict` -- Email already registered
 - `1008 validation_error` -- Invalid email format or password length
 
 **Example:**
@@ -815,9 +819,51 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 ---
 
+#### POST /api/v1/auth/resend-verification
+
+Request a fresh password-account verification email. This public recovery route
+accepts `email` (a valid address, at most 254 characters) and optional
+`from_mobile` (boolean, default false). It is available independently of the
+registration feature flag; delivery requires the configured registration SMTP
+mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
+receive the same HTTP 200 response:
+
+```json
+{"message":"If this account needs verification, a new link will be sent. Check your inbox."}
+```
+
+The route consumes shared MongoDB rate windows before looking up an account:
+five attempts per source IP per fixed minute, one per normalized email address
+per fixed minute, and five per normalized email address per fixed hour. Address
+normalization trims outer whitespace and lowercases the address. The same
+budgets apply to unknown addresses; rate-limited requests return HTTP 429,
+`rate_limited` (1005), with `Retry-After`. Only hashed keys enter the rate-window
+records. Invalid email addresses return HTTP 400 validation errors with the fixed
+message `Invalid email address`; diagnostics omit the submitted address.
+
+For an eligible active password account, issuance atomically replaces the hashed
+verifier and gives the new verifier a 24-hour expiry. Older links stop working;
+the new link is single-use. SMTP delivery remains asynchronous and best effort.
+A failed or lost delivery, or an expired link, can be recovered by requesting a
+new link after the rate limit permits it. Responses never disclose account
+existence, verification state, a verifier, or delivery success. Verification and
+sign-in remain separate actions.
+
 #### POST /api/v1/auth/verify-email
 
-Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute.
+Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email/confirm` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
+
+The confirmation page reads the token fragment on arrival and when a different
+link opens in the same tab. It retains the fragment until verification succeeds,
+so reloading before confirmation preserves the link, and removes it after success.
+Each link resets confirmation and recovery feedback and requires an explicit
+**Verify email** click. Responses from an earlier link cannot update the current
+confirmation, its pending state or its URL.
+
+The browser's registration inbox guidance and unverified account settings offer
+**Resend verification email** through the public recovery endpoint above.
+Invalid or expired verification links offer an email-address form for the same
+recovery action. Requesting another message does not verify the email or sign in.
 
 **Auth:** None
 
@@ -842,8 +888,8 @@ Verify a user's email address by redeeming a one-time registration token. Newly 
 ```
 
 **Errors:**
-- `1000 bad_request` -- Missing or invalid token
-- `1003 not_found` -- Token not found or already used
+- `1000 bad_request` -- Invalid, expired or already-used token
+- `1005 rate_limited` -- Verification attempt budget exceeded
 
 **Example:**
 

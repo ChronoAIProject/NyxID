@@ -680,6 +680,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::social_auth::redeem_cli_code),
         )
         .route("/verify-email", post(handlers::auth::verify_email))
+        .route(
+            "/resend-verification",
+            post(handlers::email_verification::resend),
+        )
         .route("/forgot-password", post(handlers::auth::forgot_password))
         .route("/reset-password", post(handlers::auth::reset_password))
         .route("/password/change", post(handlers::auth::change_password))

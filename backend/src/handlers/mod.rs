@@ -80,6 +80,7 @@ pub mod developer_apps;
 pub mod device_tokens;
 pub mod devices;
 pub mod docs;
+pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod health;
