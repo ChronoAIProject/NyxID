@@ -178,21 +178,10 @@ pub async fn put(
                 .into(),
         ));
     }
-    let revision = Box::pin(access::configure(
+    Box::pin(access::configure(
         &state.db, &actor, &agent, &node, selection,
     ))
-    .await?
-    .revision;
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(actor.clone()),
-        "machine_capabilities_changed".into(),
-        Some(serde_json::json!({"agent_id":agent,"node_id":node,"revision":revision})),
-        None,
-        None,
-        None,
-        None,
-    );
+    .await?;
     Ok(Json(Box::pin(options(&state, &actor, &agent)).await?))
 }
 
@@ -333,15 +322,7 @@ pub async fn apply_human_context_action(
     action: &crate::models::machine_access::HumanContextAction,
 ) -> AppResult<()> {
     validate_human_context_mode(action)?;
-    let policy = Box::pin(access::configure(
-        &state.db,
-        actor,
-        &action.agent_id,
-        &action.node_id,
-        action.selection.clone(),
-    ))
-    .await?;
-    audit_human_context_mode_changed(&state.db, actor, action, policy.revision);
+    Box::pin(access::configure_human_context(&state.db, actor, action)).await?;
     Ok(())
 }
 
@@ -371,22 +352,14 @@ pub(crate) async fn decide_and_apply_human_context(
         &action.selection,
     ))
     .await?;
-    let (row, policy) =
-        crate::services::assistant_acknowledgement_service::decide_and_apply_machine_context(
-            &state.db,
-            &actor,
-            conversation_id,
-            &card.id,
-            prepared,
-        )
-        .await?;
-    crate::services::assistant_acknowledgement_service::audit_decision(
+    let row = crate::services::assistant_acknowledgement_service::decide_and_apply_machine_context(
         &state.db,
         &crate::services::audit_service::AuditActor::from_auth_user(auth),
-        &row,
+        conversation_id,
+        &card.id,
+        prepared,
     )
-    .await;
-    audit_human_context_mode_changed(&state.db, &actor, action, policy.revision);
+    .await?;
     Ok(row)
 }
 
@@ -404,30 +377,6 @@ fn validate_human_context_mode(
         ));
     }
     Ok(())
-}
-
-fn audit_human_context_mode_changed(
-    db: &mongodb::Database,
-    actor: &str,
-    action: &crate::models::machine_access::HumanContextAction,
-    revision: i64,
-) {
-    crate::services::audit_service::log_async(
-        db.clone(),
-        Some(actor.to_owned()),
-        "machine_context_mode_changed".into(),
-        Some(serde_json::json!({
-            "agent_id": action.agent_id,
-            "node_id": action.node_id,
-            "mode": action.selection.mode,
-            "revision": revision,
-            "source": "human_action_card"
-        })),
-        None,
-        None,
-        None,
-        None,
-    );
 }
 
 pub async fn native(
@@ -693,16 +642,6 @@ pub async fn native(
         )
         .await;
     }
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(chat.user_id.clone()),
-        "machine_capabilities_changed".into(),
-        Some(json!({"agent_id":agent.id,"node_id":node,"revision":policy.revision})),
-        None,
-        None,
-        None,
-        None,
-    );
     Ok((
         json!({"revision":policy.revision,"machine":node,"revocation":"Earlier commands stop after machine acknowledgement or the reported recovery time. Reconnect and refresh machine status; browser cleanup requires acknowledgement"}),
         false,

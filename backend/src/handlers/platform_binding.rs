@@ -134,10 +134,11 @@ async fn decide(
     {
         return Err(AppError::RateLimited);
     }
-    let result = bindings::decide(
+    let audit_actor = audit_service::AuditActor::from_auth_user(auth);
+    let result = bindings::decide_for_actor(
         &state.db,
         key(state),
-        &actor,
+        &audit_actor,
         &body.code,
         if body.matched_code.is_empty() {
             &body.code
@@ -149,18 +150,6 @@ async fn decide(
     )
     .await?;
     let row = result.request;
-    audit_service::log_for_user(
-        state.db.clone(),
-        auth,
-        if approve {
-            "platform_binding_reviewed"
-        } else {
-            "platform_binding_denied"
-        },
-        Some(
-            serde_json::json!({"binding_request_id": row.id, "platform_config_id": row.platform_config_id}),
-        ),
-    );
     let mut response = projected(&state.db, row).await?;
     response.confirmation_command = result
         .confirmation_code
@@ -259,19 +248,8 @@ pub async fn revoke(
     Json(body): Json<RevokeInput>,
 ) -> AppResult<axum::http::StatusCode> {
     super::login_client_context::require_first_party_human(&auth)?;
-    bindings::revoke_owned(
-        &state.db,
-        &auth.user_id.to_string(),
-        &id.to_string(),
-        body.generation,
-    )
-    .await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "platform_binding_revoked",
-        Some(serde_json::json!({"binding_id": id.to_string()})),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    bindings::revoke_owned_for_actor(&state.db, &actor, &id.to_string(), body.generation).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 

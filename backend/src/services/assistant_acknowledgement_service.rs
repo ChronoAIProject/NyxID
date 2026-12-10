@@ -4670,27 +4670,25 @@ pub(crate) async fn decide_with_voice(
 /// never overwrites the approved card to `expired`.
 pub(crate) async fn decide_and_apply_machine_context(
     db: &Database,
-    user: &str,
+    actor: &audit_service::AuditActor,
     conversation: &str,
     id: &str,
     prepared: super::machine_access_service::PreparedConfigure,
-) -> AppResult<(
-    AssistantAcknowledgement,
-    crate::models::machine_access::Policy,
-)> {
+) -> AppResult<AssistantAcknowledgement> {
     let db = db.clone();
-    let user = user.to_owned();
+    let actor = actor.clone();
     let conversation = conversation.to_owned();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let operation = Box::pin(async {
                 let mut row = decide_in_session(
                     &db,
                     session,
-                    &user,
+                    &actor.user_id,
                     Some(&conversation),
                     &id,
                     true,
@@ -4703,7 +4701,7 @@ pub(crate) async fn decide_and_apply_machine_context(
                 row.status = "used".into();
                 db.collection::<bson::Document>(ACKS)
                     .update_one(
-                        doc! {"_id": &row.id, "user_id": &user, "conversation_id": &conversation},
+                        doc! {"_id": &row.id, "user_id": &actor.user_id, "conversation_id": &conversation},
                         doc! {"$set": {"status": "used"}},
                     )
                     .session(&mut *session)
@@ -4715,7 +4713,16 @@ pub(crate) async fn decide_and_apply_machine_context(
                     &action.selection,
                 )
                 .await?;
-                Ok((row, policy))
+                let intents = [
+                    decision_intent(&actor, &row)?,
+                    super::machine_access_service::context_mode_changed_intent(
+                        &actor.user_id,
+                        &action,
+                        policy.revision,
+                    )?,
+                ];
+                super::security_effect_service::enqueue_in_session(&db, session, &intents).await?;
+                Ok(row)
             })
             .await;
             mutations::transaction_result(operation)
@@ -4907,6 +4914,42 @@ fn approver_kind(
     }
 }
 
+fn decision_audit_data(actor: &audit_service::AuditActor, row: &AssistantAcknowledgement) -> Value {
+    use audit_service::required::{self, TextField};
+    json!({
+        "conversation_id": required::text(TextField::Identifier, &row.conversation_id),
+        "kind": row.kind,
+        "service_id": row.service_id.as_deref().map(|v| required::text(TextField::Identifier, v)),
+        "tool_name": row.tool_name.as_deref().map(|v| required::text(TextField::Identifier, v)),
+        "decision": if matches!(row.status.as_str(), "allowed" | "used") {
+            "allow"
+        } else {
+            "deny"
+        },
+        "requester_agent_id": row
+            .requester_agent_id
+            .as_deref()
+            .map(|v| required::text(TextField::Identifier, v)),
+        "approver_user_id": required::text(TextField::Identifier, &actor.user_id),
+        "approver_api_key_id": actor
+            .api_key_id
+            .as_deref()
+            .map(|v| required::text(TextField::Identifier, v)),
+        "approver_kind": approver_kind(row, actor),
+    })
+}
+
+fn decision_intent(
+    actor: &audit_service::AuditActor,
+    row: &AssistantAcknowledgement,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    audit_service::required::intent_preserving_actor(
+        actor,
+        "assistant_acknowledgement_decided",
+        Some(decision_audit_data(actor, row)),
+    )
+}
+
 pub async fn audit_decision(
     db: &Database,
     actor: &audit_service::AuditActor,
@@ -4916,15 +4959,7 @@ pub async fn audit_decision(
         db.clone(),
         actor,
         "assistant_acknowledgement_decided",
-        Some(json!({
-            "conversation_id": row.conversation_id, "kind": row.kind,
-            "service_id": row.service_id, "tool_name": row.tool_name,
-            "decision": if row.status == "allowed" {"allow"} else {"deny"},
-            "requester_agent_id": row.requester_agent_id,
-            "approver_user_id": actor.user_id,
-            "approver_api_key_id": actor.api_key_id,
-            "approver_kind": approver_kind(row, actor),
-        })),
+        Some(decision_audit_data(actor, row)),
     )
     .await;
 }
