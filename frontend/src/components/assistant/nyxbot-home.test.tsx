@@ -1,14 +1,17 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ComponentProps } from "react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
+import { appI18n } from "@/i18n";
 import { NyxBotHome } from "./nyxbot-home";
 import { specialist } from "./nyxbot-home-test-fixture";
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  vi.useRealTimers();
+  await appI18n.changeLanguage("en");
   useAuthStore.setState({ user: null });
 });
 
@@ -32,6 +35,65 @@ function home(props: Partial<HomeProps> = {}) {
   const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   return { base, wrapper, ...render(<Harness />, { wrapper }) };
 }
+
+const greetingHours = [
+  { bucket: "morning", hour: 8 },
+  { bucket: "afternoon", hour: 14 },
+  { bucket: "evening", hour: 20 },
+] as const;
+const salutations = {
+  en: ["Good morning", "Good afternoon", "Good evening"],
+  "zh-CN": ["早上好", "下午好", "晚上好"],
+  "zh-TW": ["早安", "午安", "晚上好"],
+} as const;
+const greetings = Object.entries(salutations).flatMap(([language, phrases]) =>
+  greetingHours.flatMap(({ bucket, hour }, index) =>
+    [true, false].map((named) => ({
+      language, bucket, hour, named, salutation: phrases[index]!,
+      variant: named ? "with a name" : "without a name",
+    })),
+  ),
+);
+
+function setLocalHour(hour: number) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 8, 29, hour));
+}
+
+function expectGreeting(text: string, emphasis: string) {
+  const heading = screen.getByRole("heading", { level: 1 });
+  expect(heading.textContent).toBe(text);
+  expect(Array.from(heading.querySelectorAll("em"), (node) => node.textContent)).toEqual([emphasis]);
+}
+
+it.each(greetings)("renders the $language $bucket greeting $variant", async ({ language, hour, named, salutation }) => {
+  await appI18n.changeLanguage(language);
+  setLocalHour(hour);
+  home({ userName: named ? "  Reader Example  " : "  " });
+  if (language === "en") {
+    expectGreeting(`${salutation}${named ? ", Reader" : ""}. Here is what got done.`, "done");
+  } else {
+    expectGreeting(`${salutation}${named ? "，Reader" : ""}。以下是已完成的工作。`, "完成");
+  }
+});
+
+it("translates the mounted Home greeting after each locale change", async () => {
+  await appI18n.changeLanguage("en");
+  setLocalHour(8);
+  home();
+  expectGreeting("Good morning, Reader. Here is what got done.", "done");
+  await act(() => appI18n.changeLanguage("zh-CN"));
+  expectGreeting("早上好，Reader。以下是已完成的工作。", "完成");
+  await act(() => appI18n.changeLanguage("zh-TW"));
+  expectGreeting("早安，Reader。以下是已完成的工作。", "完成");
+});
+
+it("renders a markup-like name as text without adding emphasis elements", async () => {
+  await appI18n.changeLanguage("zh-CN");
+  setLocalHour(20);
+  home({ userName: "<emphasis>Reader</emphasis>" });
+  expectGreeting("晚上好，<emphasis>Reader</emphasis>。以下是已完成的工作。", "完成");
+});
 
 function pendingHome(initialHidden: boolean) {
   const { base, rerender } = home();

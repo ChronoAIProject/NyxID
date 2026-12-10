@@ -1358,8 +1358,9 @@ retains the page header. Reduced motion disables the short fade/slide.
 
 ### Assistant Home
 
-- **Header.** An eyebrow with NyxBot's face and today's date, the greeting (`type-assistant-greeting`,
-  "Good morning, {name}. Here is what got *done*.") and an intro line.
+- **Header.** An eyebrow with NyxBot's face and today's date, a complete greeting in the app language,
+  and an intro line. The greeting uses `type-assistant-greeting`, includes the first name when
+  present, and emphasizes the completion word ("Good morning, {name}. Here is what got *done*.").
 - **Main column**, in order: the tall [composer](#composer); "Suggested for you" chips; "Needs a
   decision" (only while requests wait, with All approvals); "While you were away"; "Your agents".
 - **Suggestions.** A row of chips under the composer, scrolling sideways when they do not fit. Hide folds

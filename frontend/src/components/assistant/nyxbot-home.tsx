@@ -1,5 +1,6 @@
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Trans } from "react-i18next";
 import { Plus } from "lucide-react";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { rosterMoodFor, type AgentActivityMood } from "@/hooks/use-agent-activity";
@@ -20,6 +21,23 @@ import { CrewCard, MemoryPreview, UpNext } from "./nyxbot-home-sidebar";
 export { AwayList };
 
 const PENDING_CLASS = "aria-disabled:cursor-not-allowed aria-disabled:opacity-35";
+
+function homeGreetingKey(now: Date, named: boolean) {
+  switch (greetingFor(now)) {
+    case "Good morning":
+      return named
+        ? "Good morning, <name />. Here is what got <emphasis>done</emphasis>."
+        : "Good morning. Here is what got <emphasis>done</emphasis>.";
+    case "Good afternoon":
+      return named
+        ? "Good afternoon, <name />. Here is what got <emphasis>done</emphasis>."
+        : "Good afternoon. Here is what got <emphasis>done</emphasis>.";
+    default:
+      return named
+        ? "Good evening, <name />. Here is what got <emphasis>done</emphasis>."
+        : "Good evening. Here is what got <emphasis>done</emphasis>.";
+  }
+}
 
 /**
  * The NyxBot home: a greeting, then a main column (suggestions, decisions,
@@ -77,7 +95,7 @@ export function NyxBotHome({
   /** Receives the element under the greeting where the page puts its composer. */
   readonly composerSlot?: (element: HTMLDivElement | null) => void;
 }) {
-  useUiTranslation();
+  const { i18n } = useUiTranslation();
   const [now] = useState(() => new Date());
   const [hiddenThisSession, setHiddenThisSession] = useState(false);
   const [suggestionNotice, setSuggestionNotice] = useState<{
@@ -141,6 +159,7 @@ export function NyxBotHome({
     }
   }, [suggestionsHidden, suggestionsPending]);
   const firstName = userName?.trim().split(/\s+/)[0];
+  const greetingKey = homeGreetingKey(now, Boolean(firstName));
   const nyxbot = nyxBotOf(agents);
   const roster = agents
     .filter((agent) => agent.status !== "destroyed")
@@ -167,10 +186,14 @@ export function NyxBotHome({
             <span>{date}</span>
           </div>
           <h1 className="max-w-[20ch] type-assistant-greeting text-foreground">
-            {translateUi(greetingFor(now))}
-            {firstName ? `, ${firstName}` : ""}
-            {". "}
-            {translateUi("Here is what got")} <em>{translateUi("done")}</em>.
+            <Trans
+              i18n={i18n}
+              ns="app"
+              i18nKey={greetingKey}
+              defaults={greetingKey}
+              tOptions={{ keySeparator: false, nsSeparator: false }}
+              components={{ name: <span>{firstName}</span>, emphasis: <em /> }}
+            />
           </h1>
           <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
             {translateUi("NyxBot is your personal agent. Ask it anything below, or check in on your team.")}
