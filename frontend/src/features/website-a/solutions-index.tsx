@@ -1,7 +1,8 @@
 import { ArrowRight, LockKeyhole, Sparkles } from "lucide-react";
 import { useWebsite } from "./website-context";
 import { SiteLink } from "./site-link";
-import { StoryHero, StoryNext, StoryPage, StorySection } from "./story-page";
+import { StoryNext, StoryPage, StorySection } from "./story-page";
+import { SolutionsHandoffHero } from "./solution-handoff";
 import { WorkflowMarks, workflowMarks, ChannelMark } from "./solution-workflow-icons";
 import { websiteRelease } from "./release-config";
 import copy from "./solution-story-copy.json";
@@ -18,7 +19,7 @@ export function SolutionsStoryPage() {
     ? (zh ? "这些工作暂未开放一键启用，我们可以和你一起设置。" : "None of these can be switched on yet; we can set one up with you.")
     : (zh ? "标有“可以设置”的工作现在即可启用，其余的我们可以和你一起设置。" : "Jobs marked Ready to set up can be switched on now; we can set up the others with you.");
   return <StoryPage className="st-solutions">
-    <StoryHero title={zh ? "可以交给助手的工作" : "Jobs you can hand to an assistant"} description={<>{zh ? "每个场景都写明请求从哪里来、它在你的应用里做哪几步，以及它不能做什么。" : "Each one shows where the request comes from, the steps it takes in your apps and what it must not do."}{availability && <> {availability}</>}</>} />
+    <SolutionsHandoffHero language={s.language} eyebrow={zh ? "工作场景" : "Solutions"} title={zh ? "可以交给助手的工作" : "Jobs you can hand to an assistant"} description={<>{zh ? "每个场景都写明请求从哪里来、它在你的应用里做哪几步，以及它不能做什么。" : "Each one shows where the request comes from, the steps it takes in your apps and what it must not do."}{availability && <> {availability}</>}</>} />
     <StorySection id="choose-a-job">
       <div className="st-job-filters"><div id="catF" className="st-filter-pills" aria-label={zh ? "工作类别" : "Job category"}>{categories.map(([value,label])=><button type="button" data-v={value} key={value} className={s.filterClass("catF",value!)} aria-pressed={s.isFilterSelected("catF",value!)} onClick={()=>s.setFilter("catF",value!)}>{label}</button>)}</div><div id="chF" className="st-filter-pills" aria-label={zh ? "聊天渠道" : "Channel"}><span>{zh ? "渠道" : "Channel"}</span>{["Telegram","X","Phone","Computer"].map(channel=><button type="button" key={channel} className={s.filterClass("chF",channel)} aria-pressed={s.isFilterSelected("chF",channel)} onClick={()=>s.setFilter("chF",channel)}>{channel}</button>)}</div></div>
       {/* A grid of the landing page's job tickets: where the job starts, three steps of its workflow, its boundary. */}
