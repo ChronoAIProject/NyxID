@@ -102,6 +102,8 @@ pub(crate) mod mobile_redirect;
 pub mod model_credit_eligibility;
 pub mod node_admin;
 pub mod node_agent;
+#[cfg(test)]
+mod node_lifecycle_audit_tests;
 pub mod node_ws;
 pub mod notifications;
 pub mod oauth;
