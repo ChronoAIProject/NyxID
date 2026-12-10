@@ -26,7 +26,6 @@
   "Could not confirm the replay result. Check the history and the receiver before retrying.": "無法確認重播結果。請檢查投遞歷史和接收端後再試。",
   "Could not load automations. Try again.": "無法載入自動化任務。請重試。",
   "Could not load webhook deliveries.": "無法載入 Webhook 投遞。",
-  "Could not open Studio.": "無法開啟 Studio。",
   "Could not read automations.": "無法讀取自動化任務。",
   "Could not save automation": "無法儲存自動化任務",
   "Create an automation to run on a schedule or when an event arrives.": "建立自動化任務，讓它依排程或在事件到達時執行。",

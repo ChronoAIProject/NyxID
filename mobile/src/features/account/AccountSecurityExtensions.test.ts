@@ -52,6 +52,7 @@ function setup(
           calls.push([name, ...args]);
           if (afterDispatch) await afterDispatch;
           if (stepUpError) throw new Error("Verification required");
+          if (name === "organizations") return values[`live:${args[0]}`];
           return name === "createOrganization"
             ? { id: "org" }
             : name === "joinOrganization"
@@ -96,6 +97,9 @@ function setup(
           ? { isPending: true, refetch }
           : { data: values[queryKey.at(-1)!], isFetching: false, refetch },
       useQueryClient: () => ({
+        setQueryData: (key: string[], data: unknown) => {
+          values[key.at(-1)!] = data;
+        },
         invalidateQueries: async (filter: unknown) => {
           calls.push(["invalidate", filter]);
         },
@@ -395,6 +399,61 @@ test("Android organization handoff refreshes the selected membership and workspa
   assert.equal(env.find("Your role").props.value, "member");
   assert.equal(nodes(env.harness.value()).some((node) => node.props.label === "Invitations"), false);
   env.find("Members & roles");
+  env.harness.unmount();
+});
+
+test("organization developer actions check the exact live membership before opening", async () => {
+  const org = { id: "org-one", slug: "one", display_name: "Team", your_role: "owner" };
+  const env = setup(
+    "AccountOrganizations",
+    { accountId: "person", email: "person@example.test" },
+    { person: [org], "live:person": [org] },
+  );
+  env.find("Team").props.onPress();
+  env.harness.flush();
+  env.find("Service Accounts").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.calls.find((call) => call[0] === "browser"), [
+    "browser",
+    "https://nyxid.example/orgs/org-one?tab=service-accounts",
+  ]);
+  assert.ok(env.calls.some((call) => call[0] === "reset"));
+  env.calls.length = 0;
+  env.values["live:person"] = [
+    { ...org, your_role: "member" },
+    { ...org, id: "org-two", your_role: "admin" },
+  ];
+  env.find("Developer Apps").props.onPress();
+  await env.harness.settle();
+  assert.ok(env.calls.some((call) => call[0] === "organizations"));
+  assert.ok(!env.calls.some((call) => call[0] === "browser"));
+  const rows = nodes(env.harness.value());
+  assert.ok(rows.some((row) => row.props.message === "Your organization role no longer allows this action."));
+  assert.ok(!rows.some((row) => ["Service Accounts", "Developer Apps"].includes(row.props.label)));
+  env.harness.unmount();
+});
+
+test("organization developer handoff refreshes after Android returns to the same account", async () => {
+  const org = { id: "org", slug: "test", display_name: "Team", your_role: "admin" };
+  const env = setup(
+    "AccountOrganizations",
+    { accountId: "person", email: "person@example.test" },
+    { person: [org], "live:person": [org] },
+    "android",
+  );
+  env.find("Team").props.onPress();
+  env.harness.flush();
+  env.find("Developer Apps").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.calls.find((call) => call[0] === "browser"), [
+    "browser",
+    "https://nyxid.example/orgs/org?tab=developer-apps",
+  ]);
+  assert.ok(!env.calls.some((call) => call[0] === "reset"));
+  env.emitAppState("background");
+  env.emitAppState("active");
+  await env.harness.settle();
+  assert.ok(env.calls.some((call) => call[0] === "reset"));
   env.harness.unmount();
 });
 

@@ -128,6 +128,7 @@
   "Continuing after your decision": "在你做出决定后继续",
   "Copied": "已复制",
   "Could not complete this action. Try again.": "无法完成此操作。再试一次。",
+  "Could not open Studio.": "无法打开 Studio。",
   "Could not open Telegram": "无法打开 Telegram",
   "Couldn't reach NyxID. Check your connection and try again.": "无法连接 NyxID。请检查网络连接后重试。",
   "Couldn’t load agents.": "无法加载智能体。",
