@@ -81,6 +81,7 @@ vi.mock("@/hooks/use-nodes", () => ({
 
 vi.mock("@/hooks/use-keys", () => ({
   useKeys: () => hooks.keys,
+  useKey: () => ({ data: undefined, isPending: true, error: null }),
 }));
 
 vi.mock("@/hooks/use-services", () => ({
