@@ -1230,7 +1230,7 @@ async fn ready_test_replica_inner(
         capabilities.push(AUTOMATION_COMPLETION);
     }
     ensure_indexes(&db).await.expect("test readiness indexes");
-    let mut row = SecurityReplica {
+    let row = SecurityReplica {
         id: local.identity.generation_id.clone(),
         instance_name: local.identity.instance_name.clone(),
         generation_id: local.identity.generation_id.clone(),
@@ -1309,14 +1309,26 @@ async fn ready_test_replica_inner(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
             }
-            row.observed_at = Utc::now();
-            replicas
-                .replace_one(doc! {"_id": &row.id}, &row)
-                .upsert(true)
-                .await
-                .expect("test replica heartbeat");
+            renew_test_replica(&replicas, &row).await;
         }
     })
+}
+
+#[cfg(test)]
+async fn renew_test_replica(
+    replicas: &mongodb::Collection<SecurityReplica>,
+    row: &SecurityReplica,
+) {
+    let mut defaults = bson::to_document(row).expect("serialize test replica");
+    defaults.remove("observed_at");
+    replicas
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$currentDate": {"observed_at": true}, "$setOnInsert": defaults},
+        )
+        .upsert(true)
+        .await
+        .expect("test replica heartbeat");
 }
 
 #[cfg(test)]

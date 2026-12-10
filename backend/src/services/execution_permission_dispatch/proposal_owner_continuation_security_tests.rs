@@ -1422,9 +1422,6 @@ async fn owner_permission_resume_evidence_capacity_only_applies_to_marked_roots(
         let (f, mut row) = assistant("owner_evidence_capacity_scope").await;
         if kind == "readiness_off" {
             finish(&f, &row, "Fixture setup complete.").await;
-            // The default fixture heartbeat replaces its original capability
-            // list. Stop it before modeling a stable older serving replica.
-            crate::services::security_readiness_service::stop_test_replica(&f.state.db).await;
             f.state
                 .db
                 .collection::<Document>("security_replicas")

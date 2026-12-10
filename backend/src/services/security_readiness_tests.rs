@@ -1497,6 +1497,32 @@ async fn test_fixture_setup_batches_evidence_and_measures_main_and_round1_cost()
 }
 
 #[tokio::test]
+async fn fixture_heartbeat_preserves_capability_edits_and_recreates_a_missing_row() {
+    let db = crate::test_utils::connect_test_database("renew_readiness_fixture")
+        .await
+        .unwrap();
+    let replicas = db.collection::<SecurityReplica>(COLLECTION_NAME);
+    let old = Utc::now() - Duration::seconds(60);
+    let seed = row(&local("fixture", "generation", &["fixture"], false), old);
+    let filter = doc! {"_id": &seed.id};
+    let mut edited = seed.clone();
+    edited.capabilities = vec!["test-only".into()];
+    replicas.insert_one(&edited).await.unwrap();
+
+    renew_test_replica(&replicas, &seed).await;
+    let live = replicas.find_one(filter.clone()).await.unwrap().unwrap();
+    assert_eq!(live.capabilities, edited.capabilities);
+    assert!(live.observed_at > old);
+
+    replicas.delete_one(filter.clone()).await.unwrap();
+    renew_test_replica(&replicas, &seed).await;
+    let restored = replicas.find_one(filter).await.unwrap().unwrap();
+    assert_eq!(restored.capabilities, seed.capabilities);
+    assert!(restored.observed_at > old);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn stopped_fixture_heartbeat_cannot_restore_an_expired_observation() {
     let db = crate::test_utils::connect_test_database("stopped_readiness_fixture")
         .await
