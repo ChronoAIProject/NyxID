@@ -29,7 +29,7 @@ export type VoiceMediaEvent =
   | { type: "pcm"; bytes: ArrayBuffer }
   /** Mic and playback loudness, 0..1, about 20 Hz while either changes. */
   | { type: "level"; input: number; output: number }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; providerDisconnected?: boolean };
 
 /** Ephemeral device media only; this adapter never receives account credentials. */
 export interface VoiceMediaAdapter {
@@ -160,6 +160,7 @@ export class AssistantVoiceClient {
   private started = false;
   private ready = false;
   private readyNotified = false;
+  private mediaDisconnected = false;
   private held = false;
   private inputEnabled = false;
   private speakerMuted = false;
@@ -511,7 +512,8 @@ export class AssistantVoiceClient {
       this.onMessage(data);
     };
     const disconnected = () => {
-      if (this.closed || this.socket !== socket) return;
+      if (this.closed || this.socket !== socket || this.mediaDisconnected)
+        return;
       this.fail(
         () => (translateApp("Voice connection lost. Start a new call to reconnect.")),
       );
@@ -543,13 +545,15 @@ export class AssistantVoiceClient {
       );
     } else if (event.type === "error") {
       // Media exception strings may include device/provider details. Keep UI bounded.
-      this.fail(
-        () => (event.message === translateApp(simulatorMicrophoneMessage)
+      const message = () =>
+        event.message === translateApp(simulatorMicrophoneMessage)
           ? translateApp(simulatorMicrophoneMessage)
           : translateApp(
               "Voice media stopped. Check microphone permission and start a new call.",
-            )),
-      );
+            );
+      if (event.providerDisconnected && this.readyNotified)
+        void this.observeProviderDisconnect(message);
+      else this.fail(message);
     } else if (
       event.type === "pcm" &&
       this.protocol === "xai_realtime" &&
@@ -681,6 +685,7 @@ export class AssistantVoiceClient {
 
   private inputBlocked(session: VoiceSession | undefined) {
     return (
+      this.mediaDisconnected ||
       !session ||
       session.state !== "active" ||
       session.end_requested ||
@@ -757,7 +762,8 @@ export class AssistantVoiceClient {
   }
 
   private sendHeartbeat() {
-    if (!this.ready || !this.session || this.closed) return;
+    if (!this.ready || !this.session || this.closed || this.mediaDisconnected)
+      return;
     const playback = this.options.media.playback();
     if (
       !Number.isSafeInteger(playback.playback_ms) ||
@@ -955,6 +961,50 @@ export class AssistantVoiceClient {
     return this.endCall(true);
   }
 
+  private async observeProviderDisconnect(message: () => string) {
+    if (this.mediaDisconnected || !this.session) return;
+    this.mediaDisconnected = true;
+    this.releaseHeldInput();
+    this.applyInput(false);
+    const session = this.session;
+    const isUserEnd = (value: VoiceSession) =>
+      value.end_requested &&
+      value.end_reason === "user_ended" &&
+      (value.state === "closing" || value.state === "closed");
+    try {
+      const status = this.options.api.status;
+      const next =
+        isUserEnd(session) || !status
+          ? session
+          : voiceSessionSchema.parse(
+              await this.startupOperation(
+                (signal) =>
+                  status(this.options.conversationId, session.id, signal),
+                2_000,
+              ),
+            );
+      if (this.closed) return;
+      const current = this.session;
+      if (
+        next.id === current.id &&
+        next.generation === current.generation &&
+        next.control_revision >= current.control_revision
+      ) {
+        this.session = next;
+      }
+    } catch {
+      // A newer control snapshot can still verify End while the GET fails.
+    }
+    if (this.closed) return;
+    if (isUserEnd(this.session)) {
+      // Preserve a newer control snapshot when the status GET is stale or fails.
+      this.closed = true;
+      this.endPromise = this.endRemote(this.session, true, false);
+      return;
+    }
+    this.fail(message);
+  }
+
   private endCall(graceful: boolean): Promise<void> {
     if (this.endPromise) return this.endPromise;
     if (this.closed) return Promise.resolve();
@@ -1000,7 +1050,11 @@ export class AssistantVoiceClient {
     return this.endPromise;
   }
 
-  private async endRemote(session: VoiceSession, drain = false) {
+  private async endRemote(
+    session: VoiceSession,
+    drain = false,
+    requestEnd = true,
+  ) {
     if (this.endingSessions.has(session.id)) return;
     this.endingSessions.add(session.id);
     this.outstandingEnd = session;
@@ -1081,7 +1135,7 @@ export class AssistantVoiceClient {
       controller.abort();
       complete();
     }, 7_000);
-    void (async () => {
+    const sendEnd = async () => {
       try {
         const next = voiceSessionSchema.parse(
           await this.options.api.control(
@@ -1103,7 +1157,9 @@ export class AssistantVoiceClient {
       } finally {
         if (!drain) complete();
       }
-    })();
+    };
+    if (requestEnd) void sendEnd();
+    else accept(session);
     await finished;
     accepting = false;
     this.onDrainSnapshot = undefined;
