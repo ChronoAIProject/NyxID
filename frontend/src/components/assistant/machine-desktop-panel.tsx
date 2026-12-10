@@ -159,6 +159,7 @@ const STATUS_DOT: Record<DesktopStatus, string> = {
 const MAX_RETRIES = 4;
 const LIVENESS_MS = 30_000;
 const FIRST_FRAME_MS = 12_000;
+const CURSOR_MOVE_INTERVAL_MS = 40;
 const CONTROLLERS = ["agent", "owner", "requested", "taking", "returning"];
 const DESKTOP_REFUSALS = [8000, 12400, 12401, 12408, 12409, 12413, 12415, 12416, 12419, 12420, 12421];
 const UNAVAILABLE_COPY = "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
@@ -245,12 +246,20 @@ export function MachineDesktopPanel({
   const session = useRef("");
   const sequence = useRef(0n);
   const fieldTracker = useRef(new OwnerFieldTracker());
-  const lastMove = useRef(0);
   const granted = useRef(false);
   const controlIntent = useRef(false);
+  const returningControl = useRef(false);
   const send = useRef<(value: string | ArrayBuffer) => boolean>(() => false);
   const pressedKeys = useRef(new Set<string>());
   const composing = useRef(false);
+  const lastMove = useRef(-Infinity);
+  const pendingMove = useRef<{ x: number; y: number } | null>(null);
+  const moveTimer = useRef<number | null>(null);
+  const cancelPendingMove = useCallback(() => {
+    if (moveTimer.current !== null) window.clearTimeout(moveTimer.current);
+    moveTimer.current = null;
+    pendingMove.current = null;
+  }, []);
   const pointer = useRef<(DesktopPointerStart & { readonly id: number }) | null>(null);
   const [display, setDisplay] = useState<"secure" | "dev">(initialDisplay);
   const [contextId, setContextId] = useState<string | undefined>(
@@ -266,9 +275,32 @@ export function MachineDesktopPanel({
   const [interruption, setInterruption] = useState<string>();
   const [waitingNetwork, setWaitingNetwork] = useState(false);
   const [controls, setControls] = useState(false);
+  const [handBack, setHandBack] = useState<"idle" | "pending" | "failed">("idle");
+  const updateControls = useCallback((allowed: boolean) => {
+    if (!allowed || !granted.current) {
+      cancelPendingMove();
+      fieldTracker.current.reset();
+    }
+    granted.current = allowed;
+    if (!allowed) {
+      controlIntent.current = false;
+      returningControl.current = false;
+      setHandBack("idle");
+      setInputNotice(undefined);
+      if (pointer.current && canvas.current?.hasPointerCapture?.(pointer.current.id)) {
+        canvas.current.releasePointerCapture(pointer.current.id);
+      }
+      pointer.current = null;
+      pressedKeys.current.clear();
+      composing.current = false;
+    }
+    setControls(allowed);
+  }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
-  const [error, setError] = useState<string>();
+  const [connectionError, setConnectionError] = useState<string>();
+  const [controlError, setControlError] = useState<string>();
+  const error = connectionError ?? controlError;
   const [inputNotice, setInputNotice] = useState<InputNotice>();
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
@@ -312,32 +344,29 @@ export function MachineDesktopPanel({
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
   const control = useCallback((type: string, note?: string) => {
-    if (!session.current) return;
+    if (!session.current || socket.current?.readyState !== WebSocket.OPEN) return;
     if (type === "take_control") {
-      if (!drawn || controlIntent.current) return;
+      if (!drawn || controlIntent.current || returningControl.current) return;
       controlIntent.current = true;
     }
     if (type === "hand_back") {
-      controlIntent.current = false;
-      granted.current = false;
-      fieldTracker.current.reset();
-      setInputNotice(undefined);
-      pointer.current = null;
-      pressedKeys.current.clear();
-      composing.current = false;
-      setControls(false);
+      updateControls(false);
+      returningControl.current = true;
+      setHandBack("pending");
+      setController("returning");
     }
     send.current(JSON.stringify({ type, note }));
-  }, [drawn]);
+  }, [drawn, updateControls]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
-    setControls(false);
+    updateControls(false);
     setDrawn(false);
     setRecovery(0);
     setInterruption(undefined);
     setWaitingNetwork(false);
-    setError(undefined);
+    setConnectionError(undefined);
+    setControlError(undefined);
     setInputNotice(undefined);
     setStalled(false);
     let retryTimer: number | undefined;
@@ -352,11 +381,12 @@ export function MachineDesktopPanel({
         finished = true;
         setRecovery(0);
         setWaitingNetwork(false);
-        setError(label);
+        setConnectionError(label);
         return;
       }
       setInterruption(label);
-      setError(undefined);
+      setConnectionError(undefined);
+      setControlError(undefined);
       if (offline) {
         setWaitingNetwork(true);
         return;
@@ -374,6 +404,7 @@ export function MachineDesktopPanel({
       );
       session.current = "";
       sequence.current = 0n;
+      lastMove.current = -Infinity;
       fieldTracker.current.reset();
       pointer.current = null;
       ws.binaryType = "arraybuffer";
@@ -383,18 +414,6 @@ export function MachineDesktopPanel({
       let firstFrameTimer: number | undefined;
       let errorTimer: number | undefined;
       let drawnAt: number | undefined;
-      const dropControl = () => {
-        granted.current = false;
-        fieldTracker.current.reset();
-        setInputNotice(undefined);
-        if (pointer.current && target?.hasPointerCapture?.(pointer.current.id)) {
-          target.releasePointerCapture(pointer.current.id);
-        }
-        pointer.current = null;
-        pressedKeys.current.clear();
-        composing.current = false;
-        setControls(false);
-      };
       const disconnect = (label: string, terminal = false) => {
         if (disposed) return;
         cleanupSocket?.();
@@ -451,7 +470,7 @@ export function MachineDesktopPanel({
           window.clearTimeout(firstFrameTimer);
           setDrawn(true);
           setRecovery(0);
-          setError(undefined);
+          setConnectionError(undefined);
         }
         if (activity?.cursor) {
           const x = activity.cursor.x * target.width,
@@ -560,8 +579,10 @@ export function MachineDesktopPanel({
               window.clearTimeout(errorTimer);
               watchStatus();
               setConnected(true);
+              updateControls(false);
               setStalled(false);
-              setError(undefined);
+              setConnectionError(undefined);
+              setControlError(undefined);
               setInputNotice(undefined);
               setInterruption(undefined);
               firstFrameTimer = window.setTimeout(() => {
@@ -586,19 +607,20 @@ export function MachineDesktopPanel({
                 setAction("");
                 schedulePaint();
               }
-              const allowed = controlIntent.current && drawnAt !== undefined &&
+              const allowed = controlIntent.current && !returningControl.current &&
+                drawnAt !== undefined &&
                 message.controls && message.controller === "owner";
-              if (allowed) {
-                if (!granted.current) {
-                  granted.current = true;
-                  fieldTracker.current.reset();
-                }
-                setControls(true);
-              } else if (granted.current) {
-                controlIntent.current = false;
-                dropControl();
+              if (allowed || (message.controller === "agent" && !message.controls)) {
+                setControlError(undefined);
               }
-              setController(message.controller);
+              if (allowed) updateControls(true);
+              else if (granted.current || (returningControl.current && !message.controls)) {
+                updateControls(false);
+              }
+              setController(
+                // Owner heartbeats and control replies have the same wire shape.
+                returningControl.current ? "returning" : message.controller,
+              );
             }
             if (message.type === "error") {
               if (message.code === "node_offline") {
@@ -613,13 +635,15 @@ export function MachineDesktopPanel({
                 [401, 403].includes(Number(message.statusCode))
               ) disconnect(label, true);
               else {
-                controlIntent.current = false;
-                dropControl();
-                setError(label);
+                const awaitingHandBack = returningControl.current;
+                updateControls(false);
+                returningControl.current = awaitingHandBack;
+                if (awaitingHandBack) setHandBack("failed");
+                setControlError(label);
               }
             }
           } catch {
-            setError("The desktop connection returned an invalid message.");
+            setConnectionError("The desktop connection returned an invalid message.");
           }
         }
       };
@@ -632,7 +656,7 @@ export function MachineDesktopPanel({
       };
       ws.onerror = () => {
         if (disposed) return;
-        if (!established) setError(UNAVAILABLE_COPY);
+        if (!established) setConnectionError(UNAVAILABLE_COPY);
         // Browsers dispatch a close after an error, which supplies the policy code.
         window.clearTimeout(errorTimer);
         errorTimer = window.setTimeout(() => disconnect(established ? INTERRUPTED_COPY : UNAVAILABLE_COPY), 1000);
@@ -644,8 +668,7 @@ export function MachineDesktopPanel({
         window.clearTimeout(liveTimer);
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
-        dropControl();
-        controlIntent.current = false;
+        updateControls(false);
         session.current = "";
         send.current = () => false;
         if (paintRequest !== null) cancelAnimationFrame(paintRequest);
@@ -683,17 +706,19 @@ export function MachineDesktopPanel({
       window.removeEventListener("online", resume);
       window.clearTimeout(retryTimer);
       cleanupSocket?.();
+      cancelPendingMove();
     };
-  }, [nodeId, conversationId, attempt, display, contextId]);
+  }, [nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
+      const ws = socket.current;
       if (
         !granted.current ||
-        socket.current?.readyState !== WebSocket.OPEN ||
-        socket.current.bufferedAmount > 65536
+        ws?.readyState !== WebSocket.OPEN ||
+        ws.bufferedAmount > 65536 ||
+        !session.current
       )
         return false;
-      if (!session.current) return false;
       let frame: ArrayBuffer;
       try {
         frame = desktopInput(session.current, sequence.current + 1n, tool, args);
@@ -772,6 +797,20 @@ export function MachineDesktopPanel({
     },
     [],
   );
+  const flushCursorMove = useCallback(function flushCursorMove() {
+    moveTimer.current = null;
+    const position = pendingMove.current;
+    if (!position) return;
+
+    const remaining = lastMove.current + CURSOR_MOVE_INTERVAL_MS - performance.now();
+    if (remaining > 0) {
+      moveTimer.current = window.setTimeout(flushCursorMove, Math.ceil(remaining));
+      return;
+    }
+
+    pendingMove.current = null;
+    if (input("move_cursor", position)) lastMove.current = performance.now();
+  }, [input]);
   const point = (event: { clientX: number; clientY: number }) => {
     const target = canvas.current;
     return target
@@ -956,20 +995,16 @@ export function MachineDesktopPanel({
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
-            if (event.pointerType === "touch") return;
+            if (event.pointerType === "touch" || !granted.current || pointer.current) return;
             const position = point(event);
-            if (
-              position &&
-              !pointer.current &&
-              performance.now() - lastMove.current > 40
-            ) {
-              lastMove.current = performance.now();
-              input("move_cursor", position);
-            }
+            if (!position) return;
+            pendingMove.current = position;
+            if (moveTimer.current === null) flushCursorMove();
           }}
           onPointerDown={(event) => {
             const position = point(event);
             if (!granted.current || !position || event.isPrimary === false || pointer.current) return;
+            cancelPendingMove();
             event.preventDefault();
             event.currentTarget.focus();
             try {
@@ -1123,6 +1158,7 @@ export function MachineDesktopPanel({
         drawn={drawn}
         controls={controls}
         controller={controller}
+        handBack={handBack}
         control={control}
       />
       {controls ? (
@@ -1136,20 +1172,22 @@ function DesktopControls({
   drawn,
   controls,
   controller,
+  handBack,
   control,
 }: {
   readonly connected: boolean;
   readonly drawn: boolean;
   readonly controls: boolean;
   readonly controller: string;
+  readonly handBack: "idle" | "pending" | "failed";
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
   const form = useAppForm({ defaultValues: { note: "" } });
   const { reset } = form;
   useEffect(() => {
-    if (!controls) reset();
-  }, [controls, reset]);
+    if (!controls && handBack === "idle") reset();
+  }, [controls, handBack, reset]);
   return (
     <div className="flex min-w-0 items-center justify-end gap-2">
       {!controls ? (
@@ -1157,15 +1195,15 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!drawn || controller === "taking"}
+          disabled={!drawn || controller === "taking" || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
-      ) : (
+      ) : null}
+      {controls || handBack === "failed" ? (
         <form
           className="flex min-w-0 flex-1 gap-2"
           onSubmit={form.handleSubmit(({ note }) => {
             control("hand_back", note);
-            form.reset();
           })}
         >
           <Input
@@ -1177,7 +1215,7 @@ function DesktopControls({
           />
           <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
         </form>
-      )}
+      ) : null}
       <Button
         size="sm"
         className="shrink-0"

@@ -1121,3 +1121,254 @@ it("warns without sending partial chunks when the WebSocket buffer is full", asy
   expect(socket.send).not.toHaveBeenCalled();
   expect(screen.getByRole("alert")).toHaveTextContent(/busy/i);
 });
+
+async function grantDesktopControl(socket: Socket, canvas: HTMLElement) {
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await drawFullFrame(socket, setupPresentation(canvas));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  socket.send.mockClear();
+}
+
+async function setupCursorInput(grant = true) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const view = render(<MachineDesktopPanel nodeId="node" />);
+  const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1280, 800));
+  canvas.setPointerCapture = vi.fn();
+  canvas.releasePointerCapture = vi.fn();
+  const socket = Socket.instances[0]!;
+  const move = (clientX: number, clientY = clientX) => fireEvent.pointerMove(canvas, { clientX, clientY });
+  move(5);
+  expect(socket.send).not.toHaveBeenCalled();
+  if (grant) await grantDesktopControl(socket, canvas);
+  else {
+    act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+    await drawFullFrame(socket, setupPresentation(canvas));
+  }
+  return { view, canvas, socket, move };
+}
+
+function sentDesktopInputs(socket: Socket) {
+  return socket.send.mock.calls.flatMap(([frame]) =>
+    frame instanceof ArrayBuffer
+      ? [JSON.parse(new TextDecoder().decode(new Uint8Array(frame).slice(30))) as unknown]
+      : [],
+  );
+}
+
+it("sends A immediately and only the final valid move C at the end of the window", async () => {
+  const { socket, move } = await setupCursorInput();
+  move(10, 15);
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 15 } },
+  ]);
+  act(() => vi.advanceTimersByTime(10));
+  move(20, 25);
+  act(() => vi.advanceTimersByTime(10));
+  move(30, 35);
+  move(-1, 35);
+  act(() => vi.advanceTimersByTime(19));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  act(() => vi.advanceTimersByTime(1));
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 15 } },
+    { tool: "move_cursor", arguments: { x: 30, y: 35 } },
+  ]);
+  act(() => vi.advanceTimersByTime(80));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+});
+
+it("spaces continuously queued moves by at least 40 ms", async () => {
+  const { socket, move } = await setupCursorInput();
+  const sentAt: number[] = [];
+  socket.send.mockImplementation(() => { sentAt.push(performance.now()); });
+  for (let x = 10; x <= 130; x += 10) {
+    move(x);
+    act(() => vi.advanceTimersByTime(10));
+  }
+  act(() => vi.advanceTimersByTime(30));
+  expect(sentAt).toEqual([0, 40, 80, 120, 160]);
+  expect(sentDesktopInputs(socket).at(-1)).toEqual({ tool: "move_cursor", arguments: { x: 130, y: 130 } });
+});
+
+it.each([
+  { tool: "click", clientX: 52, clientY: 61, args: { button: "left", count: 1, x: 52, y: 61 } },
+  {
+    tool: "drag", clientX: 90, clientY: 110,
+    args: { button: "left", from_x: 50, from_y: 60, to_x: 90, to_y: 110 },
+  },
+].flatMap((action) => ["mouse", "touch"].flatMap((pointerType) =>
+  [10, 40].map((releaseAt) => ({ ...action, pointerType, releaseAt })),
+)))("cancels queued movement across a $pointerType $tool released at $releaseAt ms", async ({ tool, clientX, clientY, args, pointerType, releaseAt }) => {
+  const { canvas, socket, move } = await setupCursorInput();
+  move(10);
+  move(20);
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType, isPrimary: true, clientX: 50, clientY: 60, button: 0 });
+  move(70);
+  act(() => vi.advanceTimersByTime(releaseAt));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType, isPrimary: true, clientX, clientY });
+  const expected = [
+    { tool: "move_cursor", arguments: { x: 10, y: 10 } },
+    { tool, arguments: tool === "drag" ? { ...args, duration_ms: releaseAt } : args },
+  ];
+  expect(sentDesktopInputs(socket)).toEqual(expected);
+  // No queued hover may follow release while the node executes its paced drag.
+  act(() => vi.advanceTimersByTime(600));
+  expect(sentDesktopInputs(socket)).toEqual(expected);
+});
+
+it.each(["hand back", "lose control", "close", "reconnect", "switch", "unmount"])(
+  "discards a pending move on %s",
+  async (action) => {
+    const { view, canvas, socket, move } = await setupCursorInput();
+    move(10);
+    move(20);
+    switch (action) {
+      case "hand back":
+        await act(async () => fireEvent.submit(screen.getByRole("button", { name: "Hand back" }).closest("form")!));
+        expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "hand_back", note: "" });
+        break;
+      case "lose control":
+        // A grant before the timer expires must not revive the old move.
+        act(() => {
+          socket.message({ type: "state", controller: "agent", controls: false });
+          socket.message({ type: "state", controller: "owner", controls: true });
+        });
+        break;
+      case "close":
+        act(() => socket.onclose?.({ code: 1008, reason: "Desktop closed" }));
+        expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+        break;
+      case "reconnect":
+        act(() => socket.onclose?.({ code: 1006 }));
+        expect(screen.getByText("Reconnecting to the desktop… (1/4)")).toBeVisible();
+        break;
+      case "switch":
+        view.rerender(<MachineDesktopPanel nodeId="other-node" />);
+        expect(socket.close).toHaveBeenCalledOnce();
+        await grantDesktopControl(Socket.instances[1]!, canvas);
+        break;
+      case "unmount":
+        view.unmount();
+        expect(socket.close).toHaveBeenCalledOnce();
+        break;
+    }
+    act(() => vi.advanceTimersByTime(40));
+    expect(sentDesktopInputs(socket)).toEqual([{ tool: "move_cursor", arguments: { x: 10, y: 10 } }]);
+    if (action === "switch") {
+      const replacement = Socket.instances[1]!;
+      expect(replacement.send).not.toHaveBeenCalled();
+      move(30);
+      expect(sentDesktopInputs(replacement)).toEqual([{ tool: "move_cursor", arguments: { x: 30, y: 30 } }]);
+    }
+  },
+);
+
+it.each(["closed", "backlogged"])("checks a %s socket when the queued move is due", async (condition) => {
+  const { socket, move } = await setupCursorInput();
+  move(10);
+  move(20);
+  if (condition === "closed") socket.readyState = 3;
+  else socket.bufferedAmount = 65537;
+  act(() => vi.advanceTimersByTime(40));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  socket.readyState = Socket.OPEN;
+  socket.bufferedAmount = 0;
+  move(30);
+  expect(sentDesktopInputs(socket).at(-1)).toEqual({ tool: "move_cursor", arguments: { x: 30, y: 30 } });
+  expect(socket.send).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("rejects moves after Hand back while its reply is pending (owner heartbeat: %s)", async (heartbeat) => {
+  const { socket, move } = await setupCursorInput();
+  act(() => vi.advanceTimersByTime(50));
+  move(10);
+  act(() => vi.advanceTimersByTime(10));
+  move(20);
+  await act(async () => fireEvent.submit(screen.getByRole("button", { name: "Hand back" }).closest("form")!));
+  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({ type: "hand_back", note: "" });
+  move(30);
+  if (heartbeat) {
+    // A status sent before the relay reads Hand back can still say owner.
+    act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+    move(40);
+  }
+  act(() => vi.advanceTimersByTime(30));
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 10 } },
+  ]);
+});
+
+it("sends only one pending Take control and keeps same-grant heartbeat movement", async () => {
+  const { socket, move } = await setupCursorInput(false);
+  const take = screen.getByRole("button", { name: "Take control" });
+  fireEvent.click(take);
+  fireEvent.click(take);
+  expect(socket.send.mock.calls).toEqual([[JSON.stringify({ type: "take_control" })]]);
+  // A heartbeat already in flight does not finish the pending request.
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  fireEvent.click(take);
+  move(5);
+  expect(socket.send).toHaveBeenCalledOnce();
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  act(() => vi.advanceTimersByTime(50));
+  move(10);
+  act(() => vi.advanceTimersByTime(10));
+  move(20);
+  // With one takeover request, another true state is status for that grant.
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  act(() => vi.advanceTimersByTime(30));
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 10 } },
+    { tool: "move_cursor", arguments: { x: 20, y: 20 } },
+  ]);
+});
+
+it.each([false, true])("waits for Hand back before a fresh takeover and never replays the old grant's move (error: %s)", async (error) => {
+  const { socket, move } = await setupCursorInput();
+  move(10);
+  move(20);
+  await act(async () => fireEvent.submit(screen.getByRole("button", { name: "Hand back" }).closest("form")!));
+  const take = screen.getByRole("button", { name: "Take control" });
+  expect(take).toBeDisabled();
+  if (error) act(() => socket.message({ type: "error", message: "The control change could not finish." }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  expect(take).toBeDisabled();
+  fireEvent.click(take);
+  move(30);
+  expect(socket.send.mock.calls.filter(([frame]) => typeof frame === "string")).toHaveLength(1);
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  expect(take).toBeEnabled();
+  fireEvent.click(take);
+  move(40);
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  act(() => vi.advanceTimersByTime(40));
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 10, y: 10 } },
+  ]);
+  move(50);
+  move(60);
+  act(() => vi.advanceTimersByTime(40));
+  expect(sentDesktopInputs(socket).slice(1)).toEqual([
+    { tool: "move_cursor", arguments: { x: 50, y: 50 } },
+    { tool: "move_cursor", arguments: { x: 60, y: 60 } },
+  ]);
+});
+
+it("requires a fresh Take control after a refused request", async () => {
+  const { socket, move } = await setupCursorInput(false);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() => socket.message({ type: "error", message: "The control change could not finish." }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  move(10);
+  expect(sentDesktopInputs(socket)).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  expect(socket.send.mock.calls).toHaveLength(2);
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  move(20);
+  expect(sentDesktopInputs(socket)).toEqual([
+    { tool: "move_cursor", arguments: { x: 20, y: 20 } },
+  ]);
+});

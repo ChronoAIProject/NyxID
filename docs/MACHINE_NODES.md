@@ -695,9 +695,32 @@ logging to a website and then hand back the control to nyxbot".
 - **Controls:**
   - **Take control** switches the controller to the owner. The owner's mouse,
     keyboard (including typing and shortcuts), scroll and clipboard paste in the
-    panel drive the machine.
+    panel drive the machine after a takeover request and an owner-control
+    state. The button suppresses repeat clicks while its local takeover intent
+    is pending. The viewer clears queued movement when it locally accepts a
+    new grant; subsequent owner-control states preserve its queued movement.
+    State and error messages carry no request correlation or grant identity:
+    an error clears local takeover intent even when it belongs to another
+    command, and an owner-control state does not identify which takeover it
+    answers.
+  - The web viewer sends the first eligible cursor move immediately and sends
+    at most one move every 40 ms. It keeps the latest valid position during each
+    interval and sends it when the interval ends, subject to the current control
+    and socket checks. A pointer press, hand-back, loss of control, connection
+    change or closure, or viewer unmount cancels the pending move.
   - **Hand back** returns control to the agent, with an optional note (e.g.
-    "logged in").
+    "logged in"). Submitting it immediately withdraws local input permission;
+    delayed owner-status updates alone cannot restore it. An error during the
+    local hand-back wait reopens the form with the note preserved, so the owner
+    can edit and retry without reconnecting; input stays revoked. A state with
+    controls disabled clears the local wait. A server `returning` state leaves
+    **Take control** available after that wait clears, so an incomplete
+    hand-back can be recovered after its lease expires.
+    Input resumes only after an explicit takeover request and an owner-control
+    state. An agent state with controls disabled or a newly accepted takeover
+    clears the control error notice and its overlay. Clearing that notice does
+    not grant input permission. Connection and frame failures keep their
+    **Reconnect** overlay.
   - **Stop** stops the agent's turn (existing Stop).
 
 **Agent asks for the owner (handoff)**
