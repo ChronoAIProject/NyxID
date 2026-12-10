@@ -4682,6 +4682,7 @@ pub(crate) async fn decide_and_apply_machine_context(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let operation = Box::pin(async {

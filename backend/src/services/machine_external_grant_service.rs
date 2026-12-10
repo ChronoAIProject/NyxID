@@ -722,6 +722,24 @@ fn grant_audit_intent(
     )
 }
 
+fn grant_invalidated_intent(
+    row: &GrantInvalidationSnapshot,
+    revision: i64,
+    reason: &str,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    use super::audit_service::required::{self, TextField};
+    required::intent(
+        None,
+        "machine_external_grant_invalidated",
+        Some(serde_json::json!({
+            "grant_id": required::text(TextField::Identifier, &row.id),
+            "owner_user_id": required::text(TextField::Identifier, &row.user_id),
+            "revision": revision,
+            "reason": required::text(TextField::Identifier, reason),
+        })),
+    )
+}
+
 pub async fn approve_api_key(
     db: &Database,
     user: &str,
@@ -743,16 +761,17 @@ pub async fn approve_api_key(
             key_selection(db,&key,selection,session).await?;
             super::api_key_mutation_service::approve_machine_grant_source_in_session(
                 db,user,key_id,expected_state_version,session).await?;
+            let mut intents = Vec::new();
             let existing = principal_filter(user,"api_key","binding.api_key_id",key_id);
             if let Some(existing) = db.collection::<MachineExternalGrant>(COLLECTION_NAME).find_one(existing).session(&mut *session).await? {
                 if existing.expires_at > Utc::now() { return Err(conflict()); }
-                invalidate(db,doc! {"_id":&existing.id,"status":"active","revision":existing.revision},"grant_expired",session).await?;
+                invalidate_collect(db,doc! {"_id":&existing.id,"status":"active","revision":existing.revision},"grant_expired",session,Some(&mut intents)).await?;
             }
             let epoch = owner_in_session(db,user,session).await?;
             let row = build_grant(user,ExternalGrantBinding::ApiKey {api_key_id:key_id.into(),api_key_state_version_at_approval:expected_state_version},selection,epoch,None);
             db.collection::<MachineExternalGrant>(COLLECTION_NAME).insert_one(&row).session(&mut *session).await?;
-            let intent = grant_audit_intent(user, &row, "machine_external_grant_changed")?;
-            super::security_effect_service::enqueue_in_session(db, session, &[intent]).await?;
+            intents.push(grant_audit_intent(user, &row, "machine_external_grant_changed")?);
+            super::security_effect_service::enqueue_in_session(db, session, &intents).await?;
             Ok(row)
         }.await)
     }).await.map_err(map_transaction_error)
@@ -793,7 +812,15 @@ pub async fn approve_oauth_in_session(
     }).projection(doc! {"_id":1}).session(&mut *session).await?.is_some() {
         return Err(conflict());
     }
-    invalidate_oauth_in_session(db, user, client, "consent_reapproved", session).await?;
+    let mut intents = Vec::new();
+    invalidate_collect(
+        db,
+        principal_filter(user, "oauth", "binding.oauth_client_id", client),
+        "consent_reapproved",
+        session,
+        Some(&mut intents),
+    )
+    .await?;
     let user_epoch = owner_in_session(db, user, session).await?;
     let row = build_grant(
         user,
@@ -808,8 +835,14 @@ pub async fn approve_oauth_in_session(
     );
     db.collection::<MachineExternalGrant>(COLLECTION_NAME)
         .insert_one(&row)
-        .session(session)
+        .session(&mut *session)
         .await?;
+    intents.push(grant_audit_intent(
+        user,
+        &row,
+        "machine_external_grant_changed",
+    )?);
+    super::security_effect_service::enqueue_in_session(db, session, &intents).await?;
     Ok(row)
 }
 
@@ -940,11 +973,12 @@ struct GrantInvalidationSnapshot {
     admission_fence: i64,
 }
 
-async fn invalidate(
+async fn invalidate_collect(
     db: &Database,
     mut filter: Document,
     reason: &str,
     session: &mut ClientSession,
+    mut intents: Option<&mut Vec<crate::models::security_effect_intent::SecurityEffectIntent>>,
 ) -> AppResult<u64> {
     filter.insert("status", "active");
     let mut cursor = db
@@ -981,8 +1015,23 @@ async fn invalidate(
             session,
         )
         .await?;
+        if let Some(out) = intents.as_deref_mut() {
+            out.push(grant_invalidated_intent(row, revision, reason)?);
+        }
     }
     Ok(rows.len() as u64)
+}
+
+async fn invalidate_and_audit(
+    db: &Database,
+    filter: Document,
+    reason: &str,
+    session: &mut ClientSession,
+) -> AppResult<u64> {
+    let mut intents = Vec::new();
+    let count = invalidate_collect(db, filter, reason, session, Some(&mut intents)).await?;
+    super::security_effect_service::enqueue_in_session(db, session, &intents).await?;
+    Ok(count)
 }
 pub async fn invalidate_api_key_in_session(
     db: &Database,
@@ -991,7 +1040,7 @@ pub async fn invalidate_api_key_in_session(
     reason: &str,
     session: &mut ClientSession,
 ) -> AppResult<u64> {
-    invalidate(
+    invalidate_and_audit(
         db,
         principal_filter(user, "api_key", "binding.api_key_id", key),
         reason,
@@ -1006,7 +1055,7 @@ pub async fn invalidate_oauth_in_session(
     reason: &str,
     session: &mut ClientSession,
 ) -> AppResult<u64> {
-    invalidate(
+    invalidate_and_audit(
         db,
         principal_filter(user, "oauth", "binding.oauth_client_id", client),
         reason,
@@ -1039,7 +1088,10 @@ async fn invalidate_bounded(
                 .to_string(),
         );
     }
-    invalidate(
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    invalidate_and_audit(
         db,
         doc! {"_id":{"$in":ids},"status":"active"},
         reason,
@@ -1122,7 +1174,7 @@ pub async fn sweep_invalid_sources(
     let after = after_grant_id.map(str::to_owned);
     let limit = limit.clamp(1, 1000);
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         transaction_result(async {
             let mut filter = doc! {"status":"active"};
             if let Some(after) = &after {
@@ -1133,18 +1185,20 @@ pub async fn sweep_invalid_sources(
                 .session(&mut *session).await?;
             let grants: Vec<MachineExternalGrant> = crate::db::read_documents(&mut cursor, session).await?;
             let mut _invalidated = 0;
+            let mut intents = Vec::new();
             for grant in &grants {
                 match validate_grant_source(&db, grant, session).await {
                     Ok(()) => {}
                     Err(AppError::MachinePermissionRevoked | AppError::MachineNotAllowed | AppError::MachineAuthorityStale) => {
                         let reason = if grant.expires_at <= Utc::now() {"grant_expired"} else {"source_invalid"};
-                        _invalidated += invalidate(&db,
+                        _invalidated += invalidate_collect(&db,
                             doc! {"_id":&grant.id,"user_id":&grant.user_id,"revision":grant.revision},
-                            reason, session).await?;
+                            reason, session, Some(&mut intents)).await?;
                     }
                     Err(error) => return Err(error),
                 }
             }
+            super::security_effect_service::enqueue_in_session(&db, session, &intents).await?;
             Ok(SourceSweepBatch {
                 #[cfg(test)] examined: grants.len() as u64,
                 #[cfg(test)] invalidated: _invalidated,
@@ -1272,7 +1326,7 @@ pub async fn revoke(
         let (db,user,id)=(&db,user.as_str(),id.as_str());transaction_result(async {
         owner_in_session(db,user,session).await?;
         let filter=doc! {"_id":id,"user_id":user,"status":"active","revision":expected_revision};
-        if invalidate(db,filter,"owner_revoked",session).await?!=1 {return Err(conflict());}
+        if invalidate_collect(db,filter,"owner_revoked",session,None).await?!=1 {return Err(conflict());}
         let row = db.collection::<MachineExternalGrant>(COLLECTION_NAME).find_one(doc! {"_id":id,"user_id":user}).session(&mut *session).await?.ok_or_else(conflict)?;
         let intent = grant_audit_intent(user, &row, "machine_external_grant_revoked")?;
         super::security_effect_service::enqueue_in_session(db, session, &[intent]).await?;

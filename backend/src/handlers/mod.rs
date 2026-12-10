@@ -236,6 +236,8 @@ pub mod catalog_icons;
 
 pub mod machine_external_grant;
 #[cfg(test)]
+mod machine_followups_audit_tests;
+#[cfg(test)]
 mod machine_platform_audit_tests;
 
 #[cfg(test)]

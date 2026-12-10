@@ -1062,7 +1062,18 @@ Measurements and reproduction commands are under
 - **Audit.** Every machine operation writes a metadata-only audit event
   (`machine_operation`) through the audit service: node ID, operation, tool,
   conversation, agent role, outcome, exit code, duration, byte counts and
-  whether a card was used.
+  whether a card was used. Authority and lifecycle mutations commit
+  metadata-only `security_effect_intents` in the same majority transaction as
+  the change: external Machine grant creation (API-key and OAuth consent) and
+  edits emit `machine_external_grant_changed` (`grant_id`, `revision`), owner
+  revocation emits `machine_external_grant_revoked`, and automatic invalidations
+  (API-key/OAuth/client/user invalidation, expired-grant replacement, and
+  source sweeps) emit `machine_external_grant_invalidated` with a system actor
+  (`user_id: None`) and `{grant_id, owner_user_id, revision, reason}`. Machine
+  update requests emit `machine_update_requested`, and owner update-policy
+  changes emit `machine_update_policy_changed` (`node_id`, `automatic`) only
+  when the current owner's stored `automatic` flag changes (pairing defaults,
+  no-op toggles, and previous-owner row archival emit no entry).
 - **Never logged or audited:** command text, arguments, environment values,
   file paths or contents, stdout/stderr, git URLs with credentials,
   credentials, screenshots or clipboard. The same applies to the node daemon's

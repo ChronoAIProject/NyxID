@@ -1329,16 +1329,8 @@ async fn rejected_intent_rolls_back_per_event_type() {
             result.is_err(),
             "{case:?} must fail when security_effect_intents rejects insert"
         );
-        for (coll, mut snapshot) in before {
-            let mut after = f.rows(coll).await;
-            if coll == UPDATES {
-                // `machine_update_service::begin` ensures the idle policy row
-                // exists before opening the admission transaction, refreshing
-                // `updated_at` without changing phase or attempt fields.
-                for doc in snapshot.iter_mut().chain(after.iter_mut()) {
-                    doc.remove("updated_at");
-                }
-            }
+        for (coll, snapshot) in before {
+            let after = f.rows(coll).await;
             assert_eq!(after, snapshot, "{case:?} must roll back collection {coll}");
         }
         assert!(f.rows(INTENTS).await.is_empty());
@@ -1521,6 +1513,7 @@ async fn producer_request_command_counts() {
             &f,
             &[
                 ("find", AGENTS),
+                ("update", NODES),
                 ("update", AGENTS),
                 ("insert", machine_model::OUTBOX),
                 (
@@ -1542,7 +1535,7 @@ async fn producer_request_command_counts() {
                 ("insert", INTENTS),
                 ("commitTransaction", ""),
             ],
-            37,
+            38,
         );
         f.drop().await;
     }
@@ -1577,6 +1570,7 @@ async fn producer_request_command_counts() {
             &f,
             &[
                 ("find", AGENTS),
+                ("update", NODES),
                 ("update", AGENTS),
                 ("insert", machine_model::OUTBOX),
                 (
@@ -1598,7 +1592,7 @@ async fn producer_request_command_counts() {
                 ("insert", INTENTS),
                 ("commitTransaction", ""),
             ],
-            41,
+            42,
         );
         f.drop().await;
     }
@@ -1641,6 +1635,7 @@ async fn producer_request_command_counts() {
                 ),
                 ("update", ACKS),
                 ("find", AGENTS),
+                ("update", NODES),
                 ("update", machine_model::CONTEXTS),
                 ("update", AGENTS),
                 ("insert", machine_model::OUTBOX),
@@ -1664,7 +1659,7 @@ async fn producer_request_command_counts() {
                 ("insert", INTENTS),
                 ("commitTransaction", ""),
             ],
-            40,
+            41,
         );
         assert_eq!(f.rows(INTENTS).await.len(), 2);
         f.drop().await;
@@ -2100,11 +2095,13 @@ async fn producer_request_command_counts() {
             "machine_update::start",
             &f,
             &[
+                ("update", NODES),
+                ("find", UPDATES),
                 ("findAndModify", UPDATES),
                 ("insert", INTENTS),
                 ("commitTransaction", ""),
             ],
-            11,
+            9,
         );
         f.drop().await;
     }
