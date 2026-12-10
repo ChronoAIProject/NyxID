@@ -156,6 +156,15 @@ const STATUS_DOT: Record<DesktopStatus, string> = {
   offline: "bg-destructive",
 };
 
+const MAX_RETRIES = 4;
+const LIVENESS_MS = 30_000;
+const FIRST_FRAME_MS = 12_000;
+const CONTROLLERS = ["agent", "owner", "requested", "taking", "returning"];
+const DESKTOP_REFUSALS = [8000, 12400, 12401, 12408, 12409, 12413, 12415, 12416, 12419, 12420, 12421];
+const UNAVAILABLE_COPY = "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+const INTERRUPTED_COPY = "Desktop connection interrupted.";
+const NODE_OFFLINE_COPY = "Remote machine is offline.";
+
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
   return (
@@ -235,9 +244,13 @@ export function MachineDesktopPanel({
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
   const sequence = useRef(0n);
-  const controlsRef = useRef(false);
   const fieldTracker = useRef(new OwnerFieldTracker());
   const lastMove = useRef(0);
+  const granted = useRef(false);
+  const controlIntent = useRef(false);
+  const send = useRef<(value: string | ArrayBuffer) => boolean>(() => false);
+  const pressedKeys = useRef(new Set<string>());
+  const composing = useRef(false);
   const pointer = useRef<(DesktopPointerStart & { readonly id: number }) | null>(null);
   const [display, setDisplay] = useState<"secure" | "dev">(initialDisplay);
   const [contextId, setContextId] = useState<string | undefined>(
@@ -248,6 +261,10 @@ export function MachineDesktopPanel({
   }, [initialContextId]);
   const [attempt, setAttempt] = useState(0);
   const [connected, setConnected] = useState(false);
+  const [drawn, setDrawn] = useState(false);
+  const [recovery, setRecovery] = useState(0);
+  const [interruption, setInterruption] = useState<string>();
+  const [waitingNetwork, setWaitingNetwork] = useState(false);
   const [controls, setControls] = useState(false);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
@@ -272,14 +289,14 @@ export function MachineDesktopPanel({
     );
     return () => clearTimeout(timer);
   }, [pane, turnActive, activityAt, controls, controller, collapse]);
-  const status: DesktopStatus = !connected
+  const status: DesktopStatus = !drawn
     ? error
       ? "offline"
       : "attention"
     : error || reason || controller === "requested" || controller === "owner"
       ? "attention"
       : "live";
-  const statusText = !connected
+  const statusText = !connected || !drawn
     ? error
       ? "Disconnected"
       : "Connecting…"
@@ -295,239 +312,396 @@ export function MachineDesktopPanel({
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
   const control = useCallback((type: string, note?: string) => {
-    if (socket.current?.readyState === WebSocket.OPEN)
-      socket.current.send(JSON.stringify({ type, note }));
-  }, []);
+    if (!session.current) return;
+    if (type === "take_control") {
+      if (!drawn || controlIntent.current) return;
+      controlIntent.current = true;
+    }
+    if (type === "hand_back") {
+      controlIntent.current = false;
+      granted.current = false;
+      fieldTracker.current.reset();
+      setInputNotice(undefined);
+      pointer.current = null;
+      pressedKeys.current.clear();
+      composing.current = false;
+      setControls(false);
+    }
+    send.current(JSON.stringify({ type, note }));
+  }, [drawn]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
+    setControls(false);
+    setDrawn(false);
+    setRecovery(0);
+    setInterruption(undefined);
+    setWaitingNetwork(false);
     setError(undefined);
     setInputNotice(undefined);
     setStalled(false);
-    const ws = new WebSocket(
-      desktopUrl(nodeId, conversationId, display, contextId),
-    );
-    session.current = "";
-    sequence.current = 0n;
-    controlsRef.current = false;
-    fieldTracker.current.reset();
-    pointer.current = null;
-    ws.binaryType = "arraybuffer";
-    socket.current = ws;
-    let disposed = false;
-    let lastFrame = 0n;
-    let queued = 0;
-    let chain = Promise.resolve();
-    let refreshAt = -Infinity;
-    const surface = document.createElement("canvas");
-    let hasFrame = false;
-    const refresh = () => {
-      if (
-        performance.now() - refreshAt > 1000 &&
-        ws.readyState === WebSocket.OPEN
-      ) {
-        refreshAt = performance.now();
-        ws.send(JSON.stringify({ type: "refresh_frame" }));
+    let retryTimer: number | undefined;
+    let cleanupSocket: (() => void) | undefined;
+    let established = false;
+    let retry = 0;
+    let offline = navigator.onLine === false;
+    let finished = false;
+    let lostConnection: ((label: string) => void) | undefined;
+    const retryConnection = (label: string, terminal = false) => {
+      if (terminal || (!established && !offline) || retry >= MAX_RETRIES) {
+        finished = true;
+        setRecovery(0);
+        setWaitingNetwork(false);
+        setError(label);
+        return;
       }
-    };
-    let activity: DesktopActivity | undefined;
-    let paintRequest: number | null = null;
-    const paint = () => {
-      paintRequest = null;
-      if (disposed || !target || !hasFrame) return;
-      if (target.width !== surface.width) target.width = surface.width;
-      if (target.height !== surface.height) target.height = surface.height;
-      const context = target.getContext("2d");
-      if (!context) return;
-      context.drawImage(surface, 0, 0);
-      if (activity?.cursor) {
-        const x = activity.cursor.x * target.width,
-          y = activity.cursor.y * target.height;
-        context.beginPath();
-        context.arc(x, y, 9, 0, Math.PI * 2);
-        context.fillStyle = "#895bffc0";
-        context.fill();
-        context.strokeStyle = "#ffffff";
-        context.lineWidth = 2;
-        context.stroke();
+      setInterruption(label);
+      setError(undefined);
+      if (offline) {
+        setWaitingNetwork(true);
+        return;
       }
+      const delay = 1000 * 2 ** retry * (0.75 + Math.random() * 0.5);
+      setRecovery(retry + 1);
+      retryTimer = window.setTimeout(() => {
+        retry++;
+        open();
+      }, delay);
     };
-    const schedulePaint = () => {
-      if (target && hasFrame && paintRequest === null) {
-        paintRequest = requestAnimationFrame(paint);
-      }
-    };
-    ws.onopen = () => {
-      if (!disposed) {
-        setConnected(false);
+    const open = () => {
+      const ws = new WebSocket(
+        desktopUrl(nodeId, conversationId, display, contextId),
+      );
+      session.current = "";
+      sequence.current = 0n;
+      fieldTracker.current.reset();
+      pointer.current = null;
+      ws.binaryType = "arraybuffer";
+      socket.current = ws;
+      let disposed = false;
+      let liveTimer: number | undefined;
+      let firstFrameTimer: number | undefined;
+      let errorTimer: number | undefined;
+      let drawnAt: number | undefined;
+      const dropControl = () => {
+        granted.current = false;
+        fieldTracker.current.reset();
+        setInputNotice(undefined);
+        if (pointer.current && target?.hasPointerCapture?.(pointer.current.id)) {
+          target.releasePointerCapture(pointer.current.id);
+        }
+        pointer.current = null;
+        pressedKeys.current.clear();
+        composing.current = false;
         setControls(false);
+      };
+      const disconnect = (label: string, terminal = false) => {
+        if (disposed) return;
+        cleanupSocket?.();
+        setConnected(false);
+        setDrawn(false);
+        setStalled(false);
         setAction("");
-      }
-    };
-    ws.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        const refusal = desktopInputError(event.data, session.current);
-        if (refusal) {
-          if (controlsRef.current) {
-            setInputNotice({
-              kind: "node_refused",
-              inputTool: refusal.inputTool,
-              reason: refusal.reason,
-              limitBytes: refusal.limitBytes,
-            });
-          }
-          return;
+        setController("agent");
+        retryConnection(label, terminal);
+      };
+      lostConnection = disconnect;
+      const watchStatus = () => {
+        window.clearTimeout(liveTimer);
+        liveTimer = window.setTimeout(() => disconnect(INTERRUPTED_COPY), LIVENESS_MS);
+      };
+      send.current = (value) => {
+        if (disposed || ws.readyState !== WebSocket.OPEN) return false;
+        try {
+          ws.send(value);
+          return true;
+        } catch {
+          disconnect(INTERRUPTED_COPY);
+          return false;
         }
-        const update = desktopActivity(event.data, session.current);
-        if (update) {
-          activity = update;
-          setAction(update.tool.replaceAll("_", " "));
-          setActivityAt(Date.now());
-          schedulePaint();
-          return;
+      };
+      watchStatus();
+      let lastFrame = 0n;
+      let queued = 0;
+      let chain = Promise.resolve();
+      let refreshAt = -Infinity;
+      const surface = document.createElement("canvas");
+      let hasFrame = false;
+      const refresh = () => {
+        if (
+          performance.now() - refreshAt > 1000 &&
+          ws.readyState === WebSocket.OPEN
+        ) {
+          refreshAt = performance.now();
+          send.current(JSON.stringify({ type: "refresh_frame" }));
         }
-        const frame = desktopFrame(event.data, session.current);
-        if (!frame || frame.sequence <= lastFrame) return;
-        if (queued >= 4) {
-          refresh();
-          return;
+      };
+      let activity: DesktopActivity | undefined;
+      let paintRequest: number | null = null;
+      const paint = () => {
+        paintRequest = null;
+        if (disposed || !target || !hasFrame) return;
+        if (target.width !== surface.width) target.width = surface.width;
+        if (target.height !== surface.height) target.height = surface.height;
+        const context = target.getContext("2d");
+        if (!context) return;
+        context.drawImage(surface, 0, 0);
+        if (drawnAt === undefined) {
+          drawnAt = performance.now();
+          window.clearTimeout(firstFrameTimer);
+          setDrawn(true);
+          setRecovery(0);
+          setError(undefined);
         }
-        queued++;
-        chain = chain
-          .then(async () => {
-            if (disposed) return;
-            if (
-              frame.rectangle &&
-              frame.rectangle.base !== 0n &&
-              frame.rectangle.base !== lastFrame
-            ) {
-              refresh();
-              return;
+        if (activity?.cursor) {
+          const x = activity.cursor.x * target.width,
+            y = activity.cursor.y * target.height;
+          context.beginPath();
+          context.arc(x, y, 9, 0, Math.PI * 2);
+          context.fillStyle = "#895bffc0";
+          context.fill();
+          context.strokeStyle = "#ffffff";
+          context.lineWidth = 2;
+          context.stroke();
+        }
+      };
+      const schedulePaint = () => {
+        if (target && hasFrame && paintRequest === null) {
+          paintRequest = requestAnimationFrame(paint);
+        }
+      };
+      ws.onmessage = (event) => {
+        if (disposed) return;
+        if (event.data instanceof ArrayBuffer) {
+          if (!session.current) return;
+          const refusal = desktopInputError(event.data, session.current);
+          if (refusal) {
+            if (granted.current) {
+              setInputNotice({
+                kind: "node_refused",
+                inputTool: refusal.inputTool,
+                reason: refusal.reason,
+                limitBytes: refusal.limitBytes,
+              });
             }
-            const next = await createImageBitmap(frame.image);
-            try {
-              if (disposed) return;
-              const rect = frame.rectangle;
+            return;
+          }
+          const update = desktopActivity(event.data, session.current);
+          if (update) {
+            activity = update;
+            setAction(update.tool.replaceAll("_", " "));
+            setActivityAt(Date.now());
+            schedulePaint();
+            return;
+          }
+          const frame = desktopFrame(event.data, session.current);
+          if (!frame || frame.sequence <= lastFrame) return;
+          if (queued >= 4) {
+            refresh();
+            return;
+          }
+          queued++;
+          chain = chain
+            .then(async () => {
+              if (disposed || frame.sequence <= lastFrame) return;
               if (
-                rect &&
-                (next.width !== rect.patchWidth ||
-                  next.height !== rect.patchHeight)
+                frame.rectangle &&
+                frame.rectangle.base !== 0n &&
+                frame.rectangle.base !== lastFrame
               ) {
                 refresh();
                 return;
               }
-              if (!rect || rect.base === 0n) {
-                surface.width = rect?.width ?? next.width;
-                surface.height = rect?.height ?? next.height;
+              const next = await createImageBitmap(frame.image);
+              try {
+                if (disposed) return;
+                const rect = frame.rectangle;
+                if (
+                  rect &&
+                  (next.width !== rect.patchWidth ||
+                    next.height !== rect.patchHeight)
+                ) {
+                  refresh();
+                  return;
+                }
+                if (!rect || rect.base === 0n) {
+                  surface.width = rect?.width ?? next.width;
+                  surface.height = rect?.height ?? next.height;
+                }
+                surface
+                  .getContext("2d")
+                  ?.drawImage(next, rect?.x ?? 0, rect?.y ?? 0);
+                hasFrame = true;
+                lastFrame = frame.sequence;
+                schedulePaint();
+              } finally {
+                next.close();
               }
-              surface
-                .getContext("2d")
-                ?.drawImage(next, rect?.x ?? 0, rect?.y ?? 0);
-              hasFrame = true;
-              lastFrame = frame.sequence;
-              schedulePaint();
-            } finally {
-              next.close();
-            }
-          })
-          .catch(() => {
-            if (!disposed) {
-              setError("The desktop frame could not be displayed.");
-              refresh();
-            }
-          })
-          .finally(() => {
-            queued--;
-          });
-      } else if (typeof event.data === "string") {
-        try {
-          const message = JSON.parse(event.data) as Record<string, unknown>;
-          if (
-            message.type === "connected" &&
-            typeof message.session_id === "string"
-          ) {
-            if (typeof message.name === "string") setMachineName(message.name);
-            session.current = message.session_id;
-            sequence.current = 0n;
-            controlsRef.current = false;
-            fieldTracker.current.reset();
-            setConnected(true);
-            setControls(false);
-            setError(undefined);
-            setInputNotice(undefined);
-          }
-          if (message.type === "state" || message.type === "connected") {
-            if (message.controller !== "agent") {
-              activity = undefined;
-              setAction("");
-              schedulePaint();
-            }
-            const nextControls = message.controls === true;
-            if (nextControls !== controlsRef.current) {
-              controlsRef.current = nextControls;
+            })
+            .catch(() => {
+              if (!disposed) refresh();
+            })
+            .finally(() => {
+              queued--;
+            });
+        } else if (typeof event.data === "string") {
+          try {
+            const message = JSON.parse(event.data) as Record<string, unknown>;
+            if (
+              message.type === "connected" &&
+              typeof message.session_id === "string" &&
+              !session.current
+            ) {
+              if (typeof message.name === "string") setMachineName(message.name);
+              session.current = message.session_id;
+              sequence.current = 0n;
               fieldTracker.current.reset();
-              if (!nextControls) setInputNotice(undefined);
+              established = true;
+              window.clearTimeout(errorTimer);
+              watchStatus();
+              setConnected(true);
+              setStalled(false);
+              setError(undefined);
+              setInputNotice(undefined);
+              setInterruption(undefined);
+              firstFrameTimer = window.setTimeout(() => {
+                if (disposed) return;
+                refresh();
+                if (!disposed) firstFrameTimer = window.setTimeout(
+                  () => disconnect("The desktop frame could not be displayed."),
+                  FIRST_FRAME_MS,
+                );
+              }, FIRST_FRAME_MS);
+              if (typeof message.controller === "string") setController(message.controller);
             }
-            setControls(nextControls);
-            setController(
-              typeof message.controller === "string"
-                ? message.controller
-                : "agent",
-            );
+            if (
+              session.current && message.type === "state" &&
+              typeof message.controls === "boolean" &&
+              typeof message.controller === "string" && CONTROLLERS.includes(message.controller)
+            ) {
+              watchStatus();
+              if (drawnAt !== undefined && performance.now() - drawnAt >= LIVENESS_MS) retry = 0;
+              if (message.controller !== "agent") {
+                activity = undefined;
+                setAction("");
+                schedulePaint();
+              }
+              const allowed = controlIntent.current && drawnAt !== undefined &&
+                message.controls && message.controller === "owner";
+              if (allowed) {
+                if (!granted.current) {
+                  granted.current = true;
+                  fieldTracker.current.reset();
+                }
+                setControls(true);
+              } else if (granted.current) {
+                controlIntent.current = false;
+                dropControl();
+              }
+              setController(message.controller);
+            }
+            if (message.type === "error") {
+              if (message.code === "node_offline") {
+                disconnect(NODE_OFFLINE_COPY);
+                return;
+              }
+              const label = typeof message.message === "string" && message.message.trim()
+                ? message.message.slice(0, 500) : "Desktop unavailable";
+              const code = message.error_code ?? message.errorCode;
+              if (
+                (typeof code === "number" && DESKTOP_REFUSALS.includes(code)) ||
+                [401, 403].includes(Number(message.statusCode))
+              ) disconnect(label, true);
+              else {
+                controlIntent.current = false;
+                dropControl();
+                setError(label);
+              }
+            }
+          } catch {
+            setError("The desktop connection returned an invalid message.");
           }
-          if (message.type === "error")
-            setError(
-              typeof message.message === "string"
-                ? message.message
-                : "Desktop unavailable",
-            );
-        } catch {
-          setError("The desktop connection returned an invalid message.");
         }
-      }
+      };
+      ws.onclose = (event) => {
+        const policy = [1002, 1003, 1008, 1010].includes(event.code);
+        const label = policy
+          ? event.reason?.trim().slice(0, 500) || "Desktop permission or runtime unavailable."
+          : event.code === 1013 && event.reason === "node_offline" ? NODE_OFFLINE_COPY : INTERRUPTED_COPY;
+        disconnect(label, policy);
+      };
+      ws.onerror = () => {
+        if (disposed) return;
+        if (!established) setError(UNAVAILABLE_COPY);
+        // Browsers dispatch a close after an error, which supplies the policy code.
+        window.clearTimeout(errorTimer);
+        errorTimer = window.setTimeout(() => disconnect(established ? INTERRUPTED_COPY : UNAVAILABLE_COPY), 1000);
+      };
+      cleanupSocket = () => {
+        disposed = true;
+        cleanupSocket = undefined;
+        lostConnection = undefined;
+        window.clearTimeout(liveTimer);
+        window.clearTimeout(firstFrameTimer);
+        window.clearTimeout(errorTimer);
+        dropControl();
+        controlIntent.current = false;
+        session.current = "";
+        send.current = () => false;
+        if (paintRequest !== null) cancelAnimationFrame(paintRequest);
+        surface.width = 0;
+        surface.height = 0;
+        socket.current = null;
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+        target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
+      };
     };
-    ws.onclose = () => {
-      if (!disposed) {
-        controlsRef.current = false;
-        fieldTracker.current.reset();
-        setConnected(false);
-        setControls(false);
-        setInputNotice(undefined);
-        setError("Desktop disconnected. Reconnect to continue.");
-      }
+    const pause = () => {
+      if (finished || offline) return;
+      offline = true;
+      window.clearTimeout(retryTimer);
+      if (lostConnection) lostConnection(INTERRUPTED_COPY);
+      else setWaitingNetwork(true);
     };
-    ws.onerror = () => {
-      if (!disposed)
-        setError(
-          "Desktop unavailable. Check that the machine is online and computer permissions are enabled.",
-        );
+    const resume = () => {
+      if (finished || !offline) return;
+      offline = false;
+      setWaitingNetwork(false);
+      if (established) retryConnection(INTERRUPTED_COPY);
+      else open();
     };
+    window.addEventListener("offline", pause);
+    window.addEventListener("online", resume);
+    if (offline) setWaitingNetwork(true);
+    else open();
     return () => {
-      disposed = true;
-      if (paintRequest !== null) cancelAnimationFrame(paintRequest);
-      surface.width = 0;
-      surface.height = 0;
-      socket.current = null;
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onclose = null;
-      ws.onerror = null;
-      ws.close();
-      target?.getContext("2d")?.clearRect(0, 0, target.width, target.height);
+      window.removeEventListener("offline", pause);
+      window.removeEventListener("online", resume);
+      window.clearTimeout(retryTimer);
+      cleanupSocket?.();
     };
   }, [nodeId, conversationId, attempt, display, contextId]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
       if (
-        !controls ||
+        !granted.current ||
         socket.current?.readyState !== WebSocket.OPEN ||
         socket.current.bufferedAmount > 65536
       )
         return false;
       if (!session.current) return false;
-      socket.current.send(
-        desktopInput(session.current, ++sequence.current, tool, args),
-      );
+      let frame: ArrayBuffer;
+      try {
+        frame = desktopInput(session.current, sequence.current + 1n, tool, args);
+      } catch {
+        return false;
+      }
+      if (!send.current(frame)) return false;
+      sequence.current++;
       const resetsField =
         tool === "click" ||
         tool === "drag" ||
@@ -545,11 +719,11 @@ export function MachineDesktopPanel({
       }
       return true;
     },
-    [controls],
+    [],
   );
   const sendText = useCallback(
     (text: string) => {
-      if (!controls) return;
+      if (!granted.current) return;
       const plan = planDesktopPaste(text, fieldTracker.current.bytes);
       if (plan.kind === "empty") return;
       if (plan.kind === "too_large") {
@@ -576,22 +750,27 @@ export function MachineDesktopPanel({
         return;
       }
       const baseSequence = sequence.current;
-      const frames = plan.chunks.map((chunk, index) =>
-        desktopInput(
-          session.current,
-          baseSequence + BigInt(index + 1),
-          "type_text",
-          { text: chunk },
-        ),
-      );
-      sequence.current = baseSequence + BigInt(frames.length);
+      let frames: ArrayBuffer[];
+      try {
+        frames = plan.chunks.map((chunk, index) =>
+          desktopInput(
+            session.current,
+            baseSequence + BigInt(index + 1),
+            "type_text",
+            { text: chunk },
+          ),
+        );
+      } catch {
+        return;
+      }
       for (let i = 0; i < frames.length; i++) {
-        ws.send(frames[i]!);
+        if (!send.current(frames[i]!)) return;
+        sequence.current = baseSequence + BigInt(i + 1);
         fieldTracker.current.record("type_text", { text: plan.chunks[i]! });
       }
       setInputNotice(undefined);
     },
-    [controls],
+    [],
   );
   const point = (event: { clientX: number; clientY: number }) => {
     const target = canvas.current;
@@ -684,7 +863,6 @@ export function MachineDesktopPanel({
                 display === value ? "bg-overlay-strong text-foreground" : "text-muted-foreground",
               )}
               onClick={() => {
-                setConnected(false);
                 setDisplay(value);
               }}
             >
@@ -713,7 +891,6 @@ export function MachineDesktopPanel({
           <Select
             value={contextId ?? "legacy"}
             onValueChange={(value) => {
-              setConnected(false);
               setContextId(value === "legacy" ? undefined : value);
             }}
             disabled={controls}
@@ -792,7 +969,7 @@ export function MachineDesktopPanel({
           }}
           onPointerDown={(event) => {
             const position = point(event);
-            if (!controls || !position || event.isPrimary === false || pointer.current) return;
+            if (!granted.current || !position || event.isPrimary === false || pointer.current) return;
             event.preventDefault();
             event.currentTarget.focus();
             try {
@@ -843,8 +1020,10 @@ export function MachineDesktopPanel({
           onContextMenu={(event) => {
             if (controls) event.preventDefault();
           }}
+          onCompositionStart={() => { composing.current = granted.current; }}
           onCompositionEnd={(event) => {
-            if (controls && event.data) sendText(event.data);
+            if (composing.current && event.data) sendText(event.data);
+            composing.current = false;
           }}
           onPaste={(event) => {
             if (controls) {
@@ -854,7 +1033,8 @@ export function MachineDesktopPanel({
           }}
           onKeyDown={(event) => {
             if (
-              !controls ||
+              !granted.current ||
+              (event.repeat && !pressedKeys.current.has(event.code || event.key)) ||
               event.nativeEvent.isComposing ||
               event.key === "Shift" ||
               event.key === "Control" ||
@@ -862,6 +1042,7 @@ export function MachineDesktopPanel({
               event.key === "Meta"
             )
               return;
+            pressedKeys.current.add(event.code || event.key);
             if (
               (event.metaKey || event.ctrlKey) &&
               event.key.toLowerCase() === "v"
@@ -885,25 +1066,33 @@ export function MachineDesktopPanel({
               input("hotkey", { keys: [...modifiers, desktopKey(event.key)] });
             else input("press_key", { key: desktopKey(event.key) });
           }}
+          onKeyUp={(event) => pressedKeys.current.delete(event.code || event.key)}
         />
         {/* What is wrong, or what is needed, shows on the screen itself. */}
-        {!connected || error ? (
+        {!drawn || error ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl bg-background/70 p-4 text-center backdrop-blur-[2px] dark:bg-black/60">
             {error ? (
               <>
                 <p role="alert" className="max-w-sm text-destructive">{translateUi(error)}</p>
               </>
             ) : (
-              <p className="flex items-center gap-2 text-muted-foreground">
-                <span className="h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />{translateUi("Connecting…")}</p>
+              <p aria-live="polite" className="flex items-center gap-2 text-muted-foreground">
+                <span className="h-1.5 w-1.5 rounded-full bg-warning motion-safe:animate-pulse" aria-hidden="true" />
+                {waitingNetwork ? translateUi("Waiting for network…")
+                  : connected ? translateUi("Waiting for the desktop image…")
+                    : recovery
+                      ? <span>{interruption && <span className="block">{translateUi(interruption)}</span>}
+                        {translateUi("Reconnecting to the desktop… ({{attempt}}/{{limit}})", { attempt: recovery, limit: MAX_RETRIES })}</span>
+                      : translateUi("Connecting…")}
+              </p>
             )}
-            {error || (!connected && stalled) ? (
+            {error || (!waitingNetwork && !recovery && !connected && stalled) ? (
               <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
             ) : null}
             {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
           </div>
         ) : null}
-        {connected && !error && (reason || controller === "requested") && !controls ? (
+        {drawn && !error && (reason || controller === "requested") && !controls ? (
           <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{reason ?? translateUi("Please take control.")}
           </p>
         ) : null}
@@ -931,6 +1120,7 @@ export function MachineDesktopPanel({
       ) : null}
       <DesktopControls
         connected={connected}
+        drawn={drawn}
         controls={controls}
         controller={controller}
         control={control}
@@ -943,17 +1133,23 @@ export function MachineDesktopPanel({
 }
 function DesktopControls({
   connected,
+  drawn,
   controls,
   controller,
   control,
 }: {
   readonly connected: boolean;
+  readonly drawn: boolean;
   readonly controls: boolean;
   readonly controller: string;
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
   const form = useAppForm({ defaultValues: { note: "" } });
+  const { reset } = form;
+  useEffect(() => {
+    if (!controls) reset();
+  }, [controls, reset]);
   return (
     <div className="flex min-w-0 items-center justify-end gap-2">
       {!controls ? (
@@ -961,7 +1157,7 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!connected || controller === "taking"}
+          disabled={!drawn || controller === "taking"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : (
