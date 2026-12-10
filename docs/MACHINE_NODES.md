@@ -750,6 +750,36 @@ logging to a website and then hand back the control to nyxbot".
     settle window (incidental `move_cursor` and `scroll` do not cancel it) so
     focus-changing shortcuts such as `Ctrl+L` complete Chromium's renderer IPC
     and omnibox focus transition before the first typed character arrives.
+  - Owner text input is bounded explicitly on both web and node: each
+    `type_text` frame carries at most 8,192 raw UTF-8 bytes and at most 16,384
+    UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
+    up to 16,384 UTF-8 bytes of `owner_text` per field (matching the redactor's
+    16,384-byte secret cap) before flushing to the session redactor on `click`,
+    `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. The web
+    viewer splits pastes up to the remaining field budget into ordered
+    code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
+    surrogate pair) and refuses pastes over the limit before sending any frame,
+    showing the paste size, limit, and guidance to paste in parts. The node
+    processes binary `Kind::Input` frames strictly in FIFO sequence order per
+    desktop on a bounded queue without blocking the node WebSocket reader, and
+    surfaces authorized owner input refusals back over `Kind::DesktopActivity`
+    as metadata-only `input_error` events (`tool: ""`, `event: "input_error"`,
+    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text)
+    so older web/mobile clients ignore them while current web viewers show a
+    non-blocking alert. On Linux, `type_text` types a chunk directly through
+    XTest when every character is producible by levels 0/1 of the active X11
+    keyboard map; if any character is unmapped (such as CJK, emoji, or accented
+    characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
+    dedicated X11 `CLIPBOARD` selection connection (`TARGETS`, `UTF8_STRING`,
+    `STRING`, `TEXT`), sends `Shift+Insert` with guaranteed `Shift` release,
+    waits up to 10 seconds while polling controller authority for a text target
+    request and a brief post-delivery quiescence window (100 ms idle, capped at
+    1 s) so follow-up target probes complete, then releases clipboard ownership
+    and destroys the temporary selection window so pasted bytes are not retained
+    in the remote clipboard. On timeout or clipboard refusal, ownership is
+    released without falling back to keystroke typing, the node logs a
+    metadata-only warning for the failing stage without logging text, and it
+    emits an `input_error` with reason `paste_not_accepted`.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
