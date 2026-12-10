@@ -346,66 +346,51 @@ async fn store_authorized(
             "data_encrypted": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: super::assistant_record_service::encrypt_chunk(keys,&chunk_id,user,&row.id,index as i64,chunk).await?},
         });
     }
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    let result: AppResult<()> = async {
-        super::erasure_admission::fence_in_session(db, user, &mut session).await?;
-        // Writing the parent fences concurrent deletion; no orphan payload is committed.
-        let parent = if row.group_id.is_some() {
-            crate::models::assistant_group::COLLECTION_NAME
-        } else {
-            crate::models::assistant_conversation::COLLECTION_NAME
-        };
-        let mut parent_filter = doc! {"_id": scope, "user_id": user};
-        if let Some(access) = &access
-            && access.org.is_some()
-        {
-            if access.actor != user || access.group.id != scope {
-                return Err(missing());
-            }
-            parent_filter =
-                doc! {"_id":scope,"user_id":&access.group.user_id,"participant_user_ids":user};
-        }
-        if row.group_id.is_some()
-            && access.is_none()
-            && super::collaboration_group_service::marked(db, scope).await?
-        {
-            super::collaboration_group_service::require_available(db, user).await?;
-            parent_filter =
-                doc! {"_id":scope,"participant_user_ids":user,"collaboration.version":1};
-        }
-        let present = db
-            .collection::<bson::Document>(parent)
-            .update_one(parent_filter, doc! {"$inc": {"upload_generation": 1}})
-            .session(&mut session)
+    // Every owned write by this person updates their erasure fence row, and every
+    // upload updates its parent. Two concurrent uploads therefore abort one
+    // transaction with a write conflict before anything is written, so run it
+    // again after a short jittered pause.
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut session = db.client().start_session().await?;
+        session
+            .start_transaction()
+            .write_concern(mongodb::options::WriteConcern::majority())
             .await?;
-        if present.matched_count != 1 {
-            return Err(missing());
-        }
-        db.collection::<bson::Document>(COLLECTION_NAME)
-            .insert_many(documents)
-            .session(&mut session)
-            .await?;
-        Ok(())
-    }
-    .await;
-    #[cfg(test)]
-    if result.is_ok()
-        && let Some(source) = &row.source
-    {
-        super::assistant_channel_media::test_hooks::reach(
+        let result = commit_attempt(
             db,
-            &source.turn_id,
-            "upload_before_commit",
+            user,
+            scope,
+            access.as_ref(),
+            &row,
+            &documents,
+            &mut session,
         )
         .await;
+        if attempt < UPLOAD_TRANSACTION_ATTEMPTS
+            && matches!(&result, Err(AppError::DatabaseError(error)) if transient_write_conflict(error))
+        {
+            session.abort_transaction().await?;
+            tokio::time::sleep(retry_pause(attempt)).await;
+            continue;
+        }
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(source) = &row.source
+        {
+            super::assistant_channel_media::test_hooks::reach(
+                db,
+                &source.turn_id,
+                "upload_before_commit",
+            )
+            .await;
+        }
+        // The shared helper aborts definite errors and retries only COMMIT on the
+        // same transaction when its outcome is unknown.
+        super::org_membership_authority::finish(session, result).await?;
+        break;
     }
-    // The shared helper aborts definite errors and retries only COMMIT on the
-    // same transaction when its outcome is unknown.
-    super::org_membership_authority::finish(session, result).await?;
     #[cfg(test)]
     if let Some(source) = &row.source
         && super::assistant_channel_media::test_hooks::reach(
@@ -418,6 +403,71 @@ async fn store_authorized(
         return Err(AppError::Internal("Channel upload commit uncertain".into()));
     }
     Ok(metadata(&row))
+}
+
+const UPLOAD_TRANSACTION_ATTEMPTS: u32 = 6;
+
+fn transient_write_conflict(error: &mongodb::error::Error) -> bool {
+    !error.contains_label("UnknownTransactionCommitResult")
+        && (error.contains_label("TransientTransactionError")
+            || error
+                .get_custom::<super::erasure_admission::OwnerFenceCreationRace>()
+                .is_some())
+}
+
+/// 20, 40, 80, 160 and 320 ms ceilings, each jittered down to three quarters.
+fn retry_pause(attempt: u32) -> std::time::Duration {
+    use rand::Rng;
+    let ceiling = 20_u64 << attempt.saturating_sub(1).min(4);
+    std::time::Duration::from_millis(rand::thread_rng().gen_range(ceiling * 3 / 4..=ceiling))
+}
+
+async fn commit_attempt(
+    db: &Database,
+    user: &str,
+    scope: &str,
+    access: Option<&super::org_group_service::Access>,
+    row: &AssistantUpload,
+    documents: &[bson::Document],
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    super::erasure_admission::fence_in_session(db, user, &mut *session).await?;
+    // Writing the parent fences concurrent deletion; no orphan payload is committed.
+    let parent = if row.group_id.is_some() {
+        crate::models::assistant_group::COLLECTION_NAME
+    } else {
+        crate::models::assistant_conversation::COLLECTION_NAME
+    };
+    let mut parent_filter = doc! {"_id": scope, "user_id": user};
+    if let Some(access) = access
+        && access.org.is_some()
+    {
+        if access.actor != user || access.group.id != scope {
+            return Err(missing());
+        }
+        parent_filter =
+            doc! {"_id":scope,"user_id":&access.group.user_id,"participant_user_ids":user};
+    }
+    if row.group_id.is_some()
+        && access.is_none()
+        && super::collaboration_group_service::marked(db, scope).await?
+    {
+        super::collaboration_group_service::require_available(db, user).await?;
+        parent_filter = doc! {"_id":scope,"participant_user_ids":user,"collaboration.version":1};
+    }
+    let present = db
+        .collection::<bson::Document>(parent)
+        .update_one(parent_filter, doc! {"$inc": {"upload_generation": 1}})
+        .session(&mut *session)
+        .await?;
+    if present.matched_count != 1 {
+        return Err(missing());
+    }
+    db.collection::<bson::Document>(COLLECTION_NAME)
+        .insert_many(documents)
+        .session(&mut *session)
+        .await?;
+    Ok(())
 }
 
 /// Called inside the message transaction. Claim each root and all payload chunks.
@@ -2430,6 +2480,62 @@ mod integration_tests {
             model: None,
             access_mode: None,
         }
+    }
+
+    #[tokio::test]
+    async fn uploads_wait_out_concurrent_writes_by_the_same_person() {
+        let (state, user, id) = fixture().await;
+        // Another owned write holds this person's erasure fence row; release it
+        // after the upload has reached its own transaction.
+        let mut holder = state.db.client().start_session().await.unwrap();
+        holder.start_transaction().await.unwrap();
+        crate::services::erasure_admission::fence_in_session(&state.db, &user, &mut holder)
+            .await
+            .unwrap();
+        let held = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            holder.commit_transaction().await.unwrap();
+        };
+        let (uploaded, ()) = tokio::join!(
+            upload(
+                &state.db,
+                &state.encryption_keys,
+                &user,
+                &id,
+                "held.txt",
+                b"Written while another write held the fence.".to_vec(),
+            ),
+            held
+        );
+        uploaded.unwrap();
+        // Two uploads into the same conversation at once both land.
+        let (first, second) = tokio::join!(
+            upload(
+                &state.db,
+                &state.encryption_keys,
+                &user,
+                &id,
+                "first.txt",
+                b"First of two.".to_vec(),
+            ),
+            upload(
+                &state.db,
+                &state.encryption_keys,
+                &user,
+                &id,
+                "second.txt",
+                b"Second of two.".to_vec(),
+            )
+        );
+        first.unwrap();
+        second.unwrap();
+        let roots = state
+            .db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .count_documents(doc! {"conversation_id":&id,"parent_attachment_id":{"$exists":false}})
+            .await
+            .unwrap();
+        assert_eq!(roots, 3);
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
-//! Human-only Machine resource grant management. Route registration is deferred
-//! until the coordinated external authority protocol and delegated denials land.
+//! Human-only Machine external grant management for API keys and OAuth consents.
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -180,18 +179,6 @@ fn owner(auth: &AuthUser) -> AppResult<String> {
 fn changed() -> AppError {
     AppError::Conflict("Machine grant changed; reload and review the current grant".into())
 }
-fn audit(state: &AppState, user: &str, row: &MachineExternalGrant, action: &str) {
-    crate::services::audit_service::log_async(
-        state.db.clone(),
-        Some(user.into()),
-        action.into(),
-        Some(serde_json::json!({"grant_id":row.id,"revision":row.revision})),
-        None,
-        None,
-        None,
-        None,
-    );
-}
 
 pub async fn get_key(
     State(state): State<AppState>,
@@ -250,7 +237,6 @@ pub async fn put_key(
             ));
         }
     };
-    audit(&state, &user, &row, "machine_external_grant_changed");
     Ok(Json(row.into()))
 }
 pub async fn revoke_key(
@@ -267,7 +253,6 @@ pub async fn revoke_key(
         return Err(changed());
     }
     let row = grants::revoke(&state.db, &user, &old.id, body.expected_revision).await?;
-    audit(&state, &user, &row, "machine_external_grant_revoked");
     Ok(Json(row.into()))
 }
 pub async fn get_oauth(
@@ -305,7 +290,6 @@ pub async fn put_oauth(
         &body.selection,
     )
     .await?;
-    audit(&state, &user, &row, "machine_external_grant_changed");
     Ok(Json(row.into()))
 }
 pub async fn revoke_oauth(
@@ -322,6 +306,5 @@ pub async fn revoke_oauth(
         return Err(changed());
     }
     let row = grants::revoke(&state.db, &user, &old.id, body.expected_revision).await?;
-    audit(&state, &user, &row, "machine_external_grant_revoked");
     Ok(Json(row.into()))
 }

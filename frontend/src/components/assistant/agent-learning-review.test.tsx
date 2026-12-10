@@ -188,15 +188,18 @@ describe("AgentLearningReview", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Skill draft failed validation");
   });
 
-  it("renders the published version on status rows", () => {
+  it.each(["pending", "publishing", "publication_failed", "published_unpinned", "pinned"])("labels the version accurately for %s proposals", (status) => {
     mocks.feature.mockReturnValue(true);
     mocks.review.mockReturnValue({
-      data: { proposals: [{ ...proposal, status: "published_unpinned", published_version: "1.2.0" }] },
+      data: { proposals: [{ ...proposal, status, published_version: "1.2.0" }] },
       status: { data: { enabled: true } },
       configure: { mutate: mocks.configure, isPending: false }, approve: { mutateAsync: mocks.approve, isPending: false }, edit: { mutate: mocks.edit, isPending: false }, reject: { mutateAsync: mocks.reject, isPending: false }, run: { mutate: mocks.run, isPending: false }, consent: { mutate: mocks.consent, isPending: false },
     });
     render(<AgentLearningReview agentId="agent" />);
     expect(screen.getByText("1.2.0")).toBeInTheDocument();
+    const published = status === "published_unpinned" || status === "pinned";
+    expect(screen.getByText(published ? "Published version" : "Proposed version")).toBeInTheDocument();
+    expect(screen.queryByText(published ? "Proposed version" : "Published version")).not.toBeInTheDocument();
   });
 
   it("keeps authored proposals visible without the invalid approval button", () => {

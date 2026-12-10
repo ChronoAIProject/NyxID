@@ -1,4 +1,5 @@
 //! Two-turn read-back. Classification is advisory; existing card authority decides.
+use super::echo::normalized;
 use super::transcript::{Segment, Speaker};
 use crate::errors::AppResult;
 use std::collections::VecDeque;
@@ -298,16 +299,9 @@ impl Readback {
         }
     }
     pub fn is_echo(&self, segment: &Segment) -> bool {
-        self.output.iter().any(|s| {
-            let playback_end_ms = s.end_ms.saturating_add(self.playback_lag_ms);
-            segment.end_ms > s.start_ms
-                && (segment.start_ms < playback_end_ms
-                    // Containment only suppresses nearby playback echoes, not
-                    // ordinary replies found in earlier assistant speech.
-                    || (segment.start_ms < playback_end_ms.saturating_add(1500)
-                        && format!(" {} ", normalized(&s.text))
-                            .contains(&format!(" {} ", normalized(&segment.text)))))
-        })
+        self.output
+            .iter()
+            .any(|output| super::echo::possible_echo(segment, output, self.playback_lag_ms))
     }
     pub async fn evaluate(
         &mut self,
@@ -391,16 +385,6 @@ fn literal(text: &str) -> String {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect()
-}
-
-fn normalized(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 pub struct DecisionFence {

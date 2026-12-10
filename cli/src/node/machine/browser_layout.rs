@@ -26,7 +26,7 @@ impl Layout {
     pub fn detect(binary: &Path) -> Result<Self> {
         Self::detect_at(Path::new("/"), binary)
     }
-    fn detect_at(root: &Path, binary: &Path) -> Result<Self> {
+    pub(super) fn detect_at(root: &Path, binary: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let root = root.canonicalize()?;
         let root = root.as_path();

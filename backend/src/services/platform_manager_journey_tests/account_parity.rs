@@ -171,7 +171,7 @@ impl InspectOwnerEgress {
             config: &self.state.config,
             jwt_keys: &self.state.jwt_keys,
             token_exchange_cache: &self.state.token_exchange_cache,
-            node_manager: &self.state.node_ws_manager,
+            node_dispatch: &self.state.node_dispatch,
         };
         *self.stage.lock().await = "account_service_tools";
         let list = tools

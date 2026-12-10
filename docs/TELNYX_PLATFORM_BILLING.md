@@ -381,9 +381,9 @@ the repository's CI toolchain and debug-information setting to keep the large
 backend test binary's memory use bounded:
 
 ```sh
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server managed_execution_service
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server telnyx_platform_service
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server services::billing:: -- --test-threads=4
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server managed_execution_service
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server telnyx_platform_service
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server services::billing:: -- --test-threads=4
 ```
 
 The managed lifecycle tests require transaction support and fail if MongoDB is

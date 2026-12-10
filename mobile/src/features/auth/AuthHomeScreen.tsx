@@ -1,5 +1,5 @@
 import * as Crypto from "expo-crypto";
-import { useLaunchInput } from "../../lib/performance/launchPerformance";
+import { useLaunchContentLayout, useLaunchInput } from "../../lib/performance/launchPerformance";
 import { localizedToast } from "../../i18n/localizedToast";
 import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { Translation } from "../../i18n/Translation";
@@ -167,9 +167,10 @@ function SocialProviderIcon({ provider, color }: { provider: SocialProvider; col
   );
 }
 
-export function AuthHomeScreen({ navigation }: Props) {
+export function AuthHomeScreen({ navigation, route }: Props) {
   useAppLanguage();
   const focused = useIsFocused();
+  const welcomeLayout = useLaunchContentLayout("login_welcome", focused ? route?.key : undefined);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const [foreground, setForeground] = useState(
@@ -537,7 +538,7 @@ export function AuthHomeScreen({ navigation }: Props) {
           <BreathingMark>
             <PortalMarkLogo size={76} />
           </BreathingMark>
-          <Text accessibilityRole="header" style={styles.heroTitle}><Translation message="Welcome to {{brand}}" values={{ brand: <Text style={styles.heroBrand}>{"NyxID"}</Text> }} />
+          <Text onLayout={welcomeLayout} accessibilityRole="header" style={styles.heroTitle}><Translation message="Welcome to {{brand}}" values={{ brand: <Text style={styles.heroBrand}>{"NyxID"}</Text> }} />
           </Text>
           <Text style={styles.heroLead}>{translateApp("Your agents, connections and approvals,\nin one place.")}</Text>
         </View>

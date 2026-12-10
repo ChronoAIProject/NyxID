@@ -54,6 +54,547 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
 ];
 const MAX_NATIVE: usize = 128 * 1024;
 pub const NATIVE_HOST: &str = "dev.nyxid.machine_filler";
+pub const POLICY_MISMATCH_REASON: &str = nyxid_machine::BROWSER_POLICY_MISMATCH_REASON;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ExtensionPin {
+    pub version: String,
+    pub extension_id: String,
+    pub sha256: String,
+}
+
+pub fn extension_pin() -> ExtensionPin {
+    serde_json::from_str(PIN).expect("embedded extension pin")
+}
+
+pub fn is_extension_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("browser_policy_extension_mismatch")]
+pub struct PolicyMismatchError {
+    pub setup_command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyStatus {
+    Current,
+    ExtensionIdMismatch {
+        expected: String,
+        policy: Option<String>,
+        manifest: Option<String>,
+    },
+    PackageHashMismatch {
+        expected_sha256: String,
+        installed_sha256: Option<String>,
+    },
+    Missing,
+}
+
+fn read_bounded_nofollow(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn pick_extension_id<'a>(
+    candidates: impl IntoIterator<Item = &'a str>,
+    expected: &str,
+) -> Option<String> {
+    let mut matched = false;
+    for candidate in candidates {
+        if !is_extension_id(candidate) {
+            continue;
+        }
+        if candidate != expected {
+            return Some(candidate.to_owned());
+        }
+        matched = true;
+    }
+    matched.then(|| expected.to_owned())
+}
+
+fn policy_extension_id_from_json(value: &Value, expected: &str) -> Option<String> {
+    let forcelist = value
+        .get("ExtensionInstallForcelist")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|entry| entry.split_once(';').map(|(id, _)| id));
+    let settings = value
+        .get("ExtensionSettings")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, entry)| {
+            key.as_str() != "*"
+                && entry.get("installation_mode").and_then(Value::as_str) == Some("force_installed")
+        })
+        .map(|(key, _)| key.as_str());
+    pick_extension_id(forcelist.chain(settings), expected)
+}
+
+fn policy_extension_id_from_plist(value: &plist::Value, expected: &str) -> Option<String> {
+    let dict = value.as_dictionary()?;
+    let forcelist = dict
+        .get("ExtensionInstallForcelist")
+        .and_then(plist::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(plist::Value::as_string)
+        .filter_map(|entry| entry.split_once(';').map(|(id, _)| id));
+    let settings = dict
+        .get("ExtensionSettings")
+        .and_then(plist::Value::as_dictionary)
+        .into_iter()
+        .flatten()
+        .filter(|(key, entry)| {
+            key.as_str() != "*"
+                && entry
+                    .as_dictionary()
+                    .and_then(|d| d.get("installation_mode"))
+                    .and_then(plist::Value::as_string)
+                    == Some("force_installed")
+        })
+        .map(|(key, _)| key.as_str());
+    pick_extension_id(forcelist.chain(settings), expected)
+}
+
+fn manifest_extension_id_from_json(value: &Value, expected: &str) -> Option<String> {
+    let origins = value
+        .get("allowed_origins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|origin| {
+            origin
+                .strip_prefix("chrome-extension://")
+                .and_then(|rest| rest.strip_suffix('/'))
+        });
+    pick_extension_id(origins, expected)
+}
+
+pub fn inspect_policy_at(
+    system_root: &Path,
+    macos: bool,
+    layout: super::browser_layout::Layout,
+    expected: &ExtensionPin,
+) -> PolicyStatus {
+    let policy_id = if macos {
+        read_bounded_nofollow(
+            &system_root.join("Library/Managed Preferences/com.google.Chrome.plist"),
+            256 * 1024,
+        )
+        .and_then(|bytes| plist::from_bytes::<plist::Value>(&bytes).ok())
+        .and_then(|value| policy_extension_id_from_plist(&value, &expected.extension_id))
+    } else {
+        read_bounded_nofollow(
+            &system_root.join(layout.policies()).join("nyxid.json"),
+            256 * 1024,
+        )
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| policy_extension_id_from_json(&value, &expected.extension_id))
+    };
+    let manifest_path = if macos {
+        system_root.join("Library/Google/Chrome/NativeMessagingHosts/dev.nyxid.machine_filler.json")
+    } else {
+        system_root
+            .join(layout.native_hosts())
+            .join("dev.nyxid.machine_filler.json")
+    };
+    let manifest_id = read_bounded_nofollow(&manifest_path, 256 * 1024)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| manifest_extension_id_from_json(&value, &expected.extension_id));
+
+    if policy_id
+        .as_deref()
+        .is_some_and(|id| id != expected.extension_id)
+        || manifest_id
+            .as_deref()
+            .is_some_and(|id| id != expected.extension_id)
+    {
+        return PolicyStatus::ExtensionIdMismatch {
+            expected: expected.extension_id.clone(),
+            policy: policy_id,
+            manifest: manifest_id,
+        };
+    }
+    if policy_id.is_none() || manifest_id.is_none() {
+        return PolicyStatus::Missing;
+    }
+    let installed_sha256 = read_bounded_nofollow(
+        &system_root.join("opt/nyxid/machine-browser/filler.crx"),
+        8 * 1024 * 1024,
+    )
+    .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+    if installed_sha256.as_deref() != Some(expected.sha256.as_str()) {
+        return PolicyStatus::PackageHashMismatch {
+            expected_sha256: expected.sha256.clone(),
+            installed_sha256,
+        };
+    }
+    PolicyStatus::Current
+}
+
+pub fn inspect_policy_in(
+    system_root: &Path,
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+    expected: &ExtensionPin,
+) -> Option<PolicyStatus> {
+    if managed.container {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        return Some(inspect_policy_at(
+            system_root,
+            true,
+            super::browser_layout::Layout::GoogleChrome,
+            expected,
+        ));
+    }
+    let layout = super::browser_layout::Layout::detect_at(system_root, &managed.binary).ok()?;
+    Some(inspect_policy_at(system_root, false, layout, expected))
+}
+
+pub fn inspect_policy(
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+    expected: &ExtensionPin,
+) -> Option<PolicyStatus> {
+    inspect_policy_in(Path::new("/"), managed, expected)
+}
+
+/// Return any valid extension IDs currently named by the installed managed
+/// browser policy or native-host manifest, independent of this binary's pin.
+pub fn installed_policy_extension_ids(
+    managed: &nyxid_machine::config::ManagedBrowserConfig,
+) -> Vec<String> {
+    // Compare against a sentinel that can never be a valid extension ID so
+    // `inspect_policy` extracts any installed IDs unconditionally.
+    let sentinel = ExtensionPin {
+        version: String::new(),
+        extension_id: String::new(),
+        sha256: String::new(),
+    };
+    let mut ids = Vec::new();
+    if let Some(PolicyStatus::ExtensionIdMismatch {
+        policy, manifest, ..
+    }) = inspect_policy(managed, &sentinel)
+    {
+        for id in [policy, manifest].into_iter().flatten() {
+            if is_extension_id(&id) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+#[derive(serde::Deserialize)]
+struct NativeMeta {
+    profile: Option<String>,
+    #[serde(default)]
+    system: bool,
+}
+
+fn read_native_meta(config_dir: &Path) -> Option<NativeMeta> {
+    let bytes = read_bounded_nofollow(&config_dir.join("machine-update/native.json"), 4096)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    match shlex::try_quote(&text) {
+        Ok(quoted) => quoted.into_owned(),
+        Err(_) => text.into_owned(),
+    }
+}
+
+pub fn install_supervisor_binary() -> Result<PathBuf> {
+    let directory = Path::new("/opt/nyxid/bin");
+    std::fs::create_dir_all(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
+    let path = directory.join("nyxid");
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(
+        &mut std::fs::File::open(std::env::current_exe()?)?,
+        &mut temp,
+    )?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    temp.persist(&path)?;
+    Ok(path)
+}
+
+pub fn install_system_browser_for(browser_bin: &Path, port: u16) -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("Managed browser installation needs administrator access");
+    }
+    if port == 0 {
+        bail!("Managed extension update port must be fixed");
+    }
+    let layout = if cfg!(target_os = "linux") {
+        super::browser_layout::Layout::detect(browser_bin)?
+    } else {
+        super::browser_layout::Layout::GoogleChrome
+    };
+    let installed = install_supervisor_binary()?;
+    install(
+        Path::new("/"),
+        &installed,
+        &format!("http://127.0.0.1:{port}/update.xml"),
+        cfg!(target_os = "macos"),
+        layout,
+    )?;
+    if cfg!(target_os = "linux") && std::env::var_os("NYXID_MACHINE_CONTAINER").is_some() {
+        let secure = Identity::resolve(Some("browser"))?;
+        let dev = Identity::resolve(Some("devbrowser"))?;
+        install_container_policies(Path::new("/"), layout, secure.gid, dev.gid)?;
+    }
+    Ok(())
+}
+
+pub fn recovery_setup_command(config: &nyxid_machine::config::Config, config_dir: &Path) -> String {
+    recovery_setup_command_for(config, config_dir, dirs::home_dir().as_deref(), None)
+}
+
+pub fn recovery_setup_command_for(
+    config: &nyxid_machine::config::Config,
+    config_dir: &Path,
+    home: Option<&Path>,
+    explicit_config: Option<&Path>,
+) -> String {
+    let is_container = config.managed_browser.as_ref().is_some_and(|b| b.container);
+    let config_separate =
+        !is_container && config.agent_user.is_some() && config.browser_user.is_some();
+    let active_exists = config_dir.join("machine-update/active").exists();
+
+    let (separate, profile_arg, binary, custom_config_arg) = if config_dir.file_name()
+        == Some(std::ffi::OsStr::new("node"))
+        && config_dir
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| root == Path::new("/var/lib/nyxid-machine"))
+        && let Some(name) = config_dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| valid_profile_name(n))
+    {
+        let binary = if active_exists {
+            format!("/var/lib/nyxid-machine/{name}/node/machine-update/active")
+        } else {
+            "nyxid".into()
+        };
+        (
+            true,
+            (name != "default").then(|| name.to_owned()),
+            binary,
+            None,
+        )
+    } else if let Some(home) = home
+        && config_dir == home.join(".nyxid-node")
+    {
+        let binary = if active_exists {
+            "~/.nyxid-node/machine-update/active".into()
+        } else {
+            "nyxid".into()
+        };
+        (config_separate, None, binary, None)
+    } else if let Some(home) = home
+        && config_dir
+            .parent()
+            .is_some_and(|parent| parent == home.join(".nyxid-node/profiles"))
+        && let Some(name) = config_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| valid_profile_name(n))
+    {
+        let binary = if active_exists {
+            format!("~/.nyxid-node/profiles/{name}/machine-update/active")
+        } else {
+            "nyxid".into()
+        };
+        (
+            config_separate,
+            (name != "default").then(|| name.to_owned()),
+            binary,
+            None,
+        )
+    } else {
+        let meta = read_native_meta(config_dir);
+        let separate = config_separate || meta.as_ref().is_some_and(|m| m.system);
+        let profile = meta
+            .and_then(|m| m.profile)
+            .filter(|p| p != "default" && valid_profile_name(p));
+        if let Some(explicit) = explicit_config {
+            let binary = if explicit.join("machine-update/active").exists() {
+                shell_quote_path(&explicit.join("machine-update/active"))
+            } else {
+                "nyxid".into()
+            };
+            (separate, profile, binary, Some(shell_quote_path(explicit)))
+        } else {
+            (separate, profile, "nyxid".into(), None)
+        }
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if separate {
+        parts.push("sudo".into());
+    }
+    parts.push(binary);
+    parts.push("node".into());
+    parts.push("setup".into());
+    if config.shell && config.files {
+        parts.push("--machine".into());
+    } else {
+        if config.shell {
+            parts.push("--shell".into());
+        }
+        if config.files {
+            parts.push("--files".into());
+        }
+    }
+    if config.computer {
+        parts.push("--computer".into());
+    }
+    if config.browser == Some(true) || !config.computer {
+        parts.push("--browser".into());
+    }
+    if separate {
+        parts.push("--separate-users".into());
+    }
+    if let Some(profile) = profile_arg {
+        parts.push("--profile".into());
+        parts.push(profile);
+    }
+    if let Some(custom) = custom_config_arg {
+        parts.push("--config".into());
+        parts.push(custom);
+    }
+    parts.join(" ")
+}
+
+fn embedded_extension_name() -> String {
+    EXTENSION_FILES
+        .iter()
+        .find_map(|(name, bytes)| (*name == "manifest.json").then_some(*bytes))
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .and_then(|manifest| manifest["name"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "NyxID saved login filler".into())
+}
+
+fn executable_accessible_to(path: &Path, identity: &Identity) -> bool {
+    let Ok(resolved) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return false;
+    };
+    let mode = meta.mode();
+    let file_exec = if meta.uid() == identity.uid {
+        mode & 0o100 != 0
+    } else if meta.gid() == identity.gid {
+        mode & 0o010 != 0
+    } else {
+        mode & 0o001 != 0
+    };
+    if !file_exec {
+        return false;
+    }
+    for ancestor in resolved.ancestors().skip(1) {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        let mode = meta.mode();
+        let dir_exec = if meta.uid() == identity.uid {
+            mode & 0o100 != 0
+        } else if meta.gid() == identity.gid {
+            mode & 0o010 != 0
+        } else {
+            mode & 0o001 != 0
+        };
+        if !dir_exec {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buf).ok()?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+    }
+    Some(hasher.finalize().into())
+}
+
+pub(crate) fn verified_system_helper(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.mode() & 0o001 == 0 {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+/// Prefer `current_exe()`, falling back to the root-owned `/opt/nyxid/bin/nyxid`
+/// copy when a root supervisor runs from a `0700` update directory that a
+/// dropped non-root browser identity cannot traverse, provided its SHA-256
+/// matches the running binary.
+pub(crate) fn helper_executable(identity: &Identity) -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    if unsafe { libc::geteuid() } == 0
+        && identity.uid != 0
+        && !executable_accessible_to(&current, identity)
+        && let Some(system_copy) = verified_system_helper(Path::new("/opt/nyxid/bin/nyxid"))
+        && let (Some(current_hash), Some(system_hash)) =
+            (file_sha256(&current), file_sha256(&system_copy))
+        && current_hash == system_hash
+    {
+        return Ok(system_copy);
+    }
+    Ok(current)
+}
 
 pub fn pin() -> Value {
     serde_json::from_str(PIN).expect("embedded extension pin")
@@ -261,6 +802,101 @@ pub(super) fn runtime_directory(path: &Path, uid: u32, gid: u32, mode: u32) -> R
     Ok(())
 }
 
+pub(super) fn current_hostname() -> Result<String> {
+    let mut buf = [0u8; 512];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+    String::from_utf8(buf[..len].to_vec()).context("current hostname is not valid UTF-8")
+}
+
+fn parse_singleton_lock(raw: &[u8]) -> Option<(&str, u32)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let (host, pid) = text.rsplit_once('-')?;
+    if host.is_empty()
+        || host.contains('/')
+        || host.bytes().any(|b| b.is_ascii_control())
+        || pid.is_empty()
+        || pid.starts_with('0')
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    if pid > i32::MAX as u32 {
+        return None;
+    }
+    Some((host, pid))
+}
+
+/// Remove Chromium profile singleton symlinks/sockets only when `SingletonLock`
+/// belongs to another hostname (for example after container recreation) or its
+/// target is malformed. Same-host locks are kept so Chromium reclaims dead-PID
+/// locks itself and never races an orphaned live Chromium that outlived a
+/// crashed supervisor.
+pub(super) fn remove_stale_singleton_locks(profile: &Path) -> Result<()> {
+    let host = current_hostname()?;
+    remove_stale_singleton_locks_for_host(profile, &host)
+}
+
+fn remove_stale_singleton_locks_for_host(profile: &Path, current_host: &str) -> Result<()> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    };
+    let c_profile = std::ffi::CString::new(profile.as_os_str().as_bytes())?;
+    let dir_fd = unsafe {
+        libc::open(
+            c_profile.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let mut target = [0u8; 4096];
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd.as_raw_fd(),
+            c"SingletonLock".as_ptr(),
+            target.as_mut_ptr().cast(),
+            target.len(),
+        )
+    };
+    if n < 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(()),
+            // Non-symlink SingletonLock is not a valid Chromium lock; clear it below.
+            Some(libc::EINVAL) => {}
+            _ => return Err(error.into()),
+        }
+    } else {
+        let len = n as usize;
+        if len < target.len()
+            && let Some((lock_host, _pid)) = parse_singleton_lock(&target[..len])
+            && lock_host == current_host
+        {
+            return Ok(());
+        }
+    }
+    for name in [c"SingletonLock", c"SingletonCookie", c"SingletonSocket"] {
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn protected_runtime_parent(directory: &Path) -> Result<()> {
     let supervisor = unsafe { libc::geteuid() };
     std::fs::create_dir_all(directory)?;
@@ -381,10 +1017,15 @@ pub fn install(
 
 /// Runs as the browser user, with Chromium stopped. Deleting the package alone
 /// leaves Chromium's policy-install registration intact: it will not reinstall
-/// the same version. Clear only this extension's registration and integrity MAC
-/// in both preference stores, so force-install starts a fresh signed download.
-/// Cookies, website storage and every unrelated preference remain untouched.
+/// the same version. Clear only managed NyxID extension registrations and
+/// integrity MACs in both preference stores, so force-install starts a fresh
+/// signed download. Cookies, website storage and every unrelated preference
+/// remain untouched.
 pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
+    refresh_extension_with_ids(profile, force, &[])
+}
+
+pub fn refresh_extension_with_ids(profile: &Path, force: bool, clear_ids: &[String]) -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         bail!("Extension cache refresh must run as the browser user");
     }
@@ -392,6 +1033,7 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
         .as_str()
         .context("extension id")?
         .to_owned();
+    let expected_name = embedded_extension_name();
     for entry in std::fs::read_dir(profile)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -408,9 +1050,49 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
                     })
             })
         });
-        if !force && present {
-            continue;
+        let mut ids_to_clear = std::collections::BTreeSet::new();
+        if force || !present {
+            ids_to_clear.insert(id.clone());
         }
+        for explicit in clear_ids {
+            if is_extension_id(explicit) {
+                ids_to_clear.insert(explicit.clone());
+            }
+        }
+        // Detect any previous NyxID filler extension directories left behind by
+        // an earlier extension ID, leaving unrelated extensions untouched.
+        if let Ok(ext_entries) = std::fs::read_dir(directory.join("Extensions")) {
+            for ext in ext_entries.take(256).filter_map(Result::ok) {
+                if !ext.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let Some(ext_id) = ext.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if ext_id == id || !is_extension_id(&ext_id) {
+                    continue;
+                }
+                let is_previous_nyxid =
+                    std::fs::read_dir(ext.path()).ok().is_some_and(|versions| {
+                        versions.take(16).filter_map(Result::ok).any(|version| {
+                            version.file_type().is_ok_and(|kind| kind.is_dir())
+                                && read_bounded_nofollow(
+                                    &version.path().join("manifest.json"),
+                                    64 * 1024,
+                                )
+                                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                                .and_then(|manifest| manifest["name"].as_str().map(str::to_owned))
+                                .as_deref()
+                                    == Some(expected_name.as_str())
+                        })
+                    });
+                if is_previous_nyxid {
+                    ids_to_clear.insert(ext_id);
+                }
+            }
+        }
+
+        let mut loaded_prefs: Vec<(PathBuf, Value)> = Vec::new();
         for filename in ["Preferences", "Secure Preferences"] {
             let path = directory.join(filename);
             let mut input = match std::fs::OpenOptions::new()
@@ -429,8 +1111,29 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
             let mut bytes = Zeroizing::new(Vec::new());
             use std::io::Read;
             input.read_to_end(&mut bytes)?;
-            let mut preferences: Value =
+            let preferences: Value =
                 serde_json::from_slice(&bytes).context("Invalid browser preferences")?;
+            if let Some(settings) = preferences
+                .pointer("/extensions/settings")
+                .and_then(Value::as_object)
+            {
+                for (ext_id, entry) in settings {
+                    if ext_id != &id
+                        && is_extension_id(ext_id)
+                        && entry.get("location").and_then(Value::as_i64) == Some(7)
+                        && entry.pointer("/manifest/name").and_then(Value::as_str)
+                            == Some(expected_name.as_str())
+                    {
+                        ids_to_clear.insert(ext_id.clone());
+                    }
+                }
+            }
+            loaded_prefs.push((path, preferences));
+        }
+        if ids_to_clear.is_empty() {
+            continue;
+        }
+        for (path, mut preferences) in loaded_prefs {
             for pointer in [
                 "/extensions/settings",
                 "/protection/macs/extensions/settings",
@@ -439,16 +1142,20 @@ pub fn refresh_extension(profile: &Path, force: bool) -> Result<()> {
                     .pointer_mut(pointer)
                     .and_then(Value::as_object_mut)
                 {
-                    settings.remove(&id);
+                    for ext_id in &ids_to_clear {
+                        settings.remove(ext_id);
+                    }
                 }
             }
             let bytes = Zeroizing::new(serde_json::to_vec(&preferences)?);
             write_owned(&path, &bytes, 0o600)?;
         }
-        match std::fs::remove_dir_all(&installed) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        for ext_id in &ids_to_clear {
+            match std::fs::remove_dir_all(directory.join("Extensions").join(ext_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())
@@ -562,6 +1269,84 @@ impl PackageServer {
     }
 }
 
+pub(super) const FLUSH_SENTINEL: &str = "nyxid-storage-flushed";
+
+pub(super) fn is_flushable_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Reserve enough of the browser shutdown budget for Chromium's own exit so a
+/// stalled flush barrier never prevents clean signaling before SIGKILL.
+pub(super) fn flush_deadline(
+    started: tokio::time::Instant,
+    timeout: Duration,
+) -> Option<tokio::time::Instant> {
+    let exit_reserve = Duration::from_secs(2).min(timeout / 2);
+    let flush_budget = timeout
+        .saturating_sub(exit_reserve)
+        .min(Duration::from_secs(3));
+    (flush_budget >= Duration::from_millis(250)).then(|| started + flush_budget)
+}
+
+/// Ephemeral loopback HTTP server used during graceful browser shutdown to keep
+/// Chromium alive while open web tabs close (triggering Chromium's immediate
+/// `StorageAreaImpl::OnNoBindings` commit) and then force a read-only round-trip
+/// through Chromium's out-of-process `StorageService` LevelDB task runner.
+pub(super) struct FlushBarrier {
+    port: u16,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FlushBarrier {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl FlushBarrier {
+    pub(super) async fn start() -> Result<Self> {
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = tcp.local_addr()?.port();
+        let router = axum::Router::new()
+            .route(
+                "/keepalive",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "<!doctype html><title>NyxID shutdown</title><body>keepalive</body>",
+                    )
+                }),
+            )
+            .route(
+                "/flush",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "<!doctype html><title>NyxID flush</title><body><script>try{localStorage.getItem('nyxid_flush');}catch{}document.body.textContent='nyxid-storage-flushed';</script></body>",
+                    )
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(tcp, router).await;
+        });
+        Ok(Self { port, handle })
+    }
+
+    pub(super) fn keepalive_url(&self) -> String {
+        format!("http://127.0.0.1:{}/keepalive", self.port)
+    }
+
+    pub(super) fn flush_url(&self) -> String {
+        format!("http://127.0.0.1:{}/flush", self.port)
+    }
+}
+
 const CONTEXT_STARTUP_BUDGET: Duration = Duration::from_secs(45);
 const CONTEXT_STARTUP_PROBE: Duration = Duration::from_millis(1500);
 
@@ -637,6 +1422,7 @@ impl Browser {
         port: u16,
         container: bool,
         repair: bool,
+        clear_ids: &[String],
     ) -> Result<Self> {
         protected_runtime_parent(directory)?;
         // Keep per-context Unix socket paths below sockaddr_un.sun_path even
@@ -675,19 +1461,40 @@ impl Browser {
         let updates = PackageServer::acquire(port).await?;
         let profile = directory.join("browser-profile");
         runtime_directory(&profile, identity.uid, identity.gid, 0o700)?;
+        remove_stale_singleton_locks(&profile)?;
         let package_hash = hex::encode(Sha256::digest(PACKAGE));
         let marker = run.join("extension-package-sha256");
-        let force =
-            repair || std::fs::read_to_string(&marker).ok().as_deref() != Some(&package_hash);
+        let id_marker = run.join("extension-id");
+        let pin_id = extension_pin().extension_id;
+        let previous_id = std::fs::read_to_string(&id_marker)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| is_extension_id(value) && value != &pin_id);
+        let force = repair
+            || previous_id.is_some()
+            || !clear_ids.is_empty()
+            || std::fs::read_to_string(&marker).ok().as_deref() != Some(&package_hash);
         // Always check for a missing installed directory, even with a current
         // package marker (including profiles damaged by the old refresh path).
-        let mut refresh = Command::new(std::env::current_exe()?);
+        let mut refresh = Command::new(helper_executable(identity)?);
         identity.prepare(&mut refresh)?;
         refresh
             .args(["node", "machine-browser-refresh"])
             .arg(&profile);
         if force {
             refresh.arg("--force");
+        }
+        let mut explicit_clear = std::collections::BTreeSet::new();
+        if let Some(old_id) = &previous_id {
+            explicit_clear.insert(old_id.as_str());
+        }
+        for old_id in clear_ids {
+            if is_extension_id(old_id) && old_id != &pin_id {
+                explicit_clear.insert(old_id.as_str());
+            }
+        }
+        for old_id in explicit_clear {
+            refresh.args(["--clear-id", old_id]);
         }
         let result = refresh
             .stdin(std::process::Stdio::null())
@@ -699,6 +1506,7 @@ impl Browser {
             bail!("Managed extension refresh failed");
         }
         write_owned(&marker, package_hash.as_bytes(), 0o600)?;
+        write_owned(&id_marker, pin_id.as_bytes(), 0o600)?;
         let mut command = Command::new(binary);
         identity.prepare(&mut command)?;
         identity.desktop_env(&mut command);
@@ -895,10 +1703,323 @@ impl Browser {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn from_child_for_test(temp: &Path, child: tokio::process::Child) -> Self {
+        Self::from_child_with_connection_for_test(temp, child, None).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn from_child_with_connection_for_test(
+        temp: &Path,
+        child: tokio::process::Child,
+        connection: Option<UnixStream>,
+    ) -> Self {
+        Self {
+            connection: Arc::new(Mutex::new(connection)),
+            ready: Arc::new(Notify::new()),
+            context_browser: false,
+            startup: Arc::new(Startup::new()),
+            startup_verified: Arc::new(AtomicBool::new(false)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
+            child: Mutex::new(Some(child)),
+            accept: tokio::spawn(std::future::pending()),
+            _updates: PackageServer::acquire(0).await.unwrap(),
+            socket: temp.join("unused.sock"),
+            _lock: std::fs::File::create(temp.join("supervisor.lock")).unwrap(),
+        }
+    }
+
     pub async fn stop(&self) {
         if let Some(mut child) = self.child.lock().await.take() {
+            if let Some(pid) = child.id()
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
+        }
+    }
+
+    async fn shutdown_action(
+        &self,
+        mut parameters: Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<Value> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("secure browser shutdown flush budget exhausted");
+        }
+        let nonce = uuid::Uuid::new_v4().to_string();
+        parameters["operation"] = json!("browser");
+        parameters["nonce"] = json!(nonce);
+        parameters["expires_at_ms"] = json!(chrono::Utc::now().timestamp_millis() + 20000);
+        let bytes = Zeroizing::new(serde_json::to_vec(&parameters)?);
+        self.exchange_with_timeout(&nonce, &bytes, remaining).await
+    }
+
+    /// Flush uncommitted `localStorage` from all open web tabs before signaling
+    /// Chromium to exit. Chromium runs `StorageService` out-of-process and
+    /// terminates it without awaiting pending LevelDB commits on shutdown; closing
+    /// web tabs while keeping one loopback tab alive forces immediate
+    /// `StorageAreaImpl::OnNoBindings` commits, and reading `localStorage` on a
+    /// fresh uncached loopback origin drains `StorageService`'s FIFO LevelDB
+    /// task runner before Chromium exits.
+    async fn flush_storage_before_exit(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> (&'static str, usize) {
+        if self.connection.lock().await.is_none() {
+            return ("no_connection", 0);
+        }
+        let extract_tabs = |response: &Value| -> Vec<(String, String)> {
+            response["snapshot"]["tabs"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|row| {
+                            Some((
+                                row["id"].as_str()?.to_owned(),
+                                row["url"].as_str().unwrap_or_default().to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let step_timeout_ms = |cap_ms: u64| -> u64 {
+            deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .clamp(100, cap_ms as u128) as u64
+        };
+        let Ok(initial) = self
+            .shutdown_action(json!({"action": "tabs", "timeout_ms": 100}), deadline)
+            .await
+        else {
+            return ("tabs_failed", 0);
+        };
+        if initial["status"] != "ok" && !initial["snapshot"]["tabs"].is_array() {
+            return ("tabs_refused", 0);
+        }
+        let initial_tabs = extract_tabs(&initial);
+        // browser-background.js caps snapshot.tabs at 1500 UTF-8 bytes; <= 2 rows
+        // can never be truncated, so we only skip when all open tabs are visible
+        // and none are http(s).
+        if !initial_tabs.iter().any(|(_, url)| is_flushable_url(url)) && initial_tabs.len() <= 2 {
+            return ("no_web_tabs", 0);
+        }
+        let Ok(barrier) = FlushBarrier::start().await else {
+            return ("barrier_bind_failed", 0);
+        };
+        let Ok(created) = self
+            .shutdown_action(
+                json!({
+                    "action": "tabs_new",
+                    "url": barrier.keepalive_url(),
+                    "timeout_ms": step_timeout_ms(1500),
+                }),
+                deadline,
+            )
+            .await
+        else {
+            return ("keepalive_failed", 0);
+        };
+        let Some(keep_tab_id) = created["snapshot"]["tab_id"].as_str().map(str::to_owned) else {
+            return if created["status"] != "ok" {
+                ("keepalive_refused", 0)
+            } else {
+                ("keepalive_missing_tab", 0)
+            };
+        };
+        let mut tabs = extract_tabs(&created);
+        let mut closed_tabs = 0usize;
+        let mut attempted = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if tokio::time::Instant::now() >= deadline {
+                return ("close_timeout", closed_tabs);
+            }
+            let Some((tab_id, _)) = tabs
+                .iter()
+                .find(|(id, _)| id != &keep_tab_id && !attempted.contains(id))
+            else {
+                break;
+            };
+            let tab_id = tab_id.clone();
+            attempted.insert(tab_id.clone());
+            let Ok(closed) = self
+                .shutdown_action(
+                    json!({
+                        "action": "tabs_close",
+                        "tab_id": tab_id,
+                        "timeout_ms": step_timeout_ms(200),
+                    }),
+                    deadline,
+                )
+                .await
+            else {
+                return ("close_failed", closed_tabs);
+            };
+            if closed["reason"] == "tab_not_found" {
+                continue;
+            }
+            if closed["status"] != "ok" && !closed["snapshot"]["tabs"].is_array() {
+                return ("close_refused", closed_tabs);
+            }
+            closed_tabs += 1;
+            tabs = extract_tabs(&closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return ("barrier_timeout", closed_tabs);
+        }
+        let Ok(navigated) = self
+            .shutdown_action(
+                json!({
+                    "action": "navigate",
+                    "tab_id": keep_tab_id,
+                    "url": barrier.flush_url(),
+                    "timeout_ms": step_timeout_ms(3000),
+                }),
+                deadline,
+            )
+            .await
+        else {
+            return ("barrier_navigate_failed", closed_tabs);
+        };
+        if navigated["snapshot"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(FLUSH_SENTINEL)
+        {
+            return ("flushed", closed_tabs);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return ("barrier_timeout", closed_tabs);
+        }
+        match self
+            .shutdown_action(
+                json!({
+                    "action": "wait",
+                    "tab_id": keep_tab_id,
+                    "text": FLUSH_SENTINEL,
+                    "timeout_ms": step_timeout_ms(3000),
+                }),
+                deadline,
+            )
+            .await
+        {
+            Ok(waited)
+                if waited["snapshot"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(FLUSH_SENTINEL) =>
+            {
+                ("flushed", closed_tabs)
+            }
+            Ok(_) => ("barrier_incomplete", closed_tabs),
+            Err(_) => ("barrier_wait_failed", closed_tabs),
+        }
+    }
+
+    /// Flush open web tabs through `StorageService` and ask Chromium for a clean
+    /// `Normal` exit on `SIGINT` before escalating to `SIGKILL` on the browser
+    /// process group. On Linux Chromium, `SIGTERM` runs the fast `SessionEnded`
+    /// path which drops uncommitted cookies and kills `StorageService` early;
+    /// `SIGINT` runs `CloseAllBrowsers` (`exit_type=Normal`).
+    pub async fn shutdown_gracefully(&self, timeout: Duration) {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(mut child) = self.child.lock().await.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let pid = child.id();
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let kind = if self.context_browser {
+            "context_secure"
+        } else {
+            "secure"
+        };
+        tracing::info!(
+            browser = kind,
+            pid = pid.unwrap_or(0),
+            timeout_ms = timeout.as_millis() as u64,
+            "browser_shutdown_start"
+        );
+        let (flush_outcome, closed_tabs) = match flush_deadline(started, timeout) {
+            Some(limit) => self.flush_storage_before_exit(limit).await,
+            None => ("skipped_budget", 0),
+        };
+        tracing::info!(
+            browser = kind,
+            pid = pid.unwrap_or(0),
+            outcome = flush_outcome,
+            closed_tabs,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "browser_shutdown_flush"
+        );
+        if let Ok(Some(status)) = child.try_wait() {
+            tracing::info!(
+                browser = kind,
+                pid = pid.unwrap_or(0),
+                outcome = "exited_during_flush",
+                exit_code = status.code(),
+                signal = status.signal(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "browser_shutdown_complete"
+            );
+            return;
+        }
+        // Signal only the browser main process with SIGINT so Chromium performs
+        // a normal profile/cookie shutdown rather than SIGTERM's SessionEnded fast exit.
+        if let Some(pid) = pid
+            && pid > 1
+        {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGINT);
+            }
+            tracing::info!(
+                browser = kind,
+                pid,
+                method = "sigint",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "browser_shutdown_signal"
+            );
+        }
+        match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) => {
+                tracing::info!(
+                    browser = kind,
+                    pid = pid.unwrap_or(0),
+                    outcome = "exited",
+                    exit_code = status.code(),
+                    signal = status.signal(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "browser_shutdown_complete"
+                );
+            }
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!(
+                    browser = kind,
+                    pid = pid.unwrap_or(0),
+                    outcome = "forced_sigkill",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "secure browser did not exit within graceful shutdown budget; forcing termination"
+                );
+                if let Some(pid) = pid
+                    && pid > 1
+                {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
         }
     }
 
@@ -1522,7 +2643,7 @@ mod tests {
             for file in ["Preferences", "Secure Preferences"] {
                 std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
             }
-            let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
+            let installed = profile.join("Extensions").join(&id).join("1.0.3_0");
             if force {
                 std::fs::create_dir_all(&installed).unwrap();
                 for (name, bytes) in EXTENSION_FILES {
@@ -1566,7 +2687,7 @@ mod tests {
         for file in ["Preferences", "Secure Preferences"] {
             std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
         }
-        let installed = profile.join("Extensions").join(&id).join("1.0.2_0");
+        let installed = profile.join("Extensions").join(&id).join("1.0.3_0");
         std::fs::create_dir_all(&installed).unwrap();
         for (name, bytes) in EXTENSION_FILES {
             std::fs::write(installed.join(name), bytes).unwrap();
@@ -1683,5 +2804,850 @@ mod tests {
             assert_eq!(policy["RemoteDebuggingAllowed"], false);
             assert_eq!(policy["NativeMessagingUserLevelHosts"], false);
         }
+    }
+
+    fn seed_singleton_locks(profile: &Path, lock_target: &str) {
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
+        std::os::unix::fs::symlink(lock_target, profile.join("SingletonLock")).unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        std::os::unix::fs::symlink(
+            "/tmp/org.chromium.Chromium.stale/SingletonSocket",
+            profile.join("SingletonSocket"),
+        )
+        .unwrap();
+    }
+
+    fn spawn_and_reap_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .or_else(|_| std::process::Command::new("/bin/true").spawn())
+            .unwrap();
+        let pid = child.id();
+        let _ = child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn singleton_lock_same_host_live_pid_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let live_target = format!("{host}-{}", std::process::id());
+        seed_singleton_locks(&profile, &live_target);
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host live pid"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&live_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_same_host_dead_pid_is_kept_for_chromium() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let host = current_hostname().unwrap();
+        let dead_pid = spawn_and_reap_dead_pid();
+        let dead_target = format!("{host}-{dead_pid}");
+        seed_singleton_locks(&profile, &dead_target);
+
+        remove_stale_singleton_locks(&profile).unwrap();
+
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_ok(),
+                "{name} must be kept for same-host dead pid so Chromium reclaims it"
+            );
+        }
+        assert_eq!(
+            std::fs::read_link(profile.join("SingletonLock")).unwrap(),
+            PathBuf::from(&dead_target)
+        );
+    }
+
+    #[test]
+    fn singleton_lock_other_host_and_malformed_targets_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("browser-profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("Preferences"), br#"{"kept":true}"#).unwrap();
+
+        // 1. Another host (including hyphenated hostname) is removed.
+        seed_singleton_locks(&profile, "other-container-host-148");
+        remove_stale_singleton_locks(&profile).unwrap();
+        for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+            assert!(
+                std::fs::symlink_metadata(profile.join(name)).is_err(),
+                "{name} should be removed for foreign host"
+            );
+        }
+
+        // 2. Malformed symlink targets are removed.
+        for malformed in [
+            "no-pid-here",
+            "missingdash",
+            "-12345",
+            "host-0",
+            "host-0123",
+            "host-+123",
+            "host-99999999999",
+            "/tmp/path-123",
+        ] {
+            seed_singleton_locks(&profile, malformed);
+            remove_stale_singleton_locks(&profile).unwrap();
+            for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+                assert!(
+                    std::fs::symlink_metadata(profile.join(name)).is_err(),
+                    "{name} should be removed for malformed target {malformed:?}"
+                );
+            }
+        }
+
+        // 3. Non-symlink regular file at SingletonLock is treated as malformed and removed.
+        std::fs::write(profile.join("SingletonLock"), b"not-a-symlink").unwrap();
+        std::os::unix::fs::symlink("5990300499344696187", profile.join("SingletonCookie")).unwrap();
+        remove_stale_singleton_locks(&profile).unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+        assert!(std::fs::symlink_metadata(profile.join("SingletonCookie")).is_err());
+
+        // 4. Hyphenated current hostname is matched accurately on the last hyphen.
+        seed_singleton_locks(&profile, "worker-node-01-4242");
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-01").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_ok());
+        remove_stale_singleton_locks_for_host(&profile, "worker-node-02").unwrap();
+        assert!(std::fs::symlink_metadata(profile.join("SingletonLock")).is_err());
+
+        // 5. Profile data is preserved and symlinked profile directory is refused.
+        assert_eq!(
+            std::fs::read(profile.join("Preferences")).unwrap(),
+            br#"{"kept":true}"#
+        );
+        let symlinked = root.path().join("linked-profile");
+        std::os::unix::fs::symlink(&profile, &symlinked).unwrap();
+        assert!(remove_stale_singleton_locks(&symlinked).is_err());
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_signals_main_pid_only_and_waits_for_flush() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let flushed = root.path().join("flushed");
+        let helper_sig = root.path().join("helper-sig");
+        let script = root.path().join("fake-browser.py");
+        std::fs::write(
+            &script,
+            r#"import os, signal, subprocess, sys, time
+ready, flushed, helper_sig = sys.argv[1:4]
+helper = subprocess.Popen([
+    sys.executable, "-c",
+    "import pathlib, signal, sys, time\n"
+    "def on_sig(s, _f): pathlib.Path(sys.argv[1]).write_text(f'helper-sig-{s}'); sys.exit(0)\n"
+    "signal.signal(signal.SIGINT, on_sig)\n"
+    "signal.signal(signal.SIGTERM, on_sig)\n"
+    "time.sleep(30)\n",
+    helper_sig,
+])
+def on_int(_s, _f):
+    time.sleep(0.1)
+    with open(flushed, "w") as f:
+        f.write("flushed-sigint")
+    helper.kill()
+    helper.wait()
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(ready, "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.1)
+"#,
+        )
+        .unwrap();
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg(&script)
+            .arg(&ready)
+            .arg(&flushed)
+            .arg(&helper_sig);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake browser did not start");
+
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+
+        assert_eq!(std::fs::read_to_string(&flushed).unwrap(), "flushed-sigint");
+        assert!(
+            !helper_sig.exists(),
+            "helper child must not receive SIGINT/SIGTERM directly when signaling main browser PID"
+        );
+        assert!(!browser.alive().await);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_flushes_web_tabs_via_loopback_barrier_before_sigint() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let events = root.path().join("events");
+        let script = root.path().join("fake-browser-flush.py");
+        std::fs::write(
+            &script,
+            r#"import signal, sys, time
+ready, events = sys.argv[1:3]
+def on_int(_s, _f):
+    with open(events, "a") as f:
+        f.write("sigint\n")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(ready, "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command.arg(&script).arg(&ready).arg(&events);
+        let child = command.spawn().unwrap();
+        let (server_stream, mut ext_stream) = UnixStream::pair().unwrap();
+        let browser =
+            Browser::from_child_with_connection_for_test(root.path(), child, Some(server_stream))
+                .await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists());
+
+        let events_ext = events.clone();
+        let ext_task = tokio::spawn(async move {
+            let mut seen_actions = Vec::new();
+            let http = reqwest::Client::new();
+            let reply = |nonce: &str, body: Value| -> Vec<u8> {
+                let mut obj = body;
+                obj["nonce"] = json!(nonce);
+                serde_json::to_vec(&obj).unwrap()
+            };
+
+            // 1. tabs -> reports one open web tab.
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs");
+            seen_actions.push("tabs".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tabs": [{"id": "10", "url": "http://127.0.0.1:9999/storage", "active": true}]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 2. tabs_new -> loads /keepalive from FlushBarrier (no localStorage script).
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs_new");
+            let keep_url = req["url"].as_str().unwrap().to_owned();
+            assert!(keep_url.ends_with("/keepalive"), "keep_url={keep_url}");
+            let keep_body = http
+                .get(&keep_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(!keep_body.contains("localStorage"));
+            seen_actions.push("tabs_new".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": "keepalive", "tabs": [
+                    {"id": "11", "url": keep_url, "active": true},
+                    {"id": "10", "url": "http://127.0.0.1:9999/storage", "active": false}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 3. tabs_close -> closes web tab 10 while keepalive tab 11 stays open.
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs_close");
+            assert_eq!(req["tab_id"], "10");
+            seen_actions.push("tabs_close".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": "keepalive", "tabs": [
+                    {"id": "11", "url": keep_url, "active": true}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+
+            // 4. navigate -> loads /flush from FlushBarrier (triggers localStorage.getItem + sentinel).
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "navigate");
+            assert_eq!(req["tab_id"], "11");
+            let flush_url = req["url"].as_str().unwrap().to_owned();
+            assert!(flush_url.ends_with("/flush"), "flush_url={flush_url}");
+            let flush_body = http
+                .get(&flush_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(flush_body.contains("localStorage.getItem"));
+            assert!(flush_body.contains(FLUSH_SENTINEL));
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&events_ext)
+                .unwrap();
+            writeln!(file, "barrier-flushed").unwrap();
+            seen_actions.push("navigate".to_owned());
+            let resp = reply(
+                req["nonce"].as_str().unwrap(),
+                json!({"status": "ok", "snapshot": {"tab_id": "11", "text": FLUSH_SENTINEL, "tabs": [
+                    {"id": "11", "url": flush_url, "active": true}
+                ]}}),
+            );
+            write_native(&mut ext_stream, &resp).await.unwrap();
+            seen_actions
+        });
+
+        browser.shutdown_gracefully(Duration::from_secs(4)).await;
+        let seen = ext_task.await.unwrap();
+        assert_eq!(seen, vec!["tabs", "tabs_new", "tabs_close", "navigate"]);
+        let lines: Vec<String> = std::fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["barrier-flushed", "sigint"],
+            "flush barrier must complete before SIGINT is sent to Chromium"
+        );
+        assert!(!browser.alive().await);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_skips_barrier_when_only_blank_tabs_and_still_signals_if_flush_stalls()
+     {
+        let root = tempfile::tempdir().unwrap();
+        // 1. Blank-only browser skips tabs_new/tabs_close/navigate and sends SIGINT immediately.
+        let ready = root.path().join("blank-ready");
+        let exited = root.path().join("blank-exited");
+        let mut command = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('ok'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready)
+            .arg(&exited);
+        let (server_stream, mut ext_stream) = UnixStream::pair().unwrap();
+        let browser = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command.spawn().unwrap(),
+            Some(server_stream),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ext_task = tokio::spawn(async move {
+            let raw = read_native(&mut ext_stream).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["action"], "tabs");
+            let resp = serde_json::to_vec(&json!({
+                "nonce": req["nonce"],
+                "status": "ok",
+                "snapshot": {"tabs": [{"id": "1", "url": "about:blank", "active": true}]}
+            }))
+            .unwrap();
+            write_native(&mut ext_stream, &resp).await.unwrap();
+        });
+        browser.shutdown_gracefully(Duration::from_secs(3)).await;
+        ext_task.await.unwrap();
+        assert_eq!(std::fs::read_to_string(&exited).unwrap(), "ok");
+
+        // 2. Stalled extension during flush still falls through to SIGINT within the reserved exit budget.
+        let ready2 = root.path().join("stall-ready");
+        let exited2 = root.path().join("stall-exited");
+        let mut command2 = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command2)
+            .unwrap();
+        command2
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('sigint-after-stall'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready2)
+            .arg(&exited2);
+        let (server_stream2, _stalled_ext) = UnixStream::pair().unwrap();
+        let browser2 = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command2.spawn().unwrap(),
+            Some(server_stream2),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready2.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let started = tokio::time::Instant::now();
+        browser2
+            .shutdown_gracefully(Duration::from_millis(800))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            std::fs::read_to_string(&exited2).unwrap(),
+            "sigint-after-stall"
+        );
+
+        // 3. Initial `tabs` returning `page_not_ready` with a populated `snapshot.tabs`
+        // (e.g. an active tab still loading) still runs the flush barrier before SIGINT.
+        let ready3 = root.path().join("loading-ready");
+        let exited3 = root.path().join("loading-exited");
+        let mut command3 = Command::new("python3");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command3)
+            .unwrap();
+        command3
+            .args([
+                "-c",
+                "import signal, sys, time\n\
+def on_int(_s, _f): open(sys.argv[2], 'w').write('sigint-after-loading'); sys.exit(0)\n\
+signal.signal(signal.SIGINT, on_int)\n\
+open(sys.argv[1], 'w').write('ready')\n\
+while True: time.sleep(0.05)\n",
+            ])
+            .arg(&ready3)
+            .arg(&exited3);
+        let (server_stream3, mut ext_stream3) = UnixStream::pair().unwrap();
+        let browser3 = Browser::from_child_with_connection_for_test(
+            root.path(),
+            command3.spawn().unwrap(),
+            Some(server_stream3),
+        )
+        .await;
+        for _ in 0..100 {
+            if ready3.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ext_task3 = tokio::spawn(async move {
+            let mut actions = Vec::new();
+            let reply = |nonce: &str, body: Value| -> Vec<u8> {
+                let mut obj = body;
+                obj["nonce"] = json!(nonce);
+                serde_json::to_vec(&obj).unwrap()
+            };
+            // tabs returns status=refused (page_not_ready) but includes snapshot.tabs.
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({
+                        "status": "refused",
+                        "reason": "page_not_ready: retry snapshot after navigation",
+                        "snapshot": {"tabs": [
+                            {"id": "20", "url": "http://127.0.0.1:9999/loading", "active": true},
+                            {"id": "21", "url": "http://127.0.0.1:9999/storage", "active": false}
+                        ]}
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            // tabs_new -> keepalive tab 22
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            let keep_url = req["url"].as_str().unwrap().to_owned();
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({
+                        "status": "ok",
+                        "snapshot": {"tab_id": "22", "tabs": [
+                            {"id": "22", "url": keep_url, "active": true},
+                            {"id": "21", "url": "http://127.0.0.1:9999/storage", "active": false}
+                        ]}
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            // tabs_close -> closes tab 21
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({"status": "ok", "snapshot": {"tab_id": "22", "tabs": [{"id": "22", "url": keep_url, "active": true}]}}),
+                ),
+            )
+            .await
+            .unwrap();
+            // navigate -> /flush
+            let raw = read_native(&mut ext_stream3).await.unwrap();
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            actions.push(req["action"].as_str().unwrap().to_owned());
+            write_native(
+                &mut ext_stream3,
+                &reply(
+                    req["nonce"].as_str().unwrap(),
+                    json!({"status": "ok", "snapshot": {"tab_id": "22", "text": FLUSH_SENTINEL, "tabs": [{"id": "22", "url": req["url"], "active": true}]}}),
+                ),
+            )
+            .await
+            .unwrap();
+            actions
+        });
+        browser3.shutdown_gracefully(Duration::from_secs(4)).await;
+        assert_eq!(
+            ext_task3.await.unwrap(),
+            vec!["tabs", "tabs_new", "tabs_close", "navigate"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&exited3).unwrap(),
+            "sigint-after-loading"
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_escalates_to_sigkill_after_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let ready = root.path().join("ready");
+        let mut command = Command::new("/bin/sh");
+        Identity::resolve(None)
+            .unwrap()
+            .prepare(&mut command)
+            .unwrap();
+        command
+            .arg("-c")
+            .arg("trap '' INT TERM; printf ready > \"$1\"; sleep 30")
+            .arg("fake-hung-browser")
+            .arg(&ready);
+        let child = command.spawn().unwrap();
+        let browser = Browser::from_child_for_test(root.path(), child).await;
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "fake hung browser did not start");
+
+        let started = tokio::time::Instant::now();
+        browser
+            .shutdown_gracefully(Duration::from_millis(200))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!browser.alive().await);
+    }
+
+    #[test]
+    fn refresh_extension_clears_previous_nyxid_extension_and_preserves_unrelated() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("Default");
+        std::fs::create_dir(&profile).unwrap();
+        let old_id = "a".repeat(32);
+        let new_id = extension_pin().extension_id;
+        assert_ne!(old_id, new_id);
+        let old_manifest = json!({
+            "manifest_version": 3,
+            "name": "NyxID saved login filler",
+            "version": "1.0.1"
+        });
+        let prefs = json!({
+            "extensions": {
+                "settings": {
+                    &old_id: {"location": 7, "manifest": old_manifest},
+                    "unrelated": {"location": 1, "manifest": {"name": "Other Extension"}}
+                }
+            },
+            "protection": {
+                "macs": {
+                    "extensions": {
+                        "settings": {
+                            &old_id: "old-mac",
+                            "unrelated": "keep-mac"
+                        }
+                    }
+                }
+            },
+            "other": {"keep": "website preferences"}
+        });
+        for file in ["Preferences", "Secure Preferences"] {
+            std::fs::write(profile.join(file), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        }
+        let old_dir = profile.join("Extensions").join(&old_id).join("1.0.1_0");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(
+            old_dir.join("manifest.json"),
+            serde_json::to_vec(&old_manifest).unwrap(),
+        )
+        .unwrap();
+
+        refresh_extension(root.path(), true).unwrap();
+
+        assert!(
+            !profile.join("Extensions").join(&old_id).exists(),
+            "previous NyxID extension directory must be removed"
+        );
+        for file in ["Preferences", "Secure Preferences"] {
+            let repaired: Value =
+                serde_json::from_slice(&std::fs::read(profile.join(file)).unwrap()).unwrap();
+            assert!(
+                repaired["extensions"]["settings"].get(&old_id).is_none(),
+                "old extension ID must be removed from {file}"
+            );
+            assert!(
+                repaired["protection"]["macs"]["extensions"]["settings"]
+                    .get(&old_id)
+                    .is_none(),
+                "old extension MAC must be removed from {file}"
+            );
+            assert_eq!(
+                repaired["extensions"]["settings"]["unrelated"],
+                prefs["extensions"]["settings"]["unrelated"]
+            );
+            assert_eq!(
+                repaired["protection"]["macs"]["extensions"]["settings"]["unrelated"],
+                "keep-mac"
+            );
+            assert_eq!(repaired["other"], prefs["other"]);
+        }
+    }
+
+    #[test]
+    fn inspect_policy_detects_linux_and_macos_extension_id_and_package_hash_mismatches() {
+        use super::super::browser_layout::Layout;
+        let current = extension_pin();
+        let other_id = "a".repeat(32);
+        let other_hash = "0".repeat(64);
+        assert_ne!(other_id, current.extension_id);
+
+        for (macos, layout) in [
+            (false, Layout::DebianChromium),
+            (false, Layout::SnapChromium),
+            (false, Layout::GoogleChrome),
+            (true, Layout::GoogleChrome),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("test-cli");
+            std::fs::write(&executable, b"test executable").unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::Missing
+            );
+            install(
+                root.path(),
+                &executable,
+                "http://127.0.0.1:32248/update.xml",
+                macos,
+                layout,
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::Current
+            );
+
+            // Simulated newer binary with a different extension ID.
+            let next_id_pin = ExtensionPin {
+                version: "1.0.3".into(),
+                extension_id: other_id.clone(),
+                sha256: other_hash.clone(),
+            };
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &next_id_pin),
+                PolicyStatus::ExtensionIdMismatch {
+                    expected: other_id.clone(),
+                    policy: Some(current.extension_id.clone()),
+                    manifest: Some(current.extension_id.clone()),
+                }
+            );
+
+            // Simulated newer binary with the same extension ID but updated CRX package hash.
+            let next_hash_pin = ExtensionPin {
+                version: "1.0.3".into(),
+                extension_id: current.extension_id.clone(),
+                sha256: other_hash.clone(),
+            };
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &next_hash_pin),
+                PolicyStatus::PackageHashMismatch {
+                    expected_sha256: other_hash.clone(),
+                    installed_sha256: Some(current.sha256.clone()),
+                }
+            );
+
+            // Only the native-host manifest names a stale extension ID.
+            let manifest_path = if macos {
+                root.path().join(
+                    "Library/Google/Chrome/NativeMessagingHosts/dev.nyxid.machine_filler.json",
+                )
+            } else {
+                root.path()
+                    .join(layout.native_hosts())
+                    .join("dev.nyxid.machine_filler.json")
+            };
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_vec(&json!({
+                    "name": NATIVE_HOST,
+                    "path": "/opt/nyxid/machine-browser/native-host",
+                    "type": "stdio",
+                    "allowed_origins": [format!("chrome-extension://{other_id}/")]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                inspect_policy_at(root.path(), macos, layout, &current),
+                PolicyStatus::ExtensionIdMismatch {
+                    expected: current.extension_id.clone(),
+                    policy: Some(current.extension_id.clone()),
+                    manifest: Some(other_id.clone()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_setup_command_matches_install_mode_and_profile_without_leaking_paths() {
+        use nyxid_machine::config::{Config, ManagedBrowserConfig};
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(".nyxid-node");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        let base_config = Config {
+            shell: true,
+            files: true,
+            browser: Some(true),
+            managed_browser: Some(ManagedBrowserConfig {
+                binary: PathBuf::from("/usr/bin/chromium"),
+                data_dir: default_dir.join("managed-desktop"),
+                update_port: 32248,
+                container: false,
+            }),
+            ..Default::default()
+        };
+
+        // Single-user default without native updater -> no outer sudo.
+        let cmd = recovery_setup_command_for(&base_config, &default_dir, Some(home.path()), None);
+        assert_eq!(cmd, "nyxid node setup --machine --browser");
+        assert!(!cmd.starts_with("sudo "));
+
+        // Single-user default with native updater active binary -> invokes active binary via ~.
+        std::fs::create_dir_all(default_dir.join("machine-update")).unwrap();
+        std::fs::write(default_dir.join("machine-update/active"), b"bin").unwrap();
+        let cmd = recovery_setup_command_for(&base_config, &default_dir, Some(home.path()), None);
+        assert_eq!(
+            cmd,
+            "~/.nyxid-node/machine-update/active node setup --machine --browser"
+        );
+        assert!(!cmd.contains(home.path().to_str().unwrap()));
+
+        // Single-user named profile with --computer.
+        let profile_dir = home.path().join(".nyxid-node/profiles/work");
+        std::fs::create_dir_all(profile_dir.join("machine-update")).unwrap();
+        std::fs::write(profile_dir.join("machine-update/active"), b"bin").unwrap();
+        let computer_config = Config {
+            computer: true,
+            ..base_config.clone()
+        };
+        let cmd =
+            recovery_setup_command_for(&computer_config, &profile_dir, Some(home.path()), None);
+        assert_eq!(
+            cmd,
+            "~/.nyxid-node/profiles/work/machine-update/active node setup --machine --computer --browser --profile work"
+        );
+
+        // Separated Linux VM default and named profile -> outer sudo + --separate-users.
+        let sep_config = Config {
+            agent_user: Some("nyxagent-prod".into()),
+            browser_user: Some("nyxbrowser-prod".into()),
+            ..base_config.clone()
+        };
+        let cmd = recovery_setup_command_for(
+            &sep_config,
+            Path::new("/var/lib/nyxid-machine/default/node"),
+            Some(home.path()),
+            None,
+        );
+        assert_eq!(
+            cmd,
+            "sudo nyxid node setup --machine --browser --separate-users"
+        );
+
+        let cmd = recovery_setup_command_for(
+            &sep_config,
+            Path::new("/var/lib/nyxid-machine/prod/node"),
+            Some(home.path()),
+            None,
+        );
+        assert_eq!(
+            cmd,
+            "sudo nyxid node setup --machine --browser --separate-users --profile prod"
+        );
     }
 }
