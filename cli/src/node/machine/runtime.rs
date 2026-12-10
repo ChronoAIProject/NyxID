@@ -5717,8 +5717,12 @@ while True:
                 jobs::Exec {
                     scope: cancellation::Scope::default(),
                     job_id: job_id.clone(),
+                    // Keep /bin/sh alive as the group leader on every POSIX
+                    // shell (macOS bash exec-optimizes a single command, while
+                    // Linux dash always forks) so shutdown exercises process-
+                    // group SIGTERM grace rather than only a direct child PID.
                     command: format!(
-                        "python3 '{}' '{}' '{}'",
+                        "python3 '{}' '{}' '{}'; true",
                         job_script.display(),
                         job_ready.display(),
                         events.display(),
