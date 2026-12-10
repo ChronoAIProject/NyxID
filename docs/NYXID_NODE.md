@@ -602,11 +602,16 @@ The agent handles the full reconnection lifecycle:
 
 The agent handles `SIGINT` (Ctrl+C) and `SIGTERM` gracefully:
 
-1. Stop accepting new proxy requests
-2. Wait up to 30 seconds for in-flight requests to complete
-3. Force shutdown if requests remain after the deadline
+1. Stop accepting new proxy requests and disconnect active sessions
+2. On machine nodes, fence active turns, release owner control on every display, stop desktop captures and cua drivers, and cancel running jobs (each job gets up to 2 seconds after `SIGTERM` before `SIGKILL`)
+3. Close all running Secure, Developer and separated-context Chromium instances concurrently within a shared 5-second grace budget so site storage (`localStorage`, cookies and preferences) flushes to disk before escalating any unresponsive browser process group to `SIGKILL`:
+   - For any browser with open web tabs, open an ephemeral loopback keepalive tab, close all other tabs (triggering Chromium's immediate `StorageAreaImpl::OnNoBindings` commit), and navigate the keepalive tab to a fresh uncached loopback flush page that performs a read-only `localStorage.getItem` round-trip through Chromium's out-of-process `StorageService` LevelDB task runner
+   - Secure browsers then receive `SIGINT` on the main browser PID (so Chromium runs its `Normal` close path to flush cookies and preferences instead of `SIGTERM`'s fast `SessionEnded` exit)
+   - Developer browsers then receive CDP `Browser.close` over the supervisor pipe (falling back to `SIGINT` on the main browser PID if the pipe cannot accept the command)
+   - The update journal and mailbox remain untouched
+4. Wait up to 30 seconds for any remaining in-flight proxy requests to complete, then force shutdown if requests remain after the deadline
 
-In-flight requests are tracked with an atomic counter that increments when a request starts and decrements when it completes.
+In-flight proxy requests are tracked with an atomic counter that increments when a request starts and decrements when it completes. The 2-second job grace plus 5-second shared browser grace fits inside Docker's default 10-second `docker stop` timeout and the container updater's 10-second stop window. Native systemd units (`KillMode=mixed`, with separated VM supervisor units ordered `After=` their display services) and macOS launchd (`launchctl bootout` / `kickstart -k`) send `SIGTERM` to `nyxid node start` and use the same graceful shutdown path.
 
 ---
 
@@ -941,7 +946,17 @@ use the setup page command to pin the deployed server release. See
 Chromium, Pan-CJK and color emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
 The supervisor drops privileges: shell/file tools use `agent`, while Chromium
 and cua use `browser`. The browser profile is private; X authentication is
-unavailable to `agent`. Chromium retains its renderer sandbox through user and
+unavailable to `agent`. On container start, the entrypoint removes stale
+container-local X11 locks/sockets (`/tmp/.X*-lock`, `/tmp/.X11-unix/X*`),
+`xauth` lock files, D-Bus/AT-SPI sockets and Chromium temp directories left by
+an unclean stop, starts each Xvfb and desktop helper in its own session so
+`tini -g` forwards `SIGTERM` to `nyxid` without terminating Xvfb while browsers
+flush, and verifies each Xvfb display with `xdpyinfo` before starting D-Bus or
+the node. Supervisor-locked browser startup removes foreign-host or malformed
+`SingletonLock`, `SingletonCookie` and `SingletonSocket` entries from persisted
+profiles before launching Chromium (preserving same-host locks for Chromium to
+reclaim when dead or honor if still live), and separated-context startup removes
+stale per-context `tmp/bus` sockets. Chromium retains its renderer sandbox through user and
 PID namespaces. The generated Docker command supplies the shipped seccomp
 profile with `--security-opt seccomp=...`, allowing those namespaces without
 added capabilities. Do not add `--no-sandbox`; see the sandbox instructions
