@@ -43,7 +43,8 @@ describe("login key draft owner authority", () => {
     expect(submit).toBeEnabled();
     await user.clear(name);
     expect(submit).toBeDisabled();
-    await user.type(name, "x".repeat(65));
+    await user.paste("x".repeat(65));
+    expect(name).toHaveValue("x".repeat(65));
     expect(submit).toBeDisabled();
     expect(onApprove).not.toHaveBeenCalled();
   });
