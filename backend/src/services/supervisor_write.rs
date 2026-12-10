@@ -1199,6 +1199,7 @@ pub(crate) async fn decide(
         })
     })
     .await?;
+    super::approval_service::notify_decision_waiters(db, &request.id);
     Ok(Some(allowed))
 }
 

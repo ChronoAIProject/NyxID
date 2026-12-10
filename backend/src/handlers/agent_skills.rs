@@ -1660,6 +1660,41 @@ pub async fn history(
     Ok(Json(skills::history(&state.db, &agent).await?))
 }
 
+/// Inspect an attached pin without entering the authoring lifecycle.
+pub async fn instructions(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> AppResult<Json<skills::SkillInstructions>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let person = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &person).await?;
+    let agent = team::agent(&state.db, &person, &id).await?;
+    let pin = agent
+        .skills
+        .iter()
+        .find(|pin| pin.skill_id == skill_id)
+        .ok_or_else(|| AppError::NotFound("Attached skill not found".into()))?;
+    let reader = Reader {
+        state: &state,
+        person: &person,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    Ok(Json(
+        skills::inspect_pinned(
+            &AgentOwnerReader {
+                bound_downloads: !pin.disabled,
+                reader: &reader,
+                agent: &agent,
+            },
+            pin,
+        )
+        .await?,
+    ))
+}
+
 #[derive(Debug, Serialize)]
 pub struct ImproveResponse {
     pub proposal_id: String,

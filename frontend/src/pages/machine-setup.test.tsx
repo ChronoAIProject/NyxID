@@ -17,6 +17,7 @@ const mock = vi.hoisted(() => ({
   decide: vi.fn(),
   navigate: vi.fn(),
   setup: undefined as unknown,
+  pairDecision: undefined as unknown,
   pairPending: false,
   search: {} as Record<string, string>,
 }));
@@ -24,7 +25,10 @@ vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
   useSearch: () => mock.search,
   useNavigate: () => mock.navigate,
-  Link: ({ children }: { children: React.ReactNode }) => <a href="/assistant/machines">{children}</a>,
+  Link: ({ children, to, search }: { children: React.ReactNode; to: string; search?: Record<string, string> }) => {
+    const query = new URLSearchParams(search).toString();
+    return <a href={query ? `${to}?${query}` : to}>{children}</a>;
+  },
 }));
 vi.mock("@/components/shared/org-scope-select", () => ({
   OrgScopeSelect: () => <span>Personal account</span>,
@@ -58,12 +62,13 @@ vi.mock("@/hooks/use-machines", () => ({
   useCreateMachineSetup: () => ({ mutateAsync: mock.create }),
   issueMachineSetup: mock.issue,
   useMachinePairPreview: () => ({ mutateAsync: mock.preview }),
-  useMachinePairDecision: () => ({ mutateAsync: mock.decide, isPending: mock.pairPending }),
+  useMachinePairDecision: () => ({ mutateAsync: mock.decide, data: mock.pairDecision, isPending: mock.pairPending }),
 }));
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   mock.setup = undefined;
+  mock.pairDecision = undefined;
   mock.pairPending = false;
   mock.search = {};
   sessionStorage.clear();
@@ -171,6 +176,32 @@ it("locks pairing decisions and review controls while approval is pending", asyn
   fireEvent.click(screen.getByRole("button", { name: "Approve pairing" }));
   expect(mock.decide).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["connected", "Review which agents can use this machine and approve any permissions they still need."],
+  ["selection_required", "Choose a workspace mode to finish setting up agent access."],
+])("opens the paired machine's Access section from the %s status", async (status, nextStep) => {
+  mock.search = { code: "ABCD-2345" };
+  mock.preview.mockResolvedValue({ hostname: "work-vm", os: "linux", choices });
+  const view = render(<MachinePairPage />);
+  fireEvent.click(screen.getByRole("button", { name: "Review" }));
+  await screen.findByText("work-vm");
+  mock.pairDecision = { id: "machine-123", status: "approved" };
+  view.rerender(<MachinePairPage />);
+  expect(screen.getByRole("status")).toHaveTextContent("Approved. Waiting for the machine");
+  expect(screen.queryByRole("link", { name: "Review machine access" })).not.toBeInTheDocument();
+
+  mock.setup = { id: "machine-123", status };
+  view.rerender(<MachinePairPage />);
+  const progress = screen.getByRole("status");
+  expect(progress).toHaveTextContent("Machine connected");
+  expect(progress).toHaveTextContent(nextStep);
+  expect(screen.getByRole("link", { name: "Review machine access" })).toHaveAttribute(
+    "href",
+    "/assistant/machines?machine=machine-123&section=access",
+  );
+});
+
 it("quotes setup credentials and URLs, installs the CLI if missing and preserves chosen capabilities", () => {
   const token = `nyx_nreg_${"b".repeat(64)}`;
   const host = machineSetupCommand(

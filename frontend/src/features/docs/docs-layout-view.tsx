@@ -126,9 +126,10 @@ function SidebarGroups({
                     to="/docs/$"
                     params={{ _splat: page.slug }}
                     onClick={onNavigate}
-                    className={`block rounded-md px-3 py-1.5 transition-colors ${
+                    aria-current={active ? "page" : undefined}
+                    className={`docs-nav-link block rounded-md px-3 py-1.5 transition-colors ${
                       active
-                        ? "type-row-title bg-overlay-strong text-foreground"
+                        ? "type-row-title text-foreground"
                         : "type-body text-muted-foreground hover:bg-overlay hover:text-foreground"
                     }`}
                   >
@@ -266,8 +267,9 @@ export function DocsLayout({
       </header>
 
       {hideNav ? (
-        <div className="mx-auto max-w-5xl px-4 pt-14 sm:px-6">
-          <main tabIndex={-1} className="py-10">{children}</main>
+        // The landing page sets its own width so its hero glow can run edge to edge under the bar.
+        <div className="pt-14">
+          <main tabIndex={-1}>{children}</main>
         </div>
       ) : (
         <div className="mx-auto flex max-w-7xl gap-8 px-4 pt-14 sm:px-6">

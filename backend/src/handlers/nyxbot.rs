@@ -615,12 +615,25 @@ pub struct ChannelAgentResponse {
     delivery_failed_at: Option<chrono::DateTime<Utc>>,
     created_at: chrono::DateTime<Utc>,
 }
+impl ChannelAgentResponse {
+    fn with_org_amounts(mut self, row: &NyxbotChannel) -> Self {
+        if let (Some(binding), Some(view)) = (&row.org_specialist, self.org_specialist.as_mut()) {
+            view["daily_credits"] = json!(binding.guests.daily_credits);
+            view["default_daily_credits"] = json!(
+                crate::services::org_channel_service::management::default_daily_credits()
+                    .to_string()
+            );
+        }
+        self
+    }
+}
 impl From<&NyxbotChannel> for ChannelAgentResponse {
     fn from(row: &NyxbotChannel) -> Self {
         Self {
-            org_specialist: row.org_specialist.as_ref().map(|b|json!({"org_id":b.org_id,"guest_enabled":b.guests.enabled,
-                "delegated_service_ids":b.guests.service_ids,"daily_credits":b.guests.daily_credits,
-                "guest_revision":b.guests.revision,"default_daily_credits":crate::services::org_channel_service::management::default_daily_credits().to_string()})),
+            org_specialist: row.org_specialist.as_ref().map(|b| json!({
+                "org_id": b.org_id, "guest_enabled": b.guests.enabled,
+                "delegated_service_ids": b.guests.service_ids, "guest_revision": b.guests.revision,
+            })),
             guest_access_description: if row.org_specialist.is_some() {
                 crate::services::org_channel_service::management::ORG_GUEST_EXPLANATION
             } else {
@@ -1817,7 +1830,7 @@ async fn connect_tool_inner(
         )
         .await?;
     let mut value = json!({
-        "channel_agent": ChannelAgentResponse::from(&row),
+        "channel_agent": ChannelAgentResponse::from(&row).with_org_amounts(&row),
         "agent": agent.name,
         "link": link_json(&row, &link),
         "note": if row.org_specialist.is_some() {
@@ -2715,20 +2728,30 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
     }
     let mut readiness_by_agent = std::collections::HashMap::new();
     let on = thread_follow::enabled(state, owner).await?;
-    let manageable = crate::services::org_channel_service::management::manageable_agents(
+    let rights = crate::services::org_channel_service::management::channel_page_rights(
         &state.db, owner, &rows,
     )
     .await?;
     let mut channel_agents = Vec::with_capacity(rows.len());
     for row in &rows {
-        let mut value = serde_json::to_value(ChannelAgentResponse::from(row))
+        let response = ChannelAgentResponse::from(row);
+        let response = if row
+            .org_specialist
+            .as_ref()
+            .is_some_and(|binding| rights.amount_owners.contains(&binding.org_id))
+        {
+            response.with_org_amounts(row)
+        } else {
+            response
+        };
+        let mut value = serde_json::to_value(response)
             .map_err(|error| AppError::Internal(error.to_string()))?;
         if row.org_specialist.is_some() {
-            value["can_manage"] = json!(
-                row.agent_id
-                    .as_ref()
-                    .is_some_and(|id| manageable.contains(id))
-            );
+            let can_manage = row
+                .agent_id
+                .as_ref()
+                .is_some_and(|id| rights.manageable_agents.contains(id));
+            value["can_manage"] = json!(can_manage);
         }
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             value["discord_intake"] = json!(intake);
@@ -2934,7 +2957,7 @@ pub async fn connect_channel(
     let agent = requested_agent(&state, &owner, body.agent_id.as_deref()).await?;
     let (row, link) = connect(&state, &owner, None, &body.bot_id, &agent).await?;
     Ok(Json(json!({
-        "channel_agent": ChannelAgentResponse::from(&row),
+        "channel_agent": ChannelAgentResponse::from(&row).with_org_amounts(&row),
         "link": link_json(&row, &link),
     })))
 }

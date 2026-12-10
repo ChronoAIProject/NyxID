@@ -492,39 +492,21 @@ fn node_session_info(
     }
 }
 
+#[cfg(test)]
 fn audit_event_data_with_owner(
     actor_user_id: &str,
     owner_user_id: &str,
-    mut event_data: serde_json::Value,
+    event_data: serde_json::Value,
 ) -> serde_json::Value {
-    if actor_user_id != owner_user_id
-        && let serde_json::Value::Object(ref mut object) = event_data
-    {
-        object.insert(
-            "owner_user_id".to_string(),
-            serde_json::Value::String(owner_user_id.to_string()),
-        );
-    }
-    event_data
+    node_service::owner_attributed_metadata(actor_user_id, owner_user_id, event_data)
 }
 
+#[cfg(test)]
 fn transfer_audit_event_data(
     actor_user_id: &str,
     result: &node_service::TransferNodeResult,
 ) -> serde_json::Value {
-    audit_event_data_with_owner(
-        actor_user_id,
-        &result.new_owner_user_id,
-        serde_json::json!({
-            "actor_user_id": actor_user_id,
-            "node_id": &result.node_id,
-            "previous_owner_user_id": &result.previous_owner_user_id,
-            "new_owner_user_id": &result.new_owner_user_id,
-            "deactivated_bindings_count": result.deactivated_bindings_count,
-            "cleared_user_service_count": result.cleared_user_service_count,
-            "deactivated_pending_credentials_count": result.deactivated_pending_credentials_count,
-        }),
-    )
+    node_service::transfer_audit_event_data(actor_user_id, result)
 }
 
 use node_pending_credential_service::DELIVERY_UNKNOWN;
@@ -1040,36 +1022,18 @@ pub async fn create_registration_token(
     }
 
     let (token_id, raw_token, expires_at): (String, String, chrono::DateTime<chrono::Utc>) =
-        node_service::create_registration_token_for_actor(
+        node_service::create_registration_token_for_actor_with_audit(
             &state.db,
             &user_id_str,
             owner_user_id,
             &body.name,
             state.config.node_max_per_user,
             state.config.node_registration_token_ttl_secs,
+            node_service::RegistrationTokenAudit::Human {
+                actor: audit_service::AuditActor::from_auth_user(&auth_user),
+            },
         )
         .await?;
-    let owner_differs = owner_user_id != user_id_str;
-    let owner_user_id_for_audit = owner_user_id.to_string();
-    let event_data = if owner_differs {
-        serde_json::json!({
-            "token_id": &token_id,
-            "name": &body.name,
-            "owner_user_id": &owner_user_id_for_audit,
-        })
-    } else {
-        serde_json::json!({
-            "token_id": &token_id,
-            "name": &body.name,
-        })
-    };
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_registration_token_created",
-        Some(event_data),
-    );
 
     Ok(Json(CreateRegistrationTokenResponse {
         token_id,
@@ -1210,24 +1174,23 @@ pub async fn delete_node(
 ) -> AppResult<impl IntoResponse> {
     let user_id_str = auth_user.user_id.to_string();
     node_service::guard_retired_hosted_node_mutation(&state.db, &node_id, "delete").await?;
-    let node = node_service::get_node(&state.db, &user_id_str, &node_id).await?;
 
-    node_service::delete_node(&state.db, &user_id_str, &node_id).await?;
-    let _ = state
+    node_service::delete_node_with_audit(
+        &state.db,
+        &user_id_str,
+        &node_id,
+        node_service::DeleteNodeAudit::Human {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        },
+    )
+    .await?;
+    if let Err(error) = state
         .node_dispatch
         .disconnect(&node_id, 4006, "node deleted")
-        .await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_deleted",
-        Some(audit_event_data_with_owner(
-            &user_id_str,
-            &node.user_id,
-            serde_json::json!({ "node_id": &node_id }),
-        )),
-    );
+        .await
+    {
+        tracing::warn!(node_id = %node_id, %error, "Failed to close deleted node connection");
+    }
 
     emit_event(
         state.telemetry.as_deref(),
@@ -1253,36 +1216,40 @@ pub async fn rotate_token(
 ) -> AppResult<Json<RotateTokenResponse>> {
     let user_id_str = auth_user.user_id.to_string();
     node_service::guard_retired_hosted_node_mutation(&state.db, &node_id, "rotate").await?;
-    let node = node_service::get_node(&state.db, &user_id_str, &node_id).await?;
 
-    let (raw_token, raw_signing_secret) =
-        node_service::rotate_auth_token(&state.db, &state.encryption_keys, &user_id_str, &node_id)
-            .await?;
+    let (raw_token, raw_signing_secret) = node_service::rotate_auth_token_with_audit(
+        &state.db,
+        &state.encryption_keys,
+        &user_id_str,
+        &node_id,
+        Some(node_service::RotateNodeTokenAudit::Human {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        }),
+    )
+    .await?;
 
     // Disconnect the node since its old token is now invalid
-    if state
+    match state
         .node_dispatch
         .disconnect(&node_id, 4002, "node credentials rotated")
-        .await?
+        .await
     {
-        node_service::set_node_status(
-            &state.db,
-            &node_id,
-            crate::models::node::NodeStatus::Offline,
-        )
-        .await?;
+        Ok(true) => {
+            if let Err(error) = node_service::set_node_status(
+                &state.db,
+                &node_id,
+                crate::models::node::NodeStatus::Offline,
+            )
+            .await
+            {
+                tracing::warn!(node_id = %node_id, %error, "Failed to persist rotated node disconnect status");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(node_id = %node_id, %error, "Failed to close rotated node connection");
+        }
     }
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_token_rotated",
-        Some(audit_event_data_with_owner(
-            &user_id_str,
-            &node.user_id,
-            serde_json::json!({ "node_id": &node_id }),
-        )),
-    );
 
     Ok(Json(RotateTokenResponse {
         auth_token: raw_token,
@@ -1317,26 +1284,22 @@ pub async fn transfer_node(
     let node = node_service::get_node(&state.db, &user_id_str, &node_id).await?;
     let previous_owner = node_service::owner_info_for_node(&state.db, &node).await?;
 
-    let result = node_service::transfer_node_owner(
+    let result = node_service::transfer_node_owner_with_audit(
         &state.db,
         &state.encryption_keys,
         &user_id_str,
         &node_id,
         &body.new_owner_user_id,
         state.config.node_max_per_user,
+        node_service::TransferNodeAudit::Human {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        },
     )
     .await?;
 
     let mut transferred_node = node.clone();
     transferred_node.user_id = result.new_owner_user_id.clone();
     let new_owner = node_service::owner_info_for_node(&state.db, &transferred_node).await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_transferred",
-        Some(transfer_audit_event_data(&user_id_str, &result)),
-    );
 
     Ok(Json(TransferNodeResponse {
         node_id: result.node_id,
@@ -1355,7 +1318,7 @@ pub async fn push_pending_credential(
     Json(body): Json<PushPendingCredentialRequest>,
 ) -> AppResult<Json<PendingCredentialInfo>> {
     let user_id_str = auth_user.user_id.to_string();
-    let pending = node_pending_credential_service::create_pending_credential(
+    let pending = node_pending_credential_service::create_pending_credential_with_audit(
         &state.db,
         &user_id_str,
         &node_id,
@@ -1368,20 +1331,11 @@ pub async fn push_pending_credential(
             ttl_secs: state.config.node_pending_credential_ttl_secs,
             remote_crypto: body.remote_crypto.unwrap_or(false),
         },
+        node_pending_credential_service::CreatePendingCredentialAudit::Human {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        },
     )
     .await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_credential_push_created",
-        Some(serde_json::json!({
-            "node_id": &pending.node_id,
-            "service_slug": &pending.service_slug,
-            "injection_method": pending.injection_method.as_str(),
-            "owner_user_id": &pending.owner_user_id,
-        })),
-    );
 
     if let Err(err) = state
         .node_dispatch
@@ -1956,29 +1910,18 @@ pub async fn cancel_pending_credential(
     Path((node_id, pending_id)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
     let user_id_str = auth_user.user_id.to_string();
-    let pending = node_pending_credential_service::cancel_pending_credential(
+    let _ = node_pending_credential_service::cancel_pending_credential_with_audit(
         &state.db,
         &user_id_str,
         &node_id,
         &pending_id,
+        Some(
+            node_pending_credential_service::CancelPendingCredentialAudit::Human {
+                actor: audit_service::AuditActor::from_auth_user(&auth_user),
+            },
+        ),
     )
     .await?;
-
-    if RciAuditSubject::pending_is_rci(&pending) {
-        log_rci_for_pending_user(&state, &auth_user, &pending, RciAuditEventKind::Canceled);
-    } else {
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "node_credential_push_canceled",
-            Some(serde_json::json!({
-                "node_id": &pending.node_id,
-                "pending_credential_id": &pending.id,
-                "service_slug": &pending.service_slug,
-                "owner_user_id": &pending.owner_user_id,
-            })),
-        );
-    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2056,23 +1999,15 @@ pub async fn create_binding(
         .ok_or_else(|| AppError::NotFound("Service not found".to_string()))?;
 
     super::services_helpers::require_catalog_row_read(&state, &auth_user, &service).await?;
-    let binding =
-        node_service::create_binding(&state.db, &user_id_str, &node_id, &body.service_id).await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_binding_created",
-        Some(audit_event_data_with_owner(
-            &user_id_str,
-            &binding.user_id,
-            serde_json::json!({
-                "binding_id": &binding.id,
-                "node_id": &node_id,
-                "service_id": &body.service_id,
-            }),
-        )),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    let binding = node_service::create_binding_with_audit(
+        &state.db,
+        &user_id_str,
+        &node_id,
+        &body.service_id,
+        Some(&actor),
+    )
+    .await?;
 
     Ok(Json(CreateBindingResponse {
         id: binding.id,
@@ -2090,33 +2025,16 @@ pub async fn update_binding(
     Json(body): Json<UpdateBindingRequest>,
 ) -> AppResult<impl IntoResponse> {
     let user_id_str = auth_user.user_id.to_string();
-    let node = node_service::get_node(&state.db, &user_id_str, &node_id).await?;
-
-    if let Some(priority) = body.priority {
-        node_service::update_binding_priority(
-            &state.db,
-            &user_id_str,
-            &node_id,
-            &binding_id,
-            priority,
-        )
-        .await?;
-    }
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_binding_updated",
-        Some(audit_event_data_with_owner(
-            &user_id_str,
-            &node.user_id,
-            serde_json::json!({
-                "binding_id": &binding_id,
-                "node_id": &node_id,
-                "priority": body.priority,
-            }),
-        )),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    node_service::update_binding_priority_with_audit(
+        &state.db,
+        &user_id_str,
+        &node_id,
+        &binding_id,
+        body.priority,
+        Some(&actor),
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2128,23 +2046,15 @@ pub async fn delete_binding(
     Path((node_id, binding_id)): Path<(String, String)>,
 ) -> AppResult<impl IntoResponse> {
     let user_id_str = auth_user.user_id.to_string();
-    let node = node_service::get_node(&state.db, &user_id_str, &node_id).await?;
-
-    node_service::delete_binding(&state.db, &user_id_str, &node_id, &binding_id).await?;
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "node_binding_deleted",
-        Some(audit_event_data_with_owner(
-            &user_id_str,
-            &node.user_id,
-            serde_json::json!({
-                "binding_id": &binding_id,
-                "node_id": &node_id,
-            }),
-        )),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    node_service::delete_binding_with_audit(
+        &state.db,
+        &user_id_str,
+        &node_id,
+        &binding_id,
+        Some(&actor),
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4396,13 +4306,16 @@ mod tests {
 
     #[tokio::test]
     async fn route_cancel_pending_credential_writes_rci_canceled_audit_row() {
-        let (db, _state, app, token, node, pending) = pending_route_fixture(
+        let (db, state, app, token, node, pending) = pending_route_fixture(
             "pending_route_cancel_rci_audit",
             "cancel-rci-node",
             "cancel-rci",
             false,
         )
         .await;
+        crate::services::security_effect_service::ensure_indexes(&db)
+            .await
+            .expect("security effect indexes");
         let canceled_audit = audit_service::notify_on_audit_write(
             "node_credential_rci_canceled",
             Some(pending.id.clone()),
@@ -4424,6 +4337,9 @@ mod tests {
         assert!(body.is_null());
         let stored = load_pending(&db, &pending.id).await;
         assert!(!stored.is_active);
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .expect("sweep security effect intents");
         let audit = load_audit_entry(&db, canceled_audit).await;
         assert_rci_audit_row(
             &audit,
@@ -6719,15 +6635,16 @@ pub async fn machine_settings(
     {
         return Err(AppError::ValidationError("Commands run as the browser user, so a misbehaving or prompt-injected agent could read typed values. Prefer the machine container or a separated VM; acknowledge this warning to allow saved-login typing.".into()));
     }
-    state.db.collection::<Node>(crate::models::node::COLLECTION_NAME).update_one(doc! {"_id":&node_id,"user_id":&node.user_id},doc! {"$set":{"machine_confirm":mongodb::bson::to_bson(&input.machine_confirm).map_err(|_|AppError::Internal("Machine setting encoding failed".into()))?,"allow_single_user_saved_logins":input.allow_single_user_saved_logins,"updated_at":mongodb::bson::DateTime::now()}}).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "machine_settings_changed",
-        Some(
-            serde_json::json!({"node_id":node_id,"machine_confirm":input.machine_confirm,"single_user_saved_logins":input.allow_single_user_saved_logins}),
-        ),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    node_service::update_machine_settings(
+        &state.db,
+        &actor,
+        &node_id,
+        &node.user_id,
+        &input.machine_confirm,
+        input.allow_single_user_saved_logins,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

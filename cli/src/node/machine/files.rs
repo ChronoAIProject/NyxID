@@ -290,20 +290,33 @@ impl Roots {
         if !meta.is_file() {
             bail!("not a regular file");
         }
-        file.seek(SeekFrom::Start(offset.min(meta.len())))?;
-        let mut bytes = Vec::with_capacity(limit.min(PAGE_BYTES));
-        file.take(limit.min(PAGE_BYTES) as u64)
-            .read_to_end(&mut bytes)?;
-        let content = if encoding == "base64" {
-            STANDARD.encode(&bytes)
+        let size = meta.len();
+        let offset = offset.min(size);
+        let limit = limit.min(PAGE_BYTES);
+        file.seek(SeekFrom::Start(offset))?;
+        let read_len = if encoding == "text" && limit > 0 {
+            limit.max(4) + 3
         } else {
-            std::str::from_utf8(&bytes)
+            limit
+        };
+        let mut bytes = Vec::with_capacity(read_len);
+        file.take(read_len as u64).read_to_end(&mut bytes)?;
+        let count = if encoding == "text" {
+            nyxid_machine::text::utf8_page_len(&bytes, 0, limit, false)
+        } else {
+            bytes.len().min(limit)
+        };
+        let page = &bytes[..count];
+        let content = if encoding == "base64" {
+            STANDARD.encode(page)
+        } else {
+            std::str::from_utf8(page)
                 .context("binary file: request encoding base64")?
                 .to_owned()
         };
-        let next = offset.min(meta.len()) + bytes.len() as u64;
+        let next = offset + count as u64;
         Ok(
-            json!({"content":content,"encoding":encoding,"offset":next,"size":meta.len(),"has_more":next<meta.len()}),
+            json!({"content":content,"encoding":encoding,"offset":next,"size":size,"has_more":next<size}),
         )
     }
 
@@ -327,23 +340,43 @@ impl Roots {
         offset: u64,
         limit: usize,
         padding: usize,
+        encoding: &str,
     ) -> Result<Value> {
+        if !matches!(encoding, "text" | "base64") {
+            bail!("encoding must be text or base64");
+        }
         let resolved = self.resolve(Path::new(path), false)?;
         let mut file = self.open(&resolved, libc::O_RDONLY | libc::O_NONBLOCK)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             bail!("not a regular file");
         }
-        let offset = offset.min(meta.len());
-        let start = offset.saturating_sub(padding.min(65536) as u64);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take((offset - start) + limit.min(PAGE_BYTES) as u64 + padding.min(65536) as u64)
-            .read_to_end(&mut bytes)?;
+        let size = meta.len();
+        let offset = offset.min(size);
+        let padding = padding.min(65536);
+        let limit = limit.min(PAGE_BYTES);
+        let start = offset.saturating_sub(padding as u64);
         let skip = (offset - start) as usize;
-        let count = bytes.len().saturating_sub(skip).min(limit.min(PAGE_BYTES));
+        file.seek(SeekFrom::Start(start))?;
+        // For text paging, read enough trailing bytes to classify a boundary
+        // split (and complete one 4-byte character when limit < 4) while
+        // preserving full trailing scrub padding after the returned page.
+        let read_window = if encoding == "text" && limit > 0 {
+            limit.max(4) as u64 + padding.max(3) as u64
+        } else {
+            limit as u64 + padding as u64
+        };
+        let mut bytes = Vec::new();
+        file.take((offset - start) + read_window)
+            .read_to_end(&mut bytes)?;
+        let count = if encoding == "text" {
+            nyxid_machine::text::utf8_page_len(&bytes, skip, limit, false)
+        } else {
+            bytes.len().saturating_sub(skip).min(limit)
+        };
+        let next = offset + count as u64;
         Ok(
-            json!({"context":STANDARD.encode(bytes),"skip":skip,"count":count,"offset":offset+count as u64,"size":meta.len(),"has_more":offset+(count as u64)<meta.len()}),
+            json!({"context":STANDARD.encode(bytes),"skip":skip,"count":count,"offset":next,"size":size,"has_more":next<size}),
         )
     }
 
@@ -748,5 +781,52 @@ mod tests {
         assert_eq!(second["entries"].as_array().unwrap().len(), 25);
         assert_eq!(second["has_more"], false);
         assert!(roots.list(".", 9, 0, None).is_err());
+    }
+
+    #[test]
+    fn read_aligns_text_pages_to_utf8_boundaries_and_keeps_binary_refusal_and_base64_exact() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[temp.path().into()], &[]).unwrap();
+        let text = format!("{}中tail", "a".repeat(4095));
+        std::fs::write(temp.path().join("shift.txt"), text.as_bytes()).unwrap();
+
+        let p1 = roots.read("shift.txt", 0, 4096, "text").unwrap();
+        assert_eq!(p1["offset"], 4095);
+        assert_eq!(p1["has_more"], true);
+        assert_eq!(p1["content"], "a".repeat(4095));
+        let p2 = roots.read("shift.txt", 4095, 4096, "text").unwrap();
+        assert_eq!(p2["offset"], 4102);
+        assert_eq!(p2["has_more"], false);
+        assert_eq!(p2["content"], "中tail");
+
+        // Limit smaller than one UTF-8 character advances one complete character.
+        std::fs::write(temp.path().join("small.txt"), "é中🌿a".as_bytes()).unwrap();
+        let mut offset = 0u64;
+        let mut out = String::new();
+        loop {
+            let page = roots.read("small.txt", offset, 1, "text").unwrap();
+            out.push_str(page["content"].as_str().unwrap());
+            offset = page["offset"].as_u64().unwrap();
+            if page["has_more"] != true {
+                break;
+            }
+        }
+        assert_eq!(out, "é中🌿a");
+        assert_eq!(offset, "é中🌿a".len() as u64);
+
+        // Base64 remains exact byte slicing even mid-character.
+        let b1 = roots.read("shift.txt", 0, 4096, "base64").unwrap();
+        let b2 = roots.read("shift.txt", 4096, 4096, "base64").unwrap();
+        assert_eq!(b1["offset"], 4096);
+        assert_eq!(b2["offset"], 4102);
+        let mut decoded = STANDARD.decode(b1["content"].as_str().unwrap()).unwrap();
+        decoded.extend(STANDARD.decode(b2["content"].as_str().unwrap()).unwrap());
+        assert_eq!(decoded, text.as_bytes());
+
+        // Genuinely invalid UTF-8 is still rejected as binary by Roots::read.
+        let mut invalid = vec![b'a'; 4095];
+        invalid.extend_from_slice(&[0xFF, b'x']);
+        std::fs::write(temp.path().join("binary.bin"), &invalid).unwrap();
+        assert!(roots.read("binary.bin", 0, 4096, "text").is_err());
     }
 }

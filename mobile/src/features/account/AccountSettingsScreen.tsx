@@ -16,6 +16,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AudioLines,
   Bell,
+  CalendarClock,
   FileText,
   Lock,
   Mail,
@@ -405,6 +406,13 @@ export function AccountSettingsScreen({ navigation, route }: Props) {
             label={t("Notifications")}
             onPress={() => navigation.push("NotificationSettings")}
           />
+          {profile?.capabilities?.enabled_features?.includes("assistant:nyxagent-engine") && (
+            <SettingsRow
+              icon={CalendarClock}
+              label={t("Automation preferences")}
+              onPress={() => navigation.push("AutomationPreferences")}
+            />
+          )}
           <SettingsRow
             icon={Palette}
             label={t("Display")}

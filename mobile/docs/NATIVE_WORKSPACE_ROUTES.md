@@ -31,6 +31,7 @@ transient interactions, rather than workspace destinations.
 | Content / AssistantDetails, AssistantTitleEdit, AssistantHistory, AssistantWorkingContext | Grouped chat details with a guarded title edit page and delete, agent-scoped paged history, checkpoint and guarded context reset.      |
 | Content / AssistantContext, GroupChat                                                | Contextual private and crew chats, preserving the primary chat and draft.                                                                  |
 | Content / Automations, AutomationAgentFilter, AutomationDetail, AutomationRuns, AutomationRunDetail | Native automation management, agent filtering, details and cursor-paged history with exact conversation links. |
+| Content / AutomationWebhookDeliveries | Metadata and confirmed replay for retained outbound Webhook deliveries, opened from AutomationDetail. |
 | Content / Machines, MachineDetail, MachinePolicy, MachineActivity                    | Inventory, detail, owner policy, updates, saved logins and machine activity.                                                               |
 | Content / AgentMachines, AgentMachineEditor                                          | Guarded per-agent machine access.                                                                                                          |
 | Content / Plugins, PluginConnections, Services, ServiceSetup, ConnectionHistoryDetail | Plugins, connections, hosted service setup and one recorded connection change.                                                            |
@@ -41,6 +42,7 @@ transient interactions, rather than workspace destinations.
 | Content / Notifications                                                              | The owner's durable NyxBot notification feed (`assistant:notifications` flag): filters All, Needs you, Automations and Chats, cursor paging (a page the server filtered empty but gave a cursor is followed automatically, one hop per distinct cursor and at most five, then Load more is offered; the final empty copy appears only once the server is exhausted), mark all read with the server `as_of` fence; a row opens its thread, crew or automation and is marked read. Canonical `/assistant?panel=notifications` and `/assistant/notifications` address it. |
 | Content / WorkspaceSearch, WorkspaceRecents                                          | Grouped local search and cursor-paged See all, with chat-title search and per-agent filtering.                                             |
 | Sheet / AccountSettings, AccountSecurity, UsageCredits                               | Settings, account/security, display, notifications and usage/credits.                                                                      |
+| Sheet / AutomationPreferences | Personal NyxAgent timezone, minimum schedule interval and run budgets, with a browser link to Studio Triggers for webhook secrets. |
 | Sheet / DeviceLogin, AgentKeyLogin                                                   | QR, terminal and Agent Key sign-in flows with existing write guards.                                                                       |
 | Sheet / TermsOfService, PrivacyPolicy                                                | Signed-in legal documents.                                                                                                                 |
 | Root / Workspace, WorkspaceSheet                                                     | Main signed-in shell and the account/quick-action sheet host above it.                                                                     |
@@ -135,6 +137,8 @@ retains its equivalent Close/backdrop/drag/Back/Escape guards. Sign-out clears
 account state and unmounts editors. `navigationHierarchy.test.ts`,
 `workspaceChatNavigation.test.ts` and the surface/guard tests cover route,
 restoration, transition and dismissal behavior.
+Settings leaf routes confirm native Back even when they have no in-screen
+history; only an active local detail view routes Back through its local callback.
 
 At window widths of at least 768pt without a corner status column, Settings and
 quick-action sheets use a centered card up to 720×860pt with 24pt plus safe-area

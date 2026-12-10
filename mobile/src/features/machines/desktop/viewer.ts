@@ -2,14 +2,14 @@ import { translateApp } from '../../../i18n/appTranslation';
 import { desktopActivity, desktopFrame, desktopInput, desktopInputValue, type DesktopFrame } from './protocol';
 
 export type ViewerState = { controls?: boolean; taking?: boolean; phase:
-    | 'connecting' | 'watching' | 'attention' | 'reconnecting' | 'unavailable'; label: string;
+    | 'connecting' | 'watching' | 'attention' | 'reconnecting' | 'waiting-network' | 'unavailable'; label: string;
 };
 export type ViewSocket = {
   readyState: number;
   binaryType: string;
   onopen: (() => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
-  onclose: ((event: { code: number }) => void) | null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: (() => void) | null;
   bufferedAmount?: number;
   send(value: string | ArrayBuffer): void;
@@ -25,6 +25,14 @@ const systemClock: Clock = {
   now: () => Date.now(), random: () => Math.random(),
   later: (callback, ms) => setTimeout(callback, ms), cancel: timer => clearTimeout(timer as ReturnType<typeof setTimeout>),
 };
+const MAX_RETRIES = 4;
+const LIVENESS_MS = 30_000;
+const FIRST_FRAME_MS = 12_000;
+const CONTROLLERS = ['agent', 'owner', 'requested', 'taking', 'returning'];
+type Interruption = 'unknown' | 'node-offline';
+const interruptionLabel = (cause: Interruption) => cause === 'node-offline'
+  ? translateApp('Remote machine is offline.')
+  : translateApp('Desktop connection interrupted.');
 // These are server authority/runtime refusals, not session logout signals.
 export function terminalDesktopFailure(cause: unknown): boolean {
   const error = cause as { statusCode?: number; errorCode?: number; error_code?: number;
@@ -62,7 +70,7 @@ let stopActiveViewer: (() => void) | undefined;
  * A reconnect clears the explicit human intent and requires another takeover. */
 export function createDesktopViewer(deps: {
   current(): boolean;
-  connect(): Promise<ViewSocket>;
+  connect(signal: AbortSignal): Promise<ViewSocket>;
   state(value: ViewerState): void;
   frame(value: DesktopFrame): void;
   clear(): void;
@@ -77,10 +85,21 @@ export function createDesktopViewer(deps: {
   let controls = false, taking = false, intent = false, sequence = 0n;
   let inputWindow = 0, inputCount = 0;
   let attempt = 0;
+  let started = false;
+  let online = true;
+  let recovering = false;
+  let interruption: Interruption = 'unknown';
   let lastLive = 0;
+  let firstFrameDeadline = 0;
+  let requestedFirstFrame = false;
+  let drawnAt: number | undefined;
+  let controller = 'agent';
+  let hasReason = false;
   let refreshAt = -Infinity;
   let retryTimer: unknown;
   let watchTimer: unknown;
+  let errorTimer: unknown;
+  let pendingConnect: AbortController | undefined;
   let generation = 0;
   const active = () => !stopped && deps.current();
   const returnControl = () => {
@@ -94,15 +113,23 @@ export function createDesktopViewer(deps: {
     const previous = socket;
     // Returning an explicitly acquired control lease never stops the task.
     returnControl();
-    socket = undefined; session = ''; controls = false; taking = false; intent = false; sequence = 0n;
-    clock.cancel(retryTimer); clock.cancel(watchTimer);
+    socket = undefined; session = ''; sequence = 0n; inputCount = 0;
+    controller = 'agent'; hasReason = false;
+    firstFrameDeadline = 0; requestedFirstFrame = false; drawnAt = undefined; refreshAt = -Infinity;
+    clock.cancel(retryTimer); clock.cancel(watchTimer); clock.cancel(errorTimer);
+    pendingConnect?.abort(); pendingConnect = undefined;
     if (previous) {
       previous.onopen = null; previous.onmessage = null; previous.onclose = null; previous.onerror = null;
       previous.close();
     }
     deps.clear();
   };
-  const stop = () => { stopped = true; detach(); if (stopActiveViewer === stop) stopActiveViewer = undefined; };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    detach();
+    if (stopActiveViewer === stop) stopActiveViewer = undefined;
+  };
   const requireActive = () => {
     if (active()) return true;
     const invalidated = !stopped && !deps.current();
@@ -112,9 +139,19 @@ export function createDesktopViewer(deps: {
   };
   stopActiveViewer = stop;
   const unavailable = (label: string) => {
-    detach(); stopped = true;
-    if (stopActiveViewer === stop) stopActiveViewer = undefined;
+    if (!requireActive()) return;
+    stop();
     deps.state({ phase: 'unavailable', label });
+  };
+  const publishView = () => {
+    const attention = controller === 'owner' || controller === 'requested' || hasReason;
+    deps.state({ phase: attention ? 'attention' : 'watching', controls, taking, label: controls
+      ? translateApp('You are controlling this desktop')
+      : taking ? translateApp('Taking control…')
+        : controller === 'owner' ? translateApp('Owner is controlling elsewhere')
+          : attention ? translateApp('Needs owner attention')
+            : translateApp('Watching the desktop'),
+    });
   };
   const refresh = () => {
     if (!requireActive()) return;
@@ -124,35 +161,63 @@ export function createDesktopViewer(deps: {
       try { socket.send('{"type":"refresh_frame"}'); } catch { reconnect(); }
     }
   };
-  const reconnect = () => {
+  const waitForNetwork = () => deps.state({
+    phase: 'waiting-network', label: translateApp('Waiting for network…'),
+  });
+  const reconnect = (cause: Interruption = 'unknown') => {
+    if (!requireActive()) return;
+    interruption = cause;
     detach();
-    if (!requireActive()) return;
-    if (attempt >= 4) { unavailable(translateApp('Desktop disconnected. Retry to reconnect.')); return; }
-    const delay = Math.min(8000, 1000 * 2 ** attempt++) * (0.75 + clock.random() * 0.5);
-    deps.state({ phase: 'reconnecting', label: translateApp('Reconnecting to the desktop…'),
+    if (attempt >= MAX_RETRIES) { unavailable(interruptionLabel(interruption)); return; }
+    if (!online) { waitForNetwork(); return; }
+    const delay = 1000 * 2 ** attempt * (0.75 + clock.random() * 0.5);
+    deps.state({ phase: 'reconnecting', label: interruptionLabel(interruption),
     });
-    retryTimer = clock.later(() => void connect(), delay);
+    const expected = generation;
+    retryTimer = clock.later(() => {
+      if (generation === expected) void connect();
+    }, delay);
   };
-  const watch = () => {
-    if (!requireActive()) return;
+  const transportLost = (cause: Interruption = 'unknown') => {
+    if (recovering) reconnect(cause);
+    else unavailable(interruptionLabel(cause));
+  };
+  const watch = (expected: number) => {
+    if (expected !== generation || !requireActive()) return;
+    const now = clock.now();
     // Session/state messages prove liveness; an idle desktop may send no JPEGs.
-    if (clock.now() - lastLive >= 30_000) { reconnect(); return; }
-    watchTimer = clock.later(watch, 100);
+    if (now - lastLive >= LIVENESS_MS) { transportLost(); return; }
+    if (firstFrameDeadline && now >= firstFrameDeadline) {
+      if (requestedFirstFrame) { reconnect(); return; }
+      requestedFirstFrame = true;
+      firstFrameDeadline = now + FIRST_FRAME_MS;
+      refresh();
+      if (expected !== generation) return;
+    }
+    watchTimer = clock.later(() => watch(expected), 100);
   };
   const connect = async () => {
     if (!requireActive()) return;
-    deps.state({ phase: 'connecting', label: translateApp('Connecting to the desktop…'),
+    if (!online) { waitForNetwork(); return; }
+    if (recovering) {
+      if (attempt >= MAX_RETRIES) { unavailable(interruptionLabel(interruption)); return; }
+      attempt++;
+    }
+    deps.state({ phase: recovering ? 'reconnecting' : 'connecting', label: recovering
+      ? interruptionLabel(interruption) : translateApp('Connecting to the desktop…'),
     });
     const expected = generation;
-    lastLive = clock.now(); watch();
+    const pending = new AbortController();
+    pendingConnect = pending;
+    lastLive = clock.now(); watch(expected);
     try {
-      const ws = await deps.connect();
-      if (!requireActive() || generation !== expected) { ws.close(); return; }
+      const ws = await deps.connect(pending.signal);
+      if (generation !== expected || !requireActive()) { ws.close(); return; }
+      pendingConnect = undefined;
       socket = ws; ws.binaryType = 'arraybuffer';
-      const owned = () => active() && socket === ws;
-      ws.onopen = () => { requireActive(); };
+      const owned = () => socket === ws && requireActive();
       ws.onmessage = event => {
-        if (!requireActive() || socket !== ws) return;
+        if (!owned()) return;
         if (event.data instanceof ArrayBuffer) {
           if (!session) return;
           if (desktopActivity(event.data, session)) return;
@@ -164,32 +229,41 @@ export function createDesktopViewer(deps: {
         try {
           const value = JSON.parse(event.data) as Record<string, unknown>;
           if (value.type === 'error') {
+            if (value.code === 'node_offline') {
+              transportLost('node-offline');
+              return;
+            }
             returnControl();
             if (terminalDesktopFailure(value)) unavailable(refusalLabel(value));
             else deps.state({ phase: 'attention', controls: false, label: refusalLabel(value) });
             return;
           }
           if (value.type === 'connected') {
+            if (session) return;
             if (typeof value.session_id !== 'string' || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.session_id)) {
               unavailable(
                 translateApp('The server returned unsupported desktop data.'),
               ); return;
             }
-            deps.clear(); session = value.session_id; controls = false; intent = false; taking = false; sequence = 0n;
-          }
-          if (session && (value.type === 'state' || value.type === 'connected')) {
+            session = value.session_id;
+            recovering = true;
             lastLive = clock.now();
-            controls = intent && value.controls === true && value.controller === 'owner';
+            firstFrameDeadline = lastLive + FIRST_FRAME_MS;
+            if (typeof value.controller === 'string') controller = value.controller;
+            hasReason = !!value.reason;
+            deps.state({ phase: attempt > 0 ? 'reconnecting' : 'connecting',
+              label: translateApp('Waiting for the desktop image…') });
+          }
+          if (session && value.type === 'state' && typeof value.controls === 'boolean' &&
+              typeof value.controller === 'string' && CONTROLLERS.includes(value.controller)) {
+            lastLive = clock.now();
+            controller = value.controller;
+            hasReason = !!value.reason;
+            if (drawnAt !== undefined && lastLive - drawnAt >= LIVENESS_MS) attempt = 0;
+            controls = drawnAt !== undefined && intent && value.controls && controller === 'owner';
             if (controls) taking = false;
-            if (value.type === 'state' && value.controls === false && value.controller !== 'taking') { intent = false; taking = false; }
-            const attention = value.controller === 'owner' || value.controller === 'requested' || !!value.reason;
-            deps.state({ phase: attention ? 'attention' : 'watching', controls, taking, label: controls
-              ? translateApp('You are controlling this desktop')
-                : value.controller === 'owner' ? translateApp('Owner is controlling elsewhere')
-                  : taking ? translateApp('Taking control…')
-                    : attention ? translateApp('Needs owner attention')
-                      : translateApp('Watching the desktop'),
-            });
+            if (!taking && !controls) intent = false;
+            if (drawnAt !== undefined) publishView();
           }
         } catch { unavailable(
             translateApp('The server returned unsupported desktop data.'),
@@ -197,23 +271,35 @@ export function createDesktopViewer(deps: {
       };
       ws.onclose = event => {
         if (!owned()) return;
-        // Unknown upgrade refusals are terminal until the human chooses Retry.
-        if (!session || [1000, 1002, 1003, 1008, 1010].includes(event.code)) unavailable(translateApp('Desktop unavailable. Retry to reconnect.'));
-        else reconnect();
+        if (event.code === 1013 && event.reason === 'node_offline') {
+          transportLost('node-offline');
+          return;
+        }
+        // RN reports a failed upgrade as 1006 and supplies the native reason.
+        const status = !session && event.code === 1006 ? event.reason?.match(
+          /^(?:Expected HTTP 101 response but was ['"]?(\d{3})\b|Invalid status code (\d{3})\b)/i,
+        ) : undefined;
+        if ([1000, 1002, 1003, 1008, 1010].includes(event.code) ||
+            (status && terminalDesktopFailure({ statusCode: Number(status[1] ?? status[2]) }))) {
+          unavailable(event.reason === 'Desktop session ended'
+            ? translateApp('Desktop session ended')
+            : event.reason?.trim().slice(0, 500) || translateApp('Desktop unavailable. Retry to reconnect.'));
+        } else transportLost();
       };
       ws.onerror = () => {
         if (!owned()) return;
-        if (!session) unavailable(translateApp('The server could not open this desktop.'));
-        else reconnect();
+        // Let the close event supply a policy code or failed upgrade status.
+        clock.cancel(errorTimer);
+        errorTimer = clock.later(() => { if (owned()) transportLost(); }, 1000);
       };
     } catch (cause) {
-      if (!requireActive() || generation !== expected) return;
+      if (generation !== expected || !requireActive()) return;
       if (terminalDesktopFailure(cause)) unavailable(refusalLabel(cause));
-      else reconnect();
+      else transportLost();
     }
   };
   const takeControl = () => {
-    if (!active() || !session || socket?.readyState !== 1 || controls || taking) return;
+    if (!requireActive() || drawnAt === undefined || socket?.readyState !== 1 || controls || taking) return;
     intent = true; taking = true;
     deps.state({ phase: 'attention', controls: false, taking: true, label: translateApp('Taking control…'),
     });
@@ -249,5 +335,30 @@ export function createDesktopViewer(deps: {
     if (!active() || !intent || !controls || socket?.readyState !== 1) return;
     try { socket.send('{"type":"stop"}'); } catch { reconnect(); }
   };
-  return { start: () => void connect(), stop, refresh, takeControl, handBack, input, stopTask, fail: unavailable };
+  const setOnline = (next: boolean) => {
+    if (next === online) return;
+    online = next;
+    if (!started || !requireActive()) return;
+    if (online) void connect();
+    else {
+      interruption = 'unknown';
+      detach();
+      waitForNetwork();
+    }
+  };
+  const frameDrawn = () => {
+    if (!requireActive() || !session) return false;
+    if (drawnAt === undefined) {
+      drawnAt = clock.now();
+      firstFrameDeadline = 0;
+      publishView();
+    }
+    return true;
+  };
+  const start = () => {
+    if (started) return;
+    started = true;
+    void connect();
+  };
+  return { start, stop, setOnline, frameDrawn, refresh, takeControl, handBack, input, stopTask, fail: unavailable };
 }

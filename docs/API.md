@@ -1835,6 +1835,7 @@ When `base_url`, `openapi_spec_url`, or `asyncapi_spec_url` changes on an HTTP s
 **Errors:**
 - `1002 forbidden` -- User is not admin and not the service creator
 - `1003 not_found` -- Service does not exist
+- `1004 conflict` -- Concurrent modification, pending identity reconciliation, or attempting to reactivate (`is_active: true`) while `deactivation_cleanup_pending_at` is still present
 - `1008 validation_error` -- Name empty or too long, description too long, base_url too long or SSRF-blocked, spec URL invalid, or no fields provided
 
 **Example:**
@@ -1851,6 +1852,8 @@ curl -X PUT http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890
 #### DELETE /api/v1/services/{service_id}
 
 Deactivate a downstream service (soft delete). Only admins or the original service creator can perform this action.
+
+In one `WriteConcern::majority()` transaction, deactivation sets `downstream_services.is_active = false`, records the durable `deactivation_cleanup_pending_at` marker on the service row, deactivates the associated OIDC `oauth_clients` row (when `oauth_client_id` is set, also incrementing `machine_external_security_revision`), and enqueues the `service_deleted` audit intent. Immediately after commit, NyxID drains active legacy `user_service_connections` rows for that service in bounded 500-row batches (clearing `credential_encrypted`, `secret_context_versions`, `credential_type`, and `credential_label`, setting `is_active = false`, and incrementing `state_version`) and clears `deactivation_cleanup_pending_at` once no active connections remain. If the process stops before the drain finishes, the periodic lifecycle cleanup worker resumes from `deactivation_cleanup_pending_at` automatically across replicas (stopping between batches on shutdown drain). Reactivating the service (`PUT /api/v1/services/{service_id}` with `is_active: true`) returns `409 Conflict` until `deactivation_cleanup_pending_at` is cleared. Calling `DELETE` on an already-inactive service returns the same `200` response, drains any pending cleanup marker, and records no additional `service_deleted` audit entry.
 
 **Auth:** Admin (or service creator)
 
@@ -9267,17 +9270,20 @@ Public messages use `post:<conversation_id>` addresses. Agents use `POST /api/v1
 
 ## Channel bot health
 
-`GET /api/v1/channel-bots/{id}/health` returns metadata-only delivery diagnostics for anyone who can read the bot:
-- `diagnostics`: inbound, reply and webhook timestamps and errors, `subscription_state`, `consecutive_errors` and the stable `failure_reason`;
-- `mode` (`webhook` or `poll`);
-- the stable `recommended_action` (`none`, `reconnect`, `resubscribe`, `verify`, `wait_rate_limit`, `enable_billing`, `contact_admin`, `gateway`) and `recommended_action_text`;
-- `can_write`.
+`GET /api/v1/channel-bots/{id}/health` uses the caller's live owner access to
+select its response. Owners and organization Admins receive management
+diagnostics and recovery advice; Members and Viewers receive the status
+allowlist. The fields and authorization contract are defined in
+[Read projections](CHANNEL_BOT_RELAY.md#read-projections).
+Both platform-admin Health routes retain the full projection independently of
+`can_write`, which only indicates permission to perform owner recovery actions.
 
-Discord responses also include optional `discord_intake`: receiving side
+Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last
-authenticated inbound (binding-scoped for native intake). The admin health/list endpoints and
-NyxBot channel listing expose the same evidence. Native `selected` without a
+authenticated inbound (binding-scoped for native intake). The admin health/list endpoints
+retain this evidence. NyxBot channel listing includes its own Discord intake
+evidence under that listing's access rules. Native `selected` without a
 confirmed event is unconfirmed, not healthy; see [Discord intake health](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 
 Unauthorized callers get the not-found shape.
@@ -9419,8 +9425,9 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `DELETE /api/v1/triggers/{id}`
 - `POST /api/v1/triggers/{id}/rotate-secret`
 - `POST /api/v1/triggers/{id}/rotate-delivery-secret` for webhook targets; returns a replacement `delivery_signing_secret` and `key_id` once.
-- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100).
-- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` to replay a retained encrypted envelope.
+- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100). For a webhook destination, `webhook` contains the trigger label, destination origin, configuration `revision`, and `can_redeliver` for the current actor. The owner and organization admins can replay. Organization members and viewers can read delivery history.
+- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` sends a retained encrypted envelope and returns the recorded result. Replay rejects expired records even before MongoDB removes them.
+- `POST /api/v1/triggers/{id}/deliveries/replay` is the first-party human replay operation used by native clients. It accepts `event_id`, `expected_revision` from `webhook.revision`, and `expected_attempts` from the selected delivery. Admission atomically fences the displayed configuration revision while claiming the selected attempt. A changed configuration, a pending delivery or a stale attempt count returns HTTP 409 before sending. Replay preserves the configuration generation used by active automation runs, and a refused claim leaves its admission fence unchanged. Configuration changes after admission do not cancel its captured send. The response is the same recorded delivery result as `redeliver`.
 - `POST /api/v1/triggers/preview` with `{"schedule": ...}` returns a `description` and `next_runs` for a schedule specification.
 - `GET /api/v1/triggers/setup/{id}` returns the owner's pending NyxBot setup-link prefill for an automation form.
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.

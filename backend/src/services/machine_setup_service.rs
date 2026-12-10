@@ -384,26 +384,104 @@ pub async fn decide(
     conversation: Option<&str>,
     provenance: &super::nyxbot_watch_service::ReportProvenance,
 ) -> AppResult<MachineSetup> {
-    decide_with_updates(db, owner, id, approve, conversation, None, provenance).await
+    let actor = super::audit_service::AuditActor {
+        user_id: owner.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    decide_with_updates(db, &actor, id, approve, conversation, None, provenance).await
 }
 
 pub async fn decide_with_updates(
     db: &Database,
-    owner: &str,
+    actor: &super::audit_service::AuditActor,
     id: &str,
     approve: bool,
     conversation: Option<&str>,
     automatic_updates: Option<bool>,
     provenance: &super::nyxbot_watch_service::ReportProvenance,
 ) -> AppResult<MachineSetup> {
-    let row = db.collection::<MachineSetup>(COLLECTION_NAME).find_one_and_update(
-        doc! {"_id":id,"status":"pending","expires_at":{"$gt":bson::DateTime::now()}},
-        doc! {"$set":{"user_id":owner,"status":if approve {"approved"} else {"declined"},"conversation_id":conversation,"choices.automatic_updates":automatic_updates}},
-    ).return_document(ReturnDocument::After).await?.ok_or_else(|| AppError::Conflict("Pairing was already decided or expired".into()))?;
-    if let Some(conversation) = conversation {
-        watch(db, owner, conversation, &row.id, row.expires_at, provenance).await?;
-    }
-    Ok(row)
+    use super::{
+        api_key_mutation_service as transactions,
+        audit_service::required::{self, TextField},
+        security_effect_service,
+    };
+    let intent = required::intent_preserving_actor(
+        actor,
+        "machine_pairing_decided",
+        Some(serde_json::json!({
+            "setup_id": required::text(TextField::Identifier, id),
+            "approved": approve,
+        })),
+    )?;
+    let db = db.clone();
+    let owner = actor.user_id.clone();
+    let id = id.to_owned();
+    let conversation = conversation.map(str::to_owned);
+    let provenance = provenance.clone();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let result: AppResult<MachineSetup> = async {
+                let row = db
+                    .collection::<MachineSetup>(COLLECTION_NAME)
+                    .find_one_and_update(
+                        doc! {"_id": &id, "status": "pending", "expires_at": {"$gt": bson::DateTime::now()}},
+                        doc! {"$set": {
+                            "user_id": &owner,
+                            "status": if approve { "approved" } else { "declined" },
+                            "conversation_id": conversation.as_deref(),
+                            "choices.automatic_updates": automatic_updates,
+                        }},
+                    )
+                    .return_document(ReturnDocument::After)
+                    .session(&mut *session)
+                    .await?
+                    .ok_or_else(|| AppError::Conflict("Pairing was already decided or expired".into()))?;
+                if let Some(conversation) = conversation.as_deref() {
+                    watch_in_session(&db, session, &owner, conversation, &row.id, row.expires_at, &provenance)
+                        .await?;
+                }
+                security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
+                .await?;
+                Ok(row)
+            }
+            .await;
+            transactions::transaction_result(result)
+        })
+        .await
+        .map_err(transactions::map_transaction_error)
+}
+
+async fn watch_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    owner: &str,
+    conversation: &str,
+    id: &str,
+    expires: chrono::DateTime<Utc>,
+    provenance: &super::nyxbot_watch_service::ReportProvenance,
+) -> AppResult<()> {
+    let now = Utc::now();
+    let mut insert = doc! {"_id":uuid::Uuid::new_v4().to_string(),"user_id":owner,"kind":"machine_setup","connect_link_id":id,"conversation_id":conversation,"status":"pending","created_at":bson::DateTime::from_chrono(now),"expires_at":bson::DateTime::from_chrono(expires+Duration::hours(1))};
+    insert.extend(provenance.fields());
+    super::nyxbot_watch_service::upsert_in_session(
+        db,
+        session,
+        owner,
+        provenance.invocation_id.as_deref(),
+        doc! {"kind":"machine_setup","connect_link_id":id,"user_id":owner},
+        doc! {"$setOnInsert":insert},
+    )
+    .await
 }
 
 pub async fn watch(

@@ -1,0 +1,52 @@
+name: Backend Fixture Cost
+
+# The ordinary full gate still includes schema, race, and representative scale
+# tests. This additional lane records the expensive full/scoped comparison.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 19 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-fixture-cost-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  suite:
+    uses: ./.github/workflows/backend-tests.yml
+
+  compare:
+    name: Compare isolated MongoDB fixture cost
+    needs: suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install system dependencies
+        timeout-minutes: 10
+        run: bash .github/scripts/install-linux-build-deps.sh
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.146
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: backend-test-build-archive
+      - name: Measure the same test identities with both schemas
+        run: >-
+          python3 scripts/backend-tests.py --benchmark
+          --archive-file backend-tests.tar.zst
+          --test-threads 2 --output fixture-cost
+      - name: Preserve measurement and infrastructure evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-fixture-cost
+          path: fixture-cost/
+          if-no-files-found: error
+          retention-days: 30

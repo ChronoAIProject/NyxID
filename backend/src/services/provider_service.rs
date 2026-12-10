@@ -6979,6 +6979,7 @@ pub async fn seed_default_services(
             service_category: seed.service_category.to_string(),
             requires_user_credential: seed.requires_user_credential,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -10426,49 +10427,52 @@ mod tests {
 
     #[tokio::test]
     async fn create_provider_oauth2_stores_urls_and_scopes() {
-        let Some(db) = connect_test_database("provider_ext_oauth_create").await else {
-            return;
-        };
-        let enc = test_encryption_keys();
-        let slug = format!("oauth-{}", Uuid::new_v4());
-        let created = super::create_provider(
-            &db,
-            &enc,
-            "OAuth",
-            &slug,
-            "oauth2",
-            "user",
-            "client_secret_post",
-            Some(super::OAuthProviderInput {
-                authorization_url: "https://auth.example.com/authorize".to_string(),
-                token_url: "https://auth.example.com/token".to_string(),
-                revocation_url: Some("https://example.com/revoke".to_string()),
-                default_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
-                client_id: Some("test-client".to_string()),
-                client_secret: Some("test-secret".to_string()),
-                supports_pkce: true,
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "test",
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            created.authorization_url.as_deref(),
-            Some("https://auth.example.com/authorize")
-        );
-        assert!(created.supports_pkce);
-        assert!(created.client_id_encrypted.is_some());
-        assert!(created.client_secret_encrypted.is_some());
-        assert_eq!(created.credential_mode, "user");
+        crate::test_utils::with_public_test_dns(["auth.example.com", "example.com"], async {
+            let Some(db) = connect_test_database("provider_ext_oauth_create").await else {
+                return;
+            };
+            let enc = test_encryption_keys();
+            let slug = format!("oauth-{}", Uuid::new_v4());
+            let created = super::create_provider(
+                &db,
+                &enc,
+                "OAuth",
+                &slug,
+                "oauth2",
+                "user",
+                "client_secret_post",
+                Some(super::OAuthProviderInput {
+                    authorization_url: "https://auth.example.com/authorize".to_string(),
+                    token_url: "https://auth.example.com/token".to_string(),
+                    revocation_url: Some("https://example.com/revoke".to_string()),
+                    default_scopes: Some(vec!["openid".to_string(), "profile".to_string()]),
+                    client_id: Some("test-client".to_string()),
+                    client_secret: Some("test-secret".to_string()),
+                    supports_pkce: true,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "test",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                created.authorization_url.as_deref(),
+                Some("https://auth.example.com/authorize")
+            );
+            assert!(created.supports_pkce);
+            assert!(created.client_id_encrypted.is_some());
+            assert!(created.client_secret_encrypted.is_some());
+            assert_eq!(created.credential_mode, "user");
+        })
+        .await;
     }
 
     #[test]
@@ -11473,141 +11477,147 @@ mod tests {
 
     #[tokio::test]
     async fn update_provider_updates_oauth_urls() {
-        let Some(db) = connect_test_database("prov_svc_upd_urls").await else {
-            eprintln!("skipping: no MongoDB");
-            return;
-        };
-        let enc = test_encryption_keys();
-        let slug = format!("upd-urls-{}", Uuid::new_v4());
-        let created = super::create_provider(
-            &db,
-            &enc,
-            "URLs",
-            &slug,
-            "oauth2",
-            "user",
-            "client_secret_post",
-            Some(super::OAuthProviderInput {
-                authorization_url: "https://old.example.com/auth".to_string(),
-                token_url: "https://old.example.com/token".to_string(),
-                revocation_url: None,
-                default_scopes: None,
-                client_id: None,
-                client_secret: None,
-                supports_pkce: false,
-            }),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            "test",
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        crate::test_utils::with_public_test_dns(
+            ["old.example.com", "new.example.com", "example.com"],
+            async {
+                let Some(db) = connect_test_database("prov_svc_upd_urls").await else {
+                    eprintln!("skipping: no MongoDB");
+                    return;
+                };
+                let enc = test_encryption_keys();
+                let slug = format!("upd-urls-{}", Uuid::new_v4());
+                let created = super::create_provider(
+                    &db,
+                    &enc,
+                    "URLs",
+                    &slug,
+                    "oauth2",
+                    "user",
+                    "client_secret_post",
+                    Some(super::OAuthProviderInput {
+                        authorization_url: "https://old.example.com/auth".to_string(),
+                        token_url: "https://old.example.com/token".to_string(),
+                        revocation_url: None,
+                        default_scopes: None,
+                        client_id: None,
+                        client_secret: None,
+                        supports_pkce: false,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "test",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
 
-        let updated = super::update_provider(
-            &db,
-            &enc,
-            &created.id,
-            super::ProviderUpdateInput {
-                apex_profile: None,
-                client_assertion: None,
-                client_signing_key_pem: None,
-                expected_signing_kid: None,
-                apex_api_key: None,
-                rotate_apex_signing_key: None,
-                retire_apex_previous_keys: None,
-                name: None,
-                description: None,
-                is_active: None,
-                authorization_url: Some("https://new.example.com/auth".to_string()),
-                token_url: Some("https://new.example.com/token".to_string()),
-                revocation_url: Some("https://example.com/revoke".to_string()),
-                revocation: None,
-                default_scopes: Some(vec!["email".to_string()]),
-                client_id: None,
-                client_secret: None,
-                supports_pkce: Some(true),
-                authorization_nonce_required: None,
-                device_code_url: Some("https://new.example.com/device".to_string()),
-                device_token_url: Some("https://new.example.com/devtoken".to_string()),
-                device_verification_url: Some("https://new.example.com/verify".to_string()),
-                hosted_callback_url: Some("https://new.example.com/callback".to_string()),
-                api_key_instructions: Some("new instructions".to_string()),
-                api_key_url: Some("https://new.example.com/keys".to_string()),
-                icon_url: Some("https://new.example.com/icon.png".to_string()),
-                documentation_url: Some("https://new.example.com/docs".to_string()),
-                credential_mode: Some("both".to_string()),
-                token_endpoint_auth_method: Some("client_secret_basic".to_string()),
-                token_request_encoding: None,
-                oauth_request_headers: None,
-                supports_oauth_scopes: None,
-                extra_auth_params: Some(std::collections::HashMap::from([(
-                    "prompt".to_string(),
-                    "consent".to_string(),
-                )])),
-                device_code_format: None,
-                client_id_param_name: None,
-                clear_client_credentials: None,
+                let updated = super::update_provider(
+                    &db,
+                    &enc,
+                    &created.id,
+                    super::ProviderUpdateInput {
+                        apex_profile: None,
+                        client_assertion: None,
+                        client_signing_key_pem: None,
+                        expected_signing_kid: None,
+                        apex_api_key: None,
+                        rotate_apex_signing_key: None,
+                        retire_apex_previous_keys: None,
+                        name: None,
+                        description: None,
+                        is_active: None,
+                        authorization_url: Some("https://new.example.com/auth".to_string()),
+                        token_url: Some("https://new.example.com/token".to_string()),
+                        revocation_url: Some("https://example.com/revoke".to_string()),
+                        revocation: None,
+                        default_scopes: Some(vec!["email".to_string()]),
+                        client_id: None,
+                        client_secret: None,
+                        supports_pkce: Some(true),
+                        authorization_nonce_required: None,
+                        device_code_url: Some("https://new.example.com/device".to_string()),
+                        device_token_url: Some("https://new.example.com/devtoken".to_string()),
+                        device_verification_url: Some("https://new.example.com/verify".to_string()),
+                        hosted_callback_url: Some("https://new.example.com/callback".to_string()),
+                        api_key_instructions: Some("new instructions".to_string()),
+                        api_key_url: Some("https://new.example.com/keys".to_string()),
+                        icon_url: Some("https://new.example.com/icon.png".to_string()),
+                        documentation_url: Some("https://new.example.com/docs".to_string()),
+                        credential_mode: Some("both".to_string()),
+                        token_endpoint_auth_method: Some("client_secret_basic".to_string()),
+                        token_request_encoding: None,
+                        oauth_request_headers: None,
+                        supports_oauth_scopes: None,
+                        extra_auth_params: Some(std::collections::HashMap::from([(
+                            "prompt".to_string(),
+                            "consent".to_string(),
+                        )])),
+                        device_code_format: None,
+                        client_id_param_name: None,
+                        clear_client_credentials: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(
+                    updated.authorization_url.as_deref(),
+                    Some("https://new.example.com/auth")
+                );
+                assert_eq!(
+                    updated.token_url.as_deref(),
+                    Some("https://new.example.com/token")
+                );
+                assert_eq!(
+                    updated.revocation_url.as_deref(),
+                    Some("https://example.com/revoke")
+                );
+                assert_eq!(updated.default_scopes, Some(vec!["email".to_string()]));
+                assert!(updated.supports_pkce);
+                assert_eq!(
+                    updated.device_code_url.as_deref(),
+                    Some("https://new.example.com/device")
+                );
+                assert_eq!(
+                    updated.device_token_url.as_deref(),
+                    Some("https://new.example.com/devtoken")
+                );
+                assert_eq!(
+                    updated.device_verification_url.as_deref(),
+                    Some("https://new.example.com/verify")
+                );
+                assert_eq!(
+                    updated.hosted_callback_url.as_deref(),
+                    Some("https://new.example.com/callback")
+                );
+                assert_eq!(
+                    updated.api_key_instructions.as_deref(),
+                    Some("new instructions")
+                );
+                assert_eq!(
+                    updated.api_key_url.as_deref(),
+                    Some("https://new.example.com/keys")
+                );
+                assert_eq!(
+                    updated.icon_url.as_deref(),
+                    Some("https://new.example.com/icon.png")
+                );
+                assert_eq!(
+                    updated.documentation_url.as_deref(),
+                    Some("https://new.example.com/docs")
+                );
+                assert_eq!(updated.credential_mode, "both");
+                assert_eq!(updated.token_endpoint_auth_method, "client_secret_basic");
+                assert!(updated.extra_auth_params.is_some());
             },
         )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            updated.authorization_url.as_deref(),
-            Some("https://new.example.com/auth")
-        );
-        assert_eq!(
-            updated.token_url.as_deref(),
-            Some("https://new.example.com/token")
-        );
-        assert_eq!(
-            updated.revocation_url.as_deref(),
-            Some("https://example.com/revoke")
-        );
-        assert_eq!(updated.default_scopes, Some(vec!["email".to_string()]));
-        assert!(updated.supports_pkce);
-        assert_eq!(
-            updated.device_code_url.as_deref(),
-            Some("https://new.example.com/device")
-        );
-        assert_eq!(
-            updated.device_token_url.as_deref(),
-            Some("https://new.example.com/devtoken")
-        );
-        assert_eq!(
-            updated.device_verification_url.as_deref(),
-            Some("https://new.example.com/verify")
-        );
-        assert_eq!(
-            updated.hosted_callback_url.as_deref(),
-            Some("https://new.example.com/callback")
-        );
-        assert_eq!(
-            updated.api_key_instructions.as_deref(),
-            Some("new instructions")
-        );
-        assert_eq!(
-            updated.api_key_url.as_deref(),
-            Some("https://new.example.com/keys")
-        );
-        assert_eq!(
-            updated.icon_url.as_deref(),
-            Some("https://new.example.com/icon.png")
-        );
-        assert_eq!(
-            updated.documentation_url.as_deref(),
-            Some("https://new.example.com/docs")
-        );
-        assert_eq!(updated.credential_mode, "both");
-        assert_eq!(updated.token_endpoint_auth_method, "client_secret_basic");
-        assert!(updated.extra_auth_params.is_some());
+        .await;
     }
 
     #[tokio::test]
@@ -11991,179 +12001,185 @@ mod tests {
 
     #[tokio::test]
     async fn create_provider_normalizes_structured_and_legacy_revocation() {
-        let Some(db) = connect_test_database("prov_svc_revocation_create").await else {
-            eprintln!("skipping: no MongoDB");
-            return;
-        };
+        crate::test_utils::with_public_test_dns(["example.com", "api.github.com"], async {
+            let Some(db) = connect_test_database("prov_svc_revocation_create").await else {
+                eprintln!("skipping: no MongoDB");
+                return;
+            };
 
-        let rfc7009 = create_oauth_provider_with_revocation(
-            &db,
-            None,
-            Some(RevocationConfig {
-                effect_scope: None,
-                request_encoding: "form".to_string(),
-                style: "rfc7009".to_string(),
-                url: "https://example.com/revoke-rfc7009".to_string(),
-                auth: "post".to_string(),
-                revokes_grant: false,
-            }),
-        )
-        .await;
-        assert_eq!(
-            rfc7009.revocation_url.as_deref(),
-            Some("https://example.com/revoke-rfc7009")
-        );
-        assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "post");
-        assert_eq!(rfc7009.revocation_seed_version, 1);
+            let rfc7009 = create_oauth_provider_with_revocation(
+                &db,
+                None,
+                Some(RevocationConfig {
+                    effect_scope: None,
+                    request_encoding: "form".to_string(),
+                    style: "rfc7009".to_string(),
+                    url: "https://example.com/revoke-rfc7009".to_string(),
+                    auth: "post".to_string(),
+                    revokes_grant: false,
+                }),
+            )
+            .await;
+            assert_eq!(
+                rfc7009.revocation_url.as_deref(),
+                Some("https://example.com/revoke-rfc7009")
+            );
+            assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "post");
+            assert_eq!(rfc7009.revocation_seed_version, 1);
 
-        let vendor = create_oauth_provider_with_revocation(
-            &db,
-            Some("https://example.com/deprecated-alias"),
-            Some(RevocationConfig {
-                effect_scope: Some(
-                    crate::models::provider_config::RevocationEffectScope::RequestScoped,
-                ),
-                request_encoding: "form".to_string(),
-                style: "github".to_string(),
-                url: "https://api.github.com/applications".to_string(),
-                auth: "inherit".to_string(),
-                revokes_grant: true,
-            }),
-        )
-        .await;
-        assert_eq!(vendor.revocation.as_ref().unwrap().style, "github");
-        assert!(vendor.revocation_url.is_none());
-        assert_eq!(vendor.revocation_seed_version, 1);
+            let vendor = create_oauth_provider_with_revocation(
+                &db,
+                Some("https://example.com/deprecated-alias"),
+                Some(RevocationConfig {
+                    effect_scope: Some(
+                        crate::models::provider_config::RevocationEffectScope::RequestScoped,
+                    ),
+                    request_encoding: "form".to_string(),
+                    style: "github".to_string(),
+                    url: "https://api.github.com/applications".to_string(),
+                    auth: "inherit".to_string(),
+                    revokes_grant: true,
+                }),
+            )
+            .await;
+            assert_eq!(vendor.revocation.as_ref().unwrap().style, "github");
+            assert!(vendor.revocation_url.is_none());
+            assert_eq!(vendor.revocation_seed_version, 1);
 
-        let legacy = create_oauth_provider_with_revocation(
-            &db,
-            Some("https://example.com/revoke-legacy"),
-            None,
-        )
+            let legacy = create_oauth_provider_with_revocation(
+                &db,
+                Some("https://example.com/revoke-legacy"),
+                None,
+            )
+            .await;
+            let lifted = legacy.revocation.as_ref().expect("legacy alias is lifted");
+            assert_eq!(lifted.style, "rfc7009");
+            assert_eq!(lifted.auth, "inherit");
+            assert!(!lifted.revokes_grant);
+            assert_eq!(legacy.revocation_url, Some(lifted.url.clone()));
+            assert_eq!(legacy.revocation_seed_version, 1);
+        })
         .await;
-        let lifted = legacy.revocation.as_ref().expect("legacy alias is lifted");
-        assert_eq!(lifted.style, "rfc7009");
-        assert_eq!(lifted.auth, "inherit");
-        assert!(!lifted.revokes_grant);
-        assert_eq!(legacy.revocation_url, Some(lifted.url.clone()));
-        assert_eq!(legacy.revocation_seed_version, 1);
     }
 
     #[tokio::test]
     async fn update_provider_keeps_revocation_alias_coherent() {
-        let Some(db) = connect_test_database("prov_svc_revocation_update").await else {
-            eprintln!("skipping: no MongoDB");
-            return;
-        };
-        let enc = test_encryption_keys();
-        let mut provider =
-            make_test_provider(&format!("revocation-update-{}", Uuid::new_v4()), "oauth2");
-        provider.revocation_url = Some("https://example.com/original".to_string());
-        provider.revocation = Some(RevocationConfig {
-            effect_scope: None,
-            request_encoding: "form".to_string(),
-            style: "rfc7009".to_string(),
-            url: "https://example.com/original".to_string(),
-            auth: "inherit".to_string(),
-            revokes_grant: false,
-        });
-        db.collection::<ProviderConfig>(COLLECTION_NAME)
-            .insert_one(&provider)
+        crate::test_utils::with_public_test_dns(["example.com", "api.github.com"], async {
+            let Some(db) = connect_test_database("prov_svc_revocation_update").await else {
+                eprintln!("skipping: no MongoDB");
+                return;
+            };
+            let enc = test_encryption_keys();
+            let mut provider =
+                make_test_provider(&format!("revocation-update-{}", Uuid::new_v4()), "oauth2");
+            provider.revocation_url = Some("https://example.com/original".to_string());
+            provider.revocation = Some(RevocationConfig {
+                effect_scope: None,
+                request_encoding: "form".to_string(),
+                style: "rfc7009".to_string(),
+                url: "https://example.com/original".to_string(),
+                auth: "inherit".to_string(),
+                revokes_grant: false,
+            });
+            db.collection::<ProviderConfig>(COLLECTION_NAME)
+                .insert_one(&provider)
+                .await
+                .unwrap();
+
+            let preserved = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    name: Some("Preserved".to_string()),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
+            assert_eq!(preserved.revocation, provider.revocation);
+            assert_eq!(preserved.revocation_url, provider.revocation_url);
+            assert_eq!(preserved.revocation_seed_version, 0);
 
-        let preserved = super::update_provider(
-            &db,
-            &enc,
-            &provider.id,
-            super::ProviderUpdateInput {
-                name: Some("Preserved".to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(preserved.revocation, provider.revocation);
-        assert_eq!(preserved.revocation_url, provider.revocation_url);
-        assert_eq!(preserved.revocation_seed_version, 0);
+            let vendor = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    revocation: Some(Some(RevocationConfig {
+                        effect_scope: None,
+                        request_encoding: "form".to_string(),
+                        style: "github".to_string(),
+                        url: "https://api.github.com/applications".to_string(),
+                        auth: "basic".to_string(),
+                        revokes_grant: true,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(vendor.revocation.as_ref().unwrap().style, "github");
+            assert!(vendor.revocation_url.is_none());
+            assert_eq!(vendor.revocation_seed_version, 1);
 
-        let vendor = super::update_provider(
-            &db,
-            &enc,
-            &provider.id,
-            super::ProviderUpdateInput {
-                revocation: Some(Some(RevocationConfig {
-                    effect_scope: None,
-                    request_encoding: "form".to_string(),
-                    style: "github".to_string(),
-                    url: "https://api.github.com/applications".to_string(),
-                    auth: "basic".to_string(),
-                    revokes_grant: true,
-                })),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(vendor.revocation.as_ref().unwrap().style, "github");
-        assert!(vendor.revocation_url.is_none());
-        assert_eq!(vendor.revocation_seed_version, 1);
+            let rfc7009 = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    revocation: Some(Some(RevocationConfig {
+                        effect_scope: None,
+                        request_encoding: "form".to_string(),
+                        style: "rfc7009".to_string(),
+                        url: "https://example.com/new-rfc7009".to_string(),
+                        auth: "none".to_string(),
+                        revokes_grant: false,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rfc7009.revocation_url.as_deref(),
+                Some("https://example.com/new-rfc7009")
+            );
+            assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "none");
 
-        let rfc7009 = super::update_provider(
-            &db,
-            &enc,
-            &provider.id,
-            super::ProviderUpdateInput {
-                revocation: Some(Some(RevocationConfig {
-                    effect_scope: None,
-                    request_encoding: "form".to_string(),
-                    style: "rfc7009".to_string(),
-                    url: "https://example.com/new-rfc7009".to_string(),
-                    auth: "none".to_string(),
-                    revokes_grant: false,
-                })),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            rfc7009.revocation_url.as_deref(),
-            Some("https://example.com/new-rfc7009")
-        );
-        assert_eq!(rfc7009.revocation.as_ref().unwrap().auth, "none");
+            let cleared = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    revocation: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(cleared.revocation.is_none());
+            assert!(cleared.revocation_url.is_none());
+            assert_eq!(cleared.revocation_seed_version, 1);
 
-        let cleared = super::update_provider(
-            &db,
-            &enc,
-            &provider.id,
-            super::ProviderUpdateInput {
-                revocation: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert!(cleared.revocation.is_none());
-        assert!(cleared.revocation_url.is_none());
-        assert_eq!(cleared.revocation_seed_version, 1);
-
-        let legacy = super::update_provider(
-            &db,
-            &enc,
-            &provider.id,
-            super::ProviderUpdateInput {
-                revocation_url: Some("https://example.com/legacy-update".to_string()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let lifted = legacy.revocation.as_ref().expect("legacy alias is lifted");
-        assert_eq!(lifted.style, "rfc7009");
-        assert_eq!(lifted.auth, "inherit");
-        assert_eq!(legacy.revocation_url, Some(lifted.url.clone()));
-        assert_eq!(legacy.revocation_seed_version, 1);
+            let legacy = super::update_provider(
+                &db,
+                &enc,
+                &provider.id,
+                super::ProviderUpdateInput {
+                    revocation_url: Some("https://example.com/legacy-update".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let lifted = legacy.revocation.as_ref().expect("legacy alias is lifted");
+            assert_eq!(lifted.style, "rfc7009");
+            assert_eq!(lifted.auth, "inherit");
+            assert_eq!(legacy.revocation_url, Some(lifted.url.clone()));
+            assert_eq!(legacy.revocation_seed_version, 1);
+        })
+        .await;
     }
 
     #[tokio::test]
