@@ -1568,6 +1568,78 @@ async fn unsupported_computer_tools_return_advertised_names_and_browser_guidance
 }
 
 #[tokio::test]
+async fn secure_browser_screenshot_refusal_guides_retry_on_the_developer_tab() {
+    let f = orchestrator_fixture("secure_browser_screenshot_refusal").await;
+    let node = node(&f, &f.owner).await;
+    let (task, mut requests) = peer(&f, &node, json!({"ok":true})).await;
+    let name = "nyx__machine_browser";
+    let activity_id = super::assistant_nyxagent::activity_started_for_turn(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        f.chat.turn_id.as_deref().unwrap(),
+        name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let refused = super::machine_activity_service::ACTIVITY_ID
+        .scope(
+            Some(activity_id.clone()),
+            Box::pin(call(
+                &f.state,
+                &f.chat,
+                name,
+                json!({"machine":node.id,"action":"screenshot"}),
+            )),
+        )
+        .await
+        .unwrap_err();
+    let error = super::assistant_account_tools::error_result_for(
+        refused,
+        Some(&f.chat),
+        &f.state.config.frontend_url,
+    )
+    .value;
+    assert_eq!(error["error_code"], 12424);
+    assert_eq!(error["error"], "secure_browser_screenshot_refused");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("action=navigate") && message.contains("action=screenshot"));
+    assert!(requests.try_recv().is_err());
+    let turn = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap();
+    let receipt = turn
+        .activities
+        .iter()
+        .find(|a| a.id == activity_id)
+        .unwrap()
+        .machine
+        .as_ref()
+        .unwrap();
+    assert_eq!(receipt.status, "error");
+    assert_eq!(receipt.error_code, Some(12424));
+    assert!(receipt.screenshot_id.is_none());
+
+    let result = Box::pin(call(
+        &f.state,
+        &f.chat,
+        name,
+        json!({"machine":node.id,"browser":"dev","action":"screenshot","tab_id":"dev-tab"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result["ok"], true);
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.parameters["browser"], "dev");
+    assert_eq!(request.parameters["tab_id"], "dev-tab");
+    task.abort();
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn machine_screenshots_use_owner_attachments_with_magic_and_turn_limits() {
     use base64::Engine;
     let f = orchestrator_fixture("machine_image_attachments").await;

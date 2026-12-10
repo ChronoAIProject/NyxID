@@ -419,6 +419,13 @@ model knows when to use them. Names:
   older nodes retain 5 MiB). See [assistant uploads](chat/10-uploads.md).
   `share_file` retains its 5 MiB limit and streams a verified
   image into `assistant_attachments` (≤ 8 per turn, existing rules).
+  When the worker confirms a missing source inside the authorized workspace,
+  the node sends a non-retryable `proxy_error` with status 404 and reason
+  `machine_file_not_found` before starting the response stream. The server
+  returns machine error 12423 and the share card prompts the owner to check the
+  filename or relative path. Older nodes and older request-serving replicas
+  give their generic transfer error in this case. Interrupted streams still fail
+  through the existing transfer error path.
 
 ### D7. Computer use through the cua driver
 
@@ -1197,8 +1204,8 @@ Measurements and reproduction commands are under
 
 ### D10. Errors
 
-- **New codes.** Reserve a new numeric block in `backend/src/errors/mod.rs`
-  (12400–12413, machine nodes, including D15/D16) for:
+- **Machine codes.** The registry in `backend/src/errors/mod.rs` reserves
+  12400–12424 for machine operations. The original 12400–12413 codes cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;
   - a path outside roots;
@@ -1210,7 +1217,8 @@ Measurements and reproduction commands are under
     mismatches and managed-browser readiness.
 - **Existing codes.** Reuse the node codes (8000/8001/8002) for not found,
   offline and timeout.
-- **Documentation.** Add the block to the reserved table in `AGENTS.md` (Critical Rule 3).
+- **File sharing.** Code 12423 (`machine_file_not_found`, HTTP 404) identifies a missing share source in the authorized workspace.
+- **Secure browser screenshots.** Code 12424 (`secure_browser_screenshot_refused`, HTTP 403) identifies a screenshot attachment request in the secure browser, including when the browser selector is omitted. The tool result gives the developer-browser retry steps and the Computer alternative.
 - **Tool results.** Tool results carry the stable code and a short
   instruction.
 
@@ -1862,7 +1870,11 @@ available for other applications and browser fallback; its window observations
 prioritize actionable elements and visible text within the tool-result budget.
 
 The secure browser keeps DevTools and JavaScript URLs disabled. Never use DevTools
-shortcuts there. Web development uses `browser: "dev"`, which adds `evaluate`
+shortcuts there. A screenshot request in this profile returns 12424 before capture
+because the page may display passwords and private account data. For a page that
+needs no sign-in, navigate to the URL in the separate developer profile and
+request a screenshot of the returned tab. The Computer tool is also available
+when enabled and granted. Web development uses `browser: "dev"`, which adds `evaluate`
 (JavaScript), `console`, `network` and `screenshot`. Screenshots become owner-only
 attachments, not model input. The developer browser has no filler extension or
 native-messaging access, and `fill_login` refuses it. The live desktop's
