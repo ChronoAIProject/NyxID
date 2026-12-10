@@ -65,7 +65,17 @@ impl Decoder {
         }
     }
     pub fn partial_evidence(&self) -> Option<crate::services::billing::model_usage::Evidence> {
-        self.usage.as_ref().and_then(|u| self.evidence(u).ok())
+        let usage = self.usage.as_ref()?;
+        if self.native == Native::Gemini {
+            if self.invalid_usage || !usage.is_object() {
+                return None;
+            }
+            // An interrupted Gemini stream supplies only the counters seen on
+            // the wire. Its diagnostic snapshot cannot establish omitted zeros.
+            return crate::services::billing::model_usage::parse_usage(self.native.family(), usage)
+                .ok();
+        }
+        self.evidence(usage).ok()
     }
     pub fn checkpoint(
         &self,
@@ -304,8 +314,7 @@ impl Decoder {
                 Native::Gemini => {
                     // After the candidate finishes, only a usage-only frame may
                     // follow. More output makes the earlier counters ambiguous.
-                    if self.contract.is_some()
-                        && !self.body["candidates"][0]["finishReason"].is_null()
+                    if !self.body["candidates"][0]["finishReason"].is_null()
                         && data["candidates"].as_array().is_some_and(|v| !v.is_empty())
                     {
                         self.invalid_usage = true;
@@ -314,9 +323,8 @@ impl Decoder {
                     if let Some(u) = data.get("usageMetadata") {
                         self.usage = Some(u.clone());
                     }
-                    if let Some(candidates) = data["candidates"]
-                        .as_array()
-                        .filter(|v| self.contract.is_none() || !v.is_empty())
+                    if let Some(candidates) =
+                        data["candidates"].as_array().filter(|v| !v.is_empty())
                     {
                         if candidates.len() != 1 {
                             return Err(invalid_response());
@@ -340,7 +348,10 @@ impl Decoder {
                                     .push(part.clone());
                             }
                         }
-                        if let Some(reason) = c.get("finishReason") {
+                        let reason = &c["finishReason"];
+                        if super::contract_usage::gemini_finish(reason, self.contract.is_some())
+                            != super::contract_usage::GeminiFinish::InProgress
+                        {
                             self.body["candidates"][0]["finishReason"] = reason.clone();
                         }
                     }
@@ -424,16 +435,20 @@ impl Decoder {
         AppResult<Output>,
         crate::services::billing::model_usage::Evidence,
     )> {
-        if self.contract.is_some() && self.decoder.has_incomplete_event() {
+        if (self.contract.is_some() || self.native == Native::Gemini)
+            && self.decoder.has_incomplete_event()
+        {
             self.invalid_usage = true;
         }
         if self.native == Native::Gemini && clean_eof {
-            self.terminal = !self.body["candidates"][0]["finishReason"].is_null();
+            self.terminal = self.gemini_final_usage;
+            super::contract_usage::final_response(
+                self.native,
+                &self.body,
+                self.contract.is_some(),
+            )?;
         }
-        if !self.terminal
-            || self.invalid_usage
-            || self.contract.is_some() && self.native == Native::Gemini && !self.gemini_final_usage
-        {
+        if !self.terminal || self.invalid_usage {
             return Err(invalid_response());
         }
         let usage = self.usage.as_ref().ok_or_else(invalid_response)?;

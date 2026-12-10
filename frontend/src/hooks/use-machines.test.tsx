@@ -8,7 +8,8 @@ import type { PropsWithChildren } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
-import { useMachineSettings } from "./use-machines";
+import { api } from "@/lib/api-client";
+import { useMachineSettings, useMachineSetup } from "./use-machines";
 
 const transport = vi.fn<typeof fetch>();
 const auth = useAuthStore.getState();
@@ -61,4 +62,23 @@ describe("Machine owner HTTP hooks", () => {
     expect(transport).not.toHaveBeenCalled();
     client.clear();
   });
+});
+
+it("refetches an open offline setup after its node comes back online", async () => {
+  vi.useFakeTimers();
+  const client = new QueryClient();
+  const get = vi.spyOn(api, "get").mockResolvedValueOnce({ status: "offline" })
+    .mockResolvedValue({ status: "selection_required", machine: { files: true } });
+  const view = renderHook(() => useMachineSetup("recovering"), { wrapper: wrapper(client) });
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(view.result.current.data?.status).toBe("offline");
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(view.result.current.data?.status).toBe("selection_required");
+  } finally {
+    view.unmount();
+    client.clear();
+    get.mockRestore();
+    vi.useRealTimers();
+  }
 });

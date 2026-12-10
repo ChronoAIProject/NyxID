@@ -141,5 +141,7 @@ it("validates the scalar cap when the native UTF-16 ceiling permits more BMP tex
   fireEvent.change(screen.getByLabelText("Legal / company name"), { target: { value: "A".repeat(201) } });
   await userEvent.click(screen.getByRole("button", { name: "Save billing details" }));
   expect(mocks.update).not.toHaveBeenCalled();
-  expect(screen.getByLabelText("Legal / company name")).toHaveAttribute("aria-invalid", "true");
+  const name = screen.getByLabelText("Legal / company name");
+  expect(name).toHaveAttribute("aria-invalid", "true");
+  expect(name).toHaveAccessibleDescription(/200 characters/);
 });

@@ -95,9 +95,11 @@ export function useNyxAgentAssistantChat({
   threadsAgentId,
   draftAgent,
   reviewCardId,
+  runId,
 }: {
   readonly selectedConversationId?: string;
   readonly reviewCardId?: string;
+  readonly runId?: string;
   readonly onConversationAdopted: (id: string) => void;
   readonly enabled?: boolean;
   /** List this agent's threads (for the sidebar and landing). */
@@ -125,14 +127,24 @@ export function useNyxAgentAssistantChat({
   const live = useNyxAgentLiveConnected();
   const threadsKey = nyxBotQueryKeys.threads(userId);
   const agentsKey = nyxBotQueryKeys.agents(userId);
-  const historyKey = [...nyxBotQueryKeys.history(userId, selectedConversationId), reviewCardId ?? null];
+  const historyKey = [...nyxBotQueryKeys.history(userId, selectedConversationId), reviewCardId ?? null, ...(runId ? [runId] : [])];
   const threads = useNyxAgentThreads({ agentId: threadsAgentId, enabled });
   const agents = threads.agents;
   const selected = nyxAgentTransport.getConversation(selectedConversationId);
   const history = useQuery({
     queryKey: historyKey,
-    queryFn: () =>
-      nyxAgentTransport.history(selectedConversationId!, undefined, reviewCardId ?? null),
+    queryFn: async ({ signal }) => {
+      const id = selectedConversationId!;
+      let page = await nyxAgentTransport.history(id, undefined, reviewCardId ?? null);
+      while (runId && page.before_seq && !page.messages.some((message) =>
+        message.automation?.run_id === runId || message.turn_id === runId)) {
+        signal.throwIfAborted();
+        const before = page.before_seq;
+        page = await nyxAgentTransport.history(id, before);
+        if (page.before_seq != null && page.before_seq >= before) break;
+      }
+      return page;
+    },
     enabled: enabled && Boolean(userId && selectedConversationId),
     retry: false,
     // Polling during a live turn also carries the turn's tool activity.
@@ -346,6 +358,8 @@ export function useNyxAgentAssistantChat({
     session: viewId === selectedConversationId
       ? viewSession
       : { ...viewSession, clientId: "nyxagent-draft", conversationId: undefined },
+    runMessageId: runId ? viewSession.messages.find((message) =>
+      message.automation?.runId === runId || message.turnId === runId)?.id : undefined,
     continuations: nyxAgentTransport.continuations(viewId),
     isStreaming: nyxAgentTransport.isRunning(viewId),
     historyDenied,

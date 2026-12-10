@@ -74,12 +74,9 @@ for (const width of [1440, 320]) {
     page.on("pageerror", (error) => errors.add(error.message));
     const mock = await installMachineMock(page);
     await page.goto("/assistant/machines");
-    await page
-      .getByRole("button", {
-        name: `Details for ${mock.machineName}`,
-        exact: true,
-      })
-      .click();
+    const opener = page.getByRole("button", { name: `Details for ${mock.machineName}`, exact: true });
+    await opener.focus();
+    await page.keyboard.press("Enter");
     await expect(page).toHaveURL(new RegExp(`machine=${machineId}`));
     const panel = detail(page);
     await expect(panel.getByRole("tab")).toHaveCount(4);
@@ -108,6 +105,8 @@ for (const width of [1440, 320]) {
     await expect(panel.getByRole("button", { name: "Close", exact: true })).toHaveCount(1);
     for (const name of Object.keys(tabs) as (keyof typeof tabs)[]) {
       await selectTab(panel, name);
+      const section = name === "events" ? "activity" : name === "overview" ? null : name;
+      await expect.poll(() => new URL(page.url()).searchParams.get("section")).toBe(section);
       await expect(panel.getByRole("tabpanel")).toBeVisible();
       await expect
         .poll(
@@ -138,9 +137,10 @@ for (const width of [1440, 320]) {
       fullPage: true,
       animations: "disabled",
     });
-    await panel.getByRole("button", { name: "Close", exact: true }).click();
+    await page.keyboard.press("Escape");
     await expect(page).toHaveURL(/\/assistant\/machines$/);
     await expect(panel).toHaveCount(0);
+    await expect(opener).toBeFocused();
     await show(page);
     await page.reload();
     await expect(
@@ -339,7 +339,11 @@ test("opens Machine Access from the connected pairing page", async ({ page }) =>
     await route.fulfill({ json: { ...setup, status: "approved" } });
   });
   await page.route(`**/api/v1/machines/setups/${machineId}`, (route) =>
-    route.fulfill({ json: { ...setup, status: connected ? "connected" : "approved" } }),
+    route.fulfill({
+      json: connected
+        ? { ...setup, status: "connected", machine: { os: "macos", arch: "arm64", roots: ["/workspace"], shell: true, files: true } }
+        : { ...setup, status: "approved" },
+    }),
   );
   await page.route("**/api/v1/nodes", (route) =>
     route.fulfill({ json: { nodes: [{

@@ -1138,16 +1138,21 @@ the exact configured TTL breakdown.
   subset, bounded by output; pricing remains aggregate output. Image input is
   aggregate. Standard speed/tier and known inference geography are metadata;
   fast/priority service and paid hosted web-search/fetch counts are not certified.
-- **Gemini:** [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
-  still defines total = prompt + candidates + thoughts + tool-use prompt tokens.
+- **Gemini:** Final [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
+  requires `promptTokenCount` and `totalTokenCount`. Under proto3 JSON, an omitted
+  `cachedContentTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount` or
+  `toolUsePromptTokenCount` represents zero. An explicit null is invalid.
+  Total must equal prompt + candidates + thoughts + tool-use prompt tokens
+  exactly, and cached tokens must fit within the prompt.
   Thoughts remain separately reported output, priced once aggregate or split.
   Exact image pricing requires complete prompt/cache modality partitions and
   their intersection. Tool input is charged in ordinary input only when
   `bill_tool_input` is enabled; positive tool input under a contract without that
-  selector remains pending. Audio/video/new modalities are not accepted. Missing
-  zero-looking counters are not guessed. Final stream usage must occur at or
-  after the terminal candidate, not just on an earlier partial snapshot. A
-  usage-only final frame may have no candidates or an empty array; additional
+  selector remains pending. Audio/video/new modalities are not accepted.
+  Settlement requires one terminal candidate. Historical v1 accepts any
+  non-null finish reason except `FINISH_REASON_UNSPECIFIED`. V2 requires a
+  recognized finish reason. Final stream usage must occur at or after that
+  candidate. A usage-only final frame may have no candidates or an empty array; additional
   candidate output after a finish signal, contradictory terminal frames,
   regressing sequence numbers and incomplete SSE tails retain the hold.
 

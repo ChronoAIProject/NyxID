@@ -94,7 +94,7 @@ export function MachineSettings({
     }
   }
   function discard() {
-    form.reset();
+    form.reset(undefined, { keepDirtyValues: false });
     setAutomaticDraft(undefined);
     setAcknowledged(false);
     setError(undefined);
@@ -270,7 +270,7 @@ export function MachineNodeOverview({ node }: { readonly node: NodeInfo }) {
           }
         />
       </GroupedList>
-      {(machine.computer || machine.browser) && (
+      {machine.computer && (
         <GroupedList
           title={translateUi("Live desktop")}
           footer={

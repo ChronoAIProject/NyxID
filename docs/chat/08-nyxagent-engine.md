@@ -2796,6 +2796,10 @@ admitted authenticated human messages reset the chat budget. See the
 ### Model failure attribution and capacity admission
 
 Only explicit pre-acceptance status/code pairs above prove a capacity refusal.
+After HTTP 503 `capacity_exceeded`, the next turn-start POST uses a fresh TCP
+connection so a Kubernetes ClusterIP can select a worker again. This also
+applies when a surviving replica resumes a saved capacity refusal. The Service
+can select the same worker on the new connection.
 Admission is scoped to each upstream request. Refusal retries keep the same request
 identity and fixed window from its first dispatch: 120 seconds for interactive,
 channel and event requests, or at most ten minutes for trigger requests. The first

@@ -837,6 +837,7 @@ function NyxAgentThreadPage() {
     enabled: !deniedUse,
     selectedConversationId: selectedId,
     reviewCardId: search.card,
+    runId: search.run,
     onConversationAdopted: adopt,
     threadsAgentId: selectedAgent?.id,
     draftAgent,
@@ -1592,7 +1593,7 @@ function NyxAgentThreadPage() {
                   ? (chat.session.messages.find((message) =>
                       message.decisions?.some((row) => row.id === search.card),
                     )?.id ?? `nyxagent-acknowledgement:${search.card}`)
-                  : undefined
+                  : chat.runMessageId
               }
               emptyDescription={
                 headerAgent?.kind === "specialist"

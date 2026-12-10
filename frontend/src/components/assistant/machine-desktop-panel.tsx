@@ -274,13 +274,17 @@ export function MachineDesktopPanel({
   const [recovery, setRecovery] = useState(0);
   const [interruption, setInterruption] = useState<string>();
   const [waitingNetwork, setWaitingNetwork] = useState(false);
-  const [controls, setControls] = useState(false);
+  const [controlState, setControlState] = useState<"watching" | "requesting" | "granted">("watching");
+  const controls = controlState === "granted";
   const [handBack, setHandBack] = useState<"idle" | "pending" | "failed">("idle");
   const updateControls = useCallback((allowed: boolean) => {
     if (!allowed || !granted.current) {
       cancelPendingMove();
       fieldTracker.current.reset();
     }
+    // A shortcut typed before the grant was dropped. Its following text must
+    // not reach the previously focused remote field when control arrives.
+    if (allowed && !granted.current) canvas.current?.blur();
     granted.current = allowed;
     if (!allowed) {
       controlIntent.current = false;
@@ -294,7 +298,7 @@ export function MachineDesktopPanel({
       pressedKeys.current.clear();
       composing.current = false;
     }
-    setControls(allowed);
+    setControlState(allowed ? "granted" : "watching");
   }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
   const [action, setAction] = useState("");
@@ -348,6 +352,7 @@ export function MachineDesktopPanel({
     if (type === "take_control") {
       if (!drawn || controlIntent.current || returningControl.current) return;
       controlIntent.current = true;
+      setControlState("requesting");
     }
     if (type === "hand_back") {
       updateControls(false);
@@ -1067,8 +1072,11 @@ export function MachineDesktopPanel({
             }
           }}
           onKeyDown={(event) => {
+            if (!granted.current) {
+              if (controlIntent.current && event.key !== "Tab") event.preventDefault();
+              return;
+            }
             if (
-              !granted.current ||
               (event.repeat && !pressedKeys.current.has(event.code || event.key)) ||
               event.nativeEvent.isComposing ||
               event.key === "Shift" ||
@@ -1153,6 +1161,9 @@ export function MachineDesktopPanel({
         <p className="text-muted-foreground" aria-live="polite">{translateUi("Agent action: ")}{action}
         </p>
       ) : null}
+      {controlState === "requesting" && (
+        <p role="status" className="text-muted-foreground">{translateUi("Waiting for control. When Hand back appears, click or tab to the machine screen to type.")}</p>
+      )}
       <DesktopControls
         connected={connected}
         drawn={drawn}

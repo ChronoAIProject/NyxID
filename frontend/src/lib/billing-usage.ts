@@ -55,7 +55,10 @@ export function groupRows(
         : dimension === "operation"
           ? row.detail_retained === false
             ? `${serviceName(catalog, row.service_slug)}${olderLabel}`
-            : `${serviceName(catalog, row.service_slug)} · ${row.operation ?? "Base price"}`
+            : translateUi("{{service}} · {{operation}}", {
+                service: serviceName(catalog, row.service_slug),
+                operation: row.operation ?? translateUi("Base price"),
+              })
           : dimension === "agent"
             ? row.org_channel_guest
               ? `Channel guests · ${row.org_channel_guest.channel_id.slice(0, 8)}${olderLabel}`
@@ -63,10 +66,10 @@ export function groupRows(
                 ? `${translateUi("Unavailable")}${olderLabel}`
                 : `${row.api_key_name ??
                 (row.api_key_id
-                  ? "Unnamed agent key"
-                  : "No agent key recorded")}${olderLabel}`
+                  ? translateUi("Unnamed agent key")
+                  : translateUi("No agent key recorded"))}${olderLabel}`
             : dimension === "model"
-              ? `${row.model ?? "No model recorded"}${olderLabel}`
+              ? `${row.model ?? translateUi("No model recorded")}${olderLabel}`
               : dimension === "layer"
                 ? `${layerName(row.layer)}${olderLabel}`
                 : `${billingMetricLabel(row.metric)}${olderLabel}`;
@@ -103,7 +106,7 @@ export function quantitySummary(rows: BillingUsageRow[]) {
             `${number(quantity)} ${billingMetricLabel(metric)}`,
         )
         .join(" · ")
-    : translateUi("{{count}} metered units · expand for quantities", { count: metrics.length });
+    : translateUi("{{count}} metered units", { count: metrics.length });
 }
 
 export function usageStatus(rows: BillingUsageRow[]) {

@@ -1,3 +1,4 @@
+import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 /** Decimal credits are transported as strings and calculated in picocredits. */
 export const CREDIT_SCALE = 1_000_000_000_000n;
@@ -57,11 +58,16 @@ export function formatExactCredits(value: string, digits = 6): string {
   return `${pico < 0n ? "-" : ""}${grouped}${fraction ? separator + fraction : ""}`;
 }
 /** Match the unit to the exact formatter's displayed amount, including rounding. */
+export function creditUnit(amount: string): "credit" | "credits" {
+  const one = formatExactCredits("1");
+  return amount === one || amount === `-${one}` ? "credit" : "credits";
+}
+
 export function formatCreditAmount(value: string): string {
   const amount = formatExactCredits(value);
-  const one = formatExactCredits("1");
-  const unit = amount === one || amount === `-${one}` ? "credit" : "credits";
-  return `${amount} ${unit}`;
+  return creditUnit(amount) === "credit"
+    ? translateUi("{{value}} credit", { value: amount })
+    : translateUi("{{value}} credits", { value: amount });
 }
 export function hasCredits(value: string | number | null | undefined): boolean {
   return (

@@ -50,7 +50,10 @@ a replay on the native app starts at the questions. It then has three parts:
    spotlight tour of the live screen. The tour visits the composer, the
    suggestions, the agents, **Create new agent**, Approvals and Automations.
    Targets are found by their `data-tour` attributes, and steps whose target
-   is not on screen are skipped.
+   is not on screen are skipped. When the sidebar is in a closed mobile drawer,
+   the tour highlights the menu button that opens agents, chats, approvals and
+   automations. Resizing the window updates the available targets and the
+   position of the current step.
 
 ## Storage and API
 

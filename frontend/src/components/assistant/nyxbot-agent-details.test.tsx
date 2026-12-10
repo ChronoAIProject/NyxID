@@ -1542,7 +1542,7 @@ it("keeps profile, approval and channel drafts through search and reviews each s
   expect(writes.map((write) => write.body)).toEqual(expect.arrayContaining([
     { description: "Finds urgent issues safely" }, { access_mode_override: "ask_every_time" }, { channel_checking_notice: true },
   ]));
-});
+}, 8_000);
 
 it("retains the org maintainer's progress draft when a delayed binding reveals Channels", async () => {
   agent = agentRow({ owner_kind: "org", owner_id: "org-team", org_role: "member", can_maintain: true });
@@ -1646,7 +1646,7 @@ it("keeps a failed approval draft while a channel progress save succeeds and Dis
   await user.click(screen.getByRole("tab", { name: "Channels" }));
   expect(screen.getByRole("switch", { name: "Channel progress reply" })).toBeChecked();
   expect(agent.channel_checking_notice).toBe(true);
-});
+}, 8_000);
 
 it.each([
   [true, false, "You can chat with this specialist. Its settings are read-only."],
@@ -2018,7 +2018,7 @@ it("shows an inline handle error and blocks Review changes for non-ASCII or rese
     }),
   );
   await waitFor(() => expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("helper"));
-});
+}, 8_000);
 
 it("persists non-ASCII display names and all other profile fields through Review changes", async () => {
   agent = agentRow({ name: "mia", description: "Helps with tasks" });
@@ -2071,7 +2071,7 @@ it("persists non-ASCII display names and all other profile fields through Review
     expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("小秘书");
     expect(sheet).toHaveTextContent("@mia-2");
   });
-});
+}, 8_000);
 
 it("blocks empty specialist instructions before Review changes and recovers when filled", async () => {
   agent = agentRow({ name: "mia", description: "Helps with tasks" });

@@ -69,7 +69,10 @@ async fn lark_feishu_attachment_downloads_derive_image_headers_from_bytes_and_ke
                 .set_body_bytes(bytes.clone())
                 .insert_header("content-type", "application/octet-stream");
             if let Some(name) = provider_filename {
-                reply = reply.insert_header("content-disposition", name);
+                reply = reply.insert_header(
+                    "content-disposition",
+                    axum::http::HeaderValue::from_bytes(name.as_bytes()).unwrap(),
+                );
             }
             Mock::given(method("GET"))
                 .and(path_regex(".*/resources/.*"))

@@ -5993,6 +5993,7 @@ pub async fn finish_turn(
         result,
         None,
         SettlementCondition::Worker,
+        None,
     )
     .await
 }
@@ -6013,6 +6014,7 @@ pub async fn finish_turn_with_instructions(
         result,
         instruction_binding,
         SettlementCondition::Worker,
+        None,
     )
     .await
 }
@@ -6029,6 +6031,7 @@ tokio::task_local! { pub(crate) static FAIL_OWNER_COMPLETION_CLAIM_ACK: std::syn
 #[cfg(test)]
 tokio::task_local! { pub(crate) static FAIL_AFTER_OWNER_SETTLEMENT: std::sync::Arc<std::sync::atomic::AtomicBool>; }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_turn_inner(
     db: &Database,
     row: &AssistantConversation,
@@ -6037,6 +6040,7 @@ pub(crate) async fn finish_turn_inner(
     result: &TurnResult,
     instruction_binding: Option<&crate::models::assistant_conversation::InstructionBinding>,
     condition: SettlementCondition,
+    capacity: Option<&super::job_health::capacity::Capacity>,
 ) -> AppResult<Option<TurnError>> {
     let instruction_binding = instruction_binding.cloned();
     let completion_key = match &condition {
@@ -6513,6 +6517,13 @@ artifact_recovery_target: None,
         .await
         .map_err(transactions::map_transaction_error)?;
     if let Some(turn) = settled.as_ref() {
+        if let Some(capacity) = capacity
+            && error
+                .as_ref()
+                .is_some_and(|e| e.capacity_exhausted && e.code == "capacity_exceeded")
+        {
+            capacity.for_turn(turn.origin).exhausted();
+        }
         if let Some(error) = &error {
             let code = if error.upstream_code.as_deref() == Some("idempotency_conflict") {
                 "idempotency_conflict"
@@ -6666,6 +6677,7 @@ pub async fn force_stop(db: &Database, user_id: &str, id: &str, turn_id: &str) -
         },
         None,
         SettlementCondition::Worker,
+        None,
     )
     .await
     .map(|_| true)
@@ -6712,6 +6724,7 @@ pub async fn settle_shutdown_turn(
         },
         None,
         SettlementCondition::Worker,
+        None,
     )
     .await
     {
@@ -6815,6 +6828,7 @@ where
             },
             None,
             SettlementCondition::Orphaned(stale_before),
+            None,
         )
         .await;
         match result {
@@ -9719,6 +9733,8 @@ pub fn upstream_body(model: &str, text: &str, session: Option<&str>, instruction
 #[derive(Clone, Debug, Serialize)]
 pub struct TurnError {
     #[serde(skip)]
+    pub(super) capacity_exhausted: bool,
+    #[serde(skip)]
     pub(super) origin: TurnErrorOrigin,
     #[serde(skip)]
     pub(super) disposition: TurnFailureDisposition,
@@ -9966,6 +9982,7 @@ impl TurnError {
             message: message.into(),
             metadata: None,
             upstream_code,
+            capacity_exhausted: false,
             origin: TurnErrorOrigin::NyxAgent,
             disposition: TurnFailureDisposition::Ordinary,
             stage: "stream".into(),

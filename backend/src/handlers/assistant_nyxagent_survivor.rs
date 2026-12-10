@@ -119,6 +119,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                     ),
                     Some(SERVER_TURN_POLICY),
                     None,
+                    TurnOrigin::User,
                 )
                 .await
             }
@@ -538,6 +539,7 @@ async fn settle_review(
         } else {
             engine::SettlementCondition::Worker
         },
+        Some(&state.jobs.capacity),
     )
     .await?;
     let text = if crate::services::execution_permission_dispatch::proposals::retained_turn(&row) {

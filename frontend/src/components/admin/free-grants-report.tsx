@@ -9,7 +9,7 @@ import {
   useFreeGrantsReport,
 } from "@/hooks/use-free-grants-report";
 import type { AnalyticsFilters } from "@/schemas/usage-analytics";
-import { formatCreditAmount, formatExactCredits } from "@/lib/credits";
+import { creditUnit, formatCreditAmount, formatExactCredits } from "@/lib/credits";
 import { GrantCreditsTrend } from "./grant-credits-trend";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -107,9 +107,7 @@ function Report({ params }: { params: URLSearchParams }) {
                   >
                     {formatExactCredits(value)}{" "}
                     <span className="type-secondary text-muted-foreground">
-                      {formatCreditAmount(value).endsWith(" credits")
-                        ? translateUi("credits")
-                        : translateUi("credit")}
+                      {translateUi(creditUnit(formatExactCredits(value)))}
                     </span>
                   </dd>
                 </div>

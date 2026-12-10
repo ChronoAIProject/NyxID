@@ -18,6 +18,11 @@ export const ASSISTANT_TOUR: readonly TourStep[] = [
     body: "One click hands a step to NyxBot. Dismiss the ones you don't need.",
   },
   {
+    target: "workspace-menu",
+    title: "Your workspace",
+    body: "Open this menu to find your agents, chats, approvals and automations.",
+  },
+  {
     target: "sidebar",
     title: "Your workspace",
     body: "NyxBot, your chief of staff, sits here with the specialists you create and all of your chats. Open an agent to talk to it directly. Automations, Machines, Plugins and Approvals are here as well.",
