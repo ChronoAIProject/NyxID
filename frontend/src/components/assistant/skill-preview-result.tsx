@@ -3,7 +3,7 @@ import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { AttachedSkillPreview } from "@/schemas/agent-skills";
 
-/** The outcome of an explicit Test of one pin, read as its agent reads it. */
+/** Owner package preview; does not verify agent runtime access. */
 export function SkillPreviewResult({
   result,
 }: {
@@ -31,8 +31,16 @@ export function SkillPreviewResult({
   }
   return (
     <div role="status" className="space-y-1">
-      <p className="text-13 text-foreground">{translateUi("Package readable: the agent reads ")}{data.name} {data.version} (
-        {data.size_bytes.toLocaleString(getFormattingLocale())}{translateUi(" bytes).")}</p>
+      <p className="text-13 text-foreground">
+        {translateUi("Package readable for you: {{name}} {{version}} ({{size}} bytes).", {
+          name: data.name,
+          version: data.version,
+          size: data.size_bytes.toLocaleString(getFormattingLocale()),
+        })}
+      </p>
+      <p className="text-13 text-foreground">
+        {translateUi("This preview does not verify the agent's access when it runs.")}
+      </p>
       {data.excerpt ? (
         <pre
           aria-label={`${data.name} SKILL.md excerpt`}
