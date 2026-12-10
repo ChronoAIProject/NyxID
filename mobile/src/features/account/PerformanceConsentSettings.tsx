@@ -84,7 +84,7 @@ export function PerformanceConsentSettings() {
     <SettingsGroup
       title={t("Performance metrics")}
       footer={t(
-        "Share app launch, first frame, input readiness, chat response times, frame rate, and JavaScript responsiveness from this device. This setting is independent of account usage analytics and is off by default.",
+        "Share launch, first frame, input readiness, chat response times, frame rate, JavaScript responsiveness, peak memory use, low-memory warnings, and system-reported memory terminations from this device. This setting is independent of account usage analytics and is off by default.",
       )}
     >
       <SettingsRow

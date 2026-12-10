@@ -90,3 +90,46 @@ test("login input readiness requires an enabled, laid-out current native node in
   assert.equal(probe.eligible(), false);
   harness.unmount();
 });
+
+test("first content registers after a nonzero native layout and frame opportunity on its focused route", () => {
+  const calls: string[] = [];
+  const frames = new Set<() => void>();
+  const harness = hookHarness<(event: LayoutChangeEvent) => void>(
+    {
+      "react-native": { Platform: { OS: "ios" } },
+      "./nativePerformance": { nativePerformance: null },
+      "./metrics": {},
+      "./launchRuntime": { createLaunchMonitor: () => ({
+        content: (key: string, target: string) => {
+          calls.push(key, target);
+          return () => calls.push("removed");
+        },
+      }) },
+    },
+    {
+      requestAnimationFrame: (cb: () => void) => { frames.add(cb); return cb; },
+      cancelAnimationFrame: (cb: () => void) => frames.delete(cb),
+    },
+  );
+  const { useLaunchContentLayout } = harness.load(
+    fileURLToPath(new URL("./launchPerformance.ts", import.meta.url)),
+  ) as typeof import("./launchPerformance");
+  let key: string | undefined;
+  harness.mount(() => useLaunchContentLayout("login_welcome", key));
+  const layout = (width: number) => harness.value()({
+    nativeEvent: { layout: { width, height: 100 } },
+  } as LayoutChangeEvent);
+  key = "page";
+  layout(0);
+  harness.render();
+  assert.equal(frames.size, 0);
+  layout(100);
+  harness.flush();
+  assert.deepEqual(calls, []);
+  for (const frame of [...frames]) frame();
+  assert.deepEqual(calls, ["page", "login_welcome"]);
+  key = undefined;
+  harness.render();
+  assert.deepEqual(calls, ["page", "login_welcome", "removed"]);
+  harness.unmount();
+});

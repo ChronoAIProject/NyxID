@@ -379,6 +379,24 @@ All under `/api/v1` on the configured `*_API_BASE_URL`. The workspace API famili
 - Universal Links: when `*_UNIVERSAL_LINK_HOST` is set, that host is added to iOS `associatedDomains` and Android's intent filter. The configured host list and shared `shared/native-app-links.json` paths include device login. Android HTTPS filters remain profile-local opt-in through `*_ANDROID_HTTPS_APP_LINKS=true` after every selected host serves Asset Links. See [App links](docs/APP_LINKS.md) for the built-in login-link flow and server setup.
 - React Navigation accepts the configured app scheme and every embedded API/frontend origin plus the link host; the universal-link settings are the same for both domain sets (see [Domain migration](docs/DOMAIN_MIGRATION.md)).
 
+The `expo-notifications@55.0.17` Swift backport serializes delegate-registry
+mutation, invokes delegates outside the lock, preserves each unhandled response
+for replay, and completes each notification response once. After a frozen install,
+run its regression suite from `mobile/` on macOS with Swift Command Line Tools:
+
+```sh
+node --test scripts/notification-manager.test.js
+```
+
+The runner compiles the installed `NotificationCenterManager.swift` unchanged
+under Thread Sanitizer, substituting only the Expo/UIKit result type and
+UserNotifications framework types. It checks selective pending-response replay,
+reentrant and concurrent registration/removal, and response completion, including
+200 concurrent dispatch cycles. The macOS iOS dependency CI job runs this suite;
+the ordinary test command skips it on non-macOS hosts. It needs no Xcode app,
+simulator, signing or notification service. Real APNs delivery and iOS application
+lifecycle integration remain separate device checks.
+
 ## Session
 
 - Access + refresh tokens persist in `SecureStore` (iOS Keychain / Android EncryptedSharedPreferences).
