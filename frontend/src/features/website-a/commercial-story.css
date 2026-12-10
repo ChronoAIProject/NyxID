@@ -88,10 +88,6 @@
 .website-a.nyx-public .stc-catalog .st-hero h1 { font-size: clamp(42px, 4.5vw, 64px); }
 .website-a.nyx-public .stc-catalog .stc-hero .st-lead { margin-top: 24px; }
 .website-a.nyx-public .stc-catalog .st-hero-visual { padding: 0; }
-.website-a.nyx-public .stc-orbit-key { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 28px; font-size: 14px; line-height: 1.5; color: var(--site-faint); }
-.website-a.nyx-public .stc-orbit-key span { display: inline-flex; align-items: center; gap: 8px; }
-.website-a.nyx-public .stc-orbit-key i { width: 10px; height: 10px; border: 1px solid var(--site-rule-strong); border-radius: 3px; background: #fff; }
-.website-a.nyx-public .stc-orbit-key i.is-in { border-radius: 50%; background: var(--site-surface); }
 
 /* ---- tools hero: the orbit. Positions come from tool-orbit.tsx in a 480-unit square that scales with its box. ---- */
 .website-a.nyx-public .stc-orbit { --orbit-ease: cubic-bezier(.23, 1, .32, 1); position: relative; justify-self: end; width: 100%; max-width: 480px; aspect-ratio: 1; }
@@ -135,9 +131,6 @@
 }
 @keyframes stc-orbit-fade { from { opacity: 0; } }
 .website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions { display: block; max-width: 60ch; margin-top: 20px; }
-.website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions .st-details { border-top: 0; }
-.website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions .st-details > summary { min-height: 44px; padding: 10px 0; font-size: 15px; }
-.website-a.nyx-public .st-commercial.stc-catalog .st-hero-actions .st-details-body { display: grid; gap: 4px; justify-items: start; font-size: 15px; }
 .website-a.nyx-public .st-commercial .stc-directory { padding-bottom: 64px; }
 .website-a.nyx-public .st-commercial .stc-filter {
   position: sticky;

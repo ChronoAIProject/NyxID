@@ -2,13 +2,12 @@ import { useState } from "react";
 import { Search } from "lucide-react";
 import type { CSSProperties } from "react";
 import {
-  StoryDetails,
   StoryLink,
   StoryNext,
   StoryPage,
 } from "./story-page";
 import { SiteLink } from "./site-link";
-import { ToolOrbit, ToolOrbitKey } from "./tool-orbit";
+import { ToolOrbit } from "./tool-orbit";
 import { useWebsite } from "./website-context";
 import {
   catalogEntries,
@@ -56,18 +55,10 @@ export function IntegrationCatalog() {
                 ? "连接应用、AI 提供商与语音服务。使用自己的账号或凭据，决定智能体可以执行哪些操作。"
                 : "Connect your apps, AI providers and voice services. Use your own accounts or credentials and choose what your agent can do."}
             </p>
-            <div className="st-rise" style={order(3)}><ToolOrbitKey /></div>
-            <div className="st-hero-actions st-rise" style={order(4)}>
-              <StoryDetails summary={chinese ? "连接前需要准备什么" : "What you need to connect"}>
-                <p>
-                  {chinese
-                    ? "连接需要相应账号或凭据及权限。自定义连接还需配置自己的 API 地址。"
-                    : "An account or credentials and the required permissions are needed. Custom connections also need your own API endpoint."}
-                </p>
-                <StoryLink href={s.siteHref("/docs/cli/guides/connect-a-service")}>
-                  {chinese ? "连接指南" : "Connection guide"}
-                </StoryLink>
-              </StoryDetails>
+            <div className="st-hero-actions st-rise" style={order(3)}>
+              <StoryLink href={s.siteHref("/docs/cli/guides/connect-a-service")}>
+                {chinese ? "连接指南" : "Connection guide"}
+              </StoryLink>
             </div>
           </div>
           <div className="st-hero-visual st-rise" style={order(3)}><ToolOrbit /></div>

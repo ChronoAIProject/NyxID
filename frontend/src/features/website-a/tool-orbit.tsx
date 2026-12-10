@@ -74,15 +74,3 @@ export function ToolOrbit() {
     </div>
   );
 }
-
-/** Says which ring is which; sits under the hero text. */
-export function ToolOrbitKey() {
-  const { language } = useWebsite();
-  const zh = language === "zh";
-  return (
-    <p className="stc-orbit-key">
-      <span><i className="is-in" aria-hidden="true" />{zh ? "内圈：从这里发起" : "Inner ring: where you ask"}</span>
-      <span><i aria-hidden="true" />{zh ? "外圈：在这些工具里执行" : "Outer ring: where it works"}</span>
-    </p>
-  );
-}
