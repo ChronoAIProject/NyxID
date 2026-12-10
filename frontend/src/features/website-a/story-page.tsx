@@ -109,7 +109,7 @@ function StoryWiringHero({ eyebrow, title, description, children, wiring }: { ey
           <p className="st-wiring-vault">{wiring.hub.vault}</p>
         </div>
         <ul className="st-wiring-col is-right">
-          {wiring.services.map((service, index) => <li key={index} style={order(index + wiring.clients.length)}><i className="st-wiring-wire" /><img src={`/landing/nyx/icons/${service.icon}.svg`} width="18" height="18" alt="" />{service.name}</li>)}
+          {wiring.services.map((service, index) => <li key={index} style={order(index + wiring.clients.length)}><i className="st-wiring-wire" /><span className="st-wiring-label"><img src={`/landing/nyx/icons/${service.icon}.svg`} width="18" height="18" alt="" />{service.name}</span></li>)}
         </ul>
       </div>
     </div>

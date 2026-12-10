@@ -164,6 +164,9 @@
 .website-a.nyx-public .st-wiring-wire{flex:1;min-width:24px;height:0;border-top:1.5px solid var(--site-ink);transform-origin:left center;animation:st-draw 420ms var(--trail-ease) both;animation-delay:calc(var(--i,0)*70ms + 700ms)}
 .website-a.nyx-public .st-wiring-col.is-left .st-wiring-wire{margin-left:6px}
 .website-a.nyx-public .st-wiring-col.is-right .st-wiring-wire{margin-right:6px}
+/* on the right the wire comes first: the row itself stays put, and the service's icon and name rise in as its wire arrives */
+.website-a.nyx-public .st-wiring-col.is-right li{animation:none}
+.website-a.nyx-public .st-wiring-label{display:flex;align-items:center;gap:10px;animation:st-rise 360ms var(--trail-ease) both;animation-delay:calc(var(--i,0)*70ms + 950ms)}
 .website-a.nyx-public .st-wiring-hub{display:flex;flex-direction:column;justify-content:center;gap:10px;padding:24px;border:1.5px solid var(--site-ink);border-radius:18px;background:var(--site-surface);animation:st-rise 420ms var(--trail-ease) both;animation-delay:300ms}
 .website-a.nyx-public .st-wiring-hub p{margin:0}
 .website-a.nyx-public .st-page .st-wiring-name{font-size:28px;font-weight:600;letter-spacing:-.03em;color:var(--site-ink)}
@@ -172,6 +175,7 @@
 .website-a.nyx-public .st-wiring-key svg{flex:none;margin-top:2px;color:var(--site-violet)}
 .website-a.nyx-public .st-page .st-wiring-vault{font-family:var(--site-mono);font-size:12px;color:var(--site-violet)}
 @keyframes st-draw{from{transform:scaleX(0)}}
+@keyframes st-draw-down{from{transform:scaleY(0)}}
 
 /* Chat hero: a chat window that shows NyxBot doing a job. Every message is in the HTML; CSS reveals them in order at --at. */
 .website-a.nyx-public .st-chat{--trail-ease:cubic-bezier(.23,1,.32,1);padding-top:56px}
@@ -237,6 +241,7 @@
 @keyframes st-rise{from{opacity:0;transform:translateY(10px)}}
 /* the pulse travels to each station, stops inside it for 150ms, then moves on: stations at 650, 1300, 1950 and 2600ms */
 @keyframes st-run{0%,7.3%{transform:translateX(0);animation-timing-function:var(--trail-move)}31.7%,39%{transform:translateX(33.333%);animation-timing-function:var(--trail-move)}63.4%,70.7%{transform:translateX(66.667%);animation-timing-function:var(--trail-move)}95.1%,100%{transform:translateX(100%)}}
+@keyframes st-run-down{0%,7.3%{transform:translateY(0);animation-timing-function:var(--trail-move)}31.7%,39%{transform:translateY(33.333%);animation-timing-function:var(--trail-move)}63.4%,70.7%{transform:translateY(66.667%);animation-timing-function:var(--trail-move)}95.1%,100%{transform:translateY(100%)}}
 @keyframes st-pulse{0%{opacity:0}3%{opacity:1}95.1%{opacity:1}100%{opacity:0}}
 @keyframes st-lit{from{opacity:.45;transform:scale(.97)}}
 @keyframes st-dot{from{background-color:transparent;border-color:var(--site-rule-strong);transform:scale(.7)}}
@@ -251,10 +256,18 @@
 @media(max-width:700px){
  .website-a.nyx-public .st-wiring{padding:36px 0 48px}
  .website-a.nyx-public .st-wiring-head{grid-template-columns:1fr;gap:20px}
- .website-a.nyx-public .st-wiring-map{grid-template-columns:1fr;gap:16px;margin-top:36px;padding:20px 0}
- .website-a.nyx-public .st-wiring-col{flex-direction:row;flex-wrap:wrap;gap:8px 16px}
+ /* stacked, the schematic reads top to bottom: clients, a wire down into NyxID, a wire down to the services.
+    The side wires cannot fit, so one short vertical wire joins each row to the box, and the parts arrive in that order. */
+ .website-a.nyx-public .st-wiring-map{grid-template-columns:1fr;gap:36px;margin-top:36px;padding:20px 0}
+ .website-a.nyx-public .st-wiring-col{position:relative;flex-direction:row;flex-wrap:wrap;justify-content:center;gap:8px 16px}
  .website-a.nyx-public .st-wiring-col li{min-height:0}
  .website-a.nyx-public .st-wiring-wire{display:none}
+ .website-a.nyx-public .st-wiring-col::after{content:"";position:absolute;left:50%;width:0;height:24px;border-left:1.5px solid var(--site-ink);transform-origin:center top;animation:st-draw-down 260ms var(--trail-ease) both}
+ .website-a.nyx-public .st-wiring-col.is-left::after{top:calc(100% + 6px);animation-delay:420ms}
+ .website-a.nyx-public .st-wiring-col.is-right::after{bottom:calc(100% + 6px);animation-delay:900ms}
+ .website-a.nyx-public .st-wiring-col.is-left li{animation-delay:calc(var(--i,0)*60ms + 100ms)}
+ .website-a.nyx-public .st-wiring-hub{animation-delay:600ms}
+ .website-a.nyx-public .st-wiring-label{animation-delay:calc(var(--i,0)*60ms + 860ms)}
  .website-a.nyx-public .st-chat{padding-top:36px}
  .website-a.nyx-public .st-chat-layout{grid-template-columns:1fr;gap:32px}
  .website-a.nyx-public .st-chat-body{min-height:0}
@@ -265,19 +278,24 @@
  .website-a.nyx-public .st-vault-route li{grid-template-columns:1fr auto}
  .website-a.nyx-public .st-vault-what{grid-column:1;grid-row:2}
  .website-a.nyx-public .st-ground{padding-bottom:48px}
- .website-a.nyx-public .st-trail{padding-bottom:48px;--obj-h:160px}
+ .website-a.nyx-public .st-trail{padding-bottom:48px;--obj-h:104px;--trail-gap:16px}
  .website-a.nyx-public .st-trail-head{grid-template-columns:1fr;gap:20px;padding-top:36px}
  .website-a.nyx-public .st-trail-track{margin-top:40px}
- .website-a.nyx-public .st-trail-rail{display:none}
- .website-a.nyx-public .st-trail-stations{grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 12px}
- .website-a.nyx-public .st-trail-station{gap:12px}
- .website-a.nyx-public .st-trail-object{--obj:11.5px}
+ /* the row of four does not fit, so the trail turns on its side: one station per line, the dashed rail runs down
+    through the stations' dots and the same violet dot travels down it, lighting each station as it arrives.
+    Every line is --obj-h tall, so the rail's stops (a third of its length apart) land on the dots. */
+ .website-a.nyx-public .st-trail-rail{left:3.75px;right:auto;top:calc(var(--obj-h) / 2);bottom:calc(var(--obj-h) / 2);border-top:0;border-left:1.5px dashed var(--site-rule-strong)}
+ .website-a.nyx-public .st-trail-runner{width:0;height:100%;animation-name:st-run-down}
+ .website-a.nyx-public .st-trail-pulse{left:-5.25px;top:-6px}
+ .website-a.nyx-public .st-trail-stations{grid-template-columns:minmax(0,1fr);gap:var(--trail-gap)}
+ .website-a.nyx-public .st-trail-station{grid-template-columns:112px minmax(0,1fr);align-items:center;justify-items:start;gap:12px}
+ .website-a.nyx-public .st-trail-object{--obj:12px;justify-items:start}
 }
 /* reduced motion: no movement; the stations still fade in, in order */
 @media(prefers-reduced-motion:reduce){
  .website-a.nyx-public .st-ground :is(.st-trail-runner,.st-trail-pulse,.st-rise),.website-a.nyx-public .st-ground-glow::after{animation:none}
- .website-a.nyx-public :is(.st-vault,.st-chat,.st-wiring) .st-rise,.website-a.nyx-public :is(.st-wiring-col li,.st-wiring-hub){animation-name:st-vault-show}
- .website-a.nyx-public .st-wiring-wire{animation:none}
+ .website-a.nyx-public :is(.st-vault,.st-chat,.st-wiring) .st-rise,.website-a.nyx-public :is(.st-wiring-col li,.st-wiring-hub,.st-wiring-label){animation-name:st-vault-show}
+ .website-a.nyx-public .st-wiring-wire,.website-a.nyx-public .st-wiring-col::after{animation:none}
  /* the conversation is shown whole: no timeline, no typing dots */
  .website-a.nyx-public :is(.st-chat-msg,.st-chat-steps li,.st-chat-typing,.st-chat-typing span){animation:none}
  .website-a.nyx-public :is(.st-vault-mask,.st-vault-lock){animation:none}

@@ -50,12 +50,14 @@ home page's style showing a fictional job. Each page arranges them its own way, 
 the numbered trail is not repeated. How it works uses the trail (`StoryHero` with
 `trail`): four numbered stations; once the row is half on screen, a violet pulse
 travels the dashed line, stops inside each station, and lights it and its step dot.
+On phones the stations stack one per line and the dashed line runs down through their step dots.
 NyxBot uses the chat window (`StoryHero` with `chat`): a Telegram conversation in
 which the request, each app NyxBot used, typing dots and the reply appear in turn;
 every message is in the HTML and CSS alone reveals them. Your agent uses the
 wiring (`StoryHero` with `wiring`): a schematic on dotted paper with the clients on the
 left, NyxID (MCP, REST, model gateway, one scoped Agent Key per client) in the middle
-and the services on the right; the wires draw in. Security uses the
+and the services on the right; the wires draw in, and each service appears as its wire arrives.
+On phones the three parts stack, a short vertical wire joins each row to NyxID, and they arrive top to bottom. Security uses the
 vault (`StoryHero` with `vault`): an ink panel where CSS alone seals a fictional
 token with dots, one character at a time, then closes a violet lock; below it, the
 route shows the key exists only from NyxID onward. Reduced motion fades objects in
