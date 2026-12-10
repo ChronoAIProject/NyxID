@@ -309,3 +309,23 @@ test('M2622-03 sign-out waits for durability, blocks double taps and offers retr
     assert.equal(env.all().find(n => n.type === 'ToastOverlay')!.props.toast.message, 'You are signed out.');
   } finally { env.harness.unmount(); }
 });
+test("Studio opens the website and refreshes native caches after Android returns", async () => {
+  const env = setupSettingsScreen(
+    "./AccountSettingsScreen.tsx",
+    "AccountSettingsScreen",
+  );
+  env.row("Open Studio").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.browserUrls, ["https://app.example.test/dashboard"]);
+  assert.deepEqual(env.invalidations, []);
+  env.resume();
+  env.resume();
+  assert.deepEqual(
+    env.invalidations.map((filter) => JSON.stringify(filter)),
+    [
+      '{"queryKey":["account","organizations"]}',
+      '{"queryKey":["workspace","machines",1]}',
+    ],
+  );
+  env.harness.unmount();
+});

@@ -12,6 +12,7 @@ import {
   useWindowDimensions,
   type TextProps,
 } from "react-native";
+import * as WebBrowser from "expo-web-browser";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AudioLines,
@@ -25,6 +26,7 @@ import {
   PanelRight,
   ScrollText,
   ShieldCheck,
+  SlidersHorizontal,
   Wallet,
   Watch,
 } from "lucide-react-native";
@@ -48,8 +50,11 @@ import { useNetworkStatus } from "../../hooks/useNetworkStatus";
 import { mobileApi } from "../../lib/api/mobileApi";
 import { assistantVoiceFeatures } from "../../lib/api/assistantVoiceApi";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { getFrontendUrl } from "../../lib/env";
 import { nativeWatchLink } from "../../lib/watch/watchLink";
 import { AccountDeletionSheet } from "./AccountDeletionSheet";
+import { managementWebUrl } from "./accountWebHandoff";
+import { useAccountSecurityRefresh } from "./useAccountSecurityRefresh";
 import { WorkspaceRailWindowContext } from "../../components/workspace/WorkspaceLayoutContext";
 import { isApiError } from "../../lib/api/ApiError";
 import { useTheme } from "../../theme/ThemeContext";
@@ -212,6 +217,9 @@ export function AccountSettingsScreen({ navigation, route }: Props) {
   const queryClient = useQueryClient();
   const { signOut } = useAuthSession();
   const { isConnected, recheckConnection } = useNetworkStatus();
+  const studioPending = useRef(false);
+  const [openingStudio, setOpeningStudio] = useState(false);
+  const current = useAccountSecurityRefresh(refreshAfterStudio);
 
   const { data: profile, refetch: refetchProfile } = useQuery({
     queryKey: ["account", "profile"],
@@ -229,6 +237,36 @@ export function AccountSettingsScreen({ navigation, route }: Props) {
 
   const showToast = (message: () => string, kind: ToastKind) =>
     setToast(localizedToast(() => ({ message: message(), kind })));
+
+  function refreshAfterStudio() {
+    if (!studioPending.current) return;
+    studioPending.current = false;
+    const epoch = getAuthEpoch();
+    void queryClient.invalidateQueries({
+      queryKey: ["account", "organizations"],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: ["workspace", "machines", epoch],
+    });
+  }
+
+  async function openStudio() {
+    if (!current() || !isConnected || studioPending.current) return;
+    setOpeningStudio(true);
+    studioPending.current = true;
+    try {
+      const result = await WebBrowser.openBrowserAsync(
+        managementWebUrl(getFrontendUrl(), "/dashboard"),
+      );
+      if (result.type !== "opened" && current()) refreshAfterStudio();
+    } catch {
+      studioPending.current = false;
+      if (current())
+        showToast(() => translateApp("Could not open Studio."), "error");
+    } finally {
+      setOpeningStudio(false);
+    }
+  }
 
   useEffect(() => {
     if (!toast) return;
@@ -397,6 +435,14 @@ export function AccountSettingsScreen({ navigation, route }: Props) {
             icon={Wallet}
             label={t("Usage & credits")}
             onPress={() => navigation.push("UsageCredits")}
+          />
+          <SettingsRow
+            icon={SlidersHorizontal}
+            label={t("Open Studio")}
+            value={t("Website")}
+            accessibilityRole="link"
+            disabled={isOffline || openingStudio}
+            onPress={() => void openStudio()}
           />
         </SettingsGroup>
 

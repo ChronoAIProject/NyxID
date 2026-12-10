@@ -125,6 +125,9 @@ export function setupSettingsScreen(
   const deviceChoices: boolean[] = [];
   const pushes: unknown[][] = [];
   const preferences: unknown[] = [];
+  const browserUrls: string[] = [];
+  const invalidations: unknown[] = [];
+  let refreshOnFocus: (() => void) | undefined;
   const sheets: Array<{ options: string[]; pick: (index: number) => void }> =
     [];
   const alerts: Array<{
@@ -230,8 +233,25 @@ export function setupSettingsScreen(
       Circle: "Circle",
       Path: "Path",
     },
+    "expo-web-browser": {
+      openBrowserAsync: async (url: string) => {
+        browserUrls.push(url);
+        return { type: "opened" };
+      },
+    },
+    "./useAccountSecurityRefresh": {
+      useAccountSecurityRefresh: (refresh: () => void) => {
+        refreshOnFocus = refresh;
+        return () => true;
+      },
+    },
     "@tanstack/react-query": {
-      useQueryClient: () => ({ clear() {} }),
+      useQueryClient: () => ({
+        clear() {},
+        invalidateQueries: async (filter: unknown) => {
+          invalidations.push(filter);
+        },
+      }),
       useQuery: ({ queryKey }: { queryKey: string[] }) => ({
         isFetching: false,
         isError: false,
@@ -436,6 +456,9 @@ export function setupSettingsScreen(
     sheets,
     pushes,
     preferences,
+    browserUrls,
+    invalidations,
+    resume: () => refreshOnFocus?.(),
     harness,
     render: (node: Element) => renderRows(node, dimensions.fontScale),
     language: (value: Language) => {
