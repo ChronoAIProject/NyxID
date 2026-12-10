@@ -6,6 +6,7 @@ import {
   billingWalletResponseSchema,
   topUpBillingRequestSchema,
   topUpAmountSchema,
+  topUpAmountInputSchema,
   DEFAULT_TOP_UP_CREDITS,
   TOP_UP_PRESETS_USD,
   topUpBillingResponseSchema,
@@ -30,6 +31,31 @@ describe("billing schemas", () => {
       amount_credits: 9, idempotency_key: "legacy-purchase",
     }).success).toBe(true);
   });
+  it("validates exact whole-credit text before converting it to a number", () => {
+    for (const [input, amount] of [
+      ["10", 10], ["20", 20], ["20.0", 20], ["20.0000000000000000", 20],
+      ["2e1", 20], ["200e-1", 20], [".020e3", 20], ["20.1e1", 201],
+      ["10000000", 10_000_000],
+    ] as const) {
+      expect(topUpAmountInputSchema.parse(input), input).toBe(amount);
+    }
+    for (const input of [
+      "20.5", "20.0000000000000001", "19.9999999999999999", "9.9999999999999999",
+      "10000000.0000000000000001", "2.00000000000000001e1", "1.99999999999999999e1",
+    ]) {
+      expect(topUpAmountInputSchema.safeParse(input).success, input).toBe(false);
+    }
+  });
+
+  it("rejects malformed, out-of-range, and non-finite top-up text", () => {
+    for (const input of [
+      "", "1e", "20.", " 20", "20\n", "+20", "1_000", "1,000", "0x14", "NaN", "Infinity",
+      "1e309", "1e-400", "1e9007199254740992", "-20", "0", "9", "10000001",
+    ]) {
+      expect(topUpAmountInputSchema.safeParse(input).success, JSON.stringify(input)).toBe(false);
+    }
+  });
+
   it("preserves the actual optional Machine gateway attribution without creating a second charge", () => {
     const row = billingUsageRowSchema.parse({
       metric: "requests",
