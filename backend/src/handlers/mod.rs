@@ -101,6 +101,8 @@ pub mod mobile_app_links;
 pub(crate) mod mobile_redirect;
 pub mod node_admin;
 pub mod node_agent;
+#[cfg(test)]
+mod node_lifecycle_audit_tests;
 pub mod node_ws;
 pub mod notifications;
 pub mod oauth;

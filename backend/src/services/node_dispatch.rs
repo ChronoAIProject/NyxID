@@ -1444,8 +1444,23 @@ impl NodeDispatch {
     }
 
     pub async fn disconnect(&self, node_id: &str, code: u16, reason: &str) -> AppResult<bool> {
-        let Some(owner) =
-            crate::services::node_owner_service::invalidate_current(&self.db, node_id).await?
+        self.disconnect_with_audit(node_id, code, reason, None)
+            .await
+    }
+
+    pub async fn disconnect_with_audit(
+        &self,
+        node_id: &str,
+        code: u16,
+        reason: &str,
+        audit_intent: Option<crate::models::security_effect_intent::SecurityEffectIntent>,
+    ) -> AppResult<bool> {
+        let Some(owner) = crate::services::node_owner_service::invalidate_current_with_audit(
+            &self.db,
+            node_id,
+            audit_intent,
+        )
+        .await?
         else {
             return Ok(false);
         };
