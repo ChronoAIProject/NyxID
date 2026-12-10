@@ -10,7 +10,7 @@ import { useState, type RefObject } from "react";
 import { canRestoreFocus, restorePanelFocus } from "@/lib/assistant/panel-focus";
 import { FundingLinkPanel, TransferForm } from "./billing-org-funding";
 import { Plus } from "lucide-react";
-import type { BillingWalletResponse, BillingWalletReadiness } from "@/schemas/billing";
+import type { BillingPlanKind, BillingWalletResponse, BillingWalletReadiness } from "@/schemas/billing";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { Button, ButtonIcon } from "@/components/ui/button";
 import {
@@ -27,6 +27,12 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+
+const PLAN_LABELS: Readonly<Record<BillingPlanKind, string>> = {
+  prepaid: "Prepaid",
+  subscription: "Subscription",
+  hybrid: "Hybrid",
+};
 
 interface BillingWalletActionsProps {
   readonly ownerId?: string;
@@ -225,7 +231,7 @@ export function BillingWalletBreakdown({
       <hr className="my-3 border-border" />
       <div className="flex items-center justify-between type-secondary text-muted-foreground">
         <span>{translateUi("Plan")}</span>
-        <span className="text-foreground">{labelize(wallet.plan_kind)}</span>
+        <span className="text-foreground">{translateUi(PLAN_LABELS[wallet.plan_kind])}</span>
       </div>
       <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available = Balance - Reserved - Pending - Expiring - Pending transfers.")}</p>
     </section>
@@ -352,10 +358,3 @@ function formatCredits(value: string | number): string {
   return translateUi("{{value}} credits", { value: formatExactCredits(amount) });
 }
 
-function labelize(value: string): string {
-  return value
-    .split(/[_-]/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}

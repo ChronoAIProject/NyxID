@@ -3,7 +3,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { billingMetricLabel } from "@/lib/billing-units";
+import { allowanceRecurrenceLabel, billingMetricLabel } from "@/lib/billing-units";
 import { number, timestamp } from "@/lib/billing-display";
 import { formatPercent, stackStatus } from "@/lib/benefit-stack";
 import { cn } from "@/lib/utils";
@@ -92,10 +92,10 @@ function AllowanceGroupDetails({ rows }: { rows: UserAllowanceBalance[] }) {
           {billingMetricLabel(balance.allowance.metric)}
         </strong>
         <span className="capitalize">
-          {balance.allowance.recurrence.replaceAll("_", " ")}
+          {allowanceRecurrenceLabel(balance.allowance.recurrence)}
         </span>
         <span>
-          {rows.length} {rows.length === 1 ? translateUi("allowance") : translateUi("allowances")}
+          {translateUi("{{count}} allowances", { count: rows.length })}
         </span>
         <dl>
           <div>
@@ -207,7 +207,9 @@ export function BillingAllowanceDetails({
               row.consumed_quantity >=
               (row.total_quantity ?? row.allowance.quantity),
           ).length;
-          const recurrence = balance.allowance.recurrence.replaceAll("_", " ");
+          const recurrence = allowanceRecurrenceLabel(balance.allowance.recurrence);
+          const detail = [recurrence, translateUi("{{count}} allowances", { count: rows.length })];
+          if (exhausted > 0) detail.push(translateUi("{{count}} used up", { count: exhausted }));
           const label = billingMetricLabel(balance.allowance.metric);
           const sameMetricWindows = groups.filter(
             ({ rows: other }) =>
@@ -219,7 +221,7 @@ export function BillingAllowanceDetails({
               sameMetricWindows > 1
                 ? `${label} · ${recurrence} · ${timestamp(balance.period_start)}`
                 : label,
-            detail: `${recurrence} · ${rows.length} ${rows.length === 1 ? "allowance" : "allowances"}${exhausted > 0 ? ` · ${exhausted} used up` : ""}`,
+            detail: detail.join(" · "),
           };
         })}
       />

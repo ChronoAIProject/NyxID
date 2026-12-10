@@ -101,8 +101,7 @@ export function BillingAllowanceBenefits({
               <summary className="benefit-summary">
                 <div className="compact-benefit-label">
                   <strong>{serviceName(catalog, slug)}</strong>
-                  <span className="benefit-label-with-help">{translateUi("Free usage")}<FreeUsageHelp balances={balances} />· {balances.length}{" "}
-                    {balances.length === 1 ? translateUi("allowance") : translateUi("allowances")}
+                  <span className="benefit-label-with-help">{translateUi("Free usage")}<FreeUsageHelp balances={balances} />· {translateUi("{{count}} allowances", { count: balances.length })}
                   </span>
                 </div>
                 <DetailsAction />
