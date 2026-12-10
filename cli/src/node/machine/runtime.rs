@@ -4952,18 +4952,18 @@ while True:
         }
         assert!(job_ready.exists(), "background job did not start");
 
-        // Attach a fake Secure browser that flushes on SIGTERM (takes 250ms).
+        // Attach a fake Secure browser that flushes on SIGINT (takes 250ms).
         let secure_ready = root.path().join("secure.ready");
         let secure_script = root.path().join("secure.py");
         std::fs::write(
             &secure_script,
             r#"import signal, sys, time
-def on_term(_s, _f):
+def on_int(_s, _f):
     time.sleep(0.25)
     with open(sys.argv[2], "a") as f:
         f.write("secure-flushed\n")
     sys.exit(0)
-signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_int)
 with open(sys.argv[1], "w") as f:
     f.write("ready")
 while True:
@@ -5006,23 +5006,37 @@ while True:
         let dev_done_clone = dev_done.clone();
         let peer_task = tokio::spawn(async move {
             let mut reader = BufReader::new(&mut peer_pipe);
-            let mut raw = Vec::new();
-            reader.read_until(0, &mut raw).await.unwrap();
-            assert_eq!(raw.pop(), Some(0));
-            let msg: Value = serde_json::from_slice(&raw).unwrap();
-            assert_eq!(msg["method"], "Browser.close");
-            let mut reply = serde_json::to_vec(&json!({"id": msg["id"], "result": {}})).unwrap();
-            reply.push(0);
-            peer_pipe.write_all(&reply).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&events_dev)
-                .unwrap();
-            writeln!(file, "dev-flushed").unwrap();
-            std::fs::write(&dev_done_clone, "done").unwrap();
+            loop {
+                let mut raw = Vec::new();
+                reader.read_until(0, &mut raw).await.unwrap();
+                assert_eq!(raw.pop(), Some(0));
+                let msg: Value = serde_json::from_slice(&raw).unwrap();
+                if msg["method"] == "Target.getTargets" {
+                    let mut reply = serde_json::to_vec(&json!({
+                        "id": msg["id"],
+                        "result": {"targetInfos": []}
+                    }))
+                    .unwrap();
+                    reply.push(0);
+                    reader.get_mut().write_all(&reply).await.unwrap();
+                    continue;
+                }
+                assert_eq!(msg["method"], "Browser.close");
+                let mut reply =
+                    serde_json::to_vec(&json!({"id": msg["id"], "result": {}})).unwrap();
+                reply.push(0);
+                reader.get_mut().write_all(&reply).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&events_dev)
+                    .unwrap();
+                writeln!(file, "dev-flushed").unwrap();
+                std::fs::write(&dev_done_clone, "done").unwrap();
+                break;
+            }
         });
 
         let started = tokio::time::Instant::now();

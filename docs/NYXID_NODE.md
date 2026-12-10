@@ -589,8 +589,9 @@ The agent handles `SIGINT` (Ctrl+C) and `SIGTERM` gracefully:
 1. Stop accepting new proxy requests and disconnect active sessions
 2. On machine nodes, fence active turns, release owner control on every display, stop desktop captures and cua drivers, and cancel running jobs (each job gets up to 2 seconds after `SIGTERM` before `SIGKILL`)
 3. Close all running Secure, Developer and separated-context Chromium instances concurrently within a shared 5-second grace budget so site storage (`localStorage`, cookies and preferences) flushes to disk before escalating any unresponsive browser process group to `SIGKILL`:
-   - Secure browsers receive `SIGTERM` on the main browser PID (so Chromium coordinates flushing with its StorageService/renderer subprocesses)
-   - Developer browsers receive CDP `Browser.close` over the supervisor pipe (falling back to `SIGTERM` if the pipe cannot accept the command)
+   - For any browser with open web tabs, open an ephemeral loopback keepalive tab, close all other tabs (triggering Chromium's immediate `StorageAreaImpl::OnNoBindings` commit), and navigate the keepalive tab to a fresh uncached loopback flush page that performs a read-only `localStorage.getItem` round-trip through Chromium's out-of-process `StorageService` LevelDB task runner
+   - Secure browsers then receive `SIGINT` on the main browser PID (so Chromium runs its `Normal` close path to flush cookies and preferences instead of `SIGTERM`'s fast `SessionEnded` exit)
+   - Developer browsers then receive CDP `Browser.close` over the supervisor pipe (falling back to `SIGINT` on the main browser PID if the pipe cannot accept the command)
    - The update journal and mailbox remain untouched
 4. Wait up to 30 seconds for any remaining in-flight proxy requests to complete, then force shutdown if requests remain after the deadline
 
