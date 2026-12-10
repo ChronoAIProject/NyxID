@@ -68,6 +68,8 @@
 .website-a.nyx-public .st-setup-list li{display:flex;align-items:flex-start;gap:14px;padding:20px 0;border-top:1px solid var(--site-rule);font-size:16px}
 .website-a.nyx-public .st-setup-list svg{flex:none;margin-top:3px;color:var(--ok)}
 .website-a.nyx-public .st-split .st-job-price-note{font-size:14px;margin-top:24px}
+.website-a.nyx-public .st-split .st-job-price-footnote{font-size:13px;line-height:1.55;margin-top:10px;color:var(--site-faint)}
+.website-a.nyx-public .st-solution-detail .st-note-mark{color:var(--site-violet);font-weight:600}
 /* before it starts: what to bring and the proposed permissions, side by side */
 .website-a.nyx-public .st-job-before h2+.st-setup-list{margin-top:28px}
 .website-a.nyx-public .st-job-before .st-details{margin-top:8px}

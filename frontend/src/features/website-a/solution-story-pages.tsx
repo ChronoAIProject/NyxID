@@ -43,7 +43,9 @@ export function SolutionStoryPage() {
         <h2>{job.setupHeading}</h2>
         <ul className="st-setup-list">{job.setup.map(item=><li key={item}><Check size={16} aria-hidden="true" /><span>{item}</span></li>)}</ul>
         {!available && <StoryDetails summary={zh ? "方案开放情况" : "Setup availability"}><p>{zh ? "这个工作流程暂未开放一键启用，可以先联系我们讨论你的设置。" : "This workflow is not available for one-click setup yet. Talk to us about your setup in the meantime."}</p><SolutionActivation /></StoryDetails>}
-        <p className="st-job-price-note">{pricing[s.language].description} <SiteLink className="st-inline-link" href={s.siteHref("/pricing")}>{zh ? "价格" : "Pricing"}</SiteLink></p>
+        {/* the Pricing line has one exception (X), so it carries the same mark and note as the Pricing page */}
+        <p className="st-job-price-note">{pricing[s.language].description}<span className="st-note-mark" aria-hidden="true">*</span> <SiteLink className="st-inline-link" href={s.siteHref("/pricing")}>{zh ? "价格" : "Pricing"}</SiteLink></p>
+        <p className="st-job-price-footnote"><span className="st-note-mark" aria-hidden="true">*</span> {pricing[s.language].footnote}</p>
       </div>
       <figure className="st-job-permissions">
         <div className="st-receipt"><div className="st-receipt-top"><KeyRound size={18} /><span>{job.title}</span></div>{job.permissions.map((p,index)=><div className="st-permission-row" key={index}><span>{p.service}<small className="st-permission-action">{p.action}</small></span><span className={`st-status ${p.kind==="b-no"?"st-blocked":p.kind==="b-ask"?"st-ask":p.kind==="b-ro"?"st-read-only":"st-allowed"}`}>{p.status}</span></div>)}</div>
