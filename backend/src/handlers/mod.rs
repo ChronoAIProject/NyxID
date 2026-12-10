@@ -22,6 +22,7 @@ pub mod admin_service_accounts;
 pub mod admin_upload_retention;
 pub mod admin_usage;
 pub mod agent_bindings;
+pub mod agent_skill_drafts;
 pub mod api_keys;
 pub mod approvals;
 pub mod assistant;

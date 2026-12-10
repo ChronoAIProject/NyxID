@@ -51,6 +51,7 @@ import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettings
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
 import { AutomationPreferencesScreen } from "../features/automations/AutomationPreferencesScreen";
 import { AutomationWebhookDeliveriesScreen } from "../features/automations/AutomationWebhookDeliveriesScreen";
+import { NyxbotLimitsScreen } from "../features/account/NyxbotLimitsScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
   ProfileFieldEditScreen,
@@ -78,6 +79,7 @@ import { ActivityScreen } from "../features/activity/ActivityScreen";
 import { NotificationsScreen } from "../features/notifications/NotificationsScreen";
 import { PluginSkillPage } from "../features/plugins/PluginSkills";
 import { AuthoredSkillPage } from "../features/plugins/NativeAuthoredSkillReview";
+import { SkillDraftPage } from "../features/plugins/SkillDraftPage";
 import { ConnectionHistoryDetailScreen } from "../features/plugins/PluginConnectionHistory";
 import { ActivityDetailScreen } from "../features/activity/ActivityDetailScreen";
 import { AssistantScreen } from "../features/assistant/AssistantScreen";
@@ -602,6 +604,11 @@ function WorkspaceNavigator() {
         options={{ title: t("Skill history") }}
       />
       <ContentStack.Screen
+        name="SkillDraft"
+        component={SkillDraftPage}
+        options={{ title: t("Edit skill draft") }}
+      />
+      <ContentStack.Screen
         name="AuthoredSkillReview"
         component={AuthoredSkillPage}
         options={{ title: t("Review skill draft") }}
@@ -797,6 +804,11 @@ function SettingsSheetRoute({
             name="AutomationPreferences"
             component={AutomationPreferencesScreen}
             options={{ title: t("Automation preferences") }}
+          />
+          <SheetStack.Screen
+            name="NyxbotLimits"
+            component={NyxbotLimitsScreen}
+            options={{ title: t("NyxBot limits") }}
           />
           <SheetStack.Screen
             name="DisplaySettings"

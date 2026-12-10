@@ -3276,6 +3276,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::agent_skills::improve),
         )
         .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/draft",
+            post(handlers::agent_skill_drafts::open),
+        )
+        .route(
             "/nyxagent/agents/{id}/learning",
             get(handlers::assistant_agent_learning::status)
                 .put(handlers::assistant_agent_learning::configure),
@@ -3304,6 +3308,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/validate",
             post(handlers::assistant_agent_learning::validate),
+        )
+        .route(
+            "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft",
+            put(handlers::assistant_agent_learning::edit_draft),
         )
         .route(
             "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/approve",

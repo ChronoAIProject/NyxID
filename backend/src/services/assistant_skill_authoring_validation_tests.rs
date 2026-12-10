@@ -249,6 +249,45 @@ fn authored_file_and_byte_caps_have_positioned_diagnostics() {
 }
 
 #[test]
+fn authored_proposal_decodes_only_unambiguous_objects() {
+    let mut draft = body();
+    draft.kind = "improve".into();
+    draft.skill_md = "保留括號 [文字] 與大括號 {文字}。\nSay \"done\".".into();
+    draft.files = vec![GeneratedFile {
+        path: "references/guide.md".into(),
+        content: "Review and file the result.".into(),
+    }];
+    let mut wire = serde_json::to_value(&draft).unwrap();
+    let base = json!({
+        "source":"ornn", "skill_id":"example-skill", "name":draft.name,
+        "version":"1.0", "sha256":"a".repeat(64)
+    });
+    wire["base_skill"] = base.clone();
+    let parsed = decode_body(&wire.to_string()).unwrap();
+    assert_eq!(parsed.skill_md, draft.skill_md);
+    assert_eq!(parsed.files[0].path, "references/guide.md");
+    assert_eq!(parsed.base_skill.unwrap().version, "1.0");
+
+    wire["base_skill"]["version"] = json!(1);
+    assert_eq!(
+        details(decode_body(&wire.to_string()).err().unwrap()),
+        json!({"rule":"invalid_shape","field":"base_skill.version"})
+    );
+    wire["base_skill"] = base;
+    wire["files"][0]["content"] = json!({"notes": "Review and file."});
+    assert_eq!(
+        details(decode_body(&wire.to_string()).err().unwrap()),
+        json!({"rule":"invalid_shape","field":"draft"})
+    );
+
+    let repeated_path = r#"{"schema_version":1,"kind":"new","files":[{"path":"guide.md","path":"notes.md","content":"Text"}]}"#;
+    assert_eq!(
+        details(decode_body(repeated_path).err().unwrap()),
+        json!({"rule":"invalid_shape","field":"draft"})
+    );
+}
+
+#[test]
 fn skill_read_recovery_large_input_cannot_be_claimed_as_a_complete_private_copy() {
     let files = crate::services::agent_skill_service::source_fixture::files();
     assert_eq!(
