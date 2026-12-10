@@ -872,6 +872,20 @@ logging to a website and then hand back the control to nyxbot".
   successful check before subscribing or dispatching its first DesktopOpen.
   Each check covers the live session, active person/current MFA policy, node
   write ACL and DesktopOpen capability, selected context ACL and desktop identity.
+  The relay admits the resolved desktop capability (Computer or Browser) of
+  the current live owner.
+  If that owner is still reporting its capabilities, the upgraded socket sends
+  `{"type":"starting","code":"node_starting","retry_after_ms":1000}` once
+  and waits up to two seconds, polling every 100 ms for that same owner. After
+  a fresh authority check, subscription, DesktopOpen, refresh, control and
+  input use the admitted connection. Web displays the preparation status
+  during the wait.
+  On expiry, Web receives an error with code `node_starting` and a retry hint,
+  followed by Close 1013. An owner replacement uses `node_connection_changed`
+  and Close 1013. A confirmed offline node uses `node_offline` and Close 1013.
+  An unresolved setup failure uses `desktop_unavailable` and Close 1011.
+  Web uses the shared four-retry limit for typed startup or replacement
+  outcomes before `connected` and offers manual Reconnect on exhaustion.
   An independent watcher repeats the whole check every ten seconds with a
   three-second timeout, including while setup, node commands or socket writes
   stall. Frames and control dispatch require a successful check no older than
@@ -897,8 +911,18 @@ logging to a website and then hand back the control to nyxbot".
     the old connection, and cancels its timers even when the URL stays the
     same. The replacement viewer starts with a fresh connection.
   - A connection reveals the desktop and enables takeover only after its own
-    `connected` message and a drawn full frame. Both viewers request a full
-    frame on the same socket after 12 seconds without a first draw and use
+    `connected` message and a drawn full frame.
+
+    DesktopOpen's `streaming:true` acknowledges that the desktop stream request
+    has been accepted and its session installed or refreshed. It does not
+    confirm a captured, queued, delivered or displayed frame. The relay's
+    `connected` message records accepted setup. Each viewer waits for its own
+    successfully drawn full frame before revealing the desktop and offering
+    takeover; the first-draw timeout and recovery rules below apply while capture
+    or delivery is pending.
+
+    Both viewers request a full frame on the same socket after 12 seconds
+    without a first draw and use
     recovery if another 12 seconds elapse. The recovery budget resets after the
     first draw and 30 seconds of continuous status liveness. A static desktop
     can keep watching with healthy status messages. Control requires a fresh
@@ -1234,6 +1258,12 @@ Measurements and reproduction commands are under
   contract, then publish the matching frontend and CLI/images. Older servers
   ignore the new intent and do not enforce this contract. Keep old writers
   drained while relying on the new selection rules.
+- **Desktop startup rollout.** Machine-capable CLI versions use their existing
+  status update to resolve the connection profile. Mixed backend replicas use
+  the existing signed dispatch envelopes and the stored connection profile.
+  Deploy and drain all desktop ingress replicas before relying on the startup
+  gate across the fleet, then publish the web viewer. Older clients ignore
+  the preparation message and can reconnect manually after a startup close.
 - **W9.4 cutover.** The first capable server atomically persists the immutable
   `machine-separation-defaults-v1` marker and snapshot through machine access
   index initialization. Its fixed snapshot version freezes enabled-node ceilings
