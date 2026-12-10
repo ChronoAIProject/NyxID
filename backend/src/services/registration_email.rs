@@ -47,7 +47,7 @@ fn verification_link(frontend: &str, token: &str, from_mobile: bool) -> Option<U
 }
 
 pub(crate) fn dispatch(
-    runtime: &super::shutdown::Runtime,
+    shutdown: &super::shutdown::Runtime,
     config: &AppConfig,
     recipient: String,
     token: Zeroizing<String>,
@@ -105,7 +105,7 @@ pub(crate) fn dispatch(
         }
     }
     let transport = transport.port(port).timeout(Some(SEND_DEADLINE)).build();
-    runtime.spawn(async move {
+    shutdown.spawn(async move {
         if !deliver(&transport, message).await {
             // Relay responses can include mailbox addresses. Log an event only.
             tracing::warn!("Registration verification email delivery failed");
