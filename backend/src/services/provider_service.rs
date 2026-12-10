@@ -6979,6 +6979,7 @@ pub async fn seed_default_services(
             service_category: seed.service_category.to_string(),
             requires_user_credential: seed.requires_user_credential,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

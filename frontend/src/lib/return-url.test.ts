@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveTrustedAuthReturnTo } from "./return-url";
+import { isSessionResumeLogin, resolveTrustedAuthReturnTo } from "./return-url";
 
 describe("resolveTrustedAuthReturnTo", () => {
   beforeEach(() => {
@@ -42,5 +42,33 @@ describe("resolveTrustedAuthReturnTo", () => {
     expect(
       resolveTrustedAuthReturnTo("https://api.example.test/session?source=device"),
     ).toBe("https://api.example.test/session?source=device");
+  });
+});
+
+describe("isSessionResumeLogin", () => {
+  function resumeLogin(path: string, options: Record<string, string> = {}) {
+    const params = new URLSearchParams({ return_to: path, ...options });
+    return new URL(`/login?${params}`, window.location.origin) as unknown as Location;
+  }
+
+  it("resumes a same-origin OAuth authorization after browser-session restoration", () => {
+    expect(isSessionResumeLogin(resumeLogin("/oauth/authorize?client_id=local-client"))).toBe(true);
+  });
+
+  it.each([
+    ["/keys", {}],
+    ["/oauth/authorize?prompt=consent+login", {}],
+    ["/oauth/authorize", { direct: "true" }],
+    ["/oauth/authorize", { mfa: "required" }],
+    ["/oauth/authorize", { error: "login_failed" }],
+    ["/oauth/authorize", { browser_sso_error: "unavailable" }],
+    ["", {}],
+  ] as const)("keeps the normal login flow for %s with %j", (path, options) => {
+    expect(isSessionResumeLogin(resumeLogin(path, options))).toBe(false);
+  });
+
+  it("limits session resume handling to the login route", () => {
+    const location = new URL("/keys?return_to=%2Foauth%2Fauthorize", window.location.origin);
+    expect(isSessionResumeLogin(location as unknown as Location)).toBe(false);
   });
 });

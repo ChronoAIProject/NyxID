@@ -40,7 +40,7 @@ wss.on('connection',connection=>connection.on('message',(raw,binary)=>{
       if(target){screenshotTargets.delete(id);screenshotWrites.push(fs.writeFile(target,raw.subarray(54)));}
     }
     if(raw.subarray(0,4).toString()==='NYXM'&&raw[4]===10)gatewayCancels.push(raw.subarray(6,22).toString('hex'));
-    if(raw.subarray(0,4).toString()==='NYXM')frames.push({at:performance.now(),bytes:raw.length,kind:raw[4],session:raw.subarray(6,22).toString('hex')});
+    if(raw.subarray(0,4).toString()==='NYXM')frames.push({at:performance.now(),bytes:raw.length,kind:raw[4],session:raw.subarray(6,22).toString('hex'),...(raw[4]===11?{payload:raw.subarray(30).toString('utf8')}:{})});
     else {const stream=transfers.get(raw.subarray(0,36).toString());if(stream){stream.chunks.push(raw.subarray(36));stream.size+=raw.length-36;assert(stream.size<=5*1024*1024);}}
     return;
   }
@@ -300,8 +300,40 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
 
  // A small realistic task: filter a catalog, choose a result, complete a form,
  // choose priority and submit. Each extension action also observes the page.
- const savedTasks=[],ticketPosts=[],priorityPosts=[];
+ const savedTasks=[],ticketPosts=[],priorityPosts=[],pastePosts=[];
  browserSite=http.createServer((req,res)=>{
+  if(req.method==='POST'&&req.url==='/owner-paste'){const chunks=[];req.on('data',chunk=>{chunks.push(chunk);});req.on('end',()=>{const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));pastePosts.push(body.value);res.setHeader('content-type','text/plain');res.end('ok');});return;}
+  if(req.url==='/owner-paste'){
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner paste fixture</title>
+   <style>body{margin:0;padding:30px;font:20px sans-serif}#log{display:block;width:720px;height:240px;margin-bottom:24px;font:16px monospace}#submit{width:200px;height:56px;font:20px sans-serif}</style>
+   <textarea id="log"></textarea><button id="submit" type="button">Submit handover</button>
+   <script>
+    const area=document.querySelector('#log'),submit=document.querySelector('#submit');
+    area.addEventListener('focus',()=>fetch('/event?paste=focused'));
+    area.addEventListener('mouseup',()=>fetch('/event?paste=clicked'));
+    submit.addEventListener('click',()=>fetch('/owner-paste',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value:area.value})}));
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
+      setTimeout(emitReady,10);
+      return;
+     }
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const box=area.getBoundingClientRect(),btn=submit.getBoundingClientRect();
+     fetch('/event?'+new URLSearchParams({
+      paste:'ready',
+      x:Math.round(screenX+uiX+box.left+box.width/2),
+      y:Math.round(screenY+uiY+box.top+box.height/2),
+      submit_x:Math.round(screenX+uiX+btn.left+btn.width/2),
+      submit_y:Math.round(screenY+uiY+btn.top+btn.height/2),
+      blur_x:Math.round(screenX+uiX+box.right+80),
+      blur_y:Math.round(screenY+uiY+box.top+40)
+     }));
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
   if(req.method==='POST'&&req.url==='/ticket-form'){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{ticketPosts.push(body);res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket recorded</title><h1>Ticket recorded</h1>');});return;}
   if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
   if(req.method==='POST'&&(req.url==='/priority-form'||req.url==='/priority-form-enabled')){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{priorityPosts.push({url:req.url,body});res.setHeader('content-type','text/html');res.end('<!doctype html><title>Priority recorded</title><h1>Priority recorded</h1>');});return;}
@@ -943,6 +975,17 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert(performanceSamples[0].bytes_per_second<1024,'idle bandwidth should be near zero');
  assert(latencies[9]<=limits.inputMs,`input-to-frame p95 ${latencies[9]} ms exceeds ${limits.inputMs} ms`);
  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:4});
+ let ownerInputSeq=1n;
+ const sendOwnerBinary=(revision,tool,arguments_)=>{
+  const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision,tool,arguments:arguments_});
+  const payload=Buffer.from(JSON.stringify(signedInput));
+  const packet=Buffer.alloc(30+payload.length);
+  packet.write('NYXM');packet[4]=2;packet[5]=0;
+  Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+  packet.writeBigUInt64BE(ownerInputSeq++,22);
+  payload.copy(packet,30);
+  socket.send(packet);
+ };
  // Issue #3385: owner takeover HTML5 drag-and-drop on Linux XTest must deliver
  // paced held motion events and settle on the target so Chromium fires
  // dragenter/dragover/drop and moves the card, both on initial takeover (via
@@ -966,14 +1009,7 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   };
   await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:takeRev});
   if(useBinary){
-   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
-   const payload=Buffer.from(JSON.stringify(signedInput));
-   const packet=Buffer.alloc(30+payload.length);
-   packet.write('NYXM');packet[4]=2;packet[5]=0;
-   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
-   packet.writeBigUInt64BE(BigInt(takeRev),22);
-   payload.copy(packet,30);
-   socket.send(packet);
+   sendOwnerBinary(takeRev,'drag',dragArgs);
   }else{
    const dragged=await call('desktop_input',{session_id:session,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
    assert.equal(dragged.accepted,true,`kanban round ${round} desktop_input: ${JSON.stringify(dragged)}`);
@@ -1003,17 +1039,6 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  // after Ctrl+L (0 ms burst) over the production binary Kind::Input path.
  {
   const ownerInputStart=performance.now();
-  let inputSeq=100n;
-  const sendOwnerBinary=(rev,tool,args)=>{
-   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:rev,tool,arguments:args});
-   const payload=Buffer.from(JSON.stringify(signedInput));
-   const packet=Buffer.alloc(30+payload.length);
-   packet.write('NYXM');packet[4]=2;packet[5]=0;
-   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
-   packet.writeBigUInt64BE(inputSeq++,22);
-   payload.copy(packet,30);
-   socket.send(packet);
-  };
   const beforeReady=siteEvents.length;
   const nav=await browser('navigate',{url:`${browserUrl}owner-input`});
   assert.equal(nav.status,'ok',`owner-input navigate: ${JSON.stringify(nav)}`);
@@ -1076,6 +1101,132 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:10});
   console.log(`Owner click counts + Ctrl+L immediate typing (4 trials): passed in ${(performance.now()-ownerInputStart).toFixed(0)} ms`);
  }
+ // Issue #3426: owner pastes over 8,192 characters (including multi-byte UTF-8,
+ // quotes, backslashes, and newlines) split into ordered binary Kind::Input
+ // frames must arrive complete without truncation, and over-limit frames must
+ // emit a metadata-only input_error on the desktop activity stream.
+ const pasteBefore=siteEvents.length,pastePostsBefore=pastePosts.length;
+ const pasteNav=await browser('navigate',{url:`${browserUrl}owner-paste`});
+ assert.equal(pasteNav.status,'ok',`owner-paste navigate: ${JSON.stringify(pasteNav)}`);
+ await waitFor(()=>siteEvents.slice(pasteBefore).some(e=>e.paste==='ready'),'owner-paste ready',15000);
+ const pasteReady=siteEvents.slice(pasteBefore).find(e=>e.paste==='ready');
+ const pasteMarker='HANDOVER-END-SIGN-OFF-3426';
+ const pasteUnit='shift "alpha\\beta" ok\n';
+ let pastePrefix='HANDOVER-START-3426\n';
+ while(Buffer.byteLength(pastePrefix,'utf8')+Buffer.byteLength(pasteUnit,'utf8')<=8190)pastePrefix+=pasteUnit;
+ while(Buffer.byteLength(pastePrefix,'utf8')<8190)pastePrefix+='x';
+ const pastePayload=`${pastePrefix}交接日志é\n${'tail-line "ok\\done"\n'.repeat(68)}${pasteMarker}`;
+ assert(pastePayload.length>9383,`expected >9383 chars, got ${pastePayload.length}`);
+ assert(Buffer.byteLength(pastePayload,'utf8')<=16384,'expected <=16384 UTF-8 bytes');
+ const pasteChunks=[];
+ {
+  const wrapperBytes=Buffer.byteLength(JSON.stringify({tool:'type_text',arguments:{text:''}}),'utf8');
+  let start=0,idx=0,utf8=0,jsonBytes=0;
+  for(const ch of pastePayload){
+   const chUtf8=Buffer.byteLength(ch,'utf8');
+   const chJson=Buffer.byteLength(JSON.stringify(ch),'utf8')-2;
+   if(idx>start&&(utf8+chUtf8>8192||jsonBytes+chJson>16384-wrapperBytes)){
+    pasteChunks.push(pastePayload.slice(start,idx));
+    start=idx;utf8=0;jsonBytes=0;
+   }
+   utf8+=chUtf8;jsonBytes+=chJson;idx+=ch.length;
+  }
+  if(idx>start)pasteChunks.push(pastePayload.slice(start,idx));
+ }
+ assert(pasteChunks.length>=2,`expected multiple chunks, got ${pasteChunks.length}`);
+ assert.equal(pasteChunks.join(''),pastePayload);
+ assert.equal(Buffer.byteLength(pasteChunks[0],'utf8'),8190,'multi-byte char straddling 8192 must stay intact');
+ assert(pasteChunks[1].startsWith('交接日志é'));
+ const framesBeforePaste=frames.length;
+ assert.equal((await call('desktop_open',{session_id:session,refresh_frame:true})).streaming,true);
+ await waitFor(()=>frames.slice(framesBeforePaste).some(f=>f.kind===1&&f.session===session.replaceAll('-','')),'owner-paste desktop frame',15000);
+ assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:11})).controller,'owner');
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ await waitFor(()=>siteEvents.slice(pasteBefore).some(e=>e.paste==='focused'),'owner-paste textarea focused',15000);
+ const pasteInputErrors=since=>frames.slice(since).flatMap(f=>{
+  if(f.kind!==11||f.session!==session.replaceAll('-','')||!f.payload)return [];
+  try{
+   const msg=JSON.parse(f.payload);
+   return msg.event==='input_error'?[msg]:[];
+  }catch{return [];}
+ });
+ const pasteErrorsStart=frames.length;
+ // Send all chunks back-to-back without sleeping to verify strict ordered FIFO execution.
+ for(const chunk of pasteChunks)sendOwnerBinary(11,'type_text',{text:chunk});
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ try{
+  await waitFor(()=>pastePosts.length>pastePostsBefore,'owner-paste submission received',45000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(pasteErrorsStart);
+  console.error('Owner-paste submission timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
+ {
+  const got=String(pastePosts.at(-1));
+  if(got!==pastePayload){
+   const inputErrors=pasteInputErrors(pasteErrorsStart);
+   console.error('Owner-paste mismatch input_error frames:',JSON.stringify(inputErrors));
+   let i=0;
+   while(i<Math.min(got.length,pastePayload.length)&&got[i]===pastePayload[i])i++;
+   const around=text=>JSON.stringify(text.slice(Math.max(0,i-40),i+40));
+   assert.fail(`remote textarea must receive full multi-chunk paste verbatim: got ${got.length} chars, expected ${pastePayload.length}; first difference at ${i}: got ${around(got)} expected ${around(pastePayload)}; input_errors=${JSON.stringify(inputErrors)}`);
+  }
+ }
+ // Short single non-ASCII owner `type_text` (QA #3443 mixed CJK+ASCII note, 35 UTF-8 bytes)
+ // into the same textarea: verify exact UTF-8 bytes arrive verbatim.
+ const shortNonAscii='已签收 TKT-344301-final-approved';
+ assert.equal(Buffer.byteLength(shortNonAscii,'utf8'),35);
+ const shortPostsBefore=pastePosts.length,shortErrorsStart=frames.length,shortClickBefore=siteEvents.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.x),y:Number(pasteReady.y),button:'left',count:1});
+ // Select-all only after the page has handled the click; otherwise Chromium can
+ // apply Ctrl+A before the click moves focus back from the submit button.
+ await waitFor(()=>siteEvents.slice(shortClickBefore).some(e=>e.paste==='clicked'),'owner-paste textarea click handled before select-all',15000);
+ sendOwnerBinary(11,'hotkey',{keys:['CTRL','A']});
+ sendOwnerBinary(11,'press_key',{key:'BACKSPACE'});
+ sendOwnerBinary(11,'type_text',{text:shortNonAscii});
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ try{
+  await waitFor(()=>pastePosts.length>shortPostsBefore,'owner short non-ASCII type_text submission received',15000);
+ }catch(error){
+  const inputErrors=pasteInputErrors(shortErrorsStart);
+  console.error('Owner short non-ASCII type_text timeout input_error frames:',JSON.stringify(inputErrors));
+  throw new Error(`${error.message}; input_errors=${JSON.stringify(inputErrors)}`);
+ }
+ {
+  const gotShort=String(pastePosts.at(-1));
+  if(gotShort!==shortNonAscii||Buffer.compare(Buffer.from(gotShort,'utf8'),Buffer.from(shortNonAscii,'utf8'))!==0){
+   const inputErrors=pasteInputErrors(shortErrorsStart);
+   console.error('Owner short non-ASCII type_text mismatch input_error frames:',JSON.stringify(inputErrors));
+   assert.fail(`remote textarea must receive short non-ASCII type_text verbatim: got ${JSON.stringify(gotShort)} (${Buffer.byteLength(gotShort,'utf8')} bytes) expected ${JSON.stringify(shortNonAscii)} (${Buffer.byteLength(shortNonAscii,'utf8')} bytes); input_errors=${JSON.stringify(inputErrors)}`);
+  }
+ }
+ // Unfocused non-ASCII paste must not silently succeed: Chromium never requests
+ // CLIPBOARD text when no editable field is focused, so the node must emit
+ // paste_not_accepted, log a metadata-only deadline_expired warning, and never
+ // fall back to typing.
+ const unfocusedText='未聚焦文本-UNFOCUSED-3443';
+ const notAcceptedBefore=frames.length,unfocusedPostsBefore=pastePosts.length;
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.blur_x),y:Number(pasteReady.blur_y),button:'left',count:1});
+ sendOwnerBinary(11,'type_text',{text:unfocusedText});
+ await waitFor(()=>pasteInputErrors(notAcceptedBefore).some(msg=>msg.tool===''&&msg.input_tool==='type_text'&&msg.reason==='paste_not_accepted'),'unfocused non-ASCII paste emits paste_not_accepted',20000);
+ sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
+ await waitFor(()=>pastePosts.length>unfocusedPostsBefore,'post-refusal textarea check submission received',15000);
+ assert.equal(pastePosts.at(-1),shortNonAscii,'refused clipboard paste must not fall back to typing into the textarea');
+ assert(output.join('').includes('deadline_expired'),'node must log metadata-only deadline_expired warning on unaccepted paste');
+ const errorsBefore=frames.length;
+ sendOwnerBinary(11,'type_text',{text:'z'.repeat(8193)});
+ await waitFor(()=>frames.slice(errorsBefore).some(f=>{
+  if(f.kind!==11||f.session!==session.replaceAll('-','')||!f.payload)return false;
+  try{
+   const msg=JSON.parse(f.payload);
+   return msg.tool===''&&msg.event==='input_error'&&msg.input_tool==='type_text'&&msg.reason==='text_limit_exceeded'&&msg.limit_bytes===8192;
+  }catch{return false;}
+ }),'over-limit type_text refusal emitted on desktop activity stream',15000);
+ assert.equal((await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:12})).controller,'agent');
+ for(const secretText of [pasteMarker,'已签收','TKT-344301','未聚焦文本','UNFOCUSED-3443']){
+  assert(!output.join('').includes(secretText),`node logs must not contain owner-pasted text (${secretText})`);
+ }
+ console.log(`Owner long paste (${pastePayload.length} chars / ${Buffer.byteLength(pastePayload,'utf8')} UTF-8 bytes across ${pasteChunks.length} binary chunks + short 35-byte CJK + unfocused paste_not_accepted + over-limit refusal): passed`);
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));

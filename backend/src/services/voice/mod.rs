@@ -16,14 +16,22 @@ mod credential_tests;
 pub mod credentials;
 pub mod diagnostics;
 pub mod dictation;
+mod echo;
 pub mod execution;
 pub mod grok;
 pub mod grok_runtime;
+#[cfg(test)]
+mod grok_runtime_tests;
+mod hangup_command;
+#[cfg(test)]
+mod hangup_session_tests;
 mod link_handles;
 pub(crate) mod links;
 pub mod openai;
 #[cfg(test)]
 mod openai_tests;
+#[cfg(test)]
+mod playback_tests;
 pub mod progress;
 pub mod receipt;
 mod responses;

@@ -384,16 +384,10 @@ mod tests {
                 Json(body),
             )
         };
-        // The handler returns before service_updated commits. Finish that write
-        // before another approval transaction reads this fixture's unindexed tail.
+        // `service_updated` is committed in-transaction as a security-effect
+        // intent, so no detached audit write races with subsequent updates.
         let admin_update = async |body| {
-            let written =
-                audit_service::notify_on_audit_write_for_user("service_updated", &admin.id);
             let _ = update(&admin.id, body).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(30), written)
-                .await
-                .expect("timed out waiting for service_updated to commit")
-                .expect("service_updated audit watcher closed");
         };
         assert!(matches!(
             update(&manager.id, approval(true, target)).await,

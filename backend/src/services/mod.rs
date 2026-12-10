@@ -72,6 +72,7 @@ pub mod call_channels;
 pub mod caller_token_approval;
 pub mod catalog_auth_scheme;
 pub(crate) mod catalog_credential_record_service;
+pub mod catalog_deactivation_service;
 pub mod catalog_delegation_service;
 pub mod catalog_discovery_service;
 pub mod catalog_identity_service;
@@ -148,6 +149,7 @@ pub mod developer_webhook_service;
 pub mod device_code_service;
 pub mod dpop_jti_cache;
 pub mod durable_operation_grant_service;
+pub(crate) mod email_verification_service;
 #[allow(
     dead_code,
     reason = "Census capture ships before the family observers and admin runner"
@@ -192,6 +194,7 @@ mod mcp_session_admission;
 pub(crate) mod mcp_session_storage;
 pub mod mfa_service;
 pub mod mobile_social_service;
+pub mod model_credit_eligibility;
 pub mod node_credential_delivery;
 pub mod node_dispatch;
 #[cfg(test)]
@@ -290,6 +293,7 @@ pub mod raw_attachment_tool;
 pub mod rbac_helpers;
 pub mod rci_audit_service;
 pub(crate) mod record_field_service;
+pub(crate) mod registration_email;
 pub mod reporting_identity_service;
 pub mod resource_adapter;
 pub mod resource_request_proof;

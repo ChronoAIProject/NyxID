@@ -49,6 +49,14 @@ macro_rules! llm_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
             (
+                "/credit-eligibility", "/api/v1/llm/credit-eligibility",
+                "handlers::model_credit_eligibility::observe",
+                post(handlers::model_credit_eligibility::observe).route_layer(
+                    DefaultBodyLimit::max(crate::services::model_credit_eligibility::MAX_BODY_SIZE)
+                ),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Read-only funding observation; no downstream request")
+            ),
+            (
                 "/gateway/v1/{*path}",
                 "/api/v1/llm/gateway/v1/{*path}",
                 "handlers::llm_gateway::gateway_request",
@@ -672,6 +680,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::social_auth::redeem_cli_code),
         )
         .route("/verify-email", post(handlers::auth::verify_email))
+        .route(
+            "/resend-verification",
+            post(handlers::email_verification::resend),
+        )
         .route("/forgot-password", post(handlers::auth::forgot_password))
         .route("/reset-password", post(handlers::auth::reset_password))
         .route("/password/change", post(handlers::auth::change_password))
@@ -2223,6 +2235,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::triggers::list_trigger_deliveries),
         )
         .route(
+            "/{id}/deliveries/replay",
+            post(handlers::triggers::replay_trigger_delivery),
+        )
+        .route(
             "/{id}/deliveries/{event_id}/redeliver",
             post(handlers::triggers::redeliver_trigger_delivery),
         )
@@ -3260,6 +3276,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::agent_skills::improve),
         )
         .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/draft",
+            post(handlers::agent_skill_drafts::open),
+        )
+        .route(
             "/nyxagent/agents/{id}/learning",
             get(handlers::assistant_agent_learning::status)
                 .put(handlers::assistant_agent_learning::configure),
@@ -3288,6 +3308,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/validate",
             post(handlers::assistant_agent_learning::validate),
+        )
+        .route(
+            "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft",
+            put(handlers::assistant_agent_learning::edit_draft),
         )
         .route(
             "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/approve",

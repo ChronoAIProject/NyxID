@@ -78,6 +78,7 @@ function setup(
   }> = [];
   let guard: Record<string, any> = {};
   const edits: unknown[][] = [];
+  const channelWebOpens: unknown[] = [];
   let latest = plain(agent);
   let routeAgentId = agent.id;
   const selectionsKept: string[] = [];
@@ -89,6 +90,13 @@ function setup(
   const harness = hookHarness<Element>({
     "../../i18n/LanguageProvider": { useAppLanguage: () => ({ t: (phrase: string, values?: Record<string, unknown>) => { translations.push(phrase); return translateApp(phrase, values); } }) },
     "./OrgGuestControls": { OrgGuestChannel: "OrgGuestChannel", OrgGuestGrantsAdoption: "OrgGuestGrantsAdoption" },
+    "./useChannelWebHandoff": {
+      canManageAgentChannels: (item: contracts.AssistantAgent) => item.can_maintain === true,
+      useChannelWebHandoff: () => ({
+        opening: false,
+        openChannels: (target: unknown) => channelWebOpens.push(plain(target)),
+      }),
+    },
     "./AgentCollaborationPanel": {
       AgentCollaborationPanel: "AgentCollaborationPanel",
       AgentOperationControls: "AgentOperationControls",
@@ -292,6 +300,7 @@ function setup(
       harness.render();
     },
     edits,
+    channelWebOpens,
     all,
     one,
     action,
@@ -301,6 +310,28 @@ function setup(
     },
   };
 }
+
+test("agent details opens its channel tab and targets the selected bot connection", () => {
+  const state = setup();
+  const row = (label: string) =>
+    state.one((node) => node.type === "SettingsRow" && node.props.label === label);
+  row("Manage channels on the web").props.onPress();
+  state.latest({
+    channels: [
+      { id: "telegram-connection", platform: "telegram", bot_label: "QA Telegram", status: "pending" },
+      { id: "slack-connection", platform: "slack", bot_label: "QA Slack", status: "active" },
+    ],
+  });
+  state.harness.render();
+  row("QA Slack").props.onPress();
+  assert.deepEqual(state.channelWebOpens, [
+    { agentId: agent.id },
+    { agentId: agent.id, connectionId: "slack-connection" },
+  ]);
+  state.latest({ can_maintain: false });
+  state.harness.render();
+  assert.equal(row("QA Slack").props.onPress, undefined);
+});
 
 test("the permissions form returns successful save and submits the exact changed grants", async () => {
   const state = setup();

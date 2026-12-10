@@ -59,6 +59,18 @@ export function safeFrameTiming(value: FrameTiming | null): FrameTiming | null {
     value.dropped_callback_count! <= 100000000
   )
     result.dropped_callback_count = value.dropped_callback_count;
+  const stallKey =
+    value.measurement_source === "android_frame_metrics"
+      ? "frozen_frame_count"
+      : "long_display_link_interval_count";
+  const stalls = value[stallKey];
+  if (
+    typeof stalls === "number" &&
+    Number.isInteger(stalls) &&
+    stalls >= 0 &&
+    stalls <= value.sample_count
+  )
+    result[stallKey] = stalls;
   const fps = value.observed_fps;
   if (typeof fps === "number" && Number.isFinite(fps) && fps > 0 && fps <= 1000)
     result.observed_fps = fps;
@@ -96,7 +108,17 @@ export function beginFrameWindow(
       const timing = safeFrameTiming(
         await native.stopFrames(token).catch(() => null),
       );
-      if (report && allowed() && timing) deps.submit(epoch, scenario, timing);
+      if (!report || !allowed() || !timing) return;
+      if (native.getPeakRssBytes) {
+        const peak = await native.getPeakRssBytes().catch(() => null);
+        if (!allowed()) return;
+        if (typeof peak === "number" && Number.isSafeInteger(peak) && peak > 0) {
+          timing.peak_rss_bytes = peak;
+          timing.peak_rss_source = timing.measurement_source === "android_frame_metrics"
+            ? "android_proc_status_vmhwm" : "ios_getrusage_maxrss";
+        }
+      }
+      deps.submit(epoch, scenario, timing);
     });
   };
   const timeout = setTimeout(() => stop(), FRAME_WINDOW_MS);

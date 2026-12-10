@@ -324,7 +324,7 @@ See also [API_DISCOVERY.md](./API_DISCOVERY.md) for the operator workflow around
 
 #### POST /api/v1/auth/register
 
-Create a new user account.
+Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delivery configured and `AUTO_VERIFY_EMAIL` disabled, a newly created account receives a verification link. Duplicate registrations and already-redeemed invite codes receive the same response shape and guidance as a new registration.
 
 **Auth:** None
 
@@ -335,6 +335,8 @@ Create a new user account.
 | `email`        | string | Yes      | Valid email address                       |
 | `password`     | string | Yes      | 8-128 characters                          |
 | `display_name` | string | No       | User display name                         |
+| `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
+| `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
 
 ```json
 {
@@ -349,12 +351,14 @@ Create a new user account.
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "message": "Registration successful. Please verify your email."
+  "message": "If a new account was created, check your inbox for a verification link.",
+  "email_verification_enabled": true
 }
 ```
 
+`email_verification_enabled` describes the instance's verification delivery mode. Delivery runs after account creation and may fail independently of registration. When the field is false, sign-in guidance is returned.
+
 **Errors:**
-- `1004 conflict` -- Email already registered
 - `1008 validation_error` -- Invalid email format or password length
 
 **Example:**
@@ -815,9 +819,51 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 ---
 
+#### POST /api/v1/auth/resend-verification
+
+Request a fresh password-account verification email. This public recovery route
+accepts `email` (a valid address, at most 254 characters) and optional
+`from_mobile` (boolean, default false). It is available independently of the
+registration feature flag; delivery requires the configured registration SMTP
+mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
+receive the same HTTP 200 response:
+
+```json
+{"message":"If this account needs verification, a new link will be sent. Check your inbox."}
+```
+
+The route consumes shared MongoDB rate windows before looking up an account:
+five attempts per source IP per fixed minute, one per normalized email address
+per fixed minute, and five per normalized email address per fixed hour. Address
+normalization trims outer whitespace and lowercases the address. The same
+budgets apply to unknown addresses; rate-limited requests return HTTP 429,
+`rate_limited` (1005), with `Retry-After`. Only hashed keys enter the rate-window
+records. Invalid email addresses return HTTP 400 validation errors with the fixed
+message `Invalid email address`; diagnostics omit the submitted address.
+
+For an eligible active password account, issuance atomically replaces the hashed
+verifier and gives the new verifier a 24-hour expiry. Older links stop working;
+the new link is single-use. SMTP delivery remains asynchronous and best effort.
+A failed or lost delivery, or an expired link, can be recovered by requesting a
+new link after the rate limit permits it. Responses never disclose account
+existence, verification state, a verifier, or delivery success. Verification and
+sign-in remain separate actions.
+
 #### POST /api/v1/auth/verify-email
 
-Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute.
+Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email/confirm` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
+
+The confirmation page reads the token fragment on arrival and when a different
+link opens in the same tab. It retains the fragment until verification succeeds,
+so reloading before confirmation preserves the link, and removes it after success.
+Each link resets confirmation and recovery feedback and requires an explicit
+**Verify email** click. Responses from an earlier link cannot update the current
+confirmation, its pending state or its URL.
+
+The browser's registration inbox guidance and unverified account settings offer
+**Resend verification email** through the public recovery endpoint above.
+Invalid or expired verification links offer an email-address form for the same
+recovery action. Requesting another message does not verify the email or sign in.
 
 **Auth:** None
 
@@ -842,8 +888,8 @@ Verify a user's email address by redeeming a one-time registration token. Newly 
 ```
 
 **Errors:**
-- `1000 bad_request` -- Missing or invalid token
-- `1003 not_found` -- Token not found or already used
+- `1000 bad_request` -- Invalid, expired or already-used token
+- `1005 rate_limited` -- Verification attempt budget exceeded
 
 **Example:**
 
@@ -1835,6 +1881,7 @@ When `base_url`, `openapi_spec_url`, or `asyncapi_spec_url` changes on an HTTP s
 **Errors:**
 - `1002 forbidden` -- User is not admin and not the service creator
 - `1003 not_found` -- Service does not exist
+- `1004 conflict` -- Concurrent modification, pending identity reconciliation, or attempting to reactivate (`is_active: true`) while `deactivation_cleanup_pending_at` is still present
 - `1008 validation_error` -- Name empty or too long, description too long, base_url too long or SSRF-blocked, spec URL invalid, or no fields provided
 
 **Example:**
@@ -1851,6 +1898,8 @@ curl -X PUT http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890
 #### DELETE /api/v1/services/{service_id}
 
 Deactivate a downstream service (soft delete). Only admins or the original service creator can perform this action.
+
+In one `WriteConcern::majority()` transaction, deactivation sets `downstream_services.is_active = false`, records the durable `deactivation_cleanup_pending_at` marker on the service row, deactivates the associated OIDC `oauth_clients` row (when `oauth_client_id` is set, also incrementing `machine_external_security_revision`), and enqueues the `service_deleted` audit intent. Immediately after commit, NyxID drains active legacy `user_service_connections` rows for that service in bounded 500-row batches (clearing `credential_encrypted`, `secret_context_versions`, `credential_type`, and `credential_label`, setting `is_active = false`, and incrementing `state_version`) and clears `deactivation_cleanup_pending_at` once no active connections remain. If the process stops before the drain finishes, the periodic lifecycle cleanup worker resumes from `deactivation_cleanup_pending_at` automatically across replicas (stopping between batches on shutdown drain). Reactivating the service (`PUT /api/v1/services/{service_id}` with `is_active: true`) returns `409 Conflict` until `deactivation_cleanup_pending_at` is cleared. Calling `DELETE` on an already-inactive service returns the same `200` response, drains any pending cleanup marker, and records no additional `service_deleted` audit entry.
 
 **Auth:** Admin (or service creator)
 
@@ -9422,8 +9471,9 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `DELETE /api/v1/triggers/{id}`
 - `POST /api/v1/triggers/{id}/rotate-secret`
 - `POST /api/v1/triggers/{id}/rotate-delivery-secret` for webhook targets; returns a replacement `delivery_signing_secret` and `key_id` once.
-- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100).
-- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` to replay a retained encrypted envelope.
+- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100). For a webhook destination, `webhook` contains the trigger label, destination origin, configuration `revision`, and `can_redeliver` for the current actor. The owner and organization admins can replay. Organization members and viewers can read delivery history.
+- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` sends a retained encrypted envelope and returns the recorded result. Replay rejects expired records even before MongoDB removes them.
+- `POST /api/v1/triggers/{id}/deliveries/replay` is the first-party human replay operation used by native clients. It accepts `event_id`, `expected_revision` from `webhook.revision`, and `expected_attempts` from the selected delivery. Admission atomically fences the displayed configuration revision while claiming the selected attempt. A changed configuration, a pending delivery or a stale attempt count returns HTTP 409 before sending. Replay preserves the configuration generation used by active automation runs, and a refused claim leaves its admission fence unchanged. Configuration changes after admission do not cancel its captured send. The response is the same recorded delivery result as `redeliver`.
 - `POST /api/v1/triggers/preview` with `{"schedule": ...}` returns a `description` and `next_runs` for a schedule specification.
 - `GET /api/v1/triggers/setup/{id}` returns the owner's pending NyxBot setup-link prefill for an automation form.
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
@@ -9973,6 +10023,17 @@ activity agents, voice agents) carries `avatar` (or `null`). See
 [Agent avatars](chat/13-agent-avatars.md).
 
 ## Assistant skill review and image input
+
+The native personal-agent skill editor uses these staging routes:
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/v1/assistant/nyxagent/agents/{id}/skills/{skill_id}/draft` | Create or resume a draft for the selected attached pin. |
+| `PUT /api/v1/assistant/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft` | Save an edited draft at its expected revision. |
+
+See [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and-routes)
+for request fields, authorization, validation limits, revision fences and
+publication-review behavior.
 
 `GET /api/v1/assistant/nyxagent/conversations/{id}` accepts an optional `card`
 UUID alongside the existing `limit` and `before_seq` pagination parameters.

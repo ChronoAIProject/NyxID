@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Page, WebSocketRoute } from "@playwright/test";
 import { voiceOption, voicePreferences } from "../src/test/voice-fixture";
 
 /** Explicit local media + NyxID wire fixture. Never connects to a provider. */
@@ -22,10 +22,13 @@ export async function installVoiceFixture(
   });
   await page.addInitScript(
     ({ permission }) => {
+      let inputTrack: MediaStreamTrack | undefined;
       const f = {
         requests: 0,
         stopped: 0,
         captureDevices: [] as (string | null)[],
+        inputEnabled: () => inputTrack?.enabled,
+        closeProvider: () => {},
         grant: () => {},
         deny: () => {},
         revoked: () => {},
@@ -55,6 +58,11 @@ export async function installVoiceFixture(
           audio
             .getTracks()
             .forEach((track) => track.dispatchEvent(new Event("ended")));
+        return audio;
+      }
+      function capture() {
+        const audio = stream();
+        inputTrack = audio.getAudioTracks()[0];
         return audio;
       }
       if (permission !== "native") Object.defineProperty(navigator, "mediaDevices", {
@@ -90,11 +98,11 @@ export async function installVoiceFixture(
               );
             if (permission === "pending")
               return new Promise<MediaStream>((resolve, reject) => {
-                f.grant = () => resolve(stream());
+                f.grant = () => resolve(capture());
                 f.deny = () =>
                   reject(new DOMException("Denied", "NotAllowedError"));
               });
-            return Promise.resolve(stream());
+            return Promise.resolve(capture());
           },
         },
       });
@@ -102,6 +110,7 @@ export async function installVoiceFixture(
         connectionState = "connected";
         iceGatheringState = "complete";
         localDescription = { sdp: "v=0\r\nm=audio" };
+        onconnectionstatechange?: () => void;
         ontrack?: (event: {
           streams: MediaStream[];
           track: MediaStreamTrack;
@@ -111,6 +120,12 @@ export async function installVoiceFixture(
           send() {},
           close() {},
         };
+        constructor() {
+          f.closeProvider = () => {
+            this.connectionState = "closed";
+            this.onconnectionstatechange?.();
+          };
+        }
         addTrack() {}
         addEventListener() {}
         removeEventListener() {}
@@ -209,11 +224,20 @@ export async function installVoiceFixture(
       },
     });
   });
-  await page.routeWebSocket("**/voice-sessions/*/stream", (socket) => {
-    socket.send(
+  let control: WebSocketRoute | undefined;
+  function sendVoiceSnapshot(state: "active" | "closing" | "closed") {
+    if (!control) throw new Error("Voice control fixture is not connected");
+    control.send(
       JSON.stringify({
         type: "snapshot",
-        session,
+        session: {
+          ...session,
+          state,
+          end_requested: state !== "active",
+          control_revision: state === "active" ? 0 : 1,
+          end_reason: state === "active" ? null : "user_ended",
+          closed_at: state === "closed" ? new Date().toISOString() : null,
+        },
         captions: [
           {
             id: "fixture-user",
@@ -242,6 +266,10 @@ export async function installVoiceFixture(
         tasks: [],
       }),
     );
+  }
+  await page.routeWebSocket("**/voice-sessions/*/stream", (socket) => {
+    control = socket;
+    sendVoiceSnapshot("active");
     socket.onMessage(() => {});
   });
   await page.routeWebSocket("**/dictation", (socket) => {
@@ -290,5 +318,5 @@ export async function installVoiceFixture(
       );
     });
   });
-  return calls;
+  return Object.assign(calls, { sendVoiceSnapshot });
 }
