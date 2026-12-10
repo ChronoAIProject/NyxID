@@ -1,3 +1,7 @@
+import { checkStagingQrEligibility, openStagingBrowser, dismissStagingBrowser } from "./stagingQr";
+import { previewStagingRequest, stagingPreviewCooldownMs } from "../../lib/api/stagingPublicPreviewApi";
+import { authSessionGeneration } from "../../lib/auth/sessionStore";
+import { getAuthAccountId, subscribeAuthAccount } from "../../lib/auth/authAccount";
 import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { Translation } from "../../i18n/Translation";
 import { useAppLanguage } from "../../i18n/LanguageProvider";
@@ -34,6 +38,7 @@ import {
 import { WorkspaceSheetContext, useWorkspaceBack, useWorkspaceSheet } from "../../app/WorkspaceHeader";
 import {
   ActivityIndicator,
+  AppState,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
@@ -414,9 +419,39 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
   const [confirmedCode, setConfirmedCode] = useState<string | null>(null);
   const [preview, setPreview] = useState<AuthDevicePreview | null>(null);
   const stagingScan = route.params?.staging_scan === true;
+  const productionScan = route.params?.production_scan === true;
+  const browserOperation = useRef<{ valid: () => boolean } | null>(null);
+  const primaryGeneration = authSessionGeneration();
+  const primaryAccount = getAuthAccountId();
+  function cancelStagingBrowser(updateState = true) {
+    if (!browserOperation.current) return;
+    browserOperation.current = null;
+    dismissStagingBrowser();
+    actionBusy.current = false;
+    if (updateState) setDecisionPending(null);
+  }
+  useEffect(() => {
+    if (browserOperation.current && (!isAuthenticated || !browserOperation.current.valid())) {
+      cancelStagingBrowser();
+      setDecisionPending(null);
+    }
+  }, [isAuthenticated, primaryGeneration, primaryAccount]);
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && browserOperation.current && !browserOperation.current.valid()) {
+        cancelStagingBrowser();
+        setDecisionPending(null);
+      }
+    });
+    const unblur = navigation.addListener?.("blur", () => cancelStagingBrowser());
+    const unsubscribe = subscribeAuthAccount(() => {
+      if (browserOperation.current && !browserOperation.current.valid()) cancelStagingBrowser();
+    });
+    return () => { subscription.remove(); unsubscribe(); unblur?.(); cancelStagingBrowser(false); };
+  }, [navigation]);
   const [terminal, setTerminal] = useState<TerminalState>(null);
   const stepUp = useMfaStepUp(
-    `${preview?.stagingBinding?.request_id ?? "local"}:${confirmedCode}:${isAuthenticated}:${terminal}`,
+    `${preview?.staging ?? "local"}:${confirmedCode}:${isAuthenticated}:${terminal}`,
   );
   const [isScanning, setIsScanning] = useState(
     () => route.params?.start_scanner === true && !route.params?.user_code,
@@ -468,6 +503,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
   }, []);
 
   useLayoutEffect(() => {
+    cancelStagingBrowser();
     if (
       decisionOperation.current ||
       uncertainDecision.current ||
@@ -497,15 +533,15 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     setRawUserAgentExpanded(false);
     setTechnicalDetailsExpanded(false);
     updateDecisionUncertain(null);
-    const handoff = stagingScan ? null : takeLoginRequest(route.params.user_code, "device");
-    if (handoff?.result.kind === "device") {
+    const handoff = takeLoginRequest(route.params.user_code, stagingScan ? route.params?.staging_kind ?? "device" : "device", stagingScan ? "staging" : "production");
+    if (handoff && (handoff.result.kind === "device" || handoff.result.environment === "staging")) {
       lastActionAt.current = handoff.at;
       acceptPreview(handoff.code, handoff.result.preview);
       setLinkedPreview(null);
     } else {
       setLinkedPreview({ code: route.params.user_code, generation: generation.current });
     }
-  }, [route.params?.start_scanner, route.params?.user_code, stagingScan, routeRevision]);
+  }, [route.params?.start_scanner, route.params?.user_code, stagingScan, route.params?.staging_kind, productionScan, routeRevision]);
   useEffect(() => {
     // Commit the decision or verification prompt before applying the newest link.
     if (
@@ -525,7 +561,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     const incoming = route.params?.user_code;
     if (
       incoming === undefined ||
-      (terminal && Boolean(preview?.stagingBinding) === stagingScan &&
+      (terminal && Boolean(preview?.staging) === stagingScan &&
         normalizeAuthDeviceUserCode(incoming) ===
           normalizeAuthDeviceUserCode(confirmedCode ?? userCode))
     )
@@ -577,7 +613,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     }
     const delay = Math.max(
       ACTION_THROTTLE_MS - (Date.now() - lastActionAt.current),
-      automatic ? previewCooldownMs() : 0,
+      automatic ? (preview?.staging ? stagingPreviewCooldownMs() : previewCooldownMs()) : 0,
     );
     if (delay > 0) return delay;
     if (!automatic) uncertainPreview.reset();
@@ -586,9 +622,9 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     setIsPreviewing(true);
     const current = generation.current;
     const requestCode = confirmedCode;
-    const staging = preview?.stagingBinding;
+    const staging = preview?.staging;
     const request = staging
-      ? mobileApi.previewStagingDevice(requestCode, staging)
+      ? eligibleStagingPreview(requestCode, staging)
       : previewLoginRequest(requestCode, "device");
     return request.then(
         (result) => {
@@ -600,7 +636,6 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
         },
         (error: unknown) => {
           if (current !== generation.current) return;
-          if (staging) recordLoginPreviewFailure(error);
           setTerminal((previous) => terminalFromError(error) ?? previous);
           if (!automatic)
             setErrorMessage(
@@ -654,9 +689,10 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
   }, []);
 
   const runPreview = useCallback(
-    async (candidate: string, automatic = false): Promise<boolean> => {
+    async (candidate: string, automatic = false, environment: "production" | "staging" | "unpinned" = "unpinned"): Promise<boolean> => {
       if (!automatic) setLinkedPreview(null);
-      if (automatic ? previewCooldownMs() > 0 : cooldown.coolingDown) return false;
+      const staging = environment === "staging";
+      if (!staging && (automatic ? previewCooldownMs() > 0 : cooldown.coolingDown)) return false;
       if (actionBusy.current || !claimAction()) {
         setErrorMessage(() => (translateApp("Please wait a moment before trying again.")));
         return false;
@@ -666,24 +702,20 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
       setErrorMessage(null);
       const current = generation.current;
       const normalized = normalizeAuthDeviceUserCode(candidate);
-      const staging = stagingScan && normalized !== null &&
-        normalized === normalizeAuthDeviceUserCode(route.params?.user_code ?? "");
       try {
-        const result = staging
-          ? { kind: "device" as const, preview: await mobileApi.previewStagingDevice(candidate) }
-          : await resolveLoginRequest(candidate, "device");
+        const result = await resolveLoginRequest(candidate, staging ? route.params?.staging_kind ?? "device" : "device",
+          undefined, staging ? "staging" : environment);
         if (current !== generation.current) return false;
         if (!normalized) return false;
-        if (result.kind === "agent-key") {
+        if (result.kind === "agent-key" && result.environment !== "staging") {
           if (handoffLoginRequest(normalized, result))
-            navigation.navigate("AgentKeyLogin", { user_code: normalized });
+            navigation.navigate("AgentKeyLogin", { user_code: normalized, production_scan: environment === "production" ? true : undefined });
         } else acceptPreview(normalized, result.preview);
         setManualEntryVisible(false);
         setIsScanning(false);
         return true;
       } catch (error) {
         if (current === generation.current) {
-          if (staging) recordLoginPreviewFailure(error);
           const state = terminalFromError(error);
           if (state && state !== "unavailable") {
             setTerminal(state);
@@ -703,7 +735,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
         }
       }
     },
-    [claimAction, cooldown.coolingDown, navigation, stagingScan, route.params?.user_code, t],
+    [claimAction, cooldown.coolingDown, navigation, stagingScan, productionScan, route.params?.staging_kind, route.params?.user_code, t],
   );
 
   // Incoming links use the same resolver, throttle and cooldown as manual
@@ -715,7 +747,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
       if (linkedPreview.generation !== generation.current) return;
       const delay = Math.max(
         ACTION_THROTTLE_MS - (Date.now() - lastActionAt.current),
-        previewCooldownMs(),
+        (stagingScan ? stagingPreviewCooldownMs() : previewCooldownMs()),
         actionBusy.current ? ACTION_THROTTLE_MS : 0,
       );
       if (delay > 0) {
@@ -723,21 +755,25 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
         return;
       }
       setLinkedPreview(null);
-      void runPreview(linkedPreview.code, true);
+      void runPreview(linkedPreview.code, true, stagingScan ? "staging" : productionScan ? "production" : "unpinned");
     };
     run();
     return () => clearTimeout(timer);
-  }, [linkedPreview, runPreview]);
+  }, [linkedPreview, runPreview, stagingScan, productionScan]);
 
   const handleScannedCode = (
     normalized: string,
-    kind: "device" | "agent-key" | "staging-device",
+    kind: "device" | "agent-key" | "staging-device" | "staging-agent-key",
+    environment: "production" | "staging" | "unpinned" = "unpinned",
   ) => {
-    if (kind === "staging-device" || (stagingScan && kind === "device")) {
+    const staging = environment === "staging" || kind === "staging-device" || kind === "staging-agent-key";
+    if (staging || (stagingScan && kind === "device")) {
       setIsScanning(false);
       navigation.setParams({
         user_code: normalized,
-        staging_scan: kind === "staging-device" ? true : undefined,
+        staging_scan: staging ? true : undefined,
+        staging_kind: staging ? kind === "staging-agent-key" ? "agent-key" : "device" : undefined,
+        production_scan: environment === "production" ? true : undefined,
         start_scanner: undefined,
       });
       // A repeat scan of the same URL still starts a fresh preview.
@@ -746,28 +782,68 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     }
     if (kind === "agent-key") {
       setIsScanning(false);
-      navigation.navigate("AgentKeyLogin", { user_code: normalized });
+      navigation.navigate("AgentKeyLogin", { user_code: normalized, production_scan: environment === "production" ? true : undefined });
       return;
     }
     const formatted = formatAuthDeviceUserCode(normalized);
     setUserCode(formatted);
     setManualEntryVisible(false);
     setIsScanning(false);
-    void runPreview(formatted);
+    void runPreview(formatted, false, environment);
   };
 
   const handleManualSubmit = async () => {
-    const accepted = await runPreview(userCode);
+    const accepted = await runPreview(userCode, false, "unpinned");
     if (!accepted) return;
     setManualEntryVisible(false);
     setIsScanning(false);
+  };
+
+  async function eligibleStagingPreview(code: string, kind: "device" | "agent-key") {
+    if (await checkStagingQrEligibility() !== "eligible") throw new Error("staging_access_unavailable");
+    return previewStagingRequest(code, kind);
+  }
+
+  const handleStagingContinue = async () => {
+    if (!confirmedCode || !preview?.staging || terminal || browserOperation.current || actionBusy.current) return;
+    if (!claimAction() || !deadlineMs || deadlineMs <= Date.now()) return;
+    const current = generation.current;
+    const session = authSessionGeneration();
+    const account = getAuthAccountId();
+    const code = confirmedCode;
+    const kind = preview.staging;
+    const owner = { valid: () => current === generation.current && session === authSessionGeneration()
+      && account === getAuthAccountId() && currentCode.current === code };
+    browserOperation.current = owner;
+    actionBusy.current = true;
+    setDecisionPending("approve");
+    setErrorMessage(null);
+    const guard = () => { if (browserOperation.current !== owner || !owner.valid()) throw new Error("staging_request_changed"); };
+    try {
+      await openStagingBrowser(code, kind, guard);
+      guard();
+      const result = await eligibleStagingPreview(code, kind);
+      guard();
+      refreshPreview(result);
+    } catch (error) {
+      if (browserOperation.current === owner && owner.valid()) {
+        setTerminal((previous) => terminalFromError(error) ?? previous);
+        setErrorMessage(() => translateApp(deviceLoginErrorCopy(error), { host: "staging.nyxid.ai" }));
+      }
+    } finally {
+      if (browserOperation.current === owner) {
+        browserOperation.current = null;
+        actionBusy.current = false;
+        setDecisionPending(null);
+      }
+    }
   };
 
   const handleDecision = async (
     decision: "approve" | "deny",
     verifiedRetry = false,
   ) => {
-    if (!confirmedCode || !preview || terminal || actionBusy.current) return;
+    if (!confirmedCode || !preview || preview.staging || terminal || actionBusy.current) return;
     if (
       deadlineMs === null ||
       (deadlineMs <= Date.now() && !decisionUncertain)
@@ -790,9 +866,8 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
     let dispatched = false;
     try {
       dispatched = true;
-      if (preview.stagingBinding) {
-        await mobileApi.decideStagingDevice(decision, confirmedCode, preview.stagingBinding);
-      } else if (decision === "approve") {
+      if (preview.staging) throw new Error("staging_requires_separate_authentication");
+      if (decision === "approve") {
         await mobileApi.approveAuthDevice(confirmedCode);
       } else {
         await mobileApi.denyAuthDevice(confirmedCode);
@@ -812,7 +887,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
       setTerminal(
         (previous) => terminalFromError(error, decisionUncertain) ?? previous,
       );
-      setErrorMessage(() => (translateApp(deviceLoginErrorCopy(error), { host: preview.stagingBinding ? "staging.nyxid.ai" : loginServerHost() })));
+      setErrorMessage(() => (translateApp(deviceLoginErrorCopy(error), { host: preview.staging ? "staging.nyxid.ai" : loginServerHost() })));
     } finally {
       if (decisionOperation.current === owner) {
         decisionOperation.current = null;
@@ -836,6 +911,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
 
   const handleRestart = () => {
     if (decisionOperation.current) return;
+    cancelStagingBrowser();
     if (applyDeferredRoute()) return;
     updateDecisionUncertain(null);
     generation.current += 1;
@@ -854,6 +930,8 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
       user_code: undefined,
       start_scanner: undefined,
       staging_scan: undefined,
+      staging_kind: undefined,
+      production_scan: undefined,
     });
   };
 
@@ -1034,7 +1112,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
                 maxLength={11}
                 returnKeyType="done"
                 onSubmitEditing={() => {
-                  void runPreview(userCode);
+                  void runPreview(userCode, false, "unpinned");
                 }}
                 selectionColor={colors.primary}
                 placeholder={"ABCD-EFGH"}
@@ -1056,7 +1134,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
                     ? translateApp("Checking request...")
                     : translateApp("Continue")
                 }
-                onPress={() => void runPreview(userCode)}
+                onPress={() => void runPreview(userCode, false, "unpinned")}
                 disabled={
                   isPending ||
                   cooldown.coolingDown ||
@@ -1083,7 +1161,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
           ) : (
             <View style={styles.previewSection}>
               <View style={styles.detailPanel}>
-                {preview.stagingBinding ? (
+                {preview.staging ? (
                   <DetailRow
                     label={translateApp("Sign-in environment")}
                     value="staging.nyxid.ai"
@@ -1300,24 +1378,24 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
               {isAuthenticated ? (
                 <View style={{ gap: spacing.md }}>
                   <Text style={styles.scopeText}>
-                    {translateApp("A full account session grants account, service, credential, and organization access.")}
+                    {preview.staging
+                      ? translateApp("Sign in with your staging account and approve or reject in the browser. Your production login stays separate.")
+                      : translateApp("A full account session grants account, service, credential, and organization access.")}
                   </Text>
                   <View style={styles.decisionRow}>
                     <View style={styles.decisionButton}>
                       <AuthSubmitButton
                         loading={decisionPending === "approve"}
                         label={
-                          decisionPending === "approve"
-                            ? translateApp("Approving...")
-                            : preview.stagingBinding
-                              ? translateApp("Approve staging account session")
-                              : translateApp("Approve full account session")
+                          preview.staging
+                            ? decisionPending ? translateApp("Opening staging...") : translateApp("Continue to staging")
+                            : decisionPending === "approve" ? translateApp("Approving...") : translateApp("Approve full account session")
                         }
                         disabled={isPending || isExpired}
-                        onPress={() => void handleDecision("approve")}
+                        onPress={() => void (preview.staging ? handleStagingContinue() : handleDecision("approve"))}
                       />
                     </View>
-                    <View style={styles.decisionButton}>
+                    {!preview.staging && <View style={styles.decisionButton}>
                       <PrimaryButton
                         label={
                           decisionPending === "deny" ? translateApp("Rejecting...")
@@ -1327,7 +1405,7 @@ export function DeviceLoginScreen({ navigation, route }: Props) {
                         disabled={isPending || isExpired}
                         onPress={() => void handleDecision("deny")}
                       />
-                    </View>
+                    </View>}
                   </View>
                   {preview.supports_grant_choice && (
                     <>

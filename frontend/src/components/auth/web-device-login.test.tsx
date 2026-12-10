@@ -213,10 +213,26 @@ describe("WebDeviceLogin", () => {
     deviceState.request = nativeRequest;
   }
 
-  it("only the ready opted-in mobile QR opens a confirmation, without a direct QR href", async () => {
+  it.each([
+    [false, "default"], [true, "default"], [false, "signin"], [true, "signin"],
+  ] as const)("keeps the frontend QR image usable with coarse pointer %s and appearance %s", async (coarse, appearance) => {
+    pendingNativeRequest();
+    coarsePointer = coarse;
+    render(<WebDeviceLogin isOpen allowAppHandoff appearance={appearance} />);
+    await screen.findByAltText("QR code to continue with the NyxID app");
+    expect(mockQrToDataURL).toHaveBeenCalledWith(
+      nativeRequest.verification_uri_complete, expect.anything(),
+    );
+    expect(mockQrToDataURL).not.toHaveBeenCalledWith(
+      nativeRequest.app_verification_uri, expect.anything(),
+    );
+    expect(mockStart).not.toHaveBeenCalled();
+  });
+
+  it.each(["default", "signin"] as const)("only the ready opted-in %s mobile QR opens a confirmation, without a direct QR href", async (appearance) => {
     pendingNativeRequest();
     const user = userEvent.setup();
-    render(<WebDeviceLogin isOpen allowAppHandoff />);
+    render(<WebDeviceLogin isOpen allowAppHandoff appearance={appearance} />);
     const qr = await screen.findByRole("button", { name: "Open NyxID app from QR code" });
     expect(qr).not.toHaveAttribute("href");
     expect(qr).not.toHaveAttribute("tabindex", "-1");
@@ -287,7 +303,7 @@ describe("WebDeviceLogin", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Open NyxID app from QR code" }));
     mockQrToDataURL.mockImplementationOnce(() => new Promise<string>((resolve) => { finishNext = resolve; }));
-    deviceState.request = { ...nativeRequest, user_code: "JKMN-PQRS", app_verification_uri: "https://api.example/login/device?user_code=JKMN-PQRS" };
+    deviceState.request = { ...nativeRequest, user_code: "JKMN-PQRS", verification_uri_complete: "https://id.example/login/device?user_code=JKMN-PQRS", app_verification_uri: "https://api.example/login/device?user_code=JKMN-PQRS" };
     rerender(<WebDeviceLogin isOpen allowAppHandoff />);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
@@ -391,7 +407,7 @@ describe("WebDeviceLogin", () => {
     expect(qr.closest("button")).toBeNull();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(mockQrToDataURL).toHaveBeenCalledWith(
-      deviceState.request.app_verification_uri ?? deviceState.request.verification_uri_complete,
+      deviceState.request.verification_uri_complete,
       expect.anything(),
     );
   });

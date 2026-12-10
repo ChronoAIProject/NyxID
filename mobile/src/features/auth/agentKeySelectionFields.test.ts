@@ -47,6 +47,13 @@ const options: AgentKeyOptions = {
 };
 function commonMocks() {
   return {
+    "./stagingQr": {
+      checkStagingQrEligibility: async () => "eligible",
+      openStagingBrowser: async (_code: string, _kind: string, guard: () => void) => { guard(); },
+      dismissStagingBrowser() {},
+    },
+    "../../lib/auth/sessionStore": { authSessionGeneration: () => 0 },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => "primary", subscribeAuthAccount: () => () => {} },
     "react/jsx-runtime": {
       jsx: (type: unknown, props: unknown) => ({ type, props }),
       jsxs: (type: unknown, props: unknown) => ({ type, props }),

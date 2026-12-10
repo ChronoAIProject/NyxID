@@ -26,6 +26,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
   process.env.EXPO_PUBLIC_NEW_API_BASE_URL = r.newApiBaseUrl;
   process.env.EXPO_PUBLIC_NEW_FRONTEND_URL = r.newFrontendUrl;
   process.env.EXPO_PUBLIC_NEW_LEGAL_BASE_URL = r.newLegalBaseUrl;
+  process.env.EXPO_PUBLIC_LOGIN_API_ORIGINS = r.loginApiOrigins.join(",");
   process.env.EXPO_PUBLIC_UNIVERSAL_LINK_HOST = r.universalLinkHost;
   process.env.EXPO_PUBLIC_APP_SCHEME = ident.scheme;
   process.env.EXPO_PUBLIC_ALLOWED_EMAILS = r.allowedEmails;

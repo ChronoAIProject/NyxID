@@ -18,9 +18,10 @@ for HTTP response shapes.
   must be drained before eight-character v2 issuance. Both readers remain.
   Normalize case, separators and I/L→1, O→0, U→V. Ambiguous retained matches in
   either collection fail closed. Reservations survive insertion failures until TTL.
-- Only `/login` → Continue with the NyxID app (including the `/login` MFA app
-  option) opts into the optional server-returned `app_verification_uri` for QR
-  payloads. It is built from origin-only HTTPS `BASE_URL` and
+- Scannable browser QR payloads use the existing `verification_uri_complete`
+  on the configured frontend origin. Only `/login` → Continue with the NyxID app
+  (including the `/login` MFA app option) opts into a separate handoff using the
+  optional server-returned `app_verification_uri`. It is built from origin-only HTTPS `BASE_URL` and
   `/login/device?user_code=…` only when Apple or Android identity is configured
   and frontend/API origins differ. Configuration does not prove OS association.
   On coarse-pointer devices, only tapping the ready, live QR button opens the
@@ -30,7 +31,7 @@ for HTTP response shapes.
   on request creation, regeneration, mount, polling or resume. The dialog binds
   the exact request object and URL; tap/confirmation recheck the original deadline.
   Close, expiry, terminal state, replacement or eligibility loss retire it.
-  Fine-pointer `/login` keeps a plain native QR for external scanning. Every
+  Fine-pointer `/login` keeps a plain frontend verification QR for external scanning. Every
   non-opted-in consumer, including `/login/device`, `/login/agent-key` request-bound
   verification and onboarding, uses `verification_uri_complete` with no web
   handoff. External scans remain OS-dependent. There is no installation detection
@@ -98,13 +99,28 @@ refresh of the same request preserves the current disclosure state.
 
 ## Production iOS approvals for staging
 
-The production iOS scanner accepts account sign-in QRs from `https://staging.nyxid.ai` and `https://staging-api.nyxid.ai` for users with the production feature flag `auth:staging-qr-login`. The user reviews the request and chooses Approve or Reject on the existing device-login screen. Staging requires an existing active personal account with the same verified email as the active production account. Both environments enforce MFA for accounts with MFA enabled. The resulting session belongs to the staging user. The flag covers camera scans of `/login/device` for account access. Restricted Agent Key issuance uses its existing environment-specific flow.
+Production and staging use independent accounts, credentials, MFA, sessions and signing keys. The production iOS app supports both `/login/device` and `/login/agent-key` staging requests through the existing staging web approval flow. No account matching by email, production authentication assertion or production-to-staging credential forwarding participates in this flow.
 
-1. Deploy the backend changes to staging with `BASE_URL=https://staging-api.nyxid.ai` and `STAGING_QR_PRODUCTION_PUBLIC_KEY_PATH` pointing to a mounted copy of the production JWT public PEM. Staging keeps its own JWT keypair. Refresh the mounted public key and restart staging when rotating the production signer.
-2. Deploy the backend to production and distribute the updated iOS app. The feature flag defaults off.
-3. In production Admin → Feature flags, enable `auth:staging-qr-login` for the intended users. To verify, initiate a staging web sign-in, scan its QR in the production app, and approve. The initiating staging browser receives the staging account. Disabling the flag blocks subsequent staging previews and decisions, including approval of an already previewed request.
+The official staging scanner requires iOS, an active verified personal production account with `auth:staging-qr-login`, and fresh active membership of ChronoAI organization `52aa284c-b5b2-49bd-9d12-79f24772dbd7`. It reads the production profile and then `/orgs`, binds that read to the production account, and fails closed on malformed responses, errors or session changes. A feature override or platform-admin role alone does not establish membership. This gate controls the app feature; staging independently authenticates and authorizes every approval.
 
-The phone sends a staging scan to the production API using its ordinary session. Production signs a 20-second assertion for a fixed staging endpoint. Each decision binds the reviewed staging request ID, the action and both account IDs. Staging validates the assertion with its pinned public key and uses its own device-login transaction and private poll for delivery. Production session credentials stay on the production side.
+QR routing binds the request to its environment:
+
+| Input | Resolution |
+| --- | --- |
+| Trusted production HTTPS QR | Production preview only; a missing or expired code never falls back to staging. |
+| `https://staging.nyxid.ai` or `https://staging-api.nyxid.ai` QR | Eligibility first, then staging public preview only, even when production has the same short code. |
+| Manual code or `nyxid://login/{device,agent-key}` | Production previews both request types first. Only definitive not-found codes (`11200`/`11207` and `11900`/`11907`, HTTP 400/404) permit eligible staging fallback. Authentication failures, throttling, server/network errors and malformed responses never select another environment. |
+| Malformed or untrusted QR | Rejected without network access. |
+
+The staging preview client uses only the two fixed public `https://staging-api.nyxid.ai/api/v1/auth/{device,agent-key}/preview` endpoints. It omits credentials, refuses redirects, sends no Authorization or analytics headers, enforces a ten-second timeout and a bounded response, and validates the response schema. Staging throttling has a separate cooldown. A staging refusal cannot refresh, invalidate or replace the production session. Resolved requests carry their environment through preview caches and navigation; external query parameters cannot create trusted staging routing flags.
+
+The app displays the staging environment, public request details and an explanation of independent sign-in. **Continue to staging** opens an iOS `ASWebAuthenticationSession` with `preferEphemeralSession: true`, no callback URL, and a reconstructed `https://staging.nyxid.ai/login/{device,agent-key}?user_code=...` URL. It never opens the raw scanned URL or forwards extra query parameters. The user signs in with their separate staging account, completes existing staging MFA and explicitly approves or rejects on that page. The app provides no native staging approval or denial action. Only the original requester can collect the resulting staging session or restricted credential using its private poll secret.
+
+After the user closes the browser sheet, the app rechecks the primary session and request identity, then reads the staging public status. Browser `cancel`, `dismiss` and `success` results never establish approval. Pending remains reviewable; approved/delivered becomes neutral completed, and denied/expired retains its terminal outcome. A browser launch or refresh error cannot claim success. Duplicate launches are locked; logout, account switch, screen exit, unmount or a newer request dismisses the sheet and discards stale results.
+
+This mobile flow requires no shared verification-key mount or cookie-domain migration. The legacy backend `/auth/device/staging` bridge is unused by the mobile app and its receiver stays disabled with `STAGING_QR_PRODUCTION_PUBLIC_KEY_PATH` unset. Keep that receiver disabled when enabling the scanner feature. Feature activation affects eligible staging scans; it does not migrate accounts, revoke existing sessions or change production QR grants.
+
+Release acceptance requires a signed candidate build, physical scans of both staging request kinds, independent staging sign-in with a different account ID and email, explicit approval and denial, original-requester collection, and production-session retention. Include a flag-enabled non-member refusal and pinned-origin code-collision cases. Record frontend/backend and mobile revisions and observed evidence in the [per-build acceptance record](../mobile/docs/LOCAL_RELEASE_RUNNER.md#ios-build-test-notes). Parser, public-preview, build and signing checks alone do not establish physical scanner or isolated-browser acceptance.
 
 ## Requester hints in `/login/device` and `/login/agent-key`
 

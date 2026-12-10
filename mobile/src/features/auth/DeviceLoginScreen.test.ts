@@ -14,12 +14,17 @@ function elements(root: Element): Element[] {
   )];
 }
 
-function setup({ inSheet = true, scanner = true, reduced = false, authenticated = true, userCode, previewRequest, decisionRequest, canGoBack = true, platform = "ios", stagingScan = false }:
+function setup({ inSheet = true, scanner = true, reduced = false, authenticated = true, userCode, previewRequest, decisionRequest, canGoBack = true, platform = "ios", stagingScan = false, browserRequest, stagingKind = "device" }:
   { inSheet?: boolean; scanner?: boolean; reduced?: boolean; authenticated?: boolean; userCode?: string; canGoBack?: boolean;
     previewRequest?: (code: string) => Promise<unknown>;
-    decisionRequest?: () => Promise<void>; platform?: "ios" | "android"; stagingScan?: boolean } = {}) {
+    decisionRequest?: () => Promise<void>; platform?: "ios" | "android"; stagingScan?: boolean; browserRequest?: () => Promise<void>; stagingKind?: "device" | "agent-key" } = {}) {
   let reducedMotion = reduced;
   let linkedCode = userCode;
+  let primaryGeneration = 0;
+  let primaryAccount: string | null = "primary";
+  const accountListeners = new Set<() => void>();
+  let browserDismissals = 0;
+  let browserLaunches = 0;
   let language: Language = "en";
   const navigationCalls: unknown[] = [];
   const previews: { code: string }[] = [];
@@ -39,6 +44,13 @@ function setup({ inSheet = true, scanner = true, reduced = false, authenticated 
     return type(props);
   };
   const harness = hookHarness<Element>({
+    "./stagingQr": {
+      checkStagingQrEligibility: async () => "eligible",
+      openStagingBrowser: async (_code: string, _kind: string, guard: () => void) => { browserLaunches++; guard(); await browserRequest?.(); guard(); },
+      dismissStagingBrowser() { browserDismissals++; },
+    },
+    "../../lib/auth/sessionStore": { authSessionGeneration: () => primaryGeneration },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => primaryAccount, subscribeAuthAccount: (listener: () => void) => { accountListeners.add(listener); return () => accountListeners.delete(listener); } },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
     "@react-navigation/routers": { StackActions },
     "../../i18n/LanguageProvider": { useAppLanguage: () => ({ t: (phrase: string) => translate(language, phrase) }) },
@@ -48,6 +60,7 @@ function setup({ inSheet = true, scanner = true, reduced = false, authenticated 
         "KeyboardAvoidingView", "ActivityIndicator",
       ].map((name) => [name, name])),
       Platform: { OS: platform },
+      AppState: { addEventListener: () => ({ remove() {} }) },
       Keyboard: {
         isVisible: () => keyboardVisible,
         dismiss: () => { keyboardDismissals++; keyboardVisible = false; },
@@ -90,18 +103,16 @@ function setup({ inSheet = true, scanner = true, reduced = false, authenticated 
         previews.push({ code });
         return previewRequest?.(code) ?? Promise.reject(new Error("No preview configured"));
       },
-      previewStagingDevice: (code: string) => {
-        previews.push({ code });
-        return previewRequest?.(code) ?? Promise.reject(new Error("No staging preview configured"));
-      },
-      decideStagingDevice: async (action: string, code: string, binding: unknown) => {
-        stagingDecisions.push({ action, code, binding });
-        decisions.push("staging-" + action);
-        await decisionRequest?.();
-      },
       approveAuthDevice: async () => { decisions.push("approve"); await decisionRequest?.(); },
       denyAuthDevice: async () => { decisions.push("deny"); },
     } },
+    "../../lib/api/stagingPublicPreviewApi": {
+      previewStagingRequest: async (code: string, kind: string) => {
+        previews.push({ code });
+        return { ...await previewRequest?.(code) as object, staging: kind };
+      },
+      stagingPreviewCooldownMs: () => 0,
+    },
     "../../theme/designTokens": { spacing: { huge: 32 } },
     "./useAuthTheme": { useAuthTheme: () => ({ colors: {} }) },
     "./AuthTextInput": { AuthTextInput: "TextInput" },
@@ -127,15 +138,16 @@ function setup({ inSheet = true, scanner = true, reduced = false, authenticated 
   const { DeviceLoginScreen } = harness.load(
     fileURLToPath(new URL("./DeviceLoginScreen.tsx", import.meta.url)),
   ) as { DeviceLoginScreen: (props: unknown) => Element };
-  harness.mount(() => DeviceLoginScreen({
-    navigation: {
+  const navigation = {
       canGoBack: () => canGoBack,
       dispatch: (action: unknown) => navigationCalls.push(action),
       navigate: (name: string) => navigationCalls.push({ navigate: name }),
       goBack: () => navigationCalls.push({ back: true }),
       setParams: () => {},
-    },
-    route: { params: { start_scanner: scanner, user_code: linkedCode, staging_scan: stagingScan } },
+  };
+  harness.mount(() => DeviceLoginScreen({
+    navigation,
+    route: { params: { start_scanner: scanner, user_code: linkedCode, staging_scan: stagingScan, staging_kind: stagingKind } },
   }));
   function find(type: string) {
     const found = elements(harness.value()).find((item) => item.type === type);
@@ -143,6 +155,9 @@ function setup({ inSheet = true, scanner = true, reduced = false, authenticated 
     return found;
   }
   return {
+    browserLaunches: () => browserLaunches,
+    browserDismissals: () => browserDismissals,
+    changeAccount: () => { primaryGeneration++; primaryAccount = "replacement"; for (const listener of accountListeners) listener(); harness.render(); },
     harness, find, previews, decisions, stagingDecisions, navigationCalls,
     keyboard: (visible: boolean) => { keyboardVisible = visible; },
     keyboardDismissals: () => keyboardDismissals,
@@ -409,26 +424,21 @@ test("manual code reads full-window safe-area values from its native Modal for b
 });
 
 
-test("staging review names the trusted environment and approves only its bound staging request", async (context) => {
+test("staging review names the environment and requires independent browser authentication", async (context) => {
   let now = Date.now();
   context.mock.method(Date, "now", () => now);
-  const binding = { request_id: "request", production_user: "production", staging_user: "staging" };
-  const env = setup({ stagingScan: true, userCode: "ABCD-EFGH", previewRequest: async () => ({
-    ...pendingPreview("Browser"), stagingBinding: binding,
-  }) });
+  const env = setup({ stagingScan: true, userCode: "ABCD-EFGH", previewRequest: async () => pendingPreview("Browser") });
+  context.after(() => env.harness.unmount());
   await env.harness.settle();
   const nodes = elements(env.harness.value());
   assert.ok(nodes.some((node) => node.props.children === "staging.nyxid.ai"));
-  assert.ok(nodes.some((node) => node.props.children === "Sign-in environment"));
-  assert.deepEqual(env.decisions, []);
-  const approve = nodes.find((node) => node.props.label === "Approve staging account session")!;
-  assert.ok(approve);
+  assert.ok(nodes.some((node) => node.props.label === "Continue to staging"));
+  assert.equal(nodes.some((node) => ["Reject", "Approve full account session", "Approve staging account session"].includes(node.props.label)), false);
   now += 750;
-  await approve.props.onPress();
+  await nodes.find((node) => node.props.label === "Continue to staging")!.props.onPress();
   await env.harness.settle();
-  assert.deepEqual(env.stagingDecisions, [{ action: "approve", code: "ABCDEFGH", binding }]);
-  assert.deepEqual(env.decisions, ["staging-approve"]);
-  env.harness.unmount();
+  assert.deepEqual(env.decisions, []);
+  assert.ok(elements(env.harness.value()).some((node) => node.props.label === "Continue to staging"), "dismissal of pending browser must preserve review");
 });
 
 test("a local request cannot claim the trusted staging environment through requester hints", async () => {
@@ -531,4 +541,50 @@ test("a replacement request starts compact and clears the previous raw-user-agen
   nodes = elements(env.harness.value());
   assert.ok(nodes.some((node) => node.props.accessibilityLabel === "Show raw user agent"));
   assert.deepEqual(env.decisions, []);
+});
+
+for (const status of ["pending", "approved", "delivered", "denied", "expired"]) {
+  test(`staging browser dismissal uses public ${status} status without claiming native approval`, async (t) => {
+    let now = Date.now(); t.mock.method(Date, "now", () => now);
+    let reads = 0;
+    const env = setup({ stagingScan: true, stagingKind: "agent-key", userCode: "ABCD-EFGH", previewRequest: async () => ({ ...pendingPreview("Staging agent"), status: reads++ === 0 ? "pending" : status }) });
+    t.after(() => env.harness.unmount()); await env.harness.settle(); now += 1000;
+    elements(env.harness.value()).find((node) => node.props.label === "Continue to staging")!.props.onPress();
+    await env.harness.settle();
+    assert.equal(env.browserLaunches(), 1); assert.equal(reads, 2);
+    const nodes = elements(env.harness.value());
+    assert.equal(nodes.some((node) => node.props.children === "Login approved"), false);
+    assert.equal(nodes.some((node) => node.props.label === "Continue to staging"), status === "pending");
+    if (status !== "pending") assert.ok(nodes.some((node) => node.props.label === "Done"));
+    assert.deepEqual(env.decisions, []);
+  });
+}
+for (const invalidate of ["account", "replacement", "unmount"] as const) {
+  test(`staging browser is dismissed on ${invalidate} and drops stale completion`, async (t) => {
+    let now = Date.now(); t.mock.method(Date, "now", () => now);
+    const browser = deferred<void>();
+    const env = setup({ stagingScan: true, userCode: "ABCD-EFGH", previewRequest: async () => pendingPreview("Staging"), browserRequest: () => browser.promise });
+    await env.harness.settle(); now += 1000;
+    const button = elements(env.harness.value()).find((node) => node.props.label === "Continue to staging")!;
+    button.props.onPress(); button.props.onPress(); await env.harness.settle();
+    assert.equal(env.browserLaunches(), 1);
+    if (invalidate === "account") env.changeAccount();
+    if (invalidate === "replacement") { now += 1000; env.setCode("JKMN-PQRS"); }
+    if (invalidate === "unmount") env.harness.unmount();
+    assert.equal(env.browserDismissals(), 1);
+    browser.resolve(); if (invalidate !== "unmount") await env.harness.settle();
+    assert.deepEqual(env.decisions, []);
+    if (invalidate !== "unmount") env.harness.unmount();
+  });
+}
+
+test("staging browser launch failure leaves a retryable review and makes no decision", async (t) => {
+  let now = Date.now(); t.mock.method(Date, "now", () => now);
+  const env = setup({ stagingScan: true, userCode: "ABCD-EFGH", previewRequest: async () => pendingPreview("Staging"), browserRequest: async () => { throw new Error("launch failed"); } });
+  t.after(() => env.harness.unmount()); await env.harness.settle(); now += 1000;
+  elements(env.harness.value()).find((node) => node.props.label === "Continue to staging")!.props.onPress();
+  await env.harness.settle();
+  const nodes = elements(env.harness.value());
+  assert.ok(nodes.some((node) => node.props.label === "Continue to staging" && !node.props.loading));
+  assert.equal(env.previews.length, 1); assert.deepEqual(env.decisions, []);
 });

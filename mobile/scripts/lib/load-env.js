@@ -10,6 +10,7 @@
  */
 const fs = require("fs");
 const path = require("path");
+const { loginApiOrigins } = require("./login-api-origins");
 
 const MOBILE_ROOT = path.join(__dirname, "..", "..");
 
@@ -222,7 +223,8 @@ function resolveProfile(appEnv, env, options = {}) {
         `${nativeLinkHostsVariable}=api+frontend; the legal base URL cannot be claimed as a native association host.`,
     );
   }
-  const associatedUrls = [apiBaseUrl, newDomains?.apiBaseUrl ?? ""];
+  const loginOrigins = loginApiOrigins(appEnv, [apiBaseUrl, newDomains?.apiBaseUrl ?? ""]);
+  const associatedUrls = [apiBaseUrl, newDomains?.apiBaseUrl ?? "", ...loginOrigins];
   if (nativeLinkHosts === "api+frontend") {
     validateFrontendAssociation(frontendUrl, `${appEnv.toUpperCase()}_FRONTEND_URL`, appEnv === "prod");
     if (newDomains)
@@ -232,6 +234,7 @@ function resolveProfile(appEnv, env, options = {}) {
 
   const resolved = {
     apiBaseUrl,
+    loginApiOrigins: loginOrigins,
     frontendUrl,
     newApiBaseUrl: newDomains?.apiBaseUrl ?? "",
     newFrontendUrl: newDomains?.frontendUrl ?? "",

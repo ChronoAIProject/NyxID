@@ -62,24 +62,9 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
   let renderParams = false;
   let device: () => Promise<ReturnType<typeof preview>> = async () => preview();
   let agent: () => Promise<ReturnType<typeof preview>> = async () => preview();
+  let staging: ((kind: string) => Promise<ReturnType<typeof preview>>) | undefined;
   let decision: () => Promise<void> = async () => {};
-  const stagingBinding = {
-    request_id: "11111111-1111-4111-8111-111111111111",
-    production_user: "22222222-2222-4222-8222-222222222222",
-    staging_user: "33333333-3333-4333-8333-333333333333",
-  };
   const api = {
-    previewStagingDevice: async (code: string, binding?: typeof stagingBinding) => {
-      calls.push(binding ? "staging-refresh" : "staging-preview");
-      if (binding) assert.deepEqual(binding, stagingBinding);
-      return { ...authDevicePreviewSchema.parse(await device()), stagingBinding };
-    },
-    decideStagingDevice: async (action: string, code: string, binding: typeof stagingBinding) => {
-      calls.push("staging-" + action);
-      assert.deepEqual(binding, stagingBinding);
-      decisionCodes.push(code);
-      return decision();
-    },
     previewAuthDevice: async () => {
       calls.push("device");
       return authDevicePreviewSchema.parse(await device());
@@ -144,7 +129,14 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
   };
   const harness = hookHarness<Element>(
     {
-      "react/jsx-runtime": {
+      "./stagingQr": {
+      checkStagingQrEligibility: async () => "eligible",
+      openStagingBrowser: async (_code: string, _kind: string, guard: () => void) => { guard(); },
+      dismissStagingBrowser() {},
+    },
+    "../../lib/auth/sessionStore": { authSessionGeneration: () => 0 },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => "primary", subscribeAuthAccount: () => () => {} },
+    "react/jsx-runtime": {
         jsx: (type: unknown, props: Element["props"]) =>
           renderManualModal && typeof type === "function"
             ? type(props)
@@ -214,6 +206,13 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
       },
       "../../lib/api/errorMessages": {
         resolveAuthDeviceErrorMessage,
+      },
+      "../../lib/api/stagingPublicPreviewApi": {
+        previewStagingRequest: async (_code: string, kind: string) => {
+          calls.push("staging-preview");
+          return { ...preview(), ...await (staging ? staging(kind) : kind === "device" ? device() : agent()), staging: kind, supports_grant_choice: false };
+        },
+        stagingPreviewCooldownMs: () => 0,
       },
       "../../lib/api/mobileApi": { mobileApi: api },
       "../../lib/api/agentKeyLoginApi": { agentKeyLoginApi: keyApi },
@@ -366,6 +365,7 @@ function setup(sharedResolver?: typeof Resolver, renderManualModal = false) {
     setAgent(fn: typeof agent) {
       agent = fn;
     },
+    setStaging(fn: NonNullable<typeof staging>) { staging = fn; },
     setDecision(fn: typeof decision) {
       decision = fn;
     },
@@ -598,6 +598,7 @@ test("handoff expires in ten seconds, consumes once, and review requires a separ
   const env = setup();
   env.resolver.handoffLoginRequest("ABCDEFGH", {
     kind: "device",
+    environment: "production",
     preview: preview(),
   });
   env.mount("device", { user_code: "ABCDEFGH" });
@@ -610,6 +611,7 @@ test("handoff expires in ten seconds, consumes once, and review requires a separ
   const expired = setup();
   expired.resolver.handoffLoginRequest("ABCDEFGH", {
     kind: "device",
+    environment: "production",
     preview: preview(),
   });
   expired.advance(10001);
@@ -1262,6 +1264,7 @@ for (const kind of ["device", "agent-key"] as const) {
         // A new linked request can become terminal while the old read awaits.
         env.resolver.handoffLoginRequest("EFGHABCD", {
           kind,
+          environment: "production",
           preview: preview("expired"),
         });
         env.params().user_code = "EFGHABCD";
@@ -1653,7 +1656,7 @@ for (const kind of ["device", "agent-key"] as const) {
       const result = deferred<void>();
       env.setDecision(() => result.promise);
       await env.press("Reject");
-      env.resolver.handoffLoginRequest("EFGHABCD", { kind, preview: preview(status) });
+      env.resolver.handoffLoginRequest("EFGHABCD", { kind, environment: "production", preview: preview(status) });
       env.params().user_code = "EFGHABCD";
       env.harness.render();
       result.resolve();
@@ -2561,17 +2564,61 @@ test("removing a delayed linked code or editing it cancels its automatic preview
   }
 });
 
-for (const [button, action] of [["Approve staging account session", "approve"], ["Reject", "deny"]]) {
-  test(`a staging device scan keeps the reviewed request bound through ${action}`, async () => {
+for (const kind of ["device", "agent-key"] as const) {
+  test(`a staging ${kind} scan uses isolated browser review with no native decision`, async (t) => {
     const env = setup();
+    t.after(() => env.harness.unmount());
     env.mount("device", { start_scanner: true });
-    const scanner = env.nodes().find((node) => node.type === "DeviceCodeScanner")!;
-    (scanner.props.onCode as (code: string, kind: string) => void)("ABCDEFGH", "staging-device");
+    const scanner = elements(env.harness.value()).find((node) => node.type === "DeviceCodeScanner")!;
+    (scanner.props.onCode as Function)("ABCDEFGH", `staging-${kind}`, "staging");
     await env.harness.settle();
     assert.deepEqual(env.calls, ["staging-preview"]);
     env.advance(750);
-    await env.press(button!);
-    assert.deepEqual(env.calls, ["staging-preview", "staging-" + action]);
-    assert.deepEqual(env.decisionCodes, ["ABCDEFGH"]);
+    await env.press("Continue to staging");
+    assert.deepEqual(env.calls, ["staging-preview", "staging-preview"]);
+    assert.deepEqual(env.decisionCodes, []);
+  });
+}
+
+test("manual staging code discards an earlier production scan pin", async (t) => {
+  const env = setup(); t.after(() => env.harness.unmount());
+  env.setDevice(async () => { throw missing("device"); });
+  env.setAgent(async () => { throw missing("agent-key"); });
+  env.setStaging(async () => preview());
+  env.mount("device", { user_code: "ABCDEFGH", production_scan: true });
+  await env.harness.settle();
+  assert.deepEqual(env.calls, ["device", "agent-key"]);
+  env.advance(750); env.field("JKMN-PQRS");
+  await env.press("Continue");
+  assert.deepEqual(env.calls, ["device", "agent-key", "device", "agent-key", "staging-preview"]);
+  assert.ok(env.nodes().some((node) => node.props.label === "Continue to staging"));
+});
+
+test("a different manually entered production code preserves cooldown after a staging scan", async (t) => {
+  const env = setup(); t.after(() => env.harness.unmount());
+  env.setDevice(async () => { throw missing("device"); });
+  env.setAgent(async () => { throw missing("agent-key"); });
+  env.mount("device", { user_code: "ABCDEFGH", staging_scan: true });
+  await env.harness.settle();
+  env.resolver.recordLoginPreviewFailure({ statusCode: 429, retryAfterMs: 5000 });
+  env.advance(750); env.field("JKMN-PQRS");
+  const before = env.calls.length;
+  await env.press("Continue");
+  assert.equal(env.calls.length, before, "manual production resolution cannot bypass its shared cooldown");
+});
+
+for (const kind of ["device", "agent-key"] as const) {
+  test(`Agent Key manual staging ${kind} handoff reuses its gated public preview`, async (t) => {
+    const source = setup(); const target = setup(source.resolver);
+    t.after(() => { source.harness.unmount(); target.harness.unmount(); });
+    source.setDevice(async () => { throw missing("device"); });
+    source.setAgent(async () => { throw missing("agent-key"); });
+    source.setStaging(async (candidate) => { if (candidate !== kind) throw missing(candidate); return preview(); });
+    source.mount("agent-key"); source.field("ABCDEFGH"); await source.press("Continue");
+    assert.ok(source.calls.some((call) => call.startsWith("navigate:DeviceLogin:")));
+    target.mount("device", { user_code: "ABCDEFGH", staging_scan: true, staging_kind: kind });
+    await target.harness.settle();
+    assert.deepEqual(target.calls, [], "receiving staging review consumes the environment-bound cache without another read");
+    assert.ok(target.nodes().some((node) => node.props.label === "Continue to staging"));
   });
 }

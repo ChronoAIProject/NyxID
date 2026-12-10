@@ -32,14 +32,14 @@ import {
   TOUCH_TARGET,
   fonts,
 } from "../../theme/designTokens";
-import { mobileApi } from "../../lib/api/mobileApi";
+import { checkStagingQrEligibility } from "./stagingQr";
 import { authSessionGeneration } from "../../lib/auth/sessionStore";
 import { extractCameraLoginRequest } from "./deviceUserCode";
 import { claimSystemStatusActivity } from "../../lib/systemStatusActivity";
 
 type DeviceCodeScannerProps = {
   onCancel: () => void;
-  onCode: (userCode: string, kind: "device" | "agent-key" | "staging-device") => void;
+  onCode: (userCode: string, kind: "device" | "agent-key" | "staging-device" | "staging-agent-key", environment?: "production" | "staging" | "unpinned") => void;
   onManualEntry: () => void;
   paused?: boolean;
   showHeader?: boolean;
@@ -114,34 +114,34 @@ export function DeviceCodeScanner({
     scanHandled.current = true;
 
     const request = extractCameraLoginRequest(result.data);
-    if (request?.kind === "staging-device" && Platform.OS === "ios") {
+    if (request?.environment === "staging" && Platform.OS === "ios") {
       const scan = scanGeneration.current;
       const session = authSessionGeneration();
-      const profile = await mobileApi.getAccountProfile().catch(() => null);
+      const eligibility = await checkStagingQrEligibility();
       if (scan !== scanGeneration.current || session !== authSessionGeneration()) return;
-      if (!profile) {
+      if (eligibility === "unavailable") {
         setScanError(
           () => (translateApp("Could not check your staging sign-in access. Try scanning again.")),
         );
         return;
       }
-      if (!profile.capabilities?.enabled_features?.includes("auth:staging-qr-login")) {
+      if (eligibility !== "eligible") {
         setScanError(
-          () => (translateApp("Staging sign-in is not enabled for this account. Ask your administrator for access.")),
+          () => (translateApp("Staging sign-in is available only to enabled ChronoAI organization members.")),
         );
         return;
       }
-      onCode(request.userCode, request.kind);
+      onCode(request.userCode, request.kind, request.environment);
       return;
     }
-    if (!request || request.kind === "staging-device") {
+    if (!request || request.environment === "staging") {
       setScanError(
         () => (translateApp("This QR code cannot be used to sign in to NyxID. Scan the sign-in QR code shown on the NyxID website or in your terminal.")),
       );
       return;
     }
 
-    onCode(request.userCode, request.kind);
+    onCode(request.userCode, request.kind, request.environment);
   };
 
   const retryScan = () => {

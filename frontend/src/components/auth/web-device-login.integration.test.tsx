@@ -45,6 +45,7 @@ const request = {
 };
 const nextRequest = {
   ...request, device_code: "nyx_adc_next", user_code: "JKMN-PQRS",
+  verification_uri_complete: "https://id.example/login/device?user_code=JKMN-PQRS",
   app_verification_uri: "https://api.example/login/device?user_code=JKMN-PQRS",
 };
 const identity = {
@@ -121,7 +122,7 @@ it.each(["normal", "MFA", "cookie MFA"])("only the /login %s QR opts into confir
   const { router } = await renderRoute(path);
   expect(post).not.toHaveBeenCalled();
   await openQrPanel();
-  expect(qrImage).toHaveBeenCalledWith(request.app_verification_uri, expect.anything());
+  expect(qrImage).toHaveBeenCalledWith(request.verification_uri_complete, expect.anything());
   expect(screen.queryByRole("link", { name: "Open NyxID app" })).not.toBeInTheDocument();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   await resumeAndPoll();
@@ -182,7 +183,7 @@ it.each([
   await openQrPanel();
   const qr = screen.getByAltText("QR code to continue with the NyxID app");
   expect(qr.closest("button")).toBeNull();
-  expect(qrImage).toHaveBeenCalledWith(scenario.coarse ? request.verification_uri_complete : request.app_verification_uri, expect.anything());
+  expect(qrImage).toHaveBeenCalledWith(request.verification_uri_complete, expect.anything());
   fireEvent.click(qr);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(window.open).not.toHaveBeenCalled();

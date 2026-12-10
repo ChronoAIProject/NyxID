@@ -1,3 +1,5 @@
+import { checkStagingQrEligibility } from "./stagingQr";
+import { authSessionGeneration } from "../../lib/auth/sessionStore";
 import { classifyLoginError, LoginRequestError } from "./loginRequestErrors";
 export {
   classifyLoginError,
@@ -14,9 +16,11 @@ import type { AuthDevicePreview } from "../../lib/api/authDeviceSchema";
 import type { AgentKeyPreview } from "../../lib/api/agentKeyLoginSchema";
 import { normalizeAuthDeviceUserCode } from "./deviceUserCode";
 
-export type LoginRequest =
+export type LoginEnvironment = "production" | "staging";
+export type LoginRequest = (
   | { kind: "device"; preview: AuthDevicePreview }
-  | { kind: "agent-key"; preview: AgentKeyPreview };
+  | { kind: "agent-key"; preview: AgentKeyPreview }
+) & { environment: LoginEnvironment };
 export type LoginTerminal =
   | "approved"
   | "denied"
@@ -86,32 +90,53 @@ export async function previewLoginRequest(
     throw error;
   }
 }
+function definitiveMissing(error: unknown, kind: LoginRequest["kind"]) {
+  const failure = error as { errorCode?: number; statusCode?: number } | null;
+  return (failure?.statusCode === undefined || failure.statusCode === 400 || failure.statusCode === 404)
+    && (kind === "device" ? [11200, 11207] : [11900, 11907]).includes(failure?.errorCode ?? 0);
+}
+
 export async function resolveLoginRequest(
   code: string,
   order: LoginRequest["kind"],
-  previews: Previewers = {
-    device: mobileApi.previewAuthDevice,
-    "agent-key": agentKeyLoginApi.preview,
-  },
+  previews: Previewers = { device: mobileApi.previewAuthDevice, "agent-key": agentKeyLoginApi.preview },
+  environment: "production" | "staging" | "unpinned" = "unpinned",
 ): Promise<LoginRequest> {
   const normalized = normalizeAuthDeviceUserCode(code);
   if (!normalized) throw new LoginRequestError("malformed");
-  if (previewCooldownMs())
-    throw new LoginRequestError("rate_limited", previewCooldownMs());
+  if (environment !== "staging" && previewCooldownMs()) throw new LoginRequestError("rate_limited", previewCooldownMs());
+  const session = authSessionGeneration();
+  const guard = () => { if (session !== authSessionGeneration()) throw new LoginRequestError("rejected"); };
   const kinds = [order, order === "device" ? "agent-key" : "device"] as const;
+  if (environment !== "staging") {
+    for (const kind of kinds) {
+      try {
+        const preview = await previews[kind](normalized);
+        guard();
+        return { kind, preview, environment: "production" } as LoginRequest;
+      } catch (error) {
+        guard();
+        if (classifyLoginError(error) === "rate_limited") {
+          recordLoginPreviewFailure(error);
+          throw new LoginRequestError("rate_limited", previewCooldownMs());
+        }
+        if (!definitiveMissing(error, kind)) throw new LoginRequestError(classifyLoginError(error));
+      }
+    }
+    if (environment === "production") throw new LoginRequestError("not_found");
+  }
+  const eligibility = await checkStagingQrEligibility();
+  guard();
+  if (eligibility !== "eligible") throw new LoginRequestError(environment === "staging" ? "rejected" : "not_found");
+  const { previewStagingRequest } = await import("../../lib/api/stagingPublicPreviewApi");
   for (const kind of kinds) {
     try {
-      if (kind === "device")
-        return { kind, preview: await previews.device(normalized) };
-      return { kind, preview: await previews["agent-key"](normalized) };
+      const preview = await previewStagingRequest(normalized, kind);
+      guard();
+      return { kind, preview, environment: "staging" } as LoginRequest;
     } catch (error) {
-      if (classifyLoginError(error) === "rate_limited") {
-        recordLoginPreviewFailure(error);
-        throw new LoginRequestError("rate_limited", previewCooldownMs());
-      }
-      const code = (error as { errorCode?: number } | null)?.errorCode;
-      if (code !== (kind === "device" ? 11207 : 11907))
-        throw new LoginRequestError(classifyLoginError(error));
+      guard();
+      if (!definitiveMissing(error, kind)) throw error;
     }
   }
   throw new LoginRequestError("not_found");
@@ -141,12 +166,13 @@ export function handoffLoginRequest(code: string, result: LoginRequest) {
   handoffTimeout = setTimeout(release, 10_000);
   return release;
 }
-export function takeLoginRequest(code: string, kind: LoginRequest["kind"]) {
+export function takeLoginRequest(code: string, kind: LoginRequest["kind"], environment: LoginEnvironment = "production") {
   const value = handoff;
   if (
     !value ||
     value.code !== normalizeAuthDeviceUserCode(code) ||
-    value.result.kind !== kind
+    value.result.kind !== kind ||
+    value.result.environment !== environment
   )
     return null;
   clearHandoff();

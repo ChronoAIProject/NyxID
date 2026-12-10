@@ -3,8 +3,6 @@ import { ApiError } from "./ApiError";
 import { buildApiUrl } from "./baseUrl";
 import {
   approveAuthDeviceRequest,
-  previewStagingDevice,
-  decideStagingDevice,
   denyAuthDeviceRequest,
   previewAuthDeviceRequest,
 } from "./authDeviceApi";
@@ -69,9 +67,9 @@ type RegisterWithPasswordResponse = {
 };
 
 export const mobileApi = {
+  getOrganizations: (expectedAccountId: string) =>
+    requestJson<unknown>("/orgs", { expectedAccountId }),
   previewAuthDevice: previewAuthDeviceRequest,
-  previewStagingDevice,
-  decideStagingDevice,
   approveAuthDevice: approveAuthDeviceRequest,
   denyAuthDevice: denyAuthDeviceRequest,
   async verifyMfa(body: { code: string; mfa_token: string }): Promise<LoginWithPasswordResponse> {

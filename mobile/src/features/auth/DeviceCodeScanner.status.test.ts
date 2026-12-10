@@ -25,8 +25,9 @@ function setup(granted: boolean, enabledFeatures: string[] = [], options: {
       profileReads++;
       return options.getAccountProfile
         ? options.getAccountProfile()
-        : { capabilities: { enabled_features: enabledFeatures } };
-    } } },
+        : { id: "person", user_type: "person", is_active: true, email_verified: true, capabilities: { enabled_features: enabledFeatures } };
+    }, getOrganizations: async () => ({ orgs: [{ id: "52aa284c-b5b2-49bd-9d12-79f24772dbd7" }] }) } },
+    "../../lib/api/baseUrl": { getApiBaseUrl: () => "https://api.nyxid.ai/api/v1" },
     "../../lib/auth/sessionStore": { authSessionGeneration: () => sessionGeneration },
     "react/jsx-runtime": { jsx, jsxs: jsx },
     "react-native": {
@@ -46,6 +47,7 @@ function setup(granted: boolean, enabledFeatures: string[] = [], options: {
     "../../theme/ThemeContext": { useTheme: () => ({ colors: {}, mode: "light" }) },
     "../../lib/systemStatusActivity": activity,
   });
+  h.mock("./stagingQr", h.load(fileURLToPath(new URL("./stagingQr.ts", import.meta.url))));
   const module = h.load(fileURLToPath(new URL("./DeviceCodeScanner.tsx", import.meta.url))) as typeof import("./DeviceCodeScanner");
   h.mount(() => module.DeviceCodeScanner({ onCancel() {}, onCode(code, kind) { routed.push(kind + "/" + code); }, onManualEntry() {} }));
   return {
@@ -111,7 +113,7 @@ test("a valid staging QR without account access explains the restriction", async
   await screen.h.settle();
   assert.deepEqual(screen.routed, []);
   assert.equal(screen.profileReads(), 1);
-  assert.equal(screen.error(), "Staging sign-in is not enabled for this account. Ask your administrator for access.");
+  assert.equal(screen.error(), "Staging sign-in is available only to enabled ChronoAI organization members.");
 });
 
 test("a failed staging account check offers retry instead of claiming the QR is invalid", async (t) => {

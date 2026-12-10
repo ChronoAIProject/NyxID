@@ -172,6 +172,7 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
   const currentCode = useRef(code);
   currentCode.current = code;
   const generation = useRef(0);
+  const scannedEnvironment = useRef<"production" | "unpinned">("unpinned");
   const previousMode = useRef({ flow, mint });
   const deferredRoute = useRef(false);
   const [routeRevision, setRouteRevision] = useState(0);
@@ -186,6 +187,7 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
       if (route.params?.user_code !== undefined) deferredRoute.current = true;
       return;
     }
+    scannedEnvironment.current = route.params?.production_scan === true ? "production" : "unpinned";
     const modeChanged =
       previousMode.current.flow !== flow || previousMode.current.mint !== mint;
     previousMode.current = { flow, mint };
@@ -206,13 +208,13 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
     setWriting(false);
     setDecisionUncertain(null);
     if (!mint && route.params?.user_code) {
-      const handoff = takeLoginRequest(route.params.user_code, flow);
+      const handoff = takeLoginRequest(route.params.user_code, flow, "production");
       if (handoff) {
         lastAction.current = handoff.at;
         acceptPreview(handoff.code, handoff.result.preview);
       }
     }
-  }, [route.params?.user_code, flow, mint, routeRevision]);
+  }, [route.params?.user_code, route.params?.production_scan, flow, mint, routeRevision]);
   useEffect(() => {
     // Commit the decision or verification prompt before applying the newest link.
     if (
@@ -373,13 +375,17 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
       flow === "device"
         ? {
             kind: "device" as const,
+            environment: "production" as const,
             preview: await previewLoginRequest(normalized, flow, "agent-key"),
           }
-        : await resolveLoginRequest(normalized, "agent-key");
+        : await resolveLoginRequest(normalized, "agent-key", undefined, scannedEnvironment.current);
     if (current !== generation.current) return;
-    if (flow !== "device" && result.kind === "device") {
+    if (result.environment === "staging") {
       if (handoffLoginRequest(normalized, result))
-        navigation.navigate("DeviceLogin", { user_code: normalized });
+        navigation.navigate("DeviceLogin", { user_code: normalized, staging_scan: true, staging_kind: result.kind });
+    } else if (flow !== "device" && result.kind === "device") {
+      if (handoffLoginRequest(normalized, result))
+        navigation.navigate("DeviceLogin", { user_code: normalized, production_scan: true });
     } else acceptPreview(normalized, result.preview);
   }
   function acceptPreview(code: string, result: AuthDevicePreview) {
@@ -556,13 +562,15 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
         showHeader={!inWorkspaceSheet}
         onCancel={() => setScanning(false)}
         onManualEntry={() => setScanning(false)}
-        onCode={(value, kind) => {
+        onCode={(value, kind, environment) => {
           setScanning(false);
-          if (kind === "staging-device")
-            navigation.navigate("DeviceLogin", { user_code: value, staging_scan: true });
+          if (kind === "staging-device" || kind === "staging-agent-key")
+            navigation.navigate("DeviceLogin", { user_code: value, staging_scan: true,
+              staging_kind: kind === "staging-agent-key" ? "agent-key" : "device" });
           else if (kind === "device")
-            navigation.navigate("DeviceLogin", { user_code: value });
+            navigation.navigate("DeviceLogin", { user_code: value, production_scan: environment === "production" ? true : undefined });
           else {
+            scannedEnvironment.current = environment === "production" ? "production" : "unpinned";
             setCode(formatAuthDeviceUserCode(value));
             setStep("code");
           }
@@ -680,9 +688,10 @@ export function AgentKeyLoginScreen({ navigation, route }: Props) {
                     maxLength={11}
                     returnKeyType="done"
                     onSubmitEditing={() => void act(loadPreview)}
-                    onChangeText={(value) =>
-                      setCode(formatAuthDeviceUserCode(value))
-                    }
+                    onChangeText={(value) => {
+                      scannedEnvironment.current = "unpinned";
+                      setCode(formatAuthDeviceUserCode(value));
+                    }}
                     style={styles.codeInput}
                   />
                   <AuthSubmitButton

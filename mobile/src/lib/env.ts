@@ -22,7 +22,10 @@ export {
   getLegalBaseUrl,
 } from "./domains";
 export const NYXID_TRUSTED_API_BASE_URLS: readonly string[] =
-  CONFIGURED_DOMAIN_SETS.map((set) => set.apiBaseUrl);
+  [
+    ...CONFIGURED_DOMAIN_SETS.map((set) => set.apiBaseUrl),
+    ...(process.env.EXPO_PUBLIC_LOGIN_API_ORIGINS ?? "").split(",").filter(Boolean),
+  ];
 export const NYXID_TRUSTED_FRONTEND_URLS: readonly string[] =
   CONFIGURED_DOMAIN_SETS.map((set) => set.frontendUrl);
 /**

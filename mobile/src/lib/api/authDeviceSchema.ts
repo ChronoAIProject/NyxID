@@ -96,14 +96,9 @@ export const authDevicePreviewSchema = z.object({
   status: z.enum(["pending", "approved", "denied", "expired", "delivered"]),
 });
 
-export const stagingQrBindingSchema = z.object({
-  request_id: z.uuid(),
-  production_user: z.uuid(),
-  staging_user: z.uuid(),
-});
-export type StagingQrBinding = z.infer<typeof stagingQrBindingSchema>;
 export type AuthDevicePreview = z.infer<typeof authDevicePreviewSchema> & {
-  stagingBinding?: StagingQrBinding;
+  /** Assigned only by the fixed staging public client, never by requester metadata. */
+  staging?: "device" | "agent-key";
 };
 
 export function parseAuthDevicePreview(value: unknown): AuthDevicePreview {
