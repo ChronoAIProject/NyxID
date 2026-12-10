@@ -130,6 +130,10 @@
 /* the stamp, a little rotated, like ink on paper; the two jobs that must ask first get a dashed ink stamp */
 .website-a.nyx-public .st-handoff-stamp{position:absolute;right:18px;bottom:calc(16px + var(--z));padding:6px 10px;border:2px solid var(--site-violet);border-radius:8px;font-family:var(--site-mono);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--site-violet);transform:rotate(-7deg)}
 .website-a.nyx-public .st-handoff-stamp.is-waiting{border-style:dashed;border-color:var(--site-ink);color:var(--site-ink)}
+/* a ticket narrower than 400px cannot hold its longest label and stamp side by side, so there the stamp gets a line of its own
+   under the label. It is decided by the ticket's own width, and for every ticket alike, so the stack keeps one height as it cycles. */
+.website-a.nyx-public .st-handoff-wrap{container-type:inline-size}
+@container (max-width:399px){.website-a.nyx-public .st-handoff-ticket{min-height:330px;padding-bottom:calc(56px + var(--z))}}
 .website-a.nyx-public .st-handoff-count{margin:0;font-family:var(--site-mono);font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--site-faint)}
 .website-a.nyx-public .st-handoff-count span{color:var(--site-ink)}
 .website-a.nyx-public[data-theme="dark"] .st-handoff img[src$="/x.svg"]{filter:invert(1) hue-rotate(180deg)}
