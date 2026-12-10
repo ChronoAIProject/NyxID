@@ -203,7 +203,17 @@ of `notification_delivery` (`state`, fixed `reason`/actionable `message`, attemp
 count, optional HTTP status and retry time). A completed task with failed or
 unknown delivery has overall run outcome `failed`. Final delivery failures also
 commit one durable event beside the saved report, with an Automations link and
-recovery instructions. The list highlights the last run's delivery problem.
+recovery instructions. The automation list's primary last-run summary and history
+heading show task execution and mobile push separately, such as **Task completed ·
+Push disabled**. Provider acceptance is labelled **Push accepted**, not a device
+delivery receipt. Rows without execution metadata retain their overall outcome.
+Fixed delivery reasons and recovery messages are localized in the web UI.
+
+Selecting Mobile push in the editor checks the owner's push switch and registered
+devices and shows an actionable warning with a Notification settings link when
+setup is incomplete. Loading or failed readiness reads are visible. This check is
+advisory: saving preserves the selected destination and never enables push or
+registers a device. Delivery still rechecks live configuration before sending.
 Availability failures distinguish missing setup, disabled push, no devices and
 missing server provider configuration. Invalid device tokens and provider
 rejections have separate remedies. No provider prose, report content, device
