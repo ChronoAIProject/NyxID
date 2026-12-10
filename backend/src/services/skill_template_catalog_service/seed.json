@@ -893,5 +893,81 @@
         }
       }
     }
+  },
+  {
+    "slug": "ai-finance-lead",
+    "source": {
+      "kind": "skill",
+      "skill_id": "aaf5c451-7fc8-4abb-9a9c-1bd93151d65b",
+      "name": "metacortex-employee-finance-lead",
+      "version": "0.3",
+      "sha256": "b2b9fd9e0e206e6443a456c4a29dd3c7e8c677995ba3d733ba02de9893f7f8c5"
+    },
+    "unbound_reason": null,
+    "curated": {
+      "category": "operations",
+      "rank": 14,
+      "featured": false,
+      "locales": {
+        "en": {
+          "title": "Hire an AI finance lead",
+          "summary": "Keep your books up to date, track payments, and get daily to-dos. It drafts payments; you make them.",
+          "inputs": [
+            {
+              "label": "Business details",
+              "help": "Share your business name and city."
+            },
+            {
+              "label": "Google account and receipts",
+              "help": "Connect the Google account for your ledger and share receipts or invoices."
+            },
+            {
+              "label": "Daily to-do preferences",
+              "help": "Choose when and where to receive daily to-dos, or choose no reminders."
+            }
+          ],
+          "output": "An up-to-date ledger, payment drafts, due-date reminders, and daily to-dos. You make all payments.",
+          "override_reason": "Use concise customer-facing setup guidance and state clearly that payments remain drafts for the owner to make."
+        },
+        "zh-CN": {
+          "title": "请一位 AI 财务主管",
+          "summary": "帮你记账、盯付款和整理每日待办。付款只出草稿，核对和付款由你完成。",
+          "inputs": [
+            {
+              "label": "店铺资料",
+              "help": "请提供店名和所在城市。"
+            },
+            {
+              "label": "Google 账号与单据",
+              "help": "请连接用于账本的 Google 账号，并提供收据或发票。"
+            },
+            {
+              "label": "每日待办偏好",
+              "help": "请选择接收每日待办的时间和位置，也可以选择不接收提醒。"
+            }
+          ],
+          "output": "及时更新的账本、付款草稿、到期提醒和每日待办；所有付款均由你完成。"
+        },
+        "zh-TW": {
+          "title": "請一位 AI 財務主管",
+          "summary": "幫你記帳、追蹤付款和整理每日待辦。付款只出草稿，核對和付款由你完成。",
+          "inputs": [
+            {
+              "label": "店鋪資料",
+              "help": "請提供店名和所在城市。"
+            },
+            {
+              "label": "Google 帳號與單據",
+              "help": "請連接用於帳本的 Google 帳號，並提供收據或發票。"
+            },
+            {
+              "label": "每日待辦偏好",
+              "help": "請選擇接收每日待辦的時間和位置，也可以選擇不接收提醒。"
+            }
+          ],
+          "output": "即時更新的帳本、付款草稿、到期提醒和每日待辦；所有付款均由你完成。"
+        }
+      }
+    }
   }
 ]

@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn seed_has_real_bindings_and_unreviewed_drafts() {
         let entries = entries();
-        assert_eq!(entries.len(), 14);
+        assert_eq!(entries.len(), 15);
         for (index, entry) in entries.iter().enumerate() {
             assert!(entry.status == PublicationStatus::Draft);
             assert!(entry.projection.is_none() && entry.review.is_none() && entry.staged.is_none());
@@ -183,7 +183,7 @@ mod tests {
         let before = rows.find(doc! {}).sort(doc! {"slug":1}).await.unwrap();
         use futures::TryStreamExt;
         let before: Vec<bson::Document> = before.try_collect().await.unwrap();
-        assert_eq!(before.len(), 14);
+        assert_eq!(before.len(), 15);
         assert_eq!(
             before
                 .iter()
@@ -233,7 +233,7 @@ mod tests {
                 .count_documents(doc! {})
                 .await
                 .unwrap(),
-            14
+            15
         );
         assert_eq!(
             db.collection::<bson::Document>(MIGRATIONS_COLLECTION_NAME)

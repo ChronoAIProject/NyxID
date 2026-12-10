@@ -477,12 +477,12 @@ for deployment requirements.
 
 ## Rollout
 
-Catalog startup seeding inserts the fourteen stable slugs only when absent and
+Catalog startup seeding inserts the fifteen stable slugs only when absent and
 writes `assistant_migrations/skill-template-catalog-v2` after all rows exist.
 The insert-only migration also runs for deployments with the v1 marker,
-preserving existing curator edits while adding the seven employee/team slots.
+preserving existing curator edits while adding the eight employee/team slots.
 Every seed is draft/never/unreviewed with no projection. Slots 1–4 have their
-real current single-skill pins, as do the seven employee/team slots 8–14;
+real current single-skill pins, as do the eight employee/team slots 8–15;
 slots 5–7 have no source and the reason
 `unsuitable_legacy_source`. Stub pins are not stored. The seed preserves titles,
 category/rank/featured placement and existing reviewed-needed locale text; the
@@ -491,6 +491,8 @@ converges without overwriting curator data. No external Ornn read blocks boot. E
 Simplified Chinese and Traditional Chinese, three setup inputs and an outcome.
 Both content team summaries explain internal rehearsal with placeholder images
 and that publishing with final images waits for the platform image service.
+The finance lead summaries cover bookkeeping, payment follow-up and daily
+to-dos; payments remain drafts for the owner to review and make.
 
 Deploy and drain old API/workers until
 `assistant:skill-template-catalog-v1` is serving-ready before curator writes.
