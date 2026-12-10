@@ -120,7 +120,8 @@ export function startNyxHome(page) {
     const slot = (id) => $(`[data-slot="${id}"]`, section);
     const hole = (id) => $('.slot-hole', slot(id));
     const CHECK = 'M12 20.5l5.5 5.5L28.5 14', WAIT = 'M20 11v11M20 28v.5';
-    const S = { auto: 0, manual: new Set(), decision: null, motion: false };
+    /* fly: slips travel from the pile to their row. Off on a phone, where the pile is not shown and a slip drops straight into its row. */
+    const S = { auto: 0, manual: new Set(), decision: null, motion: false, fly: true };
     const isSorted = (o) => o.classList.contains('is-sorted');
 
     function stamp(o) {
@@ -133,13 +134,14 @@ export function startNyxHome(page) {
       if (tray) { tray.classList.add('is-thunk'); setTimeout(() => tray.classList.remove('is-thunk'), 160); }
     }
     function fly(o, parent, sorted, done) {
-      const flip = S.motion && has && P.Flip;
+      const flip = S.motion && S.fly && has && P.Flip;
       const state = flip ? P.Flip.getState(o) : null;
       if (has) G.killTweensOf(o);
       parent.appendChild(o);
       o.classList.toggle('is-sorted', sorted);
       if (has) G.set(o, { clearProps: 'transform' });
       if (flip) P.Flip.from(state, { duration: 0.72, ease: 'power3.inOut', scale: true, absolute: true, zIndex: 40, onComplete: done });
+      else if (S.motion && has && sorted) G.fromTo(o, { opacity: 0, y: -10, scale: 0.94 }, { opacity: 1, y: 0, scale: 1, duration: 0.28, ease: 'power3.out', clearProps: 'transform,opacity', onComplete: done });
       else if (done) done();
     }
     function drag(o, on) {
@@ -276,7 +278,22 @@ export function startNyxHome(page) {
         if (hooks.onMotion) hooks.onMotion(api);
         return () => { objs.forEach((o) => drag(o, false)); staticAll(); };
       });
-      mm.add('(max-width: 959px), (prefers-reduced-motion: reduce)', () => staticAll());
+      /* a phone has no pin and no pile: the trays start empty and the seven slips drop into their rows one after
+         another, once, when the trays scroll into view. The counters tick up with them. */
+      mm.add('(max-width: 959px) and (prefers-reduced-motion: no-preference)', () => {
+        S.motion = false; S.auto = 0; S.manual.clear(); apply();
+        S.motion = true; S.fly = false;
+        let timer = 0;
+        const next = () => { S.auto += 1; apply(); if (S.auto < ORDER.length) timer = setTimeout(next, 240); };
+        const io = new IntersectionObserver(([en]) => {
+          if (!en.isIntersecting) return;
+          io.disconnect();
+          timer = setTimeout(next, 200);
+        }, { threshold: 0.25 });
+        io.observe(trays[0]);
+        return () => { io.disconnect(); clearTimeout(timer); S.fly = true; staticAll(); };
+      });
+      mm.add('(prefers-reduced-motion: reduce)', () => staticAll());
     } else {
       staticAll();
     }
@@ -617,7 +634,8 @@ void main(){
       if (!en.isIntersecting) return;
       io.disconnect();
       const o = { p: 0 };
-      tw = gsap.to(o, { p: 1, duration: 3.6, delay: 0.6, ease: 'power1.inOut', onUpdate: () => { apT = o.p; } });
+      /* a short wait and a fast start: the first request is on its way within a blink of the page appearing */
+      tw = gsap.to(o, { p: 1, duration: 3.6, delay: 0.2, ease: 'power1.out', onUpdate: () => { apT = o.p; } });
     }, { threshold: 0.5 });
     io.observe(nstage);
     return () => { io.disconnect(); if (tw) tw.kill(); };
@@ -714,7 +732,9 @@ void main(){
   const nav = $('[data-nav]');
   /* ask what is actually painted under the nav: an ink section can sit hidden under the next section's rounded top */
   const tone = () => { const hit = document.elementsFromPoint(innerWidth / 2, 40).find((n) => !n.closest('.nav')); nav.classList.toggle('is-dark', !!(hit && hit.closest('.on-ink'))); };
-  addEventListener('scroll', tone, { passive: true }); tone();
+  /* once per frame at most: the check makes the browser work out layout, and scroll events can fire several times a frame */
+  let toneTick = false;
+  addEventListener('scroll', () => { if (!toneTick) { toneTick = true; requestAnimationFrame(() => { toneTick = false; tone(); }); } }, { passive: true }); tone();
 
   /* ---------- 5. apps hub: lines from every chat to NyxID and out to every app ---------- */
   const hub = $('[data-hub]');
@@ -777,11 +797,12 @@ void main(){
   });
 
   /* ---------- 6. your agent: one request, followed card by card ----------
-     0 the agent sends its own key, 1 it travels, 2 NyxID checks and swaps the key, 3 it travels on, 4 Stripe acts. Then again. */
+     0 the agent sends its own key, 1 it travels, 2 NyxID checks and swaps the key, 3 it travels on, 4 Stripe acts.
+     It plays once each time the cards scroll into view and then stays on the result, so the last card can be read. */
   const flow = $('[data-flow]');
   if (flow) {
     const cards = $$('[data-flow-at]', flow);
-    const HOLD = [800, 450, 1400, 450, 1900];
+    const HOLD = [800, 450, 1400, 450];
     let step = 4, flowT = 0;
     const showStep = (n) => {
       step = n;
@@ -789,7 +810,7 @@ void main(){
       for (let i = 1; i <= 4; i++) flow.classList.toggle(`s${i}`, n >= i);
       cards.forEach((c) => c.classList.toggle('is-on', +c.dataset.flowAt === n));
     };
-    const nextStep = () => { showStep((step + 1) % 5); flowT = setTimeout(nextStep, HOLD[step]); };
+    const nextStep = () => { showStep(step + 1); if (step < 4) flowT = setTimeout(nextStep, HOLD[step]); };
     showStep(4);
     if (!reduce && 'IntersectionObserver' in window) {
       new IntersectionObserver(([en]) => {

@@ -361,6 +361,26 @@ pub fn log_rci_for_user(
     );
 }
 
+pub(crate) fn rci_intent_for_actor(
+    actor: &audit_service::AuditActor,
+    subject: &RciAuditSubject,
+    kind: RciAuditEventKind,
+    event_at: DateTime<Utc>,
+) -> crate::errors::AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    use audit_service::required::{self, TextField};
+    let mut bounded = subject.clone();
+    bounded.node_id = required::text(TextField::Identifier, &bounded.node_id);
+    bounded.pending_credential_id =
+        required::text(TextField::Identifier, &bounded.pending_credential_id);
+    bounded.service_slug = required::text(TextField::Identifier, &bounded.service_slug);
+    bounded.owner_user_id = required::text(TextField::Identifier, &bounded.owner_user_id);
+    required::intent_preserving_actor(
+        actor,
+        kind.event_type(),
+        Some(rci_event_data(&bounded, kind, event_at)),
+    )
+}
+
 pub fn log_rci_for_node(
     db: mongodb::Database,
     owner_user_id: &str,

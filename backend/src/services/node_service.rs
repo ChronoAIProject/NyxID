@@ -23,10 +23,16 @@ use crate::models::node_service_binding::{
     COLLECTION_NAME as NODE_SERVICE_BINDINGS, NodeServiceBinding,
 };
 use crate::models::org_membership::OrgRole;
+use crate::models::security_effect_intent::SecurityEffectIntent;
 use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
 use crate::redaction::RedactedLen;
+use crate::services::audit_service::{
+    AuditActor,
+    required::{self, TextField},
+};
 use crate::services::org_service::{self, OwnerAccess};
+use crate::services::security_effect_service;
 
 const SIGNING_SECRET_CONTEXT_VERSION: u32 = 3;
 const SIGNING_SECRET_FIELD: &[&str] = &["signing_secret_encrypted"];
@@ -281,6 +287,76 @@ pub(crate) async fn guard_retired_hosted_node_mutation(
     Ok(())
 }
 
+const NODE_SERVICE_BINDINGS_UNIQUE_INDEX: &str = "node_id_1_service_id_1";
+
+pub enum RegistrationTokenAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+}
+
+pub enum RotateNodeTokenAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+}
+
+pub enum DeleteNodeAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+    Admin { actor: AuditActor },
+}
+
+pub enum TransferNodeAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+}
+
+pub(crate) fn owner_attributed_metadata(
+    actor_user_id: &str,
+    owner_user_id: &str,
+    mut event_data: serde_json::Value,
+) -> serde_json::Value {
+    if actor_user_id != owner_user_id
+        && let serde_json::Value::Object(ref mut object) = event_data
+    {
+        object.insert(
+            "owner_user_id".to_string(),
+            serde_json::Value::String(required::text(TextField::Identifier, owner_user_id)),
+        );
+    }
+    event_data
+}
+
+pub(crate) fn transfer_audit_event_data(
+    actor_user_id: &str,
+    result: &TransferNodeResult,
+) -> serde_json::Value {
+    owner_attributed_metadata(
+        actor_user_id,
+        &result.new_owner_user_id,
+        serde_json::json!({
+            "actor_user_id": required::text(TextField::Identifier, actor_user_id),
+            "node_id": required::text(TextField::Identifier, &result.node_id),
+            "previous_owner_user_id": required::text(TextField::Identifier, &result.previous_owner_user_id),
+            "new_owner_user_id": required::text(TextField::Identifier, &result.new_owner_user_id),
+            "deactivated_bindings_count": result.deactivated_bindings_count,
+            "cleared_user_service_count": result.cleared_user_service_count,
+            "deactivated_pending_credentials_count": result.deactivated_pending_credentials_count,
+        }),
+    )
+}
+
+pub(crate) fn is_duplicate_key_on_index(err: &mongodb::error::Error, index_name: &str) -> bool {
+    match err.kind.as_ref() {
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(we)) => {
+            we.code == 11000 && we.message.contains(index_name)
+        }
+        mongodb::error::ErrorKind::Command(cmd) => {
+            cmd.code == 11000 && cmd.message.contains(index_name)
+        }
+        _ => false,
+    }
+}
+
 /// Test convenience for direct personal registration. Production always supplies
 /// the authenticated issuer independently from the chosen resource owner.
 #[cfg(test)]
@@ -295,6 +371,7 @@ pub async fn create_registration_token(
         .await
 }
 
+#[cfg(test)]
 pub async fn create_registration_token_for_actor(
     db: &mongodb::Database,
     issuer_user_id: &str,
@@ -303,7 +380,7 @@ pub async fn create_registration_token_for_actor(
     max_nodes_per_user: u32,
     ttl_secs: i64,
 ) -> AppResult<(String, String, DateTime<Utc>)> {
-    create_registration_token_with_id_for_actor(
+    create_registration_token_with_id_for_actor_with_audit(
         db,
         issuer_user_id,
         user_id,
@@ -311,6 +388,29 @@ pub async fn create_registration_token_for_actor(
         max_nodes_per_user,
         ttl_secs,
         &uuid::Uuid::new_v4().to_string(),
+        None,
+    )
+    .await
+}
+
+pub async fn create_registration_token_for_actor_with_audit(
+    db: &mongodb::Database,
+    issuer_user_id: &str,
+    user_id: &str,
+    name: &str,
+    max_nodes_per_user: u32,
+    ttl_secs: i64,
+    audit: RegistrationTokenAudit,
+) -> AppResult<(String, String, DateTime<Utc>)> {
+    create_registration_token_with_id_for_actor_with_audit(
+        db,
+        issuer_user_id,
+        user_id,
+        name,
+        max_nodes_per_user,
+        ttl_secs,
+        &uuid::Uuid::new_v4().to_string(),
+        Some(audit),
     )
     .await
 }
@@ -325,6 +425,30 @@ pub async fn create_registration_token_with_id_for_actor(
     max_nodes_per_user: u32,
     ttl_secs: i64,
     token_id: &str,
+) -> AppResult<(String, String, DateTime<Utc>)> {
+    create_registration_token_with_id_for_actor_with_audit(
+        db,
+        issuer_user_id,
+        user_id,
+        name,
+        max_nodes_per_user,
+        ttl_secs,
+        token_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_registration_token_with_id_for_actor_with_audit(
+    db: &mongodb::Database,
+    issuer_user_id: &str,
+    user_id: &str,
+    name: &str,
+    max_nodes_per_user: u32,
+    ttl_secs: i64,
+    token_id: &str,
+    audit: Option<RegistrationTokenAudit>,
 ) -> AppResult<(String, String, DateTime<Utc>)> {
     let token_id = uuid::Uuid::parse_str(token_id)
         .map_err(|_| AppError::ValidationError("token_id must be a UUID".to_string()))?
@@ -384,6 +508,31 @@ pub async fn create_registration_token_with_id_for_actor(
         expires_at,
         created_at: now,
     };
+    let audit_intent = match audit {
+        Some(RegistrationTokenAudit::Human { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "node_registration_token_created",
+            Some(owner_attributed_metadata(
+                &actor.user_id,
+                user_id,
+                serde_json::json!({
+                    "token_id": required::text(TextField::Identifier, &token_id),
+                    "name": required::text(TextField::Identifier, name),
+                }),
+            )),
+        )?),
+        Some(RegistrationTokenAudit::Assistant { actor }) => {
+            Some(required::intent_preserving_actor(
+                &actor,
+                "assistant_node_registration_token_created",
+                Some(serde_json::json!({
+                    "node_id": required::text(TextField::Identifier, &token_id),
+                    "owner_user_id": required::text(TextField::Identifier, user_id),
+                })),
+            )?)
+        }
+        None => None,
+    };
 
     let mut tx = db.client().start_session().await?;
     tx.start_transaction()
@@ -401,6 +550,10 @@ pub async fn create_registration_token_with_id_for_actor(
             .insert_one(&token)
             .session(&mut tx)
             .await?;
+        if let Some(intent) = audit_intent.as_ref() {
+            security_effect_service::enqueue_in_session(db, &mut tx, std::slice::from_ref(intent))
+                .await?;
+        }
         Ok(())
     }
     .await;
@@ -849,6 +1002,7 @@ pub async fn list_user_nodes(
 }
 
 /// Transfer an active node to another owner and detach owner-scoped routing state.
+#[cfg(test)]
 pub async fn transfer_node_owner(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
@@ -857,7 +1011,7 @@ pub async fn transfer_node_owner(
     new_owner_user_id: &str,
     max_nodes_per_user: u32,
 ) -> AppResult<TransferNodeResult> {
-    transfer_node_owner_with_expected_state_version(
+    transfer_node_owner_with_expected_state_version_and_audit(
         db,
         encryption_keys,
         actor_user_id,
@@ -865,6 +1019,29 @@ pub async fn transfer_node_owner(
         new_owner_user_id,
         max_nodes_per_user,
         None,
+        None,
+    )
+    .await
+}
+
+pub async fn transfer_node_owner_with_audit(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    actor_user_id: &str,
+    node_id: &str,
+    new_owner_user_id: &str,
+    max_nodes_per_user: u32,
+    audit: TransferNodeAudit,
+) -> AppResult<TransferNodeResult> {
+    transfer_node_owner_with_expected_state_version_and_audit(
+        db,
+        encryption_keys,
+        actor_user_id,
+        node_id,
+        new_owner_user_id,
+        max_nodes_per_user,
+        None,
+        Some(audit),
     )
     .await
 }
@@ -872,6 +1049,7 @@ pub async fn transfer_node_owner(
 /// Transfer a node while atomically fencing the mutation on the authority
 /// projection's expected state version. Missing `state_version` is treated as
 /// the legacy version-one row, matching the authorization projection.
+#[cfg(test)]
 pub async fn transfer_node_owner_with_expected_state_version(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
@@ -880,6 +1058,30 @@ pub async fn transfer_node_owner_with_expected_state_version(
     new_owner_user_id: &str,
     max_nodes_per_user: u32,
     expected_state_version: Option<i64>,
+) -> AppResult<TransferNodeResult> {
+    transfer_node_owner_with_expected_state_version_and_audit(
+        db,
+        encryption_keys,
+        actor_user_id,
+        node_id,
+        new_owner_user_id,
+        max_nodes_per_user,
+        expected_state_version,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn transfer_node_owner_with_expected_state_version_and_audit(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    actor_user_id: &str,
+    node_id: &str,
+    new_owner_user_id: &str,
+    max_nodes_per_user: u32,
+    expected_state_version: Option<i64>,
+    audit: Option<TransferNodeAudit>,
 ) -> AppResult<TransferNodeResult> {
     guard_retired_hosted_node_mutation(db, node_id, "transfer").await?;
     let node = load_active_node(db, node_id).await?;
@@ -1057,14 +1259,34 @@ pub async fn transfer_node_owner_with_expected_state_version(
                     return Err(AppError::NodeNotFound("Node not found".to_string()));
                 }
 
-                Ok(TransferNodeResult {
+                let transfer_result = TransferNodeResult {
                     node_id: node_id.clone(),
                     previous_owner_user_id: previous_owner_user_id.clone(),
                     new_owner_user_id: new_owner_user_id.clone(),
                     deactivated_bindings_count: binding_result.modified_count,
                     cleared_user_service_count: service_result.modified_count,
                     deactivated_pending_credentials_count: pending_credential_result.modified_count,
-                })
+                };
+                if let Some(audit) = audit.as_ref() {
+                    let intent = match audit {
+                        TransferNodeAudit::Human { actor } => required::intent_preserving_actor(
+                            actor,
+                            "node_transferred",
+                            Some(transfer_audit_event_data(&actor.user_id, &transfer_result)),
+                        )?,
+                        TransferNodeAudit::Assistant { actor } => required::intent_preserving_actor(
+                            actor,
+                            "assistant_node_transferred",
+                            Some(serde_json::json!({
+                                "node_id": required::text(TextField::Identifier, &transfer_result.node_id),
+                                "new_owner_user_id": required::text(TextField::Identifier, &transfer_result.new_owner_user_id),
+                            })),
+                        )?,
+                    };
+                    security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
+                }
+
+                Ok(transfer_result)
             }
             .await;
             crate::services::api_key_mutation_service::transaction_result(operation)
@@ -1074,35 +1296,114 @@ pub async fn transfer_node_owner_with_expected_state_version(
 }
 
 /// Soft-delete a node and its bindings.
+#[cfg(test)]
 pub async fn delete_node(db: &mongodb::Database, user_id: &str, node_id: &str) -> AppResult<()> {
-    delete_node_with_expected_state_version(db, user_id, node_id, None).await
+    delete_node_with_expected_state_version_and_audit(db, user_id, node_id, None, None).await
+}
+
+pub async fn delete_node_with_audit(
+    db: &mongodb::Database,
+    user_id: &str,
+    node_id: &str,
+    audit: DeleteNodeAudit,
+) -> AppResult<()> {
+    delete_node_with_expected_state_version_and_audit(db, user_id, node_id, None, Some(audit)).await
 }
 
 /// Soft-delete a node while atomically fencing the mutation on the expected
 /// authority state version. Legacy rows without `state_version` are treated as
 /// version one and advance to the next version in the same write.
+#[cfg(test)]
 pub async fn delete_node_with_expected_state_version(
     db: &mongodb::Database,
     user_id: &str,
     node_id: &str,
     expected_state_version: Option<i64>,
 ) -> AppResult<()> {
+    delete_node_with_expected_state_version_and_audit(
+        db,
+        user_id,
+        node_id,
+        expected_state_version,
+        None,
+    )
+    .await
+}
+
+pub async fn delete_node_with_expected_state_version_and_audit(
+    db: &mongodb::Database,
+    user_id: &str,
+    node_id: &str,
+    expected_state_version: Option<i64>,
+    audit: Option<DeleteNodeAudit>,
+) -> AppResult<()> {
     guard_retired_hosted_node_mutation(db, node_id, "delete").await?;
     let node = load_active_node(db, node_id).await?;
     ensure_node_writable_by_access(db, user_id, &node).await?;
+    delete_node_in_transaction(
+        db,
+        node_id,
+        Some(&node.user_id),
+        expected_state_version,
+        audit,
+    )
+    .await?;
+    tracing::info!(node_id = %node_id, "Node deleted");
+    Ok(())
+}
+
+async fn delete_node_in_transaction(
+    db: &mongodb::Database,
+    node_id: &str,
+    owner_user_id: Option<&str>,
+    expected_state_version: Option<i64>,
+    audit: Option<DeleteNodeAudit>,
+) -> AppResult<()> {
+    let audit_intent = match audit {
+        Some(DeleteNodeAudit::Human { actor }) => {
+            let owner = owner_user_id.unwrap_or(&actor.user_id);
+            Some(required::intent_preserving_actor(
+                &actor,
+                "node_deleted",
+                Some(owner_attributed_metadata(
+                    &actor.user_id,
+                    owner,
+                    serde_json::json!({
+                        "node_id": required::text(TextField::Identifier, node_id),
+                    }),
+                )),
+            )?)
+        }
+        Some(DeleteNodeAudit::Assistant { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "assistant_node_deleted",
+            Some(serde_json::json!({
+                "node_id": required::text(TextField::Identifier, node_id),
+            })),
+        )?),
+        Some(DeleteNodeAudit::Admin { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "admin_node_deleted",
+            Some(serde_json::json!({
+                "node_id": required::text(TextField::Identifier, node_id),
+            })),
+        )?),
+        None => None,
+    };
 
     let db = db.clone();
     let node_id = node_id.to_string();
-    let tracing_node_id = node_id.clone();
-    let owner_user_id = node.user_id;
+    let owner_user_id = owner_user_id.map(str::to_owned);
     crate::services::service_history::transaction::run(&db.clone(), async move |session| {
         let operation: AppResult<()> = async {
             let now = bson::DateTime::from_chrono(Utc::now());
             let mut node_filter = doc! {
                 "_id": &node_id,
-                "user_id": &owner_user_id,
                 "is_active": true,
             };
+            if let Some(owner) = owner_user_id.as_deref() {
+                node_filter.insert("user_id", owner);
+            }
             if let Some(expected) = expected_state_version {
                 node_filter.insert(
                     "$or",
@@ -1165,16 +1466,21 @@ pub async fn delete_node_with_expected_state_version(
                 )
                 .session(&mut *session)
                 .await?;
+            if let Some(intent) = audit_intent.as_ref() {
+                security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(intent),
+                )
+                .await?;
+            }
             Ok(())
         }
         .await;
         crate::services::api_key_mutation_service::transaction_result(operation)
     })
     .await
-    .map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
-
-    tracing::info!(node_id = %tracing_node_id, "Node deleted");
-    Ok(())
+    .map_err(crate::services::api_key_mutation_service::map_transaction_error)
 }
 
 /// Validate NodeMetadata string field lengths (M4).
@@ -1340,11 +1646,22 @@ pub async fn set_node_status(
 
 /// Rotate the node's auth token and signing secret. Invalidates old values immediately.
 /// Returns (raw_auth_token, raw_signing_secret).
+#[cfg(test)]
 pub async fn rotate_auth_token(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
     node_id: &str,
+) -> AppResult<(String, String)> {
+    rotate_auth_token_with_audit(db, encryption_keys, user_id, node_id, None).await
+}
+
+pub async fn rotate_auth_token_with_audit(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    user_id: &str,
+    node_id: &str,
+    audit: Option<RotateNodeTokenAudit>,
 ) -> AppResult<(String, String)> {
     guard_retired_hosted_node_mutation(db, node_id, "rotate").await?;
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
@@ -1360,37 +1677,94 @@ pub async fn rotate_auth_token(
     )
     .await?;
     let signing_secret_hash = hash_token(&raw_signing_secret);
-    let now = bson::DateTime::from_chrono(Utc::now());
+    let context_version = if encryption_keys.contextual_record_writes() {
+        bson::Bson::Int32(SIGNING_SECRET_CONTEXT_VERSION as i32)
+    } else {
+        bson::Bson::Null
+    };
+    let audit_intent: Option<SecurityEffectIntent> = match audit {
+        Some(RotateNodeTokenAudit::Human { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "node_token_rotated",
+            Some(owner_attributed_metadata(
+                &actor.user_id,
+                &node.user_id,
+                serde_json::json!({
+                    "node_id": required::text(TextField::Identifier, node_id),
+                }),
+            )),
+        )?),
+        Some(RotateNodeTokenAudit::Assistant { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "assistant_node_token_rotated",
+            Some(serde_json::json!({
+                "node_id": required::text(TextField::Identifier, node_id),
+            })),
+        )?),
+        None => None,
+    };
 
-    let result = db
-        .collection::<Node>(NODES)
-        .update_one(
-            doc! { "_id": node_id, "user_id":&node.user_id, "auth_token_hash":&node.auth_token_hash, "is_active": true },
-            doc! { "$set": {
-                "auth_token_hash": &token_hash,
-                "signing_secret_encrypted": bson::Binary {
-                    subtype: bson::spec::BinarySubtype::Generic,
-                    bytes: signing_secret_encrypted,
-                },
-                "signing_secret_hash": &signing_secret_hash,
-                "signing_secret_context_version": if encryption_keys.contextual_record_writes() { bson::Bson::Int32(SIGNING_SECRET_CONTEXT_VERSION as i32) } else { bson::Bson::Null },
-                "updated_at": &now,
-            }, "$inc": {
-                "access_revision": 1_i64,
-                "state_version": 1_i64,
-            } },
-        )
-        .await?;
-
-    if result.matched_count == 0 {
-        return Err(AppError::NodeNotFound("Node not found".to_string()));
-    }
+    let db = db.clone();
+    let node_id_owned = node_id.to_string();
+    let owner_user_id = node.user_id;
+    let expected_auth_token_hash = node.auth_token_hash;
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let now = bson::DateTime::from_chrono(Utc::now());
+                let result = db
+                    .collection::<Node>(NODES)
+                    .update_one(
+                        doc! {
+                            "_id": &node_id_owned,
+                            "user_id": &owner_user_id,
+                            "auth_token_hash": &expected_auth_token_hash,
+                            "is_active": true,
+                        },
+                        doc! { "$set": {
+                            "auth_token_hash": &token_hash,
+                            "signing_secret_encrypted": bson::Binary {
+                                subtype: bson::spec::BinarySubtype::Generic,
+                                bytes: signing_secret_encrypted.clone(),
+                            },
+                            "signing_secret_hash": &signing_secret_hash,
+                            "signing_secret_context_version": context_version.clone(),
+                            "updated_at": &now,
+                        }, "$inc": {
+                            "access_revision": 1_i64,
+                            "state_version": 1_i64,
+                        } },
+                    )
+                    .session(&mut *session)
+                    .await?;
+                if result.matched_count == 0 {
+                    return Err(AppError::NodeNotFound("Node not found".to_string()));
+                }
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            crate::services::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
 
     tracing::info!(node_id = %node_id, "Node auth token and signing secret rotated");
     Ok((raw_token, raw_signing_secret))
 }
 
 /// Update a binding's priority.
+#[cfg(test)]
 pub async fn update_binding_priority(
     db: &mongodb::Database,
     user_id: &str,
@@ -1398,20 +1772,93 @@ pub async fn update_binding_priority(
     binding_id: &str,
     priority: i32,
 ) -> AppResult<()> {
+    update_binding_priority_with_audit(db, user_id, node_id, binding_id, Some(priority), None).await
+}
+
+pub async fn update_binding_priority_with_audit(
+    db: &mongodb::Database,
+    user_id: &str,
+    node_id: &str,
+    binding_id: &str,
+    priority: Option<i32>,
+    audit_actor: Option<&AuditActor>,
+) -> AppResult<()> {
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
+    let Some(priority) = priority else {
+        let exists = db
+            .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+            .find_one(doc! {
+                "_id": binding_id,
+                "user_id": &node.user_id,
+                "node_id": node_id,
+                "is_active": true,
+            })
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::NotFound("Binding not found".to_string()));
+        }
+        return Ok(());
+    };
 
-    let now = bson::DateTime::from_chrono(Utc::now());
-    let result = db
-        .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
-        .update_one(
-            doc! { "_id": binding_id, "user_id": &node.user_id, "node_id": node_id, "is_active": true },
-            doc! { "$set": { "priority": priority, "updated_at": &now } },
-        )
-        .await?;
+    let audit_intent = match audit_actor {
+        Some(actor) => Some(required::intent_preserving_actor(
+            actor,
+            "node_binding_updated",
+            Some(owner_attributed_metadata(
+                &actor.user_id,
+                &node.user_id,
+                serde_json::json!({
+                    "binding_id": required::text(TextField::Identifier, binding_id),
+                    "node_id": required::text(TextField::Identifier, node_id),
+                    "priority": priority,
+                }),
+            )),
+        )?),
+        None => None,
+    };
 
-    if result.matched_count == 0 {
-        return Err(AppError::NotFound("Binding not found".to_string()));
-    }
+    let db = db.clone();
+    let owner_user_id = node.user_id;
+    let node_id_owned = node_id.to_string();
+    let binding_id_owned = binding_id.to_string();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let now = bson::DateTime::from_chrono(Utc::now());
+                let result = db
+                    .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+                    .update_one(
+                        doc! {
+                            "_id": &binding_id_owned,
+                            "user_id": &owner_user_id,
+                            "node_id": &node_id_owned,
+                            "is_active": true,
+                        },
+                        doc! { "$set": { "priority": priority, "updated_at": &now } },
+                    )
+                    .session(&mut *session)
+                    .await?;
+                if result.matched_count == 0 {
+                    return Err(AppError::NotFound("Binding not found".to_string()));
+                }
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            crate::services::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
 
     tracing::info!(binding_id = %binding_id, priority, "Binding priority updated");
     Ok(())
@@ -1465,30 +1912,25 @@ pub async fn list_all_nodes(
 }
 
 /// Admin: soft-delete a node without ownership check.
+#[cfg(test)]
 pub async fn admin_delete_node(db: &mongodb::Database, node_id: &str) -> AppResult<()> {
+    admin_delete_node_with_audit(db, node_id, None).await
+}
+
+pub async fn admin_delete_node_with_audit(
+    db: &mongodb::Database,
+    node_id: &str,
+    audit_actor: Option<AuditActor>,
+) -> AppResult<()> {
     guard_retired_hosted_node_mutation(db, node_id, "delete").await?;
-    let now = bson::DateTime::from_chrono(Utc::now());
-
-    let result = db
-        .collection::<Node>(NODES)
-        .update_one(
-            doc! { "_id": node_id, "is_active": true },
-            doc! { "$set": { "is_active": false, "status": NodeStatus::Offline.as_str(), "updated_at": &now } },
-        )
-        .await?;
-
-    if result.matched_count == 0 {
-        return Err(AppError::NodeNotFound("Node not found".to_string()));
-    }
-
-    // Deactivate all bindings for this node
-    db.collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
-        .update_many(
-            doc! { "node_id": node_id },
-            doc! { "$set": { "is_active": false, "updated_at": &now } },
-        )
-        .await?;
-
+    delete_node_in_transaction(
+        db,
+        node_id,
+        None,
+        None,
+        audit_actor.map(|actor| DeleteNodeAudit::Admin { actor }),
+    )
+    .await?;
     tracing::info!(node_id = %node_id, "Node admin-deleted");
     Ok(())
 }
@@ -1669,30 +2111,24 @@ pub(crate) async fn sync_node_binding_for_user_service(
 #[derive(Debug)]
 pub(super) struct BindingCreationRace;
 
+#[cfg(test)]
 pub async fn create_binding(
     db: &mongodb::Database,
     user_id: &str,
     node_id: &str,
     service_id: &str,
 ) -> AppResult<NodeServiceBinding> {
+    create_binding_with_audit(db, user_id, node_id, service_id, None).await
+}
+
+pub async fn create_binding_with_audit(
+    db: &mongodb::Database,
+    user_id: &str,
+    node_id: &str,
+    service_id: &str,
+    audit_actor: Option<&AuditActor>,
+) -> AppResult<NodeServiceBinding> {
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
-
-    // Check for existing binding (same node + service)
-    let existing = db
-        .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
-        .find_one(doc! {
-            "node_id": node_id,
-            "service_id": service_id,
-            "user_id": &node.user_id,
-            "is_active": true,
-        })
-        .await?;
-
-    if existing.is_some() {
-        return Err(AppError::Conflict(
-            "Binding already exists for this node and service".to_string(),
-        ));
-    }
 
     let now = Utc::now();
     let binding = NodeServiceBinding {
@@ -1705,10 +2141,77 @@ pub async fn create_binding(
         created_at: now,
         updated_at: now,
     };
+    let audit_intent = match audit_actor {
+        Some(actor) => Some(required::intent_preserving_actor(
+            actor,
+            "node_binding_created",
+            Some(owner_attributed_metadata(
+                &actor.user_id,
+                &binding.user_id,
+                serde_json::json!({
+                    "binding_id": required::text(TextField::Identifier, &binding.id),
+                    "node_id": required::text(TextField::Identifier, node_id),
+                    "service_id": required::text(TextField::Identifier, service_id),
+                }),
+            )),
+        )?),
+        None => None,
+    };
 
-    db.collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
-        .insert_one(&binding)
-        .await?;
+    let db = db.clone();
+    let binding_for_tx = binding.clone();
+    let mut session = db.client().start_session().await?;
+    let committed = session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let existing = db
+                    .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+                    .find_one(doc! {
+                        "node_id": &binding_for_tx.node_id,
+                        "service_id": &binding_for_tx.service_id,
+                        "user_id": &binding_for_tx.user_id,
+                        "is_active": true,
+                    })
+                    .session(&mut *session)
+                    .await?;
+                if existing.is_some() {
+                    return Err(AppError::Conflict(
+                        "Binding already exists for this node and service".to_string(),
+                    ));
+                }
+                db.collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+                    .insert_one(&binding_for_tx)
+                    .session(&mut *session)
+                    .await?;
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            crate::services::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error);
+
+    match committed {
+        Ok(()) => {}
+        Err(AppError::DatabaseError(err))
+            if is_duplicate_key_on_index(&err, NODE_SERVICE_BINDINGS_UNIQUE_INDEX) =>
+        {
+            return Err(AppError::Conflict(
+                "Binding already exists for this node and service".to_string(),
+            ));
+        }
+        Err(err) => return Err(err),
+    }
 
     tracing::info!(
         binding_id = %binding.id,
@@ -1740,26 +2243,82 @@ pub async fn list_bindings(
 }
 
 /// Delete a binding. Verifies the binding belongs to the specified node and user.
+#[cfg(test)]
 pub async fn delete_binding(
     db: &mongodb::Database,
     user_id: &str,
     node_id: &str,
     binding_id: &str,
 ) -> AppResult<()> {
+    delete_binding_with_audit(db, user_id, node_id, binding_id, None).await
+}
+
+pub async fn delete_binding_with_audit(
+    db: &mongodb::Database,
+    user_id: &str,
+    node_id: &str,
+    binding_id: &str,
+    audit_actor: Option<&AuditActor>,
+) -> AppResult<()> {
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
-    let now = bson::DateTime::from_chrono(Utc::now());
+    let audit_intent = match audit_actor {
+        Some(actor) => Some(required::intent_preserving_actor(
+            actor,
+            "node_binding_deleted",
+            Some(owner_attributed_metadata(
+                &actor.user_id,
+                &node.user_id,
+                serde_json::json!({
+                    "binding_id": required::text(TextField::Identifier, binding_id),
+                    "node_id": required::text(TextField::Identifier, node_id),
+                }),
+            )),
+        )?),
+        None => None,
+    };
 
-    let result = db
-        .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
-        .update_one(
-            doc! { "_id": binding_id, "user_id": &node.user_id, "node_id": node_id, "is_active": true },
-            doc! { "$set": { "is_active": false, "updated_at": &now } },
-        )
-        .await?;
-
-    if result.matched_count == 0 {
-        return Err(AppError::NotFound("Binding not found".to_string()));
-    }
+    let db = db.clone();
+    let owner_user_id = node.user_id;
+    let node_id_owned = node_id.to_string();
+    let binding_id_owned = binding_id.to_string();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let now = bson::DateTime::from_chrono(Utc::now());
+                let result = db
+                    .collection::<NodeServiceBinding>(NODE_SERVICE_BINDINGS)
+                    .update_one(
+                        doc! {
+                            "_id": &binding_id_owned,
+                            "user_id": &owner_user_id,
+                            "node_id": &node_id_owned,
+                            "is_active": true,
+                        },
+                        doc! { "$set": { "is_active": false, "updated_at": &now } },
+                    )
+                    .session(&mut *session)
+                    .await?;
+                if result.matched_count == 0 {
+                    return Err(AppError::NotFound("Binding not found".to_string()));
+                }
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            crate::services::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
 
     tracing::info!(binding_id = %binding_id, "Node service binding deleted");
     Ok(())
