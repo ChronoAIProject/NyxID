@@ -130,7 +130,7 @@ export function ServiceDetailPage() {
   const { serviceId } = useParams({ strict: false }) as { serviceId: string };
   const navigate = useNavigate();
   const serviceQuery = useService(serviceId);
-  const terminalAvailability = useCatalogSshTerminalAvailability(serviceQuery);
+  const { availability: terminalAvailability } = useCatalogSshTerminalAvailability(serviceQuery);
   const { data: service, isPending, error, refetch } = serviceQuery;
   const { data: provider } = useProvider(
     service?.offering_kind !== "tool" ? (service?.provider_config_id ?? "") : "",

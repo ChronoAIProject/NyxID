@@ -20,19 +20,19 @@ export function SshTerminalPage() {
   const navigate = useNavigate();
 
   const serviceQuery = useService(serviceId);
-  const availability = useCatalogSshTerminalAvailability(serviceQuery, search.returnKeyId);
+  const { availability, returnKeyId } = useCatalogSshTerminalAvailability(serviceQuery, search.returnKeyId);
   const { data: publicConfig } = usePublicConfig();
 
   const handleBack = useCallback(() => {
-    if (search.returnKeyId) {
+    if (returnKeyId) {
       void navigate({
         to: "/keys/$keyId",
-        params: { keyId: search.returnKeyId },
+        params: { keyId: returnKeyId },
       });
     } else {
       void navigate({ to: "/keys" });
     }
-  }, [navigate, search.returnKeyId]);
+  }, [navigate, returnKeyId]);
 
   const handleDisconnect = useCallback(() => {
     // No-op for now; the terminal shows its own reconnect button.

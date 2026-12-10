@@ -377,6 +377,11 @@ and allowed principals from the catalog service. The Terminal action explains
 loading, lookup failures, and unavailable configurations on hover, focus, or
 tap. NyxID resolves routing and access when the session opens.
 
+A terminal bookmark can include a return link to Connection Details. If that
+optional connection is missing or inaccessible, the terminal uses the catalog
+configuration and its Close action returns to AI Services. A connection
+identified by the service configuration still requires a successful lookup.
+
 1. Browser opens WebSocket to `GET /api/v1/ssh/{service_id}/terminal`
 2. NyxID sends `web_terminal_open` to the node with ephemeral credentials in certificate mode or the service slug in node-key mode
 3. The node agent spawns `ssh` inside a PTY and bridges PTY I/O through WebSocket
