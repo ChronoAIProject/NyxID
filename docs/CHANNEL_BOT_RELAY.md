@@ -1924,6 +1924,16 @@ for metadata reads; this does not grant bot-management access to Agent Keys.
 
 ### Conversation Routes (authenticated, human-only)
 
+Studio shows the public Agent Key record ID alongside the key name in Add Route,
+the route list and route guest access. Operators can match an assigned key even
+when several keys share a name and platform.
+
+For bot routes, Last Message includes outbound replies and agent-initiated sends.
+The owner’s route list and detail return the later of the saved route timestamp
+and the newest retained message for that owner and route. A route with neither
+has a null `last_message_at`. New outbound history advances the saved timestamp
+so it survives normal message expiry.
+
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/api/v1/channel-conversations` | Create conversation -> agent route (callback URL resolved from `ApiKey.callback_url`) |
