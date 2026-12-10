@@ -2042,3 +2042,15 @@ it("renders compact service outcome details for HTTP statuses and pre-dispatch s
   expect(screen.getByText("Refused by policy")).toBeVisible();
   expect(screen.getByText("Outcome unavailable")).toBeVisible();
 });
+
+it("scrolls a linked run into view in a short transcript", () => {
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  try {
+    const session: ChatSessionState = {
+      clientId: "client", conversationId: "thread", status: "completed_text", title: "Weekly",
+      expectedTurnCount: 2, messages: [{ ...BASE, id: "old-run" }, { ...BASE, id: "new-run" }],
+    };
+    render(<ChatMessageList session={session} bottomInset={0} focusMessageId="old-run" />);
+    expect(scroll.mock.instances).toContain(document.getElementById("message-old-run"));
+  } finally { scroll.mockRestore(); }
+});

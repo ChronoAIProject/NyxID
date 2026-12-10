@@ -1496,3 +1496,25 @@ it("invalidates every review-card history variant after a legacy approval", asyn
   expect(invalidate).toHaveBeenCalledWith({ queryKey: nyxBotQueryKeys.history("owner", id) }, { cancelRefetch: false });
   unmount();
 });
+
+it("loads earlier pages until it finds the selected automation run in a shared thread", async () => {
+  const runId = "b8abb8bb-30a0-4711-9000-010101010101";
+  const read = globalThis.__nyxidAssistantHttpMock!;
+  const cursors: (string | null)[] = [];
+  globalThis.__nyxidAssistantHttpMock = (request) => {
+    if (!request.endpoint.includes(`/conversations/${id}?`)) return read(request);
+    const before = new URL(request.endpoint, "http://localhost").searchParams.get("before_seq");
+    cursors.push(before);
+    const seq = before === null ? 300 : Number(before) - 100;
+    return json({ ...page, before_seq: seq, messages: [{
+      ...page.messages[0], seq, id: `message-${seq}`, turn_id: `turn-${seq}`,
+      automation: { run_id: seq === 100 ? runId : "another-run", trigger_id: "trigger", label: "Weekly" },
+    }] });
+  };
+  const { result, unmount } = renderHook(() => useNyxAgentAssistantChat({
+    selectedConversationId: id, runId, onConversationAdopted: vi.fn(),
+  }), { wrapper });
+  await waitFor(() => expect(result.current.runMessageId).toBe("message-100"));
+  expect(cursors).toEqual([null, "300", "200"]);
+  unmount();
+});

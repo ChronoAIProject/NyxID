@@ -63,9 +63,20 @@ export function GuidedTour({
   readonly onClose: () => void;
 }) {
   useUiTranslation();
-  // The tour opens over an already-rendered screen; read its targets once.
-  const [available] = useState(() => steps.filter((step) => visibleTarget(step.target)));
-  const [index, setIndex] = useState(0);
+  const [available, setAvailable] = useState(() => steps.filter((step) => visibleTarget(step.target)));
+  const [selected, setSelected] = useState(available[0]);
+  const index = Math.max(0, selected ? available.indexOf(selected) : 0);
+  const setIndex = (next: number) => setSelected(available[next]);
+  useLayoutEffect(() => {
+    const resize = () => {
+      const visible = steps.filter((candidate) => visibleTarget(candidate.target));
+      setAvailable(visible);
+      setSelected((current) => current && visible.includes(current) ? current :
+        visible.find((candidate) => candidate.target === "workspace-menu") ?? visible[0]);
+    };
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [steps]);
   const [placement, setPlacement] = useState<Placement>();
   const card = useRef<HTMLDivElement>(null);
   const step = available[index];
@@ -149,14 +160,14 @@ export function GuidedTour({
         event.preventDefault();
         finish(false);
       } else if (event.key === "ArrowRight") {
-        setIndex((value) => Math.min(value + 1, available.length - 1));
+        setSelected(available[Math.min(index + 1, available.length - 1)]);
       } else if (event.key === "ArrowLeft") {
-        setIndex((value) => Math.max(value - 1, 0));
+        setSelected(available[Math.max(index - 1, 0)]);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [available.length, finish]);
+  }, [available, finish, index]);
 
   if (!step) return null;
   const last = index === available.length - 1;
