@@ -87,17 +87,104 @@ const NyxIdBrowserBackground = (() => {
     if (result.more.elements) result.next_offset=offset+result.elements.length;
     return result;
   }
+  async function historyStep(tab, action, request, deadline) {
+    const reason = action === 'back'
+      ? 'no_back_history: no previous history entry in this tab; navigate directly instead'
+      : 'no_forward_history: no forward history entry in this tab';
+    const beforeUrl = tab.url;
+    const beforeDoc = (await chrome.webNavigation.getAllFrames({tabId: tab.id}) || [])
+      .find(f => f.frameId === 0)?.documentId;
+    let started = false, committed = false, wake;
+    const notify = () => { if (wake) { const fn = wake; wake = undefined; fn(); } };
+    const waitEvent = ms => new Promise(resolve => {
+      if (committed || ms <= 0) { resolve(); return; }
+      const timer = setTimeout(() => { wake = undefined; resolve(); }, ms);
+      wake = () => { clearTimeout(timer); resolve(); };
+    });
+    const onStart = details => {
+      if (details.tabId === tab.id && details.frameId === 0) { started = true; notify(); }
+    };
+    const onCommit = details => {
+      if (details.tabId === tab.id && details.frameId === 0) { started = true; committed = true; notify(); }
+    };
+    const onTabUpdate = (tabId, info) => {
+      if (tabId !== tab.id) return;
+      if (info.status === 'loading' || (info.url && info.url !== beforeUrl)) { started = true; notify(); }
+      else if (started && info.status === 'complete') { committed = true; notify(); }
+    };
+    const listeners = [
+      [chrome.webNavigation?.onBeforeNavigate, onStart],
+      [chrome.webNavigation?.onCommitted, onCommit],
+      [chrome.webNavigation?.onHistoryStateUpdated, onCommit],
+      [chrome.webNavigation?.onReferenceFragmentUpdated, onCommit],
+      [chrome.webNavigation?.onErrorOccurred, onCommit],
+      [chrome.tabs?.onUpdated, onTabUpdate],
+    ];
+    for (const [event, fn] of listeners) event?.addListener(fn);
+    try {
+      let replied = false;
+      try {
+        // Direct chrome.tabs.update navigations lack user activation, so
+        // Chromium marks them skippable on chrome.tabs.goBack/goForward.
+        // Traverse session history in frame 0 to restore them and links alike.
+        const reply = await send(tab, 0, {...request, action: '_history', direction: action});
+        if (reply?.status === 'ok') {
+          replied = true;
+          if (reply.snapshot?.moved === false) return {moved: false, reason};
+        }
+      } catch {
+        // Unload during traversal drops the channel while firing navigation events;
+        // pages without a content script (about:blank, error pages) fall through.
+        if (!started && !committed) await waitEvent(Math.min(100, Math.max(0, deadline - Date.now())));
+      }
+      if (replied || started || committed) {
+        if (!started && !committed) await waitEvent(Math.min(350, Math.max(0, deadline - Date.now())));
+        while (started && !committed && Date.now() < deadline) {
+          await waitEvent(Math.min(100, Math.max(0, deadline - Date.now())));
+        }
+        if (started || committed) return {moved: true};
+        const after = await chrome.tabs.get(tab.id);
+        const afterDoc = (await chrome.webNavigation.getAllFrames({tabId: tab.id}) || [])
+          .find(f => f.frameId === 0)?.documentId;
+        if (after.url !== beforeUrl || (beforeDoc && afterDoc && afterDoc !== beforeDoc)) {
+          return {moved: true};
+        }
+        return {moved: false, reason};
+      }
+      try {
+        if (action === 'back') await chrome.tabs.goBack(tab.id);
+        else await chrome.tabs.goForward(tab.id);
+        if (!started && !committed) await waitEvent(Math.min(350, Math.max(0, deadline - Date.now())));
+        while (started && !committed && Date.now() < deadline) {
+          await waitEvent(Math.min(100, Math.max(0, deadline - Date.now())));
+        }
+        return {moved: true};
+      } catch {
+        // Confirm the tab is still responsive so missing history is never reported as browser_unavailable.
+        await chrome.tabs.get(tab.id);
+        return {moved: false, reason};
+      }
+    } finally {
+      for (const [event, fn] of listeners) event?.removeListener(fn);
+    }
+  }
   async function perform(request) {
     const {action}=request;
+    const deadline=Date.now()+Math.max(100,Math.min(15000,Number(request.timeout_ms)||5000));
     let tabs=await chrome.tabs.query({});
     let tab=request.tab_id ? tabs.find(t=>String(t.id)===request.tab_id) : (await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0];
     if (request.tab_id && !tab) return {status:'refused',reason:'tab_not_found'};
     if (action==='tabs_new') tab=await chrome.tabs.create({url:url(request.url||'https://example.com'),active:true});
     if (!tab) return {status:'refused',reason:'tab_not_found'};
+    let refusal;
     switch(action) {
       case 'navigate':tab=await chrome.tabs.update(tab.id,{url:url(request.url)});break;
-      case 'back':await chrome.tabs.goBack(tab.id);break;
-      case 'forward':await chrome.tabs.goForward(tab.id);break;
+      case 'back':
+      case 'forward': {
+        const step=await historyStep(tab,action,request,deadline);
+        if (!step.moved) refusal=step.reason;
+        break;
+      }
       case 'tabs_switch':await chrome.tabs.update(tab.id,{active:true});await chrome.windows.update(tab.windowId,{focused:true});break;
       case 'tabs_close':await chrome.tabs.remove(tab.id);tab=(await chrome.tabs.query({active:true,lastFocusedWindow:true}))[0];break;
     }
@@ -115,6 +202,15 @@ const NyxIdBrowserBackground = (() => {
         return {status:'ready',tab_id:String(tab.id),...prepared};
       } catch {return {status:'refused',reason:'overlay_mismatch'};}
     }
+    if (action==='_verify_select') {
+      try {
+        const response=await send(tab,target.frame,{...request,ref:target.ref});
+        if (response?.status!=='ok') return response || {status:'refused',reason:'select_not_applied: could not verify selected option'};
+        return {status:'ok',tab_id:String(tab.id),...response.snapshot};
+      } catch {
+        return {status:'refused',reason:'select_not_applied: target frame did not confirm selection; observe before retrying'};
+      }
+    }
     const navigation=['navigate','back','forward','tabs_new','tabs_switch','tabs_close'].includes(action);
     let effect;
     if (!navigation && !['tabs','wait','snapshot'].includes(action)) {
@@ -122,7 +218,6 @@ const NyxIdBrowserBackground = (() => {
       catch { /* Never replay an uncertain action. */ }
       if (effect?.status==='refused') return effect;
     }
-    const deadline=Date.now()+Math.max(100,Math.min(15000,Number(request.timeout_ms)||5000));
     let page;
     do {
       try {
@@ -140,7 +235,7 @@ const NyxIdBrowserBackground = (() => {
       if (new TextEncoder().encode(JSON.stringify([...tabRows,row])).length>1500) break;
       tabRows.push(row);
     }
-    return {status:page?'ok':'refused',...(!page?{reason:'page_not_ready: retry snapshot after navigation'}:{}),
+    return {status:refusal?'refused':page?'ok':'refused',...(refusal?{reason:refusal}:!page?{reason:'page_not_ready: retry snapshot after navigation'}:{}),
       snapshot:{...(page||{url:tab.url?.slice(0,512),title:tab.title?.slice(0,160)}),tab_id:String(tab.id),tabs:tabRows},
       ...(action==='wait'?{matched:!!page&&page.ready==='complete'&&(!request.text||page.text.includes(request.text))}:{}),
       ...(['click','type','select','press'].includes(action)?{input_mode:'dom_fallback'}:{})};

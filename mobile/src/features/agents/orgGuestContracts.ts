@@ -1,5 +1,9 @@
 import { translateApp } from "../../i18n/appTranslation";
 import { z } from "zod";
+
+export const orgGuestSettingsKey = (epoch: number) =>
+  ["workspace", "collaboration", epoch, "org-guest-settings"] as const;
+
 export const guestServiceSchema = z.object({
   id: z.string(),
   label: z.string(),

@@ -6,7 +6,7 @@ use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
 
 pub(super) const MAX_CHARS: usize = 7_500;
-pub(super) const MAX_BYTES: usize = 4 * MAX_CHARS;
+pub(crate) const MAX_BYTES: usize = 4 * MAX_CHARS;
 
 pub(super) fn invalid(rule: &'static str, field: &str) -> AppError {
     Diagnostic::at(rule, field).into()
@@ -196,10 +196,12 @@ pub(crate) fn ornn_rules(body: &GeneratedProposal) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn decode(value: &str) -> AppResult<GeneratedProposal> {
-    limit("draft", "bytes", value.len(), MAX_BYTES)?;
-    let value: serde_json::Value =
-        serde_json::from_str(value).map_err(|_| invalid("invalid_shape", "draft"))?;
+/// Wire shape shared by authored drafts and model output. Each caller applies
+/// its own byte budget before parsing and its own content rules afterward.
+pub(crate) fn parse_proposal(value: &str) -> AppResult<GeneratedProposal> {
+    // The deepest valid path is the root object, files array, and file object.
+    let value = crate::unique_json::from_slice_with_max_depth(value.as_bytes(), 3)
+        .map_err(|_| invalid("invalid_shape", "draft"))?;
     object(
         &value,
         "draft",
@@ -215,6 +217,13 @@ pub(crate) fn decode(value: &str) -> AppResult<GeneratedProposal> {
             "safety_notes",
         ],
     )?;
+    if !value["schema_version"]
+        .as_u64()
+        .is_some_and(|version| u8::try_from(version).is_ok())
+    {
+        return Err(invalid("invalid_shape", "schema_version"));
+    }
+    string(&value["kind"], "kind")?;
     for field in [
         "name",
         "description",
@@ -227,7 +236,19 @@ pub(crate) fn decode(value: &str) -> AppResult<GeneratedProposal> {
         }
     }
     files_shape(value.get("files"))?;
-    let body = serde_json::from_value(value).map_err(|_| invalid("invalid_shape", "draft"))?;
+    if let Some(base) = value.get("base_skill").filter(|base| !base.is_null()) {
+        const FIELDS: &[&str] = &["source", "skill_id", "name", "version", "sha256"];
+        object(base, "base_skill", FIELDS)?;
+        for field in FIELDS {
+            string(&base[*field], &format!("base_skill.{field}"))?;
+        }
+    }
+    serde_json::from_value(value).map_err(|_| invalid("invalid_shape", "draft"))
+}
+
+pub(crate) fn decode(value: &str) -> AppResult<GeneratedProposal> {
+    limit("draft", "bytes", value.len(), MAX_BYTES)?;
+    let body = parse_proposal(value)?;
     validate(&body)?;
     Ok(body)
 }

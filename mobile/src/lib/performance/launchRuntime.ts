@@ -1,9 +1,14 @@
 export type LaunchKind = "cold" | "hot";
 export type InputTarget = "login_email" | "chat_composer";
+export type ContentTarget = "login_welcome" | "assistant_home_greeting";
 export type LaunchTiming = {
   startup_kind: LaunchKind;
-  milestone: "app_active" | "first_frame" | "interaction_ready";
-  target: "application" | InputTarget;
+  milestone:
+    | "app_active"
+    | "first_frame"
+    | "first_content_layout"
+    | "interaction_ready";
+  target: "application" | InputTarget | ContentTarget;
   origin_source: string;
   measurement_source: string;
   duration_ms: number;
@@ -29,6 +34,7 @@ type Cycle = {
   id?: number;
   origin?: string;
   readyPending: boolean;
+  measuringContent?: object;
   route?: string;
   routeChanged: boolean;
   reported: Set<LaunchTiming["milestone"]>;
@@ -78,12 +84,18 @@ export function createLaunchMonitor(deps: {
   let cycle: Cycle | undefined;
   let suspended: Cycle | undefined;
   let lastId = -1;
+  // Remember navigation while resolving a prior cold consent grant.
+  let coldRoute: string | undefined;
+  let coldRouteChanged = false;
   let poll: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let inputRetry: ReturnType<typeof setTimeout> | undefined;
   let splashHidden = false;
   let route: string | undefined;
   let clear = false;
+  let content:
+    | { routeKey: string; target: ContentTarget; eligible: () => boolean }
+    | undefined;
   const inputs = new Map<
     object,
     {
@@ -122,9 +134,51 @@ export function createLaunchMonitor(deps: {
       measurement_source: source,
       duration_ms: Math.round(ms),
     });
-    if (c.reported.size === 3) reset();
+    if (c.reported.size === (c.kind === "cold" ? 4 : 3)) reset();
+  }
+  function contentReady() {
+    const c = cycle;
+    const candidate = content;
+    if (
+      !c ||
+      c.kind !== "cold" ||
+      !candidate ||
+      c.id === undefined ||
+      !deps.native?.measureLaunchMilestone ||
+      c.measuringContent === candidate ||
+      c.reported.has("first_content_layout")
+    )
+      return;
+    const isCurrent = () =>
+      valid(c) &&
+      content === candidate &&
+      candidate.eligible() &&
+      splashHidden &&
+      clear &&
+      !c.routeChanged &&
+      c.route === candidate.routeKey &&
+      route === candidate.routeKey;
+    if (!isCurrent()) return;
+    c.measuringContent = candidate;
+    void deps.native
+      .measureLaunchMilestone(c.id)
+      .then((ms) => {
+        if (isCurrent())
+          send(
+            c,
+            "first_content_layout",
+            candidate.target,
+            "react_native_content_layout_after_splash",
+            ms,
+          );
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (c.measuringContent === candidate) c.measuringContent = undefined;
+      });
   }
   function ready(attempt = 0) {
+    contentReady();
     const c = cycle;
     if (
       !c ||
@@ -185,7 +239,8 @@ export function createLaunchMonitor(deps: {
   async function read(c: Cycle, attempt = 0, firstSnapshot?: LaunchSnapshot) {
     if (!valid(c)) return;
     const snap =
-      firstSnapshot ?? (await deps.native?.getLaunchSnapshot?.().catch(() => null));
+      firstSnapshot ??
+      (await deps.native?.getLaunchSnapshot?.().catch(() => null));
     if (!valid(c)) return;
     if (
       snap &&
@@ -230,7 +285,11 @@ export function createLaunchMonitor(deps: {
         attempt < 20 ? 150 : 1000,
       );
   }
-  function start(kind: LaunchKind, grant: number | null, snapshot?: LaunchSnapshot) {
+  function start(
+    kind: LaunchKind,
+    grant: number | null,
+    snapshot?: LaunchSnapshot,
+  ) {
     if (
       !deps.native?.getLaunchSnapshot ||
       grant === null ||
@@ -242,8 +301,8 @@ export function createLaunchMonitor(deps: {
       kind,
       epoch: grant,
       readyPending: false,
-      route,
-      routeChanged: false,
+      route: kind === "cold" ? (coldRoute ?? route) : route,
+      routeChanged: kind === "cold" && coldRouteChanged,
       reported: new Set(),
     };
     expiry = setTimeout(reset, 120000);
@@ -257,7 +316,10 @@ export function createLaunchMonitor(deps: {
     if (!current()) return;
     if (!snapshot) {
       if (attempt < 20)
-        poll = setTimeout(() => void resumeAndroid(grant, gen, attempt + 1), 150);
+        poll = setTimeout(
+          () => void resumeAndroid(grant, gen, attempt + 1),
+          150,
+        );
       return;
     }
     const previous = suspended;
@@ -279,7 +341,12 @@ export function createLaunchMonitor(deps: {
         : previous.id !== snapshot.launch_id)
     )
       return;
-    cycle = { ...previous, id: snapshot.launch_id, readyPending: false };
+    cycle = {
+      ...previous,
+      id: snapshot.launch_id,
+      readyPending: false,
+      measuringContent: undefined,
+    };
     expiry = setTimeout(reset, 120000);
     void read(cycle, 0, snapshot);
   }
@@ -291,7 +358,9 @@ export function createLaunchMonitor(deps: {
         cold = false;
         background = true;
         backgroundEpoch = deps.current();
-        const previous = deps.androidActivityPause ? cycle ?? suspended : undefined;
+        const previous = deps.androidActivityPause
+          ? (cycle ?? suspended)
+          : undefined;
         reset();
         suspended = previous;
         return;
@@ -335,6 +404,10 @@ export function createLaunchMonitor(deps: {
       ready();
     },
     shell(key: string | undefined, interactive: boolean) {
+      if (key && lastId === -1 && !background) {
+        if (coldRoute && coldRoute !== key) coldRouteChanged = true;
+        coldRoute ??= key;
+      }
       route = key;
       clear = interactive;
       const launch = cycle ?? suspended;
@@ -343,6 +416,14 @@ export function createLaunchMonitor(deps: {
         launch.route ??= key;
       }
       ready();
+    },
+    content(routeKey: string, target: ContentTarget, eligible = () => true) {
+      const candidate = { routeKey, target, eligible };
+      content = candidate;
+      contentReady();
+      return () => {
+        if (content === candidate) content = undefined;
+      };
     },
     input(
       key: object,

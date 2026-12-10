@@ -156,7 +156,7 @@ function MachineCapabilityPage(
   const assigned = !props.agent || props.agent.kind === "nyxbot" || props.agent.machines?.includes(machine.node_id);
   const capabilitySummary = Object.entries(machine.capabilities).filter(([, on]) => on).map(([key]) => translateUi(labels[key as keyof typeof labels])).join(" · ") || translateUi("All off");
   useDrawerSearchEntries([{ id: searchId, title: machine.name, breadcrumb: translateUi("Access") + " › " + translateUi("Machine access"),
-    keywords: [translateUi(needsSelection ? "Needs owner selection" : machine.mode === "separated" ? "Separate workspace and browser" : "Shared legacy access"), ...Object.values(labels).map(label => translateUi(label))].join(" "),
+    keywords: [translateUi(needsSelection ? "Approval needed" : machine.mode === "separated" ? "Separate workspace and browser" : "Shared legacy access"), ...Object.values(labels).map(label => translateUi(label))].join(" "),
     pages: [searchId], reveal: () => setOpen(true),
   }]);
   return (
@@ -165,7 +165,7 @@ function MachineCapabilityPage(
         <span className="block">{machine.name}</span>
         <span className="block type-secondary text-text-tertiary">
           {needsSelection
-            ? translateUi("Needs owner selection")
+            ? translateUi("Approval needed")
             : machine.mode === "separated"
               ? translateUi("Separate workspace and browser")
               : translateUi("Shared legacy access")}
@@ -228,12 +228,17 @@ export function MachineCapabilityForm({
     setLoginLabels(previous => Object.keys(previous).length === Object.keys(labels).length && Object.entries(labels).every(([id, name]) => previous[id] === name) ? previous : labels);
   }, []);
   const [contextResult, setContextResult] = useState<{ revision: number; response: MachineContextRequestResponse }>();
-  const contextRequest = contextResult?.revision === machine.revision ? contextResult.response : undefined;
+  const contextRequest = !disabled && machine.can_edit && contextResult?.revision === machine.revision
+    ? contextResult.response
+    : undefined;
   const [showLegacy, setShowLegacy] = useState(false);
   const [legacyAcceptedRevision, setLegacyAcceptedRevision] = useState<number>();
   const legacyAccepted = legacyAcceptedRevision === machine.revision;
   const needsSelection = machine.selection_required === true || machine.mode === "selection_required";
   const separationAvailable = machine.separated?.available === true && !machine.separated.reason;
+  const selectionDiagnostic = needsSelection && !machine.separated && machine.selection_reason
+    ? humanReason(machine.selection_reason, "")
+    : "";
   const form = useAppForm<MachineDraft>({ resolver: zodResolver(machineDraftSchema), defaultValues: machineDraft(machine) });
   const caps = form.watch("capabilities");
   const selectedLogins = form.watch("saved_login_ids");
@@ -296,14 +301,38 @@ export function MachineCapabilityForm({
     needsSelection ||
     !machine.can_edit ||
     !machine.protocol_v2;
-  const legacyControls = machine.can_edit && machine.mode !== "shared_legacy" ? <>
-    <GroupedRow><p className="text-warning">{translateUi(SHARED_LEGACY_WARNING)}</p></GroupedRow>
-    <GroupedRow asChild interactive><Label>
-      <span className="min-w-0 flex-1">{translateUi("I explicitly choose shared legacy access and acknowledge this warning.")}</span>
-      <Switch disabled={disabled || unavailable || dirty || stale || pending} checked={legacyAccepted} onCheckedChange={value => setLegacyAcceptedRevision(value === true ? machine.revision : undefined)} />
-    </Label></GroupedRow>
-    <GroupedRow asChild interactive><button type="button" disabled={disabled || unavailable || dirty || stale || !legacyAccepted || pending} onClick={() => void requestContext("shared_legacy")}>{translateUi("Request shared legacy owner approval")}</button></GroupedRow>
-  </> : null;
+  const legacyControls = machine.can_edit && machine.mode !== "shared_legacy" ? (
+    <>
+      <GroupedRow>
+        <div className="space-y-2">
+          <p>{translateUi("If shell commands are allowed, they run as the machine’s command user and may read node tokens, signing secrets, and stored credentials, even outside the workspace.")}</p>
+          <details className="text-warning">
+            <summary className="cursor-pointer">{translateUi("Shared access risks")}</summary>
+            <p className="mt-2">{translateUi(SHARED_LEGACY_WARNING)}</p>
+          </details>
+        </div>
+      </GroupedRow>
+      <GroupedRow asChild interactive>
+        <Label>
+          <span className="min-w-0 flex-1">{translateUi("I choose shared access and understand the risk of running commands.")}</span>
+          <Switch
+            disabled={disabled || unavailable || dirty || stale || pending}
+            checked={legacyAccepted}
+            onCheckedChange={value => setLegacyAcceptedRevision(value === true ? machine.revision : undefined)}
+          />
+        </Label>
+      </GroupedRow>
+      <GroupedRow asChild interactive>
+        <button
+          type="button"
+          disabled={disabled || unavailable || dirty || stale || !legacyAccepted || pending}
+          onClick={() => void requestContext("shared_legacy")}
+        >
+          {translateUi("Request approval for shared access")}
+        </button>
+      </GroupedRow>
+    </>
+  ) : null;
   return (
     <div className="space-y-6">
       {unavailable && onRefresh ? (
@@ -346,9 +375,14 @@ export function MachineCapabilityForm({
               </>
             ) : null}
             {dirty ? <p>{translateUi("Save or discard capability edits before requesting a workspace change. Owner approval requests use the saved permissions and apply separately from Save changes.")}</p> : null}
-            {contextRequest ? <div className="space-y-2"><p role="status">{translateUi("Owner approval requested in the NyxBot Assistant thread.")}</p><Link className="type-button underline underline-offset-4" to="/assistant" search={{ c: contextRequest.conversation_id, card: contextRequest.acknowledgement_id }}>{translateUi("Open owner approval card")}</Link></div> : null}
             {machine.saved_login_ids === null && machine.can_edit ? <p>{translateUi("Workspace approval requests start with no saved logins on this machine. Review Saved logins on this machine after approval.")}</p> : null}
             {agent?.kind === "specialist" && !agent.machines?.includes(machine.node_id) ? <><p>{translateUi("Saving capabilities also assigns this machine to the specialist.")}</p><p>{translateUi("Approving a workspace request also assigns this machine to the specialist.")}</p>{!machine.protocol_v2 || (needsSelection && !capabilityEditing) ? <p>{translateUi("Approving this request grants the capabilities currently available on this machine.")}</p> : null}</> : null}
+            {selectionDiagnostic ? (
+              <details>
+                <summary className="cursor-pointer">{translateUi("Diagnostic information")}</summary>
+                <p>{selectionDiagnostic}</p>
+              </details>
+            ) : null}
             <MachineSeparationSupport
               support={machine.separated}
               setupNote={machine.separated_setup_note}
@@ -384,13 +418,21 @@ export function MachineCapabilityForm({
           </>
         }
       >
-        {needsSelection ? <GroupedRow><p role="status" data-selection-reason={machine.selection_reason}>{humanReason(machine.execution_note ?? machine.selection_reason, "Execution is blocked until the owner chooses a supported separation mode or explicitly approves shared legacy access. Open Assistant → Machines to review and approve the selection.")}</p></GroupedRow> : null}
+        {needsSelection && !contextRequest ? (
+          <GroupedRow>
+            <p role="status">{translateUi(
+              machine.can_edit
+                ? "This agent needs your approval to use this machine. Choose an access option below."
+                : "The owner needs to approve this agent’s access before it can use this machine.",
+            )}</p>
+          </GroupedRow>
+        ) : null}
         <GroupedRow
           data-drawer-search-target={`machine-detail-${machine.node_id}`}
           title={translateUi("Workspace")}
           accessory={
             needsSelection
-              ? translateUi("Needs owner selection")
+              ? translateUi("Approval needed")
               : machine.mode === "separated"
                 ? translateUi("Separate workspace and browser")
                 : translateUi("Shared legacy")
@@ -409,8 +451,23 @@ export function MachineCapabilityForm({
           </GroupedRow>
         ) : null}
         {machine.mode === "separated" && separationAvailable && legacyControls ? <><GroupedRow asChild interactive><button type="button" aria-expanded={showLegacy} onClick={() => setShowLegacy(value => !value)}>{translateUi("Switch to shared legacy access (advanced)")}</button></GroupedRow>{showLegacy ? legacyControls : null}</> : legacyControls}
+        {contextRequest ? (
+          <GroupedRow>
+            <div className="flex flex-wrap items-center gap-3">
+              <p role="status">{translateUi("Approval requested. Review the request to continue.")}</p>
+              <Button asChild variant="outline" size="sm">
+                <Link
+                  to="/assistant"
+                  search={{ c: contextRequest.conversation_id, card: contextRequest.acknowledgement_id }}
+                >
+                  {translateUi("Review machine access approval")}
+                </Link>
+              </Button>
+            </div>
+          </GroupedRow>
+        ) : null}
       </GroupedList>
-      {contextRequest && !disabled && machine.can_edit ? <MachineContextReview key={contextRequest.acknowledgement_id} receipt={contextRequest} /> : null}
+      {contextRequest ? <MachineContextReview key={contextRequest.acknowledgement_id} receipt={contextRequest} /> : null}
       <form className="space-y-6" aria-label={translateUi("{{value1}} capabilities", { value1: machine.name })} onSubmit={save}>
       <GroupedList
         title={translateUi("Allowed capabilities")}

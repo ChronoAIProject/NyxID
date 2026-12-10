@@ -1,4 +1,5 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, fixtureWebServer, sharedPlaywright } from "./playwright.shared";
 
 /**
  * E2E harness for the assistant chat flows (docs/chat/07-testing-and-gaps.md).
@@ -21,20 +22,12 @@ export default defineConfig({
   testIgnore: ["**/platform-personal.spec.ts", "**/platform-setups.spec.ts"],
   fullyParallel: true,
   workers: 3,
-  forbidOnly: !!process.env.CI,
-  retries: 0,
-  reporter: [["list"]],
+  ...sharedPlaywright,
   timeout: 45_000,
   use: {
     baseURL: `http://localhost:${String(PORT)}`,
     trace: "retain-on-failure",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
-  webServer: {
-    env: { VITE_WEBSITE_TEMPLATE_APP_ORIGIN: "https://staging.nyxid.ai", VITE_WEBSITE_TEMPLATE_API_ORIGIN: `http://localhost:${String(PORT)}` },
-    command: `npm run dev -- --config vite.e2e.config.ts --mode test --port ${String(PORT)} --strictPort`,
-    url: `http://localhost:${String(PORT)}`,
-    reuseExistingServer: false,
-    timeout: 90_000,
-  },
+  projects: [{ name: "chromium", use: { ...desktopChrome } }],
+  webServer: fixtureWebServer(PORT, { templateOrigins: true }),
 });

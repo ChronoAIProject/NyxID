@@ -1325,7 +1325,6 @@ fn build_web_success_redirect_url(
     target: &SocialRedirectTarget,
     signup_has_name: Option<bool>,
 ) -> Option<String> {
-    // The release image builds with Rust 1.93, which has no `if let` match guards.
     if let (
         SocialRedirectTarget::Web {
             frontend_url,

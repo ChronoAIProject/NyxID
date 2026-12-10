@@ -987,6 +987,35 @@ test("a verified quiet-call terminal state shows Close without the stale idle wa
   f.harness.unmount();
 });
 
+test("a spoken hangup returns to chat once after the server closes the call", async () => {
+  const f = setup({ active: true });
+  f.voice.snapshot = {
+    ...snapshot,
+    session: {
+      ...snapshot.session,
+      state: "closing",
+      end_requested: true,
+      end_reason: "user_ended",
+    },
+  };
+  f.harness.render();
+  await f.harness.settle();
+  assert.deepEqual(f.events, []);
+
+  f.voice.connected = false;
+  f.voice.snapshot = {
+    ...f.voice.snapshot,
+    session: { ...f.voice.snapshot.session, state: "closed" },
+  };
+  f.harness.render();
+  await f.harness.settle();
+  f.harness.render();
+  await f.harness.settle();
+  assert.deepEqual(f.events, [["close"]]);
+  assert.equal(f.starts().length, 0);
+  f.harness.unmount();
+});
+
 for (const state of ["closed", "failed"] as const) {
   test(`a terminal ${state} conflict with end_requested offers Close without starting a replacement`, () => {
     const f = setup({
