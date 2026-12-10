@@ -8,6 +8,8 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { MachinePairPage, MachineSetupPage } from "./machine-setup";
+import * as machineHooks from "@/hooks/use-machines";
+import { api } from "@/lib/api-client";
 import userEvent from "@testing-library/user-event";
 import { machineSetupCommand, SHARED_LEGACY_WARNING } from "@/schemas/machines";
 const mock = vi.hoisted(() => ({
@@ -62,10 +64,11 @@ vi.mock("@/hooks/use-machines", () => ({
   useCreateMachineSetup: () => ({ mutateAsync: mock.create }),
   issueMachineSetup: mock.issue,
   useMachinePairPreview: () => ({ mutateAsync: mock.preview }),
-  useMachinePairDecision: () => ({ mutateAsync: mock.decide, data: mock.pairDecision, isPending: mock.pairPending }),
+  useMachinePairDecision: () => ({ reset: vi.fn(), mutateAsync: mock.decide, data: mock.pairDecision, isPending: mock.pairPending }),
 }));
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
   mock.setup = undefined;
   mock.pairDecision = undefined;
@@ -191,7 +194,7 @@ it.each([
   expect(screen.getByRole("status")).toHaveTextContent("Approved. Waiting for the machine");
   expect(screen.queryByRole("link", { name: "Review machine access" })).not.toBeInTheDocument();
 
-  mock.setup = { id: "machine-123", status };
+  mock.setup = { id: "machine-123", status, machine: { files: true } };
   view.rerender(<MachinePairPage />);
   const progress = screen.getByRole("status");
   expect(progress).toHaveTextContent("Machine connected");
@@ -292,7 +295,7 @@ vi.mock("@/hooks/use-orgs", () => ({ useOrg: () => ({ data: undefined }) }));
 it("shows actionable separation selection when the node reports no owner choice", () => {
   const client = new QueryClient();
   mock.search = { setup: "intent" };
-  mock.setup = { id: "intent", choices, status: "selection_required", selection_reason: "Upgrade the old node or explicitly choose legacy.", machine: null };
+  mock.setup = { id: "intent", choices, status: "selection_required", selection_reason: "Upgrade the old node or explicitly choose legacy.", machine: { files: true } };
   render(<QueryClientProvider client={client}><MachineSetupPage /></QueryClientProvider>);
   expect(screen.getByText(/machine access requires an owner separation choice/)).toBeInTheDocument();
   expect(screen.getByText("Upgrade the old node or explicitly choose legacy.")).toBeInTheDocument();
@@ -414,4 +417,62 @@ it("switches across self-hosted tabs without prompting when untouched", async ()
   await user.click(screen.getByRole("tab", { name: "This computer" }));
   expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
   expect(screen.getByRole("tab", { name: "This computer" })).toHaveAttribute("data-state", "active");
+});
+
+it("reopens a waiting setup with its issued choices locked", () => {
+  mock.search = { setup: "intent" };
+  mock.setup = {
+    id: "intent",
+    status: "waiting",
+    choices: {
+      ...choices, where: "vm", name: "build-runner", capabilities: ["browser", "files"],
+      automatic_updates: false, separation: "shared_legacy", legacy_warning_acknowledged: true,
+    },
+  };
+  render(<MachineSetupPage />);
+  expect(screen.getByLabelText("Machine name")).toHaveValue("build-runner");
+  expect(screen.getByLabelText("Machine name")).toBeDisabled();
+  expect(screen.getByRole("tab", { name: "Remote VM" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("checkbox", { name: /^Browser/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /^Files/ })).toBeChecked();
+  expect(screen.getByRole("switch", { name: /Update automatically/ })).not.toBeChecked();
+  expect(screen.getByRole("switch", { name: /I explicitly accept/ })).toBeChecked();
+});
+
+it("clears the previous pairing conflict and choices when reviewing another device", async () => {
+  const hooks = await vi.importActual<typeof machineHooks>("@/hooks/use-machines");
+  vi.spyOn(machineHooks, "useMachinePairDecision").mockImplementation(hooks.useMachinePairDecision);
+  const post = vi.spyOn(api, "post").mockRejectedValueOnce(new Error("Pairing was already decided or expired"));
+  mock.search = { code: "ABCD-2345" };
+  mock.preview.mockResolvedValueOnce({ hostname: "first-vm", choices })
+    .mockResolvedValueOnce({ hostname: "second-vm", choices });
+  render(<QueryClientProvider client={new QueryClient()}><MachinePairPage /></QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "Review" }));
+  await screen.findByText("first-vm");
+  fireEvent.click(screen.getByRole("switch", { name: /I started this setup/ }));
+  fireEvent.click(screen.getByRole("switch", { name: /Update automatically/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Pairing was already decided or expired");
+  fireEvent.change(screen.getByRole("textbox", { name: "Pairing code" }), { target: { value: "BCDE-3456" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review" }));
+  await screen.findByText("second-vm");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Approve pairing" })).toBeDisabled();
+  expect(screen.getByRole("switch", { name: /Update automatically/ })).toBeChecked();
+  post.mockResolvedValueOnce({ id: "second", status: "declined" });
+  fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("Pairing declined.");
+  expect(post).toHaveBeenLastCalledWith("/machines/pair/decide", {
+    code: "BCDE-3456", approve: false, automatic_updates: true,
+  });
+});
+
+it.each(["selection_required", "connected", "offline", "permissions_missing"])("drops the stale %s destination for a removed machine", (status) => {
+  mock.search = { setup: "retired" };
+  mock.setup = { id: "retired", choices, status, machine: null, selection_reason: null };
+  render(<MachineSetupPage />);
+  expect(screen.getByRole("status")).toHaveTextContent(/removed/i);
+  expect(screen.getByRole("status")).not.toHaveTextContent(/connected/i);
+  expect(screen.queryByRole("link", { name: /Review machine separation|Open machine settings/ })).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Machines" })).toHaveAttribute("href", "/assistant/machines");
 });

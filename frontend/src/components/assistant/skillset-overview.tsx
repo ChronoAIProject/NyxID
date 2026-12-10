@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import { MarkdownContent } from "./blocks/text-block";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
@@ -51,6 +51,17 @@ export function SkillsetContent({ data }: { readonly data: SkillsetOverviewData 
   </section>;
 }
 
+function LearnBackLink() {
+  const { t } = useUiTranslation();
+  const router = useRouter();
+  const hash = router.state.location.state.learnOriginHash;
+  return <Button asChild variant="ghost"><Link to="/assistant/learn" hash={hash} onClick={(event) => {
+    if (hash === undefined || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    router.history.back();
+  }}>{t("Back")}</Link></Button>;
+}
+
 export function SkillsetOverview({ template, setupId, conversationId, available = true, fromLearn = false }: {
   readonly template: SkillTemplateIdentity;
   readonly setupId?: string;
@@ -61,6 +72,10 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
   const { t } = useUiTranslation();
   const owner = useAuthStore((s) => s.user?.id);
   const navigate = useNavigate();
+  const content = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (fromLearn) content.current?.focus({ preventScroll: true });
+  }, [fromLearn, template.slug]);
   const [phase, setPhase] = useState<Phase>(available ? "loading" : "error");
   const [storedData, setData] = useState<{ owner: string; data: TemplateOverview }>();
   const data = storedData && storedData.owner === owner ? storedData.data : undefined;
@@ -153,7 +168,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
   const conflict = failure === "legacy" || failure === "different" || failure === "full" || (data?.kind === "skillset" && ["different_pin", "capacity_full"].includes(data.attachment.state));
   const dead = data?.launch?.state === "cancelled" || data?.launch?.state === "unavailable";
   const busy = phase === "loading" || phase === "starting" || phase === "checking";
-  return <div className="space-y-5" aria-busy={busy}>
+  return <div ref={content} role={fromLearn ? "region" : undefined} aria-label={fromLearn ? template.title() : undefined} tabIndex={fromLearn ? -1 : undefined} className="space-y-5" aria-busy={busy}>
     {data?.kind === "skillset" ? <SkillsetContent data={data} /> : data?.kind === "skill" ? <SkillTemplateOverview data={data} card={"inputs" in template ? template as SkillTemplate : undefined} /> : null}
     {!available && <p role="alert" className="type-body text-muted-foreground">{t("Enable NyxBot to use this template.")}</p>}
     {busy && <div className="flex flex-wrap items-center gap-3"><p role="status" className="type-body text-muted-foreground">{phase === "starting" ? t("Verifying and starting your workflow…") : phase === "checking" ? t("Checking whether Start finished…") : t("Reading the pinned Ornn overview…")}</p><Button variant="outline" onClick={() => active.current?.abort()}>{t("Cancel")}</Button></div>}
@@ -166,7 +181,7 @@ export function SkillsetOverview({ template, setupId, conversationId, available 
       {!conversationId && !busy && data && !dead && !conflict && phase === "ready" && <Button variant="primary" onClick={() => void start()}>{data.kind === "skill" ? t("Start skill") : data.attachment.state === "not_attached" ? t("Load & start") : t("Start")}</Button>}
       {!busy && (phase === "error" || phase === "cancelled") && <Button onClick={() => data?.kind === "skill" && failure !== "catalog" ? void start() : void load()}>{t("Retry")}</Button>}
       {(conflict || dead) && <Button asChild variant="outline"><Link to="/assistant" search={{ details: "skills" }}>{t("Manage NyxBot skills")}</Link></Button>}
-      {!conversationId && <Button asChild variant="ghost"><Link to={fromLearn ? "/assistant/learn" : "/testing"}>{busy || fromLearn ? t("Back") : t("Choose another template")}</Link></Button>}
+      {!conversationId && (fromLearn ? <LearnBackLink /> : <Button asChild variant="ghost"><Link to="/testing">{busy ? t("Back") : t("Choose another template")}</Link></Button>)}
     </div>
   </div>;
 }

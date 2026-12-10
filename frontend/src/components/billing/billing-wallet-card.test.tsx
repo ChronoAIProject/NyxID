@@ -101,6 +101,23 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
     expect(screen.getByRole("spinbutton")).toHaveValue(25);
   });
 
+  it.each([
+    [undefined, "10000001", "10,000,000", "10000000"],
+    [{ unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 }, "501", "500", "500"],
+  ] as const)("describes the purchase maximum when the amount exceeds it (%s)", async (offer, over, limit, valid) => {
+    render(actions({ topUpOpen: true, wallet: billingWallet({ stripe_funded: !!offer, stripe_purchase_offer: offer }) }));
+    const input = screen.getByRole("spinbutton");
+    const pay = screen.getByRole("button", { name: "Continue to payment" });
+    fireEvent.change(input, { target: { value: over } });
+    const message = `Maximum purchase: ${limit} credits.`;
+    expect(input).toHaveAccessibleDescription(message);
+    expect(screen.getByText(message)).toBeVisible();
+    expect(pay).toBeDisabled();
+    fireEvent.change(input, { target: { value: valid } });
+    expect(input).toHaveAccessibleDescription(/Subtotal/);
+    expect(pay).toBeEnabled();
+  });
+
   it("selects US$20 and sends the exact whole-credit quantity for each dollar preset", async () => {
     const user = userEvent.setup();
     const onTopUp = vi.fn().mockResolvedValue(undefined);

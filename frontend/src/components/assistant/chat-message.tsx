@@ -1501,6 +1501,7 @@ export function ChatMessageList({
     focusedRef.current = focusMessageId;
     followingRef.current = false;
     if (windowed) virtualizer.scrollToIndex(focusIndex, { align: "center" });
+    else scrollRef.current?.querySelector(`[data-chat-message-index="${focusIndex}"]`)?.scrollIntoView({ block: "center" });
   }, [focusIndex, focusMessageId, virtualizer, windowed]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;

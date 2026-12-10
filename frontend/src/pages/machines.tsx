@@ -10,7 +10,7 @@ import {
   MachineIsolationBadge,
   MachineSharingBadge,
 } from "@/components/shared/machine-isolation";
-import { useState, type ReactNode } from "react";
+import { useRef, type MouseEventHandler, type ReactNode } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Monitor, History, Plus } from "lucide-react";
 import { useMachineUpdates } from "@/hooks/use-machines";
@@ -41,7 +41,7 @@ function MachineCard({ name, hosting, status, onOpen, actions, children }: {
   readonly name: string;
   readonly hosting: string;
   readonly status: ReactNode;
-  readonly onOpen: () => void;
+  readonly onOpen: MouseEventHandler<HTMLButtonElement>;
   readonly actions?: ReactNode;
   readonly children: ReactNode;
 }) {
@@ -68,16 +68,16 @@ function connectionLabel(node: NodeInfo) {
   return node.owner.kind === "org" ? translateUi("Organization connection") : translateUi("Personal connection");
 }
 
-function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefresh, refreshing, inSheet }: {
+function ConnectedMachineDetail({ node, update, section, onClose, onRefresh, refreshing, inSheet }: {
   readonly node: NodeInfo;
   readonly update?: MachineUpdateStatus;
-  readonly initialSection?: MachineDetailSection;
+  readonly section?: MachineDetailSection;
   readonly onClose: () => void;
   readonly onRefresh: () => void;
   readonly refreshing: boolean;
   readonly inSheet?: boolean;
 }) {
-  const [tab, setTab] = useState<string>(initialSection ?? "overview");
+  const navigate = useNavigate();
   return (
     <MachineDetailLayout
       name={node.name}
@@ -87,8 +87,12 @@ function ConnectedMachineDetail({ node, update, initialSection, onClose, onRefre
       sharing={<MachineSharingBadge />}
       onRefresh={onRefresh}
       refreshing={refreshing}
-      tab={tab}
-      onTabChange={setTab}
+      tab={section ?? "overview"}
+      onTabChange={(value) => void navigate({
+        to: "/assistant/machines",
+        search: (prev) => ({ ...prev, machine: node.id, section: value === "overview" ? undefined : value }),
+        replace: true,
+      })}
       onClose={onClose}
       inSheet={inSheet}
       panels={{
@@ -108,8 +112,8 @@ function SelfHostedMachineCard({
   update,
 }: {
   readonly node: NodeInfo;
-  readonly onSettings: () => void;
-  readonly onActivity: () => void;
+  readonly onSettings: MouseEventHandler<HTMLButtonElement>;
+  readonly onActivity: MouseEventHandler<HTMLButtonElement>;
   readonly update?: MachineUpdateStatus;
 }) {
   useUiTranslation();
@@ -122,7 +126,7 @@ function SelfHostedMachineCard({
       onOpen={onSettings}
       actions={
         <>
-          {(machine.computer || machine.browser) && (node.is_connected ? <Button asChild>
+          {machine.computer && (node.is_connected ? <Button asChild>
             <Link to="/assistant/machines/$nodeId/desktop" params={{ nodeId: node.id }}>{translateUi("Watch / Take over desktop")}</Link>
           </Button> : <Button disabled>{translateUi("Watch / Take over desktop")}</Button>)}
           <Button onClick={onActivity}><History />{translateUi("Activity")}</Button>
@@ -139,6 +143,9 @@ function SelfHostedMachineCard({
         {machineCapabilityLabels(nodeCapabilities(machine)).join(" · ")}{" "}
         · {machine.os} / {machine.arch}
       </p>
+      {machine.browser && !machine.computer && (
+        <p>{translateUi("Enable Computer on this machine to use the live desktop.")}</p>
+      )}
       <p className="text-14 text-muted-foreground">
         {node.owner.display_name} ·{" "}
         {node.is_connected ? translateUi("Connected") : translateUi("Disconnected")}
@@ -169,14 +176,7 @@ function MachinesContent() {
   const updates = useMachineUpdates();
   const orgs = useOrgs();
   const userId = useAuthStore((state) => state.user?.id);
-  const [selectedId, setSelectedId] = useState<string | undefined>(
-    search.machine,
-  );
-  const [linkedMachine, setLinkedMachine] = useState(search.machine);
-  if (linkedMachine !== search.machine) {
-    setLinkedMachine(search.machine);
-    setSelectedId(search.machine);
-  }
+  const opener = useRef<HTMLButtonElement | null>(null);
   const adminOrgs = new Set(
     orgs.data?.filter((org) => org.your_role === "admin").map((org) => org.id),
   );
@@ -191,19 +191,18 @@ function MachinesContent() {
       (node.owner.id === userId ||
         (node.owner.kind === "org" && adminOrgs.has(node.owner.id))),
   );
-  const selected = machines.find((node) => node.id === selectedId);
+  const selected = machines.find((node) => node.id === search.machine);
   const knownSelfHosted = (nodes.data ?? []).some(
-    (node) => node.id === selectedId && isSelfHostedMachine(node),
+    (node) => node.id === search.machine && isSelfHostedMachine(node),
   );
-  function openMachine(machineId: string, section?: MachineDetailSection) {
-    setSelectedId(machineId);
+  function openMachine(button: HTMLButtonElement, machineId: string, section?: MachineDetailSection) {
+    opener.current = button;
     void navigate({
       to: "/assistant/machines",
       search: { machine: machineId, section },
     });
   }
   function closeMachine() {
-    setSelectedId(undefined);
     void navigate({ to: "/assistant/machines", search: search.tab === "logins" ? { tab: "logins" } : {} });
   }
   return (
@@ -258,8 +257,8 @@ function MachinesContent() {
                 key={node.id}
                 node={node}
                 update={updates.data?.find((row) => row.node_id === node.id)}
-                onSettings={() => openMachine(node.id)}
-                onActivity={() => openMachine(node.id, "activity")}
+                onSettings={(event) => openMachine(event.currentTarget, node.id)}
+                onActivity={(event) => openMachine(event.currentTarget, node.id, "activity")}
               />
             ))}
           </div>
@@ -272,18 +271,30 @@ function MachinesContent() {
         open={Boolean(selected)}
         onOpenChange={(open) => { if (!open) closeMachine(); }}
       >
-        <SheetContent side="panel" overlayClassName={ASSISTANT_PANEL_SCRIM} className="min-w-0 overflow-y-auto p-[18px]">
+        <SheetContent
+          side="panel"
+          overlayClassName={ASSISTANT_PANEL_SCRIM}
+          className="min-w-0 overflow-y-auto p-[18px]"
+          onCloseAutoFocus={(event) => {
+            const button = opener.current;
+            opener.current = null;
+            if (button?.isConnected) {
+              event.preventDefault();
+              button.focus();
+            }
+          }}
+        >
           <SheetHeader className="sr-only h-0 overflow-hidden p-0">
             <SheetTitle>{translateUi("Machine details")}</SheetTitle>
             <SheetDescription>{translateUi("Overview, access, activity and settings for this machine.")}</SheetDescription>
           </SheetHeader>
           {selected ? (
             <ConnectedMachineDetail
-              key={`${userId}:${selected.id}:${search.section ?? ""}`}
+              key={`${userId}:${selected.id}`}
               node={selected}
               onRefresh={() => void nodes.refetch()}
               refreshing={nodes.isFetching}
-              initialSection={search.section}
+              section={search.section}
               update={updates.data?.find((row) => row.node_id === selected.id)}
               onClose={closeMachine}
               inSheet

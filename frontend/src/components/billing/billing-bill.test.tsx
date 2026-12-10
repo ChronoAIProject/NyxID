@@ -246,3 +246,13 @@ describe("invoice PDF refusal matrix", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(expected);
   });
 });
+
+it.each([
+  ["zh-CN", "本账单仅列出由钱包支付的用量。赠送额度或免费配额抵扣的用量不计入账单，也不征税。"],
+  ["zh-TW", "本帳單僅列出由錢包支付的用量。贈送額度或免費配額折抵的用量不列入帳單，也不課稅。"],
+])("shows the wallet-only tax disclosure and paid invoice state in %s", async (language, disclosure) => {
+  await appI18n.changeLanguage(language);
+  render(<BillingBill enabled />);
+  expect(screen.getByText(disclosure)).toBeVisible();
+  expect(screen.getByText(/· 已付款$/)).toBeVisible();
+});

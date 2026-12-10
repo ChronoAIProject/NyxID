@@ -8,32 +8,28 @@ criteria to automated coverage and gives repeatable performance commands.
 
 Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
 
-The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, who manages it, its status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. **Managed by NyxID** identifies a machine NyxID provisions and runs. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
+The Machines tab lists connected computers, VMs and containers. Each card shows the machine name, owner, status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. The cards show node information and available desktop or activity actions. The card and Overview offer the live desktop when the node advertises **Computer**. A browser-only card explains which capability to enable.
 
 ### Choose where the machine runs
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice remains visible for every account. When hosted creation is unavailable, it explains the account status without offering creation. |
 | **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
-For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. The creation screen shows the machine size, runtime terms and what happens to workspace files. Open **Technical details and policies** for platform checks, quota observations, job limits and retention. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
-
-For a new setup from **Add a machine**, **Managed by NyxID** opens first by default. When hosted creation is unavailable, it explains the account status without mounting a creation form. When enabled, the hosted form starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
+**Add a machine** opens on **This computer**. All three install methods start with all tools off. Personal and organization connections require at least one tool before you can generate a setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. The specialist assignment is optional. Reopening an issued setup shows the saved install method, name, capabilities and update preference as read-only fields.
 
 For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
 ### What you can change after setup
 
+Machine details links identify the machine with `machine` and the selected detail tab with `section`. Overview is the default. Switching detail tabs replaces the current history entry. Closing details returns focus to the card button that opened it when that button is still present.
+
 | Where | Owner controls |
 | --- | --- |
 | **Details → Access**, all machine types | Assign or remove specialists, review each agent’s workspace, and edit its allowed tools when the machine and account support it. Each agent can use only tools enabled on the machine. |
-| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
-| **Details**, machines managed by NyxID | Pause, resume or delete the machine. **Settings and rules** shows the current confirmation policy and fixed resource limits. The machine’s name and enabled tools are chosen at creation. Its resource profile is fixed at 2 vCPU, 2 GiB RAM and a 20 GiB workspace. |
-
-For example, on a managed machine created with Browser only, you can grant a specialist Secure browser access later. Enabling shell commands for that specialist requires a machine created with Commands enabled.
+| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. Discard restores the latest saved confirmation and saved-login settings and clears the automatic-update draft. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
 
 ### Give an agent access
 
@@ -49,7 +45,7 @@ Open the selected agent’s chat and name the machine and the action. The agent 
 
 These rules also apply to agent threads in group chats. Guest turns and shared-agent recipients cannot run machine tools. For organization specialists, NyxID checks the acting member’s live organization access and the specialist’s grants.
 
-Every machine detail starts with its name, management label, refresh and close controls, status, enabled tools and workspace sharing. The tabs follow immediately. **Overview**, **Access**, **Activity**, and **Settings and rules** appear first on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. On a NyxID-managed machine, Overview shows pause or resume controls and any pending or failed operation. Activity holds successful operations and lifecycle events. Settings and rules shows the runtime policy. Managed machines also have tabs for Jobs, Confirmations and Billing. The sheet has one close control, which checks unsaved drafts. Its tabs scroll horizontally, show a trailing fade when more tabs are available, and reveal the selected tab after linked or programmatic navigation.
+Every machine detail starts with its name, management label, refresh and close controls, status, enabled tools and workspace sharing. The tabs follow immediately. **Overview**, **Access**, **Activity**, and **Settings and rules** appear first on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. The sheet has one close control, which checks unsaved drafts. Its tabs scroll horizontally, show a trailing fade when more tabs are available, and reveal the selected tab after linked or programmatic navigation.
 
 For a cloud task, ask NyxBot for the result in chat. NyxBot can reuse or create a CMA environment when the task needs one. Follow progress in the chat’s task card. To inspect or manage that specific environment, open **View execution → Environment**. If setup stopped before the task had an agent, owners with CMA Sandboxes enabled can search for **Sandboxes** to review their allocation and recovery options. Use **Machines** when you want an agent to work on a particular computer.
 
@@ -59,7 +55,6 @@ In the selected agent's owner chat, give the machine name and a page-specific re
 
 | What you see | What to check |
 | --- | --- |
-| A hosted machine is **Reconciling** | Open its current operation in Details to see which provisioning step is pending and how many of the 10 provisioning checks have run. Use **Retry provisioning check** to request another check or **Cancel provisioning** to stop creation. Provider quota, capacity, retry-limit and timeout reasons remain visible while the safety pause is confirmed; resume is available after the pause. |
 | A self-hosted machine is **Disconnected** | Check the node daemon on the host where you ran setup. Use `nyxid node machine status` to inspect its local state. |
 | The node is online and **Workspace** shows **Approval needed** | Open **Machines → Details → Access**, select the agent, and request the intended workspace mode. Use **Review machine access approval** to find the card. |
 | The workspace is approved and the browser tool is unavailable | Check that the machine has Browser enabled and the selected agent has Secure browser access. |
@@ -98,7 +93,7 @@ tools. The options list contains machines eligible for access review, including
 machines that still need an owner selection.
 
 Capability drafts survive polling, refresh failures and permission-revision
-changes in both Agent details and Machines → Details → Access for connected and hosted machines. When the saved machine
+changes in both Agent details and Machines → Details → Access for connected machines. When the saved machine
 permissions, workspace mode or editing authority change, the draft stays visible
 and saving is blocked until **Discard edits and reload** or Discard accepts the
 current server state. A revision change that leaves those values unchanged adopts
@@ -156,7 +151,7 @@ the form to the accepted revision and values. A blocked draft names its machine
 in the pinned save bar and explains the required recovery. Inline refresh remains
 available inside a nested editor. Browser-dependent controls explain their
 prerequisite, and disabling Secure browser clears Computer and Developer browser.
-Both self-hosted and hosted setup apply the same Browser/Computer dependency.
+Machine setup also requires Browser for Computer.
 Machine and login inventory queries run only for the requested picker; read-only
 Retry remains usable. Read-only organization members resolve names only from an
 already-authorized node cache and never invoke the maintainer-only machine read.
@@ -479,9 +474,9 @@ model knows when to use them. Names:
   On first start it registers with `NYXID_NODE_TOKEN` and persists its identity
   in a volume. `nyxid node docker … --machine` uses it.
 - **Web (Assistant → Machines page):**
-  - An "Add a machine" flow with tabs for Managed by NyxID (default), this computer, a remote VM and Docker. The hosted option explains account availability when creation is disabled.
-    Self-hosted tabs mint a registration token through the existing register-token API and
-    show the exact commands.
+  - **Add a machine** offers **This computer** (default), **Remote VM** and **Docker**.
+    After review, the page requests a single-use token from `POST /machines/setups/{id}/token`
+    and shows the command for the selected install method.
   - A plain safety note: use a VM or container, not your personal computer.
     Agents act with that user's full access, and prompt injection is possible.
     On a non-separated machine, commands can read the node token, signing
@@ -525,7 +520,9 @@ owner opens, or on the machine itself, never in tool results or the transcript.
          `nyxid node setup` with the token and the chosen capabilities;
        - Docker: one `docker run` with the token in an env var.
    - The page shows live progress: waiting for the machine, connected, and each
-     enabled capability. When done it links back to the chat.
+     enabled capability. The open page follows the node offline and back online.
+     If a paired machine loses its profile or is removed, progress links to **Machines**.
+     A setup started from chat also links back to that conversation.
 2. **Pairing code**, for a machine the owner is already logged in to, e.g.
    over SSH:
    - The owner runs `nyxid node setup --machine [--computer]` with no token.
@@ -533,7 +530,8 @@ owner opens, or on the machine itself, never in tool results or the transcript.
      in the device-login flow (`docs/DEVICE_LOGIN_PROTOCOL.md`).
    - To approve, the owner opens the link (the page shows the machine's
      hostname, OS, IP and requested capabilities, and requires an explicit
-     confirm), or tells NyxBot the code.
+     confirm), or tells NyxBot the code. Reviewing another code clears the previous
+     request’s decision feedback and starts a fresh confirmation.
    - If told the code, NyxBot calls `nyxid__machine_pair { code }`. That raises
      an action card showing the same machine details, which only the owner can
      decide (code-quoted confirmation in chat apps, as for other cards).
@@ -696,7 +694,10 @@ logging to a website and then hand back the control to nyxbot".
   - **Take control** switches the controller to the owner. The owner's mouse,
     keyboard (including typing and shortcuts), scroll and clipboard paste in the
     panel drive the machine after a takeover request and an owner-control
-    state. The button suppresses repeat clicks while its local takeover intent
+    state. While takeover is pending, the web viewer explains when typing can
+    begin. A new grant clears prior keyboard focus on the canvas. The owner
+    clicks or tabs to the screen after confirmation to send keyboard input.
+    The button suppresses repeat clicks while its local takeover intent
     is pending. The viewer clears queued movement when it locally accepts a
     new grant; subsequent owner-control states preserve its queued movement.
     State and error messages carry no request correlation or grant identity:
