@@ -2,7 +2,12 @@ use super::*;
 use crate::services::machine_desktop_relay::{
     DesktopRelayEnd, DesktopWriter, OVERFLOW_MESSAGE, WRITE_BUDGET,
 };
+use std::time::Instant;
 use tokio::time::timeout;
+
+pub(super) async fn send_json(socket: &mut WebSocket, value: Value) -> bool {
+    send_view_json(&mut DesktopWriter::default(), socket, value).await
+}
 
 pub(super) async fn relay(
     state: AppState,
@@ -16,12 +21,17 @@ pub(super) async fn relay(
     let viewer = uuid::Uuid::new_v4().to_string();
     let mut started = false;
     let mut node_exchange_ended = false;
+    let mut setup_failure = None;
     let mut relay_failure = None;
     let mut writer = DesktopWriter::default();
+    let mut admitted = None;
     let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
     // Resource/session checks stay independent of every setup and I/O await.
     let authority_ended = async {
-        let mut interval = tokio::time::interval(AUTHORITY_INTERVAL);
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + AUTHORITY_INTERVAL,
+            AUTHORITY_INTERVAL,
+        );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -30,36 +40,20 @@ pub(super) async fn relay(
             }
         }
     };
-    // No subscription or node effect may race the first successful check.
-    if authority.check().await.is_err() {
-        close_authority(&mut socket).await;
-        return;
-    }
     let authority_failed = tokio::select! {
         biased;
         _ = authority_ended => true,
         _ = async {
-    let Ok(mut frames) = state
-        .node_dispatch
-        .open_machine_desktop(&node.id, &row.session_id)
-        .await
-    else {
-        node_exchange_ended = true;
-        return;
+    let (ready, mut frames) = match startup::open(&authority, &mut socket, &secret).await {
+        Ok(opened) => opened,
+        Err(failure) => {
+            setup_failure = Some(failure);
+            return;
+        }
     };
+    let ready = admitted.insert(ready);
     let terminal = frames.terminal();
     let viewing = async {
-    if authority.command(
-        Operation::DesktopOpen,
-        json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id,"refresh_frame":true}),
-        &secret,
-    )
-    .await
-    .is_err()
-    {
-        node_exchange_ended = true;
-        return;
-    }
     audit(&state, &row, "session_start");
     started = true;
     if !send_view_json(&mut writer,
@@ -104,7 +98,7 @@ pub(super) async fn relay(
                     break;
                 }
                 if authority.command(
-                    Operation::DesktopOpen,
+                    ready, Operation::DesktopOpen,
                     json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id}),
                     &secret,
                 )
@@ -196,8 +190,7 @@ pub(super) async fn relay(
                         .encode() else {
                             break;
                         };
-                        if frames.send_input(&state.node_dispatch, frame)
-                            .is_err()
+                        if frames.send_input(&state.node_dispatch, frame).is_err()
                         {
                             node_exchange_ended = true;
                             break;
@@ -224,7 +217,7 @@ pub(super) async fn relay(
                                 Some("refresh_frame") => {
                                     if last_refresh.elapsed() >= Duration::from_secs(1) {
                                         authority.command(
-                                            Operation::DesktopOpen,
+                                            ready, Operation::DesktopOpen,
                                             json!({
                                                 "display": row.display,
                                                 "session_id": row.session_id,
@@ -243,7 +236,7 @@ pub(super) async fn relay(
                                         engine::request_stop(&state.db, &row.user_id, id).await?;
                                     }
                                     authority.command(
-                                        Operation::DesktopControl,
+                                        ready, Operation::DesktopControl,
                                         json!({
                                             "display":row.display,"session_id":row.session_id,
                                             "context_id":row.context_id,
@@ -274,7 +267,7 @@ pub(super) async fn relay(
                                     )
                                     .await?;
                                     authority.command(
-                                        Operation::DesktopControl,
+                                        ready, Operation::DesktopControl,
                                         json!({
                                             "display":row.display,"session_id":row.session_id,
                                             "context_id":row.context_id,
@@ -345,66 +338,20 @@ pub(super) async fn relay(
     }
         } => false,
     };
-    if !writer.can_close() {
-        if started {
-            audit(&state, &row, "session_end");
-        }
-        return;
-    }
-    if authority_failed || authority.failed.load(std::sync::atomic::Ordering::Relaxed) {
-        close_authority(&mut socket).await;
-    } else if let Some(end) = relay_failure {
-        close_relay(&mut socket, end).await;
-    } else if node_exchange_ended
-        && tokio::time::timeout(
-            AUTHORITY_TIMEOUT,
-            state.node_dispatch.confirms_node_offline(&node.id),
-        )
-        .await
-        .unwrap_or(false)
-    {
-        if authority.fresh().await.is_err() {
-            close_authority(&mut socket).await;
-        } else {
-            close_node_offline(&mut socket).await;
+    if writer.can_close() {
+        if let Some(failure) = setup_failure {
+            startup::close(&mut socket, failure).await;
+        } else if authority_failed || authority.failed() {
+            startup::close(&mut socket, startup::Failure::Policy).await;
+        } else if let Some(end) = relay_failure {
+            close_relay(&mut socket, end).await;
+        } else if node_exchange_ended && let Some(ready) = admitted.as_ref() {
+            startup::close_exchange(&authority, &mut socket, ready).await;
         }
     }
     if started {
         audit(&state, &row, "session_end");
     }
-}
-
-async fn close_node_offline(socket: &mut WebSocket) {
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        if socket
-            .send(Message::Text(
-                json!({"type":"error","code":"node_offline"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .is_ok()
-        {
-            let _ = socket
-                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                    code: 1013,
-                    reason: "node_offline".into(),
-                })))
-                .await;
-        }
-    })
-    .await;
-}
-
-async fn close_authority(socket: &mut WebSocket) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-            code: 1008,
-            reason: "Desktop session ended".into(),
-        }))),
-    )
-    .await;
 }
 
 async fn send_view_json(writer: &mut DesktopWriter, socket: &mut WebSocket, value: Value) -> bool {
@@ -414,7 +361,7 @@ async fn send_view_json(writer: &mut DesktopWriter, socket: &mut WebSocket, valu
         .is_ok()
 }
 
-async fn close_relay(socket: &mut WebSocket, end: DesktopRelayEnd) {
+pub(super) async fn close_relay(socket: &mut WebSocket, end: DesktopRelayEnd) {
     let message = match end {
         DesktopRelayEnd::Overflow => OVERFLOW_MESSAGE,
         _ => "The desktop connection was interrupted. Review the remote state before reconnecting.",

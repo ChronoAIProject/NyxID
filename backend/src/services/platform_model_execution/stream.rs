@@ -332,11 +332,7 @@ impl Decoder {
                         let c = &candidates[0];
                         if let Some(parts) = c["content"]["parts"].as_array() {
                             for part in parts {
-                                if part.get("thoughtSignature").is_some()
-                                    && (self.contract.is_none() || !part["text"].is_string())
-                                {
-                                    return Err(invalid_response());
-                                }
+                                adapters::gemini_call_signature(part, self.contract.is_some())?;
                                 if let Some(t) = part["text"].as_str()
                                     && part["thought"] != true
                                 {
@@ -455,7 +451,7 @@ impl Decoder {
         Ok((
             match &self.contract {
                 Some(c) => adapters::output_contract(self.native, &self.body, id, c),
-                None => adapters::output(self.native, &self.body, id),
+                None => adapters::output(self.native, &self.body, id, false),
             },
             self.evidence(usage)?,
         ))

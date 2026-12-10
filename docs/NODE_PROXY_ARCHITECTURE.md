@@ -698,6 +698,13 @@ pub struct CreateBindingRequest {
 }
 ```
 
+The owner node responses preserve the last machine profile for capability and
+offline display. When the live owner has `capabilities_resolved=false`, the
+response projects `machine.computer_ready=false` using the same node snapshot.
+Once the current owner resolves capabilities, the response exposes that
+profile’s driver readiness. The [desktop admission contract](MACHINE_NODES.md#d15-live-desktop-watch-the-agent-take-over-hand-back)
+defines when a viewer can open the current connection.
+
 ### node_ws.rs -- WebSocket Handler
 
 Handles WebSocket connections from node agents. Not behind standard auth middleware; authentication happens via the WS protocol.

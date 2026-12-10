@@ -810,8 +810,9 @@ cumulative-floor residue. No native routing identity enters those records.
 Streaming uses bounded SSE framing, cumulative snapshots (never sums snapshots),
 sequence duplicate checks where the protocol provides them, and final-usage
 validation. Text may be delivered incrementally; function arguments are released
-only when complete. Native identifiers, headers, reasoning state, signatures and
-error bodies are omitted. Cancel/disconnect drops transport. Authoritative final
+only when complete. Gemini v2 commits signed function-call state before sending
+the tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
+state, signatures and error bodies. Cancel/disconnect drops transport. Authoritative final
 usage already received still settles; absent, malformed, truncated or
 out-of-contract evidence leaves a hold with `model_usage_pending`.
 
@@ -1158,13 +1159,26 @@ the exact configured TTL breakdown.
 
 Current Claude thinking blocks and Gemini text-part signatures are private and
 may be omitted from public text output without changing aggregate billing.
-**Signed tool continuations remain a gap:** [Gemini thought signatures](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
-can be mandatory for function-call continuation; Claude thinking plus tool calls
-also needs a separately reviewed state bridge. NyxID refuses those outputs rather
-than fabricating state or silently dropping a required signature. Valid final
-usage still settles; without final evidence the hold remains pending. Admins
-must not advertise those continuation capabilities as verified by this contract.
+For Gemini, including `gemini.generate.v2`, NyxID encrypts each function-call signature and
+commits it before returning the public call in a response body or stream. It
+binds the signature to the authenticated acting person, the public model ID
+and the generated tool call ID. Records expire one hour after capture, allowing
+a 35-minute tool turn to finish with scheduling margin. A continuation looks
+up the request's call IDs together and restores each unexpired signature on
+its original function-call part, including signed steps before the latest step.
+A parallel call with no signature stays unsigned. A missing or expired record
+leaves validation to Vertex. NyxID never fabricates a signature and refuses
+client-supplied signature fields. V2 discards text-part signatures and historical
+contracts retain their text-part refusal.
+[Gemini thought signatures](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
+
+During a rolling upgrade, an old replica neither stores nor reattaches
+signatures. When a new replica issues a signed call and an old replica handles
+its continuation, Vertex can return its existing missing-signature refusal.
+Claude thinking combined with tool use remains unsupported. Failure to retain
+a signature withholds the call. Valid final usage settles and missing final
+evidence leaves the hold pending.
 Provider-hosted tools (including Responses `tool_usage`), new TTLs, fast/priority
-pricing, audio/video/generated-image classes, variant-specific prices and native
+pricing, audio/video/generated-image classes, variant-specific prices and other native
 continuation state require further adapters/contracts. Unsupported client request
 features refuse before dispatch; unexpected usage after send remains held.

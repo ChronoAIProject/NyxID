@@ -1,7 +1,11 @@
 use super::duplex_handshake::OwnerSocket;
 use super::*;
-use crate::services::machine_desktop_relay::{
-    DesktopReceiver, DesktopRelayEnd, DesktopRelayHub, DesktopTerminal, DesktopWriter, WRITE_BUDGET,
+use crate::services::{
+    machine_desktop_admission::{DesktopAdmission, ReadyDesktop},
+    machine_desktop_relay::{
+        DesktopReceiver, DesktopRelayEnd, DesktopRelayHub, DesktopTerminal, DesktopWriter,
+        WRITE_BUDGET,
+    },
 };
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -48,12 +52,48 @@ impl DesktopStream {
 }
 
 impl NodeDispatch {
-    pub(crate) async fn open_machine_desktop(
+    pub(crate) fn desktop_owner_disconnected(&self, ready: &ReadyDesktop) -> bool {
+        let fence = ready.fence();
+        fence.instance_name == self.identity.instance_name
+            && fence.generation_id == self.identity.generation_id
+            && !self.manager.is_connected(&fence.node_id)
+    }
+
+    async fn desktop_target_on(&self, ready: &ReadyDesktop) -> AppResult<OwnerTarget> {
+        let node = crate::services::node_service::get_node_by_id(&self.db, &ready.fence().node_id)
+            .await?
+            .ok_or(AppError::MachineNotAllowed)?;
+        match ready.revalidate(Some(&node)) {
+            DesktopAdmission::Ready(_) => self.owner_target_snapshot(&node),
+            DesktopAdmission::Offline
+            | DesktopAdmission::Replaced
+            | DesktopAdmission::Starting(_) => {
+                Err(AppError::NodeOffline("Desktop connection changed".into()))
+            }
+            DesktopAdmission::Refused => Err(AppError::MachineCapabilityDisabled),
+        }
+    }
+
+    pub(crate) async fn desktop_command_on(
         &self,
-        node: &str,
+        ready: &ReadyDesktop,
+        request: nyxid_machine::Request,
+    ) -> AppResult<nyxid_machine::Response> {
+        if request.node_id != ready.fence().node_id {
+            return Err(AppError::MachineNotAllowed);
+        }
+        let target = self.desktop_target_on(ready).await?;
+        self.machine_request_to_owner(request, target).await
+    }
+
+    /// Uses the signed owner-replica handshake for the admitted connection.
+    pub(crate) async fn open_machine_desktop_on(
+        &self,
+        ready: &ReadyDesktop,
         session: &str,
     ) -> AppResult<DesktopStream> {
-        match self.owner_target(node).await? {
+        let node = &ready.fence().node_id;
+        match self.desktop_target_on(ready).await? {
             OwnerTarget::Local { fence } => Ok(DesktopStream {
                 frames: self
                     .manager

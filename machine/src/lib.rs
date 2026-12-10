@@ -42,6 +42,18 @@ pub enum ComputerMode {
     Unrestricted,
 }
 
+pub const SECURE_BROWSER_SCREENSHOT_GUIDANCE: &str = concat!(
+    "Secure browser screenshots are not saved as attachments because the page can show passwords and private account data. ",
+    "For a page that needs no sign-in, use nyx__machine_browser on the same machine with browser=dev, action=navigate and the page URL. ",
+    "Then use browser=dev and action=screenshot with the returned snapshot.tab_id. The developer browser has a separate profile and no saved logins. ",
+    "If Computer is enabled and granted, use nyx__machine_computer with an advertised tool."
+);
+
+pub fn is_secure_browser_screenshot(parameters: &serde_json::Value) -> bool {
+    parameters["action"] == "screenshot"
+        && parameters["browser"].as_str().unwrap_or("secure") == "secure"
+}
+
 pub const BROWSER_POLICY_MISMATCH_REASON: &str = "browser_policy_extension_mismatch";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

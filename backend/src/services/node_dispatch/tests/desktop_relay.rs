@@ -1,11 +1,14 @@
 use super::super::{DuplexServerFrame, NODES, NodeOwnerFence};
 use super::owner;
-use crate::services::machine_desktop_relay::DesktopRelayEnd;
+use crate::services::{
+    machine_desktop_admission::{self as admission, DesktopAdmission, DesktopSelection},
+    machine_desktop_relay::DesktopRelayEnd,
+};
 use crate::test_utils::{connect_test_database, test_app_state, test_app_state_no_db};
 use futures::{SinkExt, StreamExt};
 use mongodb::bson::{self, doc};
 use nyxid_machine::binary::{Frame, Kind};
-use nyxid_machine::{MachineProfile, PROTOCOL_VERSION};
+use nyxid_machine::{MachineProfile, PROTOCOL_VERSION, desktop::Display};
 use std::time::Duration;
 use tokio::{
     net::TcpListener,
@@ -191,9 +194,22 @@ async fn desktop_activity_survives_full_remote_adapter() {
         .unwrap();
     let state = test_app_state(db.clone());
     let desktop_id = Uuid::new_v4();
+    let DesktopAdmission::Ready(ready) = admission::read(
+        &db,
+        &node_id,
+        DesktopSelection {
+            display: Display::Secure,
+            separated: false,
+        },
+        None,
+    )
+    .await
+    .unwrap() else {
+        panic!("remote desktop fixture must be ready");
+    };
     let mut viewer = state
         .node_dispatch
-        .open_machine_desktop(&node_id, &desktop_id.to_string())
+        .open_machine_desktop_on(&ready, &desktop_id.to_string())
         .await
         .unwrap();
 

@@ -4072,7 +4072,7 @@ impl NodeWsManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|p| p.computer)
+            .is_some_and(|profile| nyxid_machine::Operation::DesktopOpen.allowed(profile))
         {
             return Err(AppError::MachineCapabilityDisabled);
         }

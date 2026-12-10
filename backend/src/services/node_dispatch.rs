@@ -1,5 +1,6 @@
 mod desktop;
 mod duplex_handshake;
+pub(crate) use desktop::DesktopStream;
 
 use crate::crypto::secret_json::to_secret_string;
 use std::sync::Arc;
@@ -219,28 +220,6 @@ impl NodeDispatch {
 
     pub fn local_manager(&self) -> &Arc<NodeWsManager> {
         &self.manager
-    }
-
-    /// A failed relay hop is ambiguous until the node's connection ownership is checked.
-    pub(crate) async fn confirms_node_offline(&self, node_id: &str) -> bool {
-        let Ok(Some(node)) = self
-            .db
-            .collection::<Node>(NODES)
-            .find_one(mongodb::bson::doc! { "_id": node_id })
-            .await
-        else {
-            return false;
-        };
-        if !node.is_active {
-            return false;
-        }
-        match crate::services::node_owner_service::live_owner(&node, chrono::Utc::now()) {
-            None => !self.manager.is_connected(node_id),
-            Some(owner) => matches!(
-                route_for_owner(&self.identity, owner, self.manager.is_connected(node_id),),
-                OwnerRoute::Unavailable
-            ),
-        }
     }
 
     pub async fn session_info(

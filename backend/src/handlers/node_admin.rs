@@ -446,7 +446,7 @@ fn node_info_from_model(
 ) -> NodeInfo {
     let session = node_session_info(node, ws_manager);
     NodeInfo {
-        machine: node.machine.clone(),
+        machine: crate::services::machine_desktop_admission::projected_machine(node),
         machine_confirm: node.machine_confirm,
         allow_single_user_saved_logins: node.allow_single_user_saved_logins,
         id: node.id.clone(),
@@ -2086,6 +2086,8 @@ pub async fn list_my_bound_services(
 
 #[cfg(test)]
 mod tests {
+    mod desktop_readiness;
+
     use super::*;
     use crate::errors::{
         PENDING_CREDENTIAL_CIPHERTEXT_TOO_LARGE_CODE, PENDING_CREDENTIAL_QUEUE_FULL_CODE,

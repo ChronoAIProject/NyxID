@@ -4,6 +4,7 @@ pub(crate) mod adapters;
 pub(crate) mod certification;
 mod contract_usage;
 pub(crate) mod images;
+pub(crate) mod signatures;
 mod stream;
 pub(crate) mod token;
 
@@ -301,6 +302,7 @@ pub(crate) async fn dispatch(
             .await?;
     }
     let work = async {
+        let mut signatures = None;
         let mut attempts = 0;
         for route in &plan.routes {
             if attempts == 4 {
@@ -310,7 +312,17 @@ pub(crate) async fn dispatch(
                 return Err(AppError::ClientDisconnected);
             }
             ctx.authority.check(plan).await?;
-            let prepared = adapters::prepare(&plan.model, route, plan.tariff.tariff(), request)?;
+            let signatures = match &signatures {
+                Some(loaded) => loaded,
+                None => signatures.insert(signatures::load(ctx, plan, request).await?),
+            };
+            let prepared = adapters::prepare_with_signatures(
+                &plan.model,
+                route,
+                plan.tariff.tariff(),
+                request,
+                signatures,
+            )?;
             let row = credential(ctx.db, &route.credential_service_id).await?;
             let version = credential_version(&row);
             let health = format!("{}:{version}", route.id);
@@ -830,8 +842,11 @@ pub(crate) async fn consume(
     complete_attempt(ctx.db, &id, "evidence_saved").await?;
     let public = public_usage(&evidence, native)?;
     result?;
-    let out =
-        out.map_err(|_| AppError::BillingProviderUnavailable("model_response_unavailable".into()))?;
+    let unavailable = |_| AppError::BillingProviderUnavailable("model_response_unavailable".into());
+    let out = out.map_err(unavailable)?;
+    signatures::retain(ctx, &plan.model.public_id, &out.signatures)
+        .await
+        .map_err(unavailable)?;
     if let Some(sender) = sender {
         if !out.calls.is_empty() {
             let calls: Vec<_> = out
@@ -888,6 +903,7 @@ pub(crate) async fn consume(
 }
 
 pub async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
+    signatures::ensure_indexes(db).await?;
     db.collection::<Document>(ATTEMPTS)
         .create_index(
             mongodb::IndexModel::builder()
