@@ -138,18 +138,20 @@ async fn reconnect(resolution: Resolution) {
             .unwrap();
         }
         Resolution::Replace => {
+            // The replacement claims ownership and swaps the registered connection
+            // before the displaced connection's fenced cleanup runs.
+            let (replacement, new_peer, mut new_requests) =
+                machines::peer_before_status(&f, &node, json!({"streaming":true})).await;
             assert!(
-                node_owner_service::release(&f.state.db, &fence)
-                    .await
-                    .unwrap()
-            );
-            assert!(
-                f.state
+                !f.state
                     .node_ws_manager
                     .unregister_connection_if(&node.id, &fence.connection_id)
             );
-            let (replacement, new_peer, mut new_requests) =
-                machines::peer_before_status(&f, &node, json!({"streaming":true})).await;
+            assert!(
+                !node_owner_service::release(&f.state.db, &fence)
+                    .await
+                    .unwrap()
+            );
             machines::publish_profile(&f.state, &node, &replacement).await;
             assert_close(&mut socket, "node_connection_changed").await;
             assert!(new_requests.try_recv().is_err());
