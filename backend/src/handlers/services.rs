@@ -16,7 +16,6 @@ use crate::models::downstream_service::{
     AnonymousEndpointRule, COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
     ProxyOperationPolicy, ServiceCapabilities, TokenExchangeConfig,
 };
-use crate::models::oauth_client::{COLLECTION_NAME as OAUTH_CLIENTS, OauthClient};
 use crate::models::service_billing::{BillingMetric, ServiceBilling};
 use crate::models::ssh_auth_mode::SshAuthMode;
 use crate::models::ws_frame_injection::WsFrameInjection;
@@ -1954,6 +1953,7 @@ async fn create_service_inner(
         service_category,
         requires_user_credential,
         is_active: true,
+        deactivation_cleanup_pending_at: None,
         created_by: user_id_str.clone(),
         tools_manager_created: tools_manager,
         tools_credential_frozen: body.offering_kind
@@ -2032,48 +2032,80 @@ async fn create_service_inner(
             endpoint.execution = Default::default();
         }
     }
-    let new_service = if body.twin_of_service_id.is_some() {
-        Box::pin(
-            crate::services::catalog_skill_service::create_with_endpoints(
-                &state.db,
-                &new_service,
-                &auth_user.user_id.to_string(),
-                &initial_skills,
-                crate::services::catalog_skill_service::CreateIntent {
-                    request_id: &skill_request_id,
-                    fingerprint: &create_fingerprint,
-                },
-                &twin_endpoints,
+    let audit_actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    let mut create_intents = Vec::new();
+    if body.platform_key.is_some() {
+        create_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_platform_key_changed",
+            Some(serde_json::json!({ "service_id": &id })),
+        )?);
+    }
+    if body.inference.is_some() {
+        create_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_inference_changed",
+            Some(serde_json::json!({ "service_id": &id })),
+        )?);
+    }
+    if auth_method != "oidc" && !new_service.credential_encrypted.is_empty() {
+        create_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_credential_updated",
+            Some(serde_json::json!({ "service_id": &id })),
+        )?);
+    }
+    if let Some(billing) = new_service.billing.as_ref() {
+        if billing.byok_pricing.is_some() || billing.platform_key_pricing.is_some() {
+            create_intents.push(audit_service::required::intent_preserving_actor(
+                &audit_actor,
+                "service_lane_prices_changed",
+                Some(serde_json::json!({ "service_id": &id })),
+            )?);
+        }
+        if let Some(pricing) = billing.platform_pricing.as_ref() {
+            create_intents.push(audit_service::required::intent_preserving_actor(
+                &audit_actor,
+                "service_platform_price_set",
+                Some(serde_json::json!({
+                    "service_id": &id,
+                    "metric_code": pricing.lago_metric_code.as_str(),
+                })),
+            )?);
+        }
+    }
+    create_intents.push(audit_service::required::intent_preserving_actor(
+        &audit_actor,
+        "service_created",
+        Some(serde_json::json!({
+            "service_id": &id,
+            "name": audit_service::required::text(
+                audit_service::required::TextField::DisplayName,
+                &new_service.name,
             ),
-        )
-        .await?
-    } else {
-        Box::pin(crate::services::catalog_skill_service::create(
+        })),
+    )?);
+    let created_commit = Box::pin(
+        crate::services::catalog_skill_service::create_with_endpoints_and_intents(
             &state.db,
             &new_service,
             &auth_user.user_id.to_string(),
             &initial_skills,
-            &skill_request_id,
-            &create_fingerprint,
-        ))
-        .await?
-    };
+            crate::services::catalog_skill_service::CreateIntent {
+                request_id: &skill_request_id,
+                fingerprint: &create_fingerprint,
+            },
+            if body.twin_of_service_id.is_some() {
+                &twin_endpoints
+            } else {
+                &[]
+            },
+            &create_intents,
+        ),
+    )
+    .await?;
+    let new_service = created_commit.service;
     let id = new_service.id.clone();
-
-    for (changed, event) in [
-        (body.platform_key.is_some(), "service_platform_key_changed"),
-        (body.inference.is_some(), "service_inference_changed"),
-        (body.credential.is_some(), "service_credential_updated"),
-    ] {
-        if changed {
-            audit_service::log_for_user(
-                state.db.clone(),
-                &auth_user,
-                event,
-                Some(serde_json::json!({ "service_id": &id })),
-            );
-        }
-    }
 
     if new_service.billing.as_ref().is_some_and(|billing| {
         billing.platform_pricing.is_some()
@@ -2081,39 +2113,22 @@ async fn create_service_inner(
             || billing.platform_key_pricing.is_some()
     }) {
         Box::pin(state.billing.sync_service_price(&new_service)).await?;
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_platform_price_set",
-            Some(serde_json::json!({
-                "service_id": &id,
-                "metric_code": new_service.billing.as_ref()
-                    .and_then(|billing| billing.platform_pricing.as_ref())
-                    .map(|pricing| pricing.lago_metric_code.as_str()),
-            })),
-        );
     }
 
-    tracing::info!(service_id = %id, name = %new_service.name, created_by = %auth_user.user_id, "Service created");
+    if !created_commit.replayed {
+        tracing::info!(service_id = %id, name = %new_service.name, created_by = %auth_user.user_id, "Service created");
 
-    // CR-1: Audit log for service creation
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "service_created",
-        Some(serde_json::json!({ "service_id": &id, "name": &new_service.name })),
-    );
-
-    emit_event(
-        state.telemetry.as_deref(),
-        &auth_user.user_id.to_string(),
-        auth_user.api_key_id.as_deref(),
-        &tele,
-        TelemetryEvent::AdminServiceCreated {
-            slug: new_service.slug.clone(),
-        },
-    )
-    .await;
+        emit_event(
+            state.telemetry.as_deref(),
+            &auth_user.user_id.to_string(),
+            auth_user.api_key_id.as_deref(),
+            &tele,
+            TelemetryEvent::AdminServiceCreated {
+                slug: new_service.slug.clone(),
+            },
+        )
+        .await;
+    }
 
     // Auto-run endpoint discovery when the new service already carries a
     // spec URL so MCP tools and workflow operations appear without a
@@ -2169,10 +2184,16 @@ pub async fn delete_service(
     }
 
     let now = Utc::now();
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    let delete_intent = audit_service::required::intent_preserving_actor(
+        &actor,
+        "service_deleted",
+        Some(serde_json::json!({ "service_id": &service_id })),
+    )?;
     let authority = crate::services::catalog_mutation_service::Authority {
         catalog_base_aliases: state.config.domain_aliases.base_urls.clone(),
         catalog_base_url: state.config.base_url.clone(),
-        actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        actor,
         first_party_human: super::login_client_context::require_first_party_human(&auth_user)
             .is_ok(),
         privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
@@ -2180,57 +2201,19 @@ pub async fn delete_service(
             == crate::models::downstream_service::OfferingKind::Tool
             || super::services_helpers::is_admin(&state, &auth_user).await?,
     };
-    Box::pin(crate::services::catalog_mutation_service::commit_update(
-        &state.db,
-        &service,
-        &authority,
-        &doc! {"is_active": false, "updated_at": bson::DateTime::from_chrono(now)},
-        &doc! {"_id": &service_id},
-        state.audit_chain_hmac_key.as_ref().as_ref(),
-    ))
+    let committed = Box::pin(
+        crate::services::catalog_mutation_service::commit_deactivation(
+            &state.db,
+            &service,
+            &authority,
+            now,
+            state.audit_chain_hmac_key.as_ref().as_ref(),
+            &delete_intent,
+        ),
+    )
     .await?;
 
-    // SEC-M2: Cascade deactivation - wipe all user credentials for this service
-    use crate::models::user_service_connection::{
-        COLLECTION_NAME as CONNECTIONS, UserServiceConnection,
-    };
-    state
-        .db
-        .collection::<UserServiceConnection>(CONNECTIONS)
-        .update_many(
-            doc! { "service_id": &service_id, "is_active": true },
-            doc! { "$set": {
-                "is_active": false,
-                "credential_encrypted": bson::Bson::Null,
-                "credential_type": bson::Bson::Null,
-                "credential_label": bson::Bson::Null,
-                "updated_at": bson::DateTime::from_chrono(now),
-            }},
-        )
-        .await?;
-
-    // OIDC services auto-create an `oauth_clients` row at registration
-    // time (see `create_service` -- the `auth_method == "oidc"` branch)
-    // and store its id in `service.oauth_client_id`. The OAuth
-    // authorize / token paths gate purely on `oauth_clients.is_active`,
-    // not on the parent service state, so without this cascade the
-    // supposedly-deleted service would keep accepting OAuth flows
-    // until someone separately discovered the generated app and
-    // deactivated it. The same dangling row would also block
-    // `delete_org_user`, which treats `oauth_clients.is_active = true`
-    // as a live blocker.
-    if let Some(client_id) = service.oauth_client_id.as_deref() {
-        state
-            .db
-            .collection::<OauthClient>(OAUTH_CLIENTS)
-            .update_one(
-                doc! { "_id": client_id },
-                doc! { "$set": {
-                    "is_active": false,
-                    "updated_at": bson::DateTime::from_chrono(now),
-                }},
-            )
-            .await?;
+    if let Some(client_id) = committed.deactivated_oauth_client_id.as_deref() {
         tracing::info!(
             service_id = %service_id,
             oauth_client_id = %client_id,
@@ -2238,15 +2221,21 @@ pub async fn delete_service(
         );
     }
 
-    tracing::info!(service_id = %service_id, deactivated_by = %auth_user.user_id, "Service deactivated");
+    // SEC-M2: Drain active legacy `user_service_connections` in bounded batches
+    // using the durable marker committed with deactivation; any interrupted
+    // drain is recovered automatically by the periodic lifecycle cleanup worker.
+    if let Some(marker) = committed.cleanup_marker {
+        crate::services::catalog_deactivation_service::drain_service(
+            &state.db,
+            &service_id,
+            marker,
+        )
+        .await?;
+    }
 
-    // CR-1: Audit log for service deletion
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "service_deleted",
-        Some(serde_json::json!({ "service_id": &service_id })),
-    );
+    if !committed.already_inactive {
+        tracing::info!(service_id = %service_id, deactivated_by = %auth_user.user_id, "Service deactivated");
+    }
 
     // CR-16: Use typed response struct
     Ok(Json(DeleteServiceResponse {
@@ -3139,6 +3128,7 @@ pub(crate) async fn update_service_at_revision(
         set_doc.insert("capabilities", bson_caps);
     }
     let mut next_resale_billable: Option<bool> = None;
+    let mut next_billing_for_audit: Option<ServiceBilling> = None;
     if body.billing.is_some() {
         validate_service_billing(body.billing.as_deref())?;
         let next_billing = body.billing.clone().filter(|billing| {
@@ -3161,6 +3151,7 @@ pub(crate) async fn update_service_at_revision(
                 .as_ref()
                 .is_some_and(|billing| billing.resale_billable),
         );
+        next_billing_for_audit = next_billing.as_ref().map(|billing| billing.value.clone());
         set_doc.insert(
             "billing",
             match next_billing {
@@ -3567,12 +3558,100 @@ pub(crate) async fn update_service_at_revision(
                     || proposed.offering_kind
                         == crate::models::downstream_service::OfferingKind::Tool)),
     };
+    let audit_actor = mutation_authority.actor.clone();
+    let mut update_intents = Vec::new();
+    if set_doc.contains_key("credential_encrypted") {
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_credential_updated",
+            Some(serde_json::json!({ "service_id": &service_id })),
+        )?);
+    }
+    if body.inference.is_some() {
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_inference_changed",
+            Some(serde_json::json!({
+                "service_id": &service_id,
+                "configured": body.inference.as_ref().and_then(Option::as_ref).is_some(),
+            })),
+        )?);
+    }
+    if lane_price_changed {
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_lane_prices_changed",
+            Some(serde_json::json!({ "service_id": &service_id })),
+        )?);
+    }
+    if body.platform_key.is_some() {
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_platform_key_changed",
+            Some(serde_json::json!({ "service_id": &service_id })),
+        )?);
+    }
+    if platform_price_changed {
+        let has_price = next_billing_for_audit
+            .as_ref()
+            .and_then(|billing| billing.platform_pricing.as_ref())
+            .is_some();
+        let metric_code = next_billing_for_audit.as_ref().and_then(|billing| {
+            billing
+                .platform_pricing
+                .as_ref()
+                .map(|pricing| pricing.lago_metric_code.as_str())
+                .or(billing.platform_pricing_cleanup_metric_code.as_deref())
+        });
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            if has_price {
+                "service_platform_price_set"
+            } else {
+                "service_platform_price_cleared"
+            },
+            Some(serde_json::json!({
+                "service_id": &service_id,
+                "metric_code": metric_code,
+            })),
+        )?);
+    }
+    // Field NAMES only, never values — a service row carries credential-shaped
+    // config and the audit store is not the place for it. `updated_at` is
+    // stamped on every update and carries no signal about what was touched.
+    let mut changed_fields: Vec<String> = set_doc
+        .keys()
+        .filter(|field| field.as_str() != "updated_at")
+        .cloned()
+        .collect();
+    changed_fields.sort_unstable();
+    let mut updated_data =
+        audit_service::required::identifier_list("changed_fields", &changed_fields);
+    updated_data.insert("service_id".into(), serde_json::json!(&service_id));
+    update_intents.push(audit_service::required::intent_preserving_actor(
+        &audit_actor,
+        "service_updated",
+        Some(serde_json::Value::Object(updated_data)),
+    )?);
+    if default_headers_changed {
+        let mut headers_data = audit_service::required::identifier_list(
+            "header_names",
+            &default_headers_payload_names,
+        );
+        headers_data.insert("service_id".into(), serde_json::json!(&service_id));
+        update_intents.push(audit_service::required::intent_preserving_actor(
+            &audit_actor,
+            "service_default_headers_updated",
+            Some(serde_json::Value::Object(headers_data)),
+        )?);
+    }
+
     let committed_service = if skill_update.is_present() {
         let request_id = body
             .skills_request_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let result = Box::pin(crate::services::catalog_skill_service::commit_with_audit(
+        let result = Box::pin(crate::services::catalog_skill_service::commit_with_intents(
             &state.db,
             &service_id,
             &crate::services::catalog_skill_service::SkillActor::Human {
@@ -3585,11 +3664,12 @@ pub(crate) async fn update_service_at_revision(
             &catalog_filter,
             None,
             Some(&skill_fingerprint_input),
-            Some((
-                &audit_service::AuditActor::from_auth_user(&auth_user),
-                state.audit_chain_hmac_key.as_ref().as_ref(),
-            )),
+            Some((&audit_actor, state.audit_chain_hmac_key.as_ref().as_ref())),
             Some((&service, &mutation_authority)),
+            Some(crate::services::catalog_skill_service::SkillAudit {
+                actor: &audit_actor,
+                extra_intents: &update_intents,
+            }),
         ))
         .await?;
         if result.replayed {
@@ -3620,26 +3700,19 @@ pub(crate) async fn update_service_at_revision(
                 .await?,
             ));
         }
-        if result.changed {
-            audit_service::log_for_user(
-                state.db.clone(),
-                &auth_user,
-                "catalog_skills_updated",
-                Some(
-                    serde_json::json!({"service_id": service_id, "skills_revision": result.revision, "request_id": request_id}),
-                ),
-            );
-        }
         result.service
     } else {
-        Box::pin(crate::services::catalog_mutation_service::commit_update(
-            &state.db,
-            &service,
-            &mutation_authority,
-            &set_doc,
-            &catalog_filter,
-            state.audit_chain_hmac_key.as_ref().as_ref(),
-        ))
+        Box::pin(
+            crate::services::catalog_mutation_service::commit_update_with_intents(
+                &state.db,
+                &service,
+                &mutation_authority,
+                &set_doc,
+                &catalog_filter,
+                state.audit_chain_hmac_key.as_ref().as_ref(),
+                &update_intents,
+            ),
+        )
         .await?
     };
 
@@ -3654,64 +3727,11 @@ pub(crate) async fn update_service_at_revision(
         );
     }
 
-    if body.credential.is_some() || body.clear_credential {
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_credential_updated",
-            Some(serde_json::json!({ "service_id": &service_id })),
-        );
-    }
-    if body.inference.is_some() {
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_inference_changed",
-            Some(
-                serde_json::json!({ "service_id": &service_id, "configured": committed_service.inference.is_some() }),
-            ),
-        );
-    }
     if lane_price_changed {
         Box::pin(state.billing.sync_service_price(&committed_service)).await?;
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_lane_prices_changed",
-            Some(serde_json::json!({ "service_id": &service_id })),
-        );
-    }
-    if body.platform_key.is_some() {
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_platform_key_changed",
-            Some(serde_json::json!({ "service_id": &service_id })),
-        );
     }
     if platform_price_changed {
-        let has_price = committed_service
-            .billing
-            .as_ref()
-            .and_then(|billing| billing.platform_pricing.as_ref())
-            .is_some();
         Box::pin(state.billing.sync_service_price(&committed_service)).await?;
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            if has_price {
-                "service_platform_price_set"
-            } else {
-                "service_platform_price_cleared"
-            },
-            Some(serde_json::json!({
-                "service_id": &service_id,
-                "metric_code": committed_service.billing.as_ref()
-                    .and_then(|billing| billing.platform_pricing.as_ref()
-                        .map(|pricing| pricing.lago_metric_code.as_str())
-                        .or(billing.platform_pricing_cleanup_metric_code.as_deref())),
-            })),
-        );
     }
 
     if identity_changed {
@@ -3736,49 +3756,6 @@ pub(crate) async fn update_service_at_revision(
     }
 
     tracing::info!(service_id = %service_id, updated_by = %auth_user.user_id, "Service updated");
-
-    // CR-1: Audit log for service update.
-    //
-    // Field NAMES only, never values — a service row carries credential-shaped
-    // config and the audit store is not the place for it (same discipline as
-    // `service_default_headers_updated` below). Names alone answer "which field
-    // changed?", which a bare `service_id` payload cannot: when a
-    // `forward_access_token` regression on the `aevatar` row took assistant
-    // chat down on 2026-08-12, the audit trail could name the row and the actor
-    // but not the field, so the outage could not be attributed from it.
-    // `updated_at` is stamped on every update, so it carries no signal about
-    // what the admin actually touched; excluding it keeps the list readable.
-    let mut changed_fields: Vec<&str> = set_doc
-        .keys()
-        .map(String::as_str)
-        .filter(|field| *field != "updated_at")
-        .collect();
-    changed_fields.sort_unstable();
-
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "service_updated",
-        Some(serde_json::json!({
-            "service_id": &service_id,
-            "changed_fields": changed_fields,
-        })),
-    );
-
-    // Per-change audit for default_request_headers mutations. Values are
-    // deliberately *never* logged — only the set of header names — so even
-    // misconfigured "sensitive" defaults don't leak into the audit store.
-    if default_headers_changed {
-        audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_default_headers_updated",
-            Some(serde_json::json!({
-                "service_id": &service_id,
-                "header_names": default_headers_payload_names,
-            })),
-        );
-    }
 
     // Re-fetch the updated service to return fresh data
     let updated = fetch_service(&state, &service_id).await?;
@@ -6701,22 +6678,19 @@ mod tests {
             );
             previous = stored.credential_encrypted;
         }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if db
-                    .collection::<bson::Document>(AUDIT_LOGS)
-                    .count_documents(doc! {"event_type":"service_credential_updated"})
-                    .await
-                    .unwrap()
-                    == 2
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        crate::services::security_effect_service::ensure_indexes(&db)
+            .await
+            .unwrap();
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.collection::<bson::Document>(AUDIT_LOGS)
+                .count_documents(doc! {"event_type":"service_credential_updated"})
+                .await
+                .unwrap(),
+            2
+        );
         let rows: Vec<bson::Document> = db
             .collection::<bson::Document>(AUDIT_LOGS)
             .find(doc! {})
@@ -6771,16 +6745,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.inference.is_none() && stored.inference_admin_modified);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let events: Vec<bson::Document> = db.collection::<bson::Document>(AUDIT_LOGS).find(doc! {"event_type":{"$in":["service_inference_changed","service_platform_key_changed"]}}).await.unwrap().try_collect().await.unwrap();
-                if events.len() == 3 {
-                    for event in events { let json = format!("{event:?}"); assert!(!json.contains("allowed_owner_ids") && !json.contains("credential")); }
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
+        crate::services::security_effect_service::ensure_indexes(&db)
+            .await
+            .unwrap();
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .unwrap();
+        let events: Vec<bson::Document> = db
+            .collection::<bson::Document>(AUDIT_LOGS)
+            .find(doc! {"event_type":{"$in":["service_inference_changed","service_platform_key_changed"]}})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 3);
+        for event in events {
+            let json = format!("{event:?}");
+            assert!(!json.contains("allowed_owner_ids") && !json.contains("credential"));
+        }
         db.drop().await.unwrap();
     }
     #[tokio::test]
