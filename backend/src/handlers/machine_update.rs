@@ -159,8 +159,9 @@ pub async fn policy(
     Json(input): Json<Policy>,
 ) -> AppResult<Json<Value>> {
     super::login_client_context::require_first_party_human(&auth)?;
-    let node = updates::owner_node(&state.db, &auth.user_id.to_string(), &id).await?;
-    updates::policy(&state.db, &node, input.automatic).await?;
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
+    let node = updates::owner_node(&state.db, &actor.user_id, &id).await?;
+    updates::policy_for_actor(&state.db, &actor, &node, input.automatic).await?;
     Ok(Json(json!({"automatic":input.automatic})))
 }
 pub async fn start(
@@ -1384,6 +1385,15 @@ mod tests {
         assert_eq!(saved.code.as_deref(), Some("old_failure"));
         assert_ne!(saved.attempt_id, second.attempt_id);
         node.user_id = uuid::Uuid::new_v4().to_string();
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::node::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &node.id},
+                doc! {"$set": {"user_id": &node.user_id}},
+            )
+            .await
+            .unwrap();
         updates::policy(&f.state.db, &node, false).await.unwrap();
         let current = updates::get(&f.state.db, &node).await.unwrap();
         assert!(!current.automatic);
