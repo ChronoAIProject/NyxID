@@ -185,6 +185,7 @@ function BillingContent({
   const section = requested?.startsWith(`${tab}/`) ? requested : undefined;
   const [pageContainer, setPageContainer] = useState<HTMLDivElement | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
+  const topUpInvokerRef = useRef<HTMLElement | null>(null);
   const walletQuery = useBillingWallet(ownerId);
   const user = useAuthStore((state) => state.user);
   const revision = useBillingIdentityRevision();
@@ -361,6 +362,7 @@ function BillingContent({
     onRetry={() => void walletQuery.refetch()} onProvision={() => void handleProvisionWallet()} provisioning={provisionWallet.isPending}
     billingReady={walletReady} needsSubscription={needsSubscription} onTopUp={handleTopUp} topUpPending={topUpBilling.isPending}
     topUpOpen={topUpOpen} onTopUpOpenChange={setTopUpOpen}
+    topUpInvokerRef={topUpInvokerRef}
   />;
   function disclosures(root: BillingSection) {
     return <GroupedList>{BILLING_SECTIONS.filter(child => billingSections.parent(child) === root && availability[child as keyof typeof availability] !== false).map(child => {
@@ -370,7 +372,7 @@ function BillingContent({
   }
   const filters = <UsageFilters services={services} values={selected} disabled={usageQuery.isLoading || usageQuery.isError} onServicesChange={values => updateSearch({ services: values })} period={period} onPeriodChange={value => updateSearch({ period: value })} />;
   function detailPage(value: BillingSection) {
-    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={() => setTopUpOpen(true)}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
+    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={(event) => { topUpInvokerRef.current = event.currentTarget; setTopUpOpen(true); }}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
     if (value === "billing/benefits") return <AvailableBenefits catalog={catalog} view="details" />;
     if (value === "billing/bill") return <BillingBill enabled={billingReady && (!ownerId || Boolean(wallet?.lago_subscription_id))} ownerId={ownerId} />;
     if (value === "billing/activity") return <BillingActivity />;

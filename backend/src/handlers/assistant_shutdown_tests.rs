@@ -402,7 +402,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
             "--test-threads=1",
         ])
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("RUST_MIN_STACK", "8388608")
+        .env("RUST_MIN_STACK", "33554432")
         .env("DATABASE_URL", database_url.as_str())
         .env("ENVIRONMENT", "development")
         .env("PORT", port.to_string())

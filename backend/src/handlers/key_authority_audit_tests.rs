@@ -956,7 +956,7 @@ async fn authority_audit_caps_do_not_reject_accepted_network_context() {
 }
 
 #[tokio::test]
-#[ignore = "Operating-range probe; cargo +1.98.1 test -p nyxid --bin nyxid-server key_authority_thousand_children_probe -- --ignored --nocapture --test-threads=2 (through cargo-slot.sh)"]
+#[ignore = "Operating-range probe; cargo +1.100.1 test -p nyxid --bin nyxid-server key_authority_thousand_children_probe -- --ignored --nocapture --test-threads=2 (through cargo-slot.sh)"]
 async fn key_authority_thousand_children_probe() {
     for case in [Case::Rotate] {
         let f = Box::pin(fixture(case)).await;
@@ -1073,7 +1073,7 @@ async fn permission_revoke_cleanup_failure_keeps_source_and_its_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "Operating-range probe, 20,000 login credentials; through cargo-slot.sh run cargo +1.98.1 test -p nyxid --bin nyxid-server key_authority_large_parent_delete_probe -- --ignored --nocapture --test-threads=1"]
+#[ignore = "Operating-range probe, 20,000 login credentials; through cargo-slot.sh run cargo +1.100.1 test -p nyxid --bin nyxid-server key_authority_large_parent_delete_probe -- --ignored --nocapture --test-threads=1"]
 async fn key_authority_large_parent_delete_probe() {
     let child_count: usize = std::env::var("NYXID_PARENT_DELETE_PROBE_CHILDREN")
         .map_or(20_000, |value| value.parse().expect("probe child count"));

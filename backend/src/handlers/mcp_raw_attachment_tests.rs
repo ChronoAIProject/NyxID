@@ -1247,7 +1247,8 @@ async fn raw_attachment_tool_file_limits_live_turn_fences_and_chunked_roundtrip(
     assert_eq!(
         uploads::file_egress_bytes(&u.f.state.db, &u.f.state.encryption_keys, chat, &item)
             .await
-            .unwrap(),
+            .unwrap()
+            .as_slice(),
         large
     );
     assert_eq!(
@@ -1260,7 +1261,8 @@ async fn raw_attachment_tool_file_limits_live_turn_fences_and_chunked_roundtrip(
         )
         .await
         .unwrap()
-        .1,
+        .1
+        .as_slice(),
         large
     );
     assert!(
@@ -2303,7 +2305,8 @@ async fn raw_attachment_candidate_text_is_identical_to_legacy_reqwest_decoding()
             )
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
             bytes
         );
     }

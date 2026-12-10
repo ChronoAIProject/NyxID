@@ -2972,6 +2972,8 @@ pub enum NodeCommands {
         #[arg(long)]
         port: u16,
     },
+    #[command(hide = true)]
+    MachineBrowserPin,
     /// Manage this node's opt-in machine capabilities.
     Machine {
         #[command(subcommand)]
@@ -2988,6 +2990,8 @@ pub enum NodeCommands {
         profile: std::path::PathBuf,
         #[arg(long)]
         force: bool,
+        #[arg(long = "clear-id")]
+        clear_ids: Vec<String>,
     },
     /// Install or run the independent verified machine updater.
     MachineUpdater {
@@ -5457,7 +5461,7 @@ pub enum NotificationCommands {
     },
     /// Update notification settings
     Update {
-        /// Global approval: writes_only (default), all, or off
+        /// Global approval: off (default), writes_only, or all
         #[arg(long, value_parser = ["writes_only", "all", "off"], conflicts_with = "approval_email")]
         approval_mode: Option<String>,
         /// Legacy global approval toggle: true = all requests, false = off

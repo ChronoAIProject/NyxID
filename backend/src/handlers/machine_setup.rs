@@ -263,9 +263,10 @@ pub async fn decide(
     let owner = auth.user_id.to_string();
     rate_owner(&state, &owner).await?;
     let row = setup::by_code(&state.db, state.auth_device_hmac_key.as_slice(), &body.code).await?;
+    let actor = crate::services::audit_service::AuditActor::from_auth_user(&auth);
     let row = setup::decide_with_updates(
         &state.db,
-        &owner,
+        &actor,
         &row.id,
         body.approve,
         None,
@@ -273,12 +274,6 @@ pub async fn decide(
         &crate::services::nyxbot_watch_service::ReportProvenance::LEGACY,
     )
     .await?;
-    crate::services::audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "machine_pairing_decided",
-        Some(json!({"setup_id":row.id,"approved":body.approve})),
-    );
     Ok(Json(SetupInfo::new(row, None)))
 }
 
@@ -372,9 +367,16 @@ pub async fn pair_tool(
         false
     };
     if confirmed {
+        let actor = crate::services::audit_service::AuditActor {
+            user_id: chat.user_id.clone(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: Some(chat.api_key_id.clone()),
+            api_key_name: None,
+        };
         setup::decide_with_updates(
             &state.db,
-            &chat.user_id,
+            &actor,
             &row.id,
             true,
             Some(&chat.conversation_id),

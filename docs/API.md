@@ -1835,6 +1835,7 @@ When `base_url`, `openapi_spec_url`, or `asyncapi_spec_url` changes on an HTTP s
 **Errors:**
 - `1002 forbidden` -- User is not admin and not the service creator
 - `1003 not_found` -- Service does not exist
+- `1004 conflict` -- Concurrent modification, pending identity reconciliation, or attempting to reactivate (`is_active: true`) while `deactivation_cleanup_pending_at` is still present
 - `1008 validation_error` -- Name empty or too long, description too long, base_url too long or SSRF-blocked, spec URL invalid, or no fields provided
 
 **Example:**
@@ -1851,6 +1852,8 @@ curl -X PUT http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890
 #### DELETE /api/v1/services/{service_id}
 
 Deactivate a downstream service (soft delete). Only admins or the original service creator can perform this action.
+
+In one `WriteConcern::majority()` transaction, deactivation sets `downstream_services.is_active = false`, records the durable `deactivation_cleanup_pending_at` marker on the service row, deactivates the associated OIDC `oauth_clients` row (when `oauth_client_id` is set, also incrementing `machine_external_security_revision`), and enqueues the `service_deleted` audit intent. Immediately after commit, NyxID drains active legacy `user_service_connections` rows for that service in bounded 500-row batches (clearing `credential_encrypted`, `secret_context_versions`, `credential_type`, and `credential_label`, setting `is_active = false`, and incrementing `state_version`) and clears `deactivation_cleanup_pending_at` once no active connections remain. If the process stops before the drain finishes, the periodic lifecycle cleanup worker resumes from `deactivation_cleanup_pending_at` automatically across replicas (stopping between batches on shutdown drain). Reactivating the service (`PUT /api/v1/services/{service_id}` with `is_active: true`) returns `409 Conflict` until `deactivation_cleanup_pending_at` is cleared. Calling `DELETE` on an already-inactive service returns the same `200` response, drains any pending cleanup marker, and records no additional `service_deleted` audit entry.
 
 **Auth:** Admin (or service creator)
 
@@ -4412,7 +4415,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Streaming:** If the client sends `Accept: text/event-stream` or the upstream responds with `Content-Type: text/event-stream`, NyxID forwards the SSE stream without buffering and strips `content-length`.
 
-**Transaction Approval:** When the resolved approval policy requires approval and the request uses a non-session auth method (API key, delegated token, service account, or access token), the proxy checks for an existing grant in grant mode. Otherwise it persists a pending request and **holds the HTTP connection open** until approval, rejection, or timeout. Notification delivery is attempted when configured; an unavailable provider or missing channel never authorizes execution. Review and decide pending requests in `/approvals/history`, using **Refresh** to discover requests created after the page opened. Approval continues the original held request on the same connection, so the caller must not re-send it; rejection, expiry or timeout returns HTTP 403 `approval_failed` (code `7001`). An absent global preference uses **Writes only**: read-class operations proceed without approval, while write and destructive operations require it. Explicit stored true selects **All requests** and false selects **Off**; existing booleans keep their meaning. Lazy notification settings creation preserves the absent preference. The implicit global default exempts auto-connected (auto-provisioned, credential-free) services; explicit per-service and org `ServiceApprovalConfig` policies retain their precedence and existing grant semantics. Direct browser sessions (session cookie auth) bypass approval requirements; explicit Deny rules still refuse execution. Upgrade and drain all serving replicas and participating workers before relying on this contract; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
+**Transaction Approval:** When the resolved approval policy requires approval and the request uses a non-session auth method (API key, delegated token, service account, or access token), the proxy checks for an existing grant in grant mode. Otherwise it persists a pending request and **holds the HTTP connection open** until approval, rejection, or timeout. Notification delivery is attempted when configured; an unavailable provider or missing channel never authorizes execution. Review and decide pending requests in `/approvals/history`, using **Refresh** to discover requests created after the page opened. Approval continues the original held request on the same connection, so the caller must not re-send it; rejection, expiry or timeout returns HTTP 403 `approval_failed` (code `7001`). With no stored global preference, global approval is **Off**. **Writes only** lets read-class operations proceed and requires approval for write and destructive operations; **All requests** requires approval for every operation. The global preference exempts auto-connected (auto-provisioned, credential-free) services; explicit per-service and org `ServiceApprovalConfig` policies retain their precedence and existing grant semantics. Direct browser sessions (session cookie auth) bypass approval requirements; explicit Deny rules still refuse execution. Upgrade and drain all serving replicas and participating workers before relying on this contract; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
 
 **Approval controls** apply to authenticated proxy requests.
 
@@ -4602,7 +4605,7 @@ Three access modes are available:
 
 Streaming is supported for providers that expose SSE-compatible streaming APIs. When the request sets `"stream": true`, NyxID returns `text/event-stream` and forwards or translates provider SSE events on the fly.
 
-**Transaction Approval:** LLM gateway endpoints share the blocking approval flow described under [Proxy](#proxy). Required programmatic requests wait for approval, rejection, or expiry independently of notification availability. The unset **Writes only** preference allows read-class generation under the catalog inference metadata and closed stateless request contract. Provider storage, resource effects and unknown request extensions remain writes. Explicit true still gates reads and explicit false allows writes; explicit per-service/org policies, auto-connected exemptions and grant semantics retain their documented behavior. Pending requests remain available in web Approval History when delivery is unavailable.
+**Transaction Approval:** LLM gateway endpoints share the blocking approval flow described under [Proxy](#proxy). Required programmatic requests wait for approval, rejection, or expiry independently of notification availability. The **Writes only** preference allows read-class generation under the catalog inference metadata and closed stateless request contract. Provider storage, resource effects and unknown request extensions remain writes. Explicit true still gates reads and explicit false allows writes; explicit per-service/org policies, auto-connected exemptions and grant semantics retain their documented behavior. Pending requests remain available in web Approval History when delivery is unavailable.
 
 #### GET /api/v1/llm/status
 
@@ -8588,7 +8591,7 @@ Authorization: Bearer <access_token>
 }
 ```
 
-`global_approval_mode` is `writes_only` (the unset default), `all`, or `off`.
+`global_approval_mode` is `off` (the unset default), `writes_only`, or `all`.
 Writes only requires approval for write and destructive operations and allows reads;
 All requests requires approval for every verb; Off removes only the global fallback.
 Explicit per-service rules and organization policies retain their precedence.
@@ -8597,12 +8600,12 @@ clients must use `global_approval_mode` to distinguish them. Older servers omit
 that field: a stored/returned true means All requests, and false means Off.
 
 New channels leave the stored preference absent and use a 300-second timeout.
-Lazy settings reads and tool-approval creation never choose a preference. Stored
-true/false rows retain their exact behavior, including rows from the unreleased
-W9.3 lazy-creation build. They have no reliable provenance marker and are never
-silently reset. An owner can explicitly select Writes only to clear the choice.
-A missing preference on any row means writes-only; existing timeout values and
-the legacy missing-timeout default of 30 seconds remain unchanged.
+Lazy settings reads and tool-approval creation never choose a preference. A
+missing preference on any row means Off. Stored true/false rows retain their
+exact behavior, including rows from the unreleased W9.3 lazy-creation build.
+Existing timeout values and the legacy missing-timeout default of 30 seconds
+remain unchanged. Storage and migration of the Writes only choice are described
+in [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery).
 
 Approval enforcement is independent of notification delivery. This server returns
 `approval_suspended: false` and `approval_web_available: true`: pending requests
@@ -8610,8 +8613,6 @@ can be decided in Approval History without Telegram or push.
 `approval_delivery_configured` reports enabled registration plus initialized
 provider configuration; it does not promise a successful send. Older servers may
 omit these fields or report suspension, so clients retain cautious channel guidance.
-Upgrade and drain every old replica before relying on write approval for new
-users; see [security rollout readiness](SECURITY_ROLLOUT_READINESS.md).
 
 
 **curl:**
@@ -8641,8 +8642,9 @@ Content-Type: application/json
 ```
 
 All fields are optional. Only provided fields are updated. `global_approval_mode`
-accepts `writes_only`, `all`, or `off`. Selecting `writes_only` clears the stored
-boolean. The legacy `approval_required` write remains supported: true selects
+accepts `writes_only`, `all`, or `off`. Selecting `writes_only` stores the Writes
+only marker and clears the stored boolean; `all` and `off` store the boolean and
+clear the marker. The legacy `approval_required` write remains supported: true selects
 All requests, false selects Off. Conflicting mode/boolean writes return 400;
 omitting both preserves the current choice. The authorization evidence endpoint
 also includes `global_approval_mode`.
@@ -9268,17 +9270,20 @@ Public messages use `post:<conversation_id>` addresses. Agents use `POST /api/v1
 
 ## Channel bot health
 
-`GET /api/v1/channel-bots/{id}/health` returns metadata-only delivery diagnostics for anyone who can read the bot:
-- `diagnostics`: inbound, reply and webhook timestamps and errors, `subscription_state`, `consecutive_errors` and the stable `failure_reason`;
-- `mode` (`webhook` or `poll`);
-- the stable `recommended_action` (`none`, `reconnect`, `resubscribe`, `verify`, `wait_rate_limit`, `enable_billing`, `contact_admin`, `gateway`) and `recommended_action_text`;
-- `can_write`.
+`GET /api/v1/channel-bots/{id}/health` uses the caller's live owner access to
+select its response. Owners and organization Admins receive management
+diagnostics and recovery advice; Members and Viewers receive the status
+allowlist. The fields and authorization contract are defined in
+[Read projections](CHANNEL_BOT_RELAY.md#read-projections).
+Both platform-admin Health routes retain the full projection independently of
+`can_write`, which only indicates permission to perform owner recovery actions.
 
-Discord responses also include optional `discord_intake`: receiving side
+Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last
-authenticated inbound (binding-scoped for native intake). The admin health/list endpoints and
-NyxBot channel listing expose the same evidence. Native `selected` without a
+authenticated inbound (binding-scoped for native intake). The admin health/list endpoints
+retain this evidence. NyxBot channel listing includes its own Discord intake
+evidence under that listing's access rules. Native `selected` without a
 confirmed event is unconfirmed, not healthy; see [Discord intake health](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 
 Unauthorized callers get the not-found shape.

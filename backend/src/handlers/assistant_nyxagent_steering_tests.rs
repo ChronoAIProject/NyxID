@@ -141,9 +141,14 @@ async fn assistant_steer_owner_controls_under_personal_approval_policies() {
     for mode in [GlobalApprovalMode::WritesOnly, GlobalApprovalMode::All] {
         let fixture = fixture(200, "", true).await;
         let row = running(&fixture).await;
-        if let Some(required) = mode.stored() {
-            crate::test_utils::set_test_approval_preference(&fixture.state.db, OWNER, required)
-                .await;
+        match mode.stored() {
+            Some(required) => {
+                crate::test_utils::set_test_approval_preference(&fixture.state.db, OWNER, required)
+                    .await
+            }
+            None => {
+                crate::test_utils::set_test_writes_only_approval(&fixture.state.db, OWNER).await
+            }
         }
         assert_eq!(
             crate::services::approval_service::user_approval_mode(&fixture.state.db, OWNER)

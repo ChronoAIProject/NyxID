@@ -1466,6 +1466,7 @@ mod tests {
                         wallet_id: format!("wallet-{id}"),
                         total_reserved_credits: crate::models::credits::Credits::from_whole(5),
                         layers: vec![crate::services::billing::reservation::LayerReservation {
+                            country_tax_required: false,
                             metric: ctx.platform_metric,
                             lago_metric_code: ctx.platform_lago_metric_code.clone(),
                             layer: BillingLayer::Platform,
@@ -1711,6 +1712,7 @@ mod tests {
             wallet_id: "wallet-owner-wallet-settle".to_string(),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -1797,6 +1799,7 @@ mod tests {
             wallet_id: format!("wallet-{owner_id}"),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -1979,6 +1982,7 @@ mod tests {
             wallet_id: "wallet-owner-wallet-recovery".to_string(),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -2099,6 +2103,7 @@ mod tests {
             wallet_id: "wallet-owner-fail-release".to_string(),
             total_reserved_credits: crate::models::credits::Credits::from_whole(4),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -2183,6 +2188,7 @@ mod tests {
             wallet_id: format!("wallet-{owner_id}"),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -2343,6 +2349,7 @@ mod tests {
             wallet_id: format!("wallet-{owner_id}"),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -2473,6 +2480,7 @@ mod tests {
             wallet_id: format!("wallet-{owner_id}"),
             total_reserved_credits: crate::models::credits::Credits::from_whole(5),
             layers: vec![crate::services::billing::reservation::LayerReservation {
+                country_tax_required: false,
                 metric: ctx.platform_metric,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),
                 layer: BillingLayer::Platform,
@@ -2593,6 +2601,7 @@ mod tests {
                 .platform_specs()
                 .map(
                     |(metric, code)| crate::services::billing::reservation::LayerReservation {
+                        country_tax_required: false,
                         metric,
                         lago_metric_code: code.into(),
                         layer: BillingLayer::Platform,

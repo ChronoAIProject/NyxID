@@ -343,15 +343,14 @@ async fn platform_acl_is_live_even_for_non_auto_connection() {
 }
 
 #[tokio::test]
-async fn unset_global_preference_refuses_manual_service_wide_evidence() {
+async fn writes_only_preference_refuses_manual_service_wide_evidence() {
     let f = Fixture::new().await.unwrap();
     f.connection_change(doc! {"source": null}).await;
-    // No channel or local policy: reads pass but writes require approval, so
-    // an audience-only result cannot vouch for the entire service.
-    f.refused().await;
-    crate::services::notification_service::get_or_create_channel(&f.db, &f.owner)
-        .await
-        .unwrap();
+    // No channel or local policy: global approval is Off, so nothing is gated.
+    assert!(f.evidence().await.is_ok());
+    // Writes only gates writes, so an audience-only result cannot vouch for
+    // the entire service.
+    crate::test_utils::set_test_writes_only_approval(&f.db, &f.owner).await;
     f.refused().await;
     f.allow_service_without_approval().await;
     assert!(f.evidence().await.is_ok());

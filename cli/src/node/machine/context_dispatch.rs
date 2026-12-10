@@ -181,10 +181,13 @@ impl Runtime {
             }
             contexts.runtimes.remove(&authority.context_id);
         }
-        ensure!(
-            self.context_support().await.available,
-            "context_backend_unavailable"
-        );
+        let support = self.context_support().await;
+        if !support.available {
+            if support.reason.as_deref() == Some("node_custody_unverified") {
+                return Err(self.custody.unverified().into());
+            }
+            anyhow::bail!("context_backend_unavailable");
+        }
         let directory = self.status_directory.clone();
         let node = self.node_id.clone();
         let mut roots = self.config.roots.clone();
@@ -314,7 +317,7 @@ impl Runtime {
             let _ = target.gateway.set(gateway.clone());
         }
         target.refresh_custody().await;
-        target.require_custody()?;
+        target.require_custody().await?;
         // Child runtime cannot create a nested context; only this parent routes.
         let sender = self
             .desktop

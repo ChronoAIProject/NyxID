@@ -503,10 +503,6 @@ mod tests {
                 "components": [{"metric": "bytes", "credits_per_unit": "0.000001"}]}
         });
 
-        let editor_audit = crate::services::audit_service::notify_on_audit_write_for_user(
-            "service_updated",
-            f.owner.clone(),
-        );
         let (status, body) = request(
             &f.state,
             "PUT",
@@ -516,9 +512,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        tokio::time::timeout(std::time::Duration::from_secs(10), editor_audit)
+        crate::services::security_effect_service::sweep(&f.state.db, &f.state.encryption_keys)
             .await
-            .expect("editor audit")
             .unwrap();
         let via_editor = stored_billing(&f, &id).await;
 
@@ -528,10 +523,6 @@ mod tests {
             .update_one(doc! {"_id": &id}, doc! {"$set": {"billing": {}}})
             .await
             .unwrap();
-        let central_audit = crate::services::audit_service::notify_on_audit_write_for_user(
-            "service_updated",
-            f.owner.clone(),
-        );
         let (status, body) = request(
             &f.state,
             "PUT",
@@ -541,9 +532,8 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        tokio::time::timeout(std::time::Duration::from_secs(10), central_audit)
+        crate::services::security_effect_service::sweep(&f.state.db, &f.state.encryption_keys)
             .await
-            .expect("central audit")
             .unwrap();
         assert_eq!(stored_billing(&f, &id).await, via_editor);
         let audits = audit_rows(&f, "service_updated").await;

@@ -348,13 +348,28 @@ sharing the supervisor UID remain trusted and can change accepted paths.
 Only an expected OS permission error establishes denial. Successful access is
 reported as accessible; missing paths/objects, unavailable services, unfamiliar
 provider errors, invalid identities and timeouts remain unknown. Diagnostics contain
-fixed reasons and per-role metadata, never provider bodies or secret identifiers.
+fixed check names (`check`) and optional per-role metadata (`role`), never file paths,
+provider bodies, usernames or secret identifiers.
 The cache is separate for each context's actual identities: initial/context probes
-and identity changes refresh it, and a bounded monitor repeats every 60 seconds.
-Execution reads the cache; it does not launch a probe on each request. Expired
-observations cannot authorize separated execution. Machine status includes
-`credential_custody` outcomes for command, browser and developer roles; stale
-snapshots are unknown until the next daemon profile publication. The CLI helper
+and identity changes refresh it, and a bounded monitor schedules each refresh 60 seconds
+from the last observation timestamp so verified custody does not expire between ticks.
+A single five-second helper timeout retries once immediately; if a periodic refresh still
+hits only a timeout while a prior verified observation for the same identities remains
+within its 100-second expiry bound, the monitor retains that observation with its
+original timestamp and retries every 5 seconds until it recovers or expires closed,
+continuing to retry every 5 seconds while timeouts persist.
+Accessible results and storage, config, target, identity or non-timeout probe failures
+immediately invalidate the cache.
+Execution reads the cache on the hot path and does not launch a probe on each request;
+when a probe is already in flight or a live monitored cache has expired (for example
+after a stalled monitor wake or restart), execution waits briefly for a single coalesced
+probe before refusing. Expired observations cannot authorize separated execution. Machine
+status (`nyxid node machine status`) includes `credential_custody` outcomes for command,
+browser and developer roles, plus `credential_custody_diagnostic` when unverified; the
+running daemon updates its status snapshot off the WebSocket reader when custody changes
+or a new observation completes and reconciles custody changes (including expiry and
+failure downgrades) to the server on heartbeats. Stale
+snapshots are unknown until the next daemon publication. The CLI helper
 executable must also be reachable by every worker identity: a binary installed
 inside a supervisor-only home cannot establish custody. Install it at the shared,
 administrator-controlled executable location used by the separated setup.
@@ -363,7 +378,8 @@ Shared legacy and non-separated machines retain their existing execution behavio
 with a downgraded custody claim and an explicit warning that agent commands or
 browsers may access node tokens, signing secrets and stored credentials. A separated
 context instead refuses unverified custody with `node_custody_unverified` (12419)
-before a worker or browser effect. Signed job cancellation, turn stops and desktop
+before a worker or browser effect, naming the failing check, affected role when
+applicable, and how to verify it with `nyxid node machine status`. Signed job cancellation, turn stops and desktop
 close remain available when custody becomes unverified, with their existing
 signature, authority and scope checks. This is OS identity separation, with the shared
 kernel, supervisor and privileged-user limits described in the machine docs; it is
@@ -586,11 +602,16 @@ The agent handles the full reconnection lifecycle:
 
 The agent handles `SIGINT` (Ctrl+C) and `SIGTERM` gracefully:
 
-1. Stop accepting new proxy requests
-2. Wait up to 30 seconds for in-flight requests to complete
-3. Force shutdown if requests remain after the deadline
+1. Stop accepting new proxy requests and disconnect active sessions
+2. On machine nodes, fence active turns, release owner control on every display, stop desktop captures and cua drivers, and cancel running jobs (each job gets up to 2 seconds after `SIGTERM` before `SIGKILL`)
+3. Close all running Secure, Developer and separated-context Chromium instances concurrently within a shared 5-second grace budget so site storage (`localStorage`, cookies and preferences) flushes to disk before escalating any unresponsive browser process group to `SIGKILL`:
+   - For any browser with open web tabs, open an ephemeral loopback keepalive tab, close all other tabs (triggering Chromium's immediate `StorageAreaImpl::OnNoBindings` commit), and navigate the keepalive tab to a fresh uncached loopback flush page that performs a read-only `localStorage.getItem` round-trip through Chromium's out-of-process `StorageService` LevelDB task runner
+   - Secure browsers then receive `SIGINT` on the main browser PID (so Chromium runs its `Normal` close path to flush cookies and preferences instead of `SIGTERM`'s fast `SessionEnded` exit)
+   - Developer browsers then receive CDP `Browser.close` over the supervisor pipe (falling back to `SIGINT` on the main browser PID if the pipe cannot accept the command)
+   - The update journal and mailbox remain untouched
+4. Wait up to 30 seconds for any remaining in-flight proxy requests to complete, then force shutdown if requests remain after the deadline
 
-In-flight requests are tracked with an atomic counter that increments when a request starts and decrements when it completes.
+In-flight proxy requests are tracked with an atomic counter that increments when a request starts and decrements when it completes. The 2-second job grace plus 5-second shared browser grace fits inside Docker's default 10-second `docker stop` timeout and the container updater's 10-second stop window. Native systemd units (`KillMode=mixed`, with separated VM supervisor units ordered `After=` their display services) and macOS launchd (`launchctl bootout` / `kickstart -k`) send `SIGTERM` to `nyxid node start` and use the same graceful shutdown path.
 
 ---
 
@@ -922,10 +943,20 @@ reads the server release from public config and provides the complete, pinned
 use the setup page command to pin the deployed server release. See
 [container upgrades](MACHINE_NODES.md#rollout-and-container-upgrades) before updating. Persist both `/workspace` and `/var/lib/nyxid-machine`; without
 `NYXID_NODE_TOKEN` the first boot prints a pairing code in its logs. It contains
-Chromium, Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
+Chromium, Pan-CJK and color emoji fonts (`fonts-noto-cjk`, `fonts-noto-color-emoji`), Xvfb, Openbox, git, curl, Python, Node.js, ripgrep and build tools.
 The supervisor drops privileges: shell/file tools use `agent`, while Chromium
 and cua use `browser`. The browser profile is private; X authentication is
-unavailable to `agent`. Chromium retains its renderer sandbox through user and
+unavailable to `agent`. On container start, the entrypoint removes stale
+container-local X11 locks/sockets (`/tmp/.X*-lock`, `/tmp/.X11-unix/X*`),
+`xauth` lock files, D-Bus/AT-SPI sockets and Chromium temp directories left by
+an unclean stop, starts each Xvfb and desktop helper in its own session so
+`tini -g` forwards `SIGTERM` to `nyxid` without terminating Xvfb while browsers
+flush, and verifies each Xvfb display with `xdpyinfo` before starting D-Bus or
+the node. Supervisor-locked browser startup removes foreign-host or malformed
+`SingletonLock`, `SingletonCookie` and `SingletonSocket` entries from persisted
+profiles before launching Chromium (preserving same-host locks for Chromium to
+reclaim when dead or honor if still live), and separated-context startup removes
+stale per-context `tmp/bus` sockets. Chromium retains its renderer sandbox through user and
 PID namespaces. The generated Docker command supplies the shipped seccomp
 profile with `--security-opt seccomp=...`, allowing those namespaces without
 added capabilities. Do not add `--no-sandbox`; see the sandbox instructions
@@ -1054,14 +1085,22 @@ password fields against reveal toggles until submit/navigation. The native
 socket is inaccessible to the agent OS user on separated machines. Values and
 common encodings are scrubbed from machine text, file and job outputs.
 
-Setup requests administrator access once for the policies. Declining (or using
-`--skip-browser-policy`) leaves filling unavailable and preserves other machine
-features. On single-user hosts, filling is additionally off until the owner
-acknowledges the warning and enables it in Assistant → Machines settings: agent commands run
-as the same user as the browser and could read typed values. Prefer the
-container or a separated VM. Only the human owner can change this setting or
-`machine_confirm` (`none`, `changes`, `all`). A login can also require a card
-for every sign-in.
+Setup requests administrator access for the policies. On separated Linux VMs
+(`--separate-users`), the privileged native updater automatically clears stale
+extension registrations and reinstalls managed browser policies when a release
+changes the extension ID or package hash. On unprivileged single-user Linux and
+macOS installs, an update that changes the extension ID reports
+`browser_policy_extension_mismatch` in tool refusals, `nyxid node machine
+status`, and node logs with the exact setup rerun command (preserving the
+existing node registration, update port, browser path, and profile settings);
+see [MACHINE_NODES.md](MACHINE_NODES.md#rollout-and-container-upgrades).
+Declining admin policy installation (or using `--skip-browser-policy`) leaves
+filling unavailable and preserves other machine features. On single-user hosts,
+filling is additionally off until the owner acknowledges the warning and enables
+it in Assistant → Machines settings: agent commands run as the same user as the
+browser and could read typed values. Prefer the container or a separated VM.
+Only the human owner can change this setting or `machine_confirm` (`none`,
+`changes`, `all`). A login can also require a card for every sign-in.
 
 The approved website and managed browser profile are trusted recipients; a
 website that deliberately re-displays a password as text could make it visible

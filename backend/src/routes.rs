@@ -49,6 +49,14 @@ macro_rules! llm_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
             (
+                "/credit-eligibility", "/api/v1/llm/credit-eligibility",
+                "handlers::model_credit_eligibility::observe",
+                post(handlers::model_credit_eligibility::observe).route_layer(
+                    DefaultBodyLimit::max(crate::services::model_credit_eligibility::MAX_BODY_SIZE)
+                ),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Read-only funding observation; no downstream request")
+            ),
+            (
                 "/gateway/v1/{*path}",
                 "/api/v1/llm/gateway/v1/{*path}",
                 "handlers::llm_gateway::gateway_request",
@@ -1659,6 +1667,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/billing/profiles/{owner_id}/release-tax-guard",
             post(handlers::admin_billing::release_profile_tax_guard),
         )
+        .route(
+            "/billing/country-tax/{owner_id}/reverify",
+            post(handlers::admin_billing::reverify_country_tax),
+        )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
             "/billing/stripe/enroll",
@@ -2340,6 +2352,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/profile",
             get(handlers::billing::get_profile).put(handlers::billing::put_profile),
         )
+        .route("/country-tax", get(handlers::billing::get_country_tax))
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
         .route(
@@ -3241,6 +3254,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/skills/{skill_id}/preview",
             get(handlers::agent_skills::preview_attached),
+        )
+        .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/files",
+            get(handlers::agent_skills::instructions),
         )
         .route(
             "/nyxagent/agents/{id}/skills/{skill_id}/preload",

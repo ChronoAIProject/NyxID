@@ -60,6 +60,13 @@ fn document_read_error(error: std::io::Error) -> AppError {
     }
 }
 
+/// A worker failure is retryable for the caller. The log names only the failed
+/// step and an error kind or exit status, never document content.
+fn worker_unavailable(stage: &'static str, detail: impl std::fmt::Display) -> AppError {
+    tracing::warn!(stage, detail = %detail, "Attachment extraction worker failed");
+    AppError::AttachmentExtractionUnavailable
+}
+
 fn bad(message: &'static str) -> AppError {
     AppError::BadRequest(message.into())
 }
@@ -514,8 +521,11 @@ pub fn worker() {
     let response: Result<WorkerOutput, String> = match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(AppError::BadRequest(message))) => Err(message),
-        // Only parser refusals are valid error replies. The parent handles worker failures.
-        _ => std::process::exit(1),
+        // Only parser refusals are valid error replies. The parent handles worker
+        // failures and logs the exit code: 2 = extraction failed without a
+        // document refusal, 3 = the parsing task panicked.
+        Ok(Err(_)) => std::process::exit(2),
+        Err(_) => std::process::exit(3),
     };
     // Prefix also lets the test harness invoke the same worker without an extra binary.
     let _ = std::io::stdout().write_all(b"NYX_ATTACHMENT\n");
@@ -552,8 +562,8 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
         };
     let bytes = zeroize::Zeroizing::new(bytes);
     let _permit = WORKERS.acquire().await.map_err(|_| malformed())?;
-    let executable =
-        std::env::current_exe().map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+    let executable = std::env::current_exe()
+        .map_err(|error| worker_unavailable("locate", format_args!("{:?}", error.kind())))?;
     #[cfg(target_os = "linux")]
     let address_space: libc::rlim_t = 1024 * 1024 * 1024;
     // Budget separately for the re-executed test image, including coverage builds.
@@ -626,7 +636,7 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
     }
     let mut child = command
         .spawn()
-        .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        .map_err(|error| worker_unavailable("spawn", format_args!("{:?}", error.kind())))?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let operation = async {
@@ -646,19 +656,33 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
                 .await?;
             Ok::<_, std::io::Error>(result)
         };
-        let (_, output) = tokio::try_join!(send, receive)
-            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+        let output = match tokio::try_join!(send, receive) {
+            Ok((_, output)) => output,
+            Err(error) => {
+                // A broken pipe usually means the worker died; report its status
+                // too. Dropping the child kills a worker that is still running.
+                let status =
+                    match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+                        Ok(Ok(status)) => status.to_string(),
+                        _ => "still running".to_owned(),
+                    };
+                return Err(worker_unavailable(
+                    "exchange",
+                    format_args!("{:?}, worker {status}", error.kind()),
+                ));
+            }
+        };
         let status = child
             .wait()
             .await
-            .map_err(|_| AppError::AttachmentExtractionUnavailable)?;
+            .map_err(|error| worker_unavailable("wait", format_args!("{:?}", error.kind())))?;
         if output.len() > MAX_OUTPUT {
             return Err(bad(
                 "Document exceeds extraction limits. Export a smaller document.",
             ));
         }
         if !status.success() {
-            return Err(AppError::AttachmentExtractionUnavailable);
+            return Err(worker_unavailable("exit", status));
         }
         // Decode away from the async executor too; only bounded output crosses back.
         tokio::task::spawn_blocking(move || {
@@ -666,18 +690,18 @@ async fn run_worker<T: serde::de::DeserializeOwned + Send + 'static>(
             let start = output
                 .windows(marker.len())
                 .position(|w| w == marker)
-                .ok_or(AppError::AttachmentExtractionUnavailable)?
+                .ok_or_else(|| worker_unavailable("protocol", "missing response marker"))?
                 + marker.len();
             let mut stream = serde_json::Deserializer::from_slice(&output[start..])
                 .into_iter::<Result<T, String>>();
             stream
                 .next()
-                .ok_or(AppError::AttachmentExtractionUnavailable)?
-                .map_err(|_| AppError::AttachmentExtractionUnavailable)?
+                .ok_or_else(|| worker_unavailable("protocol", "empty response"))?
+                .map_err(|_| worker_unavailable("protocol", "unreadable response"))?
                 .map_err(AppError::BadRequest)
         })
         .await
-        .map_err(|_| AppError::AttachmentExtractionUnavailable)?
+        .map_err(|_| worker_unavailable("decode", "task failed"))?
     };
     match tokio::time::timeout(deadline, operation).await {
         Ok(result) => result,
@@ -1040,3 +1064,9 @@ mod pdf_classification_tests {
         assert!(parse(&pdf_fixture(&vec![None; 201], 0), "pdf").is_err());
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Extracted, std::fmt::Debug);
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Extracted, std::fmt::Display);

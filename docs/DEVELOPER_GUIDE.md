@@ -24,7 +24,7 @@ This guide covers common development tasks, codebase conventions, and how to ext
 
 | Tool    | Version | Purpose                       |
 |---------|---------|-------------------------------|
-| Rust    | 1.85+   | Backend compiler (edition 2024)|
+| Rust    | 1.100+  | Backend compiler (edition 2024)|
 | Node.js | 20+     | Frontend build tooling        |
 | Docker  | 24+     | MongoDB + Mailpit             |
 
@@ -44,7 +44,7 @@ cp .env.example .env
 cargo run --manifest-path backend/Cargo.toml
 
 # 4. Start frontend
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 
 # 5. Create initial admin
 curl -X POST http://localhost:3001/api/v1/auth/setup \

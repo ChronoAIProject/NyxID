@@ -384,6 +384,12 @@ export const nyxAgentAcknowledgementSchema = z.object({
   activity_id: z.string().nullish(),
   authored_skill: z.object({ agent_id: z.string(), proposal_id: z.string(), revision: z.number(), skills_revision: z.number() }).nullish(),
   automation_update: nyxAgentAutomationUpdateReviewSchema.nullish(),
+  machine_context: z.object({
+    agent_id: z.string(),
+    node_id: z.string(),
+    mode: z.string().nullish(),
+    expected_revision: z.number().int(),
+  }).nullish(),
   continuation_owner: z.literal("server").nullish(),
   continuation_receipt_id: z.string().uuid().nullish(),
   trigger_run_id: z.string().nullable().optional(),
@@ -414,11 +420,12 @@ export const approvalPresentationSchema = z.object({
 });
 export type ApprovalPresentationSchema = z.infer<typeof approvalPresentationSchema>;
 
-/// A pending proxy approval raised by the chat's key; decided through the
-/// ordinary approvals API.
+/// A proxy approval raised by the chat's key. A decision destination can bind
+/// it to the original owner chat instead of the ordinary approvals API.
 export const nyxAgentApprovalSchema = z.object({
+  decision_destination: z.literal("originating_owner_chat").nullish(),
   execution_proposal: executionProposalSchema.nullish(),
-  status: z.enum(["pending", "approved", "rejected", "expired"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "expired", "cancelled"]).optional(),
   review_path: z.string().optional(),
   id: z.string(),
   service_slug: z.string(),

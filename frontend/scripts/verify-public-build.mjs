@@ -151,9 +151,9 @@ for (const page of release.pages) {
       assert.equal(doc.querySelectorAll("#foot").length, 1);
     }
     if (page.route === "/integrations") {
-      assert.equal(doc.querySelectorAll(".stc-map-tile").length, 13,
-        `${page.path}: static Tools introduction must include the channel and app tiles`);
-      assert.equal(doc.querySelector(".stc-map-tile small")?.textContent,
+      assert.equal(doc.querySelectorAll(".stc-orbit-node").length, 17,
+        `${page.path}: static Tools introduction must include the orbit's chat apps and tools`);
+      assert.equal(doc.querySelector(".stc-orbit-node small")?.textContent,
         page.locale === "zh" ? "即将上线" : "Coming soon");
     }
     assert.equal(doc.querySelectorAll("title").length, 1);

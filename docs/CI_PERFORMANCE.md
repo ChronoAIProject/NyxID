@@ -1,5 +1,10 @@
 # CI performance and validation contracts
 
+MongoDB fixture dependencies, Docker local test tiers, full/scoped measurements,
+and database-failure diagnostics are documented in [BACKEND_TESTING.md](BACKEND_TESTING.md).
+The additional manual/weekly `Backend Fixture Cost` workflow preserves the full
+ordinary gate before comparing the same archive against fresh full/scoped databases.
+
 ## Branch gates
 
 | Event | CI selection |
@@ -69,11 +74,14 @@ are not Linux runner benchmarks or confidence intervals. Peak RSS below is
 
 Hosted build dependency setup and the machine image's Ubuntu desktop bootstrap
 use `.github/scripts/ubuntu-apt-acquire.sh`. Each acquisition includes a strict
-index update and `install --download-only` for the same packages. The primary
-attempt has a 60-second deadline; an amd64 failure tries the fixed
-`azure.archive.ubuntu.com` mirror for at most 120 seconds. Each deadline has a
-five-second kill grace. This leaves time for installation inside the existing
-five-minute hosted setup step. Other architectures retain Ubuntu ports without
+index update and `install --download-only` for the same packages. Hosted
+setup gives the primary attempt a 60-second deadline and an amd64 failure the
+fixed `azure.archive.ubuntu.com` mirror for at most 120 seconds, leaving time
+for installation inside the existing five-minute hosted setup step. The machine
+image's desktop set is 622 packages (295 MB) plus about 35 MB of indexes, so its
+container acquisition allows 180 seconds for the primary and 420 seconds for the
+mirror.
+Each deadline has a five-second kill grace. Other architectures retain Ubuntu ports without
 the amd64 fallback. The source that completed acquisition is logged.
 
 Attempts use separate temporary index directories, the same release codename,
@@ -123,7 +131,7 @@ type checking and monomorphization. The 40 GiB swap reserve is required.
 Execution runners retain eight shards and `--test-threads num-cpus`; the
 `Verify complete suite` inventory checks and 73% coverage gate still apply.
 
-The Linux linker remains the pinned Rust toolchain's default. Rust 1.98.1 on
+The Linux linker remains the pinned Rust toolchain's default. Rust 1.100.1 on
 `x86_64-unknown-linux-gnu` uses the bundled LLD through the system C compiler
 driver; [Rust enables this by default starting with 1.90](https://blog.rust-lang.org/2025/09/18/Rust-1.90.0/).
 No Clang installation or linker override is needed for that selection.
@@ -514,7 +522,7 @@ newer than that marker. A single marker covers all Cargo commands in the job.
 There is no rustc wrapper, path rewriting, or Cargo debug-log parsing.
 
 Within each retained crate, pruning keeps only the finalized session with the
-greatest timestamp encoded in its name, matching rustc 1.98.1 selection. It
+greatest timestamp encoded in its name, matching rustc 1.100.1 selection. It
 acquires every session lock before deleting older or unfinished sessions; a
 busy lock or unknown layout refuses the save. Rustc can leave its previous
 input session after compilation because it was locked during GC. The real
@@ -1461,8 +1469,8 @@ compiled before discovering that Clippy was absent. That optional local
 fixture must never provision its own toolchain or block change detection.
 
 `scripts/rust_fixture.py` checks executable availability, `rustup toolchain
-list --quiet`, and installed components for **1.98.1** before running a Rust
-fixture. Missing prerequisites skip locally. Commands use `rustup run 1.98.1`
+list --quiet`, and installed components for **1.100.1** before running a Rust
+fixture. Missing prerequisites skip locally. Commands use `rustup run 1.100.1`
 without `--install`, plus `RUSTUP_AUTO_INSTALL=0` and offline Cargo, so the
 fixtures cannot download compilers, components or dependencies. Ordinary
 Cargo/build-script freshness semantics are unchanged. Unit tests cover missing
@@ -1529,7 +1537,7 @@ ln -s "$rustup_bin" "$fixture_scratch/bin/rustc"
 # Run first with proxies visible, then without any Rust executable.
 for fixture_path in "$fixture_scratch/bin:/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin:/bin:/usr/sbin:/sbin; do
   env PATH="$fixture_path" RUSTUP_HOME="$fixture_scratch/rustup" \
-    CARGO_HOME="$fixture_scratch/cargo" RUSTUP_TOOLCHAIN=1.98.1 \
+    CARGO_HOME="$fixture_scratch/cargo" RUSTUP_TOOLCHAIN=1.100.1 \
     RUSTUP_DIST_SERVER=http://127.0.0.1:9 RUSTUP_UPDATE_ROOT=http://127.0.0.1:9 \
     NYXID_SKIP_RUST_FIXTURES=1 NYXID_REQUIRE_RUST_FIXTURES=0 \
     "$python_bin" -m unittest discover -s .github/scripts -p 'test_*.py'
@@ -1557,18 +1565,18 @@ fixtures requires a Docker daemon or a CodeQL CLI/database.
 | `.github/scripts/test_backend_disk.py` | Detect Changes | POSIX Python (`fcntl` import); disk, `df` and `sudo` calls mocked. |
 | `.github/scripts/test_cache_budget.py` | Detect Changes | Standard library; no `gh`, cache API or Docker calls. |
 | `.github/scripts/test_ci_cache_warm.py` | Detect Changes | PyYAML, Bash and Python subprocesses; compilation commands are inspected or replaced by fixture scripts. |
-| `.github/scripts/test_codeql_cfg_test_files.py` | Detect Changes; Rust Clippy | Small parser cases in detection. Rust 1.98.1 syntax fixture and full-tree assertion mandatory in Clippy. Uses `tomllib`; no CodeQL install. |
+| `.github/scripts/test_codeql_cfg_test_files.py` | Detect Changes; Rust Clippy | Small parser cases in detection. Rust 1.100.1 syntax fixture and full-tree assertion mandatory in Clippy. Uses `tomllib`; no CodeQL install. |
 | `.github/scripts/test_codeql_compare_sarif.py` | Detect Changes | Standard library and synthetic SARIF; no CodeQL install. |
 | `.github/scripts/test_codeql_rust_scope.py` | Detect Changes | PyYAML, `tomllib` and local Git for the 3,101-file/rename fixture; no network or Rust compiler. |
-| `.github/scripts/test_coverage_archive_cache.py` | Backend coverage / Build test archive | Rust 1.98.1, installed `llvm-tools-preview` (inventory name `llvm-tools`), cargo-nextest 0.9.146, cargo-llvm-cov 0.9.1 and system linker. Mandatory there; skipped in detection. |
+| `.github/scripts/test_coverage_archive_cache.py` | Backend coverage / Build test archive | Rust 1.100.1, installed `llvm-tools-preview` (inventory name `llvm-tools`), cargo-nextest 0.9.146, cargo-llvm-cov 0.9.4 and system linker. Mandatory there; skipped in detection. |
 | `.github/scripts/test_dist_cargo.py` | Detect Changes | PyYAML and a fake Cargo executable; no cargo-dist or Rust required. |
-| `.github/scripts/test_incremental_cache.py` | Detect Changes; Rust Clippy | Pure pruning cases need POSIX locks/`df`. Real fixture requires Rust 1.98.1, Clippy and linker; mandatory in Clippy, skipped in detection. |
+| `.github/scripts/test_incremental_cache.py` | Detect Changes; Rust Clippy | Pure pruning cases need POSIX locks/`df`. Real fixture requires Rust 1.100.1, Clippy and linker; mandatory in Clippy, skipped in detection. |
 | `.github/scripts/test_prepare_backend_runner.py` | Detect Changes | Bash/core utilities; fake `sudo`, swap and disk commands. No privilege or kernel swap change. |
 | `.github/scripts/test_retry_incremental.py` | Detect Changes | Python children, POSIX signals and `df`; no actual Rust compiler. |
 | `.github/scripts/test_ci_resources.py` | Detect Changes | POSIX process groups, `fork`, signals, `ps`, shell stubs and optional local Git metadata; Rust version probes stubbed. |
 | `.github/scripts/test_rust_fixtures.py` | Detect Changes | PyYAML; fake tool inventories and workflow assertions. No real compiler invocation. |
-| `scripts/test_backend_docker_embeds.py` | Backend Image Inputs | Local Git; real build/check fixture requires Rust 1.98.1 and linker, mandatory in this job. Docker files are parsed, not built. |
-| `scripts/test_git_build_scripts.py` | Rust Clippy; local discovery | Rust 1.98.1, linker, Git/worktree support. Portable cases mandatory in Clippy; macOS SDK case requires local Xcode and intentionally skips on Linux. |
+| `scripts/test_backend_docker_embeds.py` | Backend Image Inputs | Local Git; real build/check fixture requires Rust 1.100.1 and linker, mandatory in this job. Docker files are parsed, not built. |
+| `scripts/test_git_build_scripts.py` | Rust Clippy; local discovery | Rust 1.100.1, linker, Git/worktree support. Portable cases mandatory in Clippy; macOS SDK case requires local Xcode and intentionally skips on Linux. |
 | `scripts/test_updater_docker_embeds.py` | Machine Container E2E / Verify updater Docker input closure | Standard library and synthetic dep-info/Dockerfiles. The surrounding image-build job installs/uses Docker; this test itself does not. |
 
 ## Local verification
@@ -1709,7 +1717,7 @@ no owned verification or monitoring processes remain.
 Reproduce the real-workspace checks from the repository root:
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.98.1 CARGO_BUILD_JOBS=4 RUSTFLAGS=-Dwarnings CARGO_INCREMENTAL=1
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=4 RUSTFLAGS=-Dwarnings CARGO_INCREMENTAL=1
 export CARGO_TARGET_DIR="$PWD/target"
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
 /usr/bin/time -l cargo clippy --workspace --all-targets -- -D warnings
@@ -1721,7 +1729,7 @@ Reproduction commands (Python 3.11+ with PyYAML 6.0.2; pinned nextest and
 cargo-llvm-cov on PATH):
 
 ```sh
-export RUSTUP_TOOLCHAIN=1.98.1 CARGO_BUILD_JOBS=4 RUSTFLAGS=-Dwarnings CARGO_INCREMENTAL=1
+export RUSTUP_TOOLCHAIN=1.100.1 CARGO_BUILD_JOBS=4 RUSTFLAGS=-Dwarnings CARGO_INCREMENTAL=1
 export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -1750,7 +1758,7 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends python3
 curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh
 export CARGO_HOME=/tmp/nyxid-ci-cargo RUSTUP_HOME=/tmp/nyxid-ci-rustup
-sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain 1.98.1
+sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain 1.100.1
 export PATH="$CARGO_HOME/bin:$PATH"
 git --version
 rustc --version

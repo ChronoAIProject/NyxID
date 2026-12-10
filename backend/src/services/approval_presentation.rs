@@ -717,6 +717,7 @@ mod tests {
             activity_outcome: None,
             activity_execution: None,
             execution_proposal: None,
+            supervisor_write: None,
             assistant_group: None,
             id: "req-1".to_string(),
             user_id: "user-1".to_string(),

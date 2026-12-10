@@ -153,55 +153,172 @@ it("clears authority after disconnect and reconnects with a fresh socket", () =>
   expect(Socket.instances).toHaveLength(2);
   expect(socket.close).toHaveBeenCalledOnce();
 });
-it("paints ordered dirty rectangles and requests a full frame when a base is missing", async () => {
-  const drawImage = vi.fn();
-  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
-    drawImage,
-    clearRect: vi.fn(),
-  } as unknown as CanvasRenderingContext2D);
-  const close = vi.fn();
-  const decode = vi
-    .fn()
-    .mockResolvedValueOnce({ width: 1280, height: 800, close })
-    .mockResolvedValueOnce({ width: 64, height: 64, close });
-  vi.stubGlobal("createImageBitmap", decode);
-  const id = "12345678-1234-4234-8234-123456789abc";
-  const packet = (sequence: bigint, base: bigint) => {
-    const bytes = new Uint8Array(54 + 3);
-    bytes.set([78, 89, 88, 77, 1, 0]);
-    const hex = id.replaceAll("-", "");
-    for (let n = 0; n < 16; n++)
-      bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
-    const view = new DataView(bytes.buffer);
-    view.setBigUint64(22, sequence);
-    bytes.set([78, 89, 88, 68], 30);
-    const rectangle =
-      base === 0n ? [1280, 800, 0, 0, 1280, 800] : [1280, 800, 64, 128, 64, 64];
-    rectangle.forEach((value, n) => view.setUint16(34 + n * 2, value));
-    view.setBigUint64(46, base);
-    return bytes.buffer;
+const desktopSession = "12345678-1234-4234-8234-123456789abc";
+
+function desktopPacket(kind: number, payload: Uint8Array, sequence = 0n) {
+  const bytes = new Uint8Array(30 + payload.length);
+  bytes.set([78, 89, 88, 77, kind, 0]);
+  const hex = desktopSession.replaceAll("-", "");
+  for (let n = 0; n < 16; n++)
+    bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
+  new DataView(bytes.buffer).setBigUint64(22, sequence);
+  bytes.set(payload, 30);
+  return bytes.buffer;
+}
+
+function framePacket(sequence: bigint, base: bigint, x = 64, y = 128, width = 1280) {
+  const payload = new Uint8Array(24 + 3);
+  payload.set([78, 89, 88, 68]);
+  const view = new DataView(payload.buffer);
+  const rectangle = base === 0n ? [width, 800, 0, 0, width, 800] : [width, 800, x, y, 64, 64];
+  rectangle.forEach((value, n) => view.setUint16(4 + n * 2, value));
+  view.setBigUint64(16, base);
+  return desktopPacket(1, payload, sequence);
+}
+
+function cursorPacket(x: number, y: number) {
+  const payload = new TextEncoder().encode(
+    JSON.stringify({ tool: "move", cursor: { x, y } }),
+  );
+  return desktopPacket(11, payload);
+}
+
+function setupPresentation(target: HTMLElement) {
+  const visible = {
+    drawImage: vi.fn(), clearRect: vi.fn(), beginPath: vi.fn(),
+    arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
   };
+  const offscreen = { drawImage: vi.fn() };
+  const getContext = vi.mocked(HTMLCanvasElement.prototype.getContext);
+  getContext.mockImplementation(function (this: HTMLCanvasElement) {
+    return (this === target ? visible : offscreen) as unknown as CanvasRenderingContext2D;
+  });
+  const pending = new Map<number, FrameRequestCallback>();
+  let nextId = 0;
+  const request = vi.fn((callback: FrameRequestCallback) => {
+    const id = nextId++;
+    pending.set(id, callback);
+    return id;
+  });
+  const cancel = vi.fn((id: number) => { pending.delete(id); });
+  vi.stubGlobal("requestAnimationFrame", request);
+  vi.stubGlobal("cancelAnimationFrame", cancel);
+  return {
+    visible, offscreen, request, cancel,
+    advanceFrame() {
+      const callbacks = [...pending.values()];
+      pending.clear();
+      act(() => callbacks.forEach((callback) => callback(performance.now())));
+    },
+  };
+}
+
+it("presents dependent dirty rectangles and the latest cursor in one canvas copy without resizing", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
+  const target = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  const { visible, offscreen, request, advanceFrame } = setupPresentation(target);
+  const setWidth = vi.spyOn(HTMLCanvasElement.prototype, "width", "set");
+  const setHeight = vi.spyOn(HTMLCanvasElement.prototype, "height", "set");
+  const close = vi.fn();
+  const firstPatch = { width: 64, height: 64, close };
+  const secondPatch = { width: 64, height: 64, close };
+  vi.stubGlobal("createImageBitmap", vi.fn()
+    .mockResolvedValueOnce({ width: 1280, height: 800, close })
+    .mockResolvedValueOnce(firstPatch)
+    .mockResolvedValueOnce(secondPatch));
   const socket = Socket.instances[0]!;
-  act(() =>
-    socket.message({ type: "connected", session_id: id, controller: "agent" }),
-  );
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
   await act(async () => {
-    socket.onmessage?.({ data: packet(1n, 0n) });
-    socket.onmessage?.({ data: packet(2n, 1n) });
+    socket.onmessage?.({ data: cursorPacket(0.25, 0.25) });
+    socket.onmessage?.({ data: framePacket(1n, 0n) });
   });
-  expect(decode).toHaveBeenCalledTimes(2);
-  expect(drawImage).toHaveBeenCalledWith(
-    expect.objectContaining({ width: 64 }),
-    64,
-    128,
-  );
-  expect(close).toHaveBeenCalledTimes(2);
-  await act(async () => socket.onmessage?.({ data: packet(4n, 3n) }));
-  expect(decode).toHaveBeenCalledTimes(2);
-  expect(JSON.parse(socket.send.mock.lastCall![0])).toEqual({
-    type: "refresh_frame",
+  advanceFrame();
+  const surface = visible.drawImage.mock.lastCall![0];
+  expect(visible.arc).toHaveBeenLastCalledWith(320, 200, 9, 0, Math.PI * 2);
+  expect([target.width, target.height]).toEqual([1280, 800]);
+  visible.drawImage.mockClear();
+  visible.arc.mockClear();
+  offscreen.drawImage.mockClear();
+  request.mockClear();
+  setWidth.mockClear();
+  setHeight.mockClear();
+
+  await act(async () => {
+    socket.onmessage?.({ data: framePacket(2n, 1n) });
+    socket.onmessage?.({ data: cursorPacket(0.5, 0.75) });
+    socket.onmessage?.({ data: framePacket(3n, 2n, 192, 256) });
   });
+  expect(offscreen.drawImage.mock.calls).toEqual([
+    [firstPatch, 64, 128],
+    [secondPatch, 192, 256],
+  ]);
+  expect(close).toHaveBeenCalledTimes(3);
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledOnce();
+  expect(visible.drawImage).not.toHaveBeenCalled();
+
+  advanceFrame();
+  expect(visible.drawImage.mock.calls).toEqual([[surface, 0, 0]]);
+  expect(visible.arc.mock.calls).toEqual([[640, 600, 9, 0, Math.PI * 2]]);
+  expect(setWidth).not.toHaveBeenCalled();
+  expect(setHeight).not.toHaveBeenCalled();
+});
+
+it("requests and presents a recovery frame after a missing base", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const target = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  const { visible, request, advanceFrame } = setupPresentation(target);
+  const close = vi.fn();
+  const decode = vi.fn()
+    .mockResolvedValueOnce({ width: 1280, height: 800, close })
+    .mockResolvedValueOnce({ width: 1600, height: 800, close });
+  vi.stubGlobal("createImageBitmap", decode);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await act(async () => socket.onmessage?.({ data: framePacket(1n, 0n) }));
+  advanceFrame();
+  const setWidth = vi.spyOn(HTMLCanvasElement.prototype, "width", "set");
+  const setHeight = vi.spyOn(HTMLCanvasElement.prototype, "height", "set");
+  request.mockClear();
+  visible.drawImage.mockClear();
+
+  await act(async () => socket.onmessage?.({ data: framePacket(4n, 3n) }));
+  expect(decode).toHaveBeenCalledOnce();
+  expect(socket.send.mock.calls).toEqual([[JSON.stringify({ type: "refresh_frame" })]]);
+  expect(request).not.toHaveBeenCalled();
+
+  await act(async () => socket.onmessage?.({ data: framePacket(5n, 0n, 0, 0, 1600) }));
+  advanceFrame();
+  expect(visible.drawImage).toHaveBeenCalledOnce();
+  expect([target.width, target.height]).toEqual([1600, 800]);
+  expect(setWidth.mock.contexts.filter((canvas) => canvas === target)).toHaveLength(1);
+  expect(setHeight.mock.contexts).not.toContain(target);
+});
+
+it.each(["session switch", "unmount"])("cancels pending canvas presentation on %s", async (reason) => {
+  const view = render(<MachineDesktopPanel nodeId="node" conversationId="old" />);
+  const target = screen.getByLabelText(/Machine screen/);
+  const { visible, request, cancel, advanceFrame } = setupPresentation(target);
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await act(async () => {
+    socket.onmessage?.({ data: framePacket(1n, 0n) });
+    socket.onmessage?.({ data: cursorPacket(0.5, 0.75) });
+  });
+  expect(request).toHaveBeenCalledOnce();
+
+  if (reason === "session switch") {
+    view.rerender(<MachineDesktopPanel nodeId="node" conversationId="new" />);
+    expect(Socket.instances).toHaveLength(2);
+  } else {
+    view.unmount();
+  }
+  expect(socket.close).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledWith(request.mock.results[0]!.value);
+  advanceFrame();
+  expect(visible.drawImage).not.toHaveBeenCalled();
+  expect(visible.arc).not.toHaveBeenCalled();
 });
 
 it("remembers a collapsed strip per conversation and keeps its Stop control", () => {
@@ -339,4 +456,426 @@ it("labels an unattributed persisted context as Unknown agent", () => {
   render(<MachineDesktopPanel nodeId="node" />);
   fireEvent.click(screen.getByRole("combobox", { name: "Desktop context" }));
   expect(screen.getByRole("option", { name: /Unknown agent · Owner session/ })).toBeInTheDocument();
+});
+
+function decodeInputFrames(socket: Socket) {
+  return socket.send.mock.calls
+    .map((call) => call[0])
+    .filter((value): value is ArrayBuffer => value instanceof ArrayBuffer)
+    .map((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const sequence = new DataView(buffer).getBigUint64(22);
+      const body = JSON.parse(new TextDecoder().decode(bytes.slice(30))) as {
+        tool: string;
+        arguments: Record<string, unknown>;
+      };
+      return { kind: bytes[4], sequence, byteLength: bytes.length - 30, ...body };
+    });
+}
+
+function pasteText(target: HTMLElement, text: string) {
+  fireEvent.paste(target, {
+    clipboardData: {
+      getData: (type: string) => (type === "text/plain" ? text : ""),
+    },
+  });
+}
+
+function setupInteractiveCanvas(
+  rect = { left: 0, top: 0, width: 390, height: 244, right: 390, bottom: 244, x: 0, y: 0, toJSON: () => ({}) },
+) {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect as DOMRect);
+  const captured = new Set<number>();
+  const setPointerCapture = vi.fn((id: number) => {
+    captured.add(id);
+  });
+  const releasePointerCapture = vi.fn((id: number) => {
+    captured.delete(id);
+  });
+  const hasPointerCapture = vi.fn((id: number) => captured.has(id));
+  canvas.setPointerCapture = setPointerCapture;
+  canvas.releasePointerCapture = releasePointerCapture;
+  canvas.hasPointerCapture = hasPointerCapture;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  return { socket, canvas, setPointerCapture, releasePointerCapture };
+}
+
+it("disables browser touch scrolling only on the controlled canvas and turns a narrow-screen touch swipe into one drag", () => {
+  const { socket, canvas, setPointerCapture, releasePointerCapture } = setupInteractiveCanvas();
+  const section = canvas.closest("section")!;
+
+  // View-only mode keeps default touch-action so the page can scroll over the canvas.
+  expect(canvas).not.toHaveClass("touch-none");
+  expect(section).not.toHaveClass("touch-none");
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(decodeInputFrames(socket)).toEqual([]);
+
+  // Taking control disables touch-action on the canvas alone, not on surrounding UI.
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  expect(canvas).toHaveClass("touch-none", "select-none");
+  expect(section).not.toHaveClass("touch-none");
+
+  // 48 CSS px horizontal touch drag on a 390 px screen becomes one drag from start to end.
+  fireEvent.pointerDown(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  expect(setPointerCapture).toHaveBeenCalledWith(7);
+  // Secondary finger down/up/cancel must not abort or overwrite the active primary drag.
+  fireEvent.pointerDown(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false, button: 0, clientX: 50, clientY: 50 });
+  fireEvent.pointerCancel(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false });
+  fireEvent.pointerMove(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(releasePointerCapture).toHaveBeenCalledWith(7);
+
+  const dragFrames = decodeInputFrames(socket);
+  expect(dragFrames).toHaveLength(1);
+  expect(dragFrames[0]!.tool).toBe("drag");
+  expect(dragFrames[0]!.arguments).toMatchObject({
+    button: "left",
+  });
+  expect(dragFrames[0]!.arguments.from_x as number).toBeCloseTo((169 / 390) * 1280, 1);
+  expect(dragFrames[0]!.arguments.to_x as number).toBeCloseTo((217 / 390) * 1280, 1);
+
+  // A touch tap (with slight 3 CSS px finger roll) stays one click; long-press prevents contextmenu.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 100, clientY: 100 });
+  fireEvent.pointerUp(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 103, clientY: 101 });
+  const tapFrames = decodeInputFrames(socket);
+  expect(tapFrames).toHaveLength(1);
+  expect(tapFrames[0]!.tool).toBe("click");
+  expect(tapFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  canvas.dispatchEvent(contextMenu);
+  expect(contextMenu.defaultPrevented).toBe(true);
+  fireEvent.pointerUp(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const longPressFrames = decodeInputFrames(socket);
+  expect(longPressFrames).toHaveLength(1);
+  expect(longPressFrames[0]!.tool).toBe("click");
+  expect(longPressFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  // Handing back restores default touch scrolling over the canvas.
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  expect(canvas).not.toHaveClass("touch-none");
+});
+
+it("sends exactly one count=1 click per physical press for single, double and triple clicks across mouse and touch", () => {
+  const { socket, canvas } = setupInteractiveCanvas({
+    left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  // Mouse double-click fires two pointerdown/pointerup pairs plus dblclick:
+  // must emit exactly two count=1 frames and never an extra count=2 frame.
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.doubleClick(canvas, { clientX: 200, clientY: 150 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, args: f.arguments }))).toEqual([
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+  ]);
+
+  // Mouse triple-click emits exactly three count=1 frames.
+  socket.send.mockClear();
+  for (let n = 0; n < 3; n++) {
+    fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    if (n === 1) fireEvent.doubleClick(canvas, { clientX: 240, clientY: 180 });
+  }
+  expect(decodeInputFrames(socket).map((f) => f.arguments.count)).toEqual([1, 1, 1]);
+
+  // Touch double-tap emits exactly two count=1 frames even when the browser synthesizes dblclick.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.doubleClick(canvas, { clientX: 301, clientY: 220 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, count: f.arguments.count }))).toEqual([
+    { tool: "click", count: 1 },
+    { tool: "click", count: 1 },
+  ]);
+});
+
+it("preserves exact frame sequence order for Ctrl+L followed immediately by URL text and Enter", () => {
+  const { socket, canvas } = setupInteractiveCanvas();
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  const url = "http://127.0.0.1:36729/ticket";
+  fireEvent.keyDown(canvas, { key: "Control", ctrlKey: true });
+  fireEvent.keyDown(canvas, { key: "l", ctrlKey: true });
+  for (const ch of url) {
+    fireEvent.keyDown(canvas, { key: ch, shiftKey: ch === ":" });
+  }
+  fireEvent.keyDown(canvas, { key: "Enter" });
+
+  const frames = decodeInputFrames(socket);
+  expect(frames[0]).toMatchObject({
+    kind: 2,
+    sequence: 1n,
+    tool: "hotkey",
+    arguments: { keys: ["CTRL", "L"] },
+  });
+  const textFrames = frames.slice(1, -1);
+  expect(textFrames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(textFrames.map((frame) => frame.arguments.text).join("")).toBe(url);
+  expect(frames.at(-1)).toMatchObject({
+    tool: "press_key",
+    arguments: { key: "ENTER" },
+  });
+  expect(frames.map((frame) => frame.sequence)).toEqual(
+    frames.map((_, index) => BigInt(index + 1)),
+  );
+});
+
+it("splits a 9,383-character paste into ordered node-safe frames without truncating", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  const marker = "HANDOVER-END-SIGN-OFF-3426";
+  const text = `${"a".repeat(9383 - marker.length)}${marker}`;
+  expect(text).toHaveLength(9383);
+
+  pasteText(canvas, text);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBe(2);
+  expect(frames.every((frame) => frame.kind === 2)).toBe(true);
+  expect(frames.map((frame) => frame.sequence)).toEqual([1n, 2n]);
+  expect(frames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(text);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("refuses an over-limit paste without sending any frames and shows the size and limit", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  pasteText(canvas, "x".repeat(16385));
+
+  expect(socket.send).not.toHaveBeenCalled();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?385/);
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(alert).toHaveTextContent(/smaller parts/i);
+});
+
+it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+
+  pasteText(canvas, "");
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const payload = `${"line\n".repeat(1638)}🌿交接日志é"${"\\".repeat(100)}END`;
+  pasteText(canvas, payload);
+
+  const frames = decodeInputFrames(socket);
+  expect(frames.length).toBeGreaterThanOrEqual(2);
+  expect(frames.every((frame) => frame.byteLength <= 16384)).toBe(true);
+  const combined = frames
+    .map((frame) => String(frame.arguments.text))
+    .join("");
+  expect(combined).toBe(payload);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("tracks bytes already typed in the current field across heartbeats and resets on Enter", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  const canvas = screen.getByLabelText(/Machine screen/);
+
+  pasteText(canvas, "a".repeat(10000));
+  const sentAfterFirst = socket.send.mock.calls.length;
+  expect(sentAfterFirst).toBe(2);
+
+  // Periodic owner heartbeat state message must not reset the field tracker.
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterFirst);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/8,?000/);
+  expect(alert).toHaveTextContent(/6,?384/);
+  expect(alert).toHaveTextContent(/16,?384/);
+
+  // Pressing Enter flushes owner_text on the node and clears the notice.
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  const sentAfterEnter = socket.send.mock.calls.length;
+  pasteText(canvas, "b".repeat(8000));
+  expect(socket.send).toHaveBeenCalledTimes(sentAfterEnter + 1);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("surfaces node input refusal frames while in control without disconnecting the panel", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+
+  const makeRefusal = (payload: Record<string, unknown>) =>
+    desktopPacket(11, new TextEncoder().encode(JSON.stringify(payload)), 5n);
+
+  // Ignored when this viewer is not controlling the desktop.
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  act(() =>
+    socket.message({ type: "state", controller: "owner", controls: true }),
+  );
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "field_limit_exceeded",
+        limit_bytes: 16384,
+      }),
+    }),
+  );
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/16,?384/);
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "paste_not_accepted",
+        code: 12407,
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/did not accept pasted text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "type_text",
+        reason: "input_refused",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+});
+
+it("warns without sending partial chunks when the WebSocket buffer is full", () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  socket.bufferedAmount = 70000;
+  pasteText(screen.getByLabelText(/Machine screen/), "a".repeat(9383));
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent(/busy/i);
 });

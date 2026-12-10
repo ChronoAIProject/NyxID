@@ -14,6 +14,7 @@ fn credits(seconds: i64) -> Credits {
 
 fn layer(seconds: i64) -> LayerReservation {
     LayerReservation {
+        country_tax_required: false,
         layer: BillingLayer::Platform,
         metric: BillingMetric::SandboxCpuMillisSeconds,
         lago_metric_code: "sandbox_cpu_millis_seconds_version_one".into(),

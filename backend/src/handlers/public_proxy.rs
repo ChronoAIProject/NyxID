@@ -119,7 +119,7 @@ async fn execute_public_proxy(
         } else {
             Some(body_bytes)
         }),
-        Vec::new(),
+        Vec::new().into(),
         Vec::new(),
         None,
         &state.token_exchange_cache,
@@ -331,6 +331,7 @@ mod tests {
             service_category: "internal".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "admin".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -485,6 +486,7 @@ mod tests {
                 service_category: "internal".to_string(),
                 requires_user_credential: false,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "admin".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,

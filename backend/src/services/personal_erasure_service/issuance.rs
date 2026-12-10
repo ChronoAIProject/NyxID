@@ -1330,3 +1330,17 @@ pub(crate) async fn install_current_key_in_session(
     )
     .await
 }
+
+#[cfg(test)]
+#[test]
+fn issued_capability_tokens_debug_redacts_plaintext() {
+    let dummy = "nyx1955-dummy-issued-revocation";
+    let value = IssuedTokens {
+        access: Some(dummy),
+        refresh: Some(dummy),
+    };
+    assert!(!format!("{value:?} {value:#?}").contains(dummy));
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(IssuedTokens<'static>, std::fmt::Display);

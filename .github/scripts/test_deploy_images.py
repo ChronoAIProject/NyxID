@@ -325,12 +325,56 @@ class StagingDeployTests(unittest.TestCase):
             self.assertEqual(set(server.commits.values()), {self.old})
             self.assertIn("restored", body["text"])
 
+        def fake_sm01(url, *, max_bytes=256 * 1024, partial=False):
+            parsed = urlsplit(url)
+            if url == self.config["backend"]["version_url"]:
+                body = json.dumps({"status": "ok", "commit": self.sha[:12], "version": "0.79.0", "encryption": {}}).encode()
+                return 200, {"content-type": "application/json", "cache-control": "no-store"}, body, False, False
+            if parsed.path == "/ready":
+                return 200, {"cache-control": "no-store"}, b"", False, False
+            if parsed.path == "/api/v1/public/config":
+                body = json.dumps({
+                    "version": "0.79.0", "frontend_url": "https://" + urlsplit(self.config["frontend"]["version_url"]).netloc,
+                    "mcp_url": "https://" + parsed.netloc + "/mcp", "node_ws_url": "wss://" + parsed.netloc + "/api/v1/nodes/ws",
+                    "social_providers": [], "invite_code_required": False, "email_auth_enabled": True, "mobile_new_domains": False,
+                }).encode()
+                return 200, {"content-type": "application/json"}, body, False, False
+            if parsed.path == "/.well-known/openid-configuration":
+                origin = "https://" + parsed.netloc
+                fe_origin = "https://" + urlsplit(self.config["frontend"]["version_url"]).netloc
+                body = json.dumps({
+                    "issuer": origin, "nyxid_api_origins": [origin],
+                    "authorization_endpoint": fe_origin + "/oauth/authorize",
+                    "token_endpoint": origin + "/oauth/token", "jwks_uri": origin + "/.well-known/jwks.json",
+                    "response_types_supported": ["code"], "id_token_signing_alg_values_supported": ["RS256"],
+                    "code_challenge_methods_supported": ["S256"],
+                }).encode()
+                return 200, {"content-type": "application/json"}, body, False, False
+            if parsed.path in ("/frontend/health", "/frontend/ready"):
+                body = json.dumps({"status": "ok", "component": "frontend"}).encode()
+                return 200, {"content-type": "application/json", "cache-control": "no-store"}, body, False, False
+            if url == self.config["frontend"]["version_url"]:
+                body = json.dumps({"commit": self.sha[:12], "buildId": self.sha[:12],
+                                   "assets": ["assets/index-1.js", "assets/index-1.css"]}).encode()
+                return 200, {"content-type": "application/json", "cache-control": "no-store"}, body, False, False
+            if parsed.path == "/crash-build.json":
+                body = json.dumps({"artifact_id": "ad3df9fa-eb5f-4190-a329-f5cb683b36ac",
+                                   "app_version": "0.79.0", "app_build": self.sha[:12]}).encode()
+                return 200, {"content-type": "application/json"}, body, False, False
+            if parsed.path in ("/", "/assistant"):
+                body = f'<meta name="nyxid-build-id" content="{self.sha[:12]}">'.encode()
+                return 200, {"content-type": "text/html; charset=utf-8"}, body, False, False
+            if parsed.path.endswith(".css"):
+                return 200, {"content-type": "text/css"}, b"body{}", False, False
+            return 200, {"content-type": "application/javascript"}, b"console.log(1);", False, False
+
         env = {"GITHUB_SHA": self.sha, "GITHUB_REPOSITORY": "example/repo", "GITHUB_RUN_ID": "1",
                self.credential_prefix + "_ID": self.client_id, self.credential_prefix + "_SECRET": SECRET,
                "NYXID_CHECK_ACCOUNT": json.dumps(account), "NYXID_CHECK_ALERT_URL": "https://test.invalid/hook",
                "NYXID_DEPLOY_TARGET": json.dumps(self.config), "PREVIOUS_COMMIT": observed,
                "NYXID_ROLLBACK_PAIR": f"{self.previous}..{self.sha}"}
         with patch.dict(os.environ, env), patch.object(post_deploy_check, "probe", side_effect=failed_probe), \
+                patch.object(post_deploy_check, "sm01_get", side_effect=fake_sm01), \
                 patch.object(post_deploy_check, "prior_images", return_value=DIGESTS), \
                 patch.object(post_deploy_check, "http_request", side_effect=alert), \
                 patch.object(post_deploy_check, "Rollout", return_value=Rollout(
@@ -527,6 +571,25 @@ class StagingDeployTests(unittest.TestCase):
                     target, send=s.send, sleep=s.sleep, clock=lambda: s.now)):
                 main()
         self.assertEqual(self.writes(), [self.backend, self.frontend])
+
+    def test_cli_emits_superseded_outputs_when_newer_commit_is_live(self):
+        s = self.server
+        s.commits[self.backend] = self.newer
+        with tempfile.TemporaryDirectory() as directory:
+            outputs = os.path.join(directory, "outputs")
+            env = {"GITHUB_SHA": self.sha, self.credential_prefix + "_ID": self.client_id,
+                   self.credential_prefix + "_SECRET": SECRET, "NYXID_DEPLOY_TARGET": json.dumps(self.config),
+                   "GITHUB_OUTPUT": outputs}
+            with patch.dict(os.environ, env), patch("sys.argv", ["deploy_images.py", self.name]):
+                with patch("deploy_images.Rollout", side_effect=lambda target: Rollout(
+                        target, send=s.send, sleep=s.sleep, clock=lambda: s.now)):
+                    main()
+            lines = open(outputs).read().splitlines()
+        self.assertIn("superseded=true", lines)
+        self.assertTrue(any(line.startswith(f"superseded_commit={self.newer}") and len(line.split("=")[1]) == 40
+                            for line in lines))
+        self.assertNotIn("deployed=true", lines)
+        self.assertEqual(self.writes(), [])
 
     def test_configured_deadline(self):
         rollout = Rollout(self.target, clock=lambda: 50)

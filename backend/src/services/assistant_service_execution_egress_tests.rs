@@ -22,7 +22,7 @@ async fn grant_service(f: &mut Fixture, id: &str) {
 }
 
 #[tokio::test]
-async fn actual_assistant_proxy_without_settings_waits_for_web_approval_before_dispatch() {
+async fn actual_assistant_proxy_under_writes_only_waits_for_web_approval_before_dispatch() {
     use crate::models::{
         approval_request::ApprovalRequest, notification_channel::NotificationChannel,
     };
@@ -40,8 +40,7 @@ async fn actual_assistant_proxy_without_settings_waits_for_web_approval_before_d
         .await;
     let id = connected(&f.state.db, &f.owner, "first-approval", &server.uri()).await;
     grant_service(&mut f, &id).await;
-    // Remove the explicit helper preference: no GET settings or channel exists
-    // when the actual assistant-authenticated proxy handler receives this call.
+    // Replace the helper's Off preference with a fresh Writes only choice.
     let channels = f
         .state
         .db
@@ -50,29 +49,7 @@ async fn actual_assistant_proxy_without_settings_waits_for_web_approval_before_d
         .delete_many(doc! {"user_id": &f.owner})
         .await
         .unwrap();
-    assert_eq!(
-        channels
-            .count_documents(doc! {"user_id": &f.owner})
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(
-        crate::services::approval_service::user_requires_approval(
-            &f.state.db,
-            &f.owner,
-            &crate::models::service_approval_config::ApprovalVerb::Write
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        channels
-            .count_documents(doc! {"user_id": &f.owner})
-            .await
-            .unwrap(),
-        0
-    );
+    crate::test_utils::set_test_writes_only_approval(&f.state.db, &f.owner).await;
 
     let mut request = Request::builder()
         .method("POST")
