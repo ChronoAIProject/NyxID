@@ -1,5 +1,6 @@
 import { defineConfig } from "@playwright/test";
 import base from "./playwright.config";
+import { fixtureWebServer } from "./playwright.shared";
 
 const port = 4635;
 export default defineConfig({
@@ -7,10 +8,5 @@ export default defineConfig({
   testMatch: "composer-connection-availability.spec.ts",
   workers: 1,
   use: { ...base.use, baseURL: `http://localhost:${port}` },
-  webServer: {
-    ...base.webServer,
-    command: `npm run dev -- --config vite.e2e.config.ts --mode test --port ${port} --strictPort`,
-    url: `http://localhost:${port}`,
-    reuseExistingServer: false,
-  },
+  webServer: fixtureWebServer(port, { templateOrigins: true }),
 });
