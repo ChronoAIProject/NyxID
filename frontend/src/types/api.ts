@@ -765,6 +765,7 @@ export interface LoginResponse {
 export interface RegisterResponse {
   readonly user_id: string;
   readonly message: string;
+  readonly email_verification_enabled?: boolean;
 }
 
 export interface MfaRequiredError {

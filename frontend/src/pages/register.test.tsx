@@ -66,6 +66,16 @@ describe("RegisterPage", () => {
     });
   });
 
+  it("forwards the mobile handoff only when requested", () => {
+    window.history.pushState({}, "", "/register?from=mobile");
+    render(<RegisterPage />);
+
+    expect(JSON.parse(screen.getByTestId("auth-flow").dataset.props ?? "{}")).toEqual({
+      initialPanel: 1,
+      fromMobile: true,
+    });
+  });
+
   it("renders MfaVerifyForm (not AuthFlow) when mfaRequired is true, passing returnTo", () => {
     storeState.mfaRequired = true;
     storeState.mfaToken = "tok";

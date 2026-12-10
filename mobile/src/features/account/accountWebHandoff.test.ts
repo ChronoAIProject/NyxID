@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { accountWebUrl, ORGANIZATION_WEB_ACTIONS } from "./accountWebHandoff";
+import { accountWebUrl, managementWebUrl, ORGANIZATION_WEB_ACTIONS } from "./accountWebHandoff";
+
+test("Studio and organization developer links require the configured HTTPS origin", () => {
+  assert.equal(
+    managementWebUrl("https://nyxid.example/base", "/dashboard"),
+    "https://nyxid.example/dashboard",
+  );
+  assert.throws(() => managementWebUrl("http://nyxid.example", "/dashboard"));
+  assert.throws(() => managementWebUrl("https://nyxid.example", "//other.example/dashboard"));
+});
 test("account handoffs stay on the configured website and use valid per-action organization tabs", () => {
   assert.equal(
     accountWebUrl("https://nyxid.example/base", "/register"),

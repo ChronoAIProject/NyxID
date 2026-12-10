@@ -713,17 +713,17 @@ approval page; the backend returns 404 for a same-origin target to avoid a loop.
 HTTP local development retains the ordinary web verification QR without a tap target. See the
 [mobile app-link runbook](../mobile/docs/APP_LINKS.md) for rollout and device checks.
 
-## SMTP (Reserved; currently unused)
+## SMTP (Registration verification)
 
 | Variable | Description |
 |----------|-------------|
 | `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
+| `SMTP_PORT` | SMTP server port, defaults to `587`. Port `465` uses implicit TLS. Other ports require STARTTLS, except port `1025` in development for Mailpit. |
 | `SMTP_USERNAME` | SMTP authentication username |
 | `SMTP_PASSWORD` | SMTP authentication password |
 | `SMTP_FROM_ADDRESS` | Sender address for outbound email |
 
-These variables are reserved for a future mail transport. The current NyxID server does not send email, so setting them has no effect on account verification or password-reset delivery. For development, Mailpit is provided via Docker Compose (SMTP on `localhost:1025`, web UI at `http://localhost:8025`).
+Set `SMTP_HOST` and `SMTP_FROM_ADDRESS` to enable password signup verification mail when `AUTO_VERIFY_EMAIL=false`. Set both credential variables if the relay requires authentication. The development Mailpit listener on port `1025` uses plaintext SMTP without credentials. Mailpit's Docker Compose inbox is at `http://localhost:8025`. Set `FRONTEND_URL` to the Studio origin reachable from the recipient's browser. Verification delivery is best effort and delivery failures are logged without the recipient or token. Password-reset delivery is an operator integration.
 
 ## Credential Nodes (Optional)
 
@@ -814,6 +814,7 @@ the code again.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `EMAIL_AUTH_ENABLED` | `false` | Show the email/password auth UI on `/login` and `/register` and accept `POST /api/v1/auth/register`. Defaults to **false**. Existing accounts, including prepared reviewer accounts, can use `/login?enable_email=true` to display the existing email/password login form without enabling email registration. This query parameter only controls form visibility; normal password, MFA and session checks apply. The self-host quickstart in `README.md` writes this to `true` automatically. The login API is never gated. Accepts: `true`/`1`/`yes`/`on` → enabled; anything else → disabled. |
+| `AUTO_VERIFY_EMAIL` | `false` | Development convenience for new email/password registrations. Mark password signups verified at creation and skip generating a verification token and sending registration verification mail. |
 
 ## Channel Bot Relay
 
@@ -821,6 +822,8 @@ Channel relay is a first-class metadata-only gateway under ADR-013. See [CHANNEL
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_PER_SECOND` | `10` | Rate limit per resolved outbound message for edits |
+| `CHANNEL_RELAY_EDIT_RATE_LIMIT_BURST` | `20` | Burst capacity for edits per outbound message |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_PER_SECOND` | `1` | Shared per-conversation proactive send rate, checked before authentication; deliberately lower than replies because unsolicited messages are a spam surface |
 | `CHANNEL_RELAY_INITIATE_RATE_LIMIT_BURST` | `5` | Burst capacity for proactive sends, including retries/idempotent replays |
 | `CHANNEL_MEDIA_MAX_BYTES` | `20971520` (20 MiB) | Maximum bytes per inbound download or outbound attachment; enforced while reading. Only `/channel-relay/send`, `/reply` and `/thread-reply` accept JSON up to `ceil(cap / 3) * 4 + 65536` bytes for base64; `/reply` and `/thread-reply` accept at least 2 MiB. |

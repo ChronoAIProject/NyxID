@@ -386,6 +386,11 @@ deletes the conversation instead. Rotation and revocation remain available to th
 
 ## Authority: NyxBot access modes and granted specialists
 
+`assistant_acknowledgement_service::known_action_class` is the closed
+classifier for native, meta and machine tools. For service operations use the
+catalog/HTTP effect classification. Keep `confirmation_needed` and
+`confirm_action` as the common gate for direct and routed actions.
+
 NyxBot is involved in a specialist's work only when the turn's admission
 snapshot says so: `ActiveTurn.report_to` (the exact assigning NyxBot thread) or
 `ActiveTurn.with_nyxbot` (a personal group whose current members include the
@@ -1115,7 +1120,7 @@ event drained into it is bound to that same target; an `event` turn takes the
 one target every drained event is bound to and is otherwise `None`. An assigned
 owner-decided action-card `user` continuation retains its target only under the
 live assignment, destination and unmixed-event checks in
-[orchestrator §8](09-nyxbot-orchestrator.md). Other `user`,
+[orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
 group). Unbound, legacy or mixed events never create involvement.

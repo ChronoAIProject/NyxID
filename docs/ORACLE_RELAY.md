@@ -6,6 +6,9 @@
 > listed and refuse every call with the same message, and `nyxid oracle`
 > commands fail with that server error. Do not retry. The rest of this
 > document describes the design as it was and is kept for history only.
+> The [retirement router layer](../backend/src/routes.rs) returns the error
+> before consumer and worker handlers run. Preserve the permanent-deprecation
+> message on HTTP, MCP, and CLI paths.
 
 The oracle relay turns a logged-in ChatGPT Pro browser into shared capacity
 that any NyxID user or agent can call. A **pool** is one capacity unit. Its

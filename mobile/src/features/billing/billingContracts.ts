@@ -109,7 +109,7 @@ export const allowancesSchema = z.object({ allowances: z.array(z.object({
 })) });
 export const billingOrganizationsSchema = z.object({ orgs: z.array(z.object({
   id: z.string().uuid(), slug: z.string().min(1), display_name: z.string().nullish(), your_role: z.string(),
-})) }).transform(({ orgs }) => orgs.filter((org) => org.your_role === "admin" || org.your_role === "member"));
+})) }).transform(({ orgs }) => orgs.filter((org) => ["admin", "owner", "member", "viewer"].includes(org.your_role)));
 
 export type BillingWallet = z.infer<typeof walletSchema>;
 export type BillingUsage = z.infer<typeof usageSchema>;
