@@ -121,6 +121,17 @@ test("Sign Out and Delete Account are centred actions, not navigation, and delet
   env.harness.unmount();
 });
 
+test("Automation preferences open from Settings when NyxAgent is enabled", () => {
+  const disabled = setup();
+  assert.equal(disabled.all().some(({ props }) => props.accessibilityLabel === "Automation preferences"), false);
+  disabled.harness.unmount();
+
+  const enabled = setupSettingsScreen("./AccountSettingsScreen.tsx", "AccountSettingsScreen", { nyxagentEnabled: true });
+  enabled.row("Automation preferences").props.onPress();
+  assert.deepEqual(structuredClone(enabled.pushes), [["AutomationPreferences"]]);
+  enabled.harness.unmount();
+});
+
 test("deep links to a Settings area open its sub-page above the menu", () => {
   for (const [section, route] of [
     ["notifications", "NotificationSettings"],
@@ -297,4 +308,24 @@ test('M2622-03 sign-out waits for durability, blocks double taps and offers retr
     assert.equal(calls, 2);
     assert.equal(env.all().find(n => n.type === 'ToastOverlay')!.props.toast.message, 'You are signed out.');
   } finally { env.harness.unmount(); }
+});
+test("Studio opens the website and refreshes native caches after Android returns", async () => {
+  const env = setupSettingsScreen(
+    "./AccountSettingsScreen.tsx",
+    "AccountSettingsScreen",
+  );
+  env.row("Open Studio").props.onPress();
+  await env.harness.settle();
+  assert.deepEqual(env.browserUrls, ["https://app.example.test/dashboard"]);
+  assert.deepEqual(env.invalidations, []);
+  env.resume();
+  env.resume();
+  assert.deepEqual(
+    env.invalidations.map((filter) => JSON.stringify(filter)),
+    [
+      '{"queryKey":["account","organizations"]}',
+      '{"queryKey":["workspace","machines",1]}',
+    ],
+  );
+  env.harness.unmount();
 });

@@ -410,6 +410,14 @@ pub struct DownstreamService {
     pub requires_user_credential: bool,
 
     pub is_active: bool,
+    /// Durable marker committed with `is_active: false` while active legacy
+    /// `user_service_connections` credentials await bounded wipe.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::models::bson_datetime::optional"
+    )]
+    pub deactivation_cleanup_pending_at: Option<DateTime<Utc>>,
     pub created_by: String,
     /// Set when a Catalog Manager (not an Admin) created this row. Only these
     /// rows bind their non-admin creator to the Catalog Manager limits; every
@@ -675,6 +683,7 @@ pub mod test_helpers {
             service_category: "connection".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "test".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -797,6 +806,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: true,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "admin".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -903,6 +913,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: true,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "admin".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

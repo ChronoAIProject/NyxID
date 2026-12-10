@@ -25,6 +25,12 @@ test("picker item keys remain unique across automatic, Suggested and All section
     },
     "../../../theme/ThemeContext": { useTheme: () => ({ colors: {} }) },
     "../../../components/settings/SettingsList": {},
+    "../../../components/workspace/useNativeSheetDismiss": {
+      useNativeSheetDismiss: (onClosed: () => void) => ({
+        modalProps: { visible: true, onDismiss: onClosed },
+        close: onClosed,
+      }),
+    },
     "../../../components/DynamicTypeText": { DynamicTypeText: "Text" },
     "lucide-react-native": {},
     "./dictationLanguageLabels": { matchesLanguage },

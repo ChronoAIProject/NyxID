@@ -261,13 +261,15 @@ impl Jobs {
             });
             let mut timed_out = false;
             let status = tokio::select! {
-                status = child.wait() => status,
+                status = child.wait() => {
+                    // A shell may exit leaving descendants holding output pipes. Every
+                    // job owns the whole group, including on normal shell completion.
+                    signal_group(pid, libc::SIGKILL);
+                    status
+                }
                 _ = cancelled.changed() => terminate(&mut child, pid).await,
                 _ = tokio::time::sleep(Duration::from_secs(timeout)) => { timed_out = true; terminate(&mut child, pid).await },
             };
-            // A shell may exit leaving descendants holding output pipes. Every
-            // job owns the whole group, including on normal shell completion.
-            signal_group(pid, libc::SIGKILL);
             active.running.store(false, Ordering::Release);
             input.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -598,6 +600,9 @@ async fn read_output(
     }
 }
 
+const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 fn signal_group(pid: i32, signal: i32) {
     if pid > 1 {
         unsafe {
@@ -606,16 +611,46 @@ fn signal_group(pid: i32, signal: i32) {
     }
 }
 
+fn group_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    // SAFETY: kill(-pgid, 0) probes process-group existence without sending a signal.
+    if unsafe { libc::kill(-pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 async fn terminate(
     child: &mut tokio::process::Child,
     pid: i32,
 ) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
     signal_group(pid, libc::SIGTERM);
-    let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    signal_group(pid, libc::SIGKILL);
+    let status = tokio::time::timeout_at(deadline, child.wait()).await;
+    if status.is_ok() {
+        // Non-interactive /bin/sh (Linux dash for every command, and bash for
+        // compound commands) terminates immediately on SIGTERM without waiting
+        // for its children. Keep the grace budget open until the whole process
+        // group has exited before escalating to SIGKILL.
+        while group_alive(pid) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(GROUP_POLL_INTERVAL)).await;
+        }
+    }
+    if status.is_err() || group_alive(pid) {
+        signal_group(pid, libc::SIGKILL);
+    }
     match status {
         Ok(status) => status,
-        Err(_) => child.wait().await,
+        Err(_) => {
+            let _ = child.start_kill();
+            child.wait().await
+        }
     }
 }
 
@@ -1530,5 +1565,168 @@ mod tests {
             .unwrap();
         assert_eq!(second["exit_code"], 0);
         assert_eq!(second["stdout"], format!("[redacted]|[redacted]|{probe}"));
+    }
+
+    #[tokio::test]
+    async fn cancel_all_gives_shell_descendants_sigterm_grace_before_sigkill() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let ready = root.path().join("ready");
+        let events = root.path().join("events.log");
+        let script = root.path().join("grace.py");
+        std::fs::write(
+            &script,
+            r#"import signal, sys, time
+def on_term(_s, _f):
+    time.sleep(0.15)
+    with open(sys.argv[2], "a") as f:
+        f.write("cancelled\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, on_term)
+with open(sys.argv[1], "w") as f:
+    f.write("ready")
+while True:
+    time.sleep(0.05)
+"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: id.clone(),
+                // Trailing `; true` prevents bash from exec-eliding /bin/sh,
+                // matching Linux dash where /bin/sh -lc always forks children.
+                command: format!(
+                    "python3 '{}' '{}' '{}'; true",
+                    script.display(),
+                    ready.display(),
+                    events.display(),
+                ),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(30),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..100 {
+            if ready.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready.exists(), "background job did not start");
+
+        let started = tokio::time::Instant::now();
+        jobs.cancel_all().await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            std::fs::read_to_string(&events).unwrap_or_default(),
+            "cancelled\n",
+            "shell descendant must finish its SIGTERM handler before SIGKILL"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "clean SIGTERM exit should not wait for the full grace timeout; took {elapsed:?}"
+        );
+        let terminal = jobs.terminal_metadata(&id).await.unwrap();
+        assert_eq!(terminal["stop_reason"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_all_escalates_hung_shell_descendant_to_sigkill_after_grace() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots::new(&[root.path().into()], &[]).unwrap();
+        let jobs = Jobs::new(
+            &Default::default(),
+            Arc::new(Mutex::new(Redactor::default())),
+        );
+        let identity = Identity::resolve(None).unwrap();
+        let pid_file = root.path().join("child.pid");
+        let script = root.path().join("ignore_term.py");
+        std::fs::write(
+            &script,
+            r#"import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+tmp = sys.argv[1] + ".tmp"
+with open(tmp, "w") as f:
+    f.write(f"{os.getpid()}\n")
+os.replace(tmp, sys.argv[1])
+while True:
+    time.sleep(0.5)
+"#,
+        )
+        .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        jobs.start(
+            Exec {
+                scope: Default::default(),
+                job_id: id.clone(),
+                command: format!(
+                    "python3 '{}' '{}'; true",
+                    script.display(),
+                    pid_file.display()
+                ),
+                cwd: None,
+                env: BTreeMap::new(),
+                stdin: None,
+                timeout_secs: Some(30),
+                background: true,
+            },
+            &identity,
+            &roots,
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut child_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+            {
+                child_pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let child_pid = child_pid.expect("hung child did not record its pid");
+
+        let started = tokio::time::Instant::now();
+        jobs.cancel_all().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(1800),
+            "hung descendant should receive the 2-second grace period before SIGKILL; took {elapsed:?}"
+        );
+        // Allow init to reap the killed orphan.
+        let mut dead = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(child_pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dead,
+            "hung descendant {child_pid} survived SIGKILL escalation"
+        );
+        let terminal = jobs.terminal_metadata(&id).await.unwrap();
+        assert_eq!(terminal["stop_reason"], "cancelled");
     }
 }

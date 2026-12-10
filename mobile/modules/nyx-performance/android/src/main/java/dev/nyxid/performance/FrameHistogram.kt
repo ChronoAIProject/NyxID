@@ -35,6 +35,8 @@ internal class FrameHistogram(val startedMs: Double) {
       "observed_fps" to count * 1000.0 / (nowMs - startedMs),
       "interval_p50_ms" to percentile(0.50), "interval_p95_ms" to percentile(0.95),
       "interval_max_ms" to maximum, "over_budget_count" to overBudget,
+      // FrameMetrics TOTAL_DURATION is rounded up into bins, including the overflow bin.
+      "frozen_frame_count" to (701 until bins.size).sumOf { bins[it] },
       "dropped_callback_count" to dropped
     )
   }

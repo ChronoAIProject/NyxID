@@ -49,6 +49,9 @@ import { DisplaySettingsScreen } from "../features/account/DisplaySettingsScreen
 import { VoiceSettingsScreen } from "../features/account/VoiceSettingsScreen";
 import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettingsScreen";
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
+import { AutomationPreferencesScreen } from "../features/automations/AutomationPreferencesScreen";
+import { AutomationWebhookDeliveriesScreen } from "../features/automations/AutomationWebhookDeliveriesScreen";
+import { NyxbotLimitsScreen } from "../features/account/NyxbotLimitsScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
   ProfileFieldEditScreen,
@@ -76,6 +79,7 @@ import { ActivityScreen } from "../features/activity/ActivityScreen";
 import { NotificationsScreen } from "../features/notifications/NotificationsScreen";
 import { PluginSkillPage } from "../features/plugins/PluginSkills";
 import { AuthoredSkillPage } from "../features/plugins/NativeAuthoredSkillReview";
+import { SkillDraftPage } from "../features/plugins/SkillDraftPage";
 import { ConnectionHistoryDetailScreen } from "../features/plugins/PluginConnectionHistory";
 import { ActivityDetailScreen } from "../features/activity/ActivityDetailScreen";
 import { AssistantScreen } from "../features/assistant/AssistantScreen";
@@ -600,6 +604,11 @@ function WorkspaceNavigator() {
         options={{ title: t("Skill history") }}
       />
       <ContentStack.Screen
+        name="SkillDraft"
+        component={SkillDraftPage}
+        options={{ title: t("Edit skill draft") }}
+      />
+      <ContentStack.Screen
         name="AuthoredSkillReview"
         component={AuthoredSkillPage}
         options={{ title: t("Review skill draft") }}
@@ -613,6 +622,11 @@ function WorkspaceNavigator() {
         name="AutomationRuns"
         component={AutomationRunsScreen}
         options={{ title: t("Run history") }}
+      />
+      <ContentStack.Screen
+        name="AutomationWebhookDeliveries"
+        component={AutomationWebhookDeliveriesScreen}
+        options={{ title: t("Webhook deliveries") }}
       />
       <ContentStack.Screen
         name="AutomationRunDetail"
@@ -787,6 +801,16 @@ function SettingsSheetRoute({
             options={{ title: t("Notifications") }}
           />
           <SheetStack.Screen
+            name="AutomationPreferences"
+            component={AutomationPreferencesScreen}
+            options={{ title: t("Automation preferences") }}
+          />
+          <SheetStack.Screen
+            name="NyxbotLimits"
+            component={NyxbotLimitsScreen}
+            options={{ title: t("NyxBot limits") }}
+          />
+          <SheetStack.Screen
             name="DisplaySettings"
             component={DisplaySettingsScreen}
             options={{ title: t("Display") }}
@@ -919,14 +943,17 @@ export function AppNavigator({
   renderWorkspace: (children: React.ReactNode) => React.ReactElement;
 }) {
   const { t } = useAppLanguage();
-  const { isAuthenticated, isRestoring } = useAuthSession();
+  const { isAuthenticated, isRestoring, openSignInAfterDelay } = useAuthSession();
   const reducedMotion = useReducedMotion();
   const { colors } = useTheme();
   if (isRestoring)
     return (
       <FullScreenLoading
         title={t("Signing you in…")}
-        subtitle={translateApp("Restoring your secure session")}
+        subtitle={openSignInAfterDelay
+          ? t("Reading your saved sign-in is taking longer than usual.")
+          : t("Restoring your secure session")}
+        action={openSignInAfterDelay && { label: t("Sign in manually"), onPress: openSignInAfterDelay }}
       />
     );
   return (

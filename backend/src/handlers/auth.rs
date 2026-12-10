@@ -20,7 +20,8 @@ use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{ACCESS_TOKEN_COOKIE_NAME, AuthUser, SESSION_COOKIE_NAME};
 use crate::mw::rate_limit::AuditIp;
 use crate::services::{
-    audit_service, auth_service, feature_flag_service, invite_code_service, token_service,
+    audit_service, auth_service, feature_flag_service, invite_code_service, registration_email,
+    token_service,
 };
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event, hash_short_id};
 
@@ -40,12 +41,30 @@ pub struct RegisterRequest {
     #[serde(default)]
     pub invite_code: Option<String>,
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub from_mobile: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct RegisterResponse {
     pub user_id: String,
     pub message: String,
+    pub email_verification_enabled: bool,
+}
+
+impl RegisterResponse {
+    fn new(user_id: String, email_verification_enabled: bool) -> Self {
+        let message = if email_verification_enabled {
+            "If a new account was created, check your inbox for a verification link."
+        } else {
+            "Registration processed. You can now sign in."
+        };
+        Self {
+            user_id,
+            message: message.to_string(),
+            email_verification_enabled,
+        }
+    }
 }
 
 #[derive(Deserialize, Validate)]
@@ -335,8 +354,7 @@ pub(crate) fn resolve_auth_client_mode(
 
 /// POST /api/v1/auth/register
 ///
-/// Process registration and return sign-in guidance. Email verification status
-/// follows AUTO_VERIFY_EMAIL; password login currently accepts active accounts.
+/// Create a password account and dispatch verification when delivery is configured.
 pub async fn register(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -349,6 +367,7 @@ pub async fn register(
 
     body.validate()
         .map_err(|e| AppError::ValidationError(e.to_string()))?;
+    let email_verification_enabled = registration_email::enabled(&state.config);
 
     // When the invite-code gate is enabled, an invite code is mandatory and
     // we reserve one slot up front. When it is disabled (public launch),
@@ -373,7 +392,6 @@ pub async fn register(
             // still recorded for audit/monitoring.
             Err(AppError::InviteCodeAlreadyRedeemed) => {
                 tracing::warn!("Registration attempt with an already-redeemed invite code");
-                let message = "Registration processed. You can now sign in.".to_string();
                 let fake_user_id = uuid::Uuid::new_v4().to_string();
                 audit_service::log_async(
                     state.db.clone(),
@@ -385,10 +403,10 @@ pub async fn register(
                     None,
                     None,
                 );
-                return Ok(Json(RegisterResponse {
-                    user_id: fake_user_id,
-                    message,
-                }));
+                return Ok(Json(RegisterResponse::new(
+                    fake_user_id,
+                    email_verification_enabled,
+                )));
             }
             Err(e) => return Err(e),
         }
@@ -447,7 +465,15 @@ pub async fn register(
         None,
         None,
     );
-    let message = "Registration processed. You can now sign in.".to_string();
+    if email_verification_enabled && let Some(token) = result.email_verification_token {
+        registration_email::dispatch(
+            &state.shutdown,
+            &state.config,
+            body.email.to_lowercase(),
+            token,
+            body.from_mobile,
+        );
+    }
 
     // Telemetry: user.signed_up. Pre-auth path, so surface comes from
     // the `X-NyxID-Client` header rather than from `AuthUser`.
@@ -504,10 +530,10 @@ pub async fn register(
         }
     }
 
-    Ok(Json(RegisterResponse {
-        user_id: result.user_id,
-        message,
-    }))
+    Ok(Json(RegisterResponse::new(
+        result.user_id,
+        email_verification_enabled,
+    )))
 }
 
 /// POST /api/v1/auth/login

@@ -22,6 +22,7 @@ pub mod admin_service_accounts;
 pub mod admin_upload_retention;
 pub mod admin_usage;
 pub mod agent_bindings;
+pub mod agent_skill_drafts;
 pub mod api_keys;
 pub mod approvals;
 pub mod assistant;
@@ -80,6 +81,7 @@ pub mod developer_apps;
 pub mod device_tokens;
 pub mod devices;
 pub mod docs;
+pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod health;
@@ -165,6 +167,8 @@ pub mod webhooks;
 pub mod catalog_curation;
 #[cfg(test)]
 mod catalog_editor_tests;
+#[cfg(test)]
+mod catalog_platform_key_audit_tests;
 #[cfg(test)]
 mod tools_tests;
 

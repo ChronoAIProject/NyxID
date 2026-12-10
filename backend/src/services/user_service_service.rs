@@ -1410,8 +1410,41 @@ pub async fn update_user_service_with_keys(
         admin_only,
     )
     .await?;
+    let header_intent = prepared
+        .audit_default_header_names
+        .as_deref()
+        .map(|names| build_default_headers_audit_intent(actor_user_id, user_id, service_id, names))
+        .transpose()?;
     let matched = if node_id.is_some() {
-        prepared.commit_route(db).await?
+        prepared
+            .commit_route_with_intents(db, header_intent.as_slice())
+            .await?
+    } else if let Some(intent) = header_intent.as_ref() {
+        let context = (db, &prepared.filter, &prepared.update, intent);
+        transaction::run_send(db, &context, |tx, &(db, filter, update, intent)| {
+            Box::pin(async move {
+                let result: AppResult<bool> = async {
+                    let updated = service_history::collection::<UserService>(db, COLLECTION_NAME)
+                        .update_one(filter.clone(), update.clone())
+                        .session(&mut *tx)
+                        .await?;
+                    if updated.matched_count == 0 {
+                        return Ok(false);
+                    }
+                    super::security_effect_service::enqueue_in_session(
+                        db,
+                        tx,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                    Ok(true)
+                }
+                .await;
+                transaction_result(result)
+            })
+        })
+        .await
+        .map_err(map_transaction_error)?
     } else {
         service_history::collection::<UserService>(db, COLLECTION_NAME)
             .update_one(prepared.filter, prepared.update)
@@ -1439,48 +1472,73 @@ pub async fn update_user_service_with_keys(
         .await?;
     }
 
-    // Audit per-user default header mutations (NyxID#356). Names only —
-    // values never reach the audit store, even when non-sensitive,
-    // because clients sometimes mistake which entries hold secrets.
-    // Mirrors the admin `service_default_headers_updated` event so org
-    // observability covers both surfaces uniformly.
-    if let Some(names) = prepared.audit_default_header_names {
-        crate::services::audit_service::log_async(
-            db.clone(),
-            Some(actor_user_id.to_string()),
-            "user_service_default_headers_updated".to_string(),
-            Some(serde_json::json!({
-                "user_service_id": service_id,
-                "owner_user_id": user_id,
-                "header_names": names,
-            })),
-            None,
-            None,
-            None,
-            None,
-        );
-    }
-
     Ok(())
 }
 
-pub(super) struct PreparedServiceUpdate {
-    filter: Document,
-    update: Document,
+/// Build the durable metadata-only audit intent for per-user default header
+/// mutations (NyxID#356). Preserves exact parity with the historical detached
+/// row (`user_id = Some(actor_user_id)`, network/key actor fields `None`) and
+/// bounds `header_names` with `required::identifier_list`.
+pub(crate) fn build_default_headers_audit_intent(
+    actor_user_id: &str,
+    owner_user_id: &str,
+    service_id: &str,
+    names: &[String],
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    let actor = crate::services::audit_service::AuditActor {
+        user_id: actor_user_id.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let mut data = crate::services::audit_service::required::identifier_list("header_names", names);
+    data.insert("user_service_id".into(), serde_json::json!(service_id));
+    data.insert("owner_user_id".into(), serde_json::json!(owner_user_id));
+    crate::services::audit_service::required::intent_preserving_actor(
+        &actor,
+        "user_service_default_headers_updated",
+        Some(serde_json::Value::Object(data)),
+    )
+}
+
+pub(crate) struct PreparedServiceUpdate {
+    pub(crate) filter: Document,
+    pub(crate) update: Document,
     target: Option<node_service::RouteNode>,
-    audit_default_header_names: Option<Vec<String>>,
+    pub(crate) audit_default_header_names: Option<Vec<String>>,
 }
 
 impl PreparedServiceUpdate {
     async fn commit_route(&self, db: &Database) -> AppResult<bool> {
-        transaction::run_send(db, &(db, self), |tx, &(db, edit)| {
-            Box::pin(async move { transaction_result(edit.apply_route(db, tx).await) })
+        self.commit_route_with_intents(db, &[]).await
+    }
+
+    async fn commit_route_with_intents(
+        &self,
+        db: &Database,
+        intents: &[crate::models::security_effect_intent::SecurityEffectIntent],
+    ) -> AppResult<bool> {
+        let context = (db, self, intents);
+        transaction::run_send(db, &context, |tx, &(db, edit, intents)| {
+            Box::pin(async move {
+                transaction_result(edit.apply_route_with_intents(db, tx, intents).await)
+            })
         })
         .await
         .map_err(map_transaction_error)
     }
 
     async fn apply_route(&self, db: &Database, tx: &mut Transaction) -> AppResult<bool> {
+        self.apply_route_with_intents(db, tx, &[]).await
+    }
+
+    async fn apply_route_with_intents(
+        &self,
+        db: &Database,
+        tx: &mut Transaction,
+        intents: &[crate::models::security_effect_intent::SecurityEffectIntent],
+    ) -> AppResult<bool> {
         let before = service_history::collection::<UserService>(db, COLLECTION_NAME)
             .find_one_and_update(self.filter.clone(), self.update.clone())
             .return_document(ReturnDocument::Before)
@@ -1498,6 +1556,7 @@ impl PreparedServiceUpdate {
             self.target.as_ref(),
         )
         .await?;
+        super::security_effect_service::enqueue_in_session(db, tx, intents).await?;
         Ok(true)
     }
 }
@@ -1540,7 +1599,7 @@ fn versioned_service_update(mut fields: Document) -> Document {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare_service_update(
+pub(crate) async fn prepare_service_update(
     db: &mongodb::Database,
     encryption_keys: Option<&crate::crypto::aes::EncryptionKeys>,
     user_id: &str,
@@ -3282,6 +3341,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "test".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

@@ -180,7 +180,13 @@ function setup({
   state.set("preview", response(preview));
   state.set("test", response());
   state.set("history", response({ items: [] }));
-  const client = { invalidateQueries: record("invalidate") };
+  const client = {
+    invalidateQueries: record("invalidate"),
+    getQueryState: () => ({ status: "success" }),
+  };
+  state.set("profile", response({
+    capabilities: { enabled_features: ["assistant:skill-pin-disable", "assistant:agent-learning"] },
+  }));
   const harness = hookHarness<Element>({
     "../../i18n/LanguageProvider": {
       useAppLanguage: () => {
@@ -239,7 +245,9 @@ function setup({
       useQueryClient: () => client,
       useQuery: (options: QueryOptions) => {
         const name =
-          options.queryKey[1] === "agents"
+          options.queryKey[0] === "account"
+            ? "profile"
+            : options.queryKey[1] === "agents"
             ? options.queryKey[2] === "detail"
               ? "agent-detail"
               : "agents"
@@ -269,7 +277,7 @@ function setup({
       useNetworkStatus: () => ({ isConnected }),
     },
     "../../components/workspace/WorkspaceUI": Object.fromEntries(
-      ["Label", "Notice", "WorkspacePage"].map((name) => [name, name]),
+      ["Field", "Label", "Notice", "WorkspacePage"].map((name) => [name, name]),
     ),
     "../../components/settings/SettingsList": {
       SettingsGroup: "SettingsGroup",
@@ -285,6 +293,18 @@ function setup({
       },
     },
     "../../lib/api/assistantApi": { assistantApi: {} },
+    "../../lib/api/http": { getCurrentUserProfileRequest: record("profile") },
+    "../../lib/env": { getFrontendUrl: () => "https://nyxid.test" },
+    "expo-web-browser": { openBrowserAsync: record("browser") },
+    "../account/useAccountSecurityRefresh": {
+      useAccountSecurityRefresh: () => Object.assign(
+        () => focused,
+        { capture: () => ({
+          isCurrent: () => focused,
+          assertCurrent: () => { if (!focused) throw new Error("Cancelled"); },
+        }) },
+      ),
+    },
     "../../lib/api/pluginSkillsApi": {
       pluginSkillsApi: {
         current: async (...args: any[]) => {
@@ -295,6 +315,8 @@ function setup({
         versions: record("versions", { items: [version] }),
         preview: record("preview", preview),
         write: record("write"),
+        preload: record("preload"),
+        startDraft: record("startDraft", { proposal_id: "exact-draft" }),
       },
     },
     "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
@@ -309,6 +331,8 @@ function setup({
     },
     "./pluginSkillsTypes": skillTypes,
     "./SkillLibrary": { SkillLibrary: "SkillLibrary" },
+    "./SkillLearning": { SkillLearning: "SkillLearning" },
+    "./skillManagementWeb": { skillManagementWeb: (url: string, id: string) => `${url}/assistant?agent=${id}&details=skills` },
   });
   harness.mock("../../components/settings/Pager", harness.load(
     fileURLToPath(new URL("../../components/settings/Pager.tsx", import.meta.url)),
@@ -704,26 +728,36 @@ test("catalog review opens original identity without mutating and exact attach r
   }
 });
 
-test("skill detail is read-only with version choice, newest supported pin and agent removal", async () => {
+test("editing opens only the proposal returned for the displayed pin", async () => {
+  const env = setup();
+  try {
+    env.library().props.onOpenSkill("pin-original", "dns-helper");
+    env.harness.flush();
+    await env.control("Edit skill files").props.onPress();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = env.calls.find((call) => call.method === "startDraft");
+    assert.equal(started?.args[1].skill_id, "pin-original");
+    assert.deepEqual(JSON.parse(JSON.stringify(env.routes.at(-1))), {
+      name: "SkillDraft",
+      params: {
+        agentId: first.id, proposalId: "exact-draft",
+        basePin: { skill_id: "pin-original", version: "1.0.0", sha256: "sha-original" },
+      },
+    });
+  } finally {
+    env.unmount();
+  }
+});
+
+test("exact version selection and removal stay native alongside draft editing", async () => {
   const env = setup();
   try {
     env.library().props.onOpenSkill("pin-original", "dns-helper");
     env.harness.flush();
     assert.throws(() => env.control("Edit / improve skill"));
     assert.throws(() => env.control("Review draft"));
-    assert.equal(
-      env
-        .elements()
-        .some((row) => row.type === "Switch" || row.type === "Field"),
-      false,
-    );
-    assert.ok(
-      env
-        .elements()
-        .some(
-          (row) => row.props.footer === "To change this skill, ask NyxBot.",
-        ),
-    );
+    assert.ok(env.control("Edit skill files"));
+    assert.equal(env.control("Preload file paths").props.editable, true);
     env.state.get("versions").data.items = [
       { ...version, version: "deprecated", deprecated: true },
       version,
@@ -772,6 +806,31 @@ test("skill detail is read-only with version choice, newest supported pin and ag
     assert.equal(written.args[0], first.id);
     assert.equal(written.args[1].expected_revision, 7);
     assert.deepEqual(Array.from(written.args[1].skills), []);
+  } finally {
+    env.unmount();
+  }
+});
+
+test("activation changes only the selected pin and preload sends the shown revision", async () => {
+  const env = setup();
+  try {
+    env.library().props.onOpenSkill("pin-original", "dns-helper");
+    env.control("Disable skill").props.onPress();
+    await env.harness.settle();
+    const write = env.calls.find((call) => call.method === "write");
+    assert.equal(write?.args[1].expected_revision, 7);
+    assert.equal(write?.args[1].skills[0].version, "1.0.0");
+    assert.equal(write?.args[1].skills[0].disabled, true);
+
+    env.control("Preload file paths").props.onChangeText("SKILL.md\ninfo.txt");
+    env.harness.render();
+    env.control("Save preload").props.onPress();
+    await env.harness.settle();
+    const preload = env.calls.find((call) => call.method === "preload");
+    assert.equal(preload?.args[0], first.id);
+    assert.equal(preload?.args[1], "pin-original");
+    assert.equal(preload?.args[2].expected_revision, 7);
+    assert.deepEqual(Array.from(preload?.args[2].paths ?? []), ["SKILL.md", "info.txt"]);
   } finally {
     env.unmount();
   }

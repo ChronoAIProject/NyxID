@@ -13,7 +13,6 @@ const flattenStyle = (style: unknown): Record<string, any> => Object.assign({}, 
 function setup(colors: ThemeColors = lightColors) {
   let focused = true;
   let epoch = 0;
-  let invalidate: (() => void) | undefined;
   let viewerState: ((value: ViewerState) => void) | undefined;
   let viewerFrame: ((value: unknown) => void) | undefined;
   let alertButtons: { text: string; style?: string; onPress?: () => void }[] = [];
@@ -21,6 +20,8 @@ function setup(colors: ThemeColors = lightColors) {
   const inputs: unknown[] = [];
   const calls: string[] = [];
   const orientation = deferred<void>();
+  let accountChanged: (() => void) | undefined;
+  let netChanged: ((network: {isConnected: boolean; isInternetReachable?: boolean}) => void) | undefined;
   const listeners: ((state:string)=>void)[] = [];
   const appState = { currentState: 'active', addEventListener: (_:string,listener:(state:string)=>void) => { listeners.push(listener);return {remove:()=>{}}; } };
   const jsx=(type:unknown,props:Record<string,unknown>)=>({type,props});
@@ -36,20 +37,22 @@ function setup(colors: ThemeColors = lightColors) {
     '../../../components/workspace/WorkspaceUI': workspace,
     '@react-navigation/native': {useIsFocused:()=>focused},
     'react-native-safe-area-context': {useSafeAreaInsets:()=>({top:0,left:0,right:0,bottom:0})},
+    '@react-native-community/netinfo': {addEventListener: (listener: typeof netChanged) => { netChanged = listener; listener?.({isConnected: true}); return () => {netChanged = undefined;}; }},
+    '../../../lib/auth/authAccount': {subscribeAuthAccount: (listener: () => void) => { accountChanged = listener; return () => {accountChanged = undefined;}; }},
     'react-native-webview': {WebView:'WebView'},
-    '../../../lib/desktopOrientation': {lockDesktopLandscape:()=>{calls.push('landscape');return orientation.promise;},restorePortrait:async()=>{calls.push('portrait');}},
+    '../../../lib/desktopOrientation': {createDesktopOrientation:()=>({lockDesktopLandscape:()=>{calls.push('landscape');return orientation.promise;},restorePortrait:async()=>{calls.push('portrait');}})},
     '../../../lib/auth/authEpoch': {getAuthEpoch:()=>epoch},
     '../../../lib/auth/sessionStore': {}, '../../../lib/api/http': {}, '../../../lib/env': {},
     './canvasDocument': {canvasDocument:()=>''},
     './compositor': {createCompositor:(frame:(value:unknown)=>void)=>({reset:()=>0,enqueue:()=>frame({generation:0,sequence:'1'}),acknowledge:()=>true})},
-    './viewer': {refusalLabel:(e:Error)=>e.message,createDesktopViewer:(deps:{invalidated():void;state(value:ViewerState):void;frame(value:unknown):void})=>{invalidate=deps.invalidated;viewerState=deps.state;viewerFrame=deps.frame;return {start:()=>calls.push('start'),stop:()=>calls.push('stop'),takeControl:()=>calls.push('take-control'),handBack:()=>calls.push('hand-back'),stopTask:()=>calls.push('stop-task'),refresh:()=>calls.push('refresh'),input:(value:unknown)=>{inputs.push(value);return inputAccepted;},fail:()=>{}};}},
+    './viewer': {refusalLabel:(e:Error)=>e.message,createDesktopViewer:(deps:{state(value:ViewerState):void;frame(value:unknown):void})=>{viewerState=deps.state;viewerFrame=deps.frame;return {start:()=>calls.push('start'),setOnline:(online:boolean)=>calls.push(online?'online':'offline'),frameDrawn:()=>true,stop:()=>calls.push('stop'),takeControl:()=>calls.push('take-control'),handBack:()=>calls.push('hand-back'),stopTask:()=>calls.push('stop-task'),refresh:()=>calls.push('refresh'),input:(value:unknown)=>{inputs.push(value);return inputAccepted;},fail:()=>{}};}},
   });
   Object.assign(workspace, harness.load(fileURLToPath(new URL('../../../components/workspace/WorkspaceUI.tsx',import.meta.url))));
   const Screen=harness.load(fileURLToPath(new URL('./MachineDesktopScreen.tsx',import.meta.url))).MachineDesktopScreen as (p:unknown)=>Element;
   harness.mount(()=>Screen({route:{params:{nodeId:'node'}},navigation:{goBack:()=>calls.push('close')},privacyProtected:true}));
   const ready=()=>{elements(harness.value()).find(e=>e.type==='WebView')!.props.onMessage({nativeEvent:{data:'{"type":"ready"}'}});harness.flush();};
   const message=(value:unknown)=>{elements(harness.value()).find(e=>e.type==='WebView')!.props.onMessage({nativeEvent:{data:JSON.stringify(value)}});harness.flush();};
-  return {harness,calls,orientation,ready,inputs,message,alertButtons:()=>alertButtons,pixels:()=>{viewerFrame?.({});message({type:'decoded',generation:0,sequence:'1',ok:true});},rejectInput:()=>{inputAccepted=false;},acceptInput:()=>{inputAccepted=true;},state:(value:ViewerState)=>{viewerState?.(value);harness.flush();},invalidateAuth:()=>{epoch++;invalidate?.();},blur:()=>{focused=false;harness.render();},background:()=>{appState.currentState='background';listeners.forEach(fn=>fn('background'));harness.flush();}};
+  return {harness,calls,orientation,ready,inputs,message,alertButtons:()=>alertButtons,pixels:()=>{viewerFrame?.({});message({type:'decoded',generation:0,sequence:'1',ok:true});},rejectInput:()=>{inputAccepted=false;},acceptInput:()=>{inputAccepted=true;},state:(value:ViewerState)=>{viewerState?.(value);harness.flush();},invalidateAuth:()=>{epoch++;accountChanged?.();},net:(isConnected:boolean,isInternetReachable?:boolean)=>netChanged?.({isConnected,isInternetReachable}),blur:()=>{focused=false;harness.render();},background:()=>{appState.currentState='background';listeners.forEach(fn=>fn('background'));harness.flush();}};
 }
 test('screen acquires landscape on mount and restores portrait with teardown on background/blur/unmount',async()=>{
   for(const exit of ['background','blur','unmount'] as const){
@@ -61,7 +64,21 @@ test('screen acquires landscape on mount and restores portrait with teardown on 
 });
 test('account invalidation restores portrait and closes the desktop route',async()=>{
   const f=setup();f.orientation.resolve();await f.harness.settle();f.ready();f.calls.length=0;
-  f.invalidateAuth();assert.deepEqual(f.calls,['portrait','close']);f.harness.unmount();
+  f.invalidateAuth();assert.deepEqual(f.calls,['stop','portrait','close']);f.harness.unmount();
+});
+test('network events are delivered only to the active foreground viewer', async () => {
+  const f = setup();
+  f.orientation.resolve(); await f.harness.settle(); f.ready();
+  f.calls.length = 0;
+  f.net(false);
+  assert.ok(f.calls.includes('offline'));
+  f.net(true, false);
+  assert.equal(f.calls.at(-2), 'online', 'a failed public probe can still reach a private relay');
+  f.background();
+  f.calls.length = 0;
+  f.net(true);
+  assert.deepEqual(f.calls, []);
+  f.harness.unmount();
 });
 test('late landscape completion after exit cannot reopen socket; native orientation failure is visible',async()=>{
   const f=setup();f.ready();f.background();f.orientation.resolve();await f.harness.settle();

@@ -124,10 +124,14 @@ test("consented measurements produce only direct single-event batches with the e
     origin_source: "ios_did_finish_launching",
     measurement_source: "ios_window_commit_then_display_link_proxy",
   } as const;
+  const pressure = {
+    signal: "warning", source: "ios_uikit", app_state: "foreground", count: 2,
+  } as const;
   metrics.submitPerformanceSample(epoch, "mobile.perf_launch", launch);
   metrics.submitPerformanceSample(epoch, "mobile.perf_js_tasks", jsTasks);
   metrics.submitPerformanceSample(epoch, "mobile.perf_frames", frames);
   metrics.submitPerformanceSample(epoch, "mobile.perf_chat_turn", chat);
+  await metrics.submitMemoryPressure(epoch!, pressure);
   await settle();
   resume();
   await jest.advanceTimersByTimeAsync(60_000);
@@ -136,6 +140,7 @@ test("consented measurements produce only direct single-event batches with the e
     ["mobile.perf_js_tasks", jsTasks],
     ["mobile.perf_frames", frames],
     ["mobile.perf_chat_turn", chat],
+    ["mobile.perf_memory_pressure", pressure],
   ] as const;
   expect(fetchMock).toHaveBeenCalledTimes(events.length);
   for (const [index, [url, options]] of fetchMock.mock.calls.entries()) {

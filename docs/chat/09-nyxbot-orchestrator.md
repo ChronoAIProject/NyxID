@@ -2013,6 +2013,10 @@ transport behavior. All three modes enforce saved personal-first
 connection order and exact owner selection; see [service execution](../NYXBOT_SERVICE_EXECUTION.md).
 Full access retains the org-instruction exception and otherwise bypasses webhook automation, machine and
 saved-login policies, pairing/updates, authored publication and service approvals.
+The native editor's `/draft` routes stage a draft for owner review in every
+access mode. Their staging behavior is defined in the
+[editor contract](../AGENT_SKILLS.md#editable-pin-controls-and-routes);
+legacy publication-capable operations retain the access-mode rules here.
 Each successful bypass leaves a non-consumable automatic receipt
 (`decided_by: access_mode`, reason `access_mode`, `webhook`, `policy` or `approval`),
 shown in history and excluded from user decisions. Explicit deny rules, grants,
@@ -2095,7 +2099,7 @@ organization agent both use an accessible organization Ornn connection and the
 acting person's signed identity, including Ornn's narrowly scoped membership
 callback. This certifies that person's current visibility; a different member,
 changed grants or runtime key/turn/policy can still refuse. See
-[Agent skills](../AGENT_SKILLS.md#storage-and-authority). The app also offers
+[Agent skills](../AGENT_SKILLS.md#storage-and-authority). The Web app also offers
 **Edit** (`POST /agents/{id}/skills/{skill_id}/improve`: an authored improve
 draft prefilled from the exact package's SKILL.md body and `.md`/`.txt` files,
 with its review card raised in NyxBot's home thread; organization agents are

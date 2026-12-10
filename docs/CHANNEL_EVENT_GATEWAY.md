@@ -1207,7 +1207,7 @@ feature retain the existing delivery behavior.
 Exactly `503` and `detail: "routed_reply_unavailable"` permits the same retry but
 does not prove admission. NyxID also re-asks after no HTTP response, any other
 5xx, or a 2xx body that cannot be read or JSON-parsed, always with the same target,
-serialized body and Idempotency-Key. Delays are 15, 30, 60, 120, then 300 seconds;
+serialized body, dispatch identity keys and Idempotency-Key. Delays are 15, 30, 60, 120, then 300 seconds;
 valid `Retry-After` can lengthen them. The deadline is the earliest original
 target expiry, event expiry and first retryable observation plus 24 hours.
 A 2xx with valid JSON and a missing/unrecognized outcome or explicit `unknown`,

@@ -667,6 +667,7 @@
   "Verify Bot checks app credentials only. Callback setup, each member’s identity, and a real conversation are separate steps.": "Verify Bot checks app credentials only. Callback setup, each member’s identity, and a real conversation are separate steps.",
   "Verify Bot checks the existing manager webhook. Review any setup errors in Admin → Platform Credentials → Telegram — bot creation.": "Verify Bot checks the existing manager webhook. Review any setup errors in Admin → Platform Credentials → Telegram — bot creation.",
   "Video": "Video",
+  "View details for {{value1}}": "View details for {{value1}}",
   "View messages": "View messages",
   "Waiting for Meta...": "Waiting for Meta...",
   "Waiting for a verified bot creation from the Telegram account that opened this setup.": "Waiting for a verified bot creation from the Telegram account that opened this setup.",

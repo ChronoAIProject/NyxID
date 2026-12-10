@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import { ApiError } from "../../../lib/api/ApiError";
 import {
@@ -1619,6 +1620,92 @@ test("media-first shutdown publishes the verified terminal control state with re
   assert.equal(e.controls.length, 1);
   assert.equal(e.count().closed, 1);
   assert.equal(e.starts.length, 1);
+});
+
+test("a provider disconnect during spoken End releases capture and observes the same call", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  assert.equal(e.media.input, true);
+  const observed = deferred<VoiceSession>();
+  e.api.status = async (thread, id) => {
+    assert.equal(thread, conversationId);
+    assert.equal(id, sessionId);
+    return observed.promise;
+  };
+  e.media.emit({
+    type: "error",
+    message: "provider closed",
+    providerDisconnected: true,
+  });
+  assert.equal(e.media.input, false);
+  e.snapshot();
+  assert.equal(e.media.input, false);
+  const ending = {
+    end_reason: "user_ended",
+    end_requested: true,
+    control_revision: 1,
+  } as const;
+  observed.resolve(session({ ...ending, state: "closing" }));
+  await setImmediate();
+  e.snapshot({ ...ending, state: "closed" });
+  await setImmediate();
+  assert.equal(e.client.isClosed, true);
+  assert.equal(e.snapshots.at(-1)?.session.state, "closed");
+  assert.equal(e.client.pendingEnd, undefined);
+  assert.equal(e.count().closed, 1);
+  assert.deepEqual(e.errors, []);
+  assert.deepEqual(e.controls, []);
+  assert.deepEqual(e.cancels, []);
+});
+
+for (const statusResult of ["stale", "failed"] as const) {
+  test(`a newer verified spoken End wins over a ${statusResult} status read`, async () => {
+    const e = setup();
+    await e.open("openai_live", "automatic");
+    const observed = deferred<VoiceSession>();
+    e.api.status = async () => observed.promise;
+    e.media.emit({
+      type: "error",
+      message: "provider closed",
+      providerDisconnected: true,
+    });
+    const ending = {
+      end_reason: "user_ended",
+      end_requested: true,
+      control_revision: 1,
+    } as const;
+    e.snapshot({ ...ending, state: "closing" });
+    if (statusResult === "stale") observed.resolve(session());
+    else observed.reject(new Error("status unavailable"));
+    await setImmediate();
+    assert.deepEqual(e.errors, []);
+    assert.deepEqual(e.controls, []);
+    assert.equal(e.media.input, false);
+    e.snapshot({ ...ending, state: "closed" });
+    await setImmediate();
+    assert.equal(e.count().closed, 1);
+    assert.equal(e.snapshots.at(-1)?.session.state, "closed");
+    assert.equal(e.client.pendingEnd, undefined);
+  });
+}
+
+test("an established provider failure still reports the connection error if the server call is active", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  e.api.status = async () => session();
+  e.media.emit({
+    type: "error",
+    message: "provider closed",
+    providerDisconnected: true,
+  });
+  await setImmediate();
+  assert.equal(e.media.input, false);
+  assert.equal(e.count().closed, 1);
+  assert.equal(e.errors.length, 1);
+  assert.deepEqual(
+    e.controls.map(({ input }) => input.action),
+    ["end"],
+  );
 });
 
 test("a media-first closing response retains recovery without inventing a terminal snapshot", async () => {

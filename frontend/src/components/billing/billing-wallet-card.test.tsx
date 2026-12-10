@@ -81,11 +81,20 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
       stripe_purchase_offer: { unit_amount_minor: 80, minimum_credits: 13, maximum_credits: 500 } }) }));
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByRole("spinbutton")).toHaveValue(25);
+    const input = dialog.getByRole("spinbutton");
+    const submit = dialog.getByRole("button", { name: "Continue to payment" });
+    expect(input).toHaveValue(25);
     expect(dialog.getByText("25 credits · Subtotal: USD 20.00")).toBeVisible();
     expect(dialog.getByText(/Top-ups are untaxed prepayments/)).toBeVisible();
-    await user.click(dialog.getByRole("button", { name: "US$50" }));
-    await user.click(dialog.getByRole("button", { name: "Continue to payment" }));
+    for (const value of ["12", "501", "25.0000000000000001"]) {
+      fireEvent.change(input, { target: { value } });
+      expect(submit, value).toBeDisabled();
+    }
+    const preset = dialog.getByRole("button", { name: "US$50" });
+    await user.click(preset);
+    expect(preset).toHaveAttribute("aria-pressed", "true");
+    expect(dialog.getByText("62 credits · Subtotal: USD 49.60")).toBeVisible();
+    await user.click(submit);
     expect(onTopUp).toHaveBeenLastCalledWith(62);
     await user.click(dialog.getByRole("button", { name: "Cancel" }));
     await user.click(screen.getByRole("button", { name: "Add credits" }));
@@ -138,6 +147,57 @@ describe("Add credits for the USD 1 whole-credit wallet", () => {
         expect(onTopUp).toHaveBeenCalledTimes(calls);
       }
     }
+  });
+
+  it.each(["20.0000000000000001", "19.9999999999999999"])(
+    "rejects fractional credit text that rounds to an integer before checkout (%s)",
+    async (value) => {
+      const user = userEvent.setup();
+      const onTopUp = vi.fn().mockResolvedValue(undefined);
+      render(actions({ onTopUp, topUpOpen: true }));
+      const dialog = within(screen.getByRole("dialog"));
+      const input = dialog.getByRole("spinbutton", { name: "Or enter credits" }) as HTMLInputElement;
+      const submit = dialog.getByRole("button", { name: "Continue to payment" });
+
+      fireEvent.change(input, { target: { value } });
+      expect(input.value).toBe(value);
+      expect(submit).toBeDisabled();
+      const subtotal = document.getElementById(input.getAttribute("aria-describedby") ?? "");
+      expect(subtotal).toHaveTextContent(/^—$/);
+      expect(dialog.getAllByRole("button", { name: /^US\$/ })).toHaveLength(4);
+      expect(dialog.queryByRole("button", { name: /^US\$/, pressed: true })).not.toBeInTheDocument();
+
+      await user.click(submit);
+      expect(onTopUp).not.toHaveBeenCalled();
+      expect(profileMocks.update).not.toHaveBeenCalled();
+      expect(profileMocks.sync).not.toHaveBeenCalled();
+      expect(profileMocks.provision).not.toHaveBeenCalled();
+    },
+  );
+
+  it("restores a consistent preview and checkout after an invalid fractional entry", async () => {
+    const user = userEvent.setup();
+    const onTopUp = vi.fn().mockResolvedValue(undefined);
+    render(actions({ onTopUp, topUpOpen: true }));
+    const dialog = within(screen.getByRole("dialog"));
+    const input = dialog.getByRole("spinbutton") as HTMLInputElement;
+    const submit = dialog.getByRole("button", { name: "Continue to payment" });
+
+    fireEvent.change(input, { target: { value: "20.0000000000000001" } });
+    expect(submit).toBeDisabled();
+    fireEvent.change(input, { target: { value: "20.0" } });
+    expect(input.value).toBe("20.0");
+    expect(dialog.getByText("20 credits · Subtotal: USD 20.00")).toBeVisible();
+    expect(dialog.getByRole("button", { name: "US$20", pressed: true })).toBeVisible();
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    expect(onTopUp).toHaveBeenCalledExactlyOnceWith(20);
+
+    await user.click(dialog.getByRole("button", { name: "US$50" }));
+    expect(dialog.getByRole("button", { name: "US$50", pressed: true })).toBeVisible();
+    expect(dialog.getByText("50 credits · Subtotal: USD 50.00")).toBeVisible();
+    await user.click(submit);
+    expect(onTopUp).toHaveBeenNthCalledWith(2, 50);
   });
 
   it("resets after cancel/reopen and external opening while preserving pending edits", async () => {
