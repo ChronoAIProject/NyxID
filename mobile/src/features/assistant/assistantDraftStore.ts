@@ -1,39 +1,75 @@
+import { createStore } from "zustand/vanilla";
 import type { AssistantUploadSession } from "./AssistantUploadSession";
 import { getAuthAccountId } from "../../lib/auth/authAccount";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
 
+type DraftEntry = { value: unknown; revision: number; dispose?: () => void };
+
 /** Session-only drafts are scoped to an account and never written to disk. */
 export function createAssistantDraftStore(epoch: () => number) {
-  let owner = epoch();
-  const rows = new Map<string, { value: unknown; dispose?: () => void }>();
-  function sync() {
-    if (owner === epoch()) return;
-    const stale = [...rows.values()];
-    rows.clear();
-    owner = epoch();
-    stale.forEach((row) => row.dispose?.());
+  const store = createStore(() => ({
+    owner: epoch(),
+    rows: new Map<string, DraftEntry>(),
+  }));
+  let revision = 0;
+
+  function clear() {
+    const { rows } = store.getState();
+    store.setState({ owner: epoch(), rows: new Map() });
+    rows.forEach((row) => row.dispose?.());
   }
+
+  function sync() {
+    if (store.getState().owner !== epoch()) clear();
+  }
+
+  function current(key: string) {
+    const { owner, rows } = store.getState();
+    return owner === epoch() ? rows.get(key) : undefined;
+  }
+
   return {
+    subscribe: store.subscribe,
+    text(key: string): string {
+      const value = current(key)?.value;
+      return typeof value === "string" ? value : "";
+    },
+    revision(key: string): number {
+      return current(key)?.revision ?? 0;
+    },
     get<T>(key: string): T | undefined {
       sync();
-      return rows.get(key)?.value as T | undefined;
+      return current(key)?.value as T | undefined;
     },
     set<T>(key: string, value: T, dispose?: () => void) {
       sync();
-      rows.set(key, { value, dispose });
+      const rows = new Map(store.getState().rows);
+      rows.set(key, { value, dispose, revision: ++revision });
+      store.setState({ rows });
     },
     delete(key: string) {
       sync();
+      const { rows: previous } = store.getState();
+      if (!previous.has(key)) return;
+      const rows = new Map(previous);
       rows.delete(key);
+      store.setState({ rows });
     },
-    clear() {
-      const stale = [...rows.values()];
-      rows.clear();
-      stale.forEach((row) => row.dispose?.());
+    moveText(from: string, to: string) {
+      sync();
+      const entry = current(from);
+      if (from === to || !entry || typeof entry.value !== "string") return;
+      const rows = new Map(store.getState().rows);
+      rows.delete(from);
+      // A destination already edited by another composer owns its text.
+      if (!rows.has(to)) rows.set(to, entry);
+      store.setState({ rows });
     },
+    clear,
   };
 }
 export const assistantDraftStore = createAssistantDraftStore(getAuthEpoch);
+
 export function assistantDraftKey(
   agentId?: string,
   conversationId?: string,
