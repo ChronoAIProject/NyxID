@@ -10,6 +10,7 @@ import type { User } from "@/types/api";
 import type { OwnershipResource } from "@/types/ownership-transfers";
 import { appI18n } from "@/i18n";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type { SshTerminalService } from "@/lib/ssh-terminal-availability";
 
 const {
   hooks,
@@ -30,7 +31,7 @@ const {
       refetch: vi.fn(),
     },
     sshService: {
-      data: undefined as { service_type: "ssh"; ssh_config: { certificate_auth_enabled: boolean } } | undefined,
+      data: undefined as SshTerminalService | undefined,
       isPending: false,
       error: null as Error | null,
     },
@@ -1125,6 +1126,21 @@ describe("KeyDetailPage — node-routed extras", () => {
 });
 
 describe("KeyDetailPage — SSH branch", () => {
+  const sshService: SshTerminalService = {
+    id: "ssh-svc-1",
+    is_active: true,
+    service_type: "ssh",
+    ssh_config: {
+      host: "fixture.test",
+      port: 22,
+      ssh_auth_mode: "cert",
+      certificate_auth_enabled: true,
+      certificate_ttl_minutes: 15,
+      allowed_principals: ["deploy"],
+      ca_public_key: null,
+    },
+  };
+
   it("uses service configuration even when the connection has a CA public key", async () => {
     hooks.key.data = makeKey({
       service_type: "ssh",
@@ -1143,7 +1159,7 @@ describe("KeyDetailPage — SSH branch", () => {
     expect(terminal).toHaveAccessibleDescription("Could not load SSH service configuration. Try again.");
 
     hooks.sshService = {
-      data: { service_type: "ssh", ssh_config: { certificate_auth_enabled: false } },
+      data: { ...sshService, ssh_config: { ...sshService.ssh_config!, certificate_auth_enabled: false } },
       isPending: false,
       error: null,
     };
@@ -1157,8 +1173,39 @@ describe("KeyDetailPage — SSH branch", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["node_key", ["deploy"], null],
+    ["proxy_only", ["deploy"], /proxy-only/i],
+    ["node_key", [], /no ssh principal/i],
+  ] as const)("uses connection mode %s and catalog principals %j", async (mode, principals, reason) => {
+    hooks.key.data = makeKey({
+      service_type: "ssh",
+      catalog_service_id: "ssh-svc-1",
+      ssh_auth_mode: mode,
+      ssh_allowed_principals: ["stale-principal"],
+    });
+    hooks.sshService.data = {
+      ...sshService,
+      ssh_config: { ...sshService.ssh_config!, allowed_principals: principals },
+    };
+    const user = userEvent.setup();
+    render(<TooltipProvider><KeyDetailPage /></TooltipProvider>);
+    const terminal = screen.getByRole("button", { name: "Terminal" });
+    await user.click(terminal);
+    if (reason) {
+      expect(terminal).toHaveAccessibleDescription(reason);
+      expect(mockNavigate).not.toHaveBeenCalled();
+    } else {
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/ssh/$serviceId/terminal",
+        params: { serviceId: "ssh-svc-1" },
+        search: { principal: "deploy", returnKeyId: "key-1" },
+      });
+    }
+  });
+
   it("renders SSH connection details and routes the terminal button to the SSH terminal", async () => {
-    hooks.sshService.data = { service_type: "ssh", ssh_config: { certificate_auth_enabled: true } };
+    hooks.sshService.data = sshService;
     hooks.key.data = makeKey({
       service_type: "ssh",
       api_key_id: null,

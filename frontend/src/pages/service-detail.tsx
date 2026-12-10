@@ -1,6 +1,6 @@
 import { ServicePricing } from "@/components/services/service-pricing";
 import { SshTerminalAction } from "@/components/dashboard/ssh-terminal-action";
-import { getSshTerminalAvailability } from "@/lib/ssh-terminal-availability";
+import { useCatalogSshTerminalAvailability } from "@/hooks/use-catalog-ssh-terminal-availability";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -130,6 +130,7 @@ export function ServiceDetailPage() {
   const { serviceId } = useParams({ strict: false }) as { serviceId: string };
   const navigate = useNavigate();
   const serviceQuery = useService(serviceId);
+  const terminalAvailability = useCatalogSshTerminalAvailability(serviceQuery);
   const { data: service, isPending, error, refetch } = serviceQuery;
   const { data: provider } = useProvider(
     service?.offering_kind !== "tool" ? (service?.provider_config_id ?? "") : "",
@@ -240,13 +241,15 @@ export function ServiceDetailPage() {
           <>
             {isSshService && (
               <SshTerminalAction
-                availability={getSshTerminalAvailability(serviceQuery)}
+                availability={terminalAvailability}
                 onLaunch={() =>
                   void navigate({
                     to: "/ssh/$serviceId/terminal",
                     params: { serviceId },
                     search: {
-                      principal: service.ssh_config?.allowed_principals[0],
+                      principal: terminalAvailability.status === "available"
+                        ? terminalAvailability.principal
+                        : undefined,
                     },
                   })
                 }

@@ -2337,6 +2337,11 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
   const isSsh = keyInfo?.service_type === "ssh";
   const sshServiceId = isSsh ? keyInfo.catalog_service_id : null;
   const sshServiceQuery = useService(sshServiceId ?? "");
+  const terminalAvailability = getSshTerminalAvailability(sshServiceQuery, {
+    data: keyInfo,
+    isPending: isLoading,
+    error,
+  });
   const { data: transferAuthorization } = useOwnershipTransferAuthorization(
     "service",
     keyInfo?.catalog_service_id ?? "",
@@ -2547,13 +2552,15 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
           <div className="flex items-center gap-2">
             {sshServiceId && (
               <SshTerminalAction
-                availability={getSshTerminalAvailability(sshServiceQuery)}
+                availability={terminalAvailability}
                 onLaunch={() =>
                   void navigate({
                     to: "/ssh/$serviceId/terminal",
                     params: { serviceId: sshServiceId },
                     search: {
-                      principal: keyInfo.ssh_allowed_principals?.[0],
+                      principal: terminalAvailability.status === "available"
+                        ? terminalAvailability.principal
+                        : undefined,
                       returnKeyId: keyInfo.id,
                     },
                   })

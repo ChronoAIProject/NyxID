@@ -70,6 +70,10 @@ vi.mock("@/hooks/use-services", () => ({
   useResyncServiceIdentity: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
+vi.mock("@/hooks/use-keys", () => ({
+  useKey: () => ({ data: undefined, isPending: true, error: null }),
+}));
+
 vi.mock("@/hooks/use-anonymous-endpoints", () => ({
   useAnonymousEndpoints: () => hooks.anonymousEndpoints,
   useCreateAnonymousEndpoint: () => ({
@@ -202,36 +206,39 @@ beforeEach(() => {
   });
 });
 
-it("launches the Terminal only when the SSH service enables certificates", async () => {
+it.each([
+  ["node_key", false, ["deploy"], null],
+  ["cert", true, ["deploy"], null],
+  ["cert", false, ["deploy"], /certificate authentication is not enabled/i],
+  ["proxy_only", true, ["deploy"], /proxy-only/i],
+  ["node_key", false, [], /no ssh principal/i],
+] as const)("checks Terminal with %s mode, certificates %s and principals %j", async (mode, certificates, principals, reason) => {
   const sshConfig = {
     host: "fixture.test",
     port: 22,
-    certificate_auth_enabled: false,
+    ssh_auth_mode: mode,
+    certificate_auth_enabled: certificates,
     certificate_ttl_minutes: 15,
-    allowed_principals: ["deploy"],
+    allowed_principals: principals,
     ca_public_key: null,
   };
   hooks.service.data = makeService({ service_type: "ssh", ssh_config: sshConfig });
   const user = userEvent.setup();
-  const { rerender } = render(<TooltipProvider><ServiceDetailPage /></TooltipProvider>);
+  render(<TooltipProvider><ServiceDetailPage /></TooltipProvider>);
   const terminal = screen.getByRole("button", { name: "Terminal" });
-  expect(terminal).toHaveAttribute("aria-disabled", "true");
   await user.click(terminal);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(/certificate authentication is not enabled/i);
-  await user.keyboard("{Enter}");
-  expect(mockNavigate).not.toHaveBeenCalled();
-
-  hooks.service.data = makeService({
-    service_type: "ssh",
-    ssh_config: { ...sshConfig, certificate_auth_enabled: true },
-  });
-  rerender(<TooltipProvider><ServiceDetailPage /></TooltipProvider>);
-  await user.click(screen.getByRole("button", { name: "Terminal" }));
-  expect(mockNavigate).toHaveBeenCalledWith({
-    to: "/ssh/$serviceId/terminal",
-    params: { serviceId: "svc-1" },
-    search: { principal: "deploy" },
-  });
+  if (reason) {
+    expect(terminal).toHaveAttribute("aria-disabled", "true");
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(reason);
+    await user.keyboard("{Enter}");
+    expect(mockNavigate).not.toHaveBeenCalled();
+  } else {
+    expect(mockNavigate).toHaveBeenCalledWith({
+      to: "/ssh/$serviceId/terminal",
+      params: { serviceId: "svc-1" },
+      search: { principal: "deploy" },
+    });
+  }
 });
 
 describe("service detail anonymous endpoints", () => {

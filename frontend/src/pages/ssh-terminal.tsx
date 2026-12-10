@@ -2,7 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useService } from "@/hooks/use-services";
 import { usePublicConfig } from "@/hooks/use-public-config";
-import { getSshTerminalAvailability } from "@/lib/ssh-terminal-availability";
+import { useCatalogSshTerminalAvailability } from "@/hooks/use-catalog-ssh-terminal-availability";
 import { SshWebTerminal } from "@/components/dashboard/ssh-web-terminal";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -19,7 +19,8 @@ export function SshTerminalPage() {
   };
   const navigate = useNavigate();
 
-  const availability = getSshTerminalAvailability(useService(serviceId));
+  const serviceQuery = useService(serviceId);
+  const availability = useCatalogSshTerminalAvailability(serviceQuery, search.returnKeyId);
   const { data: publicConfig } = usePublicConfig();
 
   const handleBack = useCallback(() => {
@@ -65,12 +66,9 @@ export function SshTerminalPage() {
     );
   }
 
-  const { service } = availability;
-  const principal =
-    search.principal ?? service.ssh_config?.allowed_principals[0] ?? "ubuntu";
-  const targetHost = service.ssh_config
-    ? `${service.ssh_config.host}:${String(service.ssh_config.port)}`
-    : null;
+  const { config } = availability;
+  const principal = search.principal ?? availability.principal;
+  const targetHost = `${config.host}:${String(config.port)}`;
 
   return (
     <div className="flex h-dvh flex-col bg-[#0f172a]">
@@ -88,11 +86,9 @@ export function SshTerminalPage() {
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-slate-400" />
           <span className="text-12 font-medium text-slate-200">
-            {service.name}
+            {serviceQuery.data?.name}
           </span>
-          {targetHost !== null && (
-            <span className="text-xs text-slate-500">{targetHost}</span>
-          )}
+          <span className="text-xs text-slate-500">{targetHost}</span>
         </div>
 
         <Badge variant="accent" className="text-9 unthemed:text-9">
