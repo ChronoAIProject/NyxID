@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 #[cfg(test)]
 use crate::services::proxy_http_response::{
-    ALLOWED_RESPONSE_HEADERS, STREAMING_CONTENT_TYPES, proven_nyxagent_refusal,
+    ALLOWED_RESPONSE_HEADERS, STREAMING_CONTENT_TYPES, nyxagent_refusal,
 };
 use crate::services::proxy_http_response::{
     ProxyExchangeDiagnostics, ProxyStreamDiagnostics, USAGE_CAPTURE_MAX_BYTES, elapsed_ms,
@@ -471,7 +471,7 @@ const ALLOWED_WS_FORWARD_HEADERS: &[&str] = &[
 
 /// Constructed only by the NyxAgent turn handler, never from client headers.
 #[derive(Clone)]
-pub(super) struct NyxAgentAdmission;
+pub(super) struct NyxAgentAdmission(pub(super) crate::models::assistant_conversation::TurnOrigin);
 
 #[derive(Clone)]
 pub(super) struct NyxAgentSubscriberControl;
@@ -4801,8 +4801,12 @@ async fn execute_resolved_proxy_inner<'a>(
         )
         .await
         .inspect_err(|error| request_audit.admission_error(error))?;
-    let nyxagent_admission = request.extensions().get::<NyxAgentAdmission>().is_some()
-        && target.service.slug == crate::services::assistant_nyxagent::SERVICE_SLUG;
+    let admission_origin = request
+        .extensions()
+        .get::<NyxAgentAdmission>()
+        .filter(|_| target.service.slug == crate::services::assistant_nyxagent::SERVICE_SLUG)
+        .map(|marker| marker.0);
+    let nyxagent_admission = admission_origin.is_some();
     let is_ws_candidate = is_ws_upgrade_request(&request);
     let shared_connect = request.method() == Method::CONNECT
         && auth_user
@@ -8723,7 +8727,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 crate::services::proxy_http_response::HttpResponseContext {
                     service_id: service_id.to_string(),
                     path: path.to_string(),
-                    nyxagent_admission,
+                    admission_origin,
                     model_request: model_request.clone(),
                     response_builder,
                     status,
@@ -18916,29 +18920,27 @@ mod discovery_tests {
 #[cfg(test)]
 mod nyxagent_admission_tests {
     #[test]
-    fn only_marked_engine_status_code_pairs_are_free() {
+    fn only_proven_engine_status_code_pairs_are_free() {
         for (status, code) in [
             (503, "capacity_exceeded"),
             (503, "draining"),
             (409, "session_busy"),
         ] {
             let body = serde_json::to_vec(&serde_json::json!({"error":{"code":code}})).unwrap();
-            assert!(super::proven_nyxagent_refusal(true, status, &body));
-            assert!(!super::proven_nyxagent_refusal(false, status, &body));
-            assert!(!super::proven_nyxagent_refusal(true, 200, &body));
-            assert!(!super::proven_nyxagent_refusal(true, 500, &body));
+            assert_eq!(
+                super::nyxagent_refusal(status, &body).as_deref(),
+                Some(code)
+            );
+            assert!(super::nyxagent_refusal(200, &body).is_none());
+            assert!(super::nyxagent_refusal(500, &body).is_none());
         }
-        assert!(!super::proven_nyxagent_refusal(
-            true,
-            503,
-            br#"{"error":{"code":"provider_unavailable"}}"#
-        ));
-        assert!(!super::proven_nyxagent_refusal(
-            true,
-            409,
-            br#"{"error":{"code":"capacity_exceeded"}}"#
-        ));
-        assert!(!super::proven_nyxagent_refusal(true, 503, b"incomplete"));
+        assert!(
+            super::nyxagent_refusal(503, br#"{"error":{"code":"provider_unavailable"}}"#).is_none()
+        );
+        assert!(
+            super::nyxagent_refusal(409, br#"{"error":{"code":"capacity_exceeded"}}"#).is_none()
+        );
+        assert!(super::nyxagent_refusal(503, b"incomplete").is_none());
     }
 
     #[tokio::test]

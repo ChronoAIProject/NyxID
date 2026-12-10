@@ -1415,17 +1415,28 @@ async fn recover_window(
         if tokio::time::Instant::now() >= deadline {
             return Err(unknown());
         }
+        let retrying_refusal = refusal
+            .as_ref()
+            .is_some_and(|saved| saved.retry_at.is_some());
         if let Some(saved) = refusal.take() {
             *image_unsupported = saved.code == "image_input_unsupported";
-            let error = post_refusal(saved.status, &saved.code, None);
+            let mut error = post_refusal(saved.status, &saved.code, None);
             if let Some(at) = saved.retry_at {
-                tokio::time::sleep(
-                    (at.min(capacity_deadline) - Utc::now())
-                        .to_std()
-                        .unwrap_or_default(),
-                )
-                .await;
+                state
+                    .jobs
+                    .capacity
+                    .for_turn(active.origin)
+                    .backoff(
+                        saved.status == 503 && saved.code == "capacity_exceeded",
+                        tokio::time::sleep(
+                            (at.min(capacity_deadline) - Utc::now())
+                                .to_std()
+                                .unwrap_or_default(),
+                        ),
+                    )
+                    .await;
                 if Utc::now() >= capacity_deadline {
+                    error.capacity_exhausted = true;
                     return Err(error);
                 }
                 let mut filter = engine::WorkerFence::matching(row, doc! {"active_turn.stop_requested":false,
@@ -1503,7 +1514,9 @@ async fn recover_window(
             if Utc::now()
                 >= source_expiry.map_or(capacity_deadline, |expiry| capacity_deadline.min(expiry))
             {
-                return Err(TurnError::internal("capacity_exceeded", "capacity"));
+                let mut error = TurnError::internal("capacity_exceeded", "capacity");
+                error.capacity_exhausted = retrying_refusal;
+                return Err(error);
             }
             let bounds = stream_bounds();
             if super::super::execution_permission_dispatch::proposals::retained_turn(row) {

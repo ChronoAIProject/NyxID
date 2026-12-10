@@ -68,7 +68,7 @@ async fn direct_stream_fault(fault: &str) {
     let context = HttpResponseContext {
         service_id: "checkpoint-fixture".into(),
         path: "chat/completions".into(),
-        nyxagent_admission: false,
+        admission_origin: None,
         model_request: None,
         response_builder: axum::response::Response::builder(),
         status: StatusCode::OK,

@@ -1698,6 +1698,7 @@ async fn drive_owner_turn(
                 instruction_context.as_ref().map(|context| &context.binding).or(recovered_binding.as_ref()),
                 if retained_settlement { engine::SettlementCondition::WorkerWindow(settlement_window.clone()) }
                     else { engine::SettlementCondition::Worker },
+                Some(&state.jobs.capacity),
             )
         },
     )
@@ -3274,8 +3275,9 @@ async fn execute_turn_inner(
             admission.as_ref().expect("request window");
         let (capacity_deadline, capacity_deadline_at) = (*capacity_deadline, *capacity_deadline_at);
         if tokio::time::Instant::now() >= capacity_deadline
-            && let Some(error) = capacity_error.take()
+            && let Some(mut error) = capacity_error.take()
         {
+            error.capacity_exhausted = true;
             return Err(error);
         }
         if super::channel_guest_access::is_hosted_conversation(&row.id) {
@@ -3423,8 +3425,9 @@ async fn execute_turn_inner(
             .start(state, row, capacity_deadline_at)
             .await?;
         if tokio::time::Instant::now() >= capacity_deadline
-            && let Some(error) = capacity_error.take()
+            && let Some(mut error) = capacity_error.take()
         {
+            error.capacity_exhausted = true;
             return Err(error);
         }
         let bounds = stream_bounds();
@@ -3805,8 +3808,11 @@ async fn execute_turn_inner(
                     attempt.log("backoff");
                     acknowledgement
                         .wait(
-                            tokio::time::sleep_until(
-                                (tokio::time::Instant::now() + delay).min(capacity_deadline),
+                            state.jobs.capacity.for_turn(turn.origin).backoff(
+                                exact_capacity,
+                                tokio::time::sleep_until(
+                                    (tokio::time::Instant::now() + delay).min(capacity_deadline),
+                                ),
                             ),
                             state,
                             row,
