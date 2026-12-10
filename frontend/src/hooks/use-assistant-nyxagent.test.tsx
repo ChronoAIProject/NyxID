@@ -1,7 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { continuationForAll, continuationText, useNyxAgentAssistantChat, useNyxAgentThreads } from "./use-assistant-nyxagent";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
@@ -9,107 +7,10 @@ import { nyxAgentDecisions } from "@/lib/assistant/nyxagent-decisions";
 import { useAuthStore } from "@/stores/auth-store";
 import { useCreditsDenialStore } from "@/stores/credits-denial-store";
 import type { NyxAgentAcknowledgement, NyxAgentHistory } from "@/schemas/assistant-nyxagent";
-
-const id = `nyxa-${"a".repeat(32)}`;
-const NYXBOT = "agent-nyxbot";
-const nyxbotRef = { id: NYXBOT, kind: "nyxbot" as const, name: "NyxBot", destroyed: false };
-function agentRow(fields: Record<string, unknown>) {
-  return {
-    id: NYXBOT, kind: "nyxbot", name: "NyxBot", description: "", specialty: null,
-    created_by: "user", status: "idle", services: [], account_read: true,
-    pending_requests: [], last_reply: null, home_conversation_id: null, memory_count: 0,
-    created_at: "2026-09-17T00:00:00Z", last_active_at: "2026-09-17T00:00:00Z",
-    destroyed_at: null, pending_acknowledgements: 0, channels: [],
-    ...fields,
-  };
-}
-const limits = {
-  skip_destructive_confirmation: false, max_live_subagents: 8,
-  max_concurrent_subagent_turns: 3, max_live_subagents_limit: 32,
-  max_concurrent_subagent_turns_limit: 8,
-};
-let agents: ReturnType<typeof agentRow>[];
-const json = (value: unknown) => new Response(JSON.stringify(value));
-let page: NyxAgentHistory;
-let requests: string[];
-let client: QueryClient;
-
-function wrapper({ children }: { children: ReactNode }) {
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-}
-
-beforeEach(() => {
-  useAuthStore.getState().setUser({
-    id: "owner",
-    email: "owner@example.com",
-    display_name: "Owner",
-    avatar_url: null,
-    email_verified: true,
-    mfa_enabled: false,
-    is_admin: false,
-    is_active: true,
-    created_at: "2026-09-17T00:00:00Z",
-  });
-  nyxAgentTransport.clear();
-  requests = [];
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  page = {
-    cma_operations: [],
-    conversation: {
-      id,
-      title: "Question",
-      model: "nyxagent/chat",
-      role: "orchestrator",
-      agent: nyxbotRef,
-      pending_events: 0,
-      channel: null,
-      created_at: "2026-09-17T00:00:00Z",
-      last_message_at: "2026-09-17T00:00:00Z",
-      message_count: 1,
-      pending_acknowledgements: 0,
-      active_turn: { turn_id: "turn", started_at: "2026-09-17T00:00:00Z", activities: [], attachments: [] },
-      context_reset_at: null,
-    },
-    messages: [{
-      id: "user",
-      turn_id: "turn",
-      seq: 1,
-      role: "user",
-      text: "Question",
-      status: "completed",
-      error_code: null,
-      created_at: "2026-09-17T00:00:00Z",
-      activities: [], attachments: [],
-    }],
-    before_seq: null,
-    acknowledgements: [],
-    approvals: [],
-    waiting: [],
-  };
-  agents = [agentRow({})];
-  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
-    requests.push(`${init.method} ${endpoint}`);
-    if (endpoint.endsWith("/models")) return json([{ id: "nyxagent/chat", label: "chat" }]);
-    if (endpoint.startsWith("/assistant/nyxagent/agents")) return json({ agents, limits });
-    if (endpoint.includes(`/conversations/${id}`)) {
-      if (init.method === "PATCH") {
-        page.conversation.title = "Renamed";
-        return json(page.conversation);
-      }
-      if (init.method === "DELETE") return new Response(null, { status: 204 });
-      return json(page);
-    }
-    return json({ conversations: [page.conversation], next_cursor: null });
-  };
-});
-
-afterEach(() => {
-  client.clear();
-  globalThis.__nyxidAssistantHttpMock = undefined;
-  useAuthStore.getState().setUser(null);
-  vi.restoreAllMocks();
-  vi.useRealTimers();
-});
+import {
+  agentRow, client, decisionNavigationFixture, id, json, NYXBOT, nyxbotRef, page,
+  requests, setAgents, wrapper,
+} from "./use-assistant-nyxagent-test-fixture";
 
 it("keeps polling a CMA job after the assistant turn has ended", async () => {
   page.conversation.active_turn = null;
@@ -433,58 +334,6 @@ it.each(["specialist", "automation", "voice", "invocation"])(
   },
 );
 
-function decisionNavigationFixture(running: boolean, destinationStatus?: number, destinationRunning = false) {
-  const second = `nyxa-${"b".repeat(32)}`;
-  const third = `nyxa-${"c".repeat(32)}`;
-  const activeTurn = page.conversation.active_turn;
-  if (!running) page.conversation.active_turn = null;
-  page.conversation.pending_acknowledgements = 1;
-  const card = {
-    id: "12345678-1234-4123-8123-123456789012",
-    kind: "action" as const, status: "pending" as const, summary: "Update ledger",
-    decider: "user" as const, decided_by: null, reason: null,
-    service_slug: "sheets", service_name: "Sheets", tool_name: "sheets_update_values",
-    created_at: "2026-09-17T00:00:00Z", decided_at: null,
-    expires_at: "2099-09-17T00:15:00Z",
-  };
-  page.acknowledgements = [card];
-  let resolveDecision!: (response: Response) => void;
-  const response = new Promise<Response>((resolve) => { resolveDecision = resolve; });
-  const mock = globalThis.__nyxidAssistantHttpMock!;
-  globalThis.__nyxidAssistantHttpMock = (request) => {
-    if (request.endpoint.endsWith(`/acknowledgements/${card.id}`)) {
-      requests.push(`${request.init.method} ${request.endpoint}`);
-      return response;
-    }
-    if ([second, third].some((id) => request.endpoint.includes(`/conversations/${id}`))) {
-      requests.push(`${request.init.method} ${request.endpoint}`);
-      if (destinationStatus) return new Response(null, { status: destinationStatus });
-      return json({
-        ...page, acknowledgements: [],
-        conversation: { ...page.conversation, id: request.endpoint.includes(second) ? second : third, active_turn: destinationRunning ? activeTurn : null },
-      });
-    }
-    return mock(request);
-  };
-  const adopted = vi.fn();
-  const hook = renderHook(
-    ({ selected, enabled }: { selected: string; enabled: boolean }) => useNyxAgentAssistantChat({
-      selectedConversationId: selected, enabled, onConversationAdopted: adopted,
-    }),
-    { wrapper, initialProps: { selected: id, enabled: true } },
-  );
-  return {
-    ...hook, second, third, card, adopted,
-    resolve: (choice: "allow" | "deny" = "allow", fields: Partial<NyxAgentAcknowledgement> = {}) => {
-      const row: NyxAgentAcknowledgement = {
-        ...card, status: choice === "allow" ? "allowed" : "denied", decided_by: "user", ...fields,
-      };
-      page.acknowledgements = page.acknowledgements.map((ack) => ack.id === card.id ? row : ack);
-      resolveDecision(json(row));
-    },
-  };
-}
-
 it.each([[false, false], [false, true], [true, false], [true, true]])("keeps an in-flight Allow bound to its source across navigation (source running: %s, destination running: %s)", async (running, destinationRunning) => {
   const f = decisionNavigationFixture(running, undefined, destinationRunning);
   await waitFor(() => expect(f.result.current.acknowledgements).toHaveLength(1));
@@ -726,36 +575,6 @@ it.each(["Deny", "server", "orchestrator", "trigger"])("navigation preserves %s 
     });
     await decision;
   });
-  expect(send).not.toHaveBeenCalled();
-  f.unmount();
-});
-
-it.each([403, 404, "Stop"])("observes a queued source's %s after navigation without a local stream", async (outcome) => {
-  const f = decisionNavigationFixture(true);
-  await waitFor(() => expect(f.result.current.acknowledgements).toHaveLength(1));
-  const send = vi.spyOn(nyxAgentTransport, "send").mockResolvedValue(undefined);
-  await act(async () => {
-    const decision = f.result.current.decideAcknowledgement({ id: f.card.id, choice: "allow" });
-    f.resolve(); await decision;
-  });
-  f.rerender({ selected: f.second, enabled: true });
-  await waitFor(() => expect(f.result.current.conversation?.id).toBe(f.second));
-  const mock = globalThis.__nyxidAssistantHttpMock!;
-  let sourceReads = 0;
-  globalThis.__nyxidAssistantHttpMock = (r) => {
-    if (r.endpoint.includes(`/conversations/${id}`)) {
-      sourceReads++;
-      if (typeof outcome === "number") return new Response(null, { status: outcome });
-    }
-    return mock(r);
-  };
-  page.messages.push({ ...page.messages[0]!, id: "stopped", seq: 2, role: "assistant", status: "failed", error_code: "cancelled" });
-  page.conversation.active_turn = null;
-  await waitFor(() => expect(sourceReads).toBe(1), { timeout: 3500 });
-  expect(send).not.toHaveBeenCalled();
-  // No pending work remains; another poll period makes no source request.
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2100)); });
-  expect(sourceReads).toBe(1);
   expect(send).not.toHaveBeenCalled();
   f.unmount();
 });
@@ -1062,10 +881,10 @@ it("does not poll an idle thread while its agent works elsewhere, and re-reads i
       agent: { id: "agent-researcher", kind: "specialist" as const, name: "researcher", destroyed: false },
     },
   };
-  agents = [
+  setAgents([
     agentRow({}),
     agentRow({ id: "agent-researcher", kind: "specialist", name: "researcher", status: "running" }),
-  ];
+  ]);
   const mock = globalThis.__nyxidAssistantHttpMock!;
   globalThis.__nyxidAssistantHttpMock = (request) => {
     if (request.endpoint.includes(`/conversations/${specialist}`)) {
@@ -1085,23 +904,23 @@ it("does not poll an idle thread while its agent works elsewhere, and re-reads i
   expect(reads()).toBe(first);
   // The agent settles (the agents list polls while one runs): NyxID may have
   // written to this thread, so it is read once more.
-  agents = [
+  setAgents([
     agentRow({}),
     agentRow({
       id: "agent-researcher", kind: "specialist", name: "researcher", status: "idle",
       last_reply: { seq: 7, status: "completed", text: "Done", created_at: "2026-09-17T00:01:00Z" },
     }),
-  ];
+  ]);
   await waitFor(() => expect(reads()).toBe(first + 1), { timeout: 4500 });
   unmount();
 }, 12000);
 
 it("re-reads the open thread when a specialist settles, since NyxBot may have been woken", async () => {
   page.conversation.active_turn = null;
-  agents = [
+  setAgents([
     agentRow({}),
     agentRow({ id: "agent-researcher", kind: "specialist", name: "researcher", status: "running" }),
-  ];
+  ]);
   const { result, unmount } = renderHook(() => useNyxAgentAssistantChat({
     selectedConversationId: id, onConversationAdopted: vi.fn(),
   }), { wrapper });
@@ -1109,13 +928,13 @@ it("re-reads the open thread when a specialist settles, since NyxBot may have be
   const reads = () => requests.filter((r) => r.includes(`/conversations/${id}?`)).length;
   const before = reads();
   // The next agents poll finds the researcher done with a new reply.
-  agents = [
+  setAgents([
     agentRow({}),
     agentRow({
       id: "agent-researcher", kind: "specialist", name: "researcher", status: "idle",
       last_reply: { seq: 5, status: "completed", text: "Done", created_at: "2026-09-17T00:00:05Z" },
     }),
-  ];
+  ]);
   await waitFor(() => expect(reads()).toBeGreaterThan(before), { timeout: 5000 });
   unmount();
 }, 10_000);
@@ -1463,7 +1282,7 @@ it("the page and the sidebar refresh the thread list once per agents change", as
   await new Promise((resolve) => setTimeout(resolve, 300));
   const lists = () => requests.filter((r) => r.startsWith("GET /assistant/nyxagent/conversations?")).length;
   const before = lists();
-  agents = [agentRow({ last_reply: { seq: 3, status: "completed", text: "Done", created_at: "2026-09-17T00:01:00Z" } })];
+  setAgents([agentRow({ last_reply: { seq: 3, status: "completed", text: "Done", created_at: "2026-09-17T00:01:00Z" } })]);
   await act(() => client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents("owner") }));
   await waitFor(() => expect(lists()).toBe(before + 1));
   await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1494,5 +1313,27 @@ it("invalidates every review-card history variant after a legacy approval", asyn
   rerender({ card: "second-card" });
   await act(async () => { await result.current.decideApproval("request", true); });
   expect(invalidate).toHaveBeenCalledWith({ queryKey: nyxBotQueryKeys.history("owner", id) }, { cancelRefetch: false });
+  unmount();
+});
+
+it("loads earlier pages until it finds the selected automation run in a shared thread", async () => {
+  const runId = "b8abb8bb-30a0-4711-9000-010101010101";
+  const read = globalThis.__nyxidAssistantHttpMock!;
+  const cursors: (string | null)[] = [];
+  globalThis.__nyxidAssistantHttpMock = (request) => {
+    if (!request.endpoint.includes(`/conversations/${id}?`)) return read(request);
+    const before = new URL(request.endpoint, "http://localhost").searchParams.get("before_seq");
+    cursors.push(before);
+    const seq = before === null ? 300 : Number(before) - 100;
+    return json({ ...page, before_seq: seq, messages: [{
+      ...page.messages[0], seq, id: `message-${seq}`, turn_id: `turn-${seq}`,
+      automation: { run_id: seq === 100 ? runId : "another-run", trigger_id: "trigger", label: "Weekly" },
+    }] });
+  };
+  const { result, unmount } = renderHook(() => useNyxAgentAssistantChat({
+    selectedConversationId: id, runId, onConversationAdopted: vi.fn(),
+  }), { wrapper });
+  await waitFor(() => expect(result.current.runMessageId).toBe("message-100"));
+  expect(cursors).toEqual([null, "300", "200"]);
   unmount();
 });

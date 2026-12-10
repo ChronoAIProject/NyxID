@@ -332,3 +332,20 @@ it("keeps the greeting at rest and presents aggregate activity on static roster 
   expect(screen.getByText("Working")).toBeVisible();
   expect(container.querySelector('li [data-avatar-renderer]')).not.toBeInTheDocument();
 });
+
+it.each([
+  ["zh-CN", "来看看已经完成的工作。"],
+  ["zh-TW", "來看看已經完成的工作。"],
+])("renders the whole greeting and its emphasis in %s", async (language, sentence) => {
+  const { appI18n } = await import("@/i18n");
+  await appI18n.changeLanguage(language);
+  const view = home();
+  try {
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect(heading.textContent).toContain(`，Reader。${sentence}`);
+    expect(heading.querySelector("em")).toHaveTextContent("完成");
+  } finally {
+    view.unmount();
+    await appI18n.changeLanguage("en");
+  }
+});

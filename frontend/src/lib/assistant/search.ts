@@ -38,6 +38,7 @@ export type AgentDetailsTab = (typeof AGENT_DETAILS_TABS)[number];
 
 export interface AssistantSearch extends AccountPanelSearch {
   readonly c?: string;
+  readonly run?: string;
   readonly card?: string;
   readonly proposal?: string;
   readonly draft?: boolean;
@@ -77,6 +78,8 @@ function parseChatSearch(
     ...(template && search.from === "learn" ? { from: "learn" as const } : {}),
     ...(template && isSkillSetupId(search.skillSetup) ? { skillSetup: search.skillSetup } : {}),
     ...(typeof search.c === "string" && !linkedGroup ? { c: search.c } : {}),
+    ...(typeof search.c === "string" && !group && typeof search.run === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.run)
+      ? { run: search.run } : {}),
     ...(typeof search.card === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.card)
       ? { card: search.card }
       : {}),
