@@ -30,7 +30,7 @@ impl TestDesktopFixture {
         .unwrap();
         let secret = Uuid::new_v4().as_bytes().to_vec();
         let (tx, outbound) = tokio::sync::mpsc::channel(64);
-        *runtime.desktop.sender.lock().await = Some(tx);
+        *runtime.desktop.sender.lock().await = Some(tx.into());
         *runtime.desktop_secret.lock().await = Some(zeroize::Zeroizing::new(secret.clone()));
         *runtime.desktop.test_input.lock().unwrap() = Some(hook);
         let session_id = Uuid::new_v4();

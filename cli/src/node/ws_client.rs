@@ -1,3 +1,6 @@
+mod desktop_delivery;
+pub use desktop_delivery::DesktopDelivery;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1105,6 +1108,7 @@ async fn connect_and_serve(
 
     // 4. Set up writer channel
     let (tx, mut rx) = mpsc::channel::<NodeWsMessage>(WS_WRITE_CHANNEL_SIZE);
+    let (desktop_delivery, desktop_interrupted) = DesktopDelivery::new(tx.clone());
     let active_ssh_tunnels = Arc::new(tokio::sync::Mutex::new(HashMap::<
         String,
         ActiveSshTunnelEntry,
@@ -1121,17 +1125,20 @@ async fn connect_and_serve(
 
     // Writer task: forwards messages from the channel to the WS sink.
     // Text frames carry JSON control messages; binary frames carry raw data chunks.
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let ws_msg = match msg {
-                NodeWsMessage::Text(text) => Message::Text(text.into()),
-                NodeWsMessage::Binary(data) => Message::Binary(data.into()),
-            };
-            if ws_sink.send(ws_msg).await.is_err() {
-                break;
+    let mut writer_task = tokio::spawn(desktop_delivery::until_interrupted(
+        desktop_interrupted,
+        async move {
+            while let Some(msg) = rx.recv().await {
+                let ws_msg = match msg {
+                    NodeWsMessage::Text(text) => Message::Text(text.into()),
+                    NodeWsMessage::Binary(data) => Message::Binary(data.into()),
+                };
+                if ws_sink.send(ws_msg).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        },
+    ));
 
     // Advertise supported capabilities to the server immediately after
     // auth so the backend can enable features that require node-side
@@ -1172,7 +1179,11 @@ async fn connect_and_serve(
     }
     if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
         let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());
-        if machine.connect(tx.clone(), &bytes).await.is_err() {
+        if machine
+            .connect(desktop_delivery.clone(), &bytes)
+            .await
+            .is_err()
+        {
             tracing::warn!("Machine gateway could not start");
         }
         machine.negotiate_execution_approval(machine_execution_approval);
@@ -1698,6 +1709,7 @@ async fn connect_and_serve(
     };
 
     let served_for = serving_started.elapsed();
+    drop(ws_stream);
     if shutting_down {
         close_active_ssh_tunnels(
             &active_ssh_tunnels,
@@ -1719,7 +1731,6 @@ async fn connect_and_serve(
         writer_task.abort();
         let _ = writer_task.await;
     }
-    drop(ws_stream);
     Ok(Some(served_for))
 }
 

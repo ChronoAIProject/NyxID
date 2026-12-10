@@ -32,7 +32,7 @@ async fn separated_context_binary_input_routes_to_context_desktop_and_never_pare
     )
     .unwrap();
     let (child_tx, mut child_outbound) = tokio::sync::mpsc::channel(64);
-    *child.desktop.sender.lock().await = Some(child_tx);
+    *child.desktop.sender.lock().await = Some(child_tx.into());
     *child.desktop.test_input.lock().unwrap() = Some(Arc::new(move |tool, args| {
         child_sink
             .lock()

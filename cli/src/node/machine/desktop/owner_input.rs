@@ -1,15 +1,15 @@
 use super::{owner_field::DeliveryOutcome, *};
 
 /// Maximum UTF-8 bytes accepted for a serialized owner-input `arguments` JSON object.
-pub(in crate::node::machine) const OWNER_INPUT_ARGS_MAX_BYTES: usize = 16_384;
+pub(in super::super) const OWNER_INPUT_ARGS_MAX_BYTES: usize = 16_384;
 /// Maximum cumulative UTF-8 bytes admitted for one owner field
 /// (matching `Redactor::register`'s `MAX_SECRET_BYTES`).
-pub(in crate::node::machine) const OWNER_FIELD_TEXT_MAX_BYTES: usize =
+pub(in super::super) const OWNER_FIELD_TEXT_MAX_BYTES: usize =
     nyxid_machine::text::MAX_SECRET_BYTES;
 /// Maximum raw UTF-8 bytes accepted in a single `type_text` frame.
-pub(in crate::node::machine) const OWNER_TYPE_TEXT_CHUNK_MAX_BYTES: usize = 8_192;
+pub(in super::super) const OWNER_TYPE_TEXT_CHUNK_MAX_BYTES: usize = 8_192;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(in crate::node::machine) enum DesktopInputFailure {
+pub(in super::super) enum DesktopInputFailure {
     #[error("owner controller required")]
     ControllerRequired,
     #[error("desktop controller changed")]
@@ -40,7 +40,7 @@ pub(in crate::node::machine) enum DesktopInputFailure {
 }
 
 impl DesktopInputFailure {
-    pub(in crate::node::machine) fn reason(self) -> &'static str {
+    pub(in super::super) fn reason(self) -> &'static str {
         match self {
             Self::ControllerRequired => "controller_required",
             Self::ControllerChanged => "controller_changed",
@@ -57,7 +57,7 @@ impl DesktopInputFailure {
         }
     }
 
-    pub(in crate::node::machine) fn limit_bytes(self) -> Option<usize> {
+    pub(in super::super) fn limit_bytes(self) -> Option<usize> {
         match self {
             Self::InputLimitExceeded => Some(OWNER_INPUT_ARGS_MAX_BYTES),
             Self::TextLimitExceeded => Some(OWNER_TYPE_TEXT_CHUNK_MAX_BYTES),
@@ -66,7 +66,7 @@ impl DesktopInputFailure {
         }
     }
 
-    pub(in crate::node::machine) fn annotate(self, error: &mut Value) {
+    pub(in super::super) fn annotate(self, error: &mut Value) {
         error["reason"] = json!(self.reason());
         if let Some(limit_bytes) = self.limit_bytes() {
             error["limit_bytes"] = json!(limit_bytes);
@@ -82,7 +82,7 @@ impl DesktopInputFailure {
         }
     }
 
-    pub(in crate::node::machine) fn public_message(self) -> &'static str {
+    pub(in super::super) fn public_message(self) -> &'static str {
         match self {
             Self::ControllerRequired => "owner controller required",
             Self::ControllerChanged => "desktop controller changed",
@@ -103,10 +103,7 @@ impl DesktopInputFailure {
 }
 
 impl Runtime {
-    pub(in crate::node::machine) async fn desktop_input(
-        &self,
-        parameters: &Value,
-    ) -> Result<Value> {
+    pub(in super::super) async fn desktop_input(&self, parameters: &Value) -> Result<Value> {
         let display = Display::from_parameters(parameters).map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
         // Serialize owner input actions on this display so chunked `type_text`

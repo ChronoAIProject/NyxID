@@ -1,3 +1,6 @@
+mod desktop_relay;
+#[cfg(test)]
+mod desktop_relay_tests;
 use crate::crypto::secret_json::SecretJson;
 use crate::models::default_request_header::SecretHeaders;
 use nyxid_service_adapters::SecretText;
@@ -419,7 +422,7 @@ pub(crate) enum NodeOutboundMessage {
 /// Handle for sending messages to a connected node.
 struct NodeConnection {
     destination_binding_v1: bool,
-    desktop_streams: DashMap<String, tokio::sync::broadcast::Sender<Arc<Vec<u8>>>>,
+    desktop_streams: crate::services::machine_desktop_relay::DesktopRelays,
     /// UUID for this exact WebSocket. It fences a reconnect handled by the
     /// same process from teardown performed by the older reader task.
     connection_id: String,
@@ -1818,7 +1821,7 @@ impl NodeWsManager {
             node_id.to_string(),
             NodeConnection {
                 destination_binding_v1,
-                desktop_streams: DashMap::new(),
+                desktop_streams: Default::default(),
                 connection_id,
                 tx,
                 close_tx,
@@ -4057,12 +4060,12 @@ impl NodeWsManager {
             .map_err(|_| AppError::NodeOffline("Machine disconnected".into()))
     }
 
-    pub fn desktop_stream(
+    pub(crate) fn desktop_stream(
         &self,
         node: &str,
         session: &str,
         fence: Option<&str>,
-    ) -> AppResult<mpsc::Receiver<Arc<Vec<u8>>>> {
+    ) -> AppResult<crate::services::machine_desktop_relay::DesktopReceiver> {
         let conn = self.connection_for(node, fence)?;
         if !conn
             .machine_profile
@@ -4073,42 +4076,7 @@ impl NodeWsManager {
         {
             return Err(AppError::MachineCapabilityDisabled);
         }
-        let mut incoming = conn
-            .desktop_streams
-            .entry(session.to_owned())
-            .or_insert_with(|| tokio::sync::broadcast::channel(2).0)
-            .subscribe();
-        let (tx, rx) = mpsc::channel(2);
-        crate::services::shutdown::process().spawn(async move {
-            loop {
-                tokio::select! {
-                    _=tx.closed()=>break,
-                    event=incoming.recv()=>match event {
-                        Ok(bytes)=> { let _=tx.try_send(bytes); },
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{},
-                        Err(_)=>break,
-                    }
-                }
-            }
-        });
-        Ok(rx)
-    }
-
-    pub fn deliver_desktop_frame(
-        &self,
-        node: &str,
-        frame: &nyxid_machine::binary::Frame<'_>,
-        bytes: &[u8],
-    ) {
-        let Some(conn) = self.connections.get(node) else {
-            return;
-        };
-        let key = frame.id.to_string();
-        if let Some(sender) = conn.desktop_streams.get(&key) {
-            let _ = sender.send(Arc::new(bytes.to_vec()));
-        }
-        conn.desktop_streams
-            .remove_if(&key, |_, sender| sender.receiver_count() == 0);
+        conn.desktop_streams.subscribe_session(session)
     }
 
     pub fn send_machine_frame(

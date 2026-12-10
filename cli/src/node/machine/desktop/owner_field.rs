@@ -28,7 +28,7 @@ pub(super) enum DeliveryOutcome {
 }
 
 #[derive(Default)]
-pub(in crate::node::machine) struct OwnerField {
+pub(in super::super) struct OwnerField {
     text: Zeroizing<String>,
     reservation: Option<RedactionReservation>,
     delivery: NativeDelivery,
@@ -164,7 +164,7 @@ impl OwnerField {
     }
 
     #[cfg(test)]
-    pub(in crate::node::machine) fn append(
+    pub(in super::super) fn append(
         &mut self,
         registry: &mut Redactor,
         value: &str,

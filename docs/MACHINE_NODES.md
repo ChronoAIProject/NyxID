@@ -858,6 +858,20 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - If the node cannot enqueue desktop activity or a refusal, it interrupts
+    its shared WebSocket and reconnects. Viewers see the transport
+    interruption through the existing recovery flow.
+  - Each viewer's relay keeps the newest pending screen image, including its
+    original sequence and rectangle base. The viewer requests a full image
+    when a rectangle's base differs from the last drawn image. Desktop
+    activity and refusals use a separate 32-event FIFO per viewer at each
+    backend hop. The relay delivers desktop notices in order or interrupts
+    the affected viewing connection.
+    If that FIFO fills, the backend ends the affected viewing connection with
+    `desktop_relay_overflow` and WebSocket close 1008 when the socket can still
+    be written. The same policy applies to local and cross-replica viewing
+    when both backend replicas support it. The backend bounds browser and
+    internal desktop writes to three seconds.
   - The web viewer composites JPEG updates in sequence on an offscreen canvas.
     At most once per browser animation frame, it copies the latest composite
     to the visible canvas and draws the current agent cursor. It resizes the
@@ -908,6 +922,12 @@ logging to a website and then hand back the control to nyxbot".
     offers manual retry. An explicit authority or policy refusal ends automatic
     recovery and shows the available reason. Closing the viewer or changing its
     desktop target cancels pending recovery.
+  - The overflow policy close ends automatic recovery and asks the owner to
+    review the remote state before manually reconnecting. If the socket cannot
+    carry the close, the viewer follows its transport interruption flow.
+    Viewing reconnects run normal admission and request a full image. They do
+    not replay input, reconstruct missed receipts, restore control, or clear
+    node-side privacy protection.
   - The standalone Web route binds its viewer to the signed-in assistant
     identity. An account switch clears the old canvas and input state, closes
     the old connection, and cancels its timers even when the URL stays the

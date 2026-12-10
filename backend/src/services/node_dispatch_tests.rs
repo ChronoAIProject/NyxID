@@ -1236,10 +1236,9 @@ async fn machine_desktop_cross_replica_binary_relay_is_session_scoped() {
         .owner_manager
         .record_capabilities(&fixture.node_id, &capabilities);
     let session = uuid::Uuid::new_v4();
-    let viewer = uuid::Uuid::new_v4().to_string();
     let mut stream = fixture
         .caller_dispatch
-        .open_machine_desktop(&fixture.node_id, &session.to_string(), &viewer)
+        .open_machine_desktop(&fixture.node_id, &session.to_string())
         .await
         .unwrap();
     let image = vec![93; 128 * 1024];
@@ -1278,9 +1277,8 @@ async fn machine_desktop_cross_replica_binary_relay_is_session_scoped() {
     }
     .encode()
     .unwrap();
-    fixture
-        .caller_dispatch
-        .machine_desktop_input(&fixture.node_id, &viewer, input.clone())
+    stream
+        .send_input(&fixture.caller_dispatch, input.clone())
         .unwrap();
     let NodeOutboundMessage::Binary(received) =
         tokio::time::timeout(Duration::from_secs(3), fixture.outbound.recv())

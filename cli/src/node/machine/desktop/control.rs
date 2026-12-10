@@ -2,10 +2,7 @@ use super::super::MachineError;
 use super::*;
 
 impl Runtime {
-    pub(in crate::node::machine) async fn desktop_control(
-        &self,
-        parameters: &Value,
-    ) -> Result<Value> {
+    pub(in super::super) async fn desktop_control(&self, parameters: &Value) -> Result<Value> {
         let display = nyxid_machine::desktop::Display::from_parameters(parameters)
             .map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
@@ -88,10 +85,7 @@ impl Runtime {
         Ok(json!({"controller":if owner{"owner"}else{"agent"}}))
     }
 
-    pub(in crate::node::machine) async fn desktop_close(
-        &self,
-        parameters: &Value,
-    ) -> Result<Value> {
+    pub(in super::super) async fn desktop_close(&self, parameters: &Value) -> Result<Value> {
         let display = nyxid_machine::desktop::Display::from_parameters(parameters)
             .map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
@@ -109,11 +103,11 @@ impl Runtime {
         Ok(json!({"closed":true}))
     }
 
-    pub(in crate::node::machine) async fn release_owner_control(&self) -> Result<()> {
+    pub(in super::super) async fn release_owner_control(&self) -> Result<()> {
         self.finish_owner_fields(true).await
     }
 
-    pub(in crate::node::machine) async fn suspend_owner_fields(&self) {
+    pub(in super::super) async fn suspend_owner_fields(&self) {
         if self.finish_owner_fields(false).await.is_err() {
             tracing::error!("desktop disconnect retained owner exclusion after redaction failure");
         }

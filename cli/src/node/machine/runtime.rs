@@ -974,9 +974,10 @@ impl Runtime {
 
     pub async fn connect(
         self: &Arc<Self>,
-        sender: tokio::sync::mpsc::Sender<crate::node::ws_client::NodeWsMessage>,
+        sender: impl Into<crate::node::ws_client::DesktopDelivery>,
         signing_secret: &[u8],
     ) -> Result<()> {
+        let sender = sender.into();
         self.refresh_custody().await;
         self.custody.monitor(self.custody_identities());
         self.ensure_authority_watch();
@@ -991,7 +992,7 @@ impl Runtime {
                 )
             })
             .await?;
-        gateway.connect(sender.clone()).await;
+        gateway.connect((*sender).clone()).await;
         *self.desktop.sender.lock().await = Some(sender.clone());
         *self.dev_desktop.sender.lock().await = Some(sender.clone());
         #[cfg(target_os = "linux")]

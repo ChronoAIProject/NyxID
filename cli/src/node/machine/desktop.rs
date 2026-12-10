@@ -8,10 +8,9 @@ use nyxid_machine::{
     desktop::*,
 };
 use serde_json::{Value, json};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
+use std::{sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -71,7 +70,7 @@ pub(super) fn custody_test_session() -> Session {
 #[derive(Default)]
 pub struct Desktop {
     pub session: Mutex<Option<Session>>,
-    pub sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::node::ws_client::NodeWsMessage>>>,
+    pub sender: Mutex<Option<crate::node::ws_client::DesktopDelivery>>,
     pub capture: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
     pub input_serial: Mutex<()>,
     pub input_queue: std::sync::OnceLock<(
@@ -115,7 +114,7 @@ impl Runtime {
         if let Ok(frame) = frame
             && let Some(sender) = desktop.sender.lock().await.as_ref()
         {
-            let _ = sender.try_send(crate::node::ws_client::NodeWsMessage::Binary(frame));
+            sender.try_activity(frame);
         }
     }
 

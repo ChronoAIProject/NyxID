@@ -1,3 +1,6 @@
+mod desktop;
+mod duplex_handshake;
+
 use crate::crypto::secret_json::to_secret_string;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,8 +33,6 @@ use crate::services::node_ws_manager::{
     sign_web_terminal_request, sign_ws_proxy_request,
 };
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const INTERNAL_PROXY_KIND: &str = "x-nyxid-proxy-kind";
 const INTERNAL_PROXY_STATUS: &str = "x-nyxid-proxy-status";
@@ -1092,75 +1093,13 @@ impl NodeDispatch {
         ),
         NodeProxyFailure,
     > {
-        let machine_desktop = matches!(&operation, DuplexOpen::MachineDesktop { .. });
-        let path = internal_path(node_id, "duplex");
-        let body = to_secret_string(&DuplexEnvelope { fence, operation }).map_err(|error| {
-            AppError::Internal(format!("Failed to encode node duplex request: {error}"))
-        })?;
-        let body = Bytes::from_owner(body);
-        let mut url = join_internal_url(&base_url, &path)?;
-        url.set_scheme(if base_url.scheme() == "https" {
-            "wss"
-        } else {
-            "ws"
-        })
-        .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        request
-            .headers_mut()
-            .extend(self.auth.signed_headers("GET", &path, &body));
-        let websocket_config = WebSocketConfig::default()
-            .max_message_size(Some(self.internal_message_limit))
-            .max_frame_size(Some(self.internal_message_limit));
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(websocket_config), false)
-                .await
-                .map_err(|_| {
-                    NodeProxyFailure::before_dispatch(AppError::NodeOffline(
-                        "Node owner replica is unavailable".into(),
-                    ))
-                })?;
-        socket
-            .send(TungsteniteMessage::Text(
-                body.try_into().expect("serialized JSON is UTF-8"),
-            ))
-            .await
-            .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        let first = tokio::time::timeout(self.duplex_handshake_timeout, socket.next())
-            .await
-            .ok()
-            .flatten()
-            .and_then(Result::ok)
-            .and_then(tungstenite_json)
-            .ok_or_else(|| {
-                AppError::NodeOffline("Node owner replica rejected session".to_string())
-            })?;
-        let selected_protocol = match first {
-            DuplexServerFrame::Opened { selected_protocol } => selected_protocol,
-            DuplexServerFrame::Failed { failure } if !failure.dispatched => {
-                return Err(NodeProxyFailure::before_dispatch(decode_wire_failure(
-                    failure,
-                )));
-            }
-            DuplexServerFrame::Failed { failure } => {
-                return Err(NodeProxyFailure::after_dispatch(decode_wire_failure(
-                    failure,
-                )));
-            }
-            _ => {
-                return Err(AppError::NodeOffline(
-                    "Invalid response from node owner replica".to_string(),
-                )
-                .into());
-            }
-        };
-        let (outgoing_tx, mut outgoing_rx) =
-            mpsc::channel::<DuplexClientFrame>(if machine_desktop { 8 } else { 256 });
-        let (incoming_tx, incoming_rx) =
-            mpsc::channel::<DuplexServerFrame>(if machine_desktop { 2 } else { 512 });
+        let connection = self
+            .connect_duplex_owner(base_url, node_id, operation, fence)
+            .await?;
+        let selected_protocol = connection.selected_protocol;
+        let socket = connection.socket;
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<DuplexClientFrame>(256);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<DuplexServerFrame>(512);
         let (mut sink, mut stream) = socket.split();
         crate::services::shutdown::process().spawn(async move {
             loop {
@@ -1168,10 +1107,6 @@ impl NodeDispatch {
                     _ = incoming_tx.closed() => break,
                     frame = outgoing_rx.recv() => match frame {
                         Some(frame) => {
-                            if machine_desktop && let DuplexClientFrame::Data { data } = frame {
-                                if sink.send(TungsteniteMessage::Binary(data.into())).await.is_err() { break; }
-                                continue;
-                            }
                             let Ok(json) = serde_json::to_string(&frame) else { break; };
                             if sink.send(TungsteniteMessage::Text(json.into())).await.is_err() { break; }
                         }
@@ -1179,10 +1114,6 @@ impl NodeDispatch {
                     },
                     frame = stream.next() => match frame {
                         Some(Ok(message)) => {
-                            if machine_desktop && let TungsteniteMessage::Binary(data) = message {
-                                let _ = incoming_tx.try_send(DuplexServerFrame::Data { data:data.to_vec() });
-                                continue;
-                            }
                             let Some(frame) = tungstenite_json(message) else { break; };
                             if incoming_tx.send(frame).await.is_err() { break; }
                         }
@@ -1840,43 +1771,14 @@ async fn serve_internal_duplex(
     let expected_connection_id = envelope.fence.connection_id;
     match envelope.operation {
         DuplexOpen::MachineDesktop { session_id } => {
-            if uuid::Uuid::parse_str(&session_id).is_err() {
-                return;
-            }
-            let Ok(mut receiver) = dispatch.manager.desktop_stream(
-                &node_id,
-                &session_id,
-                Some(&expected_connection_id),
-            ) else {
-                return;
-            };
-            if !send_axum_json(
-                &mut socket,
-                &DuplexServerFrame::Opened {
-                    selected_protocol: None,
-                },
+            desktop::serve(
+                dispatch,
+                node_id,
+                session_id,
+                expected_connection_id,
+                socket,
             )
-            .await
-            {
-                return;
-            }
-            loop {
-                tokio::select! {
-                    frame=receiver.recv()=>match frame {
-                        Some(bytes)=>if socket.send(AxumWsMessage::Binary(bytes.as_ref().clone().into())).await.is_err() {break;},
-                        None=>break,
-                    },
-                    frame=socket.next()=>match frame {
-                        Some(Ok(AxumWsMessage::Binary(bytes)))=>{
-                            let Ok(frame)=nyxid_machine::binary::Frame::decode(&bytes) else {break;};
-                            if frame.kind != nyxid_machine::binary::Kind::Input || frame.id.to_string()!=session_id {break;}
-                            if dispatch.manager.send_machine_frame(&node_id,bytes.to_vec(),Some(&expected_connection_id)).is_err(){break;}
-                        },
-                        Some(Ok(AxumWsMessage::Ping(_)))=>{},
-                        _=>break,
-                    }
-                }
-            }
+            .await;
         }
         DuplexOpen::SshTunnel { request, signature } => {
             let session_id = request.session_id.clone();
@@ -2845,69 +2747,10 @@ pub fn route_for_owner(
     }
 }
 
-impl NodeDispatch {
-    /// Uses the same signed, fenced owner-replica handshake as browser SSH.
-    pub async fn open_machine_desktop(
-        &self,
-        node: &str,
-        session: &str,
-        viewer: &str,
-    ) -> AppResult<mpsc::Receiver<Arc<Vec<u8>>>> {
-        match self.owner_target(node).await? {
-            OwnerTarget::Local { fence } => {
-                self.manager
-                    .desktop_stream(node, session, Some(&fence.connection_id))
-            }
-            OwnerTarget::Remote { fence, base_url } => {
-                let (sender, mut incoming, _) = self
-                    .open_remote_duplex(
-                        base_url,
-                        node,
-                        DuplexOpen::MachineDesktop {
-                            session_id: session.into(),
-                        },
-                        fence,
-                    )
-                    .await
-                    .map_err(|failure| failure.error)?;
-                let key = duplex_key("desktop", node, viewer);
-                self.remote_duplex.insert(key.clone(), sender.clone());
-                let sessions = self.remote_duplex.clone();
-                let (tx, rx) = mpsc::channel(2);
-                crate::services::shutdown::process().spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _=tx.closed()=>break,
-                            frame=incoming.recv()=>match frame {
-                                Some(DuplexServerFrame::Data{data})=>{let _=tx.try_send(Arc::new(data));},
-                                _=>break,
-                            }
-                        }
-                    }
-                    sessions.remove(&key);
-                    let _ = sender.try_send(DuplexClientFrame::Close {
-                        code: None,
-                        reason: None,
-                    });
-                });
-                Ok(rx)
-            }
-        }
-    }
-
-    pub fn machine_desktop_input(&self, node: &str, viewer: &str, data: Vec<u8>) -> AppResult<()> {
-        if let Some(sender) = self.remote_duplex.get(&duplex_key("desktop", node, viewer)) {
-            sender
-                .try_send(DuplexClientFrame::Data { data })
-                .map_err(|_| AppError::NodeOffline("Desktop relay unavailable".into()))
-        } else {
-            self.manager.send_machine_frame(node, data, None)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    mod desktop_relay;
+
     use super::*;
     use crate::models::node::NodeConnectionOwner;
     use chrono::{Duration, Utc};

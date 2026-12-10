@@ -104,11 +104,7 @@ impl Runtime {
         if let Some(frame) = frame
             && let Some(sender) = desktop.sender.lock().await.clone()
         {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                sender.send(crate::node::ws_client::NodeWsMessage::Binary(frame)),
-            )
-            .await;
+            sender.send_refusal(frame).await;
         }
     }
 
@@ -160,7 +156,7 @@ impl Runtime {
         }
     }
 
-    pub(in crate::node::machine) async fn input_frame(self: &Arc<Self>, frame: Frame<'_>) {
+    pub(in super::super) async fn input_frame(self: &Arc<Self>, frame: Frame<'_>) {
         if frame.kind != Kind::Input {
             return;
         }

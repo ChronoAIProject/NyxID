@@ -34,7 +34,12 @@ pub mod tls;
 #[path = "commands/update_attestation/trusted_directory.rs"]
 mod trusted_directory;
 
+#[path = "node/ws_client/desktop_delivery.rs"]
+mod desktop_delivery;
+
 pub mod ws_client {
+    pub use super::desktop_delivery::DesktopDelivery;
+
     pub enum NodeWsMessage {
         Text(String),
         Binary(Vec<u8>),
