@@ -283,6 +283,29 @@ export const topUpAmountSchema = z
   .min(MIN_TOP_UP_CREDITS)
   .max(MAX_TOP_UP_CREDITS);
 
+function isWholeCreditText(text: string): boolean {
+  const match = /^-?(\d+(?:\.\d+)?|\.\d+)(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return false;
+  const [, mantissa = "", exponentText = "0"] = match;
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent)) return false;
+
+  const [whole = "", fraction = ""] = mantissa.split(".");
+  const digits = whole + fraction;
+  let lastNonzero = digits.length - 1;
+  while (lastNonzero >= 0 && digits[lastNonzero] === "0") lastNonzero--;
+  const trailingZeroes = digits.length - 1 - lastNonzero;
+
+  // The exponent and trailing zeroes must account for every fractional place.
+  return lastNonzero < 0 || exponent >= fraction.length - trailingZeroes;
+}
+
+export const topUpAmountInputSchema = z
+  .string()
+  .refine(isWholeCreditText)
+  .transform(Number)
+  .pipe(topUpAmountSchema);
+
 export const topUpBillingRequestSchema = z.object({
   // The transport also supports retries of purchases below today's minimum.
   // New-purchase UI validation uses topUpAmountSchema; the server owns replay.
