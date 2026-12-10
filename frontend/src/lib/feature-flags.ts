@@ -54,6 +54,7 @@ export const FEATURE_FLAG = {
   // Default off: personalised blob avatars, moods and the avatar editor.
   ASSISTANT_AVATARS: "assistant:avatars",
   MACHINE_CAPABILITIES: "assistant:machine-capabilities",
+  SAVED_LOGIN_CREATIONS: "assistant:saved-login-creations",
   ORG_INSTRUCTION: "assistant:org-instruction-v1",
   EXECUTION_PERMISSIONS: "permissions:execution-v1",
   HOSTED_CONNECT_INTENT: "assistant:hosted-connect-intent-v1",

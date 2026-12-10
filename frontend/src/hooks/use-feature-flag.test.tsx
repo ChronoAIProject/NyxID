@@ -130,6 +130,7 @@ describe("feature flag catalog", () => {
       ASSISTANT_CMA_SANDBOXES: "assistant:cma-sandboxes",
       ASSISTANT_OWNER_INVOCATIONS: "assistant:owner-invocations",
       MACHINE_CAPABILITIES: "assistant:machine-capabilities",
+      SAVED_LOGIN_CREATIONS: "assistant:saved-login-creations",
       MACHINE_CONTEXTS: "assistant:machine-contexts",
       ORG_INSTRUCTION: "assistant:org-instruction-v1",
       ORG_SPECIALIST_CHANNELS: "nyxbot:org-specialist-channels",

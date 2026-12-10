@@ -2,6 +2,9 @@ import { ErrorBanner } from "@/components/shared/error-banner";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
+import { useAuthStore } from "@/stores/auth-store";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { Check, ChevronRight, KeyRound, Plus, ShieldCheck, X } from "lucide-react";
 import { OrgScopeSelect } from "@/components/shared/org-scope-select";
@@ -88,8 +91,15 @@ function Field({ label, children }: { readonly label: string; readonly children:
 }
 
 export function SavedLoginsPage() {
+  const actor = useAuthStore((state) => state.user?.id);
+  return <SavedLoginsScope key={actor ?? "signed-out"} />;
+}
+
+function SavedLoginsScope() {
   useUiTranslation();
+  const canCreate = useFeature(FEATURE_FLAG.SAVED_LOGIN_CREATIONS);
   const [owner, setOwner] = useState<string | null>(null);
+  const currentOwner = useRef(owner);
   const logins = useSavedLogins(owner);
   const remove = useDeleteSavedLogin();
   const [editing, setEditing] = useState<SavedLogin | "new">();
@@ -139,14 +149,28 @@ export function SavedLoginsPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="w-48">
-            <OrgScopeSelect value={owner} onChange={setOwner} />
+            <OrgScopeSelect
+              value={owner}
+              onChange={(next) => {
+                if (next === currentOwner.current) return;
+                currentOwner.current = next;
+                setEditing(undefined);
+                setDeleting(undefined);
+                setOpenId(undefined);
+                setLastId(undefined);
+                setOwner(next);
+              }}
+            />
           </div>
           {!empty ? (
-            <AssistantButton onClick={() => setEditing("new")}>
+            <AssistantButton disabled={!canCreate} onClick={() => setEditing("new")}>
               <Plus aria-hidden />{translateUi("Add a login")}</AssistantButton>
           ) : null}
         </div>
       </div>
+      {!canCreate ? (
+        <p className="mb-4 type-body text-muted-foreground">{translateUi("Adding saved logins is currently unavailable.")}</p>
+      ) : null}
       {logins.isLoading ? (
         <p role="status" className="type-body text-muted-foreground">{translateUi("Loading saved logins…")}</p>
       ) : null}
@@ -160,7 +184,7 @@ export function SavedLoginsPage() {
           </span>
           <p className="type-card-title text-foreground">{translateUi("No saved logins in this account.")}</p>
           <p className="max-w-[380px] type-body text-muted-foreground">{translateUi("Save a website sign-in once, like your shop's admin page, and your agents can sign in for you.")}</p>
-          <AssistantButton className="mt-2" onClick={() => setEditing("new")}>
+          <AssistantButton className="mt-2" disabled={!canCreate} onClick={() => setEditing("new")}>
             <Plus aria-hidden />{translateUi("Add a login")}</AssistantButton>
         </div>
       ) : null}
@@ -296,6 +320,8 @@ export function SavedLoginsPage() {
           key={editing === "new" ? "new" : editing.id}
           login={editing === "new" ? undefined : editing}
           owner={owner}
+          canCreate={canCreate}
+          ownerIsCurrent={() => currentOwner.current === owner}
           onClose={() => setEditing(undefined)}
           returnFocus={editing === "new" ? undefined : () => focusRow(editing.id)}
         />

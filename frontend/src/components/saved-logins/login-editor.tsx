@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { Button } from "@/components/ui/button";
@@ -14,18 +14,26 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Form, FormField, FormItem, FormControl, FormLabel, FormMessage, useAppForm } from "@/components/ui/form";
-import { saveLogin } from "@/hooks/use-saved-logins";
+import { createSavedLogin, replaceSavedLogin } from "@/hooks/use-saved-logins";
+import { ApiError } from "@/lib/api-client";
+import { getAuthRevision } from "@/lib/auth-revision";
+import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { useAuthStore } from "@/stores/auth-store";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { savedLoginSchema, type SavedLogin, type SavedLoginInput } from "@/schemas/saved-logins";
 
 export function LoginEditor({
   login,
   owner,
+  canCreate,
+  ownerIsCurrent,
   onClose,
   returnFocus,
 }: {
   readonly login?: SavedLogin;
   readonly owner: string | null;
+  readonly canCreate: boolean;
+  readonly ownerIsCurrent: () => boolean;
   readonly onClose: () => void;
   /** Where focus goes when the dialog closes; Radix's default otherwise. */
   readonly returnFocus?: () => void;
@@ -34,6 +42,17 @@ export function LoginEditor({
   const query = useQueryClient();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const [expired, setExpired] = useState(false);
+  const [started, setStarted] = useState(false);
+  const requestId = useRef<string>(undefined);
+  const pending = useRef(false);
+  const active = useRef(false);
+  const createBlocked = !login && !canCreate && !started;
+  const [actor] = useState(() => useAuthStore.getState().user?.id);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
   const form = useAppForm<SavedLoginInput>({
     resolver: zodResolver(savedLoginSchema),
     defaultValues: {
@@ -45,31 +64,80 @@ export function LoginEditor({
       confirm_each_sign_in: login?.confirm_each_sign_in ?? false,
     },
   });
+  function current() {
+    return active.current && ownerIsCurrent() &&
+      actor === useAuthStore.getState().user?.id;
+  }
+  function refreshList() {
+    return query.invalidateQueries({ queryKey: ["saved-logins", owner], exact: true });
+  }
+  function dismiss() {
+    if (!current() || pending.current) return;
+    active.current = false;
+    form.reset();
+    onClose();
+    if (requestId.current) void refreshList();
+  }
   async function submit(values: SavedLoginInput) {
+    if (!current() || pending.current || expired) return;
+    if (!login && !requestId.current &&
+      !userHasFeature(useAuthStore.getState().user, FEATURE_FLAG.SAVED_LOGIN_CREATIONS)) return;
+    // A profile refresh can change the rollout flag. Retain the form's key
+    // while fencing each response against the auth revision at dispatch.
+    const revision = getAuthRevision();
+    function guard() {
+      if (!current() || revision !== getAuthRevision()) {
+        throw new Error("Saved login request authority changed");
+      }
+    }
+    pending.current = true;
     setSaving(true);
     setError(undefined);
     try {
-      await saveLogin(values, login?.id, owner);
+      if (login) {
+        await replaceSavedLogin(values, login.id, guard);
+      } else {
+        requestId.current ??= `v1.${Date.now()}.${crypto.randomUUID()}`;
+        setStarted(true);
+        await createSavedLogin(values, owner, requestId.current, guard);
+      }
+      guard();
+      active.current = false;
       form.reset();
-      await query.invalidateQueries({ queryKey: ["saved-logins"] });
       onClose();
+      void refreshList();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save login");
+      if (!current()) return;
+      if (revision !== getAuthRevision()) {
+        setError(login
+          ? translateUi("Could not save login")
+          : translateUi("The save result could not be confirmed. Retry Save login in this form to recover it."));
+        return;
+      }
+      const code = cause instanceof ApiError ? cause.errorResponse.error : undefined;
+      if (!login && code === "saved_login_create_conflict") {
+        setError(translateUi("This attempt already saved a login with different details. Close the form and refresh the list to review it."));
+      } else if (!login && code === "saved_login_create_unavailable") {
+        setExpired(true);
+        setError(translateUi("This save attempt has expired or its login was removed. Close the form and refresh the list before trying again."));
+      } else if (!login && (!(cause instanceof ApiError) || cause.status >= 500 || [404, 405].includes(cause.status) || cause.status < 300)) {
+        setError(translateUi("The save result could not be confirmed. Retry Save login in this form to recover it."));
+      } else {
+        setError(cause instanceof Error ? cause.message : translateUi("Could not save login"));
+      }
     } finally {
       values.username = "";
       values.password = "";
       values.totp_secret = "";
-      setSaving(false);
+      pending.current = false;
+      if (current()) setSaving(false);
     }
   }
   return (
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !saving) {
-          form.reset();
-          onClose();
-        }
+        if (!open) dismiss();
       }}
     >
       <DialogContent
@@ -186,9 +254,14 @@ export function LoginEditor({
                 </FormItem>
               )}
             />
+            {createBlocked ? (
+              <p role="status" className="text-14 text-muted-foreground">
+                {translateUi("Adding saved logins is currently unavailable.")}
+              </p>
+            ) : null}
             {error ? (
               <p role="alert" className="text-14 text-destructive">
-                {translateUi(error)}
+                {error}
               </p>
             ) : null}
             <DialogFooter>
@@ -196,17 +269,14 @@ export function LoginEditor({
                 type="button"
                 variant="ghost"
                 disabled={saving}
-                onClick={() => {
-                  form.reset();
-                  onClose();
-                }}
+                onClick={dismiss}
               >{translateUi("Cancel")}</Button>
               <Button
                 type="submit"
                 variant="primary"
                 isLoading={saving}
                 disabled={
-                  !form.formState.isDirty ||
+                  createBlocked || expired || !form.formState.isDirty ||
                   !form.watch("username") ||
                   !form.watch("label")
                 }
