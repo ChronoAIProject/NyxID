@@ -47,6 +47,8 @@
   "{{count}} actions_other": "{{count}} actions",
   "{{count}} agent_one": "{{count}} agent",
   "{{count}} agent_other": "{{count}} agents",
+  "{{count}} allowances_one": "{{count}} allowance",
+  "{{count}} allowances_other": "{{count}} allowances",
   "{{count}} billing layer_one": "{{count}} billing layer",
   "{{count}} billing layer_other": "{{count}} billing layers",
   "{{count}} bindings_one": "{{count}} binding",

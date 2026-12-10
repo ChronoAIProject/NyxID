@@ -404,3 +404,43 @@ it.each([
     await act(() => appI18n.changeLanguage("en"));
   }
 });
+
+it.each([
+  ["en", "daily", "one time", "Filter metrics", "2 allowances · 1 used up", "1 allowance"],
+  ["zh-CN", "每日", "一次性", "筛选指标", "2 项免费配额 · 1 项已用完", "1 项免费配额"],
+  ["zh-TW", "每日", "一次性", "篩選指標", "2 項免費配額 · 1 項已用完", "1 項免費配額"],
+])("shows allowance recurrence, counts and exhaustion in %s", async (language, daily, once, filter, exhausted, single) => {
+  const dailyRows = billingExpandedAllowances().filter((row) => row.allowance.metric === "input_tokens");
+  const oneTime = billingAllowance();
+  oneTime.allowance.recurrence = "one_time";
+  try {
+    await appI18n.changeLanguage(language);
+    render(allowanceBenefits([...dailyRows, oneTime]));
+    await userEvent.click(screen.getByText("Example LLM"));
+    expect.soft(within(screen.getByRole("region")).queryByText(daily)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: filter }));
+    const picker = within(screen.getByRole("dialog"));
+    expect.soft(picker.queryByText(`${daily} · ${exhausted}`)).toBeVisible();
+    expect(picker.getByRole("checkbox", { name: new RegExp(` · ${once} · `) }))
+      .toHaveTextContent(`${once} · ${single}`);
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
+});
+
+it.each([
+  ["en", "weekly", "About free usage", "Your allowances reset weekly."],
+  ["zh-CN", "monthly", "关于 免费用量", "你的免费配额每月重置。"],
+  ["zh-TW", "weekly", "關於 免費用量", "你的免費配額每週重設。"],
+] as const)("shows the reset schedule in the %s allowance tooltip", async (language, recurrence, about, reset) => {
+  const row = billingAllowance();
+  row.allowance.recurrence = recurrence;
+  try {
+    await appI18n.changeLanguage(language);
+    render(allowanceBenefits([row]));
+    await userEvent.click(screen.getByRole("button", { name: about }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(reset);
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
+});

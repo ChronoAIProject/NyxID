@@ -1,4 +1,5 @@
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { allowanceRecurrenceLabel } from "@/lib/billing-units";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { useState, type ReactNode } from "react";
 import { Info } from "lucide-react";
@@ -71,7 +72,7 @@ function allowanceCadence(balances: readonly UserAllowanceBalance[]) {
   if (cadences.length === 1 && cadences[0] === "one_time")
     return translateUi("Your allowances are one-time allocations and do not reset.");
   if (cadences.length === 1)
-    return translateUi("Your allowances reset {{recurrence}}. Unused units do not roll over. Open Details for each reset time.", { recurrence: translateUi(cadences[0]!) });
+    return translateUi("Your allowances reset {{recurrence}}. Unused units do not roll over. Open Details for each reset time.", { recurrence: allowanceRecurrenceLabel(cadences[0]!) });
   return translateUi("These allowances have different reset schedules. Open Details for each allowance's recurrence and expiry.");
 }
 
