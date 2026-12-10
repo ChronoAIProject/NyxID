@@ -85,7 +85,7 @@ async fn handshake(
     for (key, value) in headers {
         req.headers_mut().append(
             axum::http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
-            value.parse().unwrap(),
+            axum::http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     match connect_async(req).await {

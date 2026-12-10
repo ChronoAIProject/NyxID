@@ -181,6 +181,9 @@ pub fn validate_redirect_uri_scheme(raw: &str) -> AppResult<Url> {
     if normalized != raw {
         return Err(AppError::InvalidRedirectUri);
     }
+    if axum::http::HeaderValue::from_str(raw).is_err() {
+        return Err(AppError::InvalidRedirectUri);
+    }
     let parsed = Url::parse(&normalized).map_err(|_| AppError::InvalidRedirectUri)?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if REJECTED_REDIRECT_SCHEMES.contains(&scheme.as_str()) {
@@ -934,6 +937,9 @@ mod tests {
             "\u{0000}https://app.example/callback",
             "https://app.example/callback\u{001f}",
             "https://app.exa\tmple/callback",
+            "https://app.example/callback/café",
+            "http://127.0.0.1:43123/café",
+            "https://app.example/callback/\x7f",
         ] {
             assert!(
                 validate_redirect_uri_scheme(value).is_err(),
@@ -951,6 +957,7 @@ mod tests {
             "http://127.0.0.1:43123/callback",
             "http://localhost/callback",
             "http://[::1]/callback",
+            "https://app.example/callback/caf%C3%A9",
         ] {
             assert!(
                 validate_redirect_uri_scheme(value).is_ok(),

@@ -325,7 +325,7 @@ impl AsyncLocationContext {
                     value, &resolved,
                 ))
         {
-            axum::http::HeaderValue::from_str(value).ok()
+            axum::http::HeaderValue::from_bytes(value.as_bytes()).ok()
         } else {
             None
         }
@@ -9213,10 +9213,13 @@ pub(crate) fn build_downstream_ws_request(
     // NyxID#514: when neither caller nor service supplies a UA, inject
     // `NyxID-Proxy/{version}` so UA-required APIs don't 403 silently.
     // The service `custom_user_agent` and any caller-supplied UA still win.
-    if let Some(ref ua) = target.service.custom_user_agent {
-        if let Ok(hv) = reqwest::header::HeaderValue::from_str(ua) {
-            headers.insert(reqwest::header::USER_AGENT, hv);
-        }
+    if let Some(hv) = target
+        .service
+        .custom_user_agent
+        .as_deref()
+        .and_then(|ua| reqwest::header::HeaderValue::from_str(ua).ok())
+    {
+        headers.insert(reqwest::header::USER_AGENT, hv);
     } else if !headers.contains_key(reqwest::header::USER_AGENT)
         && let Ok(hv) =
             reqwest::header::HeaderValue::from_str(proxy_service::DEFAULT_PROXY_USER_AGENT)
@@ -10907,6 +10910,26 @@ mod tests {
                 value,
                 false,
                 Some(&context)
+            )
+            .is_none()
+        );
+        let utf8_location = "https://download.example/files/收据.pdf?sig=abc".as_bytes();
+        let header = forwarded_response_header_value(
+            StatusCode::FOUND,
+            "location",
+            utf8_location,
+            false,
+            Some(&context),
+        )
+        .unwrap();
+        assert_eq!(header.as_bytes(), utf8_location);
+        assert!(
+            forwarded_response_header_value(
+                StatusCode::FOUND,
+                "location",
+                b"https://download.example/bad\x7f",
+                false,
+                Some(&context),
             )
             .is_none()
         );

@@ -1821,6 +1821,14 @@ mod tests {
         let response = follow(allowed.clone()).await.unwrap().into_response();
         assert_eq!(response.headers()[header::LOCATION], allowed);
         assert!(follow("https://foreign.example/".into()).await.is_err());
+        let non_ascii = format!(
+            "{}/services?q=café",
+            state.config.frontend_url.trim_end_matches('/')
+        );
+        assert!(matches!(
+            follow(non_ascii).await,
+            Err(AppError::ValidationError(_))
+        ));
         db.drop().await.unwrap();
     }
 
