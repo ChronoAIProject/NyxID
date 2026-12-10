@@ -37,10 +37,10 @@ For example, on a managed machine created with Browser only, you can grant a spe
 
 ### Give an agent access
 
-1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.
+1. On the Web pairing page, once **Machine connected** appears, select **Review machine access** to open that machine's **Access** tab. To return later, open **Machines → Details → Access** on the machine you want.
 2. Select NyxBot or a specialist. NyxBot has owner membership. For a specialist, switch on **Assign this machine** and save the assignment. When capability editing is enabled, a newly assigned specialist starts with its tools off. An organization specialist can be assigned only to its own organization’s machines. A personal agent can use an organization machine its owner administers.
-3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
-4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Open owner approval card** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.
+3. Review **Workspace** for that agent. **Approval needed** means the agent cannot use the machine until the owner approves an access option. On a supported host, select **Separate workspace and browser for this agent**. On Linux, separation requires Landlock ABI 6 or later and the other prerequisites shown in the capability report. For shared access, read the warning, turn on **I choose shared access and understand the risk of running commands**, and select **Request approval for shared access**. In shared mode, agents can share files and authenticated tabs. Enabled shell commands run as the machine's command user and may read node tokens, signing secrets, and stored credentials. Expand **Shared access risks** for the full explanation.
+4. After requesting either workspace mode, look for **Approval requested. Review the request to continue.** next to **Review machine access approval**. The link opens the exact approval card in its NyxBot conversation. You can also review the card inline in Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the card expires, return to the same machine and request a new one.
 5. Review the resulting **Allowed capabilities**. For a website visit, look for **Secure browser**. When capability editing is available, enable the tools the task needs and save the changes. The node's enabled tools set the upper bound. Workspace choice and owner approval are available even when capability editing is off.
 
 ### Use the machine from chat
@@ -61,7 +61,7 @@ In the selected agent's owner chat, give the machine name and a page-specific re
 | --- | --- |
 | A hosted machine is **Reconciling** | Open its current operation in Details to see which provisioning step is pending and how many of the 10 provisioning checks have run. Use **Retry provisioning check** to request another check or **Cancel provisioning** to stop creation. Provider quota, capacity, retry-limit and timeout reasons remain visible while the safety pause is confirmed; resume is available after the pause. |
 | A self-hosted machine is **Disconnected** | Check the node daemon on the host where you ran setup. Use `nyxid node machine status` to inspect its local state. |
-| The node is online and the agent reports **Needs owner selection** | Open that agent's workspace choice in Machines. Review host support, request the intended mode and decide the approval card. |
+| The node is online and **Workspace** shows **Approval needed** | Open **Machines → Details → Access**, select the agent, and request the intended workspace mode. Use **Review machine access approval** to find the card. |
 | The workspace is approved and the browser tool is unavailable | Check that the machine has Browser enabled and the selected agent has Secure browser access. |
 
 The **Saved logins** tab in Machines manages website credentials. Agent Details may also expose a particular agent's machine membership, capabilities and login grants. Provisioning, owner settings and lifecycle operations belong in Machines.
@@ -140,15 +140,16 @@ blocked until those entries are removed. Organization agents with stale personal
 login selections have an explicit removal action. Unknown selected IDs remain
 removable. The developer browser receives no saved logins. Change review resolves known login IDs to labels.
 
-Workspace requests parse the server's owner-card identifiers and provide **Open
-owner approval card**. The notice is scoped to the requested revision. The UI
-preserves the server's existing snapshot contract: a context request starts with
-an explicit empty machine-login selection when the prior selection was inherited;
-the UI states this before the request and points to the machine login editor after
-approval. Healthy separated access places the fully warned legacy switch behind
-an advanced disclosure; missing selection and unavailable support keep recovery
-visible. Mode changes still require the owner card, including in Full access; a
-closed request can be retried while selection is still required.
+Separate and shared workspace requests display **Review machine access approval**
+beside the submission status. The link opens the NyxBot conversation and
+approval card identified by the server's response. The notice is scoped to the
+requested revision. Mode changes require owner approval even in Full access.
+A closed request can be retried while selection is still required. A context
+request starts with an explicit empty machine-login selection when the prior
+selection was inherited. The UI states this before the request and points to
+the machine login editor after approval. Healthy separated access places the
+shared-access option behind **Switch to shared legacy access (advanced)**.
+Missing selection and unavailable support keep recovery visible.
 
 Capability saves parse and cache the server's returned machine options and reset
 the form to the accepted revision and values. A blocked draft names its machine
