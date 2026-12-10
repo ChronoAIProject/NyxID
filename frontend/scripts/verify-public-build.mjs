@@ -81,10 +81,30 @@ function verifyFontLoading(doc, label) {
     assert.ok(!googleFontImport.test(style.textContent),
       `${label}: external fonts must not be imported into application CSS`);
 }
+const templateWindow = new Window();
+templateWindow.document.write(await fs.readFile(path.join(root, "index.html"), "utf8"));
+const templateShell = templateWindow.document.querySelector("#root > #nyxid-boot-shell");
+const templateEntry = templateWindow.document.querySelector('script[type="module"][src="/src/main.tsx"]');
+assert.ok(templateShell && templateEntry && (
+  templateShell.compareDocumentPosition(templateEntry) & templateWindow.Node.DOCUMENT_POSITION_FOLLOWING
+), "Source HTML must declare the boot shell before the entry script");
 for (const entry of ["index.html", "app.html"]) {
   const doc = new Window().document;
   doc.write(await fs.readFile(path.join(dist, entry), "utf8"));
   verifyFontLoading(doc, entry);
+  assert.equal(doc.querySelectorAll("#root").length, 1, `${entry}: expected one application root`);
+  assert.equal(doc.querySelectorAll("#nyxid-boot-shell").length, 1, `${entry}: expected one boot shell`);
+  const shell = doc.querySelector("#root > section#nyxid-boot-shell");
+  assert.ok(shell && !shell.hidden && shell.style.display !== "none", `${entry}: boot shell must be visible`);
+  assert.equal(shell.querySelector("h1")?.textContent, "NyxID");
+  const status = shell.querySelector('[role="status"][aria-live="polite"]');
+  const retry = shell.querySelector('a#nyxid-boot-retry[href=""]');
+  assert.ok(status && retry && !status.contains(retry), `${entry}: expected a status and separate native Retry`);
+  assert.equal(doc.querySelectorAll("#nyxid-boot-retry").length, 1);
+  for (const language of ["en", "zh-CN", "zh-TW"]) {
+    assert.ok(status.querySelector(`[lang="${language}"]`)?.textContent.trim(), `${entry}: missing ${language} status`);
+    assert.ok(retry.querySelector(`[lang="${language}"]`)?.textContent.trim(), `${entry}: missing ${language} Retry`);
+  }
 }
 assert.equal(
   llms.includes("- [Service status]("),
@@ -116,7 +136,11 @@ for (const page of release.pages) {
     const doc = new Window().document;
     doc.write(html);
     verifyFontLoading(doc, page.path);
+    assert.equal(doc.querySelectorAll("#nyxid-boot-shell").length, 0, `${page.path}: private boot shell in public HTML`);
     if (page.file.startsWith("__public/")) {
+      assert.equal(doc.querySelectorAll("#root").length, 1);
+      assert.ok(doc.querySelector('#root[data-public-render="v1"][data-website-config] main'),
+        `${page.path}: expected configured public content in the hydration root`);
       const styles = [...doc.head.querySelectorAll('link[rel="stylesheet"][href^="/assets/"]')];
       assert.ok(styles.length > 0, `${page.path}: static body must have styles before JavaScript loads`);
       for (const style of styles)
