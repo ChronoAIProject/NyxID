@@ -24,9 +24,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  DESKTOP_INPUT_MAX_BYTES,
-  DESKTOP_OWNER_FIELD_MAX_BYTES,
-  DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
   OwnerFieldTracker,
   desktopFrame,
   desktopInput,
@@ -38,108 +35,11 @@ import {
   desktopActivity,
   planDesktopPaste,
   type DesktopActivity,
-  type DesktopInputErrorReason,
   type DesktopPointerStart,
 } from "@/lib/machine-desktop";
-import { getFormattingLocale } from "@/lib/formatting-locale";
-
-type InputNotice =
-  | {
-      readonly kind: "paste_too_large";
-      readonly bytes: number;
-      readonly limitBytes: number;
-    }
-  | {
-      readonly kind: "paste_field_remaining";
-      readonly bytes: number;
-      readonly remainingBytes: number;
-      readonly limitBytes: number;
-    }
-  | { readonly kind: "socket_busy" }
-  | {
-      readonly kind: "node_refused";
-      readonly inputTool: string;
-      readonly reason: DesktopInputErrorReason;
-      readonly limitBytes?: number;
-    };
-
-function formatInputNotice(notice: InputNotice): string {
-  const locale = getFormattingLocale();
-  const formatBytes = (value: number) => value.toLocaleString(locale);
-  switch (notice.kind) {
-    case "paste_too_large":
-      return translateUi(
-        "Paste is too large ({{bytes}} bytes; limit is {{limit}} bytes). Nothing was sent. Paste the text in smaller parts.",
-        {
-          bytes: formatBytes(notice.bytes),
-          limit: formatBytes(notice.limitBytes),
-        },
-      );
-    case "paste_field_remaining":
-      return translateUi(
-        "Paste is too large for the current field ({{bytes}} bytes; {{remaining}} of {{limit}} bytes left). Nothing was sent. Click the field or press a key, or paste in smaller parts.",
-        {
-          bytes: formatBytes(notice.bytes),
-          remaining: formatBytes(notice.remainingBytes),
-          limit: formatBytes(notice.limitBytes),
-        },
-      );
-    case "socket_busy":
-      return translateUi(
-        "The desktop connection is busy. Nothing was sent. Wait a moment and paste again.",
-      );
-    case "node_refused": {
-      if (notice.reason === "field_limit_exceeded") {
-        return translateUi(
-          "The machine refused text input because the current field reached its {{limit}}-byte limit. Check what was entered, then click the field or press a key before pasting the rest.",
-          {
-            limit: formatBytes(
-              notice.limitBytes ?? DESKTOP_OWNER_FIELD_MAX_BYTES,
-            ),
-          },
-        );
-      }
-      if (
-        notice.reason === "text_limit_exceeded" ||
-        notice.reason === "input_limit_exceeded"
-      ) {
-        const fallback =
-          notice.reason === "text_limit_exceeded"
-            ? DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES
-            : DESKTOP_INPUT_MAX_BYTES;
-        return translateUi(
-          "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.",
-          {
-            limit: formatBytes(notice.limitBytes ?? fallback),
-          },
-        );
-      }
-      if (notice.reason === "redactor_full") {
-        return translateUi(
-          "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.",
-        );
-      }
-      if (notice.reason === "input_queue_full") {
-        return translateUi(
-          "The machine's input queue is full and refused an input event. Wait a moment, check the remote field, and retry.",
-        );
-      }
-      if (notice.reason === "paste_not_accepted") {
-        return translateUi(
-          "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.",
-        );
-      }
-      if (notice.inputTool === "type_text") {
-        return translateUi(
-          "The machine refused text input. Check the remote field before submitting so partial text is not sent.",
-        );
-      }
-      return translateUi(
-        "The machine refused an input event. Check the remote screen before continuing.",
-      );
-    }
-  }
-}
+import { useAuthStore } from "@/stores/auth-store";
+import { useMachineDesktopPrivacyPause } from "./use-machine-desktop-privacy-pause";
+import { MachineDesktopInputNotice, MachineDesktopPrivacyNotice, type InputNotice } from "./machine-desktop-input-notice";
 
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
 export type DesktopStatus = "live" | "attention" | "offline";
@@ -306,6 +206,11 @@ export function MachineDesktopPanel({
   const [controlError, setControlError] = useState<string>();
   const error = connectionError ?? controlError;
   const [inputNotice, setInputNotice] = useState<InputNotice>();
+  const accountId = useAuthStore((state) => state.user?.id);
+  const {
+    pause: privacyPause, blocked: privacyBlocked, canHandBack, record: recordPrivacyRefusal,
+    request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
+  } = useMachineDesktopPrivacyPause(JSON.stringify([accountId, nodeId, display, contextId]));
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
     if (connected) return;
@@ -347,21 +252,22 @@ export function MachineDesktopPanel({
     onStatus?.(status);
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
-  const control = useCallback((type: string, note?: string) => {
+  const control = useCallback((type: string, note?: string, resume = false) => {
     if (!session.current || socket.current?.readyState !== WebSocket.OPEN) return;
     if (type === "take_control") {
-      if (!drawn || controlIntent.current || returningControl.current) return;
+      if (!drawn || controlIntent.current || returningControl.current || !requestPrivacyResume(resume)) return;
       controlIntent.current = true;
       setControlState("requesting");
     }
     if (type === "hand_back") {
+      if (!canHandBack()) return;
       updateControls(false);
       returningControl.current = true;
       setHandBack("pending");
       setController("returning");
     }
     send.current(JSON.stringify({ type, note }));
-  }, [drawn, updateControls]);
+  }, [drawn, updateControls, canHandBack, requestPrivacyResume]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
@@ -500,7 +406,7 @@ export function MachineDesktopPanel({
           if (!session.current) return;
           const refusal = desktopInputError(event.data, session.current);
           if (refusal) {
-            if (granted.current) {
+            if (!recordPrivacyRefusal(refusal, granted.current) && granted.current) {
               setInputNotice({
                 kind: "node_refused",
                 inputTool: refusal.inputTool,
@@ -618,7 +524,10 @@ export function MachineDesktopPanel({
               if (allowed || (message.controller === "agent" && !message.controls)) {
                 setControlError(undefined);
               }
-              if (allowed) updateControls(true);
+              if (allowed) {
+                confirmPrivacyResume();
+                updateControls(true);
+              }
               else if (granted.current || (returningControl.current && !message.controls)) {
                 updateControls(false);
               }
@@ -673,6 +582,7 @@ export function MachineDesktopPanel({
         window.clearTimeout(liveTimer);
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
+        cancelPrivacyResume();
         updateControls(false);
         session.current = "";
         send.current = () => false;
@@ -713,9 +623,11 @@ export function MachineDesktopPanel({
       cleanupSocket?.();
       cancelPendingMove();
     };
-  }, [nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
+  }, [accountId, nodeId, conversationId, attempt, display, contextId, cancelPendingMove,
+    updateControls, recordPrivacyRefusal, confirmPrivacyResume, cancelPrivacyResume]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
+      if (privacyBlocked()) return false;
       const ws = socket.current;
       if (
         !granted.current ||
@@ -749,11 +661,11 @@ export function MachineDesktopPanel({
       }
       return true;
     },
-    [],
+    [privacyBlocked],
   );
   const sendText = useCallback(
     (text: string) => {
-      if (!granted.current) return;
+      if (!granted.current || privacyBlocked()) return;
       const plan = planDesktopPaste(text, fieldTracker.current.bytes);
       if (plan.kind === "empty") return;
       if (plan.kind === "too_large") {
@@ -800,7 +712,7 @@ export function MachineDesktopPanel({
       }
       setInputNotice(undefined);
     },
-    [],
+    [privacyBlocked],
   );
   const flushCursorMove = useCallback(function flushCursorMove() {
     moveTimer.current = null;
@@ -996,7 +908,7 @@ export function MachineDesktopPanel({
           ref={canvas}
           width={1280}
           height={800}
-          tabIndex={controls ? 0 : -1}
+          tabIndex={controls && !privacyPause ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
@@ -1140,22 +1052,18 @@ export function MachineDesktopPanel({
           </p>
         ) : null}
       </div>
-      {!collapsed && inputNotice && connected && !error ? (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive"
-        >
-          <p className="min-w-0 flex-1">{formatInputNotice(inputNotice)}</p>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-6 shrink-0 px-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={() => setInputNotice(undefined)}
-          >
-            {translateUi("Dismiss")}
-          </Button>
-        </div>
+      {privacyPause ? (
+        <MachineDesktopPrivacyNotice
+          pause={privacyPause}
+          collapsed={collapsed}
+          holdsControl={controls}
+          canResume={connected && drawn && handBack !== "pending" && controlState !== "requesting"
+            && (controls || controller === "agent" || controller === "requested")}
+          resume={() => controls ? control("hand_back") : control("take_control", undefined, true)}
+        />
+      ) : null}
+      {!collapsed && !privacyPause && inputNotice && connected && !error ? (
+        <MachineDesktopInputNotice notice={inputNotice} dismiss={() => setInputNotice(undefined)} />
       ) : null}
       {!collapsed && action && !controls && controller === "agent" ? (
         <p className="text-muted-foreground" aria-live="polite">{translateUi("Agent action: ")}{action}
@@ -1170,6 +1078,7 @@ export function MachineDesktopPanel({
         controls={controls}
         controller={controller}
         handBack={handBack}
+        controlBlocked={privacyPause?.kind === "uncertain"}
         control={control}
       />
       {controls ? (
@@ -1184,6 +1093,7 @@ function DesktopControls({
   controls,
   controller,
   handBack,
+  controlBlocked,
   control,
 }: {
   readonly connected: boolean;
@@ -1191,6 +1101,7 @@ function DesktopControls({
   readonly controls: boolean;
   readonly controller: string;
   readonly handBack: "idle" | "pending" | "failed";
+  readonly controlBlocked: boolean;
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
@@ -1206,7 +1117,7 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!drawn || controller === "taking" || handBack !== "idle"}
+          disabled={controlBlocked || !drawn || controller === "taking" || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : null}
@@ -1222,9 +1133,10 @@ function DesktopControls({
             aria-label={translateUi("Hand-back note")}
             placeholder={translateUi("Optional note, e.g. logged in")}
             maxLength={2000}
+            disabled={controlBlocked}
             {...form.register("note")}
           />
-          <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
+          <Button type="submit" size="sm" className="shrink-0" variant="primary" disabled={controlBlocked}>{translateUi("Hand back")}</Button>
         </form>
       ) : null}
       <Button

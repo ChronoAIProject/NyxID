@@ -399,7 +399,13 @@ model knows when to use them. Names:
   - Process-wide session redaction covers node-injected credentials across all
     machine outputs — saved-login values of any non-empty length (including
     6-digit TOTP codes) and job-bound service gateway tokens — plus owner
-    desktop input of at least 8 UTF-8 bytes.
+    desktop input of at least 8 UTF-8 bytes. The registry shares its 1 MiB
+    pattern budget across displays, separated contexts, and credential
+    writers. It counts committed patterns and field reservations together.
+    Patterns remain protected through hand-back, panel reopening, and node
+    reconnect. A daemon restart clears memory while remote browser, job,
+    and file copies can survive. A fresh disposable isolated environment
+    starts with a fresh registry and no retained input.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -790,10 +796,20 @@ logging to a website and then hand back the control to nyxbot".
   - Owner text input is bounded explicitly on both web and node: each
     `type_text` frame carries at most 8,192 raw UTF-8 bytes and at most 16,384
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
-    up to 16,384 UTF-8 bytes of `owner_text` per field (matching the redactor's
-    16,384-byte secret cap) before flushing to the session redactor on `click`,
-    `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. The web
-    viewer splits pastes up to the remaining field budget into ordered
+    up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
+    chunk to native input, it reserves the worst-case redaction cost for that
+    field. The node commits the confirmed field before `click`, `drag`,
+    non-`BACKSPACE` `press_key`, `hotkey`, or control change. Hand-back,
+    disconnect, and context disposal cancel in-flight delivery while owner
+    exclusion holds. A refusal proven to occur before native dispatch retains
+    the last confirmed value. An ambiguous delivery holds the field and its
+    reservation and refuses further input and controller changes for that
+    desktop. Its first refusal reports `input_delivery_uncertain` with
+    `input_paused` and leaves text arrival unconfirmed. The web viewer retains
+    the pause across panel remounts and reconnects for the same account, node,
+    display, and context. It blocks local input and hand-back. A replacement
+    desktop requires a fresh disposable environment.
+    The web viewer splits pastes up to the remaining field budget into ordered
     code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
     surrogate pair) and refuses pastes over the limit before sending any frame,
     showing the paste size, limit, and guidance to paste in parts. The node
@@ -801,9 +817,16 @@ logging to a website and then hand back the control to nyxbot".
     desktop on a bounded queue without blocking the node WebSocket reader, and
     surfaces authorized owner input refusals back over `Kind::DesktopActivity`
     as metadata-only `input_error` events (`tool: ""`, `event: "input_error"`,
-    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text)
-    so older web/mobile clients ignore them while current web viewers show a
-    non-blocking alert. On Linux, `type_text` types a chunk directly through
+    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text).
+    When capacity is unavailable, the node refuses the first chunk before
+    insertion and reports `redactor_full` with `input_paused: true` and
+    `text_not_inserted: true`. Queued input for that controller stays paused.
+    After reviewing the remote form, the owner can hand back and take control
+    again to resume navigation on a newer controller revision. The viewer
+    retains the warning through reconnect. Each new field still requires a
+    reservation. An older node's refusal carries no insertion receipt, so the
+    viewer asks the owner to verify the field and update the node.
+    On Linux, `type_text` types a chunk directly through
     XTest when every character is producible by levels 0/1 of the active X11
     keyboard map; if any character is unmapped (such as CJK, emoji, or accented
     characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
