@@ -13,7 +13,7 @@ import { activeDomains } from "../../lib/domains";
 import { orgGuestApi } from "../../lib/api/orgGuestApi";
 import { useCollaborationSession } from "../groups/useCollaborationSession";
 import type { AssistantAgent } from "./agentContracts";
-import { GUEST_ACCESS_LABEL } from "./orgGuestContracts";
+import { GUEST_ACCESS_LABEL, orgGuestSettingsKey } from "./orgGuestContracts";
 
 const EXPLANATION =
   "Guests are people who have not verified an organization member account on this bot. The organization pays for their messages and tool use. Verified members keep their own permissions and billing. Only organization admins can change guest access.";
@@ -35,7 +35,7 @@ export function OrgGuestChannel({
   const [open, setOpen] = useState(false);
   const session = useCollaborationSession("nyxbot:org-specialist-channels");
   const query = useQuery({
-    queryKey: [...session.key, "org-guest-settings", channel.id],
+    queryKey: [...orgGuestSettingsKey(session.epoch), channel.id],
     queryFn: ({ signal }) => orgGuestApi.settings(channel.id, signal),
     enabled: open && session.active,
     retry: false,

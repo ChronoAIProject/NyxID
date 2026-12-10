@@ -89,6 +89,7 @@ import {
   AiSetupPage,
   LoginPage,
   RegisterPage,
+  VerifyEmailPage,
   DashboardPage,
   AssistantPage,
   ApiKeyDetailPage,
@@ -193,6 +194,7 @@ const authLayout = createRoute({
   getParentRoute: () => rootRoute,
   beforeLoad: ({ location }) => {
     discardUnrelatedSkillSetup(location.pathname, location.searchStr);
+    if (isVerifyEmailPath(location.pathname)) return;
     const params = new URLSearchParams(location.searchStr);
     if (location.pathname === "/login" && params.get("direct") === "true") return;
     const { isAuthenticated, isLoading, user } = useAuthStore.getState();
@@ -268,7 +270,8 @@ const registerRoute = createRoute({
   getParentRoute: () => authLayout,
   validateSearch: (
     search: Record<string, unknown>,
-  ): { return_to?: string; code?: string; confirm_name?: "provider" | "empty" } => ({
+  ): { return_to?: string; code?: string; confirm_name?: "provider" | "empty"; from?: "mobile" } => ({
+    ...(search.from === "mobile" ? { from: "mobile" } : {}),
     ...(search.confirm_name === "provider" || search.confirm_name === "empty"
       ? { confirm_name: search.confirm_name }
       : {}),
@@ -283,6 +286,16 @@ const registerRoute = createRoute({
   }),
   component: RegisterPage,
 });
+
+const verifyEmailRoute = createRoute({
+  path: "/verify-email/confirm",
+  getParentRoute: () => authLayout,
+  component: VerifyEmailPage,
+});
+
+export function isVerifyEmailPath(path: string): boolean {
+  return path === verifyEmailRoute.fullPath;
+}
 
 const oauthConsentRoute = createRoute({
   path: "/oauth-consent",
@@ -1454,7 +1467,7 @@ const routeTree = rootRoute.addChildren([
   website8Route,
   activityRoute,
   nyxbotOnboardingRoute,
-  authLayout.addChildren([loginRoute, registerRoute]),
+  authLayout.addChildren([loginRoute, registerRoute, verifyEmailRoute]),
   oauthConsentRoute,
   ...(oauthConsentPreviewRoute ? [oauthConsentPreviewRoute] : []),
   oauthLaunchingRoute,

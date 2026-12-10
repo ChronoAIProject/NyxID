@@ -34,9 +34,9 @@ test("initial body remains readable with JavaScript disabled", async ({
       await expect(page.locator("#nav .public-language")).toHaveCount(1);
     }
     if (path.endsWith("/integrations")) {
-      await expect(page.locator(".stc-map")).toBeVisible();
-      await expect(page.locator(".stc-map-tile")).toHaveCount(13);
-      await expect(page.locator(".stc-map-tile small")).toHaveText(path.startsWith("/zh") ? "即将上线" : "Coming soon");
+      await expect(page.locator(".stc-orbit")).toBeVisible();
+      await expect(page.locator(".stc-orbit-node")).toHaveCount(17);
+      await expect(page.locator(".stc-orbit-node small")).toHaveText(path.startsWith("/zh") ? "即将上线" : "Coming soon");
     }
   }
   await context.close();

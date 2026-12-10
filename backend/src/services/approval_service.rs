@@ -1789,6 +1789,7 @@ pub(crate) async fn process_decision_with_access(
             return Err(AppError::Conflict("already_decided".into()));
         }
     };
+    notify_decision_waiters(db, &updated.id);
 
     // Notify channels about the decision (best-effort, non-blocking).
     let request_clone = updated.clone();
@@ -2288,7 +2289,7 @@ async fn expire_pending_ids(
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(db
+    let modified = db
         .collection::<ApprovalRequest>(REQUESTS)
         .update_many(
             doc! {"_id": {"$in": ids}, "status": "pending"},
@@ -2296,7 +2297,13 @@ async fn expire_pending_ids(
             "decision_idempotency_key": marker}},
         )
         .await?
-        .modified_count)
+        .modified_count;
+    if modified > 0 {
+        for id in ids {
+            notify_decision_waiters(db, id);
+        }
+    }
+    Ok(modified)
 }
 
 /// Retire only approvals bound to actual assistant credentials. General agent
@@ -2585,6 +2592,9 @@ async fn expire_connected(db: &Database, id: &str) -> AppResult<bool> {
             doc! {"$set":{"status":"expired"}, "$min":{"expires_at":bson::DateTime::now()}},
         )
         .await?;
+    if updated.matched_count == 1 {
+        notify_decision_waiters(db, id);
+    }
     Ok(updated.matched_count == 1)
 }
 
@@ -2629,12 +2639,87 @@ pub async fn wait_for_decision(
     }
 }
 
+struct DecisionWaiterEntry {
+    count: usize,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+type DecisionWaiterMap = std::collections::HashMap<(String, String), DecisionWaiterEntry>;
+
+static DECISION_WAITERS: std::sync::LazyLock<std::sync::Mutex<DecisionWaiterMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+struct DecisionWaiterGuard {
+    key: (String, String),
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DecisionWaiterGuard {
+    fn register(db: &Database, request_id: &str) -> Self {
+        let key = (db.name().to_owned(), request_id.to_owned());
+        let mut waiters = DECISION_WAITERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let notify = match waiters.get_mut(&key) {
+            Some(entry) => {
+                entry.count += 1;
+                Arc::clone(&entry.notify)
+            }
+            None => {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                waiters.insert(
+                    key.clone(),
+                    DecisionWaiterEntry {
+                        count: 1,
+                        notify: Arc::clone(&notify),
+                    },
+                );
+                notify
+            }
+        };
+        Self { key, notify }
+    }
+}
+
+impl Drop for DecisionWaiterGuard {
+    fn drop(&mut self) {
+        let mut waiters = DECISION_WAITERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = waiters.get_mut(&self.key) {
+            entry.count = entry.count.saturating_sub(1);
+            if entry.count == 0 {
+                waiters.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Wake in-process approval waiters after a MongoDB decision or expiry commits.
+/// Cross-replica waiters continue to observe commits on the periodic DB poll.
+pub(crate) fn notify_decision_waiters(db: &Database, request_id: &str) {
+    let key = (db.name().to_owned(), request_id.to_owned());
+    let notify = DECISION_WAITERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .map(|entry| Arc::clone(&entry.notify));
+    if let Some(notify) = notify {
+        notify.notify_waiters();
+    }
+}
+
 async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -> AppResult<()> {
     let poll_interval = std::time::Duration::from_millis(1000);
     let deadline = approval_now() + Duration::seconds(i64::from(timeout_secs));
+    let waiter = DecisionWaiterGuard::register(db, request_id);
 
     loop {
-        tokio::time::sleep(poll_interval).await;
+        let notified = waiter.notify.notified();
+        tokio::pin!(notified);
+        // Arm before reading MongoDB so a same-replica commit racing our read
+        // wakes immediately instead of waiting a full poll interval.
+        notified.as_mut().enable();
 
         let request = get_request(db, request_id).await?;
         super::execution_permission_dispatch::proposals::legacy_refusal(&request)?;
@@ -2670,6 +2755,11 @@ async fn poll_for_decision(db: &Database, request_id: &str, timeout_secs: u32) -
                     "Unknown approval status: {other}"
                 )));
             }
+        }
+
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep(poll_interval) => {}
         }
     }
 }
@@ -9436,6 +9526,101 @@ mod policy_durability_tests {
         ));
         cfg.disabled = true;
         assert!(approval_policy::evaluate(&cfg, &operation, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn same_replica_decision_wakes_wait_for_decision_before_poll_interval() {
+        let db = crate::test_utils::connect_transaction_test_database("approval_wake").await;
+        let state = crate::test_utils::test_app_state(db.clone());
+        let owner = uuid::Uuid::new_v4().to_string();
+        let service = uuid::Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let operation =
+            crate::services::operation_descriptor::build_http_descriptor("POST", "/records", None);
+        let request = create_approval_request(
+            &db,
+            &state.config,
+            &state.http_client,
+            None,
+            None,
+            &owner,
+            &service,
+            "Ledger",
+            "ledger",
+            "api_key",
+            "agent",
+            None,
+            ApprovalRequestOperation::from_descriptor(&operation, None),
+            ApprovalMode::PerRequest,
+            60,
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
+
+        let wait_db = db.clone();
+        let wait_id = request.id.clone();
+        let waiter = tokio::spawn(async move { wait_for_decision(&wait_db, &wait_id, 30).await });
+
+        // Wait until the waiter registers in DECISION_WAITERS and enters select.
+        let key = (db.name().to_owned(), request.id.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if DECISION_WAITERS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains_key(&key)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("waiter should register before decision");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let decided_at = std::time::Instant::now();
+        process_decision(
+            &db,
+            &state.config,
+            &state.http_client,
+            None,
+            None,
+            &request.id,
+            true,
+            None,
+            None,
+            "web",
+        )
+        .await
+        .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_millis(600), waiter)
+            .await
+            .expect("same-replica decision must wake waiter well before the 1s poll tick")
+            .unwrap()
+            .expect("approved request must succeed");
+        assert!(
+            decided_at.elapsed() < std::time::Duration::from_millis(600),
+            "wake latency should stay well under the 1s poll interval, took {:?}",
+            decided_at.elapsed()
+        );
+        assert!(
+            !DECISION_WAITERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&key),
+            "completed waiter must clean up its registry entry on drop"
+        );
+        crate::test_utils::drop_test_database(&db).await;
     }
 }
 

@@ -265,6 +265,12 @@ pub struct NodeServiceBinding {
 
 ### NodeRegistrationToken (collection: `node_registration_tokens`)
 
+A registration token binds the target owner separately from the person who
+issued it. Verify org-admin authority when minting. Fence the active owner
+and issuer lifecycles in both transactions. Redemption uses the owner saved
+in the token. The node's
+`user_id` holds that polymorphic owner.
+
 One-time tokens for registering new nodes. Created via the management API, consumed during WebSocket registration handshake.
 
 ```rust
@@ -1356,7 +1362,7 @@ Admin routes under the admin router:
 - Streaming responses have a max duration (default: 300s)
 
 ### Audit Trail
-- All node management operations are audit-logged
+- Node lifecycle mutations (registration-token creation, auth-token rotation, owner/admin/NyxBot node deletion, admin disconnect when clearing a live `connection_owner`, ownership transfer, pending-credential creation and cancellation, service-binding creation, priority update and deletion, and device onboarding creation and revocation) commit metadata-only `security_effect_intents` in the same `WriteConcern::majority()` transaction as the state change; the relay appends each stable UUID to the hash-chained audit log once. Owner and admin node deletion share the same transactional retirement cleanup (active bindings deactivated, pending credentials removed, `user_services.node_id` unset, `state_version` incremented). Post-commit WebSocket disconnects on delete and rotation log a warning on transport failure without reversing or failing the committed mutation. No-op binding updates (`priority: null`) enforce write authority and active-binding existence without writing or emitting an audit entry.
 - Proxy requests routed through nodes include `routed_via: "node"` and `node_id` in audit data
 - Node connection/disconnection events are logged
 

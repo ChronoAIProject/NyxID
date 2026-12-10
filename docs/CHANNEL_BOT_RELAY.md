@@ -1903,6 +1903,11 @@ relay Gateway diagnostics. The Channel Bots **Ingestion** column and cards show
 `Gateway connected`, `Gateway <state>`, or `Gateway` when no state is available
 (#2155); `webhook_registered` continues to describe only webhook registration.
 Other platforms retain their webhook registration or polling labels.
+
+Each bot card opens its details through a link named for the destination and bot.
+Delete is a separate sibling button with its own accessible name and confirmation
+dialog. Activating Delete keeps the user on the Channel Bots list.
+
 Each bot's `user_id` identifies its personal or organization owner. `scope=all`
 requires the same admin access as individual organization listings: member-only,
 viewer-only and revoked memberships do not contribute bots. Memberships pointing

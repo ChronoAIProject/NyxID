@@ -7,12 +7,41 @@ export function accountWebUrl(frontend: string, path: string): string {
     base.username ||
     base.password
   )
-    throw localizedError("NyxID website is not configured. Contact your administrator.");
+    throw localizedError(
+      "NyxID website is not configured. Contact your administrator.",
+    );
   const url = new URL(path, base.origin);
   if (url.origin !== base.origin)
     throw localizedError("Invalid NyxID website destination.");
   return url.href;
 }
+
+export function managementWebUrl(frontend: string, path: string): string {
+  const href = accountWebUrl(frontend, path);
+  if (new URL(href).protocol !== "https:")
+    throw localizedError("NyxID website is not configured. Contact your administrator.");
+  return href;
+}
+
+export function canManageOrganization(role: string | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
+export const ORGANIZATION_DEVELOPER_WEB_ACTIONS = [
+  {
+    get label() {
+      return translateApp("Service Accounts");
+    },
+    tab: "service-accounts",
+  },
+  {
+    get label() {
+      return translateApp("Developer Apps");
+    },
+    tab: "developer-apps",
+  },
+] as const;
+
 export const ORGANIZATION_WEB_ACTIONS = [
   {
     get label() {

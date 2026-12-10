@@ -220,6 +220,28 @@ impl NodeDispatch {
         &self.manager
     }
 
+    /// A failed relay hop is ambiguous until the node's connection ownership is checked.
+    pub(crate) async fn confirms_node_offline(&self, node_id: &str) -> bool {
+        let Ok(Some(node)) = self
+            .db
+            .collection::<Node>(NODES)
+            .find_one(mongodb::bson::doc! { "_id": node_id })
+            .await
+        else {
+            return false;
+        };
+        if !node.is_active {
+            return false;
+        }
+        match crate::services::node_owner_service::live_owner(&node, chrono::Utc::now()) {
+            None => !self.manager.is_connected(node_id),
+            Some(owner) => matches!(
+                route_for_owner(&self.identity, owner, self.manager.is_connected(node_id),),
+                OwnerRoute::Unavailable
+            ),
+        }
+    }
+
     pub async fn session_info(
         &self,
         node_id: &str,
@@ -1444,8 +1466,23 @@ impl NodeDispatch {
     }
 
     pub async fn disconnect(&self, node_id: &str, code: u16, reason: &str) -> AppResult<bool> {
-        let Some(owner) =
-            crate::services::node_owner_service::invalidate_current(&self.db, node_id).await?
+        self.disconnect_with_audit(node_id, code, reason, None)
+            .await
+    }
+
+    pub async fn disconnect_with_audit(
+        &self,
+        node_id: &str,
+        code: u16,
+        reason: &str,
+        audit_intent: Option<crate::models::security_effect_intent::SecurityEffectIntent>,
+    ) -> AppResult<bool> {
+        let Some(owner) = crate::services::node_owner_service::invalidate_current_with_audit(
+            &self.db,
+            node_id,
+            audit_intent,
+        )
+        .await?
         else {
             return Ok(false);
         };
