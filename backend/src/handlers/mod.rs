@@ -234,6 +234,8 @@ mod service_preference_tests;
 pub mod catalog_icons;
 
 pub mod machine_external_grant;
+#[cfg(test)]
+mod machine_platform_audit_tests;
 
 #[cfg(test)]
 mod tools_manager_tests;

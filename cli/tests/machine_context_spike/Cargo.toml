@@ -2,6 +2,7 @@
 name = "nyxid-machine-context-spike"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 
 # Deliberately independent: this is an acceptance experiment, not a shipped mode.

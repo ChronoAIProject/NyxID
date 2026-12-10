@@ -2,6 +2,7 @@
 // mounted read-only under /test. All credential values are generated in memory.
 import assert from 'node:assert/strict';
 import {contexts} from './machine_context_e2e.mjs';
+import {verifyMachineFonts} from './machine_fonts_e2e.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {createHash,createHmac,randomBytes,randomUUID} from 'node:crypto';
 import {once} from 'node:events';
@@ -123,9 +124,36 @@ async function measureFrames(label,duration,action){
  return {scenario:label,seconds:(end-start)/1000,actions,frames:sample.length,fps:sample.length*1000/(end-start),bytes_per_second:sample.reduce((sum,f)=>sum+f.bytes,0)*1000/(end-start)};
 }
 
+async function listContainerWorkers(){
+ const pids=[];
+ for(const entry of await fs.readdir('/proc')){
+  if(!/^\d+$/.test(entry))continue;
+  const pid=Number(entry);
+  if(pid<=1||pid===process.pid)continue;
+  const status=await fs.readFile(`/proc/${pid}/status`,'utf8').catch(()=>'');
+  // Node is PID 1 in the e2e container and does not reap reparented orphans.
+  if(!status||/^State:\s+Z\b/m.test(status))continue;
+  const cmd=await fs.readFile(`/proc/${pid}/cmdline`).then(b=>b.toString(),()=>'');
+  const uidLine=status.match(/^Uid:\s+(\d+)/m)?.[1];
+  const uid=uidLine===undefined?-1:Number(uidLine);
+  if([1000,1001,1002].includes(uid)||uid>=60000||/nyxid|Xvfb|openbox|dbus|at-spi|dconf|chromium|cua-driver|runuser/.test(cmd))pids.push(pid);
+ }
+ return pids;
+}
+async function killContainerWorkers(){
+ for(let attempt=0;attempt<20;attempt++){
+  const pids=await listContainerWorkers();
+  if(pids.length===0)return;
+  for(const pid of pids){try{process.kill(pid,'SIGKILL');}catch{}}
+  await delay(50);
+ }
+ assert.deepEqual(await listContainerWorkers(),[],'all previous container workers must exit before restart');
+}
+
 try{
  run('python3',['/test/machine_native_host_e2e.py']);
  console.log('Native host: 200 first exchanges and socket-EOF exits with stdin open passed');
+ await verifyMachineFonts();
  const testDirectory=await fs.mkdtemp('/tmp/nyxid-browser-test-');await fs.chmod(testDirectory,0o755);
  run('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-keyout',`${testDirectory}/tls.key`,'-out',`${testDirectory}/tls.crt`,'-subj','/CN=NyxID local test','-addext','subjectAltName=IP:127.0.0.1','-addext','basicConstraints=critical,CA:TRUE']);
  run('runuser',['-u','browser','--','mkdir','-p','/home/browser/.pki/nssdb']);
@@ -272,8 +300,90 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
 
  // A small realistic task: filter a catalog, choose a result, complete a form,
  // choose priority and submit. Each extension action also observes the page.
- const savedTasks=[];
+ const savedTasks=[],ticketPosts=[],priorityPosts=[];
  browserSite=http.createServer((req,res)=>{
+  if(req.method==='POST'&&req.url==='/ticket-form'){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{ticketPosts.push(body);res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket recorded</title><h1>Ticket recorded</h1>');});return;}
+  if(req.url==='/ticket-form'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket form</title><form method="post" action="/ticket-form"><input name="note" aria-label="Ticket note" value="draft"><button type="submit">Record ticket</button></form>');return;}
+  if(req.method==='POST'&&(req.url==='/priority-form'||req.url==='/priority-form-enabled')){let body='';req.on('data',chunk=>{body+=chunk;});req.on('end',()=>{priorityPosts.push({url:req.url,body});res.setHeader('content-type','text/html');res.end('<!doctype html><title>Priority recorded</title><h1>Priority recorded</h1>');});return;}
+  if(req.url==='/priority-form'||req.url==='/priority-form-enabled'){const retired=req.url==='/priority-form'?'<option disabled>Retired</option>':'<option>Retired</option>';res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Priority form</title><form method="post" action="${req.url}"><label>Priority<select id="priority" name="priority"><option>Normal</option>${retired}<option>High</option><option>Urgent</option></select></label><button type="submit">Save priority</button></form><script>const s=document.querySelector('#priority');for(const k of ['input','change'])s.addEventListener(k,e=>fetch('/event?select_kind='+k+'&select_value='+encodeURIComponent(s.value)+'&select_trusted='+e.isTrusted));</script>`);return;}
+  if(req.url==='/queue'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Shift queue</title><h1>Shift queue</h1><a href="/ticket">Open ticket 100</a><script>document.title="Shift queue ("+history.length+")";</script>');return;}
+  if(req.url==='/ticket'){res.setHeader('content-type','text/html');res.end('<!doctype html><title>Ticket 100</title><h1>Ticket 100</h1><script>document.title="Ticket 100 ("+history.length+")";</script>');return;}
+  if(req.url.startsWith('/kanban')){
+   const requested=new URL(req.url,'http://fixture').searchParams.get('round');
+   const round=requested==='2'?'2':'1';
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Kanban fixture</title>
+   <style>body{margin:0;padding:30px;font:20px sans-serif;display:flex;gap:40px}section{width:320px;height:360px;border:2px solid #333;padding:20px;box-sizing:border-box}#card{width:240px;height:80px;background:#4a90e2;color:#fff;padding:16px}</style>
+   <section id="pending"><h2>Pending</h2><p id="card" draggable="true">Ticket 44</p></section>
+   <section id="assigned"><h2>Assigned</h2></section>
+   <script>
+    const round=${JSON.stringify(round)};
+    const send=data=>fetch('/event?'+new URLSearchParams({round,...data}));
+    const card=document.querySelector('#card'),assigned=document.querySelector('#assigned'),pending=document.querySelector('#pending');
+    card.addEventListener('pointerdown',e=>send({kanban:'pointerdown',x:Math.round(e.clientX),y:Math.round(e.clientY)}));
+    card.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain',card.id);send({kanban:'dragstart',x:Math.round(e.clientX),y:Math.round(e.clientY)});});
+    card.addEventListener('dragend',e=>send({kanban:'dragend',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id,pending:pending.querySelectorAll('#card').length,assigned:assigned.querySelectorAll('#card').length,title:document.title}));
+    assigned.addEventListener('dragenter',e=>send({kanban:'dragenter',x:Math.round(e.clientX),y:Math.round(e.clientY)}));
+    assigned.addEventListener('dragover',e=>e.preventDefault());
+    assigned.addEventListener('drop',e=>{
+     e.preventDefault();
+     const id=e.dataTransfer.getData('text/plain');
+     if(id)assigned.append(document.getElementById(id));
+     document.title='Ticket 44 assigned';
+     send({kanban:'drop',x:Math.round(e.clientX),y:Math.round(e.clientY),parent:card.parentElement.id});
+    });
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){
+      setTimeout(emitReady,10);
+      return;
+     }
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const cardRect=card.getBoundingClientRect(),assignedRect=assigned.getBoundingClientRect();
+     send({
+      kanban:'ready',
+      from_x:Math.round(screenX+uiX+cardRect.left+cardRect.width/2),
+      from_y:Math.round(screenY+uiY+cardRect.top+cardRect.height/2),
+      to_x:Math.round(screenX+uiX+assignedRect.left+assignedRect.width/2),
+      edge_x:Math.round(screenX+uiX+assignedRect.left+8),
+      to_y:Math.round(screenY+uiY+assignedRect.top+assignedRect.height/2)
+     });
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
+  if(req.url.startsWith('/owner-input')){
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner input fixture</title>
+   <style>body{margin:0;padding:40px;font:20px sans-serif}button{font:24px sans-serif;padding:24px 48px}</style>
+   <button id="counter">Count clicks</button>
+   <script>
+    const send=data=>fetch('/event?'+new URLSearchParams(data));
+    const btn=document.querySelector('#counter');
+    btn.addEventListener('click',e=>send({owner_input:'click',detail:e.detail}));
+    btn.addEventListener('dblclick',e=>send({owner_input:'dblclick',detail:e.detail}));
+    window.addEventListener('keydown',e=>send({owner_input:'keydown',key:e.key}));
+    function emitReady(){
+     if(outerWidth<innerWidth||outerHeight<innerHeight||outerWidth<=0||outerHeight<=0){setTimeout(emitReady,10);return;}
+     const uiX=(outerWidth-innerWidth)/2,uiY=outerHeight-innerHeight-uiX;
+     const r=btn.getBoundingClientRect();
+     send({owner_input:'ready',btn_x:Math.round(screenX+uiX+r.left+r.width/2),btn_y:Math.round(screenY+uiY+r.top+r.height/2),body_x:Math.round(screenX+uiX+400),body_y:Math.round(screenY+uiY+260)});
+    }
+    window.addEventListener('load',emitReady);
+   </script>`);
+   return;
+  }
+  if(req.url.startsWith('/owner-ticket')){
+   const requested=new URL(req.url,'http://fixture').searchParams.get('trial')??'';
+   const trial=/^[0-9]{1,3}$/.test(requested)?requested:'0';
+   res.setHeader('content-type','text/html');
+   res.end(`<!doctype html><title>Owner ticket ${trial}</title>
+   <script>
+    window.addEventListener('keydown',e=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_keydown',trial:${JSON.stringify(trial)},key:e.key})));
+    window.addEventListener('load',()=>fetch('/event?'+new URLSearchParams({owner_input:'ticket_load',trial:${JSON.stringify(trial)}})));
+   </script><h1>Ticket ${trial}</h1>`);
+   return;
+  }
   if(req.url.startsWith('/event?')) {siteEvents.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('ok');return;}
   if(req.url==='/trusted') {res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Trusted interactions</title><style>body{padding:30px;font:20px sans-serif}button,a,input{display:block;margin:20px}</style>
    <button onclick="if(event.isTrusted && navigator.userActivation.isActive){window.open('/popup');fetch('/event?popup=trusted')}">Open popup</button>
@@ -284,6 +394,7 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   if(req.url==='/large') {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Large fixture</title>'+Array.from({length:500},(_,i)=>`<section><button aria-label="Row ${String(i).padStart(3,'0')}" role="group"><input aria-label="Child ${i}"></button></section>`).join(''));return;}
   if(['/popup','/blank'].includes(req.url)) {res.setHeader('content-type','text/html');res.end('<!doctype html><title>Opened trusted</title><h1>Opened</h1>');return;}
   if(req.url.startsWith('/saved?')){savedTasks.push(Object.fromEntries(new URL(req.url,'http://fixture').searchParams));res.end('saved');return;}
+  if(req.url==='/storage'){res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Storage test</title><p id="q"></p><button onclick="localStorage.setItem('shift','night');render()">Switch to night</button><script>function render(){document.querySelector('#q').textContent='Queue '+(localStorage.getItem('shift')||'day');}render();</script>`);return;}
   res.setHeader('content-type','text/html');res.end(`<!doctype html><title>Machine browser fixture</title>
   <style>body{font:20px sans-serif;padding:30px}input,button,select{display:block;margin:16px}</style>
   <h1>Project catalog</h1><label>Search projects<input id="search" type="search" oninput="document.querySelector('#choose').hidden=!('atlas'.includes(this.value.toLowerCase()))"></label>
@@ -370,6 +481,99 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
   } finally {process.kill(child.pid,'SIGCONT');}
   await healthySecure(scenario);
  }
+ // Fresh secure browser (#3378, #3381): kill Chromium so the next navigate starts
+ // on a brand-new window with omnibox focus, then verify trusted type stays in
+ // the page and two-navigate back/forward restore history without browser_unavailable.
+ process.kill(child.pid,'SIGSTOP');
+ try{for(const pid of await securePids())process.kill(pid,'SIGKILL');await delay(150);}
+ finally{process.kill(child.pid,'SIGCONT');}
+ const formPage=await browser('navigate',{url:browserUrl+'ticket-form'});
+ assert.equal(formPage.status,'ok',JSON.stringify(formPage));
+ const noteInput=formPage.snapshot.elements.find(e=>e.label==='Ticket note');
+ assert(noteInput,'ticket note input visible');
+ const typedNote=await browser('type',{ref:noteInput.ref,text:'approved 42'});
+ assert.equal(typedNote.status,'ok',JSON.stringify(typedNote));
+ assert.equal(typedNote.input_mode,'trusted');
+ assert.equal(typedNote.snapshot.url,browserUrl+'ticket-form','type must keep tab on form origin');
+ const beforeSubmit=await browser('snapshot');
+ assert.equal(beforeSubmit.snapshot.url,browserUrl+'ticket-form');
+ const recordButton=beforeSubmit.snapshot.elements.find(e=>e.label==='Record ticket');
+ assert(recordButton,'record ticket button visible');
+ const submittedTicket=await browser('click',{ref:recordButton.ref});
+ assert.equal(submittedTicket.status,'ok',JSON.stringify(submittedTicket));
+ await waitFor(()=>ticketPosts.length===1,'ticket form POST received',10000);
+ assert.equal(ticketPosts.length,1,'single click submits exactly one POST');
+ assert.equal(new URLSearchParams(ticketPosts[0]).get('note'),'approved 42');
+ assert.equal(submittedTicket.snapshot.url,browserUrl+'ticket-form');
+ // Native select with a disabled option before target (#3387): refuse disabled target,
+ // select High skipping Retired, fire trusted input/change, and submit High once.
+ for(const [path,checkDisabled] of [['priority-form',true],['priority-form-enabled',false]]){
+  const priorPosts=priorityPosts.length,priorEvents=siteEvents.length;
+  const prioPage=await browser('navigate',{url:browserUrl+path});
+  assert.equal(prioPage.status,'ok',JSON.stringify(prioPage));
+  const prioSelect=prioPage.snapshot.elements.find(e=>e.label==='Priority');
+  assert(prioSelect,'priority select visible');
+  if(checkDisabled){
+   const disabledChoice=await browser('select',{ref:prioSelect.ref,value:'Retired'});
+   assert.equal(disabledChoice.status,'refused',JSON.stringify(disabledChoice));
+   assert.match(disabledChoice.reason,/^invalid_option/);
+   assert(!siteEvents.slice(priorEvents).some(e=>e.select_kind),'refused disabled option must not fire input/change');
+  }
+  const chosen=await browser('select',{ref:prioSelect.ref,value:'High'});
+  assert.equal(chosen.status,'ok',JSON.stringify(chosen));
+  assert.equal(chosen.input_mode,'trusted');
+  await waitFor(()=>siteEvents.slice(priorEvents).some(e=>e.select_kind==='input'&&e.select_value==='High'&&e.select_trusted==='true')&&siteEvents.slice(priorEvents).some(e=>e.select_kind==='change'&&e.select_value==='High'&&e.select_trusted==='true'),`${path} trusted input and change`,10000);
+  const saveBtn=chosen.snapshot.elements.find(e=>e.label==='Save priority');
+  assert(saveBtn,'save priority button visible');
+  const submittedPrio=await browser('click',{ref:saveBtn.ref});
+  assert.equal(submittedPrio.status,'ok',JSON.stringify(submittedPrio));
+  await waitFor(()=>priorityPosts.length===priorPosts+1,`${path} POST received`,10000);
+  assert.equal(priorityPosts.length,priorPosts+1,'single click submits exactly one POST');
+  assert.equal(new URLSearchParams(priorityPosts[priorPosts].body).get('priority'),'High');
+ }
+ // Direct navigate history (#3381): two navigates in one tab restore via back/forward.
+ const queueNav=await browser('navigate',{url:browserUrl+'queue'});
+ assert.equal(queueNav.status,'ok',JSON.stringify(queueNav));
+ const historyTab=queueNav.snapshot.tab_id;
+ const ticketNav=await browser('navigate',{tab_id:historyTab,url:browserUrl+'ticket'});
+ assert.equal(ticketNav.status,'ok',JSON.stringify(ticketNav));
+ assert.equal(ticketNav.snapshot.tab_id,historyTab);
+ assert.match(ticketNav.snapshot.title,/Ticket 100/);
+ const navBack=await browser('back',{tab_id:historyTab});
+ assert.equal(navBack.status,'ok',JSON.stringify(navBack));
+ assert.equal(navBack.snapshot.url,browserUrl+'queue');
+ assert.match(navBack.snapshot.title,/Shift queue/);
+ const afterBackSnap=await browser('snapshot',{tab_id:historyTab});
+ assert.equal(afterBackSnap.snapshot.url,browserUrl+'queue');
+ const navForward=await browser('forward',{tab_id:historyTab});
+ assert.equal(navForward.status,'ok',JSON.stringify(navForward));
+ assert.equal(navForward.snapshot.url,browserUrl+'ticket');
+ assert.match(navForward.snapshot.title,/Ticket 100/);
+ // Clean single-entry tab refuses back with no_back_history (never browser_unavailable),
+ // and ordinary link navigation still supports back and forward.
+ const cleanTab=await browser('tabs_new',{url:browserUrl+'queue'});
+ assert.equal(cleanTab.status,'ok',JSON.stringify(cleanTab));
+ const cleanTabId=cleanTab.snapshot.tab_id;
+ const noBackResult=await browser('back',{tab_id:cleanTabId});
+ assert.equal(noBackResult.status,'refused',JSON.stringify(noBackResult));
+ assert.match(noBackResult.reason,/^no_back_history/);
+ assert.notEqual(noBackResult.reason,'browser_unavailable');
+ assert.equal(noBackResult.snapshot.url,browserUrl+'queue');
+ const ticketLink=cleanTab.snapshot.elements.find(e=>e.label==='Open ticket 100');
+ assert(ticketLink,'queue link visible');
+ const viaLink=await browser('click',{tab_id:cleanTabId,ref:ticketLink.ref});
+ assert.equal(viaLink.status,'ok',JSON.stringify(viaLink));
+ assert.equal(viaLink.snapshot.url,browserUrl+'ticket');
+ const linkBack=await browser('back',{tab_id:cleanTabId});
+ assert.equal(linkBack.status,'ok',JSON.stringify(linkBack));
+ assert.equal(linkBack.snapshot.url,browserUrl+'queue');
+ assert.match(linkBack.snapshot.title,/Shift queue/);
+ const linkForward=await browser('forward',{tab_id:cleanTabId});
+ assert.equal(linkForward.status,'ok',JSON.stringify(linkForward));
+ assert.equal(linkForward.snapshot.url,browserUrl+'ticket');
+ assert.match(linkForward.snapshot.title,/Ticket 100/);
+ await browser('tabs_close',{tab_id:cleanTabId});
+ console.log('Fresh secure browser trusted form type/POST and direct/link history back/forward: passed');
  let observed=await browser('navigate',{url:browserUrl});
  assert.equal(observed.status,'ok',JSON.stringify(observed));
  assert.match(observed.snapshot.text,/Project catalog/);
@@ -739,6 +943,139 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert(performanceSamples[0].bytes_per_second<1024,'idle bandwidth should be near zero');
  assert(latencies[9]<=limits.inputMs,`input-to-frame p95 ${latencies[9]} ms exceeds ${limits.inputMs} ms`);
  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:4});
+ // Issue #3385: owner takeover HTML5 drag-and-drop on Linux XTest must deliver
+ // paced held motion events and settle on the target so Chromium fires
+ // dragenter/dragover/drop and moves the card, both on initial takeover (via
+ // the production binary Kind::Input frame path) and after hand-back + reopen.
+ for(const [round,takeRev,releaseRev,useBinary,durationMs,dropEdge] of [
+  ['1',5,6,true,420,false],
+  ['2',7,8,false,0,true]
+ ]){
+  const before=siteEvents.length;
+  const nav=await browser('navigate',{url:`${browserUrl}kanban?round=${round}`});
+  assert.equal(nav.status,'ok',`kanban round ${round} navigate: ${JSON.stringify(nav)}`);
+  await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='ready'&&e.round===round),`kanban round ${round} ready`,15000);
+  const ready=siteEvents.slice(before).find(e=>e.kanban==='ready'&&e.round===round);
+  const dragArgs={
+   from_x:Number(ready.from_x),
+   from_y:Number(ready.from_y),
+   to_x:Number(dropEdge?ready.edge_x:ready.to_x),
+   to_y:Number(ready.to_y),
+   button:'left',
+   duration_ms:durationMs
+  };
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:takeRev});
+  if(useBinary){
+   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
+   const payload=Buffer.from(JSON.stringify(signedInput));
+   const packet=Buffer.alloc(30+payload.length);
+   packet.write('NYXM');packet[4]=2;packet[5]=0;
+   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+   packet.writeBigUInt64BE(BigInt(takeRev),22);
+   payload.copy(packet,30);
+   socket.send(packet);
+  }else{
+   const dragged=await call('desktop_input',{session_id:session,viewer_id:'test-owner',revision:takeRev,tool:'drag',arguments:dragArgs});
+   assert.equal(dragged.accepted,true,`kanban round ${round} desktop_input: ${JSON.stringify(dragged)}`);
+  }
+  try{
+   await waitFor(()=>siteEvents.slice(before).some(e=>e.kanban==='dragend'&&e.round===round),`kanban round ${round} dragend`,15000);
+  }catch(error){
+   const recorded=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
+   console.error(`Kanban round ${round} timeout:`,JSON.stringify({drag_args:dragArgs,ready,events:recorded}));
+   throw new Error(`${error.message}; drag_args=${JSON.stringify(dragArgs)}; events=${JSON.stringify(recorded)}`);
+  }
+  const roundEvents=siteEvents.slice(before).filter(e=>e.round===round&&e.kanban!=='ready');
+  const names=roundEvents.map(e=>e.kanban);
+  const end=roundEvents.find(e=>e.kanban==='dragend');
+  for(const expected of ['pointerdown','dragstart','dragenter','drop','dragend']){
+   assert(names.includes(expected),`kanban round ${round} missing ${expected}; got ${JSON.stringify(roundEvents)}`);
+  }
+  assert.equal(end.parent,'assigned',`kanban round ${round} card parent: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.pending,'0',`kanban round ${round} pending count: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.assigned,'1',`kanban round ${round} assigned count: ${JSON.stringify(roundEvents)}`);
+  assert.equal(end.title,'Ticket 44 assigned',`kanban round ${round} title: ${JSON.stringify(roundEvents)}`);
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:releaseRev});
+ }
+ console.log('Owner takeover HTML5 drag-and-drop (binary Kind::Input + re-takeover edge drop): passed');
+ // Issues #3411 and #3413: verify exact click counts (double/triple click via
+ // one count=1 frame per press, plus standalone count=2) and immediate typing
+ // after Ctrl+L (0 ms burst) over the production binary Kind::Input path.
+ {
+  const ownerInputStart=performance.now();
+  let inputSeq=100n;
+  const sendOwnerBinary=(rev,tool,args)=>{
+   const signedInput=request('desktop_input',{display:'secure',session_id:session,context_id:null,viewer_id:'test-owner',revision:rev,tool,arguments:args});
+   const payload=Buffer.from(JSON.stringify(signedInput));
+   const packet=Buffer.alloc(30+payload.length);
+   packet.write('NYXM');packet[4]=2;packet[5]=0;
+   Buffer.from(session.replaceAll('-',''),'hex').copy(packet,6);
+   packet.writeBigUInt64BE(inputSeq++,22);
+   payload.copy(packet,30);
+   socket.send(packet);
+  };
+  const beforeReady=siteEvents.length;
+  const nav=await browser('navigate',{url:`${browserUrl}owner-input`});
+  assert.equal(nav.status,'ok',`owner-input navigate: ${JSON.stringify(nav)}`);
+  await waitFor(()=>siteEvents.slice(beforeReady).some(e=>e.owner_input==='ready'),'owner-input ready',15000);
+  const ready=siteEvents.slice(beforeReady).find(e=>e.owner_input==='ready');
+  const bx=Number(ready.btn_x),by=Number(ready.btn_y),bodyX=Number(ready.body_x),bodyY=Number(ready.body_y);
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:true,revision:9});
+
+  // Double-click via two count=1 frames -> exactly 2 click events (detail 1, 2) and 1 dblclick.
+  const beforeDbl=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await delay(100);
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+  await waitFor(()=>siteEvents.slice(beforeDbl).some(e=>e.owner_input==='dblclick'),'owner double-click',5000);
+  await delay(300);
+  const dblClicks=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='click');
+  const dblEvents=siteEvents.slice(beforeDbl).filter(e=>e.owner_input==='dblclick');
+  assert.deepEqual(dblClicks.map(e=>e.detail),['1','2'],`double-click count mismatch: ${JSON.stringify(dblClicks)}`);
+  assert.equal(dblEvents.length,1,`expected 1 dblclick: ${JSON.stringify(dblEvents)}`);
+
+  // Triple-click via three count=1 frames after the 500 ms window -> exactly 3 clicks (detail 1, 2, 3).
+  await delay(350);
+  const beforeTriple=siteEvents.length;
+  for(let n=0;n<3;n++){
+   sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:1});
+   if(n<2)await delay(80);
+  }
+  await waitFor(()=>siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click').length>=3,'owner triple-click',5000);
+  await delay(250);
+  const tripleClicks=siteEvents.slice(beforeTriple).filter(e=>e.owner_input==='click');
+  assert.deepEqual(tripleClicks.map(e=>e.detail),['1','2','3'],`triple-click count mismatch: ${JSON.stringify(tripleClicks)}`);
+
+  // Standalone count=2 frame keeps its two-click meaning for direct/cua callers.
+  await delay(350);
+  const beforeCount2=siteEvents.length;
+  sendOwnerBinary(9,'click',{x:bx,y:by,button:'left',count:2});
+  await waitFor(()=>siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click').length>=2,'owner standalone count=2',5000);
+  await delay(200);
+  const count2Clicks=siteEvents.slice(beforeCount2).filter(e=>e.owner_input==='click');
+  assert.equal(count2Clicks.length,2,`standalone count=2 mismatch: ${JSON.stringify(count2Clicks)}`);
+
+  // Ctrl+L immediately followed (0 ms gap) by character-by-character URL typing + Enter.
+  // Before the post-hotkey settle guard, Chromium dispatched 'h' to the page before
+  // focusing the omnibox and searched 'ttp://...'.
+  for(const trial of ['1','2','3','4']){
+   const targetUrl=`${browserUrl}owner-ticket?trial=${trial}`;
+   const beforeTrial=siteEvents.length;
+   sendOwnerBinary(9,'click',{x:bodyX,y:bodyY,button:'left',count:1});
+   await delay(100);
+   sendOwnerBinary(9,'hotkey',{keys:['CTRL','L']});
+   for(const ch of targetUrl){
+    sendOwnerBinary(9,'type_text',{text:ch});
+    await delay(8);
+   }
+   sendOwnerBinary(9,'press_key',{key:'ENTER'});
+   await waitFor(()=>siteEvents.slice(beforeTrial).some(e=>e.owner_input==='ticket_load'&&e.trial===trial),`Ctrl+L immediate typing trial ${trial}`,10000);
+   const leakedH=siteEvents.slice(beforeTrial).filter(e=>(e.owner_input==='keydown'||e.owner_input==='ticket_keydown')&&e.key==='h');
+   assert.deepEqual(leakedH,[],`trial ${trial} leaked 'h' to page before omnibox focused: ${JSON.stringify(leakedH)}`);
+  }
+  await call('desktop_control',{session_id:session,viewer_id:'test-owner',owner:false,revision:10});
+  console.log(`Owner click counts + Ctrl+L immediate typing (4 trials): passed in ${(performance.now()-ownerInputStart).toFixed(0)} ms`);
+ }
  // Enroll only after the legacy regression matrix: v1 remains functional until
  // an explicit restricted assignment is installed, then cannot widen it.
  assert(profile.authority_versions.includes(2));
@@ -793,6 +1130,65 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert.equal((await call('exec',{job_id:randomUUID(),command:'true',services:[]},authority({revision:3}))).exit_code,0,'fresh revision recovers');
  console.log('Authority v2: capability denial, renewal, revocation, late renewal, expiry and v1 downgrade passed');
  await contexts({call,callWithReconnect,frames,profile,conversationId,turnId,origin,browserUrl,certificate:`${testDirectory}/tls.crt`});
+ // Clean stop (#3409) and unclean kill/start (#3408) recovery in the same container.
+ const restartStarted=performance.now();
+ const restartAuthority=(changes={})=>authority({
+  revision:4,
+  runtime_id:profile.runtime_id,
+  capabilities:{shell:true,files:true,browser:true,computer:true,developer_browser:true},
+  ...changes
+ });
+ async function restartEntrypoint(label){
+  const previousRuntime=profile?.runtime_id;
+  profile=undefined;
+  child=spawn('/usr/local/bin/nyxid-machine-entrypoint',['--machine','--browser','--computer'],{env:{...process.env,NYXID_MACHINE_SEPARATION:'require-separated',NYXID_NODE_URL:`ws://127.0.0.1:${server.address().port}/api/v1/nodes/ws`},detached:true,stdio:['ignore','pipe','pipe']});
+  for(const stream of [child.stdout,child.stderr])stream.on('data',bytes=>{output.push(bytes.toString());});
+  await waitFor(()=>profile&&profile.runtime_id!==previousRuntime&&profile.saved_login_ready===true&&profile.browser_isolated===true&&profile.commands_isolated===true,label,45000);
+ }
+ // 1. Immediate clean SIGTERM must flush localStorage in both Secure and Dev browsers.
+ for(const which of ['secure','dev']){
+  const page=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(page.status,'ok',`storage navigate ${which}: ${JSON.stringify(page)}`);
+  assert.match(page.snapshot.text,/Queue day/);
+  const btn=page.snapshot.elements.find(e=>e.label==='Switch to night');
+  assert(btn,`storage button missing in ${which}`);
+  const clicked=await call('browser',{browser:which,action:'click',ref:btn.ref},restartAuthority());
+  assert.equal(clicked.status,'ok',`storage click ${which}: ${JSON.stringify(clicked)}`);
+  assert.match(clicked.snapshot.text,/Queue night/);
+ }
+ const cleanStopAt=performance.now();
+ const cleanExit=new Promise(resolve=>child.once('exit',(code,signal)=>resolve({code,signal})));
+ process.kill(-child.pid,'SIGTERM');
+ const exited=await Promise.race([cleanExit,delay(10000).then(()=>({timeout:true}))]);
+ const cleanStopMs=performance.now()-cleanStopAt;
+ assert(!exited.timeout,`clean SIGTERM stop exceeded 10s Docker stop budget`);
+ assert.equal(exited.code,0,`clean SIGTERM must exit 0: ${JSON.stringify(exited)}`);
+ await killContainerWorkers();
+ await restartEntrypoint('clean stop restart');
+ for(const which of ['secure','dev']){
+  const persisted=await call('browser',{browser:which,action:'navigate',url:browserUrl+'storage'},restartAuthority());
+  assert.equal(persisted.status,'ok',`post-clean-stop ${which}: ${JSON.stringify(persisted)}`);
+  assert.match(persisted.snapshot.text,/Queue night/,`${which} browser must persist localStorage across immediate clean stop`);
+ }
+ // 2. Unclean SIGKILL leaves Xvfb locks, D-Bus/AT-SPI state and Singleton* symlinks;
+ //    entrypoint must clean them and recover deterministically even on PID collision.
+ try{process.kill(-child.pid,'SIGKILL');}catch{}
+ await killContainerWorkers();
+ assert(await fs.access('/tmp/.X99-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X99-lock');
+ assert(await fs.access('/tmp/.X100-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X100-lock');
+ // Simulate PID collision with an alive process (PID 1) in both Xvfb lock files.
+ for(const lock of ['/tmp/.X99-lock','/tmp/.X100-lock']){
+  await fs.chmod(lock,0o644);
+  await fs.writeFile(lock,`${String(process.pid).padStart(10,' ')}\n`);
+ }
+ await restartEntrypoint('unclean kill restart');
+ const afterKillExec=await call('exec',{job_id:randomUUID(),command:'true',services:[]},restartAuthority());
+ assert.equal(afterKillExec.exit_code,0,`exec after unclean kill: ${JSON.stringify(afterKillExec)}`);
+ const afterKillBrowser=await call('browser',{browser:'secure',action:'navigate',url:browserUrl+'storage'},restartAuthority());
+ assert.equal(afterKillBrowser.status,'ok',`browser after unclean kill: ${JSON.stringify(afterKillBrowser)}`);
+ assert.match(afterKillBrowser.snapshot.text,/Queue night/);
+ const restartMs=performance.now()-restartStarted;
+ console.log(`Clean stop (${cleanStopMs.toFixed(0)} ms) localStorage flush and unclean kill/start recovery passed in ${restartMs.toFixed(0)} ms`);
  for(const line of output.join('').split('\n').filter(line=>line.includes('secure_browser_startup')))console.log(line);
  for(const secret of [token,auth,signing.toString('hex')])assert(!output.join('').includes(secret),'node logs must not contain credentials');
  assert(!output.join('').includes('stderr-secret-fixture'),'developer diagnostics must never expose child stderr');
@@ -809,4 +1205,6 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  clearInterval(heartbeat);if(child?.pid){try{process.kill(-child.pid,'SIGTERM');}catch{}}
  for(const c of wss.clients)c.terminate();wss.close();server.close();website?.close();browserSite?.close();
  await delay(300);if(child?.pid){try{process.kill(-child.pid,'SIGKILL');}catch{}}
+ await killContainerWorkers().catch(()=>{});
+ child?.stdout?.destroy();child?.stderr?.destroy();
 }

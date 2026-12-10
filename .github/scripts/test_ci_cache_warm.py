@@ -88,6 +88,7 @@ def cache_lanes(workflow, action, coverage=None):
                 toolchain = next(s for s in job["steps"]
                                  if s.get("uses", "").startswith("dtolnay/rust-toolchain@"))
                 signature = (job["runs-on"], toolchain["uses"],
+                             toolchain.get("with", {}).get("toolchain"),
                              inputs.get("incremental", "false"), hashed_env)
                 lanes.append((inputs["shared-key"], signature, inputs, job, variables, job_id))
     return lanes

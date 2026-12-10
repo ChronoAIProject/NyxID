@@ -726,7 +726,7 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                     eprintln!("Platform:       {platform}");
                     eprintln!(
                         "Credentials:    {}",
-                        bot["credential_source"].as_str().unwrap_or("user")
+                        bot["credential_source"].as_str().unwrap_or("-")
                     );
                     eprintln!("Label:          {label}");
                     eprintln!("Bot ID:         {bot_user_id}");
@@ -1284,6 +1284,11 @@ fn write_register_summary(out: &mut dyn Write, platform: &str, result: &Value) -
 /// Human-readable channel health, shared by `channel-bot show` and `health`.
 fn write_health_lines(out: &mut dyn Write, health: &Value) -> Result<()> {
     let text = |value: &Value| value.as_str().unwrap_or("-").to_string();
+    if health["can_write"] == false {
+        writeln!(out, "{:<19} {}", "Mode:", text(&health["mode"]))?;
+        writeln!(out, "{:<19} {}", "Status:", text(&health["status"]))?;
+        return Ok(());
+    }
     let error = |value: &Value| {
         if value.is_null() {
             "-".to_string()
@@ -1355,6 +1360,17 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const ORG_UUID: &str = "00000000-0000-0000-0000-0000000000bb";
+
+    #[test]
+    fn health_output_for_a_member_does_not_invent_diagnostics() {
+        let health = serde_json::json!({"mode": "webhook", "status": "failed", "can_write": false});
+        let mut out = Vec::new();
+        super::write_health_lines(&mut out, &health).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Mode:               webhook\nStatus:             failed\n"
+        );
+    }
 
     #[test]
     fn health_output_prints_every_diagnostic_and_the_action() {

@@ -33,7 +33,7 @@ Be respectful, constructive, and inclusive. Harassment, discrimination, and bad-
 
 | Tool       | Version   | Purpose                              |
 |------------|-----------|--------------------------------------|
-| Rust       | 1.85+     | Backend and node-agent compiler      |
+| Rust       | 1.100+    | Backend and node-agent compiler      |
 | Node.js    | 20+       | Frontend build tooling               |
 | MongoDB    | 8.0       | Primary database                     |
 | Docker     | 24+       | Run MongoDB and Mailpit via Compose  |
@@ -225,6 +225,10 @@ If your change touches authentication, encryption, or credential handling, it wi
 ## Testing
 
 ### Running Tests
+
+For Docker-backed domain regression, full-schema checks, representative capacity
+tests and reproducible fixture measurements, see [Backend testing](docs/BACKEND_TESTING.md).
+The helper creates its own MongoDB replica set; a host MongoDB installation is optional.
 
 Plain Cargo builds watch this worktree's Git HEAD and HEAD reflog, so unchanged
 builds remain fresh and commits, checkouts, resets, rebases and pulls refresh

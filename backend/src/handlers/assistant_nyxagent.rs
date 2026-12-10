@@ -1880,6 +1880,15 @@ impl From<crate::models::assistant_acknowledgement::AutomationUpdateReview>
 }
 
 #[derive(Serialize)]
+pub struct MachineContextReviewResponse {
+    agent_id: String,
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    expected_revision: i64,
+}
+
+#[derive(Serialize)]
 pub struct AcknowledgementResponse {
     review_path: String,
     connect_own: Option<serde_json::Value>,
@@ -1889,6 +1898,8 @@ pub struct AcknowledgementResponse {
     authored_skill: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     automation_update: Option<AutomationUpdateReviewResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_context: Option<MachineContextReviewResponse>,
     continuation_owner: Option<&'static str>,
     continuation_receipt_id: Option<String>,
     trigger_run_id: Option<String>,
@@ -1933,9 +1944,19 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,
             activity_id: row.activity_id,
-            continuation_owner: (row.continuation_receipt_id.is_some() || row.authored_skill.is_some() || row.automation_work.is_some()).then_some("server"),
+            continuation_owner: (row.continuation_receipt_id.is_some()
+                || row.authored_skill.is_some()
+                || row.automation_work.is_some()
+                || row.machine_context.is_some())
+            .then_some("server"),
             authored_skill: row.authored_skill.map(|s| json!({"agent_id":s.agent_id,"proposal_id":s.proposal_id,"revision":s.revision,"skills_revision":s.skills_revision})),
             automation_update: row.automation_update.map(Into::into),
+            machine_context: row.machine_context.map(|action| MachineContextReviewResponse {
+                agent_id: action.agent_id,
+                node_id: action.node_id,
+                mode: action.selection.mode,
+                expected_revision: action.selection.expected_revision,
+            }),
             continuation_receipt_id: row.continuation_receipt_id,
             id: row.id,
             kind: row.kind,
@@ -1989,6 +2010,7 @@ pub async fn decide_acknowledgement(
         .await?
     {
         if card.authored_skill.is_some()
+            || card.machine_context.is_some()
             || acknowledgements::mandatory_confirmation(&card).is_some()
         {
             super::login_client_context::require_first_party_human(&auth)?;
@@ -2003,6 +2025,13 @@ pub async fn decide_acknowledgement(
             ))
             .await?;
             return Ok(Json(card.into()));
+        }
+        if card.machine_context.is_some() && matches!(body.decision, Decision::Allow) {
+            let row = Box::pin(super::machine_access::decide_and_apply_human_context(
+                &state, &auth, &id, card,
+            ))
+            .await?;
+            return Ok(Json(row.into()));
         }
     }
     let row = acknowledgements::decide(
@@ -2028,11 +2057,6 @@ pub async fn decide_acknowledgement(
             &state, &user, &row,
         ))
         .await;
-    }
-    if matches!(body.decision, Decision::Allow)
-        && let Some(action) = row.machine_context.as_ref()
-    {
-        super::machine_access::apply_human_context_action(&state, &user, action).await?;
     }
     Ok(Json(row.into()))
 }
