@@ -30,7 +30,7 @@ transient interactions, rather than workspace destinations.
 | Content / Assistant                                                                  | Explicit NyxBot Home or a private chat. `home: true` selects Home; `home: false` and a fresh `draftId` select an empty normal chat.        |
 | Content / AssistantDetails, AssistantTitleEdit, AssistantHistory, AssistantWorkingContext | Grouped chat details with a guarded title edit page and delete, agent-scoped paged history, checkpoint and guarded context reset.      |
 | Content / AssistantContext, GroupChat                                                | Contextual private and crew chats, preserving the primary chat and draft.                                                                  |
-| Content / Automations, AutomationAgentFilter, AutomationDetail, AutomationRuns, AutomationRunDetail | Read-only configured tasks with an agent filter, details, cursor-paged run history and run detail, with exact conversation links. |
+| Content / Automations, AutomationAgentFilter, AutomationDetail, AutomationRuns, AutomationRunDetail | Native automation management, agent filtering, details and cursor-paged history with exact conversation links. |
 | Content / AutomationWebhookDeliveries | Metadata and confirmed replay for retained outbound Webhook deliveries, opened from AutomationDetail. |
 | Content / Machines, MachineDetail, MachinePolicy, MachineActivity                    | Inventory, detail, owner policy, updates, saved logins and machine activity.                                                               |
 | Content / AgentMachines, AgentMachineEditor                                          | Guarded per-agent machine access.                                                                                                          |
@@ -185,11 +185,27 @@ package and pins it immediately. Remove from agent removes only that agent's
 pin. Owner approve/decline cards remain; native draft/editor/publish-from-draft
 routes are deleted. To change skill content, ask NyxBot.
 
-Native Automations are read-only by the same user decision. Editor, creation,
-preferences, invoke, toggle, delete and webhook setup paths are removed. The
-feature exposes GET only. Old authoring links resolve to the configured list or
-exact read-only detail. Guidance says “To create, run or change automations,
-ask NyxBot.” Its action opens an empty normal chat without sending text.
+Native Automations use the same first-party human trigger API as Web. The list
+opens the native creation form. Details open the editor and expose Run now,
+Pause or Resume, and Delete. Run details offer cancellation when the server
+marks a run as cancellable. The editor supports schedule and webhook sources,
+delivery and overlap settings, and shows newly issued webhook secrets once.
+New schedules use the saved owner timezone, falling back to the phone timezone
+only when no preference is saved. A refreshed preference updates an untouched
+new draft; an edited timezone and an existing schedule keep their own choice.
+History continues to display in the phone's local time.
+After a dispatched create has an uncertain outcome, the editor disables
+resubmission and returns to the unfiltered task list for review. The list must
+refresh successfully before opening another create form. A confirmed
+validation or authorization refusal remains correctable. Lost one-time webhook
+credentials require rotation in Studio; the native client never repeats a create
+to recover them. The trigger API has no general create-idempotency contract.
+The server enforces owner and agent authority. Mutations refresh authoritative
+list, detail and history reads. A queued run only confirms admission. The run
+history shows its eventual outcome and links to its exact conversation. The
+editor refreshes the task version before PATCH and submits only changed field
+groups. The trigger API does not accept an expected revision on PATCH, so a
+same-field change between the refresh and write can win on either client.
 
 Permission modes remain editable subject to the existing owner/agent-override
 contract. Chat and agent inference configuration is server-owned; native has no

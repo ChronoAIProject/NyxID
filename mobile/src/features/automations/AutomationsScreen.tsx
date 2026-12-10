@@ -1,7 +1,14 @@
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { translateApp } from "../../i18n/appTranslation";
-import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, TextInput, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import {
+  Alert,
+  AppState,
+  Pressable,
+  StyleSheet,
+  TextInput,
+  View,
+} from "react-native";
 import {
   Bell,
   CalendarClock,
@@ -10,26 +17,24 @@ import {
   CircleAlert,
   Repeat,
   Search,
-  Sparkles,
   Webhook,
   X,
 } from "lucide-react-native";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import type {
   WorkspaceContentParamList,
   WorkspaceScreenProps,
 } from "../../app/navigationTypes";
-import {
-  useOpenWorkspaceChat,
-  useWorkspaceSheet,
-} from "../../app/WorkspaceHeader";
-import { workspaceChatNavigationAction } from "../../app/workspaceChatNavigation";
-import {
-  assistantDraftKey,
-  assistantDraftStore,
-} from "../assistant/assistantDraftStore";
-import { newAssistantChatParams } from "../../app/assistantChatParams";
+import { useOpenWorkspaceChat } from "../../app/WorkspaceHeader";
+import { PrimaryButton } from "../../components/PrimaryButton";
+import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { getAuthAccountId } from "../../lib/auth/authAccount";
+import { AutomationEditor } from "./AutomationEditor";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { SkeletonCards } from "../../components/Skeleton";
 import {
@@ -67,11 +72,13 @@ import {
 } from "./automationPresentation";
 import {
   AUTOMATIONS,
+  AUTOMATION_SETTINGS,
   AutomationLoading,
   automationError,
   useAutomationRuntime,
   usePullRefresh,
 } from "./AutomationUI";
+import { UNCERTAIN_AUTOMATION_CREATE } from "./automationCreateOutcome";
 
 const STATUSES = ["all", "active", "disabled"] as const;
 const AGENTS_KEY = ["workspace", "agents", "list"] as const;
@@ -132,50 +139,125 @@ function AutomationRetry({
   );
 }
 
-// One blank, at the end: the reader finishes the sentence with when and what.
-export const AUTOMATION_SETUP_PROMPT =
-  "Hi NyxBot, help me set up a recurring automation.";
+function useAutomationAction(
+  runtime: ReturnType<typeof useAutomationRuntime>,
+  isFocused: () => boolean,
+) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    error: boolean;
+    message: string;
+  }>();
+  const running = useRef(false);
+  const mounted = useRef(true);
+  const availability = useRef(runtime);
+  availability.current = runtime;
+  const epoch = useRef(getAuthEpoch());
+  const account = useRef(getAuthAccountId());
 
-/**
- * Open a new NyxBot chat as the main chat (not a page pushed over this one)
- * with its composer already holding a starter message the owner completes.
- */
-function useStartNyxBotChat(navigation: {
-  getParent: () => { getState: () => any } | undefined;
-  dispatch: (action: any) => void;
-}) {
-  useAppLanguage();
-  const sheet = useWorkspaceSheet();
-  return (prompt: string) => {
-    const params = newAssistantChatParams();
-    assistantDraftStore.set(
-      `text:${assistantDraftKey(undefined, undefined, params.draftId)}`,
-      prompt,
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  function canAct() {
+    return (
+      mounted.current &&
+      isFocused() &&
+      availability.current.active &&
+      availability.current.online &&
+      AppState.currentState === "active" &&
+      epoch.current === getAuthEpoch() &&
+      account.current === getAuthAccountId() &&
+      !!account.current
     );
-    if (sheet) {
-      sheet.onOpenChat(params);
-      return;
+  }
+
+  async function perform(
+    action: (context: {
+      expectedAccountId: string;
+      beforeSend: () => void;
+    }) => Promise<unknown>,
+    message: string,
+    after?: () => void,
+  ) {
+    const accountId = account.current;
+    if (running.current || !canAct() || !accountId) return;
+    running.current = true;
+    setBusy(true);
+    setFeedback(undefined);
+    try {
+      await action({
+        expectedAccountId: accountId,
+        beforeSend: () => {
+          if (!canAct())
+            throw new Error(
+              translateApp("Return to this automation to continue."),
+            );
+        },
+      });
+      if (canAct()) {
+        setFeedback({ error: false, message });
+        after?.();
+      }
+    } catch (error) {
+      if (canAct())
+        setFeedback({ error: true, message: automationError(error) });
+    } finally {
+      running.current = false;
+      if (mounted.current && epoch.current === getAuthEpoch()) setBusy(false);
+      if (epoch.current === getAuthEpoch())
+        void client.invalidateQueries({ queryKey: AUTOMATIONS });
     }
-    const action = workspaceChatNavigationAction(
-      navigation.getParent()?.getState(),
-      { kind: "new", params },
-    );
-    if (action) navigation.dispatch(action);
-  };
+  }
+
+  function confirm(
+    title: string,
+    detail: string,
+    label: string,
+    commit: () => void,
+  ) {
+    if (!canAct() || running.current) return;
+    Alert.alert(title, detail, [
+      { text: translateApp("Cancel"), style: "cancel" },
+      { text: label, style: "destructive", onPress: commit },
+    ]);
+  }
+
+  return { busy, feedback, perform, confirm };
+}
+
+function AutomationActionFeedback({
+  feedback,
+}: {
+  feedback?: { error: boolean; message: string };
+}) {
+  return feedback ? (
+    <Notice
+      tone={feedback.error ? "error" : undefined}
+      message={feedback.message}
+    />
+  ) : null;
 }
 
 const STATUS_OPTIONS = [
-  { value: "all",
+  {
+    value: "all",
     get label() {
       return translateApp("All");
     },
   },
-  { value: "active",
+  {
+    value: "active",
     get label() {
       return translateApp("Active");
     },
   },
-  { value: "disabled",
+  {
+    value: "disabled",
     get label() {
       return translateApp("Paused");
     },
@@ -189,7 +271,32 @@ export function AutomationsScreen({
   useAppLanguage();
   const { colors } = useTheme();
   const runtime = useAutomationRuntime();
-  const startChat = useStartNyxBotChat(navigation);
+  const client = useQueryClient();
+  const [editor, setEditor] = useState<{
+    watchId?: string;
+    prefill?: Awaited<ReturnType<typeof automationsApi.setup>>;
+  }>();
+  const accountId = getAuthAccountId();
+  const [handledSetup, setHandledSetup] = useState<string>();
+  const [creationUncertainAt, setCreationUncertainAt] = useState<number>();
+  const [reviewingCreate, setReviewingCreate] = useState(false);
+  const setupId = route.params?.setupId;
+  const setupPending = !!setupId && setupId !== handledSetup && !editor;
+  const setup = useQuery({
+    queryKey: [...AUTOMATIONS, "setup", setupId, accountId],
+    queryFn: ({ signal }) =>
+      automationsApi.setup(setupId!, {
+        signal,
+        expectedAccountId: accountId ?? undefined,
+      }),
+    enabled: setupPending && runtime.active && runtime.online,
+    retry: false,
+    gcTime: 0,
+  });
+  function closeEditor() {
+    if (editor?.watchId) setHandledSetup(editor.watchId);
+    setEditor(undefined);
+  }
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<(typeof STATUSES)[number]>("all");
   const [agentId, setAgentId] = useState(route.params?.agentId ?? "");
@@ -205,8 +312,39 @@ export function AutomationsScreen({
     retry: false,
     refetchInterval: runtime.active ? 15_000 : false,
   });
+  const creationUncertain = creationUncertainAt !== undefined;
+  const awaitingCreateReview =
+    creationUncertain &&
+    (reviewingCreate ||
+      !list.isSuccess ||
+      list.isFetching ||
+      list.dataUpdatedAt === creationUncertainAt);
+  useEffect(() => {
+    if (
+      awaitingCreateReview ||
+      !setupPending ||
+      !setup.data ||
+      !runtime.active ||
+      !runtime.online
+    )
+      return;
+    setEditor({ watchId: setupId, prefill: setup.data });
+  }, [
+    awaitingCreateReview,
+    runtime.active,
+    runtime.online,
+    setup.data,
+    setupId,
+    setupPending,
+  ]);
   const agents = useAgents(runtime.active);
   const zone = useAutomationZone(runtime.active);
+  const settings = useQuery({
+    queryKey: [...AUTOMATION_SETTINGS, getAuthEpoch()],
+    queryFn: ({ signal }) => automationsApi.settings(signal),
+    enabled: runtime.active,
+    retry: false,
+  });
   const pull = usePullRefresh(() => list.refetch());
   useEffect(() => {
     setAgentId(route.params?.agentId ?? "");
@@ -232,10 +370,77 @@ export function AutomationsScreen({
     translateApp("All");
   return (
     <SettingsPage refreshing={pull.refreshing} onRefresh={pull.onRefresh}>
-      <AskNyxBotCard
-        colors={colors}
-        onPress={() => startChat(translateApp(AUTOMATION_SETUP_PROMPT))}
+      <PrimaryButton
+        label={translateApp("Create automation")}
+        disabled={
+          !runtime.active ||
+          !runtime.online ||
+          settings.isPending ||
+          settings.isError ||
+          (setupPending && !setup.error) ||
+          awaitingCreateReview
+        }
+        onPress={() => {
+          if (awaitingCreateReview) return;
+          setCreationUncertainAt(undefined);
+          setHandledSetup(setupId);
+          setEditor({});
+        }}
       />
+      {creationUncertain && (
+        <Notice message={translateApp(UNCERTAIN_AUTOMATION_CREATE)} />
+      )}
+      {settings.error && (
+        <AutomationRetry
+          error={settings.error}
+          label={translateApp("Retry")}
+          onRetry={() => void settings.refetch()}
+        />
+      )}
+      {setupPending && setup.error && (
+        <AutomationRetry
+          error={setup.error}
+          label={translateApp("Retry")}
+          onRetry={() => void setup.refetch()}
+        />
+      )}
+      {editor && (
+        <AutomationEditor
+          key={editor.watchId ?? "new"}
+          agents={agents.data?.agents ?? []}
+          agentId={agentId || undefined}
+          defaultTimezone={settings.data?.timezone ?? zone}
+          prefill={editor.prefill}
+          watchId={editor.watchId}
+          onDismiss={closeEditor}
+          onCreateUncertain={async () => {
+            const epoch = getAuthEpoch();
+            setCreationUncertainAt(list.dataUpdatedAt);
+            setReviewingCreate(true);
+            setSearch("");
+            setStatus("all");
+            setAgentId("");
+            closeEditor();
+            try {
+              // Refetch can reuse an initial read whose snapshot predates the create.
+              await client.cancelQueries({
+                queryKey: [...AUTOMATIONS, "list"],
+                exact: true,
+              });
+              if (epoch !== getAuthEpoch() || accountId !== getAuthAccountId())
+                return;
+              await list.refetch();
+            } finally {
+              setReviewingCreate(false);
+            }
+          }}
+          onSaved={(automation) => {
+            closeEditor();
+            void client.invalidateQueries({ queryKey: AUTOMATIONS });
+            navigation.push("AutomationDetail", { id: automation.id });
+          }}
+        />
+      )}
       <View style={styles.filters}>
         <View style={[styles.search, { backgroundColor: colors.segmentTrack }]}>
           <Search size={17} color={colors.textMuted} accessible={false} />
@@ -292,13 +497,15 @@ export function AutomationsScreen({
         {statusMenu.popup}
       </View>
       {!runtime.online && (
-        <Notice message={translateApp(
+        <Notice
+          message={translateApp(
             "You’re offline. Reconnect to refresh automations.",
           )}
         />
       )}
       {list.isPending && (
-        <SkeletonCards accessibilityLabel={translateApp("Loading automations")}
+        <SkeletonCards
+          accessibilityLabel={translateApp("Loading automations")}
         />
       )}
       {list.error && (
@@ -326,11 +533,15 @@ export function AutomationsScreen({
                   : undefined
               }
               target={automationTarget(row, agents.data?.agents)}
-              onPress={() => navigation.push("AutomationDetail", { id: row.id })}
+              onPress={() =>
+                navigation.push("AutomationDetail", { id: row.id })
+              }
             />
           ))}
           {!rows.length && (
-            <View style={[styles.card, { backgroundColor: colors.groupedFill }]}>
+            <View
+              style={[styles.card, { backgroundColor: colors.groupedFill }]}
+            >
               <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
                 {list.data.triggers.length
                   ? translateApp("No matching automations")
@@ -340,7 +551,7 @@ export function AutomationsScreen({
                 {list.data.triggers.length
                   ? translateApp("Try another search, agent or status.")
                   : translateApp(
-                      "Ask NyxBot to run something for you on a schedule or when an event arrives.",
+                      "Create an automation to run on a schedule or when an event arrives.",
                     )}
               </Text>
             </View>
@@ -348,50 +559,6 @@ export function AutomationsScreen({
         </View>
       )}
     </SettingsPage>
-  );
-}
-
-/** Creation happens in chat, so the way in sits first on the page. */
-function AskNyxBotCard({
-  colors,
-  onPress,
-}: {
-  colors: ThemeColors;
-  onPress: () => void;
-}) {
-  useAppLanguage();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={translateApp("Ask NyxBot")}
-      accessibilityHint={translateApp(
-        "Opens a new NyxBot chat with a message to finish describing your automation",
-      )}
-      onPress={onPress}
-      style={({ pressed }) => [
-        styles.ask,
-        {
-          backgroundColor: colors.primaryTone.bg,
-          borderColor: colors.primaryTone.border,
-        },
-        pressed && { opacity: 0.7 },
-      ]}
-    >
-      <View style={[styles.askIcon, { backgroundColor: colors.primary }]}>
-        <Sparkles size={18} color={colors.onPrimary} />
-      </View>
-      <View style={styles.askText}>
-        <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
-          {translateApp("Ask NyxBot")}
-        </Text>
-        <Text style={[styles.cardMeta, { color: colors.textSecondary }]}>
-          {translateApp(
-            "Start a chat to set up an automation. Just finish the sentence with when it runs and what it does.",
-          )}
-        </Text>
-      </View>
-      <ChevronRight size={18} color={colors.textMuted} />
-    </Pressable>
   );
 }
 
@@ -416,7 +583,9 @@ function FilterChip({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
-      accessibilityHint={menu ? translateApp("Opens a menu")
+      accessibilityHint={
+        menu
+          ? translateApp("Opens a menu")
           : translateApp("Opens the agent list")
       }
       onPress={onPress}
@@ -492,7 +661,9 @@ function AutomationCard({
         {agent ? (
           <AgentAvatar agent={agent} size="sm" />
         ) : (
-          <View style={[styles.cardIcon, { backgroundColor: colors.segmentTrack }]}>
+          <View
+            style={[styles.cardIcon, { backgroundColor: colors.segmentTrack }]}
+          >
             {row.delivery.type === "notification" ? (
               <Bell size={15} color={colors.textSecondary} />
             ) : (
@@ -517,7 +688,11 @@ function AutomationCard({
         <View
           style={[
             styles.status,
-            { backgroundColor: active ? colors.successSoft : colors.segmentTrack },
+            {
+              backgroundColor: active
+                ? colors.successSoft
+                : colors.segmentTrack,
+            },
           ]}
         >
           <View
@@ -625,6 +800,9 @@ export function AutomationDetailScreen({
 }: NativeStackScreenProps<WorkspaceContentParamList, "AutomationDetail">) {
   useAppLanguage();
   const runtime = useAutomationRuntime();
+  const [editing, setEditing] = useState(false);
+  const client = useQueryClient();
+  const actions = useAutomationAction(runtime, navigation.isFocused);
   const detail = useQuery({
     queryKey: [...AUTOMATIONS, "detail", route.params.id],
     queryFn: ({ signal }) => automationsApi.detail(route.params.id, signal),
@@ -636,6 +814,13 @@ export function AutomationDetailScreen({
   const zone = useAutomationZone(runtime.active);
   const pull = usePullRefresh(() => detail.refetch());
   const row = detail.data;
+  const targetAgentId =
+    row?.delivery.type === "assistant" ? row.delivery.agent_id : undefined;
+  const restricted = agents.data?.agents.some(
+    (agent) => agent.id === targetAgentId && agent.can_use === false,
+  );
+  const actionsDisabled =
+    !runtime.active || !runtime.online || actions.busy || !!detail.error;
   const target = row ? automationTarget(row, agents.data?.agents) : "";
   const nextRuns = row
     ? row.status === "active" && row.source === "schedule"
@@ -670,6 +855,87 @@ export function AutomationDetailScreen({
       )}
       {row && (
         <>
+          <AutomationActionFeedback feedback={actions.feedback} />
+          <SettingsGroup
+            title={translateApp("Automation actions")}
+            inset={false}
+          >
+            <SettingsRow
+              label={translateApp("Run now")}
+              tone="action"
+              disabled={
+                actionsDisabled || row.status !== "active" || restricted
+              }
+              onPress={() =>
+                void actions.perform(
+                  (context) => automationsApi.runNow(row.id, context),
+                  translateApp("Run queued"),
+                )
+              }
+            />
+            <SettingsRow
+              label={translateApp("Edit automation")}
+              disabled={actionsDisabled}
+              onPress={() => setEditing(true)}
+            />
+            <SettingsRow
+              label={
+                row.status === "active"
+                  ? translateApp("Pause automation")
+                  : translateApp("Resume automation")
+              }
+              tone="action"
+              disabled={
+                actionsDisabled || (row.status !== "active" && restricted)
+              }
+              onPress={() => {
+                const status = row.status === "active" ? "disabled" : "active";
+                void actions.perform(
+                  (context) =>
+                    automationsApi.update(row.id, { status }, context),
+                  status === "disabled"
+                    ? translateApp("Automation paused")
+                    : translateApp("Automation resumed"),
+                );
+              }}
+            />
+            <SettingsRow
+              label={translateApp("Delete automation")}
+              tone="danger"
+              disabled={actionsDisabled}
+              onPress={() =>
+                actions.confirm(
+                  translateApp("Delete automation"),
+                  translateApp("Delete {{label}} and stop future runs?", {
+                    label: row.label,
+                  }),
+                  translateApp("Delete"),
+                  () =>
+                    void actions.perform(
+                      (context) => automationsApi.remove(row.id, context),
+                      translateApp("Automation deleted"),
+                      () => navigation.goBack(),
+                    ),
+                )
+              }
+            />
+          </SettingsGroup>
+          {editing && (
+            <AutomationEditor
+              row={row}
+              agents={agents.data?.agents ?? []}
+              defaultTimezone={zone}
+              onDismiss={() => setEditing(false)}
+              onSaved={(automation) => {
+                client.setQueryData(
+                  [...AUTOMATIONS, "detail", automation.id],
+                  automation,
+                );
+                void client.invalidateQueries({ queryKey: AUTOMATIONS });
+                setEditing(false);
+              }}
+            />
+          )}
           <SettingsGroup inset={false} footer={pause || undefined}>
             <SettingsRow label={translateApp("Name")} value={row.label} />
             <SettingsRow
@@ -677,8 +943,10 @@ export function AutomationDetailScreen({
               value={automationStatusLabel(row.status)}
             />
             <SettingsRow label={translateApp("Runs for")} value={target} />
-            <SettingsRow label={translateApp("Starts")}
-              value={automationSourceLabel(row)} />
+            <SettingsRow
+              label={translateApp("Starts")}
+              value={automationSourceLabel(row)}
+            />
           </SettingsGroup>
           <SettingsGroup
             title={translateApp("Schedule")}
@@ -705,7 +973,8 @@ export function AutomationDetailScreen({
             {nextRuns.map((at, index) => (
               <SettingsRow
                 key={at}
-                label={index === 0 ? translateApp("Next run") : translateApp("Then")
+                label={
+                  index === 0 ? translateApp("Next run") : translateApp("Then")
                 }
                 value={formatAutomationTime(at, zone)}
               />
@@ -767,42 +1036,9 @@ export function AutomationDetailScreen({
               />
             </SettingsGroup>
           )}
-          <AutomationGuidance label={row.label} navigation={navigation} />
         </>
       )}
     </SettingsPage>
-  );
-}
-
-/** Ask NyxBot: the one way to create, run or change an automation. */
-/** Details are read-only here; changes go through NyxBot. */
-function AutomationGuidance({
-  label,
-  navigation,
-}: {
-  label: string;
-  navigation: Parameters<typeof useStartNyxBotChat>[0];
-}) {
-  useAppLanguage();
-  const startChat = useStartNyxBotChat(navigation);
-  return (
-    <SettingsGroup
-      inset={false}
-      footer={translateApp("To run or change this automation, ask NyxBot.")}
-    >
-      <SettingsRow
-        tone="action"
-        label={translateApp("Ask NyxBot")}
-        onPress={() =>
-          startChat(
-            translateApp(
-              'Hi NyxBot, I\'d like to change my automation "{{label}}".',
-              { label: label },
-            ),
-          )
-        }
-      />
-    </SettingsGroup>
   );
 }
 
@@ -818,7 +1054,8 @@ function AutomationDelivery({ row }: { row: Automation }) {
         <SettingsGroup title={translateApp("Delivery")} inset={false}>
           <SettingsRow
             label={translateApp("Thread")}
-            value={d.thread_policy ??
+            value={
+              d.thread_policy ??
               translateApp("Default for this agent and source")
             }
           />
@@ -894,7 +1131,17 @@ export function AutomationRunsScreen({
                 detail={detail}
                 value={value}
                 valueTone={run.outcome === "failed" ? "danger" : "default"}
-                accessibilityLabel={(detail ? translateApp("Run scheduled {{label}}, {{amount}}. {{details}}", { label: label, amount: value, details: detail }) : translateApp("Run scheduled {{label}}, {{amount}}", { label: label, amount: value }))}
+                accessibilityLabel={
+                  detail
+                    ? translateApp(
+                        "Run scheduled {{label}}, {{amount}}. {{details}}",
+                        { label: label, amount: value, details: detail },
+                      )
+                    : translateApp("Run scheduled {{label}}, {{amount}}", {
+                        label: label,
+                        amount: value,
+                      })
+                }
                 accessibilityHint={translateApp("Opens this run")}
                 onPress={() =>
                   navigation.push("AutomationRunDetail", {
@@ -917,7 +1164,8 @@ export function AutomationRunsScreen({
             <SettingsRow
               tone="action"
               label={
-                history.isFetchingNextPage ? translateApp("Loading…")
+                history.isFetchingNextPage
+                  ? translateApp("Loading…")
                   : translateApp("Load Older Runs")
               }
               accessibilityLabel={translateApp("Load older runs")}
@@ -934,12 +1182,14 @@ export function AutomationRunsScreen({
 
 /** Run history › one run: its times, outcome and thread. */
 export function AutomationRunDetailScreen({
+  navigation,
   route,
 }: NativeStackScreenProps<WorkspaceContentParamList, "AutomationRunDetail">) {
   useAppLanguage();
   const openChat = useOpenWorkspaceChat();
   const runtime = useAutomationRuntime();
   const zone = useAutomationZone(runtime.active);
+  const actions = useAutomationAction(runtime, navigation.isFocused);
   // Shares the run history cache, so the run opens without another request.
   const history = useAutomationRuns(route.params.id, runtime.active);
   const run: AutomationRun | undefined = uniqueAutomationRuns(
@@ -957,7 +1207,8 @@ export function AutomationRunDetailScreen({
             onRetry={() => void history.refetch()}
           />
         ) : (
-          <Notice message={translateApp(
+          <Notice
+            message={translateApp(
               "This run is no longer in the recent run history.",
             )}
           />
@@ -968,6 +1219,40 @@ export function AutomationRunDetailScreen({
   const reason = automationReason(run.reason);
   return (
     <SettingsPage>
+      <AutomationActionFeedback feedback={actions.feedback} />
+      {run.can_cancel && (
+        <SettingsGroup inset={false}>
+          <SettingsRow
+            label={translateApp("Cancel run")}
+            tone="danger"
+            disabled={
+              !runtime.active ||
+              !runtime.online ||
+              actions.busy ||
+              !!history.error
+            }
+            onPress={() =>
+              actions.confirm(
+                translateApp("Cancel this automation run?"),
+                translateApp(
+                  "Stop this run and its delegated work. Completed actions remain completed.",
+                ),
+                translateApp("Cancel run"),
+                () =>
+                  void actions.perform(
+                    (context) =>
+                      automationsApi.cancelRun(
+                        route.params.id,
+                        run.id,
+                        context,
+                      ),
+                    translateApp("Run cancellation requested"),
+                  ),
+              )
+            }
+          />
+        </SettingsGroup>
+      )}
       <SettingsGroup
         inset={false}
         footer={
@@ -1067,7 +1352,12 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     borderWidth: 1,
   },
-  chipLabel: { ...typeScale.small, fontSize: 15, lineHeight: 20, flexShrink: 1 },
+  chipLabel: {
+    ...typeScale.small,
+    fontSize: 15,
+    lineHeight: 20,
+    flexShrink: 1,
+  },
   cards: { gap: spacing.md },
   card: {
     borderRadius: radius.lg,
@@ -1103,20 +1393,4 @@ const styles = StyleSheet.create({
   statusDot: { width: 7, height: 7, borderRadius: 4 },
   statusLabel: { ...typeScale.small, fontSize: 13, lineHeight: 17 },
   footnote: { ...typeScale.small, paddingHorizontal: spacing.xxl },
-  ask: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.md,
-    borderRadius: radius.lg,
-    borderWidth: 1,
-    padding: spacing.lg + 2,
-  },
-  askIcon: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  askText: { flex: 1, minWidth: 0, gap: 2 },
 });
