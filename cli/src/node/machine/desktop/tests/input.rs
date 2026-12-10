@@ -99,7 +99,10 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     let mut fixture = TestDesktopFixture::new(Arc::new(move |_tool, _args| {
         match fail_flag.load(std::sync::atomic::Ordering::Acquire) {
             1 => bail!("simulated driver failure with secret-value-do-not-leak"),
-            2 => Err(DesktopInputFailure::PasteNotAccepted.into()),
+            2 => Err(super::super::native_input::NativeInputError::not_started(
+                DesktopInputFailure::PasteNotAccepted,
+            )
+            .into()),
             _ => Ok(()),
         }
     }))
@@ -172,7 +175,7 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     assert_eq!(err3["limit_bytes"], OWNER_FIELD_TEXT_MAX_BYTES);
     assert!(!err3.to_string().contains("SECRET-OVERFLOW"));
 
-    // 4. Reset field with Enter, then trigger an OS driver refusal.
+    // 4. Reset the field with Enter, then refuse a paste before native dispatch.
     let f6 =
         fixture.binary_input_frame(6, 1, "press_key", json!({"key": "ENTER"}), &fixture.secret);
     fixture.runtime.binary(&f6).await;
@@ -197,16 +200,19 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     .await
     .expect("enter flushed owner field");
 
-    fail_mode.store(1, std::sync::atomic::Ordering::Release);
+    fail_mode.store(2, std::sync::atomic::Ordering::Release);
     let f7 =
         fixture.binary_input_frame(7, 1, "type_text", json!({"text": "hello"}), &fixture.secret);
     fixture.runtime.binary(&f7).await;
     let err4 = fixture.recv_activity_json().await;
-    assert_eq!(err4["reason"], "input_refused");
-    assert!(!err4.to_string().contains("secret-value-do-not-leak"));
+    assert_eq!(err4["tool"], "");
+    assert_eq!(err4["event"], "input_error");
+    assert_eq!(err4["input_tool"], "type_text");
+    assert_eq!(err4["reason"], "paste_not_accepted");
+    assert_eq!(err4["code"], 12407);
 
-    // 5. Clipboard paste timeout/rejection emits stable metadata-only paste_not_accepted.
-    fail_mode.store(2, std::sync::atomic::Ordering::Release);
+    // 5. An uncertain native driver failure still emits a metadata-only error.
+    fail_mode.store(1, std::sync::atomic::Ordering::Release);
     let f8 = fixture.binary_input_frame(
         8,
         1,
@@ -219,7 +225,8 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     assert_eq!(err5["tool"], "");
     assert_eq!(err5["event"], "input_error");
     assert_eq!(err5["input_tool"], "type_text");
-    assert_eq!(err5["reason"], "paste_not_accepted");
+    assert_eq!(err5["reason"], "input_refused");
+    assert!(!err5.to_string().contains("secret-value-do-not-leak"));
     assert_eq!(err5["code"], 12407);
     assert!(!err5.to_string().contains("交接-secret-paste"));
 
@@ -284,6 +291,14 @@ async fn out_of_order_and_unauthenticated_binary_frames_cannot_corrupt_order_or_
     .await
     .expect("valid frames 2 and 3 applied");
     assert_eq!(*recorded.lock().unwrap(), vec!["first", "second"]);
+    // The hook records the native write before the FIFO worker confirms it.
+    let completed = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.runtime.desktop.input_serial.lock(),
+    )
+    .await
+    .expect("valid frames confirmed by the FIFO worker");
+    drop(completed);
 
     // Hand-back followed by stale-revision input must not emit a spurious error.
     let hand_back = fixture

@@ -786,9 +786,13 @@ logging to a website and then hand back the control to nyxbot".
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
     up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
     chunk to native input, it reserves the worst-case redaction cost for that
-    field. The node commits the field before `click`, `drag`,
-    non-`BACKSPACE` `press_key`, `hotkey`, or control change. Disconnect and
-    context disposal finalize admitted text before clearing field state. The web
+    field. The node commits the confirmed field before `click`, `drag`,
+    non-`BACKSPACE` `press_key`, `hotkey`, or control change. Hand-back,
+    disconnect, and context disposal cancel in-flight delivery while owner
+    exclusion holds. A refusal proven to occur before native dispatch retains
+    the last confirmed value. An ambiguous delivery holds the field and its
+    reservation and refuses further input and controller changes for that
+    desktop. The web
     viewer splits pastes up to the remaining field budget into ordered
     code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
     surrogate pair) and refuses pastes over the limit before sending any frame,

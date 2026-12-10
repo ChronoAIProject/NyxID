@@ -182,7 +182,10 @@ async fn disconnect_commits_pending_field_and_requires_fresh_control() {
 async fn rejected_backspace_does_not_forget_native_field_contents() {
     let fixture = TestDesktopFixture::new(Arc::new(|tool, arguments| {
         if tool == "press_key" && arguments["key"] == "BACKSPACE" {
-            bail!("synthetic key failure");
+            return Err(super::super::native_input::NativeInputError::not_started(
+                DesktopInputFailure::InputRefused,
+            )
+            .into());
         }
         Ok(())
     }))

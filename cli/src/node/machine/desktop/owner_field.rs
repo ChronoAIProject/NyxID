@@ -1,18 +1,44 @@
 use nyxid_machine::text::{RedactionReservation, Redactor};
+use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{DesktopInputFailure, owner_input::OWNER_FIELD_TEXT_MAX_BYTES};
+
+#[derive(Clone, Copy)]
+enum FieldEdit {
+    Append { prior_bytes: usize },
+    Backspace,
+}
+
+#[derive(Default)]
+enum NativeDelivery {
+    #[default]
+    Confirmed,
+    InFlight {
+        operation: Uuid,
+        edit: FieldEdit,
+    },
+    Uncertain,
+}
+
+pub(super) enum DeliveryOutcome {
+    Applied,
+    NotStarted,
+    Uncertain,
+}
 
 #[derive(Default)]
 pub(in crate::node::machine) struct OwnerField {
     text: Zeroizing<String>,
     reservation: Option<RedactionReservation>,
+    delivery: NativeDelivery,
     paused: bool,
     suspended: bool,
 }
 
 impl OwnerField {
     pub(super) fn admit(&self) -> Result<(), DesktopInputFailure> {
+        self.require_confirmed()?;
         if self.paused {
             return Err(DesktopInputFailure::RedactionPaused);
         }
@@ -22,17 +48,17 @@ impl OwnerField {
         Ok(())
     }
 
-    pub(in crate::node::machine) fn append(
+    pub(super) fn begin_text(
         &mut self,
         registry: &mut Redactor,
         value: &str,
-    ) -> Result<(), DesktopInputFailure> {
+    ) -> Result<Option<Uuid>, DesktopInputFailure> {
         self.admit()?;
         if value.len() > OWNER_FIELD_TEXT_MAX_BYTES - self.text.len() {
             return Err(DesktopInputFailure::FieldLimitExceeded);
         }
         if value.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         if self.reservation.is_none() {
             match registry.reserve_field(OWNER_FIELD_TEXT_MAX_BYTES) {
@@ -43,17 +69,65 @@ impl OwnerField {
                 }
             }
         }
-        // Keep the attempted value even when native input is interrupted. Native
-        // failure cannot prove that none of the value reached the field.
+        let prior_bytes = self.text.len();
         self.text.push_str(value);
+        Ok(Some(self.begin_edit(FieldEdit::Append { prior_bytes })))
+    }
+
+    pub(super) fn begin_backspace(&mut self) -> Option<Uuid> {
+        if self.text.is_empty() {
+            return None;
+        }
+        Some(self.begin_edit(FieldEdit::Backspace))
+    }
+
+    fn begin_edit(&mut self, edit: FieldEdit) -> Uuid {
+        let operation = Uuid::new_v4();
+        self.delivery = NativeDelivery::InFlight { operation, edit };
+        operation
+    }
+
+    pub(super) fn complete(
+        &mut self,
+        id: Uuid,
+        outcome: DeliveryOutcome,
+    ) -> Result<(), DesktopInputFailure> {
+        let NativeDelivery::InFlight { operation, edit } = self.delivery else {
+            return Err(DesktopInputFailure::DeliveryUncertain);
+        };
+        if operation != id {
+            return Err(DesktopInputFailure::DeliveryUncertain);
+        }
+        match (outcome, edit) {
+            (DeliveryOutcome::Uncertain, _) => {
+                self.delivery = NativeDelivery::Uncertain;
+                return Ok(());
+            }
+            (DeliveryOutcome::Applied, FieldEdit::Backspace) => {
+                self.text.pop();
+            }
+            (DeliveryOutcome::NotStarted, FieldEdit::Append { prior_bytes }) => {
+                // Replace the buffer so the rejected suffix is zeroized as well.
+                self.text = Zeroizing::new(self.text[..prior_bytes].to_owned());
+            }
+            _ => {}
+        }
+        self.delivery = NativeDelivery::Confirmed;
         Ok(())
     }
 
-    pub(super) fn backspace(&mut self) {
-        self.text.pop();
+    fn require_confirmed(&self) -> Result<(), DesktopInputFailure> {
+        match self.delivery {
+            NativeDelivery::Confirmed => Ok(()),
+            NativeDelivery::InFlight { .. } | NativeDelivery::Uncertain => {
+                Err(DesktopInputFailure::DeliveryUncertain)
+            }
+        }
     }
 
     pub(super) fn finish(&mut self, registry: &mut Redactor) -> Result<(), DesktopInputFailure> {
+        // Exact-pattern redaction cannot cover every possible partially delivered field.
+        self.require_confirmed()?;
         if self.reservation.is_none() && self.text.is_empty() {
             return Ok(());
         }
@@ -79,11 +153,25 @@ impl OwnerField {
     }
 
     pub(super) fn can_expire(&self) -> bool {
-        self.reservation.is_none() && self.text.is_empty()
+        self.reservation.is_none()
+            && self.text.is_empty()
+            && matches!(self.delivery, NativeDelivery::Confirmed)
     }
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(in crate::node::machine) fn append(
+        &mut self,
+        registry: &mut Redactor,
+        value: &str,
+    ) -> Result<(), DesktopInputFailure> {
+        if let Some(id) = self.begin_text(registry, value)? {
+            self.complete(id, DeliveryOutcome::Applied)?;
+        }
+        Ok(())
     }
 }

@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 mod control;
 mod input_queue;
+mod native_input;
 mod owner_field;
 mod owner_input;
 
