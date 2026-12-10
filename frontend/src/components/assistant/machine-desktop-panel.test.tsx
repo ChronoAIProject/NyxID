@@ -1196,21 +1196,27 @@ it.each([
   { tool: "click", clientX: 52, clientY: 61, args: { button: "left", count: 1, x: 52, y: 61 } },
   {
     tool: "drag", clientX: 90, clientY: 110,
-    args: { button: "left", from_x: 50, from_y: 60, to_x: 90, to_y: 110, duration_ms: 40 },
+    args: { button: "left", from_x: 50, from_y: 60, to_x: 90, to_y: 110 },
   },
-])("cancels the queued move on pointer press and uses the $tool coordinates", async ({ tool, clientX, clientY, args }) => {
+].flatMap((action) => ["mouse", "touch"].flatMap((pointerType) =>
+  [10, 40].map((releaseAt) => ({ ...action, pointerType, releaseAt })),
+)))("cancels queued movement across a $pointerType $tool released at $releaseAt ms", async ({ tool, clientX, clientY, args, pointerType, releaseAt }) => {
   const { canvas, socket, move } = await setupCursorInput();
   move(10);
   move(20);
-  fireEvent.pointerDown(canvas, { pointerId: 1, isPrimary: true, clientX: 50, clientY: 60, button: 0 });
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType, isPrimary: true, clientX: 50, clientY: 60, button: 0 });
   move(70);
-  act(() => vi.advanceTimersByTime(40));
+  act(() => vi.advanceTimersByTime(releaseAt));
   expect(socket.send).toHaveBeenCalledTimes(1);
-  fireEvent.pointerUp(canvas, { pointerId: 1, isPrimary: true, clientX, clientY });
-  expect(sentDesktopInputs(socket)).toEqual([
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType, isPrimary: true, clientX, clientY });
+  const expected = [
     { tool: "move_cursor", arguments: { x: 10, y: 10 } },
-    { tool, arguments: args },
-  ]);
+    { tool, arguments: tool === "drag" ? { ...args, duration_ms: releaseAt } : args },
+  ];
+  expect(sentDesktopInputs(socket)).toEqual(expected);
+  // No queued hover may follow release while the node executes its paced drag.
+  act(() => vi.advanceTimersByTime(600));
+  expect(sentDesktopInputs(socket)).toEqual(expected);
 });
 
 it.each(["hand back", "lose control", "close", "reconnect", "switch", "unmount"])(
