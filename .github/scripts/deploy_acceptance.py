@@ -1,6 +1,7 @@
 """SM-01 smoke checks, deployment identity, supersession, summary and commit status."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import threading
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -20,13 +22,16 @@ from deploy_images import DIGEST, DeployError, TARGETS, https_url, load_target, 
 
 
 MANIFEST_PATH = Path(__file__).resolve().with_name("deploy_checks.json")
-SM01_SECONDS = 30
+# Runners reach Tokyo over a high-latency path; the shared budget covers
+# every SM-01 request, including retries, with room for slow handshakes.
+SM01_SECONDS = 60
 IDENTITY_SECONDS = 10
 REQUEST_TIMEOUT = 5
 MAX_JSON_BYTES = 256 * 1024
 MAX_HTML_BYTES = 2 * 1024 * 1024
 ASSET_PREFIX_BYTES = 1024
 MAX_ASSETS = 64
+ASSET_CONCURRENCY = 8
 RETRYABLE_STATUSES = frozenset({502, 503, 504})
 RETRY_DELAY_SECONDS = 1
 CHECKS_REPORT_NAME = "post-deploy-checks.json"
@@ -301,12 +306,15 @@ def _run_sm01_check(runner, target, sha, state, get):
     backend_origin = _origin(target.backend.version_url)
     frontend_origin = _origin(target.frontend.version_url)
     retries = 0
+    # Asset fetches call `fetch` from worker threads.
+    retries_lock = threading.Lock()
 
     def fetch(url, *, max_bytes=MAX_JSON_BYTES, partial=False):
         nonlocal retries
         status, headers, body, truncated, retried = get(url, max_bytes=max_bytes, partial=partial)
         if retried:
-            retries += 1
+            with retries_lock:
+                retries += 1
         return status, headers, body, truncated
 
     def finish(status_label, reason=None, evidence=None):
@@ -524,10 +532,9 @@ def _run_sm01_check(runner, target, sha, state, get):
                     return finish("FAIL", "shell_build_id_mismatch", {"shell": shell_path})
             selected = _select_assets(assets, MAX_ASSETS)
             checked = 0
-            for asset in selected:
-                a_status, a_headers, a_body, _ = fetch(
-                    frontend_origin + "/" + asset, max_bytes=ASSET_PREFIX_BYTES, partial=True,
-                )
+            for asset, (a_status, a_headers, a_body) in zip(
+                selected, _fetch_assets(frontend_origin, selected, fetch),
+            ):
                 if a_status != 200:
                     return finish("FAIL", f"asset_http_{a_status}", {
                         "assets_checked": checked, "assets_total": len(selected), "http_status": a_status,
@@ -554,6 +561,28 @@ def _run_sm01_check(runner, target, sha, state, get):
         if error.retried:
             retries += 1
         return finish("FAIL", f"transport_{error}", {})
+
+
+def _fetch_assets(origin, assets, fetch):
+    """Fetch asset prefixes concurrently and yield results in list order.
+
+    Each request opens its own connection, so sequential fetches spend most of
+    the shared deadline on handshakes. The first failure is still reported in
+    list order. A transport error surfaces when its result is reached.
+    """
+    pool = ThreadPoolExecutor(max_workers=ASSET_CONCURRENCY)
+    try:
+        futures = [
+            pool.submit(fetch, origin + "/" + asset, max_bytes=ASSET_PREFIX_BYTES, partial=True)
+            for asset in assets
+        ]
+        for future in futures:
+            status, headers, body, _ = future.result()
+            yield status, headers, body
+    finally:
+        # Never wait past the SIGALRM deadline for requests still in flight;
+        # each is bounded by REQUEST_TIMEOUT and the prefix size.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _select_assets(assets, limit):
