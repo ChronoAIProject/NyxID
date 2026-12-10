@@ -462,6 +462,21 @@ pauses future work with a reason. A database/transient lookup error defers work
 instead of disabling the trigger. Owner timezone is an additive NyxBot setting;
 `owner_timezone` on create_schedule saves an explicitly supplied answer when
 NyxBot asks. Web settings default the field from the browser.
+On iOS and Android, Settings → Automation preferences shows the owner timezone,
+minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
+save sends the changed fields to the first-party owner settings endpoint.
+Dirty preference edits require confirmation before leaving the settings sheet;
+pending saves block dismissal. A successful save releases those guards before
+returning to Settings, while a failed save retains the draft.
+The confirmed timezone also updates the same account's cached default for native
+automation creation. Existing schedules and explicitly edited drafts retain
+their own timezone.
+The timezone input suggests the device timezone when the owner has no saved
+timezone. Existing cron schedules keep their stored timezone. The same screen
+links to Studio Triggers for webhook secrets. Automations with an outbound
+Webhook destination offer Webhook deliveries from their native details. This
+history shows recorded HTTP delivery attempts and supports explicit replay of
+retained events for users with write access. See the [Triggers API](API.md#inbound-triggers).
 The list retains one denormalized last-outcome snapshot on each trigger so it
 needs no per-row history queries; that status snapshot lasts until a later run
 or trigger deletion. The paged run-history collection itself has the 90-day TTL.

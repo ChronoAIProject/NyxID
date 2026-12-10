@@ -49,6 +49,8 @@ import { DisplaySettingsScreen } from "../features/account/DisplaySettingsScreen
 import { VoiceSettingsScreen } from "../features/account/VoiceSettingsScreen";
 import { AppleWatchSettingsScreen } from "../features/account/AppleWatchSettingsScreen";
 import { NotificationSettingsScreen } from "../features/account/NotificationSettingsScreen";
+import { AutomationPreferencesScreen } from "../features/automations/AutomationPreferencesScreen";
+import { AutomationWebhookDeliveriesScreen } from "../features/automations/AutomationWebhookDeliveriesScreen";
 import { PrivacySettingsScreen } from "../features/account/PrivacySettingsScreen";
 import {
   ProfileFieldEditScreen,
@@ -615,6 +617,11 @@ function WorkspaceNavigator() {
         options={{ title: t("Run history") }}
       />
       <ContentStack.Screen
+        name="AutomationWebhookDeliveries"
+        component={AutomationWebhookDeliveriesScreen}
+        options={{ title: t("Webhook deliveries") }}
+      />
+      <ContentStack.Screen
         name="AutomationRunDetail"
         component={AutomationRunDetailScreen}
         options={{ title: t("Run") }}
@@ -785,6 +792,11 @@ function SettingsSheetRoute({
             name="NotificationSettings"
             component={NotificationSettingsScreen}
             options={{ title: t("Notifications") }}
+          />
+          <SheetStack.Screen
+            name="AutomationPreferences"
+            component={AutomationPreferencesScreen}
+            options={{ title: t("Automation preferences") }}
           />
           <SheetStack.Screen
             name="DisplaySettings"
