@@ -9425,8 +9425,9 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `DELETE /api/v1/triggers/{id}`
 - `POST /api/v1/triggers/{id}/rotate-secret`
 - `POST /api/v1/triggers/{id}/rotate-delivery-secret` for webhook targets; returns a replacement `delivery_signing_secret` and `key_id` once.
-- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100).
-- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` to replay a retained encrypted envelope.
+- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100). For a webhook destination, `webhook` contains the trigger label, destination origin, configuration `revision`, and `can_redeliver` for the current actor. The owner and organization admins can replay. Organization members and viewers can read delivery history.
+- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` sends a retained encrypted envelope and returns the recorded result. Replay rejects expired records even before MongoDB removes them.
+- `POST /api/v1/triggers/{id}/deliveries/replay` is the first-party human replay operation used by native clients. It accepts `event_id`, `expected_revision` from `webhook.revision`, and `expected_attempts` from the selected delivery. Admission atomically fences the displayed configuration revision while claiming the selected attempt. A changed configuration, a pending delivery or a stale attempt count returns HTTP 409 before sending. Replay preserves the configuration generation used by active automation runs, and a refused claim leaves its admission fence unchanged. Configuration changes after admission do not cancel its captured send. The response is the same recorded delivery result as `redeliver`.
 - `POST /api/v1/triggers/preview` with `{"schedule": ...}` returns a `description` and `next_runs` for a schedule specification.
 - `GET /api/v1/triggers/setup/{id}` returns the owner's pending NyxBot setup-link prefill for an automation form.
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.

@@ -2231,6 +2231,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::triggers::list_trigger_deliveries),
         )
         .route(
+            "/{id}/deliveries/replay",
+            post(handlers::triggers::replay_trigger_delivery),
+        )
+        .route(
             "/{id}/deliveries/{event_id}/redeliver",
             post(handlers::triggers::redeliver_trigger_delivery),
         )
