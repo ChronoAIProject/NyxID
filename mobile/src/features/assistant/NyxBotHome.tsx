@@ -54,8 +54,10 @@ import {
 } from "./nyxBotHomeModel";
 import { RIGHT_PANEL_WIDTH } from "../../components/workspace/workspaceLayout";
 import { useRailScrollIndicator } from "../../components/workspace/workspaceFloatingInset";
+import { useLaunchContentLayout } from "../../lib/performance/launchPerformance";
 
 type Props = {
+  launchRouteKey?: string;
   scrollProps?: ScrollViewProps;
   widePanel?: boolean;
   onChat: (
@@ -72,6 +74,7 @@ type Props = {
 
 /** The empty primary NyxBot chat uses the same reads as the workspace lists. */
 export function NyxBotHome({
+  launchRouteKey,
   scrollProps,
   widePanel = false,
   onChat,
@@ -80,6 +83,7 @@ export function NyxBotHome({
   onNewCrew,
   onStartNextStep,
 }: Props) {
+  const greetingLayout = useLaunchContentLayout("assistant_home_greeting", launchRouteKey);
   const cornerWindow = useContext(WorkspaceCornerSensorContext);
   const railIndicator = useRailScrollIndicator();
   const [hostWidth, setHostWidth] = useState<number>();
@@ -190,7 +194,7 @@ export function NyxBotHome({
           size="lg"
           mood={nyxbot && avatars ? rosterAvatarMood(nyxbot) : undefined}
         />
-        <View style={styles.greetingText}>
+        <View onLayout={greetingLayout} style={styles.greetingText}>
           {/* A large title like every page's: capped growth so a word never
               breaks mid-word at the largest text size, two lines, then an
               ellipsis. */}

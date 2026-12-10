@@ -14,6 +14,7 @@ import { X } from "lucide-react-native";
 import { Label } from "../../components/workspace/WorkspaceUI";
 import { useTheme } from "../../theme/ThemeContext";
 import { TOUCH_TARGET } from "../../theme/designTokens";
+import { useLaunchSurfaceCover } from "../../lib/performance/launchSurface";
 
 /** A local overlay keeps the transcript and composer mounted while inspecting images. */
 export function AssistantImagePreview({
@@ -31,6 +32,7 @@ export function AssistantImagePreview({
 }) {
   useAppLanguage();
   const { colors } = useTheme();
+  const releaseLaunchSurface = useLaunchSurfaceCover(!!uri, "fade");
   const pan = useMemo(
     () =>
       PanResponder.create({
@@ -49,6 +51,7 @@ export function AssistantImagePreview({
       presentationStyle="fullScreen"
       animationType="fade"
       onRequestClose={onClose}
+      onDismiss={releaseLaunchSurface}
     >
       {/* Native Modal owns another window; measure its insets instead of inheriting a drawer's. */}
       <SafeAreaProvider style={styles.fill}>

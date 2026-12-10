@@ -1101,6 +1101,8 @@ jobs:
         with:
           node-version-file: .node-version
       - run: pnpm --dir mobile install --frozen-lockfile
+      - name: Verify Expo notification registry under Thread Sanitizer
+        run: node --test mobile/scripts/notification-manager.test.js
       - name: Validate committed native dependency resolution
         run: pod install --deployment
         working-directory: mobile/ios

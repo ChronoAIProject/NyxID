@@ -26,7 +26,7 @@ function setup(
   };
   const options = { focused: true, streaming: false, scope: "chat" };
   const harness = hookHarness<any>({
-    "react-native": { AppState: appState },
+    "react-native": { AppState: appState, Platform: { OS: "ios" } },
     "./metrics": {
       beginPerformanceSample: () => epoch,
       getPerformanceConsentEpoch: () => epoch,
