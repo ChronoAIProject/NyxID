@@ -88,6 +88,19 @@ async fn preview(f: &Fixture, agent: &str, skill: &str) -> AppResult<Json<SkillT
     .inspect_err(|error| eprintln!("Attached preview refused: {}", json!(error.response_body())))
 }
 
+async fn inspect(
+    f: &Fixture,
+    agent: &str,
+    skill: &str,
+) -> AppResult<Json<skills::SkillInstructions>> {
+    Box::pin(instructions(
+        State(f.state.clone()),
+        test_auth_user(&f.admin),
+        Path((agent.into(), skill.into())),
+    ))
+    .await
+}
+
 async fn runtime(f: &Fixture, chat: &ChatAuthority, skill: &str) -> (Value, bool) {
     Box::pin(crate::handlers::assistant_team::execute_tool(
         &f.state,
@@ -302,6 +315,75 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
     let Json(result) = preview(&f, &agent.id, &pin.skill_id).await.unwrap();
     assert!(result.readable);
     assert_eq!(result.excerpt, "private-package-content");
+    // Inspection uses the same live org authority and never enters authoring.
+    let agents = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    let before_agent = agents
+        .find_one(doc! {"_id":&agent.id})
+        .await
+        .unwrap()
+        .unwrap();
+    let proposals = f.state.db.collection::<bson::Document>(
+        crate::models::assistant_agent_learning::PROPOSALS_COLLECTION_NAME,
+    );
+    let cards = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+    let before_proposals = proposals.count_documents(doc! {}).await.unwrap();
+    let before_cards = cards.count_documents(doc! {}).await.unwrap();
+    let view = inspect(&f, &agent.id, &pin.skill_id).await.unwrap().0;
+    assert_eq!(view.reference, pin);
+    assert_eq!(view.files[0].path, "SKILL.md");
+    assert_eq!(
+        view.files[0].content.as_deref(),
+        Some("private-package-content")
+    );
+    assert_eq!(
+        proposals.count_documents(doc! {}).await.unwrap(),
+        before_proposals
+    );
+    assert_eq!(cards.count_documents(doc! {}).await.unwrap(), before_cards);
+    assert_eq!(
+        agents
+            .find_one(doc! {"_id":&agent.id})
+            .await
+            .unwrap()
+            .unwrap(),
+        before_agent
+    );
+    let before_refusals = upstream.received_requests().await.unwrap().len();
+    let mut key_auth = test_auth_user(&f.admin);
+    key_auth.api_key_id = Some(Uuid::new_v4().to_string());
+    assert!(
+        Box::pin(instructions(
+            State(f.state.clone()),
+            key_auth,
+            Path((agent.id.clone(), pin.skill_id.clone()))
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(instructions(
+            State(f.state.clone()),
+            test_auth_user(&Uuid::new_v4().to_string()),
+            Path((agent.id.clone(), pin.skill_id.clone()))
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        inspect(&f, &agent.id, &Uuid::new_v4().to_string())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        before_refusals
+    );
     let before_runtime = upstream.received_requests().await.unwrap().len();
     let (page, error) = runtime(&f, &chat, &pin.skill_id).await;
     assert!(!error, "{page}");
@@ -436,13 +518,15 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
     allowed.store(false, Ordering::SeqCst);
     let error = preview(&f, &agent.id, &pin.skill_id).await.unwrap_err();
     assert_reason(&json!(error.response_body()), "ornn_principal_denied");
+    let error = inspect(&f, &agent.id, &pin.skill_id).await.unwrap_err();
+    assert_reason(&json!(error.response_body()), "ornn_principal_denied");
     let (error, failed) = runtime(&f, &chat, &pin.skill_id).await;
     assert!(failed);
     assert_reason(&error, "ornn_principal_denied");
     assert_eq!(error["error_code"], 1002);
     assert_eq!(
         upstream.received_requests().await.unwrap().len(),
-        before + 2
+        before + 3
     );
     // Ornn remains authoritative: creator and direct-user access both keep
     // working through the same org connection without any org grant.
@@ -466,6 +550,8 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
     // A successful HTTP download of changed bytes is still not this pin.
     corrupt.store(true, Ordering::SeqCst);
     let error = preview(&f, &agent.id, &pin.skill_id).await.unwrap_err();
+    assert_reason(&json!(error.response_body()), "pinned_version_mismatch");
+    let error = inspect(&f, &agent.id, &pin.skill_id).await.unwrap_err();
     assert_reason(&json!(error.response_body()), "pinned_version_mismatch");
     let (error, failed) = runtime(&f, &chat, &pin.skill_id).await;
     assert!(failed);
@@ -498,6 +584,7 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
     let before = upstream.received_requests().await.unwrap().len();
     f.revoke(&f.admin).await;
     assert!(preview(&f, &agent.id, &pin.skill_id).await.is_err());
+    assert!(inspect(&f, &agent.id, &pin.skill_id).await.is_err());
     assert!(runtime(&f, &chat, &pin.skill_id).await.1);
     assert_eq!(upstream.received_requests().await.unwrap().len(), before);
     f.state.db.drop().await.unwrap();

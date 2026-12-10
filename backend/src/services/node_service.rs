@@ -1928,6 +1928,70 @@ fn admin_info_from_user(user_id: &str, user: Option<&User>, role: NodeAdminRole)
     }
 }
 
+pub async fn update_machine_settings(
+    db: &mongodb::Database,
+    actor: &super::audit_service::AuditActor,
+    node_id: &str,
+    owner_user_id: &str,
+    machine_confirm: &nyxid_machine::Confirmation,
+    allow_single_user_saved_logins: bool,
+) -> AppResult<()> {
+    use super::audit_service::required::{self, TextField};
+    let confirm_bson = bson::to_bson(machine_confirm)
+        .map_err(|_| AppError::Internal("Machine setting encoding failed".into()))?;
+    let intent = required::intent_preserving_actor(
+        actor,
+        "machine_settings_changed",
+        Some(serde_json::json!({
+            "node_id": required::text(TextField::Identifier, node_id),
+            "machine_confirm": machine_confirm,
+            "single_user_saved_logins": allow_single_user_saved_logins,
+        })),
+    )?;
+    let mut session = db.client().start_session().await?;
+    let db = db.clone();
+    let node_id = node_id.to_owned();
+    let owner_user_id = owner_user_id.to_owned();
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let result: AppResult<()> = async {
+                let updated = db
+                    .collection::<Node>(NODES)
+                    .update_one(
+                        doc! {
+                            "_id": &node_id,
+                            "user_id": &owner_user_id,
+                            "is_active": true,
+                        },
+                        doc! {
+                            "$set": {
+                                "machine_confirm": confirm_bson.clone(),
+                                "allow_single_user_saved_logins": allow_single_user_saved_logins,
+                                "updated_at": bson::DateTime::now(),
+                            }
+                        },
+                    )
+                    .session(&mut *session)
+                    .await?;
+                if updated.matched_count != 1 {
+                    return Err(AppError::NodeNotFound("Machine not found".into()));
+                }
+                super::security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
+                .await
+            }
+            .await;
+            super::api_key_mutation_service::transaction_result(result)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)
+}
+
 #[cfg(test)]
 mod tests {
     mod contextual_secrets;

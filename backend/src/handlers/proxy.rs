@@ -174,6 +174,7 @@ pub(super) struct AsyncLocationContext {
     caller: Option<CallerLocation>,
     exact_user_service_id: Option<String>,
     url_credentials: Vec<zeroize::Zeroizing<String>>,
+    machine_gateway: bool,
 }
 
 struct CallerLocation {
@@ -243,7 +244,13 @@ impl AsyncLocationContext {
             caller: None,
             exact_user_service_id: None,
             url_credentials,
+            machine_gateway: false,
         })
+    }
+
+    pub(super) fn for_machine_gateway(mut self) -> Self {
+        self.machine_gateway = true;
+        self
     }
 
     fn pin_pool_member(mut self, authority: Option<&PoolExecutionAuthority>) -> Self {
@@ -313,6 +320,10 @@ impl AsyncLocationContext {
             && resolved.username().is_empty()
             && resolved.password().is_none()
             && !self.carries_credential(value)
+            && (!self.machine_gateway
+                || crate::services::url_validation::is_safe_machine_external_redirect(
+                    value, &resolved,
+                ))
         {
             axum::http::HeaderValue::from_str(value).ok()
         } else {
@@ -6579,8 +6590,15 @@ async fn execute_resolved_proxy_inner<'a>(
     // Own local projections needed after preparation returns. All live audit,
     // admission, lease and cancellation guards move into this continuation.
     let location_context =
-        AsyncLocationContext::new(&target, &caller_uri, requested_path, &delegated)
-            .map(|context| context.pin_pool_member(pool_authority.as_ref()));
+        AsyncLocationContext::new(&target, &caller_uri, requested_path, &delegated).map(
+            |context| {
+                if machine_ingress.is_some() {
+                    context.for_machine_gateway()
+                } else {
+                    context.pin_pool_member(pool_authority.as_ref())
+                }
+            },
+        );
     let forwarding_path = path.to_owned();
     let forwarding_owner = service_owner_for_approval.to_owned();
     Ok(ProxyExecutionPhase::Forward(box_proxy_future(
@@ -10934,6 +10952,184 @@ mod tests {
                 .header_value(StatusCode::ACCEPTED, "location", "/outside-service/op-4")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn machine_gateway_location_rewrite_covers_absolute_path_relative_prefix_and_external_hosts() {
+        // 1. Root base URL
+        let root_target = make_target("https://tickets.example");
+        let root_uri = "/s/fixture/tickets".parse().unwrap();
+        let root = AsyncLocationContext::new(&root_target, &root_uri, "tickets", &[])
+            .unwrap()
+            .for_machine_gateway();
+        assert_eq!(
+            root.header_value(
+                StatusCode::CREATED,
+                "location",
+                "https://tickets.example/tickets/727?expand=comments#summary"
+            )
+            .unwrap(),
+            "/s/fixture/tickets/727?expand=comments#summary"
+        );
+        assert_eq!(
+            root.header_value(StatusCode::CREATED, "location", "/tickets/727")
+                .unwrap(),
+            "/s/fixture/tickets/727"
+        );
+        assert_eq!(
+            root.header_value(StatusCode::CREATED, "location", "tickets/727")
+                .unwrap(),
+            "/s/fixture/tickets/727"
+        );
+        // Relative `..` clamps inside the same service; never escapes to `/s/other-service/...`.
+        assert_eq!(
+            root.header_value(StatusCode::CREATED, "location", "../other-service/secret")
+                .unwrap(),
+            "/s/fixture/other-service/secret"
+        );
+
+        // 2. Base URL with a path prefix
+        let mut prefixed_target = make_target("https://tickets.example/api/v2");
+        prefixed_target.auth_method = "query".into();
+        prefixed_target.auth_key_name = "key".into();
+        prefixed_target.credential = String::from("secret-query-token").into();
+        let prefixed_uri = "/s/fixture/tickets/".parse().unwrap();
+        let prefixed = AsyncLocationContext::new(&prefixed_target, &prefixed_uri, "tickets/", &[])
+            .unwrap()
+            .for_machine_gateway();
+        assert_eq!(
+            prefixed
+                .header_value(
+                    StatusCode::CREATED,
+                    "location",
+                    "https://tickets.example/api/v2/tickets/727"
+                )
+                .unwrap(),
+            "/s/fixture/tickets/727"
+        );
+        assert_eq!(
+            prefixed
+                .header_value(StatusCode::CREATED, "location", "/api/v2/tickets/727")
+                .unwrap(),
+            "/s/fixture/tickets/727"
+        );
+        assert_eq!(
+            prefixed
+                .header_value(StatusCode::CREATED, "location", "/api/v2")
+                .unwrap(),
+            "/s/fixture/"
+        );
+        assert_eq!(
+            prefixed
+                .header_value(StatusCode::CREATED, "location", "727")
+                .unwrap(),
+            "/s/fixture/tickets/727"
+        );
+        // Outside base path (including sibling prefix collision and `..` escape) is dropped.
+        for outside in [
+            "/tickets/727",
+            "/api/v20/tickets/727",
+            "https://tickets.example/other/727",
+            "../../other-service/secret",
+        ] {
+            assert!(
+                prefixed
+                    .header_value(StatusCode::CREATED, "location", outside)
+                    .is_none(),
+                "must drop outside-prefix Location: {outside}"
+            );
+            assert!(
+                prefixed
+                    .header_value(StatusCode::FOUND, "location", outside)
+                    .is_none(),
+                "must drop outside-prefix 302 Location: {outside}"
+            );
+        }
+        // Echoed credential and userinfo are dropped.
+        for secret_or_userinfo in [
+            "/api/v2/tickets/727?key=secret-query-token",
+            "https://user:pass@tickets.example/api/v2/tickets/727",
+            "https://cdn.example/dl?key=secret-query-token",
+            "https://user@cdn.example/dl",
+        ] {
+            assert!(
+                prefixed
+                    .header_value(StatusCode::FOUND, "location", secret_or_userinfo)
+                    .is_none(),
+                "must drop credential/userinfo Location: {secret_or_userinfo}"
+            );
+        }
+
+        // 3. Other host: dropped on non-3xx; forwarded verbatim on safe 3xx;
+        //    loopback, metadata, and protocol-relative targets dropped on 3xx.
+        assert!(
+            prefixed
+                .header_value(
+                    StatusCode::CREATED,
+                    "location",
+                    "https://other.example/tickets/727"
+                )
+                .is_none()
+        );
+        assert_eq!(
+            prefixed
+                .header_value(
+                    StatusCode::FOUND,
+                    "location",
+                    "https://files.example.invalid/archive?sig=abc%2f%FF"
+                )
+                .unwrap(),
+            "https://files.example.invalid/archive?sig=abc%2f%FF"
+        );
+        for unsafe_external in [
+            "//files.example.invalid/archive",
+            "http://127.0.0.1:54321/s/other/secret",
+            "http://localhost:18789/admin",
+            "http://sub.localhost/admin",
+            "http://[::1]:54321/s/other/secret",
+            "http://[::ffff:127.0.0.1]:54321/s/other/secret",
+            "http://0.0.0.0:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[fe80::1]/",
+        ] {
+            assert!(
+                prefixed
+                    .header_value(StatusCode::FOUND, "location", unsafe_external)
+                    .is_none(),
+                "must drop unsafe external 302 Location: {unsafe_external}"
+            );
+        }
+
+        // 4. Git smart-HTTP route rewrites same-host redirects under /git/{host}/
+        let git_target = make_target("https://github.com");
+        let git_uri = "/git/github.com/owner/repo.git/info/refs?service=git-upload-pack"
+            .parse()
+            .unwrap();
+        let git = AsyncLocationContext::new(&git_target, &git_uri, "owner/repo.git/info/refs", &[])
+            .unwrap()
+            .for_machine_gateway();
+        assert_eq!(
+            git.header_value(
+                StatusCode::MOVED_PERMANENTLY,
+                "location",
+                "https://github.com/new-owner/repo.git/info/refs?service=git-upload-pack"
+            )
+            .unwrap(),
+            "/git/github.com/new-owner/repo.git/info/refs?service=git-upload-pack"
+        );
+    }
+
+    #[test]
+    fn proxy_response_headers_cover_machine_gateway_allowlist() {
+        assert!(ALLOWED_RESPONSE_HEADERS.contains(&"vary"));
+        assert!(ALLOWED_RESPONSE_HEADERS.contains(&"expires"));
+        for header in nyxid_machine::gateway::ALLOWED_RESPONSE_HEADERS {
+            assert!(
+                ALLOWED_RESPONSE_HEADERS.contains(header),
+                "proxy ALLOWED_RESPONSE_HEADERS must cover machine gateway header {header}"
+            );
+        }
     }
 
     #[test]

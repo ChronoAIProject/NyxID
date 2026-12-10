@@ -949,7 +949,12 @@ NyxID uploads remain downloadable and machine-transferable but are explicitly
 marked unviewable by that agent. This protocol version, not a guessed package
 version, is the compatibility boundary. The shared byte budget admits four full
 browser uploads concurrently when otherwise idle; two parser workers may run
-concurrently per replica. Budget waits are cancellable.
+concurrently per replica. Budget waits are cancellable. Every upload writes the
+owner's erasure fence and its conversation or group in one transaction, so
+overlapping writes by the same person (two tabs, a channel upload) abort it with a
+write conflict before anything is stored. The upload then runs the transaction
+again, up to six attempts pausing at most 620 ms in total, before returning the
+conflict.
 
 ### Retention rollout
 
@@ -994,7 +999,12 @@ An ingress-generated HTTP 413 below these limits indicates that a proxy's body
 limit needs updating. Invalid/encrypted documents and extraction deadlines return
 HTTP 400 with a fixed actionable message. When the extraction worker cannot start,
 exits unexpectedly or fails to return a readable result, uploads return HTTP 503
-with `attachment_extraction_unavailable` and can be retried. No filenames or content are logged.
+with `attachment_extraction_unavailable` and can be retried. The backend logs a
+warning naming the failed step (`locate`, `spawn`, `exchange`, `wait`, `exit`,
+`protocol` or `decode`) with an error kind or the worker's exit status or signal;
+worker exit code 2 means extraction failed without a document refusal and 3 a
+parser panic; running out of the worker's memory limit usually ends it with a
+signal. No filenames or content are logged.
 
 
 ## Generated Sandbox files

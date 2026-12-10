@@ -44,7 +44,7 @@ runs:
         fi
         echo "enabled=${enabled}" >> "$GITHUB_OUTPUT"
     # rust-cache hashes *every* installed compiler. Unused runner stable updates
-    # (1.99.0 vs 1.99.1) duplicated caches even though CI builds with 1.98.1.
+    # (1.101.0 vs 1.101.1) duplicated caches even though CI builds with 1.100.1.
     - name: Keep only the active pinned toolchain
       shell: bash
       run: |

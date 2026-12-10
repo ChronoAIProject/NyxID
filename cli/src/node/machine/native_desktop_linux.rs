@@ -130,6 +130,8 @@ pub struct Input {
     root: Window,
     authority: Option<(tokio::sync::watch::Receiver<u64>, u64)>,
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
+    last_button_press: Option<super::drag::LastButtonPress>,
+    last_hotkey_at: Option<std::time::Instant>,
 }
 impl Input {
     pub fn for_display(
@@ -144,6 +146,8 @@ impl Input {
             root,
             authority: None,
             stopped: None,
+            last_button_press: None,
+            last_hotkey_at: None,
         })
     }
     pub fn stop_when(&mut self, stopped: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -172,10 +176,11 @@ impl Input {
         self.check_authority()?;
         self.raw_event(kind, detail, x, y)
     }
-    fn point(&self, args: &Value, x: &str, y: &str) -> Result<()> {
+    fn point(&self, args: &Value, x: &str, y: &str) -> Result<(i16, i16)> {
         let x = args[x].as_f64().context("missing pointer x")? as i16;
         let y = args[y].as_f64().context("missing pointer y")? as i16;
-        self.event(MOTION_NOTIFY_EVENT, 0, x, y)
+        self.event(MOTION_NOTIFY_EVENT, 0, x, y)?;
+        Ok((x, y))
     }
     fn stroke(&self, code: u8) -> Result<()> {
         self.event(KEY_PRESS_EVENT, code, 0, 0)?;
@@ -231,19 +236,54 @@ impl Input {
         revision: u64,
     ) -> Result<()> {
         self.authority = Some((control, revision));
+        let settle = super::input::post_hotkey_settle_delay(
+            self.last_hotkey_at,
+            tool,
+            std::time::Instant::now(),
+        );
+        if super::input::clears_post_hotkey_settle(tool) {
+            self.last_hotkey_at = None;
+        }
+        super::input::wait_post_hotkey_settle(
+            settle,
+            || self.check_authority(),
+            |delay| {
+                std::thread::sleep(delay);
+                Ok(())
+            },
+        )?;
         match tool {
-            "move_cursor" => self.point(args, "x", "y")?,
+            "move_cursor" => {
+                self.point(args, "x", "y")?;
+            }
             "click" => {
                 let button = super::drag::parse_button(args)?;
-                self.point(args, "x", "y")?;
-                for _ in 0..args["count"].as_u64().unwrap_or(1).clamp(1, 3) {
+                let pos = self.point(args, "x", "y")?;
+                for n in 0..super::input::parse_click_count(args) {
+                    if n > 0 {
+                        super::input::wait_post_hotkey_settle(
+                            super::input::MULTI_CLICK_GAP,
+                            || self.check_authority(),
+                            |delay| {
+                                std::thread::sleep(delay);
+                                Ok(())
+                            },
+                        )?;
+                    }
                     self.event(BUTTON_PRESS_EVENT, button, 0, 0)?;
+                    self.last_button_press = Some(super::drag::LastButtonPress {
+                        at: std::time::Instant::now(),
+                        button,
+                        pos,
+                    });
                     self.event(BUTTON_RELEASE_EVENT, button, 0, 0)?;
                 }
             }
             "drag" => {
-                let plan = super::drag::DragPlan::from_args(args)?;
-                super::drag::execute_drag(
+                let plan = super::drag::DragPlan::from_args(args)?
+                    .with_double_click_guard(self.last_button_press, std::time::Instant::now());
+                let mut pressed_at = None;
+                let drag_result = super::drag::execute_drag(
                     &plan,
                     || self.check_authority(),
                     |action| match action {
@@ -251,7 +291,9 @@ impl Input {
                             self.raw_event(MOTION_NOTIFY_EVENT, 0, x, y)
                         }
                         super::drag::DragAction::Press(button) => {
-                            self.raw_event(BUTTON_PRESS_EVENT, button, 0, 0)
+                            self.raw_event(BUTTON_PRESS_EVENT, button, 0, 0)?;
+                            pressed_at = Some(std::time::Instant::now());
+                            Ok(())
                         }
                         super::drag::DragAction::Release(button) => {
                             let release = self.raw_event(BUTTON_RELEASE_EVENT, button, 0, 0);
@@ -263,7 +305,15 @@ impl Input {
                             Ok(())
                         }
                     },
-                )?;
+                );
+                if let Some(at) = pressed_at {
+                    self.last_button_press = Some(super::drag::LastButtonPress {
+                        at,
+                        button: plan.button,
+                        pos: plan.from,
+                    });
+                }
+                drag_result?;
             }
             "scroll" => {
                 self.point(args, "x", "y")?;
@@ -380,6 +430,9 @@ impl Input {
             _ => bail!("unsupported owner input"),
         }
         self.connection.flush()?;
+        if tool == "hotkey" {
+            self.last_hotkey_at = Some(std::time::Instant::now());
+        }
         Ok(())
     }
 }

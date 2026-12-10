@@ -28,9 +28,11 @@ import {
   desktopInput,
   desktopUrl,
   desktopPoint,
+  desktopPointerRelease,
   desktopKey,
   desktopActivity,
   type DesktopActivity,
+  type DesktopPointerStart,
 } from "@/lib/machine-desktop";
 
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
@@ -140,13 +142,7 @@ export function MachineDesktopPanel({
     moveTimer.current = null;
     pendingMove.current = null;
   }, []);
-  const pointer = useRef<{
-    x: number;
-    y: number;
-    at: number;
-    id: number;
-    button: string;
-  } | null>(null);
+  const pointer = useRef<(DesktopPointerStart & { readonly id: number }) | null>(null);
   const [display, setDisplay] = useState<"secure" | "dev">(initialDisplay);
   const [contextId, setContextId] = useState<string | undefined>(
     initialContextId ?? undefined,
@@ -484,6 +480,9 @@ export function MachineDesktopPanel({
       : undefined;
   };
   useEffect(() => {
+    if (!controls) pointer.current = null;
+  }, [controls]);
+  useEffect(() => {
     const target = canvas.current;
     if (!target || !controls) return;
     const wheel = (event: WheelEvent) => {
@@ -652,9 +651,9 @@ export function MachineDesktopPanel({
           height={800}
           tabIndex={controls ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
-          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair" : "cursor-default"}`}
+          className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
-            if (!granted.current || pointer.current) return;
+            if (!granted.current || pointer.current || event.pointerType === "touch") return;
             const position = point(event);
             if (!position) return;
             pendingMove.current = position;
@@ -662,15 +661,22 @@ export function MachineDesktopPanel({
           }}
           onPointerDown={(event) => {
             const position = point(event);
-            if (!granted.current || !position) return;
+            if (!granted.current || !position || event.isPrimary === false || pointer.current) return;
             cancelPendingMove();
             event.preventDefault();
             event.currentTarget.focus();
-            event.currentTarget.setPointerCapture(event.pointerId);
+            try {
+              event.currentTarget.setPointerCapture?.(event.pointerId);
+            } catch {
+              /* Synthetic or ended pointers cannot be captured. */
+            }
             pointer.current = {
               ...position,
+              clientX: event.clientX,
+              clientY: event.clientY,
               at: performance.now(),
               id: event.pointerId,
+              pointerType: event.pointerType,
               button:
                 event.button === 2
                   ? "right"
@@ -681,32 +687,28 @@ export function MachineDesktopPanel({
           }}
           onPointerUp={(event) => {
             const start = pointer.current;
-            pointer.current = null;
             if (!start || start.id !== event.pointerId) return;
-            event.currentTarget.releasePointerCapture(event.pointerId);
+            pointer.current = null;
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
             const end = point(event);
             if (!end) return;
-            if (Math.hypot(end.x - start.x, end.y - start.y) > 4)
-              input("drag", {
-                from_x: start.x,
-                from_y: start.y,
-                to_x: end.x,
-                to_y: end.y,
-                button: start.button,
-                duration_ms: Math.min(
-                  10000,
-                  Math.round(performance.now() - start.at),
-                ),
-              });
-            else input("click", { ...end, button: start.button, count: 1 });
+            const action = desktopPointerRelease(
+              start,
+              end,
+              event.clientX,
+              event.clientY,
+              performance.now(),
+            );
+            input(action.tool, action.args);
           }}
-          onPointerCancel={() => {
+          onPointerCancel={(event) => {
+            if (pointer.current?.id !== event.pointerId) return;
             pointer.current = null;
-          }}
-          onDoubleClick={(event) => {
-            const position = point(event);
-            if (position)
-              input("click", { ...position, button: "left", count: 2 });
+            if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
           }}
           onContextMenu={(event) => {
             if (controls) event.preventDefault();

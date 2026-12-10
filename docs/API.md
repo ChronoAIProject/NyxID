@@ -9267,17 +9267,20 @@ Public messages use `post:<conversation_id>` addresses. Agents use `POST /api/v1
 
 ## Channel bot health
 
-`GET /api/v1/channel-bots/{id}/health` returns metadata-only delivery diagnostics for anyone who can read the bot:
-- `diagnostics`: inbound, reply and webhook timestamps and errors, `subscription_state`, `consecutive_errors` and the stable `failure_reason`;
-- `mode` (`webhook` or `poll`);
-- the stable `recommended_action` (`none`, `reconnect`, `resubscribe`, `verify`, `wait_rate_limit`, `enable_billing`, `contact_admin`, `gateway`) and `recommended_action_text`;
-- `can_write`.
+`GET /api/v1/channel-bots/{id}/health` uses the caller's live owner access to
+select its response. Owners and organization Admins receive management
+diagnostics and recovery advice; Members and Viewers receive the status
+allowlist. The fields and authorization contract are defined in
+[Read projections](CHANNEL_BOT_RELAY.md#read-projections).
+Both platform-admin Health routes retain the full projection independently of
+`can_write`, which only indicates permission to perform owner recovery actions.
 
-Discord responses also include optional `discord_intake`: receiving side
+Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last
-authenticated inbound (binding-scoped for native intake). The admin health/list endpoints and
-NyxBot channel listing expose the same evidence. Native `selected` without a
+authenticated inbound (binding-scoped for native intake). The admin health/list endpoints
+retain this evidence. NyxBot channel listing includes its own Discord intake
+evidence under that listing's access rules. Native `selected` without a
 confirmed event is unconfirmed, not healthy; see [Discord intake health](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 
 Unauthorized callers get the not-found shape.

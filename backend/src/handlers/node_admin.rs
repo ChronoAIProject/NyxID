@@ -6719,15 +6719,16 @@ pub async fn machine_settings(
     {
         return Err(AppError::ValidationError("Commands run as the browser user, so a misbehaving or prompt-injected agent could read typed values. Prefer the machine container or a separated VM; acknowledge this warning to allow saved-login typing.".into()));
     }
-    state.db.collection::<Node>(crate::models::node::COLLECTION_NAME).update_one(doc! {"_id":&node_id,"user_id":&node.user_id},doc! {"$set":{"machine_confirm":mongodb::bson::to_bson(&input.machine_confirm).map_err(|_|AppError::Internal("Machine setting encoding failed".into()))?,"allow_single_user_saved_logins":input.allow_single_user_saved_logins,"updated_at":mongodb::bson::DateTime::now()}}).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "machine_settings_changed",
-        Some(
-            serde_json::json!({"node_id":node_id,"machine_confirm":input.machine_confirm,"single_user_saved_logins":input.allow_single_user_saved_logins}),
-        ),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    node_service::update_machine_settings(
+        &state.db,
+        &actor,
+        &node_id,
+        &node.user_id,
+        &input.machine_confirm,
+        input.allow_single_user_saved_logins,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
