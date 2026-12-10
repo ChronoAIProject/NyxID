@@ -166,6 +166,8 @@ pub mod catalog_curation;
 #[cfg(test)]
 mod catalog_editor_tests;
 #[cfg(test)]
+mod catalog_platform_key_audit_tests;
+#[cfg(test)]
 mod tools_tests;
 
 pub mod admin_assistant;
