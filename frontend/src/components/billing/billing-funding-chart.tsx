@@ -109,7 +109,11 @@ export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
             />
             <span>
               <span className="funding-legend-label">{lane.label}</span>
-              <strong>{lane.display.text}{t(" credits")}</strong>
+              <strong>
+                {lane.display.unknown > 0 && !lane.display.partial
+                  ? t("Unavailable")
+                  : `${lane.display.text}${t(" credits")}`}
+              </strong>
             </span>
           </div>
         ))}

@@ -18,6 +18,8 @@ const freeFunding = {
   wallet_credits_micros: 0,
 };
 
+const legendAmount = { selector: ".funding-legend-item strong" };
+
 describe("BillingFundingChart", () => {
   it("uses exact fractional funding rather than truncated legacy micros", () => {
     render(
@@ -58,13 +60,7 @@ describe("BillingFundingChart", () => {
     expect(screen.getByRole("img")).toHaveAccessibleName(
       "Known funding: Credit grants: 1.5 credits (100%)",
     );
-    expect(
-      screen.getAllByText(
-        (_, element) =>
-          element?.tagName === "STRONG" &&
-          element.textContent === "Unavailable credits",
-      ),
-    ).toHaveLength(3);
+    expect(screen.getAllByText("Unavailable", legendAmount)).toHaveLength(2);
     expect(screen.getByText(/bar shows only known funding/)).toBeVisible();
   });
 
@@ -90,7 +86,11 @@ describe("BillingFundingChart", () => {
     expect(screen.queryByText(/unavailable/)).not.toBeInTheDocument();
   });
 
-  it("announces only the known zero lane when other lanes are unavailable", () => {
+  it.each([
+    ["en", "Unavailable", "0 credits"],
+    ["zh-CN", "不可用", "0 额度"],
+  ])("localizes unavailable lanes without a unit in %s", async (locale, unavailable, zero) => {
+    await appI18n.changeLanguage(locale);
     render(
       <BillingFundingChart
         rows={[
@@ -104,11 +104,18 @@ describe("BillingFundingChart", () => {
       />,
     );
     expect(screen.getByRole("img")).toHaveAccessibleName(
-      "Known funding: Credit grants: 0 credits",
+      translateUi("{{value}}: {{barLabel}}", {
+        value: translateUi("Known funding"),
+        barLabel: translateUi("{{label}}: {{value}} {{unit}}", {
+          label: translateUi("Credit grants"),
+          value: "0",
+          unit: translateUi("credits"),
+        }),
+      }),
     );
-    expect(screen.getByText("0 credits")).toBeVisible();
-    expect(screen.getAllByText("Unavailable credits")).toHaveLength(2);
-    expect(screen.getByText(/Some funding values are unavailable/)).toBeVisible();
+    expect(screen.getByText(zero, legendAmount)).toBeVisible();
+    expect(screen.getAllByText(unavailable, legendAmount)).toHaveLength(2);
+    expect(screen.getByText(translateUi("Some funding values are unavailable. The bar shows only known funding and the displayed estimated cost remains a lower bound where marked ≥."))).toBeVisible();
   });
 
   it("keeps wholly unknown funding unavailable", () => {
@@ -127,7 +134,7 @@ describe("BillingFundingChart", () => {
     expect(screen.getByRole("img")).toHaveAccessibleName(
       "Known funding: No known funding values for this period",
     );
-    expect(screen.getAllByText("Unavailable credits")).toHaveLength(3);
+    expect(screen.getAllByText("Unavailable", legendAmount)).toHaveLength(3);
     expect(screen.queryByText("0 credits")).not.toBeInTheDocument();
   });
 });
