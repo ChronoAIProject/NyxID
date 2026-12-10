@@ -685,7 +685,10 @@ UTF-8 JSON string to send to Chat Completions, including the same `model`. A
 missing body returns `unsupported` / `request_bound_required`. The envelope is
 limited to 16 KiB and the embedded body to 8 KiB of UTF-8; larger queries receive
 HTTP 413 or a validation error before funding reads. Model labels contain 1–256
-Unicode scalar values and no control characters. The amount is a net monetary
+Unicode scalar values and no control characters. The 8 KiB bound also applies to
+CMA conversation and tool-output history: a larger phase has no observation from
+this version and uses ordinary proxy admission. Clients do not truncate or alter
+the proposed request to obtain a funding signal. The amount is a net monetary
 ceiling supplied by the caller,
 not a prediction of token usage. It is an exact decimal string in Credits,
 greater than zero and at most 1,000,000, with at most twelve nonzero fractional
@@ -728,6 +731,11 @@ limit each owner/credential to six attempts per fixed UTC minute and each owner
 to 60 attempts per UTC hour across credentials and replicas (HTTP 429). Owner
 attempts count even when the credential window refuses them. These limits bound
 probing and provider work; they do not eliminate inference over time.
+The owner budget is shared by first-party and third-party callers. HTTP 429
+means the optional observation is unavailable; CMA proceeds through ordinary
+admission and does not retry the preflight in a loop. This version does not
+promise a dedicated first-party quota or more than 60 observations per owner
+per hour.
 
 An observation that reaches entitlement validation makes an uncached Lago
 entitlement GET, as the real reservation gate does. No provider mutation is
@@ -738,7 +746,9 @@ timeout and fails closed before funding reads.
 The response includes `version`, `status` (`eligible`, `insufficient`,
 `unsupported`, `temporarily_unverifiable`), a stable `reason`, `observed_at`,
 `maximum_credits` and nullable `pricing_revision`. The revision binds the selected
-catalog, credential lane, model and current exact rate-cache identity. Funding
+catalog, credential lane, model and current exact rate-cache identity. The
+revision changes on a rate-cache refresh, including one with unchanged prices;
+clients treat it as an observation identity rather than a price-change event. Funding
 balances and applicable tax are observed in a read-only MongoDB snapshot. When
 prospective country-tax readiness is enabled, a nonzero wallet share requires
 the same ready country/profile/fingerprint evidence as proxy admission; missing

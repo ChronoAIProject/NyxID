@@ -601,6 +601,72 @@ async fn eligibility_review_authorization_precedes_all_funding_reads() {
 }
 
 #[tokio::test]
+async fn eligibility_review_mounted_route_limits_body_despite_parent_disable() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let db = crate::test_utils::connect_test_database("eligibility_body_limit")
+        .await
+        .expect("route limit regression requires MongoDB");
+    let actor = uuid::Uuid::new_v4();
+    db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_user(
+            &actor.to_string(),
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let state = crate::test_utils::test_app_state(db.clone());
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &actor,
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let app = private.with_state(state);
+    let value = serde_json::json!({
+        "version":1,"connection_id":uuid::Uuid::new_v4().to_string(),
+        "protocol":"openai_chat","model":"fixture","maximum_credits":"1",
+        "request_body":r#"{"model":"fixture","messages":[]}"#,
+    })
+    .to_string();
+    for (size, status) in [
+        (eligibility::MAX_BODY_SIZE, StatusCode::NOT_FOUND),
+        (
+            eligibility::MAX_BODY_SIZE + 1,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let body = format!("{value}{}", " ".repeat(size - value.len()));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/llm/credit-eligibility")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "body size {size}");
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn eligibility_review_limits_share_owner_budget_across_credentials() {
     let db = crate::test_utils::connect_test_database("eligibility_limits")
         .await
