@@ -1034,6 +1034,9 @@ pub(crate) fn owner_context(
     })
 }
 
+// Scoped to one engine POST. The connector also checks the catalog slug, path and method.
+tokio::task_local! { pub(super) static CAPACITY_RETRY: bool; }
+
 #[allow(clippy::too_many_arguments)]
 async fn request(
     _state: &AppState,
@@ -3463,29 +3466,30 @@ async fn execute_turn_inner(
             deadline.saturating_duration_since(dispatched),
             bounds.no_progress,
         );
+        let capacity_retry = capacity_error.as_ref().is_some_and(|error| {
+            error.http_status == Some(503)
+                && error.upstream_code.as_deref() == Some("capacity_exceeded")
+        });
+        let post = request(
+            state,
+            egress,
+            authority,
+            credential,
+            "POST",
+            "v1/responses",
+            Some(request_body),
+            Some(&request_key),
+            turn.restart_admission
+                .as_deref()
+                .and_then(|admission| admission.reattach.as_ref())
+                .map(|deployment| {
+                    contract::NyxAgentDestination(deployment.destination_hash.clone())
+                }),
+            policy,
+        );
         let response = acknowledgement
             .wait(
-                first_byte.wait(
-                    &state.db,
-                    row,
-                    request(
-                        state,
-                        egress,
-                        authority,
-                        credential,
-                        "POST",
-                        "v1/responses",
-                        Some(request_body),
-                        Some(&request_key),
-                        turn.restart_admission
-                            .as_deref()
-                            .and_then(|admission| admission.reattach.as_ref())
-                            .map(|deployment| {
-                                contract::NyxAgentDestination(deployment.destination_hash.clone())
-                            }),
-                        policy,
-                    ),
-                ),
+                first_byte.wait(&state.db, row, CAPACITY_RETRY.scope(capacity_retry, post)),
                 state,
                 row,
                 events,

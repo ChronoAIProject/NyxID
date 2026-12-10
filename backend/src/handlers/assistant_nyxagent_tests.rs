@@ -171,6 +171,7 @@ fn preexisting_message_row_without_diagnostics_remains_readable() {
 const SESSION: &str = "conv_11111111111111111111111111111111";
 const RESPONSE: &str = "resp_11111111111111111111111111111111_22222222222222222222222222222222";
 struct Capture {
+    peer: Option<std::net::SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     body: Value,
@@ -337,7 +338,7 @@ async fn setup_options_with_tool_gate(
     let upstream = Router::new().route(
         "/v1/responses",
         post(
-            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
                 let image_state = image_state.clone();
                 let sink = sink.clone();
                 let attempts = attempts.clone();
@@ -353,7 +354,7 @@ async fn setup_options_with_tool_gate(
                         let digest = progress::call_digest("read", &json!({}), "first-result");
                         progress::completed(&image_state.db, OWNER, &row.id, &started, &digest).await.unwrap();
                     }
-                    sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                    sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
                     let multipart = matches!(failure, Some("multipart_success" | "multipart_budget"));
                     let delay_first = matches!(failure, Some("delay_before_image" | "delay_image_success" | "delay_image_failure"));
@@ -588,7 +589,12 @@ async fn register_upstream(state: &AppState, upstream: Router) -> tokio::task::J
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, upstream).await.unwrap();
+        axum::serve(
+            listener,
+            upstream.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     let mut row = crate::models::downstream_service::test_helpers::dummy_service();
     row.id = Uuid::new_v4().to_string();
@@ -642,7 +648,7 @@ async fn setup_stream(
             let sink = sink.clone();
             let frames = frames.clone();
             async move {
-                sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                sink.lock().await.push(Capture { peer: None, uri, headers, body, received_at: std::time::Instant::now() });
                 tokio::time::sleep(header_delay).await;
                 let stream = async_stream::stream! {
                     let mut sequence = 0u64;
@@ -5333,6 +5339,29 @@ async fn capacity_refusals_recover_after_old_retry_limit_and_slow_proof_respects
     let reply = run_turn_to_reply(&state).await;
     assert_eq!(reply.error_code.as_deref(), Some("first_byte_timeout"));
     assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn capacity_retries_use_new_connections_and_ordinary_starts_reuse_the_pool() {
+    let (state, calls, server) = setup_script(None, Duration::ZERO, vec!["http_capacity"; 2]).await;
+    for _ in 0..2 {
+        assert_eq!(run_turn_to_reply(&state).await.status, "completed");
+    }
+    let calls = calls.lock().await;
+    assert_eq!(calls.len(), 4);
+    let peers: Vec<_> = calls.iter().map(|c| c.peer.unwrap()).collect();
+    assert_ne!(peers[0], peers[1]);
+    assert_ne!(peers[0], peers[2]);
+    assert_ne!(peers[1], peers[2]);
+    assert_eq!(peers[0], peers[3]);
+    for retry in &calls[1..3] {
+        assert_eq!(
+            retry.headers["idempotency-key"],
+            calls[0].headers["idempotency-key"]
+        );
+        assert_eq!(retry.body, calls[0].body);
+    }
     server.abort();
 }
 

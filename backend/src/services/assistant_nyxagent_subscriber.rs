@@ -1412,6 +1412,7 @@ async fn recover_window(
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
         retry = true;
+        let mut capacity_retry = false;
         if tokio::time::Instant::now() >= deadline {
             return Err(unknown());
         }
@@ -1468,6 +1469,7 @@ async fn recover_window(
                     return Err(unknown());
                 }
                 fresh_post = true;
+                capacity_retry = saved.status == 503 && saved.code == "capacity_exceeded";
             } else if matches!(error.code, "turn_timeout" | "tool_budget_exhausted") {
                 let session_id = input.body["conversation"].as_str().map(str::to_owned);
                 if session_id.is_some()
@@ -1528,23 +1530,20 @@ async fn recover_window(
                 bounds.first_byte,
                 bounds.no_progress,
             );
+            let post = request(
+                state,
+                egress,
+                authority,
+                credential,
+                "POST",
+                "v1/responses",
+                Some(input.body.clone()),
+                Some(&key),
+                destination(),
+                policy,
+            );
             let response = first_byte
-                .wait(
-                    &state.db,
-                    row,
-                    request(
-                        state,
-                        egress,
-                        authority,
-                        credential,
-                        "POST",
-                        "v1/responses",
-                        Some(input.body.clone()),
-                        Some(&key),
-                        destination(),
-                        policy,
-                    ),
-                )
+                .wait(&state.db, row, CAPACITY_RETRY.scope(capacity_retry, post))
                 .await?
                 .ok();
             if let Some(rejected) = response.as_ref().filter(|response| {
