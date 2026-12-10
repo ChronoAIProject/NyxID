@@ -2,6 +2,14 @@ use super::*;
 use crate::node::ws_client::NodeWsMessage;
 use nyxid_machine::config::Config;
 
+impl Runtime {
+    pub(crate) async fn hold_desktop_input_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<zeroize::Zeroizing<Vec<u8>>>> {
+        self.desktop_secret.lock().await
+    }
+}
+
 struct TestDesktopFixture {
     _root: tempfile::TempDir,
     runtime: Arc<Runtime>,

@@ -1,6 +1,9 @@
 use crate::node::ws_client::NodeWsMessage;
 use std::{ops::Deref, time::Duration};
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinSet,
+};
 
 const REFUSAL_BUDGET: Duration = Duration::from_millis(200);
 
@@ -61,7 +64,7 @@ impl Deref for DesktopDelivery {
     }
 }
 
-pub(super) async fn until_interrupted(
+async fn until_interrupted(
     mut interrupted: watch::Receiver<bool>,
     writer: impl Future<Output = ()>,
 ) {
@@ -71,6 +74,34 @@ pub(super) async fn until_interrupted(
         () = writer => {}
     }
 }
+
+pub(super) async fn supervise_connection<T>(
+    mut interrupted: watch::Receiver<bool>,
+    writer: impl Future<Output = ()> + Send + 'static,
+    reader: impl Future<Output = T>,
+) -> Option<T> {
+    let mut writers = JoinSet::new();
+    writers.spawn(until_interrupted(interrupted.clone(), writer));
+    let result = tokio::select! {
+        biased;
+        _ = interrupted.wait_for(|interrupted| *interrupted) => None,
+        joined = writers.join_next() => {
+            if joined.is_some_and(|result| result.is_err()) {
+                tracing::warn!("Node WebSocket writer task failed");
+            }
+            None
+        }
+        result = reader => Some(result),
+    };
+    // The reader future owns its half. Join the cancelled writer so the
+    // transport is gone before the caller waits for machine or proxy cleanup.
+    writers.shutdown().await;
+    result
+}
+
+#[cfg(test)]
+#[path = "desktop_delivery/connection_tests.rs"]
+mod connection_tests;
 
 #[cfg(test)]
 mod tests {

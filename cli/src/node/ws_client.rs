@@ -1125,149 +1125,144 @@ async fn connect_and_serve(
 
     // Writer task: forwards messages from the channel to the WS sink.
     // Text frames carry JSON control messages; binary frames carry raw data chunks.
-    let mut writer_task = tokio::spawn(desktop_delivery::until_interrupted(
-        desktop_interrupted,
-        async move {
-            while let Some(msg) = rx.recv().await {
-                let ws_msg = match msg {
-                    NodeWsMessage::Text(text) => Message::Text(text.into()),
-                    NodeWsMessage::Binary(data) => Message::Binary(data.into()),
-                };
-                if ws_sink.send(ws_msg).await.is_err() {
-                    break;
-                }
+    let writer = async move {
+        while let Some(msg) = rx.recv().await {
+            let ws_msg = match msg {
+                NodeWsMessage::Text(text) => Message::Text(text.into()),
+                NodeWsMessage::Binary(data) => Message::Binary(data.into()),
+            };
+            if ws_sink.send(ws_msg).await.is_err() {
+                break;
             }
-        },
-    ));
-
-    // Advertise supported capabilities to the server immediately after
-    // auth so the backend can enable features that require node-side
-    // cooperation (e.g., strict ack-wait on `credential_update` via
-    // `request_id` echo). Older backends ignore the `capabilities`
-    // field; newer backends only enable the feature for nodes that
-    // advertise the matching flag. Fire-and-forget — if the channel
-    // is full we'll retry on the next status_update / reconnect.
-    let mut capabilities = serde_json::Map::new();
-    capabilities.insert(
-        "machine_execution_approval_v1".into(),
-        machine_execution_approval.into(),
-    );
-    capabilities.insert("http_signature_v2".to_string(), true.into());
-    capabilities.insert("proxy_upload_v1".to_string(), true.into());
-    capabilities.insert("http_cancellation".to_string(), true.into());
-    capabilities.insert("credential_ack_correlation".to_string(), true.into());
-    capabilities.insert("credential_target_update_v1".to_string(), true.into());
-    capabilities.insert(
-        rci_crypto::REMOTE_CREDENTIAL_CRYPTO_CAPABILITY.to_string(),
-        true.into(),
-    );
-    capabilities.insert(
-        "proxy_max_body_size".to_string(),
-        config.server.proxy_max_body_size.into(),
-    );
-    if let Some(machine) = &machine {
-        let profile = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown) => {
-                writer_task.abort();
-                let _ = writer_task.await;
-                return Ok(None);
-            }
-            profile = machine.profile() => profile,
-        };
-        capabilities.insert("machine".into(), serde_json::to_value(profile)?);
-    }
-    if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
-        let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());
-        if machine
-            .connect(desktop_delivery.clone(), &bytes)
-            .await
-            .is_err()
-        {
-            tracing::warn!("Machine gateway could not start");
         }
-        machine.negotiate_execution_approval(machine_execution_approval);
-    }
-    let mut caps_msg = serde_json::json!({
-        "type": "status_update",
-        "agent_version": env!("CARGO_PKG_VERSION"),
-        "capabilities": capabilities,
-    });
-    let _ = send_ws_message(&tx, caps_msg.to_string()).await;
+    };
 
-    // Shared state for the reader loop
-    let metrics = Arc::new(NodeMetrics::new());
-    let serving_started = tokio::time::Instant::now();
+    let mut serving_started = None;
+    let reader = async {
+        let mut ws_stream = ws_stream;
 
-    // 5. Reader loop: process incoming messages from the server
-    let mut writer_finished = false;
-    let shutting_down = loop {
-        // Wrap ws_stream.next() with an idle timeout when the server
-        // advertised its heartbeat interval. If it did not (older backend),
-        // we fall back to blocking indefinitely -- this is the pre-patch
-        // behavior and intentionally leaves the silent-hang bug unfixed for
-        // mixed-version rollouts rather than risking healthy-node flapping.
-        let read_result = match ws_read_idle_timeout_secs {
-            Some(secs) => {
-                match tokio::select! {
-                    result = tokio::time::timeout(Duration::from_secs(secs), ws_stream.next()) => result,
-                    _ = wait_for_shutdown(&mut shutdown) => break true,
-                    _ = &mut writer_task => { writer_finished = true; break false; },
-                } {
-                    Ok(msg) => msg,
-                    Err(_) => {
-                        // No frame of any kind (including server heartbeat_ping)
-                        // within the derived idle window -- the underlying TCP
-                        // connection is almost certainly dead. Break to force
-                        // the outer connection loop to reconnect.
-                        tracing::warn!(
-                            idle_secs = secs,
-                            server_heartbeat_interval_secs = ?server_heartbeat_interval_secs,
-                            "No WebSocket frames received within idle timeout; assuming connection is dead, reconnecting"
-                        );
-                        break false;
+        // Advertise supported capabilities to the server immediately after
+        // auth so the backend can enable features that require node-side
+        // cooperation (e.g., strict ack-wait on `credential_update` via
+        // `request_id` echo). Older backends ignore the `capabilities`
+        // field; newer backends only enable the feature for nodes that
+        // advertise the matching flag. Fire-and-forget — if the channel
+        // is full we'll retry on the next status_update / reconnect.
+        let mut capabilities = serde_json::Map::new();
+        capabilities.insert(
+            "machine_execution_approval_v1".into(),
+            machine_execution_approval.into(),
+        );
+        capabilities.insert("http_signature_v2".to_string(), true.into());
+        capabilities.insert("proxy_upload_v1".to_string(), true.into());
+        capabilities.insert("http_cancellation".to_string(), true.into());
+        capabilities.insert("credential_ack_correlation".to_string(), true.into());
+        capabilities.insert("credential_target_update_v1".to_string(), true.into());
+        capabilities.insert(
+            rci_crypto::REMOTE_CREDENTIAL_CRYPTO_CAPABILITY.to_string(),
+            true.into(),
+        );
+        capabilities.insert(
+            "proxy_max_body_size".to_string(),
+            config.server.proxy_max_body_size.into(),
+        );
+        if let Some(machine) = &machine {
+            let profile = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => return Ok(true),
+                profile = machine.profile() => profile,
+            };
+            capabilities.insert("machine".into(), serde_json::to_value(profile)?);
+        }
+        if let (Some(machine), Some(secret)) = (&machine, &signing_secret) {
+            let bytes = zeroize::Zeroizing::new(hex::decode(secret.as_str()).unwrap_or_default());
+            if machine
+                .connect(desktop_delivery.clone(), &bytes)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Machine gateway could not start");
+            }
+            machine.negotiate_execution_approval(machine_execution_approval);
+        }
+        let mut caps_msg = serde_json::json!({
+            "type": "status_update",
+            "agent_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": capabilities,
+        });
+        let _ = send_ws_message(&tx, caps_msg.to_string()).await;
+
+        // Shared state for the reader loop
+        let metrics = Arc::new(NodeMetrics::new());
+        serving_started = Some(tokio::time::Instant::now());
+
+        // 5. Reader loop: process incoming messages from the server
+        let shutting_down = loop {
+            // Wrap ws_stream.next() with an idle timeout when the server
+            // advertised its heartbeat interval. If it did not (older backend),
+            // we fall back to blocking indefinitely -- this is the pre-patch
+            // behavior and intentionally leaves the silent-hang bug unfixed for
+            // mixed-version rollouts rather than risking healthy-node flapping.
+            let read_result = match ws_read_idle_timeout_secs {
+                Some(secs) => {
+                    match tokio::select! {
+                        result = tokio::time::timeout(Duration::from_secs(secs), ws_stream.next()) => result,
+                        _ = wait_for_shutdown(&mut shutdown) => break true,
+                    } {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            // No frame of any kind (including server heartbeat_ping)
+                            // within the derived idle window -- the underlying TCP
+                            // connection is almost certainly dead. Break to force
+                            // the outer connection loop to reconnect.
+                            tracing::warn!(
+                                idle_secs = secs,
+                                server_heartbeat_interval_secs = ?server_heartbeat_interval_secs,
+                                "No WebSocket frames received within idle timeout; assuming connection is dead, reconnecting"
+                            );
+                            break false;
+                        }
                     }
                 }
-            }
-            None => tokio::select! {
-                msg = ws_stream.next() => msg,
-                _ = wait_for_shutdown(&mut shutdown) => break true,
-                _ = &mut writer_task => { writer_finished = true; break false; },
-            },
-        };
-        let Some(msg) = read_result else {
-            break false;
-        };
-        let text = match msg {
-            Ok(Message::Binary(bytes)) if nyxid_machine::binary::is_machine(&bytes) => {
-                if let Ok(frame) = nyxid_machine::binary::Frame::decode(&bytes)
-                    && matches!(
-                        frame.kind,
-                        nyxid_machine::binary::Kind::ProxyUpload
-                            | nyxid_machine::binary::Kind::ProxyUploadAbort
-                    )
-                {
-                    proxy_uploads.frame(frame).await;
-                } else if let Some(machine) = &machine {
-                    machine.binary(&bytes).await;
+                None => tokio::select! {
+                    msg = ws_stream.next() => msg,
+                    _ = wait_for_shutdown(&mut shutdown) => break true,
+                },
+            };
+            let Some(msg) = read_result else {
+                break false;
+            };
+            let text = match msg {
+                Ok(Message::Binary(bytes)) if nyxid_machine::binary::is_machine(&bytes) => {
+                    if let Ok(frame) = nyxid_machine::binary::Frame::decode(&bytes)
+                        && matches!(
+                            frame.kind,
+                            nyxid_machine::binary::Kind::ProxyUpload
+                                | nyxid_machine::binary::Kind::ProxyUploadAbort
+                        )
+                    {
+                        proxy_uploads.frame(frame).await;
+                    } else if let Some(machine) = &machine {
+                        machine.binary(&bytes).await;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Ok(Message::Text(t)) => t,
-            Ok(Message::Close(frame)) => {
-                tracing::info!(?frame, "Server closed node WebSocket");
-                break false;
-            }
-            Ok(Message::Ping(_)) => continue,
-            Ok(_) => continue,
-            Err(e) => {
-                tracing::debug!(error = %e, "WebSocket read error");
-                break false;
-            }
-        };
+                Ok(Message::Text(t)) => t,
+                Ok(Message::Close(frame)) => {
+                    tracing::info!(?frame, "Server closed node WebSocket");
+                    break false;
+                }
+                Ok(Message::Ping(_)) => continue,
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::debug!(error = %e, "WebSocket read error");
+                    break false;
+                }
+            };
 
-        let parsed =
-            match serde_json::from_str::<nyxid_service_adapters::secret_json::WireJson>(&text) {
+            let parsed = match serde_json::from_str::<nyxid_service_adapters::secret_json::WireJson>(
+                &text,
+            ) {
                 Ok(v) => v.0,
                 Err(e) => {
                     tracing::warn!(error = %e, "Invalid message from server");
@@ -1275,442 +1270,474 @@ async fn connect_and_serve(
                 }
             };
 
-        match parsed["type"].as_str() {
-            Some("heartbeat_ping") => {
-                if let Some(machine) = &machine {
-                    machine.report_connected();
-                    let ready = machine.updater_ready();
-                    let updater = serde_json::json!(machine.updater_status());
-                    let custody_changed =
-                        machine.reconcile_live_custody(&mut caps_msg["capabilities"]["machine"]);
-                    if caps_msg["capabilities"]["machine"]["updater_ready"] != ready
-                        || caps_msg["capabilities"]["machine"]["updater"] != updater
-                        || custody_changed
-                    {
-                        caps_msg["capabilities"]["machine"]["updater"] = updater;
-                        caps_msg["capabilities"]["machine"]["updater_ready"] =
-                            serde_json::json!(ready);
-                        let _ = send_ws_message(&tx, caps_msg.to_string()).await;
+            match parsed["type"].as_str() {
+                Some("heartbeat_ping") => {
+                    if let Some(machine) = &machine {
+                        machine.report_connected();
+                        let ready = machine.updater_ready();
+                        let updater = serde_json::json!(machine.updater_status());
+                        let custody_changed = machine
+                            .reconcile_live_custody(&mut caps_msg["capabilities"]["machine"]);
+                        if caps_msg["capabilities"]["machine"]["updater_ready"] != ready
+                            || caps_msg["capabilities"]["machine"]["updater"] != updater
+                            || custody_changed
+                        {
+                            caps_msg["capabilities"]["machine"]["updater"] = updater;
+                            caps_msg["capabilities"]["machine"]["updater_ready"] =
+                                serde_json::json!(ready);
+                            let _ = send_ws_message(&tx, caps_msg.to_string()).await;
+                        }
+                    }
+                    let pong = serde_json::json!({
+                        "type": "heartbeat_pong",
+                        "timestamp": chrono::Utc::now().to_rfc3339(),
+                    });
+                    if !send_ws_message(&tx, pong.to_string()).await {
+                        break false;
                     }
                 }
-                let pong = serde_json::json!({
-                    "type": "heartbeat_pong",
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                });
-                if !send_ws_message(&tx, pong.to_string()).await {
-                    break false;
+                Some("machine_service_response") => {
+                    if let Some(machine) = &machine {
+                        machine
+                            .gateway_response(
+                                parsed["request_id"].as_str().unwrap_or_default(),
+                                parsed.clone(),
+                            )
+                            .await;
+                    }
                 }
-            }
-            Some("machine_service_response") => {
-                if let Some(machine) = &machine {
-                    machine
-                        .gateway_response(
-                            parsed["request_id"].as_str().unwrap_or_default(),
-                            parsed.clone(),
+                Some("machine_job_finished_ack") => {
+                    if let Some(machine) = &machine {
+                        machine
+                            .job_finished_ack(parsed["request_id"].as_str().unwrap_or_default())
+                            .await;
+                    }
+                }
+                Some("machine_request" | "machine_request_v2" | "machine_request_v3") => {
+                    if let (Some(machine), Some(secret)) = (machine.clone(), signing_secret.clone())
+                        && let Ok(request) =
+                            serde_json::from_value::<nyxid_machine::Request>(parsed.clone())
+                    {
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            let request_id = request.request_id.clone();
+                            let operation = request.operation;
+                            let mut parameters = request.parameters.clone();
+                            parameters["_signed_authority"] =
+                                serde_json::to_value(&request.authority)
+                                    .unwrap_or(serde_json::Value::Null);
+                            parameters["_signed_external_authority"] =
+                                serde_json::to_value(&request.external_authority)
+                                    .unwrap_or(serde_json::Value::Null);
+                            let revision = machine.control_revision(operation, &parameters).await;
+                            let signing_bytes = zeroize::Zeroizing::new(
+                                hex::decode(secret.as_str()).unwrap_or_default(),
+                            );
+                            let result = machine.handle(request, &signing_bytes).await;
+                            machine
+                                .send_result(
+                                    &tx,
+                                    &request_id,
+                                    operation,
+                                    revision,
+                                    &parameters,
+                                    result,
+                                )
+                                .await;
+                        });
+                    }
+                }
+                Some("proxy_upload" | "proxy_upload_v2") => {
+                    let request_id = parsed["request_id"].as_str().unwrap_or_default().to_owned();
+                    let verified = if let Some(secret) = signing_secret.as_ref() {
+                        proxy_uploads
+                            .begin(&parsed, &config.node.id, secret.as_str())
+                            .await
+                    } else {
+                        Err(anyhow::anyhow!("upload signature missing"))
+                    };
+                    match verified {
+                        Ok((mut metadata, upload)) => {
+                            if upload.operation() != nyxid_machine::Operation::ProxyUpload {
+                                let machine = machine.clone();
+                                let tx = tx.clone();
+                                tokio::spawn(async move {
+                                    super::machine::transfer::execute(
+                                        machine,
+                                        std::mem::take(&mut metadata.0),
+                                        upload,
+                                        tx,
+                                    )
+                                    .await;
+                                });
+                                continue;
+                            }
+                            let tx = tx.clone();
+                            let creds = credentials.snapshot();
+                            let replay = replay_guard.clone();
+                            let metrics = metrics.clone();
+                            let client = proxy_http_client.clone();
+                            let in_flight = in_flight.clone();
+                            let active_http = active_http_requests.clone();
+                            let mut cancellation =
+                                register_active_ssh_exec(&active_http, Some(&request_id)).await;
+                            in_flight.fetch_add(1, Ordering::Relaxed);
+                            tokio::spawn(async move {
+                                run_http_proxy_until_cancel(
+                                    &mut cancellation.receiver,
+                                    proxy_executor::execute_proxy_upload(
+                                        &metadata, &creds, &replay, &metrics, &tx, &client, upload,
+                                    ),
+                                )
+                                .await;
+                                finish_active_ssh_exec(
+                                    &active_http,
+                                    Some(&request_id),
+                                    cancellation.generation,
+                                )
+                                .await;
+                                in_flight.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                        Err(_) => {
+                            let _=send_ws_message(&tx,serde_json::json!({"type":"proxy_response","request_id":request_id,"status":403,"headers":{},"body":"","error":"Upload authorization refused"}).to_string()).await;
+                        }
+                    }
+                }
+                Some("proxy_request") => {
+                    if destination_binding
+                        && parsed["target_id"].is_null()
+                        && parsed["signature_version"] != 3
+                    {
+                        let _ = send_ws_message(
+                            &tx,
+                            proxy_executor::destination_refusal(
+                                parsed["request_id"].as_str().unwrap_or_default(),
+                            ),
                         )
                         .await;
-                }
-            }
-            Some("machine_job_finished_ack") => {
-                if let Some(machine) = &machine {
-                    machine
-                        .job_finished_ack(parsed["request_id"].as_str().unwrap_or_default())
-                        .await;
-                }
-            }
-            Some("machine_request" | "machine_request_v2" | "machine_request_v3") => {
-                if let (Some(machine), Some(secret)) = (machine.clone(), signing_secret.clone())
-                    && let Ok(request) =
-                        serde_json::from_value::<nyxid_machine::Request>(parsed.clone())
-                {
-                    let tx = tx.clone();
+                        continue;
+                    }
+                    let tx_clone = tx.clone();
+                    let creds = credentials.snapshot();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    let metrics_clone = metrics.clone();
+                    let http_client = proxy_http_client.clone();
+                    let in_flight_clone = in_flight.clone();
+
+                    let active_http = active_http_requests.clone();
+                    let request_id = parsed["request_id"].as_str().map(str::to_owned);
+                    let mut cancellation =
+                        register_active_ssh_exec(&active_http, request_id.as_deref()).await;
+                    in_flight_clone.fetch_add(1, Ordering::Relaxed);
+
                     tokio::spawn(async move {
-                        let request_id = request.request_id.clone();
-                        let operation = request.operation;
-                        let mut parameters = request.parameters.clone();
-                        parameters["_signed_authority"] = serde_json::to_value(&request.authority)
-                            .unwrap_or(serde_json::Value::Null);
-                        parameters["_signed_external_authority"] =
-                            serde_json::to_value(&request.external_authority)
-                                .unwrap_or(serde_json::Value::Null);
-                        let revision = machine.control_revision(operation, &parameters).await;
-                        let signing_bytes = zeroize::Zeroizing::new(
-                            hex::decode(secret.as_str()).unwrap_or_default(),
-                        );
-                        let result = machine.handle(request, &signing_bytes).await;
-                        machine
-                            .send_result(&tx, &request_id, operation, revision, &parameters, result)
+                        run_http_proxy_until_cancel(
+                            &mut cancellation.receiver,
+                            proxy_executor::execute_proxy_request(
+                                &parsed,
+                                &creds,
+                                secret.as_deref().map(|secret| secret.as_str()),
+                                &replay,
+                                &metrics_clone,
+                                &tx_clone,
+                                use_binary_proxy_chunks,
+                                &http_client,
+                            ),
+                        )
+                        .await;
+                        finish_active_ssh_exec(
+                            &active_http,
+                            request_id.as_deref(),
+                            cancellation.generation,
+                        )
+                        .await;
+                        in_flight_clone.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+                Some("proxy_cancel") => {
+                    if let Some(id) = parsed["request_id"].as_str() {
+                        cancel_http_proxy(&active_http_requests, id).await;
+                    }
+                }
+                Some("ssh_tunnel_open") => {
+                    let tx_clone = tx.clone();
+                    let ssh_config = config.ssh.clone();
+                    let active_tunnels = active_ssh_tunnels.clone();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    tokio::spawn(async move {
+                        handle_ssh_tunnel_open(
+                            &parsed,
+                            &ssh_config,
+                            tx_clone,
+                            active_tunnels,
+                            secret,
+                            replay,
+                        )
+                        .await;
+                    });
+                }
+                Some("ssh_tunnel_data") => {
+                    handle_ssh_tunnel_data(&parsed, &tx, &active_ssh_tunnels).await;
+                }
+                Some("ssh_tunnel_close") => {
+                    handle_ssh_tunnel_close(&parsed, &active_ssh_tunnels).await;
+                }
+                Some("web_terminal_open") => {
+                    if destination_binding
+                        && parsed["auth_mode"] == "node_key"
+                        && signing_secret.is_none()
+                    {
+                        let id = parsed["session_id"].as_str().unwrap_or_default();
+                        let _ = send_web_terminal_closed(
+                            &tx,
+                            id,
+                            Some("destination_signature_required"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    let tx_clone = tx.clone();
+                    let ssh_config = config.ssh.clone();
+                    let terminals = active_web_terminals.clone();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    let cert_host_key_store = cert_host_key_store.clone();
+                    let config_path = config_path.to_path_buf();
+                    let config_dir = config_dir.to_path_buf();
+                    let storage_backend = storage_backend.to_string();
+                    tokio::spawn(async move {
+                        handle_web_terminal_open(
+                            &parsed,
+                            &ssh_config,
+                            &config_path,
+                            &config_dir,
+                            &storage_backend,
+                            tx_clone,
+                            terminals,
+                            cert_host_key_store,
+                            secret,
+                            replay,
+                        )
+                        .await;
+                    });
+                }
+                Some("web_terminal_data") => {
+                    handle_web_terminal_data(&parsed, &active_web_terminals).await;
+                }
+                Some("web_terminal_resize") => {
+                    handle_web_terminal_resize(&parsed, &active_web_terminals).await;
+                }
+                Some("web_terminal_close") => {
+                    handle_web_terminal_close(&parsed, &tx, &active_web_terminals).await;
+                }
+                Some("ssh_exec") => {
+                    let tx_clone = tx.clone();
+                    let ssh_config = config.ssh.clone();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    let cert_host_key_store = cert_host_key_store.clone();
+                    let execs = active_ssh_execs.clone();
+                    let request_id = parsed["request_id"].as_str().map(str::to_string);
+                    let cancellation =
+                        register_active_ssh_exec(&execs, request_id.as_deref()).await;
+                    tokio::spawn(async move {
+                        handle_ssh_exec(
+                            &parsed,
+                            &ssh_config,
+                            tx_clone,
+                            cert_host_key_store,
+                            secret,
+                            replay,
+                            cancellation.receiver,
+                        )
+                        .await;
+                        finish_active_ssh_exec(
+                            &execs,
+                            request_id.as_deref(),
+                            cancellation.generation,
+                        )
+                        .await;
+                    });
+                }
+                Some("ssh_node_exec_open") => {
+                    if destination_binding
+                        && (signing_secret.is_none() || parsed["signature_version"] != 2)
+                    {
+                        let id = parsed["request_id"].as_str().unwrap_or_default();
+                        let _ = send_ssh_node_exec_error(
+                            &tx,
+                            id,
+                            "destination_signature_required",
+                            Some(8014),
+                            0,
+                        )
+                        .await;
+                        continue;
+                    }
+                    let tx_clone = tx.clone();
+                    let ssh_config = config.ssh.clone();
+                    let config_path = config_path.to_path_buf();
+                    let config_dir = config_dir.to_path_buf();
+                    let storage_backend = storage_backend.to_string();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    let execs = active_ssh_execs.clone();
+                    let request_id = parsed["request_id"].as_str().map(str::to_string);
+                    let cancellation =
+                        register_active_ssh_exec(&execs, request_id.as_deref()).await;
+                    tokio::spawn(async move {
+                        handle_ssh_node_exec_open(
+                            &parsed,
+                            &ssh_config,
+                            &config_path,
+                            &config_dir,
+                            &storage_backend,
+                            tx_clone,
+                            secret,
+                            replay,
+                            cancellation.receiver,
+                        )
+                        .await;
+                        finish_active_ssh_exec(
+                            &execs,
+                            request_id.as_deref(),
+                            cancellation.generation,
+                        )
+                        .await;
+                    });
+                }
+                Some("ssh_exec_cancel") => {
+                    handle_ssh_exec_cancel(&parsed, &active_ssh_execs).await;
+                }
+                Some("credential_update") => {
+                    // Process credential update synchronously (SecretBackend is
+                    // not Send/Sync, so we reconstruct it within this block and
+                    // ensure it's dropped before any .await).
+                    let ack_msg = {
+                        match SecretBackend::from_storage_backend_str(storage_backend, config_dir) {
+                            Ok(be) => process_credential_update(
+                                &parsed,
+                                credential_sender,
+                                config_path,
+                                &be,
+                            ),
+                            Err(e) => {
+                                tracing::error!(error = %e, "Failed to init secret backend for credential update");
+                                None
+                            }
+                        }
+                    };
+                    // Send ack after backend is dropped (so we can .await)
+                    if let Some(ack) = ack_msg {
+                        let _ = send_ws_message(&tx, ack).await;
+                    }
+                }
+                Some("credential_remove") => {
+                    // Drop the locally-stored credential for this slug. Sent
+                    // when a service's `node_id` is reassigned so the prior
+                    // node stops holding the secret. SecretBackend is not
+                    // Send/Sync, so we scope its lifetime here and do any
+                    // awaits after.
+                    let ack_msg = {
+                        match SecretBackend::from_storage_backend_str(storage_backend, config_dir) {
+                            Ok(be) => process_credential_remove(
+                                &parsed,
+                                credential_sender,
+                                config_path,
+                                &be,
+                            ),
+                            Err(e) => {
+                                tracing::error!(error = %e, "Failed to init secret backend for credential remove");
+                                None
+                            }
+                        }
+                    };
+                    if let Some(ack) = ack_msg {
+                        let _ = send_ws_message(&tx, ack).await;
+                    }
+                }
+                Some("pending_credentials_available") => {
+                    handle_pending_credentials_available(
+                        &tx,
+                        &config.server.url,
+                        auth_token,
+                        config_path,
+                        config_dir,
+                        storage_backend,
+                    )
+                    .await;
+                }
+                Some("pending_credential_ciphertext") => {
+                    handle_pending_credential_ciphertext_frame(
+                        &parsed,
+                        &tx,
+                        credential_sender,
+                        config_path,
+                        config_dir,
+                        storage_backend,
+                    )
+                    .await;
+                }
+                Some(
+                    "pending_credential_cleanup"
+                    | "pending_credential_consumed"
+                    | "pending_credential_declined"
+                    | "pending_credential_cancelled"
+                    | "pending_credential_expired",
+                ) => {
+                    handle_pending_credential_cleanup_frame(
+                        &parsed,
+                        config_path,
+                        config_dir,
+                        storage_backend,
+                    );
+                }
+                Some("ws_proxy_open") => {
+                    if destination_binding && signing_secret.is_none() {
+                        let id = parsed["session_id"].as_str().unwrap_or_default();
+                        let _ =
+                            send_ws_proxy_error(&tx, id, "destination_signature_required").await;
+                        continue;
+                    }
+                    let tx_clone = tx.clone();
+                    let creds = credentials.snapshot();
+                    let secret = signing_secret.clone();
+                    let replay = replay_guard.clone();
+                    let ws_proxies = active_ws_proxies.clone();
+                    tokio::spawn(async move {
+                        handle_ws_proxy_open(&parsed, &creds, tx_clone, ws_proxies, secret, replay)
                             .await;
                     });
                 }
-            }
-            Some("proxy_upload" | "proxy_upload_v2") => {
-                let request_id = parsed["request_id"].as_str().unwrap_or_default().to_owned();
-                let verified = if let Some(secret) = signing_secret.as_ref() {
-                    proxy_uploads
-                        .begin(&parsed, &config.node.id, secret.as_str())
-                        .await
-                } else {
-                    Err(anyhow::anyhow!("upload signature missing"))
-                };
-                match verified {
-                    Ok((mut metadata, upload)) => {
-                        if upload.operation() != nyxid_machine::Operation::ProxyUpload {
-                            let machine = machine.clone();
-                            let tx = tx.clone();
-                            tokio::spawn(async move {
-                                super::machine::transfer::execute(
-                                    machine,
-                                    std::mem::take(&mut metadata.0),
-                                    upload,
-                                    tx,
-                                )
-                                .await;
-                            });
-                            continue;
-                        }
-                        let tx = tx.clone();
-                        let creds = credentials.snapshot();
-                        let replay = replay_guard.clone();
-                        let metrics = metrics.clone();
-                        let client = proxy_http_client.clone();
-                        let in_flight = in_flight.clone();
-                        let active_http = active_http_requests.clone();
-                        let mut cancellation =
-                            register_active_ssh_exec(&active_http, Some(&request_id)).await;
-                        in_flight.fetch_add(1, Ordering::Relaxed);
-                        tokio::spawn(async move {
-                            run_http_proxy_until_cancel(
-                                &mut cancellation.receiver,
-                                proxy_executor::execute_proxy_upload(
-                                    &metadata, &creds, &replay, &metrics, &tx, &client, upload,
-                                ),
-                            )
-                            .await;
-                            finish_active_ssh_exec(
-                                &active_http,
-                                Some(&request_id),
-                                cancellation.generation,
-                            )
-                            .await;
-                            in_flight.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(_) => {
-                        let _=send_ws_message(&tx,serde_json::json!({"type":"proxy_response","request_id":request_id,"status":403,"headers":{},"body":"","error":"Upload authorization refused"}).to_string()).await;
-                    }
+                Some("ws_proxy_text") => {
+                    handle_ws_proxy_text(&parsed, &tx, &active_ws_proxies).await;
+                }
+                Some("ws_proxy_binary") => {
+                    handle_ws_proxy_binary(&parsed, &tx, &active_ws_proxies).await;
+                }
+                Some("ws_proxy_close") => {
+                    handle_ws_proxy_close(&parsed, &tx, &active_ws_proxies).await;
+                }
+                Some("error") => {
+                    let msg = parsed["message"].as_str().unwrap_or("unknown");
+                    tracing::error!(message = %msg, "Server error");
+                }
+                other => {
+                    tracing::debug!(msg_type = ?other, "Unknown message type");
                 }
             }
-            Some("proxy_request") => {
-                if destination_binding
-                    && parsed["target_id"].is_null()
-                    && parsed["signature_version"] != 3
-                {
-                    let _ = send_ws_message(
-                        &tx,
-                        proxy_executor::destination_refusal(
-                            parsed["request_id"].as_str().unwrap_or_default(),
-                        ),
-                    )
-                    .await;
-                    continue;
-                }
-                let tx_clone = tx.clone();
-                let creds = credentials.snapshot();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                let metrics_clone = metrics.clone();
-                let http_client = proxy_http_client.clone();
-                let in_flight_clone = in_flight.clone();
+        };
 
-                let active_http = active_http_requests.clone();
-                let request_id = parsed["request_id"].as_str().map(str::to_owned);
-                let mut cancellation =
-                    register_active_ssh_exec(&active_http, request_id.as_deref()).await;
-                in_flight_clone.fetch_add(1, Ordering::Relaxed);
-
-                tokio::spawn(async move {
-                    run_http_proxy_until_cancel(
-                        &mut cancellation.receiver,
-                        proxy_executor::execute_proxy_request(
-                            &parsed,
-                            &creds,
-                            secret.as_deref().map(|secret| secret.as_str()),
-                            &replay,
-                            &metrics_clone,
-                            &tx_clone,
-                            use_binary_proxy_chunks,
-                            &http_client,
-                        ),
-                    )
-                    .await;
-                    finish_active_ssh_exec(
-                        &active_http,
-                        request_id.as_deref(),
-                        cancellation.generation,
-                    )
-                    .await;
-                    in_flight_clone.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-            Some("proxy_cancel") => {
-                if let Some(id) = parsed["request_id"].as_str() {
-                    cancel_http_proxy(&active_http_requests, id).await;
-                }
-            }
-            Some("ssh_tunnel_open") => {
-                let tx_clone = tx.clone();
-                let ssh_config = config.ssh.clone();
-                let active_tunnels = active_ssh_tunnels.clone();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                tokio::spawn(async move {
-                    handle_ssh_tunnel_open(
-                        &parsed,
-                        &ssh_config,
-                        tx_clone,
-                        active_tunnels,
-                        secret,
-                        replay,
-                    )
-                    .await;
-                });
-            }
-            Some("ssh_tunnel_data") => {
-                handle_ssh_tunnel_data(&parsed, &tx, &active_ssh_tunnels).await;
-            }
-            Some("ssh_tunnel_close") => {
-                handle_ssh_tunnel_close(&parsed, &active_ssh_tunnels).await;
-            }
-            Some("web_terminal_open") => {
-                if destination_binding
-                    && parsed["auth_mode"] == "node_key"
-                    && signing_secret.is_none()
-                {
-                    let id = parsed["session_id"].as_str().unwrap_or_default();
-                    let _ =
-                        send_web_terminal_closed(&tx, id, Some("destination_signature_required"))
-                            .await;
-                    continue;
-                }
-                let tx_clone = tx.clone();
-                let ssh_config = config.ssh.clone();
-                let terminals = active_web_terminals.clone();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                let cert_host_key_store = cert_host_key_store.clone();
-                let config_path = config_path.to_path_buf();
-                let config_dir = config_dir.to_path_buf();
-                let storage_backend = storage_backend.to_string();
-                tokio::spawn(async move {
-                    handle_web_terminal_open(
-                        &parsed,
-                        &ssh_config,
-                        &config_path,
-                        &config_dir,
-                        &storage_backend,
-                        tx_clone,
-                        terminals,
-                        cert_host_key_store,
-                        secret,
-                        replay,
-                    )
-                    .await;
-                });
-            }
-            Some("web_terminal_data") => {
-                handle_web_terminal_data(&parsed, &active_web_terminals).await;
-            }
-            Some("web_terminal_resize") => {
-                handle_web_terminal_resize(&parsed, &active_web_terminals).await;
-            }
-            Some("web_terminal_close") => {
-                handle_web_terminal_close(&parsed, &tx, &active_web_terminals).await;
-            }
-            Some("ssh_exec") => {
-                let tx_clone = tx.clone();
-                let ssh_config = config.ssh.clone();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                let cert_host_key_store = cert_host_key_store.clone();
-                let execs = active_ssh_execs.clone();
-                let request_id = parsed["request_id"].as_str().map(str::to_string);
-                let cancellation = register_active_ssh_exec(&execs, request_id.as_deref()).await;
-                tokio::spawn(async move {
-                    handle_ssh_exec(
-                        &parsed,
-                        &ssh_config,
-                        tx_clone,
-                        cert_host_key_store,
-                        secret,
-                        replay,
-                        cancellation.receiver,
-                    )
-                    .await;
-                    finish_active_ssh_exec(&execs, request_id.as_deref(), cancellation.generation)
-                        .await;
-                });
-            }
-            Some("ssh_node_exec_open") => {
-                if destination_binding
-                    && (signing_secret.is_none() || parsed["signature_version"] != 2)
-                {
-                    let id = parsed["request_id"].as_str().unwrap_or_default();
-                    let _ = send_ssh_node_exec_error(
-                        &tx,
-                        id,
-                        "destination_signature_required",
-                        Some(8014),
-                        0,
-                    )
-                    .await;
-                    continue;
-                }
-                let tx_clone = tx.clone();
-                let ssh_config = config.ssh.clone();
-                let config_path = config_path.to_path_buf();
-                let config_dir = config_dir.to_path_buf();
-                let storage_backend = storage_backend.to_string();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                let execs = active_ssh_execs.clone();
-                let request_id = parsed["request_id"].as_str().map(str::to_string);
-                let cancellation = register_active_ssh_exec(&execs, request_id.as_deref()).await;
-                tokio::spawn(async move {
-                    handle_ssh_node_exec_open(
-                        &parsed,
-                        &ssh_config,
-                        &config_path,
-                        &config_dir,
-                        &storage_backend,
-                        tx_clone,
-                        secret,
-                        replay,
-                        cancellation.receiver,
-                    )
-                    .await;
-                    finish_active_ssh_exec(&execs, request_id.as_deref(), cancellation.generation)
-                        .await;
-                });
-            }
-            Some("ssh_exec_cancel") => {
-                handle_ssh_exec_cancel(&parsed, &active_ssh_execs).await;
-            }
-            Some("credential_update") => {
-                // Process credential update synchronously (SecretBackend is
-                // not Send/Sync, so we reconstruct it within this block and
-                // ensure it's dropped before any .await).
-                let ack_msg = {
-                    match SecretBackend::from_storage_backend_str(storage_backend, config_dir) {
-                        Ok(be) => {
-                            process_credential_update(&parsed, credential_sender, config_path, &be)
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "Failed to init secret backend for credential update");
-                            None
-                        }
-                    }
-                };
-                // Send ack after backend is dropped (so we can .await)
-                if let Some(ack) = ack_msg {
-                    let _ = send_ws_message(&tx, ack).await;
-                }
-            }
-            Some("credential_remove") => {
-                // Drop the locally-stored credential for this slug. Sent
-                // when a service's `node_id` is reassigned so the prior
-                // node stops holding the secret. SecretBackend is not
-                // Send/Sync, so we scope its lifetime here and do any
-                // awaits after.
-                let ack_msg = {
-                    match SecretBackend::from_storage_backend_str(storage_backend, config_dir) {
-                        Ok(be) => {
-                            process_credential_remove(&parsed, credential_sender, config_path, &be)
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "Failed to init secret backend for credential remove");
-                            None
-                        }
-                    }
-                };
-                if let Some(ack) = ack_msg {
-                    let _ = send_ws_message(&tx, ack).await;
-                }
-            }
-            Some("pending_credentials_available") => {
-                handle_pending_credentials_available(
-                    &tx,
-                    &config.server.url,
-                    auth_token,
-                    config_path,
-                    config_dir,
-                    storage_backend,
-                )
-                .await;
-            }
-            Some("pending_credential_ciphertext") => {
-                handle_pending_credential_ciphertext_frame(
-                    &parsed,
-                    &tx,
-                    credential_sender,
-                    config_path,
-                    config_dir,
-                    storage_backend,
-                )
-                .await;
-            }
-            Some(
-                "pending_credential_cleanup"
-                | "pending_credential_consumed"
-                | "pending_credential_declined"
-                | "pending_credential_cancelled"
-                | "pending_credential_expired",
-            ) => {
-                handle_pending_credential_cleanup_frame(
-                    &parsed,
-                    config_path,
-                    config_dir,
-                    storage_backend,
-                );
-            }
-            Some("ws_proxy_open") => {
-                if destination_binding && signing_secret.is_none() {
-                    let id = parsed["session_id"].as_str().unwrap_or_default();
-                    let _ = send_ws_proxy_error(&tx, id, "destination_signature_required").await;
-                    continue;
-                }
-                let tx_clone = tx.clone();
-                let creds = credentials.snapshot();
-                let secret = signing_secret.clone();
-                let replay = replay_guard.clone();
-                let ws_proxies = active_ws_proxies.clone();
-                tokio::spawn(async move {
-                    handle_ws_proxy_open(&parsed, &creds, tx_clone, ws_proxies, secret, replay)
-                        .await;
-                });
-            }
-            Some("ws_proxy_text") => {
-                handle_ws_proxy_text(&parsed, &tx, &active_ws_proxies).await;
-            }
-            Some("ws_proxy_binary") => {
-                handle_ws_proxy_binary(&parsed, &tx, &active_ws_proxies).await;
-            }
-            Some("ws_proxy_close") => {
-                handle_ws_proxy_close(&parsed, &tx, &active_ws_proxies).await;
-            }
-            Some("error") => {
-                let msg = parsed["message"].as_str().unwrap_or("unknown");
-                tracing::error!(message = %msg, "Server error");
-            }
-            other => {
-                tracing::debug!(msg_type = ?other, "Unknown message type");
-            }
-        }
+        Ok(shutting_down)
     };
-
-    let served_for = serving_started.elapsed();
-    drop(ws_stream);
-    if shutting_down {
+    let result = desktop_delivery::supervise_connection(desktop_interrupted, writer, reader)
+        .await
+        .unwrap_or(Ok(false));
+    let served_for = serving_started.map(|started| started.elapsed());
+    if matches!(result, Ok(true)) {
         close_active_ssh_tunnels(
             &active_ssh_tunnels,
             Duration::from_secs(SSH_SHUTDOWN_DRAIN_TIMEOUT_SECS),
@@ -1727,11 +1754,7 @@ async fn connect_and_serve(
     if let Some(machine) = &machine {
         machine.disconnect().await;
     }
-    if !writer_finished {
-        writer_task.abort();
-        let _ = writer_task.await;
-    }
-    Ok(Some(served_for))
+    result.map(|_| served_for)
 }
 
 async fn handle_ssh_tunnel_open(
