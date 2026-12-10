@@ -74,9 +74,9 @@ pub async fn create(
     Json(input): Json<service::Input>,
 ) -> AppResult<(StatusCode, Json<Metadata>)> {
     require_first_party_human(&auth)?;
-    let actor = auth.user_id.to_string();
-    let owner = query.owner_id.as_deref().unwrap_or(&actor);
-    let login = service::put(
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    let owner = query.owner_id.as_deref().unwrap_or(&actor.user_id);
+    let login = service::put_for_actor(
         &state.db,
         &state.encryption_keys,
         &actor,
@@ -85,12 +85,6 @@ pub async fn create(
         input,
     )
     .await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "saved_login_created",
-        Some(serde_json::json!({"login_id":login.id,"owner_id":login.user_id})),
-    );
     Ok((StatusCode::CREATED, Json(login.into())))
 }
 pub async fn replace(
@@ -100,9 +94,9 @@ pub async fn replace(
     Json(input): Json<service::Input>,
 ) -> AppResult<Json<Metadata>> {
     require_first_party_human(&auth)?;
-    let actor = auth.user_id.to_string();
-    let prior = service::get(&state.db, &actor, &id).await?;
-    let login = service::put(
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    let prior = service::get(&state.db, &actor.user_id, &id).await?;
+    let login = service::put_for_actor(
         &state.db,
         &state.encryption_keys,
         &actor,
@@ -111,12 +105,6 @@ pub async fn replace(
         input,
     )
     .await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "saved_login_replaced",
-        Some(serde_json::json!({"login_id":id})),
-    );
     Ok(Json(login.into()))
 }
 pub async fn delete(
@@ -125,12 +113,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     require_first_party_human(&auth)?;
-    service::delete(&state.db, &auth.user_id.to_string(), &id).await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "saved_login_deleted",
-        Some(serde_json::json!({"login_id":id})),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    service::delete_for_actor(&state.db, &actor, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

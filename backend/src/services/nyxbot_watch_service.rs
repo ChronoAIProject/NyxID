@@ -88,6 +88,30 @@ pub fn watch_event(watch: &NyxbotWatch, kind: &str, text: String) -> AgentEvent 
     }
 }
 
+/// Invocation watch creation inside an existing caller transaction.
+pub(crate) async fn upsert_in_session(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    owner: &str,
+    invocation: Option<&str>,
+    mut filter: bson::Document,
+    update: bson::Document,
+) -> crate::errors::AppResult<()> {
+    use super::assistant_invocation_service;
+    filter.insert("invocation_id", invocation);
+    if invocation.is_some()
+        && !assistant_invocation_service::fence_in_session(db, session, owner, invocation).await?
+    {
+        return Err(crate::errors::AppError::AssistantTurnRequired);
+    }
+    db.collection::<bson::Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+        .update_one(filter, update)
+        .upsert(true)
+        .session(session)
+        .await?;
+    Ok(())
+}
+
 /// Invocation watch creation shares the root fence with cancellation and
 /// terminalization. Ordinary watch creation retains its existing fast path.
 pub async fn upsert(
