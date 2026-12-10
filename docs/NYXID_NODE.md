@@ -348,13 +348,28 @@ sharing the supervisor UID remain trusted and can change accepted paths.
 Only an expected OS permission error establishes denial. Successful access is
 reported as accessible; missing paths/objects, unavailable services, unfamiliar
 provider errors, invalid identities and timeouts remain unknown. Diagnostics contain
-fixed reasons and per-role metadata, never provider bodies or secret identifiers.
+fixed check names (`check`) and optional per-role metadata (`role`), never file paths,
+provider bodies, usernames or secret identifiers.
 The cache is separate for each context's actual identities: initial/context probes
-and identity changes refresh it, and a bounded monitor repeats every 60 seconds.
-Execution reads the cache; it does not launch a probe on each request. Expired
-observations cannot authorize separated execution. Machine status includes
-`credential_custody` outcomes for command, browser and developer roles; stale
-snapshots are unknown until the next daemon profile publication. The CLI helper
+and identity changes refresh it, and a bounded monitor schedules each refresh 60 seconds
+from the last observation timestamp so verified custody does not expire between ticks.
+A single five-second helper timeout retries once immediately; if a periodic refresh still
+hits only a timeout while a prior verified observation for the same identities remains
+within its 100-second expiry bound, the monitor retains that observation with its
+original timestamp and retries every 5 seconds until it recovers or expires closed,
+continuing to retry every 5 seconds while timeouts persist.
+Accessible results and storage, config, target, identity or non-timeout probe failures
+immediately invalidate the cache.
+Execution reads the cache on the hot path and does not launch a probe on each request;
+when a probe is already in flight or a live monitored cache has expired (for example
+after a stalled monitor wake or restart), execution waits briefly for a single coalesced
+probe before refusing. Expired observations cannot authorize separated execution. Machine
+status (`nyxid node machine status`) includes `credential_custody` outcomes for command,
+browser and developer roles, plus `credential_custody_diagnostic` when unverified; the
+running daemon updates its status snapshot off the WebSocket reader when custody changes
+or a new observation completes and reconciles custody changes (including expiry and
+failure downgrades) to the server on heartbeats. Stale
+snapshots are unknown until the next daemon publication. The CLI helper
 executable must also be reachable by every worker identity: a binary installed
 inside a supervisor-only home cannot establish custody. Install it at the shared,
 administrator-controlled executable location used by the separated setup.
@@ -363,7 +378,8 @@ Shared legacy and non-separated machines retain their existing execution behavio
 with a downgraded custody claim and an explicit warning that agent commands or
 browsers may access node tokens, signing secrets and stored credentials. A separated
 context instead refuses unverified custody with `node_custody_unverified` (12419)
-before a worker or browser effect. Signed job cancellation, turn stops and desktop
+before a worker or browser effect, naming the failing check, affected role when
+applicable, and how to verify it with `nyxid node machine status`. Signed job cancellation, turn stops and desktop
 close remain available when custody becomes unverified, with their existing
 signature, authority and scope checks. This is OS identity separation, with the shared
 kernel, supervisor and privileged-user limits described in the machine docs; it is

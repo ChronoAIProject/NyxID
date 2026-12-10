@@ -1120,8 +1120,10 @@ Measurements and reproduction commands are under
   Containers hiding required facts explicitly report sandbox=false and
   `separated_browser_sandbox_unobservable_in_container`: use supported native
   Linux or a separate machine container/VM per agent, without adding capabilities.
-  `node_custody_unverified` directs the owner to repair protected storage and
-  rerun the probe. Explicit shared legacy requires the complete warning and
+  `node_custody_unverified` identifies the failing check and role without
+  exposing secret paths or values and directs the owner to inspect
+  `nyxid node machine status`, repair protected storage and rerun the probe.
+  Explicit shared legacy requires the complete warning and
   owner consent. Missing intent or evidence surfaces
   `selection_required` in the API, settings and NyxBot result/watch; it grants
   nothing and directs the owner to Assistant → Machines. Changing a feature flag

@@ -1264,8 +1264,11 @@ async fn connect_and_serve(
                     machine.report_connected();
                     let ready = machine.updater_ready();
                     let updater = serde_json::json!(machine.updater_status());
+                    let custody_changed =
+                        machine.reconcile_live_custody(&mut caps_msg["capabilities"]["machine"]);
                     if caps_msg["capabilities"]["machine"]["updater_ready"] != ready
                         || caps_msg["capabilities"]["machine"]["updater"] != updater
+                        || custody_changed
                     {
                         caps_msg["capabilities"]["machine"]["updater"] = updater;
                         caps_msg["capabilities"]["machine"]["updater_ready"] =
