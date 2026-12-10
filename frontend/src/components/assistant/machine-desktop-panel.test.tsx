@@ -1,5 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MachineDesktopPage } from "@/pages/machine-desktop";
+import { getAssistantIdentityUserId, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { useAuthStore } from "@/stores/auth-store";
+import type { User } from "@/types/api";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
 const { contexts } = vi.hoisted(() => ({ contexts: vi.fn() }));
 vi.mock("@/hooks/use-public-config", () => ({
@@ -19,7 +24,7 @@ class Socket {
   binaryType = "";
   onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
   onerror: (() => void) | null = null;
   send = vi.fn();
   close = vi.fn();
@@ -97,6 +102,7 @@ it("watches, requests control, protects owner input, and hands back with a note"
     }),
   );
   const canvas = screen.getByLabelText(/Machine screen/);
+  await drawFullFrame(socket, setupPresentation(canvas));
   fireEvent.keyDown(canvas, { key: "x" });
   expect(socket.send).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
@@ -135,23 +141,153 @@ it("watches, requests control, protects owner input, and hands back with a note"
   view.unmount();
   expect(socket.close).toHaveBeenCalledOnce();
 });
-it("clears authority after disconnect and reconnects with a fresh socket", () => {
+it("automatically recovers a fresh frame and requires another server-confirmed takeover", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
+  const canvas = screen.getByLabelText(/Machine screen/);
+  const presentation = setupPresentation(canvas);
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  await drawFullFrame(socket, presentation);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() => socket.message({ type: "state", controller: "owner", controls: true }));
+  fireEvent.keyDown(canvas, { key: "x" });
+  expect(socket.send.mock.calls.filter(([data]) => data instanceof ArrayBuffer)).toHaveLength(1);
+  const oldMessage = socket.onmessage;
+  act(() => socket.onclose?.({ code: 1006 }));
+  expect(screen.getByText("Reconnecting to the desktop… (1/4)")).toBeVisible();
+  expect(presentation.visible.clearRect).toHaveBeenCalled();
+  act(() => vi.advanceTimersByTime(999));
+  expect(Socket.instances).toHaveLength(1);
+  act(() => vi.advanceTimersByTime(1));
+  const recovered = Socket.instances[1]!;
+  await drawFullFrame(recovered, presentation);
+  expect(presentation.visible.drawImage).toHaveBeenCalledTimes(1);
   act(() =>
-    socket.message({
+    recovered.message({
       type: "connected",
-      session_id: "12345678-1234-4234-8234-123456789abc",
+      session_id: desktopSession,
       controller: "owner",
       controls: true,
     }),
   );
-  act(() => socket.onclose?.());
-  expect(screen.getByRole("alert")).toHaveTextContent("disconnected");
   expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  await act(async () => oldMessage?.({ data: framePacket(9n, 0n) }));
+  await act(async () => recovered.onmessage?.({ data: framePacket(2n, 1n) }));
+  presentation.advanceFrame();
+  expect(presentation.visible.drawImage).toHaveBeenCalledTimes(1);
+  await drawFullFrame(recovered, presentation);
+  expect(presentation.visible.drawImage).toHaveBeenCalledTimes(2);
+  act(() => recovered.message({ type: "state", controller: "owner", controls: true }));
+  fireEvent.keyDown(canvas, { key: "y" });
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  fireEvent.keyDown(canvas, { key: "y" });
+  expect(recovered.send.mock.calls.filter(([data]) => data instanceof ArrayBuffer)).toHaveLength(0);
+  act(() => recovered.message({ type: "state", controller: "owner", controls: true }));
+  fireEvent.keyDown(canvas, { key: "x", repeat: true });
+  fireEvent.keyDown(canvas, { key: "y" });
+  const replay = recovered.send.mock.calls.filter(([data]) => data instanceof ArrayBuffer);
+  expect(replay).toHaveLength(1);
+  expect(new DataView(replay[0]![0]).getBigUint64(22)).toBe(1n);
+});
+
+it("exhausts four handshake failures, offers manual reconnect, and stops immediately on policy refusal", () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" />);
+  act(() => Socket.instances[0]!.message({ type: "connected", session_id: desktopSession }));
+  for (const [index, delay] of [1000, 2000, 4000, 8000].entries()) {
+    act(() => Socket.instances[index]!.onclose?.({ code: 1006 }));
+    act(() => vi.advanceTimersByTime(delay));
+    expect(Socket.instances).toHaveLength(index + 2);
+  }
+  act(() => Socket.instances[4]!.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(60_000));
+  expect(Socket.instances).toHaveLength(5);
   fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-  expect(Socket.instances).toHaveLength(2);
-  expect(socket.close).toHaveBeenCalledOnce();
+  act(() => {
+    Socket.instances[5]!.onerror?.();
+    Socket.instances[5]!.onclose?.({ code: 1008, reason: "Desktop permission revoked" });
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Desktop permission revoked");
+  act(() => vi.advanceTimersByTime(60_000));
+  expect(Socket.instances).toHaveLength(6);
+});
+
+it.each(["switch", "close"])("cancels a retry on viewer %s", (action) => {
+  vi.useFakeTimers();
+  const view = render(<MachineDesktopPanel nodeId="old" />);
+  const old = Socket.instances[0]!;
+  act(() => old.message({ type: "connected", session_id: desktopSession }));
+  act(() => old.onclose?.({ code: 1006 }));
+  if (action === "switch") view.rerender(<MachineDesktopPanel nodeId="new" />);
+  else view.unmount();
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(Socket.instances).toHaveLength(action === "switch" ? 2 : 1);
+  expect(Socket.instances.at(-1)?.url).toContain(`/${action === "switch" ? "new" : "old"}/desktop`);
+});
+
+it("distinguishes confirmed node loss, local offline, and an unknown interruption", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" />);
+  const first = Socket.instances[0]!;
+  const take = screen.getByRole("button", { name: "Take control" });
+  const presentation = setupPresentation(screen.getByLabelText(/Machine screen/));
+  act(() => first.onopen?.());
+  expect(screen.getByText("Connecting…")).toBeVisible();
+  expect(take).toBeDisabled();
+  act(() => first.message({ type: "connected", session_id: desktopSession }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  await drawFullFrame(first, presentation);
+  expect(take).toBeEnabled();
+  act(() => first.message({ type: "error", code: "node_offline" }));
+  expect(screen.getByText("Remote machine is offline.")).toBeVisible();
+  expect(take).toBeDisabled();
+  act(() => window.dispatchEvent(new Event("offline")));
+  expect(screen.getByText("Waiting for network…")).toBeVisible();
+  act(() => vi.advanceTimersByTime(60_000));
+  expect(Socket.instances).toHaveLength(1);
+  act(() => window.dispatchEvent(new Event("online")));
+  expect(screen.getByText("Desktop connection interrupted.")).toBeVisible();
+  act(() => vi.advanceTimersByTime(1000));
+  const second = Socket.instances[1]!;
+  act(() => second.onclose?.({ code: 1006 }));
+  expect(screen.getByText("Desktop connection interrupted.")).toBeVisible();
+  act(() => vi.advanceTimersByTime(2000));
+  const third = Socket.instances[2]!;
+  act(() => third.onclose?.({ code: 1013, reason: "node_offline" }));
+  expect(screen.getByText("Remote machine is offline.")).toBeVisible();
+});
+
+it("requests the missing first frame despite live status and keeps a drawn static desktop healthy", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" />);
+  const presentation = setupPresentation(screen.getByLabelText(/Machine screen/));
+  const first = Socket.instances[0]!;
+  const status = { type: "state", controller: "agent", controls: false };
+  act(() => first.message({ type: "connected", session_id: desktopSession }));
+  act(() => vi.advanceTimersByTime(10_000));
+  act(() => first.message(status));
+  act(() => vi.advanceTimersByTime(2000));
+  expect(first.send).toHaveBeenCalledWith(JSON.stringify({ type: "refresh_frame" }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  act(() => vi.advanceTimersByTime(12_000));
+  expect(first.close).toHaveBeenCalledOnce();
+  act(() => vi.advanceTimersByTime(1000));
+  const second = Socket.instances[1]!;
+  act(() => second.message({ type: "connected", session_id: desktopSession }));
+  expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+  await drawFullFrame(second, presentation);
+  for (let i = 0; i < 5; i++) {
+    act(() => vi.advanceTimersByTime(10_000));
+    act(() => second.message(status));
+  }
+  expect(second.send).not.toHaveBeenCalled();
+  expect(second.close).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
 });
 const desktopSession = "12345678-1234-4234-8234-123456789abc";
 
@@ -212,6 +348,87 @@ function setupPresentation(target: HTMLElement) {
     },
   };
 }
+
+async function drawFullFrame(socket: Socket, presentation: ReturnType<typeof setupPresentation>) {
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
+  await act(async () => socket.onmessage?.({ data: framePacket(1n, 0n) }));
+  presentation.advanceFrame();
+}
+
+it("cancels the previous account's desktop work on the same standalone route", async () => {
+  const originalAuth = useAuthStore.getState();
+  const originalIdentity = getAssistantIdentityUserId();
+  const root = createRootRoute();
+  const desktop = createRoute({
+    getParentRoute: () => root,
+    path: "/assistant/machines/$nodeId/desktop",
+    component: MachineDesktopPage,
+  });
+  const path = "/assistant/machines/node/desktop";
+  const router = createRouter({
+    routeTree: root.addChildren([desktop]),
+    history: createMemoryHistory({ initialEntries: [path] }),
+  });
+  const switchTo = (id: string) => useAuthStore.getState().setUser({ id } as User);
+  switchTo("first-account");
+  let unmount: (() => void) | undefined;
+  try {
+    await router.load();
+    ({ unmount } = render(<RouterProvider router={router} />));
+    const firstCanvas = await screen.findByLabelText(/Machine screen/);
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const first = Socket.instances[0]!;
+    const firstPresentation = setupPresentation(firstCanvas);
+    act(() => first.message({ type: "connected", session_id: desktopSession }));
+    await drawFullFrame(first, firstPresentation);
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    act(() => first.message({ type: "state", controller: "owner", controls: true }));
+    expect(screen.getByRole("button", { name: "Hand back" })).toBeEnabled();
+
+    const oldMessage = first.onmessage;
+    await act(async () => oldMessage?.({ data: framePacket(2n, 0n) }));
+    act(() => switchTo("second-account"));
+    const secondCanvas = screen.getByLabelText(/Machine screen/);
+    expect(secondCanvas).not.toBe(firstCanvas);
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(firstPresentation.visible.clearRect).toHaveBeenCalled();
+    firstPresentation.advanceFrame();
+    expect(firstPresentation.visible.drawImage).toHaveBeenCalledOnce();
+    expect(Socket.instances).toHaveLength(2);
+    const second = Socket.instances[1]!;
+    const secondPresentation = setupPresentation(secondCanvas);
+    act(() => second.message({ type: "connected", session_id: desktopSession, controls: true }));
+    expect(screen.getByText("Waiting for the desktop image…")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+    await drawFullFrame(second, secondPresentation);
+    act(() => second.message({ type: "state", controller: "owner", controls: true }));
+    fireEvent.keyDown(secondCanvas, { key: "x" });
+    expect(second.send).not.toHaveBeenCalled();
+
+    act(() => second.onclose?.({ code: 1006 }));
+    expect(screen.getByText("Reconnecting to the desktop… (1/4)")).toBeVisible();
+    act(() => switchTo("first-account"));
+    expect(router.state.location.pathname).toBe(path);
+    expect(Socket.instances).toHaveLength(3);
+    const third = Socket.instances[2]!;
+    act(() => third.message({ type: "connected", session_id: desktopSession }));
+    await drawFullFrame(third, setupPresentation(screen.getByLabelText(/Machine screen/)));
+    for (let i = 0; i < 4; i++) {
+      act(() => vi.advanceTimersByTime(10_000));
+      act(() => third.message({ type: "state", controller: "agent", controls: false }));
+    }
+    expect(Socket.instances).toHaveLength(3);
+    expect(first.send.mock.calls).toEqual([[JSON.stringify({ type: "take_control" })]]);
+    expect(second.send).not.toHaveBeenCalled();
+    expect(third.send).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  } finally {
+    unmount?.();
+    useAuthStore.setState(originalAuth);
+    transitionAssistantIdentity(originalIdentity);
+  }
+});
 
 it("presents dependent dirty rectangles and the latest cursor in one canvas copy without resizing", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
@@ -395,7 +612,7 @@ it("collapses after a turn ends without recent machine activity", () => {
   localStorage.clear();
 });
 
-it("switches capture sockets by display and keeps owner input on its controller", () => {
+it("switches capture sockets by display and keeps owner input on its controller", async () => {
   const view = render(<MachineDesktopPanel nodeId="node" />);
   const secure = Socket.instances[0]!;
   expect(secure.url).not.toContain("display=dev");
@@ -410,10 +627,14 @@ it("switches capture sockets by display and keeps owner input on its controller"
     dev.message({
       type: "connected",
       session_id: "12345678-1234-4234-8234-123456789abc",
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await drawFullFrame(dev, setupPresentation(canvas));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() => dev.message({ type: "state", controller: "owner", controls: true }));
+  dev.send.mockClear();
   expect(screen.getByRole("button", { name: "Secure browser" })).toBeDisabled();
   fireEvent.keyDown(screen.getByLabelText(/Machine screen/), {
     key: "ArrowLeft",
@@ -481,7 +702,7 @@ function pasteText(target: HTMLElement, text: string) {
   });
 }
 
-function setupInteractiveCanvas(
+async function setupInteractiveCanvas(
   rect = { left: 0, top: 0, width: 390, height: 244, right: 390, bottom: 244, x: 0, y: 0, toJSON: () => ({}) },
 ) {
   render(<MachineDesktopPanel nodeId="node" />);
@@ -507,11 +728,25 @@ function setupInteractiveCanvas(
       controls: false,
     }),
   );
+  await drawFullFrame(socket, setupPresentation(canvas));
   return { socket, canvas, setPointerCapture, releasePointerCapture };
 }
 
-it("disables browser touch scrolling only on the controlled canvas and turns a narrow-screen touch swipe into one drag", () => {
-  const { socket, canvas, setPointerCapture, releasePointerCapture } = setupInteractiveCanvas();
+async function grantControl(socket: Socket, canvas: HTMLElement) {
+  await drawFullFrame(socket, setupPresentation(canvas));
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  socket.send.mockClear();
+}
+
+it("disables browser touch scrolling only on the controlled canvas and turns a narrow-screen touch swipe into one drag", async () => {
+  const { socket, canvas, setPointerCapture, releasePointerCapture } = await setupInteractiveCanvas();
   const section = canvas.closest("section")!;
 
   // View-only mode keeps default touch-action so the page can scroll over the canvas.
@@ -523,6 +758,7 @@ it("disables browser touch scrolling only on the controlled canvas and turns a n
   expect(decodeInputFrames(socket)).toEqual([]);
 
   // Taking control disables touch-action on the canvas alone, not on surrounding UI.
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   act(() =>
     socket.message({
       type: "state",
@@ -583,10 +819,11 @@ it("disables browser touch scrolling only on the controlled canvas and turns a n
   expect(canvas).not.toHaveClass("touch-none");
 });
 
-it("sends exactly one count=1 click per physical press for single, double and triple clicks across mouse and touch", () => {
-  const { socket, canvas } = setupInteractiveCanvas({
+it("sends exactly one count=1 click per physical press for single, double and triple clicks across mouse and touch", async () => {
+  const { socket, canvas } = await setupInteractiveCanvas({
     left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800, x: 0, y: 0, toJSON: () => ({}),
   });
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   act(() =>
     socket.message({
       type: "state",
@@ -629,8 +866,9 @@ it("sends exactly one count=1 click per physical press for single, double and tr
   ]);
 });
 
-it("preserves exact frame sequence order for Ctrl+L followed immediately by URL text and Enter", () => {
-  const { socket, canvas } = setupInteractiveCanvas();
+it("preserves exact frame sequence order for Ctrl+L followed immediately by URL text and Enter", async () => {
+  const { socket, canvas } = await setupInteractiveCanvas();
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   act(() =>
     socket.message({
       type: "state",
@@ -666,18 +904,18 @@ it("preserves exact frame sequence order for Ctrl+L followed immediately by URL 
   );
 });
 
-it("splits a 9,383-character paste into ordered node-safe frames without truncating", () => {
+it("splits a 9,383-character paste into ordered node-safe frames without truncating", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
       session_id: desktopSession,
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
   const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
   const marker = "HANDOVER-END-SIGN-OFF-3426";
   const text = `${"a".repeat(9383 - marker.length)}${marker}`;
   expect(text).toHaveLength(9383);
@@ -697,18 +935,18 @@ it("splits a 9,383-character paste into ordered node-safe frames without truncat
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("refuses an over-limit paste without sending any frames and shows the size and limit", () => {
+it("refuses an over-limit paste without sending any frames and shows the size and limit", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
       session_id: desktopSession,
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
   const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
   pasteText(canvas, "x".repeat(16385));
 
   expect(socket.send).not.toHaveBeenCalled();
@@ -718,18 +956,18 @@ it("refuses an over-limit paste without sending any frames and shows the size an
   expect(alert).toHaveTextContent(/smaller parts/i);
 });
 
-it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes", () => {
+it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
       session_id: desktopSession,
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
   const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
 
   pasteText(canvas, "");
   expect(socket.send).not.toHaveBeenCalled();
@@ -748,18 +986,18 @@ it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes"
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("tracks bytes already typed in the current field across heartbeats and resets on Enter", () => {
+it("tracks bytes already typed in the current field across heartbeats and resets on Enter", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
       session_id: desktopSession,
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
   const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
 
   pasteText(canvas, "a".repeat(10000));
   const sentAfterFirst = socket.send.mock.calls.length;
@@ -787,7 +1025,7 @@ it("tracks bytes already typed in the current field across heartbeats and resets
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
-it("surfaces node input refusal frames while in control without disconnecting the panel", () => {
+it("surfaces node input refusal frames while in control without disconnecting the panel", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
@@ -798,6 +1036,8 @@ it("surfaces node input refusal frames while in control without disconnecting th
       controls: false,
     }),
   );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await drawFullFrame(socket, setupPresentation(canvas));
 
   const makeRefusal = (payload: Record<string, unknown>) =>
     desktopPacket(11, new TextEncoder().encode(JSON.stringify(payload)), 5n);
@@ -816,6 +1056,7 @@ it("surfaces node input refusal frames while in control without disconnecting th
   );
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   act(() =>
     socket.message({ type: "state", controller: "owner", controls: true }),
   );
@@ -863,19 +1104,20 @@ it("surfaces node input refusal frames while in control without disconnecting th
   expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
 });
 
-it("warns without sending partial chunks when the WebSocket buffer is full", () => {
+it("warns without sending partial chunks when the WebSocket buffer is full", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
       session_id: desktopSession,
-      controller: "owner",
-      controls: true,
+      controller: "agent",
     }),
   );
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
   socket.bufferedAmount = 70000;
-  pasteText(screen.getByLabelText(/Machine screen/), "a".repeat(9383));
+  pasteText(canvas, "a".repeat(9383));
   expect(socket.send).not.toHaveBeenCalled();
   expect(screen.getByRole("alert")).toHaveTextContent(/busy/i);
 });

@@ -844,6 +844,35 @@ logging to a website and then hand back the control to nyxbot".
   - Desktop sessions start on demand (the panel opens, or the agent uses
     computer tools) and end when no viewer and no agent activity remain, after
     a short idle timeout.
+  - After an established viewer loses its connection, Web and React Native try
+    up to four viewing connections with jittered exponential backoff. Exhaustion
+    offers manual retry. An explicit authority or policy refusal ends automatic
+    recovery and shows the available reason. Closing the viewer or changing its
+    desktop target cancels pending recovery.
+  - The standalone Web route binds its viewer to the signed-in assistant
+    identity. An account switch clears the old canvas and input state, closes
+    the old connection, and cancels its timers even when the URL stays the
+    same. The replacement viewer starts with a fresh connection.
+  - A connection reveals the desktop and enables takeover only after its own
+    `connected` message and a drawn full frame. Both viewers request a full
+    frame on the same socket after 12 seconds without a first draw and use
+    recovery if another 12 seconds elapse. The recovery budget resets after the
+    first draw and 30 seconds of continuous status liveness. A static desktop
+    can keep watching with healthy status messages. Control requires a fresh
+    user request and the current relay's confirmation. Input of unknown
+    delivery status is discarded.
+  - A relay whose node exchange ends checks for current Node Agent ownership.
+    If the Node Agent is confirmed offline, the relay tries to send
+    `{"type":"error","code":"node_offline"}` and closes with code 1013 and
+    reason `node_offline`. Clients display the remote offline message and apply
+    the recovery budget. Transport failures with unknown cause display an
+    interrupted connection message.
+  - Web and React Native pause attempts when their platform reports no network
+    link and display a network wait message. React Native resumes with one
+    attempt when connectivity returns to the focused foreground viewer.
+    Locking, backgrounding, leaving the page or changing accounts
+    clears pixels and input and cancels pending recovery. Foreground return
+    to the same page rechecks account, permission and renderer readiness.
   - Several owner tabs may watch; only one controller at a time.
   - Bandwidth and frame caps apply per session.
 - **Browser.** The machine container image includes Chromium, run as the
