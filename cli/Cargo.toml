@@ -38,7 +38,7 @@ regex = "1"
 tough = { version = "0.22", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
-dirs = "6"
+dirs = "7"
 open = "5"
 rpassword = "7.5.1"
 urlencoding = "2.1"
