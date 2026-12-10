@@ -793,6 +793,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             .build(),
     )
     .await?;
+    crate::services::catalog_deactivation_service::ensure_connection_index(db).await?;
 
     crate::services::admin_audit_service::ensure_turn_trace_index(db).await?;
 
@@ -5140,6 +5141,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: true,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
