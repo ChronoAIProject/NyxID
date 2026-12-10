@@ -14,7 +14,26 @@
     />
   </head>
   <body class="bg-background text-foreground antialiased" style="background-color:#0D0D0D">
-    <div id="root"></div>
+    <!--nyxid-app-root:start-->
+    <div id="root">
+      <section id="nyxid-boot-shell" style="background:#0D0D0D;color:#F5F5F5;font:1rem/1.5 system-ui,sans-serif;max-width:42rem;padding:1.5rem">
+        <h1 style="font-size:1.5rem;font-weight:600;margin:0 0 0.75rem">NyxID</h1>
+        <div role="status" aria-live="polite">
+          <p lang="en">Loading NyxID. If this page stays here, retry.</p>
+          <p lang="zh-CN">正在加载 NyxID。如果页面一直停留在这里，请重试。</p>
+          <p lang="zh-TW">正在載入 NyxID。如果頁面一直停留在這裡，請重試。</p>
+        </div>
+        <p style="margin:0.75rem 0">
+          <a id="nyxid-boot-retry" href="" style="color:#B9DCFF;text-decoration:underline"><span lang="en">Retry</span> <span lang="zh-CN">重试</span> <span lang="zh-TW">重試</span></a>
+        </p>
+        <noscript>
+          <p lang="en">Enable JavaScript, then retry.</p>
+          <p lang="zh-CN">请启用 JavaScript，然后重试。</p>
+          <p lang="zh-TW">請啟用 JavaScript，然後重試。</p>
+        </noscript>
+      </section>
+    </div>
+    <!--nyxid-app-root:end-->
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
