@@ -94,7 +94,7 @@ export const descriptions: Record<string, string> = {
   "/agents":
     "Claude, ChatGPT, Cursor, Codex or your own script: point it at NyxID and it gets scoped access to your services, AI models and machines, without ever holding a password. NyxID is open source: self-host it, or use ours.",
   "/pricing":
-    "One prepaid balance for the models, SMS, calls and machines we supply. Connect your own accounts for everything else. No monthly fee.",
+    "One prepaid balance for the models, SMS and calls we supply. Connect your own accounts for everything else. No monthly fee.",
   "/integrations":
     "Connect apps, AI providers and voice services with your own accounts or credentials.",
   "/blog": "Practical ideas for putting AI to work, safely.",

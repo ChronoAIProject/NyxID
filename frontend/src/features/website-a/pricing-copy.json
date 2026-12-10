@@ -4,7 +4,7 @@
     "label": "Pricing",
     "heading": "Pay as you go.",
     "highlight": "No subscription.",
-    "description": "One prepaid balance covers the models, SMS, calls and machines we supply. Apps you connect with your own account stay on that account.",
+    "description": "One prepaid balance covers the models, SMS and calls we supply. Apps you connect with your own account stay on that account.",
     "answers": [
       {
         "question": "A monthly fee?",
@@ -14,12 +14,14 @@
       {
         "question": "What does it cover?",
         "answer": "More than {count} tools to connect.",
-        "text": "Models, SMS, calls and machines we supply come out of one balance; apps you connect with your own account stay on that account."
+        "text": "Models, SMS and calls we supply come out of one balance; apps you connect with your own account stay on that account.",
+        "note": true
       },
       {
         "question": "Can I use my own accounts?",
         "answer": "Yes.",
-        "text": "Connect your own provider account and we add nothing for that service."
+        "text": "Connect your own provider account and we add nothing for that service.",
+        "note": true
       },
       {
         "question": "What will it cost?",
@@ -31,7 +33,7 @@
     "commitmentLabel": "Our pricing policy",
     "commitmentHeading": "One clear markup:",
     "commitmentHighlight": "15%.",
-    "commitmentDescription": "Models are priced at the provider’s published pay-as-you-go API rate in US dollars at the time of use, plus 15%. Tools, SMS, calls and remote machines are priced at supplier cost plus 15% when we pay for them on your behalf. Nothing else is added: no top-up fee, no subscription and no monthly minimum.",
+    "commitmentDescription": "Models are priced at the provider’s published pay-as-you-go API rate in US dollars at the time of use, plus 15%. Tools, SMS and calls are priced at supplier cost plus 15% when we pay for them on your behalf. Nothing else is added: no top-up fee, no subscription and no monthly minimum.",
     "calcHeading": "Try your own usage",
     "calcLabel": "Model usage this month",
     "calcGst": "I’m in Singapore (add 9% GST)",
@@ -65,7 +67,7 @@
     "faqs": [
       {
         "question": "How is the markup calculated?",
-        "answer": "Take the provider’s published pay-as-you-go API price for the model, or the supplier cost for tools, SMS, calls and remote machines, and multiply by 1.15. Where a provider publishes separate rates, for example for cached input, the matching rate is used. GST, where it applies, is added on usage. The example above shows both the price before GST and the Singapore price including GST."
+        "answer": "Take the provider’s published pay-as-you-go API price for the model, or the supplier cost for tools, SMS and calls, and multiply by 1.15. Where a provider publishes separate rates, for example for cached input, the matching rate is used. GST, where it applies, is added on usage. The example above shows both the price before GST and the Singapore price including GST."
       },
       {
         "question": "What are credits?",
@@ -86,7 +88,7 @@
       {
         "icon": "models",
         "title": "Models and services we supply",
-        "text": "Anthropic, OpenAI, Google and other model providers, plus SMS, calls and machines, all on one prepaid balance. Apps in the Tools directory connect with your own accounts."
+        "text": "Anthropic, OpenAI, Google and other model providers, plus SMS and calls, all on one prepaid balance. Apps in the Tools directory connect with your own accounts."
       },
       {
         "icon": "accounts",
@@ -124,14 +126,15 @@
         "text": "Help from our team when something needs a person."
       }
     ],
-    "basisLabel": "How the price is worked out"
+    "basisLabel": "How the price is worked out",
+    "footnote": "Except X. Requests to X go through NyxID’s X app, so they are charged to your balance even when you connect your own X account."
   },
   "zh": {
     "title": "按用量付费，无需订阅。",
     "label": "价格",
     "heading": "按用量付费，",
     "highlight": "无需订阅。",
-    "description": "一个预付余额即可支付我们代付的模型、短信、通话和机器。用你自己账号连接的应用，费用仍由该账号承担。",
+    "description": "一个预付余额即可支付我们代付的模型、短信和通话。用你自己账号连接的应用，费用仍由该账号承担。",
     "answers": [
       {
         "question": "要付月费吗？",
@@ -141,12 +144,14 @@
       {
         "question": "包含哪些服务？",
         "answer": "超过 {count} 个可连接的工具。",
-        "text": "我们代付的模型、短信、通话和机器从同一个余额扣除；用你自己账号连接的应用，费用仍由该账号承担。"
+        "text": "我们代付的模型、短信和通话从同一个余额扣除；用你自己账号连接的应用，费用仍由该账号承担。",
+        "note": true
       },
       {
         "question": "可以用自己的账号吗？",
         "answer": "可以。",
-        "text": "接入你自己的服务商账号，该项服务我们不加收任何费用。"
+        "text": "接入你自己的服务商账号，该项服务我们不加收任何费用。",
+        "note": true
       },
       {
         "question": "要花多少？",
@@ -158,7 +163,7 @@
     "commitmentLabel": "定价政策",
     "commitmentHeading": "统一、透明的加成：",
     "commitmentHighlight": "15%。",
-    "commitmentDescription": "模型按服务商公布的按用量计费 API 价格（以使用时的美元价格为准）加成 15%。工具、短信、通话和远程机器，在由我们代付时，按供应商成本加成 15%。除此之外不加任何费用：没有充值手续费、没有订阅，也没有每月最低消费。",
+    "commitmentDescription": "模型按服务商公布的按用量计费 API 价格（以使用时的美元价格为准）加成 15%。工具、短信和通话，在由我们代付时，按供应商成本加成 15%。除此之外不加任何费用：没有充值手续费、没有订阅，也没有每月最低消费。",
     "calcHeading": "试算你的用量",
     "calcLabel": "本月模型用量",
     "calcGst": "我在新加坡（另加 9% GST）",
@@ -192,7 +197,7 @@
     "faqs": [
       {
         "question": "加成如何计算？",
-        "answer": "以服务商公布的模型按用量计费 API 价格，或工具、短信、通话和远程机器的供应商成本，乘以 1.15。如果服务商公布了不同档位的价格，例如缓存输入价格，则使用对应的价格。适用的 GST 按用量另行计算。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
+        "answer": "以服务商公布的模型按用量计费 API 价格，或工具、短信和通话的供应商成本，乘以 1.15。如果服务商公布了不同档位的价格，例如缓存输入价格，则使用对应的价格。适用的 GST 按用量另行计算。上方示例同时列出不含 GST 的价格和新加坡含 GST 的价格。"
       },
       {
         "question": "积分是什么？",
@@ -213,7 +218,7 @@
       {
         "icon": "models",
         "title": "我们代付的模型和服务",
-        "text": "Anthropic、OpenAI、Google 等模型服务商，以及短信、通话和机器，共用一个预付余额。工具目录中的应用使用你自己的账号连接。"
+        "text": "Anthropic、OpenAI、Google 等模型服务商，以及短信和通话，共用一个预付余额。工具目录中的应用使用你自己的账号连接。"
       },
       {
         "icon": "accounts",
@@ -251,6 +256,7 @@
         "text": "需要人工帮助时，由我们的团队协助。"
       }
     ],
-    "basisLabel": "价格如何计算"
+    "basisLabel": "价格如何计算",
+    "footnote": "X 除外。发往 X 的请求经由 NyxID 的 X 应用，即使连接的是你自己的 X 账号，也会从余额扣费。"
   }
 }

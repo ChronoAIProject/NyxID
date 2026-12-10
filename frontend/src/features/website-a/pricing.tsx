@@ -133,6 +133,8 @@ export function PricingSection() {
   // the answer that carries the tool count is the featured one; the rest keep their order
   const featured = c.answers.find((item) => item.answer.includes("{count}")) ?? c.answers[0]!;
   const others = c.answers.filter((item) => item !== featured);
+  // "Your own account stays on that account" has one exception (X), so those lines carry a mark that the note under the answers explains.
+  const noteMark = <span className="stc-note-mark" aria-hidden="true">*</span>;
 
   return (
     <StoryPage className="st-commercial stc-pricing">
@@ -146,7 +148,7 @@ export function PricingSection() {
               <em>{c.highlight}</em>
             </h1>
             <div className="stc-qside">
-              <p className="st-lead st-rise" style={order(2)}>{c.description}</p>
+              <p className="st-lead st-rise" style={order(2)}>{c.description}{noteMark}</p>
               <div className="st-hero-actions st-rise" style={order(3)}>
                 <StoryLink href={s.authHref("register")} primary>
                   {c.start}
@@ -164,18 +166,19 @@ export function PricingSection() {
                   <li key={id} style={order(index)}><img src={toolLogo(id)} alt="" width="20" height="20" loading="lazy" /></li>
                 ))}
               </ul>
-              <p className="stc-tools-text">{featured.text}</p>
+              <p className="stc-tools-text">{featured.text}{featured.note && noteMark}</p>
             </section>
             <dl className="stc-answer-stack">
               {others.map((item, index) => (
                 <div key={item.question} className="st-rise" style={order(5 + index)}>
                   <dt className="stc-question">{item.question}</dt>
                   <dd className="stc-answer">{item.answer}</dd>
-                  <dd className="stc-answer-text">{item.text}</dd>
+                  <dd className="stc-answer-text">{item.text}{item.note && noteMark}</dd>
                 </div>
               ))}
             </dl>
           </div>
+          <p className="stc-footnote st-rise" style={order(8)}>{noteMark} {c.footnote}</p>
         </div>
       </section>
 

@@ -370,6 +370,9 @@
 .website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack dd { margin: 0; }
 .website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack .stc-answer { font-size: 26px; font-weight: 600; letter-spacing: -.035em; line-height: 1.1; color: var(--site-ink); }
 .website-a.nyx-public .st-commercial.stc-pricing .stc-answer-stack .stc-answer-text { font-size: 15px; line-height: 1.55; color: var(--site-body); }
+/* the one exception to "your own account stays on that account": a violet mark on those lines, explained once under the answers */
+.website-a.nyx-public .st-commercial.stc-pricing .stc-note-mark { color: var(--site-violet); font-weight: 600; }
+.website-a.nyx-public .st-commercial.stc-pricing .stc-footnote { margin: 28px 0 0; max-width: 78ch; font-size: 13px; line-height: 1.55; color: var(--site-body); }
 
 /* "What's included": the offer, four across on the page's grid; a short rule over each point instead of boxes */
 .website-a.nyx-public .st-commercial.stc-pricing .stc-offer-grid { row-gap: 40px; margin: 0; padding: 0; list-style: none; }
