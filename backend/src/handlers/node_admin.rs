@@ -2086,6 +2086,8 @@ pub async fn list_my_bound_services(
 
 #[cfg(test)]
 mod tests {
+    mod desktop_readiness;
+
     use super::*;
     use crate::errors::{
         PENDING_CREDENTIAL_CIPHERTEXT_TOO_LARGE_CODE, PENDING_CREDENTIAL_QUEUE_FULL_CODE,
