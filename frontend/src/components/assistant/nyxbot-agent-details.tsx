@@ -765,7 +765,9 @@ const INHERIT = "inherit";
 
 function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   useUiTranslation();
-  const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
+  const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
+  const modelControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
+  const advancedControls = modelPolicy || modelControls;
   const update = useUpdateNyxBotAgent();
   const models = useNyxAgentModels(advancedControls, { agentId: agent.id });
   const navigate = useContext(DrawerNavigationContext);

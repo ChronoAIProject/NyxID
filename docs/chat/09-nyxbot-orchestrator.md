@@ -1624,12 +1624,9 @@ memory; destroy and purge; owner-created specialists, limits and grant
 resolution across threads; permission routing and resumption; loop guards and
 direct chats; gateway provider and direct relay.
 
-## 14. Profile routing
+## 14. Model selection
 
-Role-to-profile routing (NyxBot, specialist, channel, per specialty) is
-admin-settable at `/api/v1/admin/assistant/profile-routes` but inactive
-(`ROUTING_ACTIVE = false`): a new specialist starts with NyxBot's model, and each
-agent's threads use that agent's own configured model.
+See [NyxBot model policy](14-model-policy.md).
 
 ## 15. Risks
 

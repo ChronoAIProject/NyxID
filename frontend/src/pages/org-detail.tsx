@@ -1,3 +1,4 @@
+import { ModelPolicyEditor } from "@/components/assistant/model-policy-editor";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -695,6 +696,7 @@ export function OrgDetailPage() {
         )}
 
         <TabsContent value="settings" className="mt-6">
+          {isAdmin && <ModelPolicyEditor orgEnabled={org.enabled_features?.includes(FEATURE_FLAG.ASSISTANT_MODEL_POLICY) ?? false} path={`/orgs/${encodeURIComponent(orgId)}/assistant/model-policy`} override />}
           {isAdmin ? (
             <SettingsPanel
               orgId={orgId}

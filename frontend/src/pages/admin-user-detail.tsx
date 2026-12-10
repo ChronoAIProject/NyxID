@@ -1,3 +1,4 @@
+import { ModelPolicyEditor } from "@/components/assistant/model-policy-editor";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -455,6 +456,7 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
         </>
       )}
 
+      {canWrite && <ModelPolicyEditor path={`/admin/users/${encodeURIComponent(userId)}/assistant/model-policy`} override />}
       <UserRolesSection userId={userId} canWrite={canWrite} />
 
       <UserGroupsSection userId={userId} />

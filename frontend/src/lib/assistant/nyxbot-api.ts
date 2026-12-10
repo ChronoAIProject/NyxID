@@ -109,8 +109,11 @@ export const nyxBotApi = {
     });
   },
   /** Models NyxAgent offers; `available: false` rows cannot be selected. */
-  async models() {
-    return z.array(nyxAgentModelSchema).parse(await assistantJson(`${ROOT}/models`));
+  async models(context?: { agentId?: string; conversationId?: string }) {
+    const query = new URLSearchParams();
+    if (context?.conversationId) query.set("conversation_id", context.conversationId);
+    else if (context?.agentId) query.set("agent_id", context.agentId);
+    return z.array(nyxAgentModelSchema).parse(await assistantJson(`${ROOT}/models${query.size ? "?" + query.toString() : ""}`));
   },
   async platformModels(context?: { agentId?: string; conversationId?: string }, after?: string) {
     const query = new URLSearchParams({ limit: "100" });

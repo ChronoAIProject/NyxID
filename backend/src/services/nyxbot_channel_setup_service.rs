@@ -397,17 +397,7 @@ pub(crate) async fn prepare_guest_model(
     } else {
         None
     };
-    let profile = match profile {
-        Some(profile) => profile,
-        None => {
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Channel,
-                &agent.model,
-            )
-            .await
-        }
-    };
+    let profile = profile.unwrap_or_else(|| agent.model.clone());
     crate::services::assistant_guest_model_setup::backoff::reset(
         &state.db,
         owner,

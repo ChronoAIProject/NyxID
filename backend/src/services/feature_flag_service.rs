@@ -224,6 +224,12 @@ const ASSISTANT_AVATARS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const ASSISTANT_MODEL_POLICY_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::assistant_model_policy::FLAG,
+    description: "Apply scoped model choices and Auto routing at turn admission.",
+    default_enabled: false,
+};
+
 pub const ASSISTANT_MODEL_CONTROLS_FLAG_KEY: &str = "assistant:model-controls";
 const ASSISTANT_MODEL_CONTROLS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_MODEL_CONTROLS_FLAG_KEY,
@@ -581,6 +587,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
+    ASSISTANT_MODEL_POLICY_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -667,6 +674,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
+    ASSISTANT_MODEL_POLICY_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -3863,6 +3871,7 @@ mod tests {
                 "auth:staging-qr-login",
                 "assistant:nyxagent-engine",
                 "assistant:avatars",
+                "assistant:model-policy",
                 "assistant:model-controls",
                 "assistant:workspace-preview",
                 "assistant:cma-sandboxes",

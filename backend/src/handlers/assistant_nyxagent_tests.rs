@@ -1487,7 +1487,7 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     assert!(!call.headers.contains_key("tracestate"));
     assert_eq!(call.body["input"], "hello");
     assert!(call.body.get("previous_response_id").is_none());
-    let dto = serde_json::to_string(&ConversationResponse::from(row.clone())).unwrap();
+    let dto = serde_json::to_string(&ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert!(!dto.contains(key.raw_key.as_str()));
     assert!(
         !dto.contains(
@@ -6634,7 +6634,7 @@ async fn the_engine_request_start_clears_a_queue_marker_left_behind() {
     let row = engine::get(&state.db, OWNER, &row.id).await.unwrap();
     let turn = row.active_turn.as_ref().unwrap();
     assert!(turn.queued_at.is_none() && turn.queue_deadline.is_none());
-    let view = serde_json::to_value(ConversationResponse::from(row)).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row, false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], false);
     server.abort();
 }
@@ -6725,7 +6725,7 @@ async fn a_turn_beyond_the_running_limit_waits_queued_then_runs() {
         engine::TURN_QUEUE_WAIT_SECS as i64
     );
     // Clients that predate `queued` still see a waiting turn with its clock.
-    let view = serde_json::to_value(ConversationResponse::from(row.clone())).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], true);
     assert_eq!(view["active_turn"]["waiting_for_capacity"], true);
     assert_eq!(view["active_turn"]["steering_allowed"], false);
@@ -6884,9 +6884,10 @@ fn generated_active_turn_fields_are_hidden_when_disabled_in_all_conversation_res
         ]}
     }).unwrap();
     for enabled in [false, true] {
-        let response =
-            serde_json::to_value(ConversationResponse::from(row.clone()).with_artifacts(enabled))
-                .unwrap();
+        let response = serde_json::to_value(
+            ConversationResponse::from_row(row.clone(), false).with_artifacts(enabled),
+        )
+        .unwrap();
         let files = response["active_turn"]["attachments"].as_array().unwrap();
         assert_eq!(files.len(), if enabled { 2 } else { 1 });
         assert_eq!(files[0]["origin"], "tool");

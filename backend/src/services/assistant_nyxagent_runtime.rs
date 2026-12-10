@@ -1311,6 +1311,7 @@ async fn prepare_manager_worker(
         .flatten()
         .unwrap_or_default();
         let metadata = engine::RestartMetadata {
+            policy_snapshot: None,
             deployment: None,
             models,
         };

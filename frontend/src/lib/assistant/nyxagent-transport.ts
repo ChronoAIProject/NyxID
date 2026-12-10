@@ -1,3 +1,4 @@
+import { modelDisplayName } from "./nyxbot-labels";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
@@ -866,6 +867,27 @@ export class NyxAgentTransport {
         content: contextResetCopy(conversation?.context_reset_reason),
         timestamp,
         status: "complete",
+      });
+    }
+    const notices = (history?.messages ?? []).flatMap((message) => {
+      const model = message.turn_metadata?.model_policy_notice;
+      return model === undefined ? [] : [{ turn: message.turn_id, at: Date.parse(message.created_at), model }];
+    });
+    const active = conversation?.active_turn;
+    if (active && conversation.policy_notice_at &&
+      !notices.some((note) => note.turn === active.turn_id) &&
+      Date.parse(conversation.policy_notice_at) >= Date.parse(active.started_at)) {
+      notices.push({ turn: active.turn_id, at: Date.parse(conversation.policy_notice_at), model: conversation.model });
+    }
+    for (const note of notices) {
+      const position = messages.findIndex((message) => message.timestamp >= note.at);
+      messages.splice(position < 0 ? messages.length : position, 0, {
+        id: `model-policy:${note.turn}`, role: "system", timestamp: note.at, status: "complete",
+        content: note.model
+          ? translateUi("{{model}} is unavailable. Auto chose the model for this turn.", {
+            model: modelDisplayName({ id: note.model, label: note.model }),
+          })
+          : translateUi("Your selected model is unavailable. Auto chose the model for this turn."),
       });
     }
     // Build a linear, exact-turn join. A settled decision folds into its
