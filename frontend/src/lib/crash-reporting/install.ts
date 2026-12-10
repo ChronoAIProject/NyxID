@@ -1,3 +1,4 @@
+import { showEmptyRootNotice } from "../root-error";
 import { reportCrash } from "./reporter";
 import type { ErrorInfo } from "react";
 /** Listeners observe without suppressing browser or React fallback behavior. */
@@ -35,7 +36,7 @@ function reportToBrowser(error: unknown): void {
       throw error;
     }, 0);
 }
-export const crashRootOptions = {
+export const reportingRootOptions = {
   onUncaughtError(error: unknown, errorInfo?: ErrorInfo) {
     void reportCrash(error, "js_error");
     if (import.meta.env.DEV && errorInfo?.componentStack)
@@ -54,5 +55,15 @@ export const crashRootOptions = {
     if (import.meta.env.DEV && errorInfo?.componentStack)
       console.error(error, errorInfo.componentStack);
     reportToBrowser(error);
+  },
+};
+
+// Only page roots own #root. The separate public consent root uses reportingRootOptions.
+export const crashRootOptions = {
+  ...reportingRootOptions,
+  onUncaughtError(error: unknown, errorInfo?: ErrorInfo) {
+    // Check after React finishes the commit which removes the failed tree.
+    queueMicrotask(() => showEmptyRootNotice(error));
+    reportingRootOptions.onUncaughtError(error, errorInfo);
   },
 };

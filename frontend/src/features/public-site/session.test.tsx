@@ -32,7 +32,7 @@ vi.mock("@/lib/telemetry", () => ({
 }));
 vi.mock("@/lib/crash-reporting/install", () => ({
   installCrashReporting: vi.fn(),
-  crashRootOptions: {},
+  reportingRootOptions: {},
 }));
 vi.mock("@/lib/crash-reporting/permission-refresh", () => ({
   subscribeCrashPermission: runtime.subscribeCrashPermission,
