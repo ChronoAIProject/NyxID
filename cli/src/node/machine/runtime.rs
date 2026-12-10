@@ -535,6 +535,8 @@ enum MachineError {
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
     SecureBrowser(#[from] browser::Failure),
+    #[error("secure_browser_screenshot_refused")]
+    SecureBrowserScreenshotRefused,
     #[error("saved logins require the secure browser")]
     SecureBrowserRequired,
     #[error(transparent)]
@@ -641,6 +643,10 @@ impl MachineError {
             ),
             Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
+            Self::SecureBrowserScreenshotRefused => (
+                12424,
+                Cow::Borrowed(nyxid_machine::SECURE_BROWSER_SCREENSHOT_GUIDANCE),
+            ),
             Self::SecureBrowserRequired => (
                 12413,
                 Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
@@ -2367,12 +2373,15 @@ impl Runtime {
                     result
                 })
             }
+            Operation::Browser if nyxid_machine::is_secure_browser_screenshot(&parameters) => {
+                Err(MachineError::SecureBrowserScreenshotRefused.into())
+            }
             Operation::Browser => {
                 let result = match parameters["browser"].as_str().unwrap_or("secure") {
                     "secure" => {
                         if matches!(
                             parameters["action"].as_str(),
-                            Some("evaluate" | "console" | "network" | "screenshot")
+                            Some("evaluate" | "console" | "network")
                         ) {
                             bail!(
                                 "This action requires browser=dev; secure never exposes DevTools"
@@ -4008,6 +4017,45 @@ mod authority_runtime_tests {
         request.signature = nyxid_machine::signing::sign(&request, b"authority test");
         request
     }
+    #[tokio::test]
+    async fn secure_browser_screenshot_returns_retry_guidance_before_browser_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                browser: Some(true),
+                allow_root: true,
+                roots: vec![root.path().into()],
+                ..Default::default()
+            },
+            "node",
+            &root.path().join("identity"),
+        )
+        .unwrap();
+        for parameters in [
+            json!({"action":"screenshot"}),
+            json!({"browser":"secure","action":"screenshot"}),
+        ] {
+            let request = signed(&runtime, Operation::Browser, parameters, None);
+            let result = runtime.handle(request, b"authority test").await;
+            assert_eq!(result["error"]["code"], 12424, "{result}");
+            let message = result["error"]["message"].as_str().unwrap();
+            for hint in [
+                "passwords",
+                "private account data",
+                "nyx__machine_browser",
+                "browser=dev",
+                "action=navigate",
+                "action=screenshot",
+                "tab_id",
+                "no saved logins",
+                "nyx__machine_computer",
+            ] {
+                assert!(message.contains(hint), "missing {hint} in {message}");
+            }
+            assert!(result.get("content").is_none());
+        }
+    }
+
     async fn fixture() -> (
         tempfile::TempDir,
         Arc<Runtime>,

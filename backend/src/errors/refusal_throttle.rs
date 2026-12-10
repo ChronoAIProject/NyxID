@@ -29,6 +29,8 @@ impl AppError {
             | Self::MachineCapabilityDisabled
             | Self::MachineNotAllowed
             | Self::MachinePathOutsideRoots
+            | Self::SecureBrowserScreenshotRefused
+            | Self::MachineFileNotFound
             | Self::MachineJobNotFound
             | Self::MachineConfirmationDeclined
             | Self::MachineLimitExceeded

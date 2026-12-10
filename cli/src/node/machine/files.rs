@@ -320,8 +320,46 @@ impl Roots {
         )
     }
 
+    // canonicalize returns ENOENT before resolve can check roots. Only diagnose
+    // absence below a verified workspace directory, including for missing parents.
+    fn missing_share_source(&self, path: &Path) -> bool {
+        let Some(root) = self.roots.first() else {
+            return false;
+        };
+        let path = root.join(path);
+        for ancestor in path.ancestors() {
+            match ancestor.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(_) if ancestor != path => {
+                    let Ok(directory) = self.resolve(ancestor, false) else {
+                        return false;
+                    };
+                    let suffix = path.strip_prefix(ancestor).expect("ancestor of path");
+                    let candidate = directory.join(suffix);
+                    return suffix
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                        && !self.excluded.iter().any(|p| candidate.starts_with(p));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn stream_read(&self, path: &str, output: &mut dyn Write, limit: u64) -> Result<()> {
-        let resolved = self.resolve(Path::new(path), false)?;
+        let path = Path::new(path);
+        let resolved = self.resolve(path, false).map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                && self.missing_share_source(path)
+            {
+                super::transfer::MissingShareSource.into()
+            } else {
+                error
+            }
+        })?;
         let file = self.open(&resolved, libc::O_RDONLY | libc::O_NONBLOCK)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > limit {
