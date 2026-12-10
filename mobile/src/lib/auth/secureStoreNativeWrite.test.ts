@@ -7,7 +7,7 @@ import { createSessionCoordinator, SESSION_RECORD_KEY } from './sessionCoordinat
 const require = createRequire(import.meta.url);
 const root=path.dirname(require.resolve('expo-secure-store/package.json'));
 test('M2622-09 installed pinned SecureStore rejects a false encrypted SharedPreferences commit before legacy cleanup',()=>{
-  assert.equal(JSON.parse(readFileSync(path.join(root,'package.json'),'utf8')).version,'55.0.12');
+  assert.equal(JSON.parse(readFileSync(path.join(root,'package.json'),'utf8')).version,'55.0.18');
   const app=JSON.parse(readFileSync(new URL('../../../package.json',import.meta.url),'utf8'));
   assert.ok(app.expo.autolinking.android.buildFromSource?.includes('expo-secure-store'), 'patched Android Kotlin must be compiled instead of using the bundled Maven AAR');
   const source=readFileSync(path.join(root,'android/src/main/java/expo/modules/securestore/SecureStoreModule.kt'),'utf8');

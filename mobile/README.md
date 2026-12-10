@@ -395,7 +395,7 @@ All under `/api/v1` on the configured `*_API_BASE_URL`. The workspace API famili
 - Universal Links: when `*_UNIVERSAL_LINK_HOST` is set, that host is added to iOS `associatedDomains` and Android's intent filter. The configured host list and shared `shared/native-app-links.json` paths include device login. Android HTTPS filters remain profile-local opt-in through `*_ANDROID_HTTPS_APP_LINKS=true` after every selected host serves Asset Links. See [App links](docs/APP_LINKS.md) for the built-in login-link flow and server setup.
 - React Navigation accepts the configured app scheme and every embedded API/frontend origin plus the link host; the universal-link settings are the same for both domain sets (see [Domain migration](docs/DOMAIN_MIGRATION.md)).
 
-The `expo-notifications@55.0.17` Swift backport serializes delegate-registry
+The `expo-notifications@55.0.27` Swift backport serializes delegate-registry
 mutation, invokes delegates outside the lock, preserves each unhandled response
 for replay, and completes each notification response once. After a frozen install,
 run its regression suite from `mobile/` on macOS with Swift Command Line Tools:
