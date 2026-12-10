@@ -397,7 +397,7 @@ it("shows history thread links, pages older runs and confirms deletion", async (
         {
           runs: [
             {
-              id: "run",
+              id: "b8abb8bb-30a0-4711-9000-010101010101",
               outcome: "completed",
               scheduled_at: trigger.created_at,
               started_at: new Date(
@@ -434,7 +434,7 @@ it("shows history thread links, pages older runs and confirms deletion", async (
   );
   expect(screen.getByRole("link", { name: "Open thread" })).toHaveAttribute(
     "href",
-    "/assistant?c=thread-1",
+    "/assistant?c=thread-1&run=b8abb8bb-30a0-4711-9000-010101010101",
   );
   expect(
     screen.getByText("waited 1 minute 20 seconds for capacity"),
@@ -509,7 +509,7 @@ it("shows the closed model failure in run history and preserves legacy reasons",
   );
   expect(
     screen.getByText(
-      "Model request failed: api_key_scope_forbidden (HTTP 403)",
+      "The access key lacks permission for this model request. (HTTP 403)",
     ),
   ).toBeInTheDocument();
   expect(screen.queryByText("assistant unavailable")).not.toBeInTheDocument();
@@ -771,7 +771,7 @@ it("locates the blocking run and uses its existing recovery controls", async () 
   expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
   expect(screen.getByText("Skipped because of run outside-page. That run is unavailable in history.")).toBeInTheDocument();
   expect(screen.getByText("Skipped because another run was in progress. The blocking run was not recorded.")).toBeInTheDocument();
-  expect(within(blocker).getByRole("link", { name: "Open thread" })).toHaveAttribute("href", "/assistant?c=blocking-thread");
+  expect(within(blocker).getByRole("link", { name: "Open thread" })).toHaveAttribute("href", "/assistant?c=blocking-thread&run=blocking");
   await user.click(within(blocker).getByRole("button", { name: "Cancel run" }));
   expect(mocks.cancel).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Confirm cancellation" }));
@@ -845,7 +845,7 @@ it("keeps loaded controls and retries the older cursor after paging and refresh 
   expect(screen.queryByText(/Load older runs to look for it/)).not.toBeInTheDocument();
   expect(screen.queryByText(/That run is unavailable/)).not.toBeInTheDocument();
   expect(within(loaded).getByRole("button", { name: "Cancel run" })).toBeEnabled();
-  expect(within(loaded).getByRole("link", { name: "Open thread" })).toHaveAttribute("href", "/assistant?c=loaded-thread");
+  expect(within(loaded).getByRole("link", { name: "Open thread" })).toHaveAttribute("href", "/assistant?c=loaded-thread&run=loaded-blocker");
 
   await act(() => client.refetchQueries({ queryKey: historyKey }));
   expect(await screen.findByText("Could not refresh run history.")).toBeInTheDocument();
@@ -918,4 +918,28 @@ it.each([401, 403, 404])("hides cached history and owner controls after HTTP %s"
   await act(() => client.refetchQueries({ queryKey: historyKey }));
   expect(await screen.findByText("NyxID is temporarily unavailable. Try again in a moment.")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Cancel run" })).not.toBeInTheDocument();
+});
+
+
+it.each([
+  ["en", "The reply was interrupted. The exact cause is unknown.", "Open the thread to see diagnostic details."],
+  ["zh-CN", "生成回复时中断，具体原因未知。", "打开对话可查看诊断详情。"],
+  ["zh-TW", "產生回覆時中斷，確切原因不明。", "開啟對話即可查看診斷詳細資料。"],
+])("explains the streaming failure in %s and points to the selected run's diagnostics", async (language, reason, help) => {
+  const { appI18n } = await import("@/i18n");
+  await appI18n.changeLanguage(language);
+  mocks.triggers.mockReturnValue({ data: { triggers: [trigger] } });
+  mocks.history.mockReturnValue({ data: { pages: [{ runs: [{
+    id: "run", duration_ms: null, thread_id: "thread", outcome: "failed",
+    failure_reason: { source: "nyxagent", stage: "stream", code: "turn_failed" },
+  }] }] } });
+  const view = render(<AutomationsPage />);
+  try {
+    await userEvent.click(screen.getAllByRole("button", { name: "Morning summary" })[0]!);
+    expect(screen.getByText(reason, { exact: false })).toHaveTextContent(help);
+    expect(screen.queryByText(/turn_failed/)).toBeNull();
+  } finally {
+    view.unmount();
+    await appI18n.changeLanguage("en");
+  }
 });
