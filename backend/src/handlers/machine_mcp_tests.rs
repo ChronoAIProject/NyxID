@@ -293,15 +293,14 @@ async fn machine_webhook_login_and_control_are_changing_but_not_destructive() {
     use crate::services::saved_login_service;
     for policy in [ConfirmationPolicy::Changes, ConfirmationPolicy::Destructive] {
         let f = orchestrator_fixture("machine_webhook_effects").await;
-        let node = node(&f, &f.owner).await;
+        let mut node = node(&f, &f.owner).await;
+        node.machine.as_mut().unwrap().browser_isolated = true;
         f.state
             .db
             .collection::<bson::Document>(crate::models::node::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &node.id},
-                doc! {"$set": {
-                    "machine_confirm": "none", "machine.browser_isolated": true,
-                }},
+                doc! {"$set": {"machine_confirm": "none"}},
             )
             .await
             .unwrap();
@@ -728,13 +727,14 @@ async fn full_access_saved_login_policy_fills_with_receipt_while_auto_asks() {
     use crate::models::assistant_settings::AccessMode;
     for (mode, asks) in [(AccessMode::Autopilot, false), (AccessMode::Nyxmode, true)] {
         let f = orchestrator_fixture("machine_mode_login_policy").await;
-        let node = node(&f, &f.owner).await;
+        let mut node = node(&f, &f.owner).await;
+        node.machine.as_mut().unwrap().browser_isolated = true;
         f.state
             .db
             .collection::<bson::Document>(crate::models::node::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &node.id},
-                doc! {"$set": {"machine_confirm":"none","machine.browser_isolated":true}},
+                doc! {"$set": {"machine_confirm": "none"}},
             )
             .await
             .unwrap();
