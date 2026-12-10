@@ -119,7 +119,7 @@ it("keeps billing requests lazy and does not refetch when moving among retained 
 }, CONTRACT_TIMEOUT);
 
 
-it("preserves every base billing label and figure exactly once across the focused pages", async () => {
+it("preserves retained base billing figures exactly once across the focused pages", async () => {
   const { go, settle, user } = await open("billing");
   const figures: string[] = [];
   const collect = () => figures.push(...billingFigures(document.querySelector<HTMLElement>(".billing-page")!));
@@ -144,12 +144,18 @@ it("preserves every base billing label and figure exactly once across the focuse
     const compact = document.querySelector('[data-usage-summary="compact"]')!.cloneNode(true) as HTMLElement;
     for (const section of ["billing/topup", "billing/benefits", "billing/bill", "billing/activity", "usage", "usage/charts", "usage/explorer"]) {
       await go(section); await expand();
+      if (section === "usage") {
+        const activity = screen.getByText("Images · Data", { selector: "dt" });
+        expect(activity.nextElementSibling).toHaveTextContent(/^Not metered · Not metered$/);
+      }
       const benefits = document.querySelector<HTMLElement>(".benefits-container");
       if (section === "usage" && benefits) benefits.hidden = true;
       collect();
       if (benefits) benefits.hidden = false;
     }
-    expect(figures.sort()).toEqual(baseline);
+    // The token-only fixture has no image or byte measurements. Keep the raw
+    // historical capture and replace its synthetic zeros with the label check above.
+    expect(figures.sort()).toEqual(baseline.filter((figure) => figure !== "Images · Data | 0 · 0 bytes"));
     const summary = document.querySelector(".tab-usage-summary")!;
     expect(compact.querySelector("p")!.textContent).toBe(summary.querySelector("strong")!.textContent);
     expect(compact.querySelectorAll("p")[2]!.textContent).toBe(summary.querySelector("dd")!.textContent);
