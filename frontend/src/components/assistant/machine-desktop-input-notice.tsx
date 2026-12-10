@@ -123,13 +123,24 @@ export function MachineDesktopInputNotice({ notice, dismiss }: {
   );
 }
 
-export function MachineDesktopPrivacyNotice({ pause, collapsed, canResume, holdsControl, resume }: {
+export function MachineDesktopPrivacyNotice({
+  pause, collapsed, connected, drawn, holdsControl, controller, handBackPending,
+  controlRequested, handBack, takeControl,
+}: {
   readonly pause: DesktopPrivacyPause;
   readonly collapsed: boolean;
-  readonly canResume: boolean;
+  readonly connected: boolean;
+  readonly drawn: boolean;
   readonly holdsControl: boolean;
-  readonly resume: () => void;
+  readonly controller: string;
+  readonly handBackPending: boolean;
+  readonly controlRequested: boolean;
+  readonly handBack: () => void;
+  readonly takeControl: () => void;
 }) {
+  const canResume = connected && drawn && !handBackPending && !controlRequested
+    && (holdsControl || controller === "agent" || controller === "requested");
+
   return (
     <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-destructive">
       {pause.kind === "uncertain" ? (
@@ -144,7 +155,7 @@ export function MachineDesktopPrivacyNotice({ pause, collapsed, canResume, holds
           {pause.nodePaused ? (
             <>
               <p>{translateUi("Hand back and take control again to resume navigation. The privacy limit still applies to typing.")}</p>
-              <Button type="button" variant="outline" size="sm" onClick={resume} disabled={!canResume}>
+              <Button type="button" variant="outline" size="sm" onClick={holdsControl ? handBack : takeControl} disabled={!canResume}>
                 {holdsControl ? translateUi("Hand back to resume navigation") : translateUi("Resume navigation")}
               </Button>
             </>

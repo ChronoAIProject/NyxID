@@ -66,5 +66,5 @@ export function useMachineDesktopPrivacyPause(scope: string) {
   }, [scope]);
 
   const cancel = useCallback(() => { resuming.current = null; }, []);
-  return { pause, blocked, canHandBack, record, request, confirm, cancel };
+  return { pause, blocked, canHandBack, record, request, confirm, cancel, controlBlocked: pause?.kind === "uncertain" };
 }

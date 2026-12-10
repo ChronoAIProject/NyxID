@@ -210,6 +210,7 @@ export function MachineDesktopPanel({
   const {
     pause: privacyPause, blocked: privacyBlocked, canHandBack, record: recordPrivacyRefusal,
     request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
+    controlBlocked: privacyControlBlocked,
   } = useMachineDesktopPrivacyPause(JSON.stringify([accountId, nodeId, display, contextId]));
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
@@ -1056,10 +1057,14 @@ export function MachineDesktopPanel({
         <MachineDesktopPrivacyNotice
           pause={privacyPause}
           collapsed={collapsed}
+          connected={connected}
+          drawn={drawn}
           holdsControl={controls}
-          canResume={connected && drawn && handBack !== "pending" && controlState !== "requesting"
-            && (controls || controller === "agent" || controller === "requested")}
-          resume={() => controls ? control("hand_back") : control("take_control", undefined, true)}
+          controller={controller}
+          handBackPending={handBack === "pending"}
+          controlRequested={controlState === "requesting"}
+          handBack={() => control("hand_back")}
+          takeControl={() => control("take_control", undefined, true)}
         />
       ) : null}
       {!collapsed && !privacyPause && inputNotice && connected && !error ? (
@@ -1078,7 +1083,7 @@ export function MachineDesktopPanel({
         controls={controls}
         controller={controller}
         handBack={handBack}
-        controlBlocked={privacyPause?.kind === "uncertain"}
+        controlBlocked={privacyControlBlocked}
         control={control}
       />
       {controls ? (
