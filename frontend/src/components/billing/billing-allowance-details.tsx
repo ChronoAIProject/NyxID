@@ -33,6 +33,7 @@ function UsedGauge({
   const percent =
     limit > 0 ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0;
   const formatted = formatPercent(percent);
+  const usedLabel = translateUi("{{percent}}% used", { percent: formatted });
   const reservedPercent =
     limit > 0
       ? Math.min(100 - percent, Math.max(0, (reserved / limit) * 100))
@@ -55,7 +56,9 @@ function UsedGauge({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
-        aria-valuetext={`${formatted}% used${reserved > 0 ? `; ${number(reserved)} held` : ""}`}
+        aria-valuetext={reserved > 0
+          ? translateUi("{{percent}}% used; {{held}} held", { percent: formatted, held: number(reserved) })
+          : usedLabel}
       >
         <span
           className="allowance-consumed"
@@ -68,7 +71,7 @@ function UsedGauge({
           style={{ width: `${reservedPercent}%` }}
         />
       </span>
-      <span className="benefit-meter-caption">{formatted}{translateUi("% used")}</span>
+      <span className="benefit-meter-caption">{usedLabel}</span>
     </span>
   );
 }

@@ -1,4 +1,5 @@
-import { render as renderReact, screen, within } from "@testing-library/react";
+import { appI18n } from "@/i18n";
+import { act, render as renderReact, screen, waitFor, within } from "@testing-library/react";
 import { expect, it } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -85,6 +86,35 @@ it("groups allowances by display name, shows only consumed usage, and expands ex
   expect(
     screen.getAllByText("800").some((el) => el.closest("details")?.open),
   ).toBe(true);
+});
+
+it("restores keyboard focus to the metric that opened the picker", async () => {
+  const user = userEvent.setup();
+  render(<BillingAllowanceBenefits allowances={[billingAllowance(), billingAllowance("images")]} catalog={billingCatalog} />);
+  await user.click(screen.getByText("Example LLM"));
+  const filter = screen.getByRole("button", { name: "Filter metrics" });
+  await user.click(filter);
+  await user.click(screen.getByRole("checkbox", { name: /^images/ }));
+  await user.click(screen.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(filter).toHaveFocus());
+
+  const images = screen.getByRole("button", { name: "Edit metric filter: images" });
+  images.focus();
+  await user.keyboard("{Enter}{Escape}");
+  await waitFor(() => expect(images).toHaveFocus());
+
+  const tokens = screen.getByRole("button", { name: "Edit metric filter: input tokens" });
+  tokens.focus();
+  await user.keyboard(" ");
+  const done = screen.getByRole("button", { name: "Done" });
+  done.focus();
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(tokens).toHaveFocus());
+
+  await user.keyboard("{Enter}");
+  await user.click(screen.getByRole("checkbox", { name: /^input tokens/ }));
+  await user.click(screen.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(filter).toHaveFocus());
 });
 
 it("selects multiple allowance metrics without hiding separate limits, exhaustion, or reservations", async () => {
@@ -353,4 +383,24 @@ it("keeps same-metric windows separate while preserving the selected allowance i
   expect(inspector.getAllByText("Limit")).toHaveLength(3);
   expect(inspector.getByText("3,000")).toBeVisible();
   expect(inspector.getByText(timestamp(second!.period_start))).toBeVisible();
+});
+
+it.each([
+  ["zh-CN", "图片", "剩余"],
+  ["zh-TW", "圖片", "剩餘"],
+])("localizes unused quota, remaining units and meter descriptions in %s", async (language, metric, left) => {
+  const balance = billingAllowance("images", {
+    total_quantity: 2, consumed_quantity: 0, reserved_quantity: 0, remaining_quantity: 2,
+  });
+  try {
+    await appI18n.changeLanguage(language);
+    render(<BillingAllowanceBenefits allowances={[balance]} catalog={billingCatalog} />);
+    expect(screen.getByText("未使用")).toBeVisible();
+    expect(screen.getByTitle(`${metric} · 已使用 0% · ${left} 2 / 2`)).toHaveTextContent(`${left} 2`);
+    expect(screen.getByRole("meter", { name: /Example LLM/ })).toHaveAttribute("aria-valuetext", expect.stringContaining(`${metric} 已使用 0%`));
+    await userEvent.click(screen.getByText("Example LLM"));
+    expect(screen.getByRole("meter", { name: new RegExp(metric) })).toHaveAttribute("aria-valuetext", "已使用 0%");
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
 });
