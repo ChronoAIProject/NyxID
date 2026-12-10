@@ -47,7 +47,7 @@ jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pe
 argon2 = "0.5.3"
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 aes = { version = "0.8.4", features = ["zeroize"] }
-cbc = "0.1.2"
+cbc = "0.2.1"
 sha2 = "0.10.9"
 sha1 = "0.10"
 siphasher = "1"
