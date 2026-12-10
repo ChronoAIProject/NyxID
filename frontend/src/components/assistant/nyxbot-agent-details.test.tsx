@@ -1865,7 +1865,8 @@ it("guards unsaved avatar changes when returning to Overview and leaves profile 
   const {user}=renderSheet();
   const sheet=await screen.findByRole("dialog", {name:"Agent details"});
   const profile=await within(sheet).findByRole("form", {name:"Profile"});
-  await user.type(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
+  // Set up the unrelated draft once; user-event exercises avatar navigation below.
+  appendText(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
   await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
   const editor=within(sheet).getByRole("form", {name:"Avatar"});
   await user.click(within(editor).getByRole("radio", {name:"Wink"}));
