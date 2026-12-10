@@ -727,7 +727,15 @@ logging to a website and then hand back the control to nyxbot".
     drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
     completes `dragenter`/`dragover`/`drop` even under CPU pressure without
     stalling input), and releases the held button even if controller authority
-    changes or a stop cancels the drag mid-flight.
+    changes or a stop cancels the drag mid-flight. Owner `click` frames treat
+    `count` (clamped `1..=3`) as the number of clicks to emit (matching cua);
+    interactive web and mobile viewers send one `count: 1` frame per physical
+    press or tap so single, double and triple clicks emit exact press counts.
+    Owner keyboard input (`type_text`, `press_key`, `hotkey`) following a
+    `hotkey` waits only the remaining fraction of an 80 ms authority-checked
+    settle window (incidental `move_cursor` and `scroll` do not cancel it) so
+    focus-changing shortcuts such as `Ctrl+L` complete Chromium's renderer IPC
+    and omnibox focus transition before the first typed character arrives.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
@@ -750,7 +758,11 @@ logging to a website and then hand back the control to nyxbot".
     At most once per browser animation frame, it copies the latest composite
     to the visible canvas and draws the current agent cursor. It resizes the
     visible canvas only when the frame dimensions change and cancels pending
-    presentation when the viewer closes or switches sessions.
+    presentation when the viewer closes or switches sessions. While the owner
+    is in control, the canvas sets `touch-action: none` (and `user-select: none`)
+    with guarded pointer capture so touch drags become one `drag` frame without
+    the browser cancelling the pointer for scrolling; view-only mode and
+    surrounding page elements retain normal touch scrolling.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.

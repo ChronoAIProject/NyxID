@@ -457,3 +457,203 @@ it("labels an unattributed persisted context as Unknown agent", () => {
   fireEvent.click(screen.getByRole("combobox", { name: "Desktop context" }));
   expect(screen.getByRole("option", { name: /Unknown agent · Owner session/ })).toBeInTheDocument();
 });
+
+function decodeInputFrames(socket: Socket) {
+  return socket.send.mock.calls
+    .map((call) => call[0])
+    .filter((value): value is ArrayBuffer => value instanceof ArrayBuffer)
+    .map((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const sequence = new DataView(buffer).getBigUint64(22);
+      const body = JSON.parse(new TextDecoder().decode(bytes.slice(30))) as {
+        tool: string;
+        arguments: Record<string, unknown>;
+      };
+      return { kind: bytes[4], sequence, ...body };
+    });
+}
+
+function setupInteractiveCanvas(
+  rect = { left: 0, top: 0, width: 390, height: 244, right: 390, bottom: 244, x: 0, y: 0, toJSON: () => ({}) },
+) {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect as DOMRect);
+  const captured = new Set<number>();
+  const setPointerCapture = vi.fn((id: number) => {
+    captured.add(id);
+  });
+  const releasePointerCapture = vi.fn((id: number) => {
+    captured.delete(id);
+  });
+  const hasPointerCapture = vi.fn((id: number) => captured.has(id));
+  canvas.setPointerCapture = setPointerCapture;
+  canvas.releasePointerCapture = releasePointerCapture;
+  canvas.hasPointerCapture = hasPointerCapture;
+  act(() =>
+    socket.message({
+      type: "connected",
+      session_id: desktopSession,
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  return { socket, canvas, setPointerCapture, releasePointerCapture };
+}
+
+it("disables browser touch scrolling only on the controlled canvas and turns a narrow-screen touch swipe into one drag", () => {
+  const { socket, canvas, setPointerCapture, releasePointerCapture } = setupInteractiveCanvas();
+  const section = canvas.closest("section")!;
+
+  // View-only mode keeps default touch-action so the page can scroll over the canvas.
+  expect(canvas).not.toHaveClass("touch-none");
+  expect(section).not.toHaveClass("touch-none");
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  fireEvent.pointerMove(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(decodeInputFrames(socket)).toEqual([]);
+
+  // Taking control disables touch-action on the canvas alone, not on surrounding UI.
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+  expect(canvas).toHaveClass("touch-none", "select-none");
+  expect(section).not.toHaveClass("touch-none");
+
+  // 48 CSS px horizontal touch drag on a 390 px screen becomes one drag from start to end.
+  fireEvent.pointerDown(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 169, clientY: 137 });
+  expect(setPointerCapture).toHaveBeenCalledWith(7);
+  // Secondary finger down/up/cancel must not abort or overwrite the active primary drag.
+  fireEvent.pointerDown(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false, button: 0, clientX: 50, clientY: 50 });
+  fireEvent.pointerCancel(canvas, { pointerId: 8, pointerType: "touch", isPrimary: false });
+  fireEvent.pointerMove(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, clientX: 217, clientY: 137 });
+  fireEvent.pointerUp(canvas, { pointerId: 7, pointerType: "touch", isPrimary: true, button: 0, clientX: 217, clientY: 137 });
+  expect(releasePointerCapture).toHaveBeenCalledWith(7);
+
+  const dragFrames = decodeInputFrames(socket);
+  expect(dragFrames).toHaveLength(1);
+  expect(dragFrames[0]!.tool).toBe("drag");
+  expect(dragFrames[0]!.arguments).toMatchObject({
+    button: "left",
+  });
+  expect(dragFrames[0]!.arguments.from_x as number).toBeCloseTo((169 / 390) * 1280, 1);
+  expect(dragFrames[0]!.arguments.to_x as number).toBeCloseTo((217 / 390) * 1280, 1);
+
+  // A touch tap (with slight 3 CSS px finger roll) stays one click; long-press prevents contextmenu.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 100, clientY: 100 });
+  fireEvent.pointerUp(canvas, { pointerId: 9, pointerType: "touch", isPrimary: true, button: 0, clientX: 103, clientY: 101 });
+  const tapFrames = decodeInputFrames(socket);
+  expect(tapFrames).toHaveLength(1);
+  expect(tapFrames[0]!.tool).toBe("click");
+  expect(tapFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  canvas.dispatchEvent(contextMenu);
+  expect(contextMenu.defaultPrevented).toBe(true);
+  fireEvent.pointerUp(canvas, { pointerId: 10, pointerType: "touch", isPrimary: true, button: 0, clientX: 120, clientY: 110 });
+  const longPressFrames = decodeInputFrames(socket);
+  expect(longPressFrames).toHaveLength(1);
+  expect(longPressFrames[0]!.tool).toBe("click");
+  expect(longPressFrames[0]!.arguments).toMatchObject({ button: "left", count: 1 });
+
+  // Handing back restores default touch scrolling over the canvas.
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "agent",
+      controls: false,
+    }),
+  );
+  expect(canvas).not.toHaveClass("touch-none");
+});
+
+it("sends exactly one count=1 click per physical press for single, double and triple clicks across mouse and touch", () => {
+  const { socket, canvas } = setupInteractiveCanvas({
+    left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800, x: 0, y: 0, toJSON: () => ({}),
+  });
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  // Mouse double-click fires two pointerdown/pointerup pairs plus dblclick:
+  // must emit exactly two count=1 frames and never an extra count=2 frame.
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 200, clientY: 150 });
+  fireEvent.doubleClick(canvas, { clientX: 200, clientY: 150 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, args: f.arguments }))).toEqual([
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+    { tool: "click", args: { x: 200, y: 150, button: "left", count: 1 } },
+  ]);
+
+  // Mouse triple-click emits exactly three count=1 frames.
+  socket.send.mockClear();
+  for (let n = 0; n < 3; n++) {
+    fireEvent.pointerDown(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, pointerType: "mouse", isPrimary: true, button: 0, clientX: 240, clientY: 180 });
+    if (n === 1) fireEvent.doubleClick(canvas, { clientX: 240, clientY: 180 });
+  }
+  expect(decodeInputFrames(socket).map((f) => f.arguments.count)).toEqual([1, 1, 1]);
+
+  // Touch double-tap emits exactly two count=1 frames even when the browser synthesizes dblclick.
+  socket.send.mockClear();
+  fireEvent.pointerDown(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 2, pointerType: "touch", isPrimary: true, button: 0, clientX: 300, clientY: 220 });
+  fireEvent.pointerDown(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.pointerUp(canvas, { pointerId: 3, pointerType: "touch", isPrimary: true, button: 0, clientX: 301, clientY: 220 });
+  fireEvent.doubleClick(canvas, { clientX: 301, clientY: 220 });
+  expect(decodeInputFrames(socket).map((f) => ({ tool: f.tool, count: f.arguments.count }))).toEqual([
+    { tool: "click", count: 1 },
+    { tool: "click", count: 1 },
+  ]);
+});
+
+it("preserves exact frame sequence order for Ctrl+L followed immediately by URL text and Enter", () => {
+  const { socket, canvas } = setupInteractiveCanvas();
+  act(() =>
+    socket.message({
+      type: "state",
+      controller: "owner",
+      controls: true,
+    }),
+  );
+
+  const url = "http://127.0.0.1:36729/ticket";
+  fireEvent.keyDown(canvas, { key: "Control", ctrlKey: true });
+  fireEvent.keyDown(canvas, { key: "l", ctrlKey: true });
+  for (const ch of url) {
+    fireEvent.keyDown(canvas, { key: ch, shiftKey: ch === ":" });
+  }
+  fireEvent.keyDown(canvas, { key: "Enter" });
+
+  const frames = decodeInputFrames(socket);
+  expect(frames[0]).toMatchObject({
+    kind: 2,
+    sequence: 1n,
+    tool: "hotkey",
+    arguments: { keys: ["CTRL", "L"] },
+  });
+  const textFrames = frames.slice(1, -1);
+  expect(textFrames.every((frame) => frame.tool === "type_text")).toBe(true);
+  expect(textFrames.map((frame) => frame.arguments.text).join("")).toBe(url);
+  expect(frames.at(-1)).toMatchObject({
+    tool: "press_key",
+    arguments: { key: "ENTER" },
+  });
+  expect(frames.map((frame) => frame.sequence)).toEqual(
+    frames.map((_, index) => BigInt(index + 1)),
+  );
+});
