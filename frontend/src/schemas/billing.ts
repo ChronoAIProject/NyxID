@@ -169,8 +169,8 @@ export const billingUsageResponseSchema = z.object({
 });
 
 // Match the backend's chars().count(): supplementary characters count once.
-const nullableProfileText = (maximum: number) => z.string().trim()
-  .refine(value => Array.from(value).length <= maximum).nullable();
+const nullableProfileText = (maximum: number, message?: string) => z.string().trim()
+  .refine(value => Array.from(value).length <= maximum, message).nullable();
 export const billingAddressSchema = z.object({
   line1: nullableProfileText(200),
   line2: nullableProfileText(200),
@@ -181,7 +181,7 @@ export const billingAddressSchema = z.object({
 });
 export const billingProfileUpdateSchema = z.object({
   customer_type: z.enum(["individual", "company"]),
-  legal_name: nullableProfileText(200),
+  legal_name: nullableProfileText(200, "Use 200 characters or fewer for the legal name."),
   registration_number: nullableProfileText(64),
   tax_id: nullableProfileText(64),
   address: billingAddressSchema.nullable(),

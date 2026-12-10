@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,6 +9,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { canRestoreFocus } from "@/lib/assistant/panel-focus";
 import { cn } from "@/lib/utils";
 
 export interface BillingMultiSelectOption {
@@ -37,7 +38,7 @@ export interface BillingMultiSelectProps {
 export function BillingMultiSelect({
   label,
   itemLabel,
-  emptyLabel = "None",
+  emptyLabel = translateUi("None"),
   description,
   disabled = false,
   limit,
@@ -51,6 +52,7 @@ export function BillingMultiSelect({
   onOpenChange,
 }: BillingMultiSelectProps) {
   useUiTranslation();
+  const editInvoker = useRef<HTMLButtonElement>(null);
   const [internalOpen, setInternalOpen] = useState(false);
   const [search, setSearch] = useState("");
   const open = controlledOpen ?? internalOpen;
@@ -87,6 +89,15 @@ export function BillingMultiSelect({
             </Button>
           </PopoverTrigger>
           <PopoverContent
+            onInteractOutside={() => { editInvoker.current = null; }}
+            onCloseAutoFocus={(event) => {
+              const button = editInvoker.current;
+              editInvoker.current = null;
+              if (canRestoreFocus(button)) {
+                event.preventDefault();
+                button.focus();
+              }
+            }}
             align="start"
             aria-label={translateUi("Choose {{value1}}", { value1: label.toLowerCase() })}
             className="w-72 space-y-3 p-3"
@@ -151,7 +162,8 @@ export function BillingMultiSelect({
                 );
               })}
               {!filtered.length && (
-                <p className="p-2 text-14 text-muted-foreground">{translateUi("No matching ")}{label.toLowerCase()}.
+                <p className="p-2 text-14 text-muted-foreground">
+                  {translateUi("No matching {{items}}.", { items: label.toLowerCase() })}
                 </p>
               )}
             </div>
@@ -186,7 +198,10 @@ export function BillingMultiSelect({
                 type="button"
                 className="min-w-0 break-words rounded text-left type-row-title outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Edit {{value1}} filter: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
-                onClick={() => setOpen(true)}
+                onClick={(event) => {
+                  editInvoker.current = event.currentTarget;
+                  setOpen(true);
+                }}
               >
                 <span className="text-muted-foreground">{itemLabel}:</span>{" "}
                 <span className={cn("break-words", capitalize && "capitalize")}>

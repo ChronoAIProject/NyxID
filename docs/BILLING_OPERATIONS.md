@@ -145,8 +145,10 @@ objects, so Lago preserves its tax assignments.
 `billing_profiles` is the canonical editable buyer-details store, independent of
 wallet provisioning. `GET /api/v1/billing/profile` is read-only; `PUT` fully
 replaces the optional details and advances `version`. Company legal name is
-required for a company; registration/UEN and GST/tax ID remain independently
-optional. A country or GST ID never selects or exempts a tax. Both routes require
+required for a company. The profile form reports a missing name or the 200-character
+limit at the legal name field. The limit counts Unicode scalar values after trimming.
+Registration/UEN and GST/tax ID remain independently optional. A country or GST ID
+never selects or exempts a tax. Both routes require
 wallet-management authority and the billing rollout. Delegated `account:read`
 credentials cannot read billing profiles or invoice PDFs.
 
