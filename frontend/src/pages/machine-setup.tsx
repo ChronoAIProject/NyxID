@@ -11,6 +11,7 @@ import {
   GroupedSaveBar,
 } from "@/components/ui/grouped-list";
 import { GroupedPage, GroupedDecisionDraft } from "@/components/ui/grouped-dialog";
+import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { Switch } from "@/components/ui/switch";
 import { useMachineSetup, useMachinePairPreview, useMachinePairDecision } from "@/hooks/use-machines";
 import { MACHINE_SAFETY, type MachineSetup } from "@/schemas/machines";
@@ -18,12 +19,34 @@ import { MachineSetupContent, type SetupSearch } from "@/components/machines/mac
 import { setupProgressStatus, states } from "@/components/machines/machine-setup-shared";
 
 export function MachineSetupPage() {
+  return <GroupedPage><MachineSetupReview /></GroupedPage>;
+}
+
+function MachineSetupReview() {
   useUiTranslation();
   const search = useSearch({ strict: false }) as SetupSearch;
+  const navigate = useNavigate();
+  const drafts = useGroupedDraftGuard();
+  const [restartGeneration, setRestartGeneration] = useState(0);
+
+  async function startNewSetup(where: NonNullable<SetupSearch["where"]>) {
+    if (drafts && !(await drafts.confirmDiscard())) return;
+    await navigate({
+      to: "/assistant/machines/new",
+      search: { where },
+      replace: true,
+    });
+    // A locally created setup can already be on this URL.
+    setRestartGeneration((generation) => generation + 1);
+  }
+
   return (
-    <GroupedPage>
-      <MachineSetupContent key={search.setup} search={search} />
-    </GroupedPage>
+    <MachineSetupContent
+      key={`${search.setup ?? "new"}:${restartGeneration}`}
+      search={search}
+      focusName={restartGeneration > 0 && !search.setup}
+      onStartNew={startNewSetup}
+    />
   );
 }
 

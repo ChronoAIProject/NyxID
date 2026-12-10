@@ -50,10 +50,15 @@ import {
   type MachineChoices,
 } from "@/schemas/machines";
 import { labels, SetupProgress, SetupSafety } from "./machine-setup-shared";
+import { MachineSetupRecovery, selectSetupRecovery } from "./machine-setup-recovery";
 
 export type SetupSearch = { setup?: string; where?: MachineChoices["where"] };
 
-export function MachineSetupContent({ search }: { readonly search: SetupSearch }) {
+export function MachineSetupContent({ search, focusName, onStartNew }: {
+  readonly search: SetupSearch;
+  readonly focusName: boolean;
+  readonly onStartNew: (where: MachineChoices["where"]) => Promise<void>;
+}) {
   useUiTranslation();
   const navigate = useNavigate();
   const initialSelfHostedWhere: MachineChoices["where"] | undefined =
@@ -85,6 +90,10 @@ export function MachineSetupContent({ search }: { readonly search: SetupSearch }
     resolver: zodResolver(machineChoicesSchema),
     defaultValues: initialDefaults,
   });
+  const { setFocus } = form;
+  useEffect(() => {
+    if (focusName) setFocus("name");
+  }, [focusName, setFocus]);
   const savedChoices = setup.data?.choices;
   const reviewing = setup.data?.status === "review";
   const prefilledReview = useRef(false);
@@ -119,6 +128,16 @@ export function MachineSetupContent({ search }: { readonly search: SetupSearch }
     issuing ||
     Boolean(command) ||
     Boolean(id && !reviewing);
+  const recovery = selectSetupRecovery({
+    activeId: id,
+    setup: setup.data,
+    hasCommand: Boolean(command),
+    issuing,
+  });
+  const visibleError =
+    recovery.kind === "issued-unavailable"
+      ? setup.error?.message
+      : error ?? setup.error?.message;
   useEffect(() => {
     if (locked || !selectedSpecialist || !agents.data) return;
     const eligible = agents.data.agents.some(agent =>
@@ -430,11 +449,17 @@ export function MachineSetupContent({ search }: { readonly search: SetupSearch }
         </GroupedList>
       ) : null}
       {setup.data ? <SetupProgress setup={setup.data} /> : null}
-      {error || setup.error ? (
+      {recovery.kind !== "none" && (
+        <MachineSetupRecovery
+          recovery={recovery}
+          onStartNew={() => onStartNew(where)}
+        />
+      )}
+      {visibleError ? (
         <GroupedList
           footer={
             <p role="alert" className="text-destructive">
-              {error ?? setup.error?.message}
+              {visibleError}
             </p>
           }
         />
