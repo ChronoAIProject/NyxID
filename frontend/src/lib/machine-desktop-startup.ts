@@ -1,3 +1,5 @@
+import { useCallback, useState } from "react";
+
 export const MAX_DESKTOP_RETRIES = 4;
 export const DESKTOP_PREPARING = "The machine is preparing its desktop…";
 export const INTERRUPTED_COPY = "Desktop connection interrupted.";
@@ -48,4 +50,63 @@ export function desktopRetryAllowed(
   },
 ) {
   return !terminal && (established || offline || retryEarly) && retry < MAX_DESKTOP_RETRIES;
+}
+
+export function createDesktopStartup(initiallyOffline: boolean, setPreparing: (value: boolean) => void) {
+  let offline = initiallyOffline;
+  let startupError = false;
+  let retryingStartup = false;
+  let finished = false;
+
+  return {
+    get offline() { return offline; },
+    message(message: Record<string, unknown>, connected: boolean) {
+      const signal = desktopStartupSignal(message, connected);
+      if (signal === "starting") setPreparing(true);
+      if (signal === "retry") startupError = true;
+      return signal !== undefined;
+    },
+    connected() {
+      setPreparing(false);
+    },
+    resetSocket() {
+      startupError = false;
+      setPreparing(false);
+    },
+    close(
+      event: Pick<CloseEvent, "code" | "reason">,
+      connected: boolean,
+      disconnect: (label: string, terminal: boolean, retryEarly: boolean) => void,
+    ) {
+      const { label, terminal, retryEarly } = desktopCloseOutcome(event, connected, startupError);
+      disconnect(label, terminal, retryEarly);
+    },
+    retry(established: boolean, terminal: boolean, retryEarly: boolean, retry: number) {
+      retryingStartup = retryEarly;
+      if (!desktopRetryAllowed({ established, offline, retryEarly, terminal, retry })) {
+        finished = true;
+        return "stop";
+      }
+      return offline ? "wait" : "schedule";
+    },
+    pause() {
+      if (finished || offline) return;
+      offline = true;
+      return { retryEarly: retryingStartup };
+    },
+    resume(established: boolean) {
+      if (finished || !offline) return;
+      offline = false;
+      return established || retryingStartup ? { retryEarly: retryingStartup } : "open";
+    },
+  };
+}
+
+export function useDesktopStartup() {
+  const [preparing, setPreparing] = useState(false);
+  const beginStartup = useCallback(() => {
+    setPreparing(false);
+    return createDesktopStartup(navigator.onLine === false, setPreparing);
+  }, []);
+  return { preparing, beginStartup };
 }

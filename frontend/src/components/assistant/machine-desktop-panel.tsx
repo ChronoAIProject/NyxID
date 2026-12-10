@@ -1,5 +1,4 @@
-import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { translateUi } from "@/i18n/use-ui-translation";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChatHeaderCompactContext } from "./chat-header-context";
 import {
@@ -18,7 +17,7 @@ import { useNodes } from "@/hooks/use-nodes";
 import { useAuthStore } from "@/stores/auth-store";
 import {
   DESKTOP_PREPARING, INTERRUPTED_COPY, MAX_DESKTOP_RETRIES as MAX_RETRIES, NODE_OFFLINE_COPY,
-  desktopCloseOutcome, desktopRetryAllowed, desktopStartupSignal,
+  useDesktopStartup,
 } from "@/lib/machine-desktop-startup";
 import { cn } from "@/lib/utils";
 import {
@@ -276,7 +275,7 @@ export function MachineDesktopPanel({
   const [recovery, setRecovery] = useState(0);
   const [interruption, setInterruption] = useState<string>();
   const [waitingNetwork, setWaitingNetwork] = useState(false);
-  const [preparing, setPreparing] = useState(false);
+  const { preparing, beginStartup } = useDesktopStartup();
   const accountId = useAuthStore((state) => state.user?.id);
   const [controlState, setControlState] = useState<"watching" | "requesting" | "granted">("watching");
   const controls = controlState === "granted";
@@ -368,13 +367,13 @@ export function MachineDesktopPanel({
   }, [drawn, updateControls]);
   useEffect(() => {
     const target = canvas.current;
+    const startup = beginStartup();
     setConnected(false);
     updateControls(false);
     setDrawn(false);
     setRecovery(0);
     setInterruption(undefined);
     setWaitingNetwork(false);
-    setPreparing(false);
     setConnectionError(undefined);
     setControlError(undefined);
     setInputNotice(undefined);
@@ -383,14 +382,10 @@ export function MachineDesktopPanel({
     let cleanupSocket: (() => void) | undefined;
     let established = false;
     let retry = 0;
-    let retryingStartup = false;
-    let offline = navigator.onLine === false;
-    let finished = false;
     let lostConnection: ((label: string, terminal?: boolean, retryEarly?: boolean) => void) | undefined;
     const retryConnection = (label: string, terminal = false, retryEarly = false) => {
-      retryingStartup = retryEarly;
-      if (!desktopRetryAllowed({ established, offline, retryEarly, terminal, retry })) {
-        finished = true;
+      const next = startup.retry(established, terminal, retryEarly, retry);
+      if (next === "stop") {
         setRecovery(0);
         setWaitingNetwork(false);
         setConnectionError(label);
@@ -399,7 +394,7 @@ export function MachineDesktopPanel({
       setInterruption(label);
       setConnectionError(undefined);
       setControlError(undefined);
-      if (offline) {
+      if (next === "wait") {
         setWaitingNetwork(true);
         return;
       }
@@ -426,7 +421,6 @@ export function MachineDesktopPanel({
       let firstFrameTimer: number | undefined;
       let errorTimer: number | undefined;
       let drawnAt: number | undefined;
-      let startupError = false;
       const disconnect = (label: string, terminal = false, retryEarly = false) => {
         if (disposed) return;
         cleanupSocket?.();
@@ -579,15 +573,7 @@ export function MachineDesktopPanel({
         } else if (typeof event.data === "string") {
           try {
             const message = JSON.parse(event.data) as Record<string, unknown>;
-            const startup = desktopStartupSignal(message, Boolean(session.current));
-            if (startup === "starting") {
-              setPreparing(true);
-              return;
-            }
-            if (startup === "retry") {
-              startupError = true;
-              return;
-            }
+            if (startup.message(message, Boolean(session.current))) return;
             if (
               message.type === "connected" &&
               typeof message.session_id === "string" &&
@@ -601,7 +587,7 @@ export function MachineDesktopPanel({
               window.clearTimeout(errorTimer);
               watchStatus();
               setConnected(true);
-              setPreparing(false);
+              startup.connected();
               updateControls(false);
               setStalled(false);
               setConnectionError(undefined);
@@ -670,12 +656,7 @@ export function MachineDesktopPanel({
           }
         }
       };
-      ws.onclose = (event) => {
-        const { label, terminal, retryEarly } = desktopCloseOutcome(
-          event, Boolean(session.current), startupError,
-        );
-        disconnect(label, terminal, retryEarly);
-      };
+      ws.onclose = (event) => startup.close(event, Boolean(session.current), disconnect);
       ws.onerror = () => {
         if (disposed) return;
         if (!established) setConnectionError(UNAVAILABLE_COPY);
@@ -691,7 +672,7 @@ export function MachineDesktopPanel({
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
         updateControls(false);
-        setPreparing(false);
+        startup.resetSocket();
         session.current = "";
         send.current = () => false;
         if (paintRequest !== null) cancelAnimationFrame(paintRequest);
@@ -707,22 +688,22 @@ export function MachineDesktopPanel({
       };
     };
     const pause = () => {
-      if (finished || offline) return;
-      offline = true;
+      const paused = startup.pause();
+      if (!paused) return;
       window.clearTimeout(retryTimer);
-      if (lostConnection) lostConnection(INTERRUPTED_COPY, false, retryingStartup);
+      if (lostConnection) lostConnection(INTERRUPTED_COPY, false, paused.retryEarly);
       else setWaitingNetwork(true);
     };
     const resume = () => {
-      if (finished || !offline) return;
-      offline = false;
+      const resumed = startup.resume(established);
+      if (!resumed) return;
       setWaitingNetwork(false);
-      if (established || retryingStartup) retryConnection(INTERRUPTED_COPY, false, retryingStartup);
-      else open();
+      if (resumed === "open") open();
+      else retryConnection(INTERRUPTED_COPY, false, resumed.retryEarly);
     };
     window.addEventListener("offline", pause);
     window.addEventListener("online", resume);
-    if (offline) setWaitingNetwork(true);
+    if (startup.offline) setWaitingNetwork(true);
     else open();
     return () => {
       window.removeEventListener("offline", pause);
@@ -731,7 +712,7 @@ export function MachineDesktopPanel({
       cleanupSocket?.();
       cancelPendingMove();
     };
-  }, [accountId, nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
+  }, [accountId, nodeId, conversationId, attempt, display, contextId, beginStartup, cancelPendingMove, updateControls]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
       const ws = socket.current;
