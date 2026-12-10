@@ -2449,10 +2449,19 @@ Every listed binding has a **Who can talk to this bot** section on web and mobil
 Allow guests; a localized explanation of guest identity and org payment; named
 service access with a Grants link. Admins also see Organization spend today (this
 bot's guest usage, including earlier connections, not all org spending). Members
-see disabled controls; existing amount fields remain in API responses for released-client compatibility; private/unclassified chats and
+see disabled controls; their responses omit billing amounts; private/unclassified chats and
 conversation/history identifiers are omitted from their group settings list.
-Existing Viewer bot detail and health reads are unchanged; newly readable
-settings require Admin/Member. The native mobile screen adds no connect operation. No budget
+Member and Viewer bot detail contains only bot identity, label, platform username,
+status, active and webhook registration state, owner, creation/update dates and `can_manage: false`.
+It omits verification diagnostics, provider configuration and business identifiers,
+managed setup, connection IDs, polling state/cursors/errors, setup URLs/scopes,
+secret-configured flags and conversation counts. Owner and organization Admin
+detail retains the full management contract. Bot lists omit credential source and
+gateway state for Members and Viewers. Detail and list apply the same Telegram
+manager readiness correction. Health uses the [role-specific projection](../CHANNEL_BOT_RELAY.md#x-channel-workflow-health-and-recovery).
+Newly readable settings require Admin/Member. Organization Admins retain amounts
+and guest-setting administration even outside the specialist's maintainer list;
+Members never receive the four amount fields, including through channel inventory. The native mobile screen adds no connect operation. No budget
 input or separate service checklist remains. Failed/pending bindings stay readable.
 Before fleet readiness the page explains legacy enforcement and does not offer
 new enablement; disabling stays available under the existing management ACL.
@@ -2575,10 +2584,11 @@ neither drops nor conflicts with them.
 Exact holds settle once against their original UTC admission day even across
 cutover, revocation or midnight. Removing the cap never removes funding holds.
 
-Admin and Member GET continue returning legacy `delegated_service_ids`,
-`daily_credits`, `default_daily_credits`, and spend/reserved amounts. Web and mobile
-now tolerate absent amounts and hide Member spend rows, preparing for a later
-server release after compatible clients ship. Existing bot detail is unchanged. Both roles receive `grants_ready`, `guest_policy_mode`,
+Admin GET returns legacy `delegated_service_ids`, `daily_credits`,
+`default_daily_credits`, and spend/reserved amounts. Non-admin GET omits
+`daily_credits`, `default_daily_credits`, `spent_today_credits` and
+`reserved_today_credits`. Web and mobile accept absent amounts and hide Member
+spend rows. Both roles receive `delegated_service_ids`, `grants_ready`, `guest_policy_mode`,
 `legacy_fields_ignored`, `agent_id` and `effective_guest_services`. PUT accepts
 legacy `service_ids` and `daily_credits`; omission preserves them. In ready mode
 they are ignored, never release a frozen restriction and never restore the cap.
