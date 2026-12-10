@@ -39,7 +39,7 @@ async fn assert_excluded(fixture: &TestDesktopFixture) {
 async fn failed_chunk(partial: bool) {
     let field = Arc::new(SyncMutex::new(String::new()));
     let native = field.clone();
-    let fixture = TestDesktopFixture::new(Arc::new(move |_, args| {
+    let mut fixture = TestDesktopFixture::new(Arc::new(move |_, args| {
         let value = args["text"].as_str().unwrap();
         if value == B {
             if partial {
@@ -57,12 +57,14 @@ async fn failed_chunk(partial: bool) {
         .desktop_input(&text(&fixture, A))
         .await
         .unwrap();
-    assert!(
-        fixture
-            .runtime
-            .desktop_input(&text(&fixture, B))
-            .await
-            .is_err()
+    let frame = fixture.binary_input_frame(1, 1, "type_text", json!({"text": B}), &fixture.secret);
+    fixture.runtime.binary(&frame).await;
+    assert_eq!(
+        fixture.recv_activity_json().await,
+        json!({
+            "tool": "", "event": "input_error", "input_tool": "type_text",
+            "reason": "input_delivery_uncertain", "code": 12407, "input_paused": true,
+        }),
     );
     let expected = if partial {
         format!("{A}{}", &B[..7])
@@ -151,7 +153,7 @@ async fn canceled_chunk(disconnect: bool) {
     .await;
     let renewed_epoch = *fixture.runtime.control_for(display).borrow();
     resume.send(()).unwrap();
-    assert!(task.await.unwrap().is_err());
+    assert_delivery_refused(task.await.unwrap());
     let transition = transition.expect("control transition must not wait for native I/O");
     assert_ne!(
         renewed_epoch, prior,
@@ -211,12 +213,14 @@ async fn proven_pre_dispatch_refusal_protects_only_the_confirmed_field() {
         .desktop_input(&text(&fixture, A))
         .await
         .unwrap();
-    assert!(
-        fixture
-            .runtime
-            .desktop_input(&text(&fixture, B))
-            .await
-            .is_err()
+    let error = fixture
+        .runtime
+        .desktop_input(&text(&fixture, B))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DesktopInputFailure>(),
+        Some(&DesktopInputFailure::InputRefused),
     );
     assert!(*field.lock().unwrap() == A, "verify the native test field");
     fixture

@@ -792,8 +792,12 @@ logging to a website and then hand back the control to nyxbot".
     exclusion holds. A refusal proven to occur before native dispatch retains
     the last confirmed value. An ambiguous delivery holds the field and its
     reservation and refuses further input and controller changes for that
-    desktop. The web
-    viewer splits pastes up to the remaining field budget into ordered
+    desktop. Its first refusal reports `input_delivery_uncertain` with
+    `input_paused` and leaves text arrival unconfirmed. The web viewer retains
+    the pause across panel remounts and reconnects for the same account, node,
+    display, and context. It blocks local input and hand-back. A replacement
+    desktop requires a fresh disposable environment.
+    The web viewer splits pastes up to the remaining field budget into ordered
     code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
     surrogate pair) and refuses pastes over the limit before sending any frame,
     showing the paste size, limit, and guidance to paste in parts. The node

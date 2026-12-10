@@ -3,6 +3,7 @@ export type DesktopInputErrorReason =
   | "input_limit_exceeded"
   | "text_limit_exceeded"
   | "redactor_full"
+  | "input_delivery_uncertain"
   | "input_queue_full"
   | "paste_not_accepted"
   | "input_refused";
@@ -12,6 +13,7 @@ const INPUT_ERROR_REASONS = new Set<DesktopInputErrorReason>([
   "input_limit_exceeded",
   "text_limit_exceeded",
   "redactor_full",
+  "input_delivery_uncertain",
   "input_queue_full",
   "paste_not_accepted",
   "input_refused",
@@ -58,7 +60,8 @@ export function parseDesktopInputError(
     reason,
     limitBytes,
     code,
-    ...(reason === "redactor_full" && value.input_paused === true ? { inputPaused: true } : {}),
+    ...((reason === "redactor_full" || reason === "input_delivery_uncertain") &&
+      value.input_paused === true ? { inputPaused: true } : {}),
     ...(reason === "redactor_full" && value.input_paused === true &&
       value.input_tool === "type_text" && value.text_not_inserted === true
       ? { textNotInserted: true } : {}),

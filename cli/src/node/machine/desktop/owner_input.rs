@@ -210,7 +210,8 @@ impl Runtime {
             .filter(|active| active.id == session_id && active.control_revision == control_rev);
         let current_epoch = *self.control_for(display).borrow() == revision;
         // Resolve an operation against the field that admitted it, even if its
-        // controller was canceled while the adapter was running.
+        // controller epoch was canceled while the adapter was running. Publish
+        // an uncertain edit for that retained field before checking the epoch.
         if let Some(edit) = edit {
             let outcome = match &result {
                 Ok(()) if current_epoch => DeliveryOutcome::Applied,

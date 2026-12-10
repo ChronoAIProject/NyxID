@@ -132,7 +132,9 @@ export function MachineDesktopPrivacyNotice({ pause, collapsed, canResume, holds
 }) {
   return (
     <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-destructive">
-      {collapsed ? (
+      {pause.kind === "uncertain" ? (
+        <p>{translateUi("Text may already have arrived. Desktop input and hand-back are blocked. Reopening or retrying leaves this protection active. The current desktop cannot safely resume. Use a fresh disposable environment for a replacement.")}</p>
+      ) : collapsed ? (
         <p>{translateUi("Desktop input paused. Open the panel to review.")}</p>
       ) : (
         <>

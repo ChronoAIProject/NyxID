@@ -101,7 +101,7 @@ impl OwnerField {
         match (outcome, edit) {
             (DeliveryOutcome::Uncertain, _) => {
                 self.delivery = NativeDelivery::Uncertain;
-                return Ok(());
+                return Err(DesktopInputFailure::DeliveryUncertain);
             }
             (DeliveryOutcome::Applied, FieldEdit::Backspace) => {
                 self.text.pop();

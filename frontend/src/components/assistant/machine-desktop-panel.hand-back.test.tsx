@@ -82,8 +82,8 @@ async function connect(socket: Socket, controller = "agent") {
   await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
 }
 
-async function setup() {
-  render(<MachineDesktopPanel nodeId="node" initialContextId="context" />);
+async function setup(nodeId = "node") {
+  render(<MachineDesktopPanel nodeId={nodeId} initialContextId="context" />);
   const socket = Socket.instances[0]!;
   await connect(socket);
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
@@ -255,14 +255,15 @@ it("drops the address and Enter following a shortcut pressed before takeover con
   ]);
 });
 
-function reportPrivacyRefusal(socket: Socket, modern: boolean) {
+function reportPrivacyRefusal(socket: Socket, modern: boolean, reason = "redactor_full") {
   const payload = new TextEncoder().encode(JSON.stringify({
     tool: "",
     event: "input_error",
     input_tool: modern ? "type_text" : "press_key",
-    reason: "redactor_full",
+    reason,
     code: 12407,
-    ...(modern ? { input_paused: true, text_not_inserted: true } : {}),
+    ...(modern ? { input_paused: true } : {}),
+    ...(modern && reason === "redactor_full" ? { text_not_inserted: true } : {}),
   }));
   const frame = new Uint8Array(30 + payload.length);
   frame.set([78, 89, 88, 77, 11, 0]);
@@ -271,6 +272,42 @@ function reportPrivacyRefusal(socket: Socket, modern: boolean) {
   frame.set(payload, 30);
   act(() => socket.onmessage?.({ data: frame.buffer }));
 }
+
+it("uncertain delivery blocks input and hand-back across reconnect and remount without replay", async () => {
+  const nodeId = "uncertain-delivery-node";
+  const socket = await setup(nodeId);
+  const canvas = screen.getByLabelText(/Machine screen/);
+  fireEvent.paste(canvas, { clipboardData: { getData: () => "synthetic text" } });
+  expect(inputs(socket)).toHaveLength(1);
+
+  reportPrivacyRefusal(socket, true, "input_delivery_uncertain");
+  expect(screen.getByRole("alert")).toHaveTextContent("Text may already have arrived.");
+  expect(screen.getByRole("alert")).toHaveTextContent("fresh disposable environment");
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  fireEvent.paste(canvas, { clipboardData: { getData: () => "second synthetic text" } });
+  await handBack();
+  expect(inputs(socket)).toHaveLength(1);
+  expect(commands(socket)).toEqual([]);
+
+  act(() => socket.onclose?.({ code: 1006 }));
+  expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
+  act(() => vi.advanceTimersByTime(1500));
+  const next = Socket.instances[1]!;
+  await connect(next, "owner");
+  expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
+  expect(inputs(next)).toEqual([]);
+  cleanup();
+
+  render(<MachineDesktopPanel nodeId={nodeId} initialContextId="context" />);
+  const remounted = Socket.instances[2]!;
+  await connect(remounted);
+  expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
+  expect(inputs(remounted)).toEqual([]);
+});
 
 it("privacy refusal blocks text and keys until an explicit navigation grant", async () => {
   const socket = await setup();

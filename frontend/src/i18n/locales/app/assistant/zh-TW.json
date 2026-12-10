@@ -1012,6 +1012,7 @@
   "Technical reference": "技術參考",
   "Tell us who it's for and what it should help with. We'll tailor your first suggestions and NyxBot will remember. You can skip this.": "告訴我們它為誰服務、需要幫忙做什麼。我們會據此調整你的初始建議，NyxBot 也會記住。你可以略過此步驟。",
   "Telnyx Ed25519 public key": "Telnyx Ed25519 公開金鑰",
+  "Text may already have arrived. Desktop input and hand-back are blocked. Reopening or retrying leaves this protection active. The current desktop cannot safely resume. Use a fresh disposable environment for a replacement.": "文字可能已輸入到遠端桌面。桌面輸入與交還控制權已遭封鎖。重新開啟面板或重試也不會解除此保護。目前的桌面無法安全恢復。請在新的暫時隔離環境中建立替代桌面。",
   "Thanks for the feedback.": "感謝你的回饋。",
   "The agent cannot use this machine while you control it. Screen frames and input are not recorded.": "當你控制此機器時，代理程式無法使用它。不會記錄螢幕畫面和輸入。",
   "The agent couldn't view this image.": "代理程式無法檢視此圖片。",

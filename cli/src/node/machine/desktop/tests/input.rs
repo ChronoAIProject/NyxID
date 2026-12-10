@@ -210,6 +210,7 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     assert_eq!(err4["input_tool"], "type_text");
     assert_eq!(err4["reason"], "paste_not_accepted");
     assert_eq!(err4["code"], 12407);
+    assert!(err4.get("input_paused").is_none());
 
     // 5. An uncertain native driver failure still emits a metadata-only error.
     fail_mode.store(1, std::sync::atomic::Ordering::Release);
@@ -225,7 +226,9 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     assert_eq!(err5["tool"], "");
     assert_eq!(err5["event"], "input_error");
     assert_eq!(err5["input_tool"], "type_text");
-    assert_eq!(err5["reason"], "input_refused");
+    assert_eq!(err5["reason"], "input_delivery_uncertain");
+    assert_eq!(err5["input_paused"], true);
+    assert!(err5.get("text_not_inserted").is_none());
     assert!(!err5.to_string().contains("secret-value-do-not-leak"));
     assert_eq!(err5["code"], 12407);
     assert!(!err5.to_string().contains("交接-secret-paste"));

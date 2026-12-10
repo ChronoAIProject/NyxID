@@ -208,7 +208,7 @@ export function MachineDesktopPanel({
   const [inputNotice, setInputNotice] = useState<InputNotice>();
   const accountId = useAuthStore((state) => state.user?.id);
   const {
-    pause: privacyPause, blocked: privacyBlocked, record: recordPrivacyRefusal,
+    pause: privacyPause, blocked: privacyBlocked, canHandBack, record: recordPrivacyRefusal,
     request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
   } = useMachineDesktopPrivacyPause(JSON.stringify([accountId, nodeId, display, contextId]));
   const [stalled, setStalled] = useState(false);
@@ -260,13 +260,14 @@ export function MachineDesktopPanel({
       setControlState("requesting");
     }
     if (type === "hand_back") {
+      if (!canHandBack()) return;
       updateControls(false);
       returningControl.current = true;
       setHandBack("pending");
       setController("returning");
     }
     send.current(JSON.stringify({ type, note }));
-  }, [drawn, updateControls, requestPrivacyResume]);
+  }, [drawn, updateControls, canHandBack, requestPrivacyResume]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
@@ -405,7 +406,7 @@ export function MachineDesktopPanel({
           if (!session.current) return;
           const refusal = desktopInputError(event.data, session.current);
           if (refusal) {
-            if (granted.current && !recordPrivacyRefusal(refusal)) {
+            if (!recordPrivacyRefusal(refusal, granted.current) && granted.current) {
               setInputNotice({
                 kind: "node_refused",
                 inputTool: refusal.inputTool,
@@ -1077,6 +1078,7 @@ export function MachineDesktopPanel({
         controls={controls}
         controller={controller}
         handBack={handBack}
+        controlBlocked={privacyPause?.kind === "uncertain"}
         control={control}
       />
       {controls ? (
@@ -1091,6 +1093,7 @@ function DesktopControls({
   controls,
   controller,
   handBack,
+  controlBlocked,
   control,
 }: {
   readonly connected: boolean;
@@ -1098,6 +1101,7 @@ function DesktopControls({
   readonly controls: boolean;
   readonly controller: string;
   readonly handBack: "idle" | "pending" | "failed";
+  readonly controlBlocked: boolean;
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
@@ -1113,7 +1117,7 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!drawn || controller === "taking" || handBack !== "idle"}
+          disabled={controlBlocked || !drawn || controller === "taking" || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : null}
@@ -1129,9 +1133,10 @@ function DesktopControls({
             aria-label={translateUi("Hand-back note")}
             placeholder={translateUi("Optional note, e.g. logged in")}
             maxLength={2000}
+            disabled={controlBlocked}
             {...form.register("note")}
           />
-          <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
+          <Button type="submit" size="sm" className="shrink-0" variant="primary" disabled={controlBlocked}>{translateUi("Hand back")}</Button>
         </form>
       ) : null}
       <Button
