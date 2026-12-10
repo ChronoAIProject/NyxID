@@ -368,7 +368,7 @@ impl TextRedactor for CombinedRedactor<'_> {
 }
 
 mod registry;
-pub use registry::Redactor;
+pub use registry::{RedactionReservation, Redactor};
 
 fn redact_window_sets(
     sets: &[&[Zeroizing<String>]],

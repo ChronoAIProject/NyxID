@@ -164,4 +164,5 @@ impl TestDesktopFixture {
 }
 
 mod input;
+mod privacy_capacity;
 mod routing;

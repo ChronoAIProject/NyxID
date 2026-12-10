@@ -37,9 +37,9 @@ import {
   type DesktopActivity,
   type DesktopPointerStart,
 } from "@/lib/machine-desktop";
-import { MachineDesktopInputNotice, type InputNotice } from "./machine-desktop-input-notice";
-
-
+import { useAuthStore } from "@/stores/auth-store";
+import { useMachineDesktopPrivacyPause } from "./use-machine-desktop-privacy-pause";
+import { MachineDesktopInputNotice, MachineDesktopPrivacyNotice, type InputNotice } from "./machine-desktop-input-notice";
 
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
 export type DesktopStatus = "live" | "attention" | "offline";
@@ -206,6 +206,11 @@ export function MachineDesktopPanel({
   const [controlError, setControlError] = useState<string>();
   const error = connectionError ?? controlError;
   const [inputNotice, setInputNotice] = useState<InputNotice>();
+  const accountId = useAuthStore((state) => state.user?.id);
+  const {
+    pause: privacyPause, blocked: privacyBlocked, record: recordPrivacyRefusal,
+    request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
+  } = useMachineDesktopPrivacyPause(JSON.stringify([accountId, nodeId, display, contextId]));
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
     if (connected) return;
@@ -247,10 +252,10 @@ export function MachineDesktopPanel({
     onStatus?.(status);
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
-  const control = useCallback((type: string, note?: string) => {
+  const control = useCallback((type: string, note?: string, resume = false) => {
     if (!session.current || socket.current?.readyState !== WebSocket.OPEN) return;
     if (type === "take_control") {
-      if (!drawn || controlIntent.current || returningControl.current) return;
+      if (!drawn || controlIntent.current || returningControl.current || !requestPrivacyResume(resume)) return;
       controlIntent.current = true;
       setControlState("requesting");
     }
@@ -261,7 +266,7 @@ export function MachineDesktopPanel({
       setController("returning");
     }
     send.current(JSON.stringify({ type, note }));
-  }, [drawn, updateControls]);
+  }, [drawn, updateControls, requestPrivacyResume]);
   useEffect(() => {
     const target = canvas.current;
     setConnected(false);
@@ -400,7 +405,7 @@ export function MachineDesktopPanel({
           if (!session.current) return;
           const refusal = desktopInputError(event.data, session.current);
           if (refusal) {
-            if (granted.current) {
+            if (granted.current && !recordPrivacyRefusal(refusal)) {
               setInputNotice({
                 kind: "node_refused",
                 inputTool: refusal.inputTool,
@@ -518,7 +523,10 @@ export function MachineDesktopPanel({
               if (allowed || (message.controller === "agent" && !message.controls)) {
                 setControlError(undefined);
               }
-              if (allowed) updateControls(true);
+              if (allowed) {
+                confirmPrivacyResume();
+                updateControls(true);
+              }
               else if (granted.current || (returningControl.current && !message.controls)) {
                 updateControls(false);
               }
@@ -573,6 +581,7 @@ export function MachineDesktopPanel({
         window.clearTimeout(liveTimer);
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
+        cancelPrivacyResume();
         updateControls(false);
         session.current = "";
         send.current = () => false;
@@ -613,9 +622,11 @@ export function MachineDesktopPanel({
       cleanupSocket?.();
       cancelPendingMove();
     };
-  }, [nodeId, conversationId, attempt, display, contextId, cancelPendingMove, updateControls]);
+  }, [accountId, nodeId, conversationId, attempt, display, contextId, cancelPendingMove,
+    updateControls, recordPrivacyRefusal, confirmPrivacyResume, cancelPrivacyResume]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
+      if (privacyBlocked()) return false;
       const ws = socket.current;
       if (
         !granted.current ||
@@ -649,11 +660,11 @@ export function MachineDesktopPanel({
       }
       return true;
     },
-    [],
+    [privacyBlocked],
   );
   const sendText = useCallback(
     (text: string) => {
-      if (!granted.current) return;
+      if (!granted.current || privacyBlocked()) return;
       const plan = planDesktopPaste(text, fieldTracker.current.bytes);
       if (plan.kind === "empty") return;
       if (plan.kind === "too_large") {
@@ -700,7 +711,7 @@ export function MachineDesktopPanel({
       }
       setInputNotice(undefined);
     },
-    [],
+    [privacyBlocked],
   );
   const flushCursorMove = useCallback(function flushCursorMove() {
     moveTimer.current = null;
@@ -896,7 +907,7 @@ export function MachineDesktopPanel({
           ref={canvas}
           width={1280}
           height={800}
-          tabIndex={controls ? 0 : -1}
+          tabIndex={controls && !privacyPause ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
@@ -1040,7 +1051,17 @@ export function MachineDesktopPanel({
           </p>
         ) : null}
       </div>
-      {!collapsed && inputNotice && connected && !error ? (
+      {privacyPause ? (
+        <MachineDesktopPrivacyNotice
+          pause={privacyPause}
+          collapsed={collapsed}
+          holdsControl={controls}
+          canResume={connected && drawn && handBack !== "pending" && controlState !== "requesting"
+            && (controls || controller === "agent" || controller === "requested")}
+          resume={() => controls ? control("hand_back") : control("take_control", undefined, true)}
+        />
+      ) : null}
+      {!collapsed && !privacyPause && inputNotice && connected && !error ? (
         <MachineDesktopInputNotice notice={inputNotice} dismiss={() => setInputNotice(undefined)} />
       ) : null}
       {!collapsed && action && !controls && controller === "agent" ? (

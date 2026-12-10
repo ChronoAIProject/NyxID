@@ -17,10 +17,15 @@ use uuid::Uuid;
 
 mod control;
 mod input_queue;
+mod owner_field;
 mod owner_input;
 
+use owner_field::OwnerField;
+
 use input_queue::QueuedInput;
-pub(super) use owner_input::{DesktopInputFailure, OWNER_TYPE_TEXT_CHUNK_MAX_BYTES};
+pub(super) use owner_input::DesktopInputFailure;
+#[cfg(any(target_os = "linux", test))]
+pub(super) use owner_input::OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
 #[cfg(test)]
 use owner_input::{OWNER_FIELD_TEXT_MAX_BYTES, OWNER_INPUT_ARGS_MAX_BYTES};
 
@@ -33,7 +38,7 @@ pub struct Session {
     pub controller: Option<String>,
     pub control_revision: u64,
     pub last_input_sequence: u64,
-    pub owner_text: zeroize::Zeroizing<String>,
+    pub owner_field: OwnerField,
     pub frame_revision: u64,
     coordinates: Option<Coordinates>,
     pub budget: FrameBudget,
@@ -51,7 +56,7 @@ pub(super) fn custody_test_session() -> Session {
         controller: None,
         control_revision: 0,
         last_input_sequence: 0,
-        owner_text: zeroize::Zeroizing::new(String::new()),
+        owner_field: OwnerField::default(),
         frame_revision: 0,
         coordinates: None,
         budget: FrameBudget::default(),
@@ -123,10 +128,11 @@ impl Runtime {
         }
         let desktop = self.desktop_for(display);
         let mut session = desktop.session.lock().await;
-        if session
-            .as_ref()
-            .is_some_and(|s| s.controller.is_none() && s.refreshed.elapsed() > IDLE_TIMEOUT)
-        {
+        if session.as_ref().is_some_and(|s| {
+            s.controller.is_none()
+                && s.owner_field.can_expire()
+                && s.refreshed.elapsed() > IDLE_TIMEOUT
+        }) {
             *session = None;
         }
         if let Some(active) = session.as_mut() {
@@ -145,7 +151,7 @@ impl Runtime {
                 controller: None,
                 control_revision: 0,
                 last_input_sequence: 0,
-                owner_text: zeroize::Zeroizing::new(String::new()),
+                owner_field: OwnerField::default(),
                 frame_revision: 0,
                 coordinates: None,
                 budget: FrameBudget::default(),
@@ -187,6 +193,7 @@ impl Runtime {
             if let Some(active) = session.as_ref()
                 && active.refreshed.elapsed() > IDLE_TIMEOUT
                 && active.controller.is_none()
+                && active.owner_field.can_expire()
             {
                 *session = None;
             }

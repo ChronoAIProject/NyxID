@@ -22,6 +22,8 @@ export interface DesktopInputError {
   readonly reason: DesktopInputErrorReason;
   readonly limitBytes?: number;
   readonly code?: number;
+  readonly inputPaused?: true;
+  readonly textNotInserted?: true;
 }
 
 export function parseDesktopInputError(
@@ -56,5 +58,9 @@ export function parseDesktopInputError(
     reason,
     limitBytes,
     code,
+    ...(reason === "redactor_full" && value.input_paused === true ? { inputPaused: true } : {}),
+    ...(reason === "redactor_full" && value.input_paused === true &&
+      value.input_tool === "type_text" && value.text_not_inserted === true
+      ? { textNotInserted: true } : {}),
   };
 }

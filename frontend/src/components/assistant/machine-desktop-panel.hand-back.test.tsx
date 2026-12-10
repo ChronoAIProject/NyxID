@@ -254,3 +254,64 @@ it("drops the address and Enter following a shortcut pressed before takeover con
     { tool: "press_key", arguments: { key: "ENTER" } },
   ]);
 });
+
+function reportPrivacyRefusal(socket: Socket, modern: boolean) {
+  const payload = new TextEncoder().encode(JSON.stringify({
+    tool: "",
+    event: "input_error",
+    input_tool: modern ? "type_text" : "press_key",
+    reason: "redactor_full",
+    code: 12407,
+    ...(modern ? { input_paused: true, text_not_inserted: true } : {}),
+  }));
+  const frame = new Uint8Array(30 + payload.length);
+  frame.set([78, 89, 88, 77, 11, 0]);
+  const hex = desktopSession.replaceAll("-", "");
+  for (let n = 0; n < 16; n++) frame[n + 6] = Number.parseInt(hex.slice(2 * n, 2 * n + 2), 16);
+  frame.set(payload, 30);
+  act(() => socket.onmessage?.({ data: frame.buffer }));
+}
+
+it("privacy refusal blocks text and keys until an explicit navigation grant", async () => {
+  const socket = await setup();
+  reportPrivacyRefusal(socket, true);
+  expect(screen.getByRole("alert")).toHaveTextContent("this text was not entered");
+  expect(screen.getByRole("alert")).toHaveTextContent("Reopening this panel does not free the privacy limit.");
+  const canvas = screen.getByLabelText(/Machine screen/);
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  fireEvent.paste(canvas, { clipboardData: { getData: () => "more text" } });
+  expect(inputs(socket)).toHaveLength(0);
+  expect(screen.getByRole("alert")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Hand back to resume navigation" }));
+  expect(commands(socket)).toEqual([{ type: "hand_back" }]);
+  socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.getByRole("alert")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Resume navigation" }));
+  expect(commands(socket).at(-1)).toEqual({ type: "take_control" });
+  fireEvent.keyDown(canvas, { key: "Tab" });
+  expect(inputs(socket)).toHaveLength(0);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(inputs(socket)).toHaveLength(0);
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(inputs(socket)).toHaveLength(1);
+});
+
+it("legacy privacy refusal remains visible across reconnect with honest copy", async () => {
+  render(<MachineDesktopPanel nodeId="legacy-privacy-node" initialContextId="context" />);
+  const socket = Socket.instances[0]!;
+  await connect(socket);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  socket.message({ type: "state", controller: "owner", controls: true });
+  reportPrivacyRefusal(socket, false);
+  expect(screen.getByRole("alert")).toHaveTextContent("some text or earlier actions may already have arrived");
+  expect(screen.getByRole("alert")).toHaveTextContent("Update the machine");
+  expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
+  act(() => socket.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1500));
+  const next = Socket.instances[1]!;
+  await connect(next);
+  expect(screen.getByRole("alert")).toHaveTextContent("some text or earlier actions may already have arrived");
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  expect(commands(next)).toEqual([]);
+});

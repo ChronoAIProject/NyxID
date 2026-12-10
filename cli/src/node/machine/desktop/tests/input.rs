@@ -105,7 +105,7 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
     }))
     .await;
 
-    // 1. Single chunk over 8,192 bytes is refused without mutating owner_text.
+    // 1. Single chunk over 8,192 bytes is refused without mutating owner field.
     let oversize_chunk = format!(
         "SECRET-CHUNK-{}",
         "x".repeat(OWNER_TYPE_TEXT_CHUNK_MAX_BYTES)
@@ -134,9 +134,9 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
             .await
             .as_ref()
             .unwrap()
-            .owner_text
+            .owner_field
             .is_empty(),
-        "oversized chunk must not pollute owner_text"
+        "oversized chunk must not pollute owner field"
     );
 
     // 2. Serialized arguments over 16,384 bytes (newline-heavy JSON escaping).
@@ -186,7 +186,7 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
                 .await
                 .as_ref()
                 .unwrap()
-                .owner_text
+                .owner_field
                 .is_empty()
             {
                 break;
@@ -195,7 +195,7 @@ async fn owner_binary_input_refusals_emit_metadata_only_errors_without_leaking_t
         }
     })
     .await
-    .expect("enter flushed owner_text");
+    .expect("enter flushed owner field");
 
     fail_mode.store(1, std::sync::atomic::Ordering::Release);
     let f7 =

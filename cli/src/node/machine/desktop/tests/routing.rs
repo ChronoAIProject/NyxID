@@ -145,7 +145,7 @@ async fn separated_context_binary_input_routes_to_context_desktop_and_never_pare
             .await
             .as_ref()
             .unwrap()
-            .owner_text
+            .owner_field
             .is_empty()
     );
     assert_eq!(
@@ -291,7 +291,7 @@ async fn separated_context_binary_input_never_falls_back_to_parent_on_non_linux(
             .await
             .as_ref()
             .unwrap()
-            .owner_text
+            .owner_field
             .is_empty()
     );
     assert!(fixture.outbound.try_recv().is_err());

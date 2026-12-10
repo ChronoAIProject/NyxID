@@ -2,7 +2,7 @@ use super::*;
 
 /// Maximum UTF-8 bytes accepted for a serialized owner-input `arguments` JSON object.
 pub(in crate::node::machine) const OWNER_INPUT_ARGS_MAX_BYTES: usize = 16_384;
-/// Maximum cumulative UTF-8 bytes accumulated in `owner_text` for one field
+/// Maximum cumulative UTF-8 bytes admitted for one owner field
 /// (matching `Redactor::register`'s `MAX_SECRET_BYTES`).
 pub(in crate::node::machine) const OWNER_FIELD_TEXT_MAX_BYTES: usize =
     nyxid_machine::text::MAX_SECRET_BYTES;
@@ -25,7 +25,9 @@ pub(in crate::node::machine) enum DesktopInputFailure {
     #[error("owner input field limit exceeded")]
     FieldLimitExceeded,
     #[error("owner input redactor limit reached")]
-    RedactorFull,
+    RedactionCapacity,
+    #[error("desktop input paused at the redaction limit")]
+    RedactionPaused,
     #[error("owner input queue full")]
     QueueFull,
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -45,7 +47,7 @@ impl DesktopInputFailure {
             Self::InputLimitExceeded => "input_limit_exceeded",
             Self::TextLimitExceeded => "text_limit_exceeded",
             Self::FieldLimitExceeded => "field_limit_exceeded",
-            Self::RedactorFull => "redactor_full",
+            Self::RedactionCapacity | Self::RedactionPaused => "redactor_full",
             Self::QueueFull => "input_queue_full",
             Self::PasteNotAccepted => "paste_not_accepted",
             Self::InputRefused => "input_refused",
@@ -61,6 +63,19 @@ impl DesktopInputFailure {
         }
     }
 
+    pub(in crate::node::machine) fn annotate(self, error: &mut Value) {
+        error["reason"] = json!(self.reason());
+        if let Some(limit_bytes) = self.limit_bytes() {
+            error["limit_bytes"] = json!(limit_bytes);
+        }
+        if matches!(self, Self::RedactionCapacity | Self::RedactionPaused) {
+            error["input_paused"] = json!(true);
+        }
+        if self == Self::RedactionCapacity {
+            error["text_not_inserted"] = json!(true);
+        }
+    }
+
     pub(in crate::node::machine) fn public_message(self) -> &'static str {
         match self {
             Self::ControllerRequired => "owner controller required",
@@ -70,7 +85,7 @@ impl DesktopInputFailure {
             Self::InputLimitExceeded => "desktop input limit exceeded",
             Self::TextLimitExceeded => "owner text chunk limit exceeded",
             Self::FieldLimitExceeded => "owner input field limit exceeded",
-            Self::RedactorFull => "owner input redactor limit reached",
+            Self::RedactionCapacity | Self::RedactionPaused => "owner input redactor limit reached",
             Self::QueueFull => "owner input queue full",
             Self::PasteNotAccepted => "remote desktop did not accept pasted text",
             Self::InputRefused => "owner input refused",
@@ -86,7 +101,7 @@ impl Runtime {
         let display = Display::from_parameters(parameters).map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
         // Serialize owner input actions on this display so chunked `type_text`
-        // frames cannot interleave or reorder between `owner_text` updates and
+        // frames cannot interleave or reorder between field updates and
         // OS keystroke delivery. Control/capture paths never take this lock.
         let _serial = desktop.input_serial.lock().await;
         let mut session = desktop.session.lock().await;
@@ -109,6 +124,7 @@ impl Runtime {
             }
             active.last_input_sequence = sequence;
         }
+        active.owner_field.admit()?;
         let tool = string(parameters, "tool")
             .map_err(|_| DesktopInputFailure::InputRefused)?
             .to_owned();
@@ -130,24 +146,23 @@ impl Runtime {
                 .translate(&mut args)
                 .map_err(|_| DesktopInputFailure::InputRefused)?;
         }
-        let mut text = None;
+        let backspace = tool == "press_key" && args["key"] == "BACKSPACE";
         if tool == "type_text" {
             let value = string(&args, "text").map_err(|_| DesktopInputFailure::InputRefused)?;
             if value.len() > OWNER_TYPE_TEXT_CHUNK_MAX_BYTES {
                 return Err(DesktopInputFailure::TextLimitExceeded.into());
             }
-            if active.owner_text.len() + value.len() > OWNER_FIELD_TEXT_MAX_BYTES {
-                return Err(DesktopInputFailure::FieldLimitExceeded.into());
-            }
-            active.owner_text.push_str(value);
-        } else if tool == "press_key" && args["key"] == "BACKSPACE" {
-            active.owner_text.pop();
-        } else if matches!(tool.as_str(), "click" | "drag" | "press_key" | "hotkey") {
-            text = Some(std::mem::take(&mut active.owner_text));
+            active
+                .owner_field
+                .append(&mut *self.redactor.lock().await, value)?;
+        } else if !backspace && matches!(tool.as_str(), "click" | "drag" | "press_key" | "hotkey") {
+            active
+                .owner_field
+                .finish(&mut *self.redactor.lock().await)?;
         }
         active.refreshed = Instant::now();
         #[cfg(target_os = "macos")]
-        let (session_id, control_rev, hotkey_settle) = {
+        let hotkey_settle = {
             let settle = native_desktop::input::post_hotkey_settle_delay(
                 active.last_hotkey_at,
                 &tool,
@@ -156,18 +171,13 @@ impl Runtime {
             if native_desktop::input::clears_post_hotkey_settle(&tool) {
                 active.last_hotkey_at = None;
             }
-            (active.id, active.control_revision, settle)
+            settle
         };
+        let session_id = active.id;
+        let control_rev = active.control_revision;
         let control = self.control_for(display).subscribe();
         let revision = *control.borrow();
         drop(session);
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            self.redactor
-                .lock()
-                .await
-                .register(&text)
-                .map_err(|_| DesktopInputFailure::RedactorFull)?;
-        }
         #[cfg(test)]
         {
             let test_hook = desktop.test_input.lock().expect("test input lock").clone();
@@ -185,6 +195,10 @@ impl Runtime {
                         return Err(DesktopInputFailure::ControllerChanged.into());
                     }
                     return Err(DesktopInputFailure::InputRefused.into());
+                }
+                if backspace {
+                    self.record_owner_backspace(display, session_id, control_rev, revision)
+                        .await;
                 }
                 return Ok(json!({"accepted":true}));
             }
@@ -272,6 +286,27 @@ impl Runtime {
                 active.last_hotkey_at = Some(Instant::now());
             }
         }
+        if backspace {
+            self.record_owner_backspace(display, session_id, control_rev, revision)
+                .await;
+        }
         Ok(json!({"accepted":true}))
+    }
+
+    async fn record_owner_backspace(
+        &self,
+        display: Display,
+        session: Uuid,
+        revision: u64,
+        epoch: u64,
+    ) {
+        // A refused or canceled deletion cannot unprotect the attempted value.
+        if let Some(active) = self.desktop_for(display).session.lock().await.as_mut()
+            && active.id == session
+            && active.control_revision == revision
+            && *self.control_for(display).borrow() == epoch
+        {
+            active.owner_field.backspace();
+        }
     }
 }

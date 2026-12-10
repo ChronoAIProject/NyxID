@@ -6,7 +6,7 @@ impl Runtime {
         &self,
         parameters: &Value,
     ) -> Result<Value> {
-        let display = nyxid_machine::desktop::Display::from_parameters(&parameters)
+        let display = nyxid_machine::desktop::Display::from_parameters(parameters)
             .map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
         let control = self.control_for(display);
@@ -45,18 +45,23 @@ impl Runtime {
             bail!("desktop controller changed");
         }
         let viewer = if owner {
-            Some(string(&parameters, "viewer_id")?.to_owned())
+            Some(string(parameters, "viewer_id")?.to_owned())
         } else {
             None
         };
         // Flip admission and cancellation before any work that can wait.
         control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
+        session
+            .owner_field
+            .finish(&mut *self.redactor.lock().await)?;
+        if owner {
+            session.owner_field.clear_pause();
+        }
         session.controller = viewer;
         session.control_revision = revision;
         session.last_input_sequence = 0;
         session.budget.reset();
         session.frame_revision += 1;
-        let text = std::mem::take(&mut session.owner_text);
         drop(session_guard);
         if owner {
             if (cfg!(target_os = "macos") || display == nyxid_machine::desktop::Display::Secure)
@@ -65,13 +70,6 @@ impl Runtime {
                 driver.stop().await;
             }
             self.jobs.preempt_identity(self.identity.uid).await;
-        }
-        if !text.is_empty() {
-            self.redactor
-                .lock()
-                .await
-                .register(&text)
-                .map_err(anyhow::Error::msg)?;
         }
         if !owner {
             if (cfg!(target_os = "macos") || display == nyxid_machine::desktop::Display::Secure)
@@ -94,31 +92,60 @@ impl Runtime {
         &self,
         parameters: &Value,
     ) -> Result<Value> {
-        let display = nyxid_machine::desktop::Display::from_parameters(&parameters)
+        let display = nyxid_machine::desktop::Display::from_parameters(parameters)
             .map_err(anyhow::Error::msg)?;
         let desktop = self.desktop_for(display);
+        let mut session = desktop.session.lock().await;
         if *self.control_for(display).borrow() & 1 != 0 {
             return Err(MachineError::OwnerInControl.into());
         }
-        *desktop.session.lock().await = None;
+        if let Some(active) = session.as_mut()
+            && let Err(error) = active.owner_field.finish(&mut *self.redactor.lock().await)
+        {
+            self.control_for(display).send_modify(|epoch| *epoch |= 1);
+            return Err(error.into());
+        }
+        *session = None;
         Ok(json!({"closed":true}))
     }
 
-    pub(in crate::node::machine) async fn release_owner_control(&self) {
+    pub(in crate::node::machine) async fn release_owner_control(&self) -> Result<()> {
+        self.finish_owner_fields(true).await
+    }
+
+    pub(in crate::node::machine) async fn suspend_owner_fields(&self) {
+        if self.finish_owner_fields(false).await.is_err() {
+            tracing::error!("desktop disconnect retained owner exclusion after redaction failure");
+        }
+    }
+
+    async fn finish_owner_fields(&self, release: bool) -> Result<()> {
+        let mut result = Ok(());
         for (desktop, control) in [
             (&self.desktop, &self.owner_control),
             (&self.dev_desktop, &self.dev_owner_control),
         ] {
-            let text = {
-                let mut session = desktop.session.lock().await;
-                session
-                    .take()
-                    .map(|mut active| std::mem::take(&mut active.owner_text))
+            let mut session = desktop.session.lock().await;
+            let Some(active) = session.as_mut() else {
+                if release {
+                    control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
+                }
+                continue;
             };
-            // Advance to an even epoch so owner_in_control() becomes false and
-            // any active owner input or drag observing this watch cancels.
-            control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
-            drop(text);
+            if active.controller.is_some() || !active.owner_field.can_expire() || release {
+                // Cancel in-flight input while exclusion still holds.
+                control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
+                active.owner_field.suspend();
+                if let Err(error) = active.owner_field.finish(&mut *self.redactor.lock().await) {
+                    result = Err(error.into());
+                    continue;
+                }
+                if release {
+                    *session = None;
+                    control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
+                }
+            }
         }
+        result
     }
 }

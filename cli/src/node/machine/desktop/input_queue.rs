@@ -12,6 +12,16 @@ pub struct QueuedInput {
     secret: zeroize::Zeroizing<Vec<u8>>,
 }
 
+struct InputRefusal<'a> {
+    tool: &'a str,
+    reason: &'a str,
+    revision: Option<u64>,
+    code: Option<u64>,
+    limit_bytes: Option<u64>,
+    input_paused: bool,
+    text_not_inserted: bool,
+}
+
 impl Runtime {
     async fn desktop_target_runtime(
         self: &Arc<Self>,
@@ -31,19 +41,15 @@ impl Runtime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn emit_input_error(
         self: &Arc<Self>,
         display: Display,
         session_id: Uuid,
         context_id: Option<&str>,
-        input_tool: &str,
-        reason: &str,
-        code: Option<u64>,
-        limit_bytes: Option<u64>,
+        refusal: InputRefusal<'_>,
     ) {
         if !matches!(
-            input_tool,
+            refusal.tool,
             "move_cursor" | "click" | "drag" | "scroll" | "type_text" | "press_key" | "hotkey"
         ) {
             return;
@@ -54,24 +60,31 @@ impl Runtime {
         let desktop = target.desktop_for(display);
         let frame = {
             let mut session = desktop.session.lock().await;
-            let Some(active) = session
-                .as_mut()
-                .filter(|s| s.id == session_id && s.controller.is_some())
-            else {
+            let Some(active) = session.as_mut().filter(|s| {
+                s.id == session_id
+                    && s.controller.is_some()
+                    && Some(s.control_revision) == refusal.revision
+            }) else {
                 return;
             };
             // Metadata only: never echo typed text, paths, or untrusted input.
             let mut payload = json!({
                 "tool": "",
                 "event": "input_error",
-                "input_tool": input_tool,
-                "reason": reason,
+                "input_tool": refusal.tool,
+                "reason": refusal.reason,
             });
-            if let Some(code) = code {
+            if let Some(code) = refusal.code {
                 payload["code"] = json!(code);
             }
-            if let Some(limit_bytes) = limit_bytes {
+            if let Some(limit_bytes) = refusal.limit_bytes {
                 payload["limit_bytes"] = json!(limit_bytes);
+            }
+            if refusal.input_paused {
+                payload["input_paused"] = json!(true);
+            }
+            if refusal.text_not_inserted {
+                payload["text_not_inserted"] = json!(true);
             }
             let Ok(bytes) = serde_json::to_vec(&payload) else {
                 return;
@@ -113,6 +126,7 @@ impl Runtime {
             .get("context_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let revision = item.request.parameters["revision"].as_u64();
         let result = self
             .handle_desktop_input_frame(item.request, &item.secret, item.sequence)
             .await;
@@ -132,10 +146,15 @@ impl Runtime {
                 item.display,
                 item.session_id,
                 context_id.as_deref(),
-                &tool,
-                reason,
-                code,
-                error["limit_bytes"].as_u64(),
+                InputRefusal {
+                    tool: &tool,
+                    reason,
+                    revision,
+                    code,
+                    limit_bytes: error["limit_bytes"].as_u64(),
+                    input_paused: error["input_paused"] == true,
+                    text_not_inserted: error["text_not_inserted"] == true,
+                },
             )
             .await;
         }
@@ -227,10 +246,15 @@ impl Runtime {
                     queued.display,
                     queued.session_id,
                     context_id.as_deref(),
-                    tool,
-                    DesktopInputFailure::QueueFull.reason(),
-                    Some(12407),
-                    None,
+                    InputRefusal {
+                        tool,
+                        reason: DesktopInputFailure::QueueFull.reason(),
+                        revision: queued.request.parameters["revision"].as_u64(),
+                        code: Some(12407),
+                        limit_bytes: None,
+                        input_paused: false,
+                        text_not_inserted: false,
+                    },
                 )
                 .await;
             }

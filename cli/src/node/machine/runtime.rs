@@ -1009,8 +1009,10 @@ impl Runtime {
         Ok(())
     }
     pub async fn disconnect(&self) {
+        self.suspend_owner_fields().await;
         #[cfg(target_os = "linux")]
         for child in self.context_children().await {
+            child.suspend_owner_fields().await;
             *child.desktop.sender.lock().await = None;
             *child.dev_desktop.sender.lock().await = None;
         }
@@ -2050,10 +2052,7 @@ impl Runtime {
                     result["error"]["setup_command"] = json!(setup_command);
                 }
                 if let MachineError::DesktopInput(failure) = &error {
-                    result["error"]["reason"] = json!(failure.reason());
-                    if let Some(limit_bytes) = failure.limit_bytes() {
-                        result["error"]["limit_bytes"] = json!(limit_bytes);
-                    }
+                    failure.annotate(&mut result["error"]);
                 }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
@@ -3040,7 +3039,9 @@ impl Runtime {
     }
 
     async fn release_local_control_and_drivers(&self) {
-        self.release_owner_control().await;
+        if self.release_owner_control().await.is_err() {
+            tracing::error!("desktop shutdown retained owner exclusion after redaction failure");
+        }
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
@@ -5458,7 +5459,10 @@ mod authority_runtime_tests {
         let session_id = session.id;
         session.controller = Some("owner".into());
         session.control_revision = 1;
-        session.owner_text = zeroize::Zeroizing::new("1".into());
+        session
+            .owner_field
+            .append(&mut *runtime.redactor.lock().await, "1")
+            .unwrap();
         *runtime
             .desktop_for(nyxid_machine::desktop::Display::Secure)
             .session
@@ -5476,7 +5480,10 @@ mod authority_runtime_tests {
             let mut guard = desktop.session.lock().await;
             let active = guard.as_mut().unwrap();
             active.controller = Some("owner".into());
-            active.owner_text = zeroize::Zeroizing::new(owner_secret.into());
+            active
+                .owner_field
+                .append(&mut *runtime.redactor.lock().await, owner_secret)
+                .unwrap();
         }
         runtime
             .execute(

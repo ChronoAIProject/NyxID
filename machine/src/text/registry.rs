@@ -1,13 +1,31 @@
+use std::sync::Arc;
+
 use super::{
     CombinedRedactor, MAX_SECRET_BYTES, MIN_SECRET_BYTES, redact_window_sets, stream_sets,
 };
 use base64::{Engine, engine::general_purpose};
 use zeroize::Zeroizing;
 
+const REGISTRY_CAPACITY: usize = 1024 * 1024;
+
+fn maximum_pattern_bytes(text_bytes: usize) -> usize {
+    // Raw + two hex + four percent encodings, plus four padded Base64 variants.
+    17 * text_bytes + 16 * text_bytes.div_ceil(3)
+}
+
+#[must_use = "finish the field with the registry that reserved it"]
+pub struct RedactionReservation {
+    registry: Arc<()>,
+    bytes: usize,
+    max_text_bytes: usize,
+}
+
 #[derive(Default)]
 pub struct Redactor {
     pub(super) patterns: Vec<Zeroizing<String>>,
     bytes: usize,
+    reserved: usize,
+    reservation_owner: Option<Arc<()>>,
 }
 
 impl Redactor {
@@ -38,6 +56,80 @@ impl Redactor {
     }
 
     fn register_unchecked_min(&mut self, secret: &str) -> Result<(), &'static str> {
+        let additions = self.additions(secret);
+        let size: usize = additions.iter().map(|v| v.len()).sum();
+        if size > REGISTRY_CAPACITY - self.bytes - self.reserved {
+            return Err("scrub registry full");
+        }
+        self.insert(additions, size);
+        Ok(())
+    }
+
+    /// Reserve the worst-case encoding cost of a complete, bounded owner field.
+    /// Only the issuing registry can consume the reservation.
+    pub fn reserve_field(
+        &mut self,
+        max_text_bytes: usize,
+    ) -> Result<RedactionReservation, &'static str> {
+        if !(MIN_SECRET_BYTES..=MAX_SECRET_BYTES).contains(&max_text_bytes) {
+            return Err("invalid field limit");
+        }
+        let bytes = maximum_pattern_bytes(max_text_bytes);
+        if bytes > REGISTRY_CAPACITY - self.bytes - self.reserved {
+            return Err("scrub registry full");
+        }
+        let registry = self
+            .reservation_owner
+            .get_or_insert_with(Arc::default)
+            .clone();
+        self.reserved += bytes;
+        Ok(RedactionReservation {
+            registry,
+            bytes,
+            max_text_bytes,
+        })
+    }
+
+    /// Atomically replace the field's capacity reservation with its unique
+    /// patterns. On refusal the caller retains both the value and reservation.
+    pub fn finish_field(
+        &mut self,
+        reservation: &mut Option<RedactionReservation>,
+        value: &str,
+    ) -> Result<(), &'static str> {
+        let held = reservation.as_ref().ok_or("field reservation missing")?;
+        if !self
+            .reservation_owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, &held.registry))
+            || value.len() > held.max_text_bytes
+            || held.bytes > self.reserved
+        {
+            return Err("field reservation mismatch");
+        }
+        let additions = if value.len() < MIN_SECRET_BYTES {
+            Vec::new()
+        } else {
+            self.additions(value)
+        };
+        let size = additions.iter().map(|pattern| pattern.len()).sum();
+        if size > held.bytes {
+            return Err("field reservation bound exceeded");
+        }
+        self.reserved -= held.bytes;
+        self.insert(additions, size);
+        *reservation = None;
+        Ok(())
+    }
+
+    fn insert(&mut self, additions: Vec<Zeroizing<String>>, size: usize) {
+        self.bytes += size;
+        self.patterns.extend(additions);
+        self.patterns
+            .sort_by_key(|value| std::cmp::Reverse(value.len()));
+    }
+
+    fn additions(&self, secret: &str) -> Vec<Zeroizing<String>> {
         let mut additions: Vec<Zeroizing<String>> = [
             secret.to_owned(),
             general_purpose::STANDARD.encode(secret),
@@ -74,15 +166,7 @@ impl Redactor {
         additions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         additions.dedup();
         additions.retain(|value| !self.patterns.iter().any(|existing| **existing == **value));
-        let size: usize = additions.iter().map(|v| v.len()).sum();
-        if self.bytes.saturating_add(size) > 1024 * 1024 {
-            return Err("scrub registry full");
-        }
-        self.bytes += size;
-        self.patterns.extend(additions);
-        self.patterns
-            .sort_by_key(|value| std::cmp::Reverse(value.len()));
-        Ok(())
+        additions
     }
 
     pub fn byte_len(&self) -> usize {
@@ -124,3 +208,6 @@ impl Redactor {
         String::from_utf8_lossy(&self.redact_window(value.as_bytes(), 0, value.len())).into_owned()
     }
 }
+
+#[cfg(test)]
+mod tests;
