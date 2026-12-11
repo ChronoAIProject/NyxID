@@ -127,10 +127,10 @@ export function modelOptions(
 ): NyxAgentModel[] {
   const rows = [...(models ?? [])];
   if (current && !rows.some((row) => row.id === current)) {
-    rows.unshift({
+    rows.splice(rows[0]?.id === "auto" ? 1 : 0, 0, {
       id: current,
       label: current.replace(/^nyxagent\//, ""),
-      available: false,
+      available: current === "auto-thinking" && rows.some((row) => row.id === "auto" && row.available),
     });
   }
   return rows;

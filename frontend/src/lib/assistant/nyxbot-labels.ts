@@ -482,6 +482,8 @@ export function modelCannotViewImages(model: Pick<NyxAgentModel, "input_modaliti
 
 /** Prefer the upstream name; older servers supply only the routing alias. */
 export function modelDisplayName(model: Pick<NyxAgentModel, "id" | "label">): string {
+  if (model.id === "auto-thinking") return "Thinking";
+  if (model.id === "auto") return "Auto";
   const alias = model.id.replace(/^nyxagent\//, "");
   const label = model.label.trim();
   if (label && label !== alias && label !== model.id) return label;

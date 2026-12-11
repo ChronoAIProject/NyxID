@@ -43,6 +43,7 @@ export const FEATURE_FLAG = {
   VOICE_OPENAI_PLATFORM: "assistant:voice-openai-platform",
   ASSISTANT_OWNER_INVOCATIONS: "assistant:owner-invocations",
   NYXAGENT_ENGINE: "assistant:nyxagent-engine",
+  ASSISTANT_MODEL_POLICY: "assistant:model-policy",
   ASSISTANT_MODEL_CONTROLS: "assistant:model-controls",
   ASSISTANT_WORKSPACE_PREVIEW: "assistant:workspace-preview",
   ASSISTANT_CMA_SANDBOXES: "assistant:cma-sandboxes",

@@ -171,6 +171,10 @@ pub struct Steering {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_policy_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_policy_notice: Option<String>,
     /// Parallel to the transcript's notices when the batch includes a channel setup event.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channel_bot_notices: Vec<Option<Box<super::assistant_conversation::ChannelBotNotice>>>,

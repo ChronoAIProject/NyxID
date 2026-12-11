@@ -208,26 +208,29 @@ pub async fn create(
         }
     }
     let permit = state.direct_chat_limiter.try_acquire(&owner).await?;
-    if start.conversation_id.is_none() && start.model.is_none() {
-        start.model = Some(
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Orchestrator,
-                engine::DEFAULT_MODEL,
-            )
-            .await,
-        );
+    if start.conversation_id.is_none()
+        && start.model.is_none()
+        && !crate::services::assistant_model_policy::active(&state.db, &owner).await?
+    {
+        start.model = Some(engine::DEFAULT_MODEL.into());
     }
     if let Some(model) = input.model.as_deref() {
         super::assistant_nyxagent::require_available_model(&state, &auth, model).await?;
     }
-    let admission = Box::pin(invocations::admit(
+    let snapshot =
+        super::assistant_nyxagent::model_policy_snapshot(&state, &auth, &start, true).await?;
+    let metadata = snapshot.map(|snapshot| engine::RestartMetadata {
+        policy_snapshot: Some(snapshot),
+        ..Default::default()
+    });
+    let admission = Box::pin(invocations::admit_with_metadata(
         &state.db,
         &owner,
         &input.idempotency_key,
         &digest,
         &start,
         &state.encryption_keys,
+        metadata,
     ))
     .await?;
     if let Some(context) = crate::turn_trace::TurnContext::for_turn(&admission.invocation.turn_id) {

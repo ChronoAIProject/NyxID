@@ -1554,9 +1554,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_system_skills::preview),
         )
         .route(
-            "/assistant/profile-routes",
-            get(handlers::assistant_team::get_profile_routes)
-                .put(handlers::assistant_team::put_profile_routes),
+            "/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_global)
+                .put(handlers::assistant_model_policy::put_global),
+        )
+        .route(
+            "/users/{user_id}/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_person)
+                .put(handlers::assistant_model_policy::put_person)
+                .delete(handlers::assistant_model_policy::delete_person),
         )
         .route(
             "/assistant/learning/publications/{proposal_id}/release-target",
@@ -2421,6 +2427,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Writes and invite reads stay human-only. Invites expose redeemable
     // bearer nonces, so their GET must not move to the metadata router.
     let org_routes = Router::new()
+        .route(
+            "/{org_id}/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_org)
+                .put(handlers::assistant_model_policy::put_org)
+                .delete(handlers::assistant_model_policy::delete_org),
+        )
         .route("/", post(handlers::orgs::create_org))
         .route("/me/invitations", get(handlers::orgs::pending_invitations))
         .route(
