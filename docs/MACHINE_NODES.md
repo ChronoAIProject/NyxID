@@ -1257,7 +1257,7 @@ Measurements and reproduction commands are under
 
 ### D10. Errors
 
-- **Machine codes.** The registry in `backend/src/errors/mod.rs` reserves
+- **Machine codes.** The registry in `nyxid-core/src/errors/mod.rs` reserves
   12400–12424 for machine operations. The original 12400–12413 codes cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;

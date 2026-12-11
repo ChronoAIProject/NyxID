@@ -1,5 +1,6 @@
 //! Production gateway callbacks exercised through the owner runtime.
 use super::*;
+use crate::services::assistant_continuation::ContinuationPolicy;
 use crate::services::{
     assistant_agent_credential_service as credentials, assistant_nyxagent as engine,
     assistant_nyxagent_runtime as runtime, platform_manager_contract as contract,

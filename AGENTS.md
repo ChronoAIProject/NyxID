@@ -28,7 +28,7 @@ Agents can open each link with their file reader. Paths in Markdown links are re
 
 ## Critical Rules
 
-- Keep dependencies flowing from HTTP handlers to services to models. Use dedicated API response structs and `AppError`/`AppResult`. Return safe public errors and use the [backend error registry](backend/src/errors/mod.rs) for error code assignments. Follow [codebase conventions](docs/DEVELOPER_GUIDE.md#codebase-conventions).
+- Keep dependencies flowing from HTTP handlers to services to models. Use dedicated API response structs and `AppError`/`AppResult`. Return safe public errors and use the [backend error registry](nyxid-core/src/errors/mod.rs) for error code assignments. Follow [codebase conventions](docs/DEVELOPER_GUIDE.md#codebase-conventions).
 - Preserve BSON timestamp and UUID-string ID conventions. Register new production collections and collections losing their last production use in `personal_data_registry.rs`. Personal collections also need owner-index and inventory coverage. Follow [MongoDB patterns](docs/DEVELOPER_GUIDE.md#mongodb-patterns) and the [personal erasure inventory](docs/security/PERSONAL_ERASURE_INVENTORY.md).
 - Validate untrusted inputs, use PKCE where specified, and keep credentials out of source, logs, audit data, and responses. Use the existing cryptographic and authority boundaries. Read [security](docs/SECURITY.md) and the relevant feature contract.
 - For web work, follow the existing React, TanStack Query, Zustand, and UI patterns. Use `useAppForm` for forms and update all supported locales for new UI copy. See [frontend conventions](docs/DEVELOPER_GUIDE.md#frontend-conventions) and [localization](docs/MULTILINGUAL.md).

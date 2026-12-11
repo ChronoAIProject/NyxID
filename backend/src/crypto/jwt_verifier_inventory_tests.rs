@@ -365,13 +365,13 @@ fn keyword(tokens: &[TokenTree]) -> Option<(usize, String)> {
     None
 }
 
-fn walk(root: &Path) -> (Inventory, BTreeSet<PathBuf>) {
+fn walk(root: &Path, entry: &str) -> (Inventory, BTreeSet<PathBuf>) {
     let mut walk = Walk {
         root,
         production: Inventory::new(),
         reached: BTreeSet::new(),
     };
-    walk.file(&root.join("main.rs"), root.to_owned(), false);
+    walk.file(&root.join(entry), root.to_owned(), false);
     (walk.production, walk.reached)
 }
 
@@ -764,10 +764,21 @@ const ALLOWLIST: &[Verifier] = &[
 #[test]
 fn every_jwt_verification_entry_point_is_reviewed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (found, reached) = walk(&root);
+    let (mut found, mut reached) = walk(&root, "main.rs");
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src");
+    let (core_found, core_reached) = walk(&core, "lib.rs");
+    found.extend(
+        core_found
+            .into_iter()
+            .map(|((file, function, primitive), count)| {
+                ((format!("nyxid-core/{file}"), function, primitive), count)
+            }),
+    );
+    reached.extend(core_reached);
 
     let mut sources = BTreeSet::new();
     all_sources(&root, &mut sources);
+    all_sources(&core, &mut sources);
     let unreached: Vec<_> = sources.difference(&reached).collect();
     assert!(
         unreached.is_empty(),

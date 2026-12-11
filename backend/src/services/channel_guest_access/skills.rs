@@ -20,26 +20,8 @@ use crate::{
     services::{assistant_acknowledgement_service::ChatAuthority, audit_service::AuditActor},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Attachment {
-    skill_id: String,
-    audiences: Vec<AnswerAudience>,
-    all_requests_approved: bool,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-struct Selection {
-    revision: i64,
-    skills_revision: i64,
-    bot_owner: String,
-    #[serde(default)]
-    bot_ownership_version: i64,
-    binding_id: String,
-    agent_id: String,
-    maintainer: String,
-    attachments: Vec<Attachment>,
-}
+pub(crate) use crate::models::channel_guest_setup::{Attachment, PreparedSelection};
+use crate::models::channel_guest_setup::{PreparedOverride, Selection};
 
 #[derive(Deserialize)]
 struct Bot {
@@ -362,16 +344,6 @@ pub(crate) async fn get(db: &Database, person: &str, bot_id: &str) -> AppResult<
     Ok(inventory(agent, overrides, selection))
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedOverride {
-    agent_id: String,
-    skills_revision: i64,
-    maintain_revision: i64,
-    chat_id: String,
-    binding_generation: i64,
-}
-
 fn same_audiences(a: &Attachment, b: &Attachment) -> bool {
     a.audiences
         .iter()
@@ -512,22 +484,6 @@ async fn prepare_overrides(
         });
     }
     Ok(prepared)
-}
-
-/// Server-observed binding and rights attached to a maintainer's staged choice.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PreparedSelection {
-    bot_id: String,
-    expected_revision: i64,
-    agent_owner: String,
-    maintain_revision: i64,
-    binding_agent: Option<String>,
-    binding_owner: String,
-    binding_org_revision: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    overrides: Vec<PreparedOverride>,
-    selection: Selection,
 }
 
 pub(crate) async fn prepare(

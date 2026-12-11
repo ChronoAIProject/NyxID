@@ -13,6 +13,7 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - 'backend/**'
+      - 'nyxid-core/**'
       - 'cli/**'
       - 'cloud-auth/**'
       - 'service-adapters/**'
@@ -86,7 +87,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/backend-build.log" --
           python3 .github/scripts/ci_resources.py backend-build
-          cargo nextest archive -p nyxid -p nyxid-service-adapters
+          cargo nextest archive -p nyxid -p nyxid-service-adapters -p nyxid-core
           --archive-file backend-tests.tar.zst
       - name: Release compile reserve before caching
         run: bash .github/scripts/prepare-backend-runner.sh --release
@@ -137,7 +138,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/coverage-build.log" --
           python3 .github/scripts/ci_resources.py coverage-build
-          cargo llvm-cov nextest-archive --package nyxid
+          cargo llvm-cov nextest-archive --package nyxid --package nyxid-core
           --archive-file backend-tests.tar.zst --no-clean
       - name: Release compile reserve before caching
         run: bash .github/scripts/prepare-backend-runner.sh --release

@@ -515,152 +515,152 @@ tracing and an explicit classification.
 <!-- Model discovery appendix follows; predicates are deliberately not generated. -->
 
 ```text
-backend/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
-backend/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
-backend/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
-backend/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
-backend/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
-backend/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
-backend/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
-backend/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
-backend/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
-backend/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
-backend/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
-backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachments | user_id
-backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
-backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
-backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
-backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
-backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
-backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
-backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
-backend/src/models/assistant_model_policy.rs: COLLECTION_NAME=assistant_model_policies | updated_by (administrator attribution); personal scope keyed by the person UUID
-backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
-backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
-backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
-backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
-backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
-backend/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
-backend/src/models/async_service_operation.rs: COLLECTION_NAME=assistant_async_operations, QUOTAS_COLLECTION_NAME=assistant_async_quotas | user_id
-backend/src/models/audit_log.rs: COLLECTION_NAME=audit_log | user_id
-backend/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_COLLECTION_NAME=auth_device_codes_v2, RESERVATION_COLLECTION_NAME=auth_device_code_reservations | approved_user_id, denied_by_user_id
-backend/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
-backend/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
-backend/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
-backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
-backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
-backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
-backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
-backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
-backend/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country_tax_states | owner_id
-backend/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
-backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
-backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
-backend/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
-backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
-backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
-backend/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id
-backend/src/models/channel_connect_link.rs: COLLECTION_NAME=channel_connect_links | created_by_user_id, user_id
-backend/src/models/channel_conversation.rs: COLLECTION_NAME=channel_conversations | user_id
-backend/src/models/channel_delivery.rs: COLLECTION_NAME=channel_delivery_receipts | recipient_id, user_id
-backend/src/models/channel_message.rs: COLLECTION_NAME=channel_messages | user_id
-backend/src/models/channel_reply_delivery.rs: COLLECTION_NAME=channel_reply_deliveries | user_id
-backend/src/models/channel_text_delivery.rs: COLLECTION_NAME=channel_text_deliveries | user_id
-backend/src/models/cli_pairing.rs: COLLECTION_NAME=cli_pairings | user_id
-backend/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
-backend/src/models/consent.rs: COLLECTION_NAME=consents | user_id
-backend/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
-backend/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
-backend/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
-backend/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id
-backend/src/models/device_code.rs: COLLECTION_NAME=device_codes | approved_by_user_id
-backend/src/models/device_onboard_credential.rs: COLLECTION_NAME=device_onboard_credentials | owner_user_id
-backend/src/models/downstream_service.rs: COLLECTION_NAME=downstream_services | created_by, identity_include_email, identity_include_user_id, owner_user_id
-backend/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_operation_executions | user_id
-backend/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
-backend/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
-backend/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
-backend/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
-backend/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
-backend/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
-backend/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
-backend/src/models/login_approval.rs: COLLECTION_NAME=login_approvals | user_id
-backend/src/models/login_code.rs: COLLECTION_NAME=login_codes | user_id
-backend/src/models/machine_desktop.rs: COLLECTION_NAME=machine_desktops | user_id
-backend/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_grants | user_id
-backend/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
-backend/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
-backend/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
-backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates | (platform-owned)
-backend/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
-backend/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
-backend/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
-backend/src/models/mcp_session.rs: MCP_SESSION_COLLECTION=mcp_sessions, MCP_SESSION_SLOT_COLLECTION=mcp_session_slots | user_id
-backend/src/models/mfa_factor.rs: COLLECTION_NAME=mfa_factors | user_id
-backend/src/models/node.rs: COLLECTION_NAME=nodes | user_id
-backend/src/models/node_pending_credential.rs: COLLECTION_NAME=node_pending_credentials | created_by_user_id, owner_user_id
-backend/src/models/node_registration_token.rs: COLLECTION_NAME=node_registration_tokens | user_id
-backend/src/models/node_service_binding.rs: COLLECTION_NAME=node_service_bindings | user_id
-backend/src/models/notification_channel.rs: COLLECTION_NAME=notification_channels | user_id
-backend/src/models/nyxbot_channel.rs: COLLECTION_NAME=nyxbot_channels, THREADS_COLLECTION_NAME=nyxbot_threads, EVENTS_COLLECTION_NAME=nyxbot_events, WATCHES_COLLECTION_NAME=nyxbot_watches | bot_owner_id, user_id
-backend/src/models/nyxbot_image_delivery.rs: COLLECTION_NAME=nyxbot_image_deliveries_v2, LEGACY_COLLECTION_NAME=nyxbot_image_deliveries | user_id
-backend/src/models/oauth_broker_binding.rs: COLLECTION_NAME=oauth_broker_bindings | user_id
-backend/src/models/oauth_client.rs: COLLECTION_NAME=oauth_clients | created_by
-backend/src/models/oauth_consent_request.rs: COLLECTION_NAME=oauth_consent_requests | user_id
-backend/src/models/oauth_state.rs: COLLECTION_NAME=oauth_states | credential_user_id, target_user_id, user_id
-backend/src/models/oracle_login_snapshot.rs: COLLECTION_NAME=oracle_login_snapshots | created_by_user_id
-backend/src/models/oracle_pool.rs: COLLECTION_NAME=oracle_pools | user_id
-backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_user_id
-backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
-backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
-backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
-backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
-backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
-backend/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
-backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
-backend/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
-backend/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
-backend/src/models/platform_bot_config.rs: COLLECTION_NAME=platform_bot_configs, CLEANUP_COLLECTION=platform_bot_cleanup | funding_owner_user_id, owner_user_id
-backend/src/models/platform_bot_runtime_controls.rs: COLLECTION_NAME=platform_bot_runtime_controls | sponsor_owner_user_id
-backend/src/models/platform_entry_gateway.rs: COLLECTION_NAME=platform_entry_gateway_transports | credential_owner_id
-backend/src/models/platform_installation.rs: COLLECTION_NAME=platform_bot_installations | owner_user_id
-backend/src/models/platform_link_intent.rs: COLLECTION_NAME=platform_personal_link_intents | claimant_user_id, reviewed_user_id, user_id
-backend/src/models/platform_manager_ingress.rs: COLLECTION_NAME=platform_manager_ingress_receipts | payer_user_id
-backend/src/models/platform_personal_binding.rs: COLLECTION_NAME=platform_personal_bindings | user_id
-backend/src/models/platform_public_session.rs: COLLECTION_NAME=platform_public_sessions | sponsor_owner_user_id
-backend/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turns | sponsor_owner_user_id
-backend/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
-backend/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
-backend/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
-backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
-backend/src/models/saved_login_create_receipt.rs: COLLECTION_NAME=saved_login_create_receipts | user_id, actor_user_id
-backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
-backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
-backend/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id
-backend/src/models/service_change_event.rs: COLLECTION_NAME=service_change_events, HEADS_COLLECTION_NAME=service_history_heads | owner_id
-backend/src/models/service_pool.rs: COLLECTION_NAME=service_pools | user_id
-backend/src/models/service_pool_member_health.rs: COLLECTION_NAME=service_pool_member_health, OBSERVATION_COLLECTION_NAME=service_pool_health_observations | owner_id
-backend/src/models/service_preference.rs: COLLECTION_NAME=service_preferences | user_id
-backend/src/models/session.rs: COLLECTION_NAME=sessions | user_id
-backend/src/models/telegram_bot_claim.rs: COLLECTION_NAME=telegram_bot_claims | actor_user_id, owner_user_id, telegram_user_id
-backend/src/models/telegram_bot_request.rs: COLLECTION_NAME=telegram_bot_requests | actor_user_id, created_by, owner_user_id, telegram_user_id
-backend/src/models/telemetry_erasure_job.rs: COLLECTION_NAME=telemetry_erasure_jobs | user_id
-backend/src/models/trigger.rs: COLLECTION_NAME=triggers | user_id
-backend/src/models/trigger_delivery.rs: COLLECTION_NAME=trigger_deliveries | user_id
-backend/src/models/trigger_run.rs: COLLECTION_NAME=trigger_runs | user_id
-backend/src/models/usage_allowance.rs: COLLECTION_NAME=usage_allowances | created_by
-backend/src/models/usage_allowance_period.rs: COLLECTION_NAME=usage_allowance_periods | owner_user_id
-backend/src/models/usage_meter.rs: COLLECTION_NAME=usage_meter, POOL_RECOVERY_COLLECTION_NAME=billing_pool_recovery | actor_user_id, billing_owner_id, member_id
-backend/src/models/usage_workspace.rs: COLLECTION_NAME=usage_workspaces | user_id
-backend/src/models/user.rs: COLLECTION_NAME=users | email
-backend/src/models/user_api_key.rs: COLLECTION_NAME=user_api_keys | user_id
-backend/src/models/user_endpoint.rs: COLLECTION_NAME=user_endpoints | user_id
-backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_credentials | user_id
-backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
-backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
-backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
-backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
+nyxid-core/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
+nyxid-core/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
+nyxid-core/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
+nyxid-core/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
+nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
+nyxid-core/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
+nyxid-core/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
+nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
+nyxid-core/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
+nyxid-core/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
+nyxid-core/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
+nyxid-core/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachments | user_id
+nyxid-core/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
+nyxid-core/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
+nyxid-core/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+nyxid-core/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
+nyxid-core/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
+nyxid-core/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
+nyxid-core/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
+nyxid-core/src/models/assistant_model_policy.rs: COLLECTION_NAME=assistant_model_policies | updated_by (administrator attribution); personal scope keyed by the person UUID
+nyxid-core/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
+nyxid-core/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
+nyxid-core/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
+nyxid-core/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
+nyxid-core/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
+nyxid-core/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
+nyxid-core/src/models/async_service_operation.rs: COLLECTION_NAME=assistant_async_operations, QUOTAS_COLLECTION_NAME=assistant_async_quotas | user_id
+nyxid-core/src/models/audit_log.rs: COLLECTION_NAME=audit_log | user_id
+nyxid-core/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_COLLECTION_NAME=auth_device_codes_v2, RESERVATION_COLLECTION_NAME=auth_device_code_reservations | approved_user_id, denied_by_user_id
+nyxid-core/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
+nyxid-core/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
+nyxid-core/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
+nyxid-core/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
+nyxid-core/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
+nyxid-core/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
+nyxid-core/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
+nyxid-core/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+nyxid-core/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country_tax_states | owner_id
+nyxid-core/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
+nyxid-core/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
+nyxid-core/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
+nyxid-core/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
+nyxid-core/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
+nyxid-core/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
+nyxid-core/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id
+nyxid-core/src/models/channel_connect_link.rs: COLLECTION_NAME=channel_connect_links | created_by_user_id, user_id
+nyxid-core/src/models/channel_conversation.rs: COLLECTION_NAME=channel_conversations | user_id
+nyxid-core/src/models/channel_delivery.rs: COLLECTION_NAME=channel_delivery_receipts | recipient_id, user_id
+nyxid-core/src/models/channel_message.rs: COLLECTION_NAME=channel_messages | user_id
+nyxid-core/src/models/channel_reply_delivery.rs: COLLECTION_NAME=channel_reply_deliveries | user_id
+nyxid-core/src/models/channel_text_delivery.rs: COLLECTION_NAME=channel_text_deliveries | user_id
+nyxid-core/src/models/cli_pairing.rs: COLLECTION_NAME=cli_pairings | user_id
+nyxid-core/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
+nyxid-core/src/models/consent.rs: COLLECTION_NAME=consents | user_id
+nyxid-core/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
+nyxid-core/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
+nyxid-core/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
+nyxid-core/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id
+nyxid-core/src/models/device_code.rs: COLLECTION_NAME=device_codes | approved_by_user_id
+nyxid-core/src/models/device_onboard_credential.rs: COLLECTION_NAME=device_onboard_credentials | owner_user_id
+nyxid-core/src/models/downstream_service.rs: COLLECTION_NAME=downstream_services | created_by, identity_include_email, identity_include_user_id, owner_user_id
+nyxid-core/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_operation_executions | user_id
+nyxid-core/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
+nyxid-core/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
+nyxid-core/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
+nyxid-core/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
+nyxid-core/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
+nyxid-core/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
+nyxid-core/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
+nyxid-core/src/models/login_approval.rs: COLLECTION_NAME=login_approvals | user_id
+nyxid-core/src/models/login_code.rs: COLLECTION_NAME=login_codes | user_id
+nyxid-core/src/models/machine_desktop.rs: COLLECTION_NAME=machine_desktops | user_id
+nyxid-core/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_grants | user_id
+nyxid-core/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
+nyxid-core/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
+nyxid-core/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
+nyxid-core/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates | (platform-owned)
+nyxid-core/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
+nyxid-core/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
+nyxid-core/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
+nyxid-core/src/models/mcp_session.rs: MCP_SESSION_COLLECTION=mcp_sessions, MCP_SESSION_SLOT_COLLECTION=mcp_session_slots | user_id
+nyxid-core/src/models/mfa_factor.rs: COLLECTION_NAME=mfa_factors | user_id
+nyxid-core/src/models/node.rs: COLLECTION_NAME=nodes | user_id
+nyxid-core/src/models/node_pending_credential.rs: COLLECTION_NAME=node_pending_credentials | created_by_user_id, owner_user_id
+nyxid-core/src/models/node_registration_token.rs: COLLECTION_NAME=node_registration_tokens | user_id
+nyxid-core/src/models/node_service_binding.rs: COLLECTION_NAME=node_service_bindings | user_id
+nyxid-core/src/models/notification_channel.rs: COLLECTION_NAME=notification_channels | user_id
+nyxid-core/src/models/nyxbot_channel.rs: COLLECTION_NAME=nyxbot_channels, THREADS_COLLECTION_NAME=nyxbot_threads, EVENTS_COLLECTION_NAME=nyxbot_events, WATCHES_COLLECTION_NAME=nyxbot_watches | bot_owner_id, user_id
+nyxid-core/src/models/nyxbot_image_delivery.rs: COLLECTION_NAME=nyxbot_image_deliveries_v2, LEGACY_COLLECTION_NAME=nyxbot_image_deliveries | user_id
+nyxid-core/src/models/oauth_broker_binding.rs: COLLECTION_NAME=oauth_broker_bindings | user_id
+nyxid-core/src/models/oauth_client.rs: COLLECTION_NAME=oauth_clients | created_by
+nyxid-core/src/models/oauth_consent_request.rs: COLLECTION_NAME=oauth_consent_requests | user_id
+nyxid-core/src/models/oauth_state.rs: COLLECTION_NAME=oauth_states | credential_user_id, target_user_id, user_id
+nyxid-core/src/models/oracle_login_snapshot.rs: COLLECTION_NAME=oracle_login_snapshots | created_by_user_id
+nyxid-core/src/models/oracle_pool.rs: COLLECTION_NAME=oracle_pools | user_id
+nyxid-core/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_user_id
+nyxid-core/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
+nyxid-core/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
+nyxid-core/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
+nyxid-core/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
+nyxid-core/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
+nyxid-core/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
+nyxid-core/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
+nyxid-core/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
+nyxid-core/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
+nyxid-core/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
+nyxid-core/src/models/platform_bot_config.rs: COLLECTION_NAME=platform_bot_configs, CLEANUP_COLLECTION=platform_bot_cleanup | funding_owner_user_id, owner_user_id
+nyxid-core/src/models/platform_bot_runtime_controls.rs: COLLECTION_NAME=platform_bot_runtime_controls | sponsor_owner_user_id
+nyxid-core/src/models/platform_entry_gateway.rs: COLLECTION_NAME=platform_entry_gateway_transports | credential_owner_id
+nyxid-core/src/models/platform_installation.rs: COLLECTION_NAME=platform_bot_installations | owner_user_id
+nyxid-core/src/models/platform_link_intent.rs: COLLECTION_NAME=platform_personal_link_intents | claimant_user_id, reviewed_user_id, user_id
+nyxid-core/src/models/platform_manager_ingress.rs: COLLECTION_NAME=platform_manager_ingress_receipts | payer_user_id
+nyxid-core/src/models/platform_personal_binding.rs: COLLECTION_NAME=platform_personal_bindings | user_id
+nyxid-core/src/models/platform_public_session.rs: COLLECTION_NAME=platform_public_sessions | sponsor_owner_user_id
+nyxid-core/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turns | sponsor_owner_user_id
+nyxid-core/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
+nyxid-core/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
+nyxid-core/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
+nyxid-core/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
+nyxid-core/src/models/saved_login_create_receipt.rs: COLLECTION_NAME=saved_login_create_receipts | user_id, actor_user_id
+nyxid-core/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
+nyxid-core/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
+nyxid-core/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id
+nyxid-core/src/models/service_change_event.rs: COLLECTION_NAME=service_change_events, HEADS_COLLECTION_NAME=service_history_heads | owner_id
+nyxid-core/src/models/service_pool.rs: COLLECTION_NAME=service_pools | user_id
+nyxid-core/src/models/service_pool_member_health.rs: COLLECTION_NAME=service_pool_member_health, OBSERVATION_COLLECTION_NAME=service_pool_health_observations | owner_id
+nyxid-core/src/models/service_preference.rs: COLLECTION_NAME=service_preferences | user_id
+nyxid-core/src/models/session.rs: COLLECTION_NAME=sessions | user_id
+nyxid-core/src/models/telegram_bot_claim.rs: COLLECTION_NAME=telegram_bot_claims | actor_user_id, owner_user_id, telegram_user_id
+nyxid-core/src/models/telegram_bot_request.rs: COLLECTION_NAME=telegram_bot_requests | actor_user_id, created_by, owner_user_id, telegram_user_id
+nyxid-core/src/models/telemetry_erasure_job.rs: COLLECTION_NAME=telemetry_erasure_jobs | user_id
+nyxid-core/src/models/trigger.rs: COLLECTION_NAME=triggers | user_id
+nyxid-core/src/models/trigger_delivery.rs: COLLECTION_NAME=trigger_deliveries | user_id
+nyxid-core/src/models/trigger_run.rs: COLLECTION_NAME=trigger_runs | user_id
+nyxid-core/src/models/usage_allowance.rs: COLLECTION_NAME=usage_allowances | created_by
+nyxid-core/src/models/usage_allowance_period.rs: COLLECTION_NAME=usage_allowance_periods | owner_user_id
+nyxid-core/src/models/usage_meter.rs: COLLECTION_NAME=usage_meter, POOL_RECOVERY_COLLECTION_NAME=billing_pool_recovery | actor_user_id, billing_owner_id, member_id
+nyxid-core/src/models/usage_workspace.rs: COLLECTION_NAME=usage_workspaces | user_id
+nyxid-core/src/models/user.rs: COLLECTION_NAME=users | email
+nyxid-core/src/models/user_api_key.rs: COLLECTION_NAME=user_api_keys | user_id
+nyxid-core/src/models/user_endpoint.rs: COLLECTION_NAME=user_endpoints | user_id
+nyxid-core/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_credentials | user_id
+nyxid-core/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
+nyxid-core/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
+nyxid-core/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+nyxid-core/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
 
 Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.

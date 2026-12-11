@@ -321,7 +321,7 @@ Opus checked every item against the code before planning.
     button is disabled before the optimistic flip.
   - This contradicts the #2314 acceptance above: focus must not be lost.
 - **O6 (low, documentation made stale by #2314): fix.** The
-  `suggestions_hidden_at` comment in `backend/src/models/assistant_onboarding.rs`
+  `suggestions_hidden_at` comment in `nyxid-core/src/models/assistant_onboarding.rs`
   still says the mark is cleared only by retaking the intro. The
   `NYXBOT_FIRST_RUN.md` sentence "pending controls are disabled" must also
   match the O5 behaviour.

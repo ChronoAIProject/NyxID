@@ -391,13 +391,13 @@ fn keyword(tokens: &[TokenTree]) -> Option<(usize, String)> {
     None
 }
 
-fn walk(root: &Path) -> (Inventory, BTreeSet<PathBuf>) {
+fn walk(root: &Path, entry: &str) -> (Inventory, BTreeSet<PathBuf>) {
     let mut walk = Walk {
         root,
         production: Inventory::new(),
         reached: BTreeSet::new(),
     };
-    walk.file(&root.join("main.rs"), root.to_owned(), false);
+    walk.file(&root.join(entry), root.to_owned(), false);
     (walk.production, walk.reached)
 }
 
@@ -1071,9 +1071,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
 #[test]
 fn shutdown_spawn_inventory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (found, reached) = walk(&root);
+    let (mut found, mut reached) = walk(&root, "main.rs");
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src");
+    let (core_found, core_reached) = walk(&core, "lib.rs");
+    found.extend(
+        core_found
+            .into_iter()
+            .map(|((file, function, primitive), count)| {
+                ((format!("nyxid-core/{file}"), function, primitive), count)
+            }),
+    );
+    reached.extend(core_reached);
     let mut sources = BTreeSet::new();
     all_sources(&root, &mut sources);
+    all_sources(&core, &mut sources);
     assert_eq!(
         sources, reached,
         "unreachable source file: review module inventory"

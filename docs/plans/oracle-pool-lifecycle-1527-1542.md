@@ -248,14 +248,14 @@ successful strict check; this final plan update records the completed evidence.
 - `docs/ARCHITECTURE.md`
 - `backend/src/api_docs.rs`
 - `backend/src/db.rs`
-- `backend/src/errors/mod.rs`
+- `nyxid-core/src/errors/mod.rs`
 - `backend/src/handlers/oracle_login_profiles.rs`
 - `backend/src/handlers/oracle_pools.rs`
 - `backend/src/handlers/oracle_worker.rs`
 - `backend/src/handlers/oracle_workers.rs`
 - `backend/src/main.rs`
-- `backend/src/models/oracle_pool.rs`
-- `backend/src/models/oracle_worker.rs`
+- `nyxid-core/src/models/oracle_pool.rs`
+- `nyxid-core/src/models/oracle_worker.rs`
 - `backend/src/routes.rs`
 - `backend/src/services/assistant_native_execution.rs`
 - `backend/src/services/assistant_service_execution_authority_tests.rs`

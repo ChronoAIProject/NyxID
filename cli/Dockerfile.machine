@@ -14,6 +14,7 @@ WORKDIR /build
 # either makes the workspace refuse to resolve.
 COPY Cargo.toml Cargo.lock ./
 COPY backend/ backend/
+COPY nyxid-core/ nyxid-core/
 COPY cli/ cli/
 COPY cloud-auth/ cloud-auth/
 COPY service-adapters/ service-adapters/

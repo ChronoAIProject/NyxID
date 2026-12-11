@@ -3159,3 +3159,21 @@ mod tests {
         state.db.drop().await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[test]
+fn verification_response_hides_private_fingerprint() {
+    use crate::models::channel_bot::{BotVerification, VerificationStatus};
+    let now = bson::DateTime::now().to_chrono();
+    let check = BotVerification {
+        attempt_id: "attempt".into(),
+        credential_fingerprint: "private-fingerprint".into(),
+        status: VerificationStatus::Verified,
+        message: None,
+        started_at: now,
+        completed_at: Some(now),
+    };
+    let dto = crate::handlers::channel_bots::BotVerificationResponse::from(check);
+    let json = serde_json::to_string(&dto).unwrap();
+    assert!(!json.contains("credential_fingerprint"));
+}

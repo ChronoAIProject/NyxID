@@ -154,7 +154,7 @@ CLI text errors preserve the existing `Error: ...` line and append the accepted 
 
 ## Error Codes
 
-The [backend error registry](../backend/src/errors/mod.rs) owns numeric
+The [backend error registry](../nyxid-core/src/errors/mod.rs) owns numeric
 assignments, HTTP statuses and stable error keys. Use the response `error`
 key to distinguish assigned numeric collisions. In particular, billing and
 connect links share 11300–11304, and OAuth authority and security readiness
@@ -813,7 +813,7 @@ one transaction; concurrent redemption has one winner and failures leave no
 orphan grant. Mint/redeem are limited by source and issuer, including invalid-code
 attempts. Terminal status is `redeemed`, `cancelled`, `expired` or `revoked`;
 `can_revoke` indicates delivered credentials. The numeric error definitions are
-authoritative in `backend/src/errors/mod.rs`. Codes belong in neither URLs, logs,
+authoritative in `nyxid-core/src/errors/mod.rs`. Codes belong in neither URLs, logs,
 telemetry nor persistent browser storage.
 
 First-party access JWTs carry `sid`. Protected requests and refresh validate the

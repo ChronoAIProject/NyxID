@@ -22,8 +22,8 @@ The earlier implementation followed the original full plan. `a89e93ca` removes t
 - `backend/src/handlers/services.rs`
 - `backend/src/handlers/services_helpers.rs`
 - `backend/src/handlers/ssh_tunnel.rs`
-- `backend/src/models/downstream_service.rs`
-- `backend/src/models/service_endpoint.rs`
+- `nyxid-core/src/models/downstream_service.rs`
+- `nyxid-core/src/models/service_endpoint.rs`
 - `backend/src/routes.rs`
 - `backend/src/services/anonymous_endpoint_service.rs`
 - `backend/src/services/catalog_service.rs`
@@ -43,7 +43,7 @@ The earlier implementation followed the original full plan. `a89e93ca` removes t
 ### `9fddbee5` — feat(catalog): endpoint publication state with proxy and MCP gating
 
 - `CLAUDE.md`
-- `backend/src/errors/mod.rs`
+- `nyxid-core/src/errors/mod.rs`
 - `backend/src/handlers/endpoints.rs`
 - `backend/src/handlers/mcp_transport.rs`
 - `backend/src/handlers/proxy.rs`
@@ -60,8 +60,8 @@ The earlier implementation followed the original full plan. `a89e93ca` removes t
 - `backend/src/handlers/catalog_spec_overlays.rs`
 - `backend/src/handlers/endpoints.rs`
 - `backend/src/handlers/mod.rs`
-- `backend/src/models/catalog_spec_overlay.rs`
-- `backend/src/models/mod.rs`
+- `nyxid-core/src/models/catalog_spec_overlay.rs`
+- `nyxid-core/src/models/mod.rs`
 - `backend/src/routes.rs`
 - `backend/src/services/catalog_spec_overlay_service.rs`
 - `backend/src/services/catalog_spec_sync.rs`
@@ -237,8 +237,8 @@ The earlier implementation followed the original full plan. `a89e93ca` removes t
 - `backend/src/handlers/services.rs`
 - `backend/src/handlers/tools.rs`
 - `backend/src/handlers/tools_tests.rs`
-- `backend/src/models/catalog_spec_overlay.rs`
-- `backend/src/models/mod.rs`
+- `nyxid-core/src/models/catalog_spec_overlay.rs`
+- `nyxid-core/src/models/mod.rs`
 - `backend/src/mw/auth.rs`
 - `backend/src/routes.rs`
 - `backend/src/services/catalog_editor_service.rs`
@@ -273,7 +273,7 @@ The earlier implementation followed the original full plan. `a89e93ca` removes t
 
 - `backend/src/handlers/services.rs`
 - `backend/src/handlers/tools_tests.rs`
-- `backend/src/models/downstream_service.rs`
+- `nyxid-core/src/models/downstream_service.rs`
 - `backend/src/routes.rs`
 - `backend/src/services/catalog_skill_service.rs`
 - `backend/src/services/mod.rs`
@@ -770,9 +770,9 @@ backend/src/billing_integration_tests.rs
 backend/src/billing_integration_tests/usage.rs
 backend/src/crypto/jwt.rs
 backend/src/db.rs
-backend/src/errors/access_denial.rs
-backend/src/errors/mod.rs
-backend/src/errors/skill_draft.rs
+nyxid-core/src/errors/access_denial.rs
+nyxid-core/src/errors/mod.rs
+nyxid-core/src/errors/skill_draft.rs
 backend/src/handlers/admin.rs
 backend/src/handlers/admin_anonymous_endpoints.rs
 backend/src/handlers/admin_ownership.rs
@@ -857,25 +857,25 @@ backend/src/handlers/user_endpoints.rs
 backend/src/handlers/user_services_handler.rs
 backend/src/handlers/user_tokens.rs
 backend/src/handlers/users.rs
-backend/src/models/assistant_acknowledgement.rs
-backend/src/models/assistant_agent_learning.rs
-backend/src/models/assistant_conversation.rs
-backend/src/models/assistant_message.rs
-backend/src/models/assistant_voice.rs
-backend/src/models/async_service_operation.rs
-backend/src/models/downstream_service.rs
-backend/src/models/mcp_session.rs
-backend/src/models/mod.rs
-backend/src/models/nyxbot_channel.rs
-backend/src/models/oauth_client.rs
-backend/src/models/service_billing.rs
-backend/src/models/service_concurrency.rs
-backend/src/models/service_endpoint.rs
-backend/src/models/service_preference.rs
-backend/src/models/usage_meter.rs
-backend/src/models/usage_rollup_hourly.rs
-backend/src/models/user.rs
-backend/src/models/user_api_key.rs
+nyxid-core/src/models/assistant_acknowledgement.rs
+nyxid-core/src/models/assistant_agent_learning.rs
+nyxid-core/src/models/assistant_conversation.rs
+nyxid-core/src/models/assistant_message.rs
+nyxid-core/src/models/assistant_voice.rs
+nyxid-core/src/models/async_service_operation.rs
+nyxid-core/src/models/downstream_service.rs
+nyxid-core/src/models/mcp_session.rs
+nyxid-core/src/models/mod.rs
+nyxid-core/src/models/nyxbot_channel.rs
+nyxid-core/src/models/oauth_client.rs
+nyxid-core/src/models/service_billing.rs
+nyxid-core/src/models/service_concurrency.rs
+nyxid-core/src/models/service_endpoint.rs
+nyxid-core/src/models/service_preference.rs
+nyxid-core/src/models/usage_meter.rs
+nyxid-core/src/models/usage_rollup_hourly.rs
+nyxid-core/src/models/user.rs
+nyxid-core/src/models/user_api_key.rs
 backend/src/mw/auth.rs
 backend/src/mw/auth_denial_tests.rs
 backend/src/routes.rs
@@ -1452,8 +1452,8 @@ skills/INSTALL.md
 - `backend/src/handlers/mcp_chat_authority_tests.rs`: Kept main’s authority tests and async endpoint field, adding the Tools endpoint defaults to fixtures.
 - `backend/src/handlers/mcp_transport.rs`: Kept main’s read-only, concurrency and discovery behavior alongside unpublished Tool rejection and combined endpoint fixtures.
 - `backend/src/handlers/mod.rs`: Registered both main’s preference/concurrency handlers and Tools handlers.
-- `backend/src/models/downstream_service.rs`: Combined main’s optional concurrency policy with defaulted offering kind, topics, supplier and import provenance.
-- `backend/src/models/service_endpoint.rs`: Combined main’s optional async operation contract with defaulted Tools data scope, cost class, execution and publication.
+- `nyxid-core/src/models/downstream_service.rs`: Combined main’s optional concurrency policy with defaulted offering kind, topics, supplier and import provenance.
+- `nyxid-core/src/models/service_endpoint.rs`: Combined main’s optional async operation contract with defaulted Tools data scope, cost class, execution and publication.
 - `backend/src/services/catalog_spec_sync.rs`: Kept URL-aware hosted async contracts and Tools additive draft discovery; remote Tool documents cannot enable hosted-only async contracts.
 - `backend/src/services/destination_routing_tests.rs`: Kept routing tests and async fixtures alongside Tools default fields.
 - `backend/src/services/durable_operation_grant_service.rs`: Kept main’s grant logic and async field alongside Tools endpoint defaults.
@@ -1527,7 +1527,7 @@ Recorded 2026-10-09T02:17:45.650452+00:00. PR #1821 remains draft and mergeable.
 
 ### Commits and changed files
 
-- 171fb61d fix(tools): preserve released concurrency error code: `CLAUDE.md`, `backend/src/errors/mod.rs`, `backend/src/handlers/mcp_transport.rs`, `backend/src/handlers/proxy.rs`, `backend/src/handlers/proxy_concurrency_tests.rs`, `backend/src/handlers/tools_tests.rs`, `docs/API.md`, `docs/SERVICE_CONCURRENCY_LIMITS.md`, `docs/TOOLS.md`, `docs/plans/2026-10-08-tools-implementation-plan.md`.
+- 171fb61d fix(tools): preserve released concurrency error code: `CLAUDE.md`, `nyxid-core/src/errors/mod.rs`, `backend/src/handlers/mcp_transport.rs`, `backend/src/handlers/proxy.rs`, `backend/src/handlers/proxy_concurrency_tests.rs`, `backend/src/handlers/tools_tests.rs`, `docs/API.md`, `docs/SERVICE_CONCURRENCY_LIMITS.md`, `docs/TOOLS.md`, `docs/plans/2026-10-08-tools-implementation-plan.md`.
 
 - f9a37612 style(frontend): restore admin form test formatting: `frontend/src/pages/admin-edit-forms.test.tsx`.
 

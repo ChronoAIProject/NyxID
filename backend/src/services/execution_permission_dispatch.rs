@@ -24,6 +24,7 @@ pub(crate) mod authority;
 pub(crate) mod descendants;
 mod diagnostics;
 pub(crate) mod machine;
+use machine::MachineSourceAccess;
 mod native;
 pub(crate) mod proposals;
 pub(crate) mod tasks;

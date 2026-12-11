@@ -635,3 +635,7 @@ mod concurrency_tests {
         assert_eq!(admitted, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "refusal_throttle_error_tests.rs"]
+mod error_tests;

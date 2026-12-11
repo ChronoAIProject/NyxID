@@ -75,7 +75,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/backend-build.log" --
           python3 .github/scripts/ci_resources.py backend-build
-          cargo nextest archive -p nyxid -p nyxid-service-adapters
+          cargo nextest archive -p nyxid -p nyxid-service-adapters -p nyxid-core
           --archive-file backend-tests.tar.zst
       - name: Verify cached coverage archive isolation
         if: inputs.coverage
@@ -93,7 +93,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/coverage-build.log" --
           python3 .github/scripts/ci_resources.py coverage-build
-          cargo llvm-cov nextest-archive --package nyxid
+          cargo llvm-cov nextest-archive --package nyxid --package nyxid-core
           --archive-file backend-tests.tar.zst --no-clean
       - name: Record full test inventory
         env:
@@ -392,8 +392,8 @@ jobs:
           # report reads archive metadata but does not extract object files.
           # Restore the original instrumented objects beside the merged counters.
           tar --zstd -xf backend-tests.tar.zst -C target/llvm-cov-target
-          cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --lcov --output-path coverage-backend.lcov
-          cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --json --summary-only --output-path coverage-backend.raw.json
+          cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --package nyxid-core --lcov --output-path coverage-backend.lcov
+          cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --package nyxid-core --json --summary-only --output-path coverage-backend.raw.json
           python3 .github/scripts/coverage_summary.py backend "Backend (nyxid)" 73 coverage-backend.raw.json coverage-backend.json
       - name: Identify coverage measurement inputs
         if: inputs.coverage
@@ -428,7 +428,7 @@ jobs:
           key: coverage-backend-base-v2-${{ github.sha }}-${{ steps.coverage-identity.outputs.fingerprint }}
       - name: Enforce coverage gate (head)
         if: inputs.coverage
-        run: cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --fail-under-lines 73
+        run: cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --package nyxid-core --fail-under-lines 73
       - name: Upload coverage artifact
         if: always() && inputs.coverage
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

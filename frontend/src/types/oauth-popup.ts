@@ -1,4 +1,4 @@
-/** Mirrors backend/src/models/oauth_flow_kind.rs. */
+/** Mirrors nyxid-core/src/models/oauth_flow_kind.rs. */
 export const OAUTH_FLOW_TOKENS = ["cc", "kc", "pc", "sa", "wz", "sl"] as const;
 export type OAuthFlowKind = (typeof OAUTH_FLOW_TOKENS)[number];
 

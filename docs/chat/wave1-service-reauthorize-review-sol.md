@@ -76,7 +76,7 @@ three serde attributes and adjusting an existing helper.
 The other five facts do exist: `id`, `status`, and `is_active` are stable response fields;
 `granted_scopes` and `last_authorized_at` are on `KeyResponse` and mapped from `KeyView`;
 the six credential statuses are documented on `UserApiKey.status` at
-`backend/src/models/user_api_key.rs:68-80`. The plan is correct about `origin/main`, but
+`nyxid-core/src/models/user_api_key.rs:68-80`. The plan is correct about `origin/main`, but
 not about the actual build starting point mandated for this task.
 
 **Concrete fix.** After this review commit, port only `206720f5` before applying B2. Do
@@ -150,7 +150,7 @@ scope superset.
 ### 5. The proposed expiry-less derivation incorrectly labels `pending_auth` as an active OAuth connection
 
 **Evidence.** `UserApiKey.status` includes `pending_auth`
-(`backend/src/models/user_api_key.rs:68-80`). The helper first maps only terminal states
+(`nyxid-core/src/models/user_api_key.rs:68-80`). The helper first maps only terminal states
 to `expired`, then derives from `expires_at`
 (`backend/src/services/unified_key_service.rs:3803-3821` on `origin/main`). B2 says every
 non-terminal expiry-less OAuth row should become `active`; that includes a placeholder
@@ -176,7 +176,7 @@ both forbidden normalized field names and secret-shaped strings
 `KeyResponse` contains user-controlled display strings, URLs, custom User-Agent, default
 headers, and WebSocket injection configuration, not just the six evidence fields
 (`backend/src/handlers/keys.rs:414-531`). Sensitive default-header values are redacted at
-the response boundary (`backend/src/models/default_request_header.rs:333-364`), but a
+the response boundary (`nyxid-core/src/models/default_request_header.rs:333-364`), but a
 non-sensitive value or label that happens to match `Bearer ...` or the NyxID-key regex
 still causes a malformed evidence read.
 

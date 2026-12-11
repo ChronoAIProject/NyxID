@@ -30,5 +30,5 @@ The following review items are **deferred by owner for demo**:
 - F2: Separate sender-owned control text from rich reference input before allowing quoted owner controls (`backend/src/services/telegram_input.rs`, `backend/src/handlers/nyxbot.rs`, `backend/src/handlers/nyxbot_thread_follow.rs`, `backend/src/services/platform_manager_transport.rs`); the current conservative quote refusal stays in place.
 - F3: Hoist UTF-16 encoding out of the entity loop (`backend/src/services/telegram_input.rs::linked_text`).
 - F5: Restrict proof scrubbing to generated alphabets/case and recognized contexts to avoid ordinary-reference false positives (`backend/src/services/telegram_input.rs::scrub`).
-- F7: Bound terminal multipart receipt retention while preserving pending/uncertain receipts and preventing replay after expiry (`backend/src/services/channel_text_delivery.rs`, `backend/src/models/channel_text_delivery.rs`).
+- F7: Bound terminal multipart receipt retention while preserving pending/uncertain receipts and preventing replay after expiry (`backend/src/services/channel_text_delivery.rs`, `nyxid-core/src/models/channel_text_delivery.rs`).
 - F8: Seed the default help library only at startup and make missing-library reads fail explicitly (`backend/src/services/platform_help_service.rs`).

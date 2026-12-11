@@ -24,6 +24,6 @@ Lago unset. User and service identifiers were replaced with deterministic dummy
 UUIDs and public digests with fixture strings. These catalog fixtures follow `ServiceResponse` / `ServiceListResponse` in
 `backend/src/handlers/services.rs` and `EndpointResponse` /
 `EndpointListResponse` in `backend/src/handlers/endpoints.rs`. Endpoint execution
-and response defaults follow `backend/src/models/service_endpoint.rs`. The full
+and response defaults follow `nyxid-core/src/models/service_endpoint.rs`. The full
 rendered template test exercises every authored field, with service and endpoint
 responses kept separate as on the API.

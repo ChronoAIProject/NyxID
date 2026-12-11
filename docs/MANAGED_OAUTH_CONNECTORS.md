@@ -243,7 +243,7 @@ families keep their current NyxID providers and are not duplicated here.
 - [Calendly OAuth app setup](https://developer.calendly.com/creating-an-oauth-app),
   [single-use refresh-token guide](https://developer.calendly.com/docs/authentication/refresh-token-rotation-guide),
   and [ClickUp OAuth authentication](https://developer.clickup.com/docs/authentication).
-- NyxID implementation: `backend/src/models/provider_config.rs`,
+- NyxID implementation: `nyxid-core/src/models/provider_config.rs`,
   `backend/src/services/user_token_service.rs`,
   `backend/src/services/user_credentials_service.rs`,
   `backend/src/services/provider_service.rs`, and

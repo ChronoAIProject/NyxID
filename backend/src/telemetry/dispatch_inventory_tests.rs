@@ -40,6 +40,8 @@ fn all_track_and_vendor_dispatch_paths_are_reviewed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Inventory::new();
     visit(&root, &root, &mut found);
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src");
+    visit(&core, &core, &mut found);
     let expected: Inventory = [
         // Startup-only validated destination construction; performs no I/O.
         ("config.rs", "parse_inner", 1),

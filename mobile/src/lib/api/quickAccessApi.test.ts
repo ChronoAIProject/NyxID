@@ -38,7 +38,7 @@ test("the default list is the rail's original five, and the closed destination l
     ),
     customized: false,
   });
-  // backend/src/models/user.rs QuickAccessDestination, in the same order.
+  // nyxid-core/src/models/user.rs QuickAccessDestination, in the same order.
   assert.deepEqual(
     [...QUICK_ACCESS_DESTINATIONS],
     [

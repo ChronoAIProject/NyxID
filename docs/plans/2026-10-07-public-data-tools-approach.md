@@ -242,8 +242,8 @@ No runtime implementation is part of this design change. Live authenticated sour
 - [Catalog and OpenAPI discovery](../API_DISCOVERY.md) explains curated overlays and operation publication.
 - [Platform keys and billing](../PLATFORM_KEYS_AND_INFERENCE.md) describes live credential ACLs, automatic connections, and price views.
 - [`frontend/src/pages/keys.tsx`](../../frontend/src/pages/keys.tsx) currently mixes automatic and manually managed connections through the auto-connected filter.
-- [`backend/src/models/downstream_service.rs`](../../backend/src/models/downstream_service.rs) defines catalog categories and platform credentials.
-- [`backend/src/models/service_endpoint.rs`](../../backend/src/models/service_endpoint.rs) defines operation risk and generation.
+- [`nyxid-core/src/models/downstream_service.rs`](../../nyxid-core/src/models/downstream_service.rs) defines catalog categories and platform credentials.
+- [`nyxid-core/src/models/service_endpoint.rs`](../../nyxid-core/src/models/service_endpoint.rs) defines operation risk and generation.
 - [`backend/src/services/unified_key_service.rs`](../../backend/src/services/unified_key_service.rs) provides no-auth and platform provisioning.
 - [`backend/src/services/mcp_service.rs`](../../backend/src/services/mcp_service.rs) provides tool discovery, word ranking, and dispatch.
 - [Specialist authority](../chat/09-nyxbot-orchestrator.md) describes explicit service grants and the exclusion of automatic services.

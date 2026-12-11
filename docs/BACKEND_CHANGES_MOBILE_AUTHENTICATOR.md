@@ -49,7 +49,7 @@ This round of backend changes supports the NyxID Mobile Authenticator app:
 
 ## 3. Model Changes
 
-### 3.1 `ApprovalRequest` (`backend/src/models/approval_request.rs`)
+### 3.1 `ApprovalRequest` (`nyxid-core/src/models/approval_request.rs`)
 
 - **New field**: `decision_idempotency_key: Option<String>`  
   - Persisted when a decision is made with an `Idempotency-Key` header; used to detect idempotent replays.

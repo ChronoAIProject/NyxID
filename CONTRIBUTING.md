@@ -124,12 +124,12 @@ NyxID follows a strict layered architecture. Understand these boundaries before 
 handlers/ --> services/ --> models/
 ```
 
-- **models/** -- Plain structs with serde derive macros and a `COLLECTION_NAME` constant. No business logic.
+- **nyxid-core/src/models/** -- Plain structs with serde derive macros and a `COLLECTION_NAME` constant. No business logic.
 - **services/** -- Business logic. Takes `&mongodb::Database` and `&str` for IDs. No HTTP types.
 - **handlers/** -- HTTP layer only. Converts `AuthUser.user_id` (Uuid) to `String` before calling services. Uses **dedicated response structs** -- never serialize model structs directly to API responses.
 - **crypto/** -- Cryptographic operations (JWT, AES, password hashing, token generation).
 - **mw/** -- Axum middleware (auth extraction, rate limiting, security headers).
-- **errors/** -- Centralized error types (`AppError` enum with `thiserror`).
+- **nyxid-core/src/errors/** -- Centralized error types (`AppError` enum with `thiserror`).
 
 ### Adding a New Endpoint
 

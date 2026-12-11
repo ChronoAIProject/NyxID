@@ -72,7 +72,7 @@ Initial history review at `9bb33bcf`; options integration and affected service-m
 | --- | --- |
 | `frontend/src/pages/keys.tsx`, `KeyCardContent` and table rows | The screenshot is the unified service-instance card, not the platform catalog `ServiceCard`. |
 | `frontend/src/pages/key-detail.tsx`, `KeyDetailPage` | Overview and Advanced already exist. Platform-managed instances take a separate rendering branch. |
-| `backend/src/models/user_service.rs` | Stores `created_at`, `updated_at`, and `state_version`, but no creator/editor fields. |
+| `nyxid-core/src/models/user_service.rs` | Stores `created_at`, `updated_at`, and `state_version`, but no creator/editor fields. |
 | `backend/src/services/unified_key_service.rs`, `build_key_view` | Assembles service, endpoint, and credential data but exposes the service row's timestamps. |
 | `backend/src/handlers/keys.rs`, `update_key` | A single request can update several records and perform node delivery. History cannot be inferred solely from the HTTP result or the submitted body. |
 | `backend/src/handlers/user_endpoints.rs` and `user_api_keys_external.rs` | Endpoint and credential edits have separate routes. Shared credentials may affect several service instances. |

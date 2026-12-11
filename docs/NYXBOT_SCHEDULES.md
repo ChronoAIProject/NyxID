@@ -26,7 +26,7 @@ bots or billing.
 
 ## Existing pieces to build on (read first)
 
-- **Triggers:** `backend/src/models/trigger.rs`,
+- **Triggers:** `nyxid-core/src/models/trigger.rs`,
   `backend/src/services/trigger_service.rs`, `backend/src/handlers/` trigger
   routes, `AGENTS.md` Critical Rule 14 "Connection Webhooks and Triggers". Today a trigger is an
   inbound webhook (token or HMAC verified) delivered to a webhook URL, a device
