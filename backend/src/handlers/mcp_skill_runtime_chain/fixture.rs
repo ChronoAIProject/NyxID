@@ -215,11 +215,13 @@ impl Chain {
             .assert_published_requests(count, &self.f, &self.connection.marker)
             .await;
         assert_eq!(self.registry.writes().await, writes + 1);
+        self.registry.assert_publication_count(verb, id, 1).await;
         assert_eq!(
             self.decide(card, &self.f.owner, "allow").await.unwrap()["status"],
             "used"
         );
         assert_eq!(self.registry.writes().await, writes + 1);
+        self.registry.assert_publication_count(verb, id, 1).await;
         self.assert_pin(&published).await;
         published
     }
@@ -311,7 +313,7 @@ impl Chain {
     }
 
     pub(super) async fn close(self) {
-        self.registry.server.verify().await;
+        self.registry.assert_no_unexpected_requests();
         self.f.state.db.drop().await.unwrap();
     }
 }

@@ -22,6 +22,8 @@ use uuid::Uuid;
 mod authority;
 #[path = "mcp_skill_runtime_chain/connections.rs"]
 mod connections;
+#[path = "mcp_skill_runtime_chain/diagnostics.rs"]
+mod diagnostics;
 #[path = "mcp_skill_runtime_chain/fixture.rs"]
 mod fixture;
 #[path = "mcp_skill_runtime_chain/org.rs"]

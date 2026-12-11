@@ -1,11 +1,11 @@
 use super::*;
 use std::{
     io::{Cursor, Read},
-    sync::atomic::AtomicU8,
+    sync::atomic::{AtomicU8, AtomicUsize},
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path, query_param},
+    matchers::{any, method, path, query_param},
 };
 
 pub(super) struct Published {
@@ -34,12 +34,14 @@ pub(super) enum Download {
 pub(super) struct Registry {
     pub(super) server: MockServer,
     mode: Arc<AtomicU8>,
+    unexpected: Arc<AtomicUsize>,
     org_acl: Arc<std::sync::Mutex<Option<OrgAcl>>>,
 }
 
 impl Registry {
     pub(super) async fn new() -> Self {
         let server = MockServer::start().await;
+        let unexpected = Arc::new(AtomicUsize::new(0));
         Mock::given(method("POST"))
             .and(path("/api/v1/skill-format/validate"))
             .respond_with(
@@ -48,9 +50,20 @@ impl Registry {
             )
             .mount(&server)
             .await;
+        // A matching fallback avoids Wiremock's raw-request failure formatter.
+        let unexpected_requests = unexpected.clone();
+        Mock::given(any())
+            .respond_with(move |_: &wiremock::Request| {
+                unexpected_requests.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(404)
+            })
+            .with_priority(255)
+            .mount(&server)
+            .await;
         Self {
             server,
             mode: Arc::new(AtomicU8::new(0)),
+            unexpected,
             org_acl: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -106,6 +119,29 @@ impl Registry {
                     && matches!(request.method.as_str(), "POST" | "PUT")
             })
             .count()
+    }
+
+    pub(super) async fn assert_publication_count(&self, verb: &str, id: &str, expected: usize) {
+        let mutation_path = publication_path(verb, id);
+        let count = self
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() == verb && request.url.path() == mutation_path
+            })
+            .count();
+        assert_eq!(count, expected, "unexpected publication request count");
+    }
+
+    pub(super) fn assert_no_unexpected_requests(&self) {
+        assert_eq!(
+            self.unexpected.load(Ordering::SeqCst),
+            0,
+            "unexpected registry request count"
+        );
     }
 
     pub(super) async fn assert_download(
@@ -185,15 +221,9 @@ impl Registry {
             markdown,
             reference,
         };
-        let mutation_path = if verb == "PUT" {
-            format!("/api/v1/skills/{id}")
-        } else {
-            "/api/v1/skills".to_owned()
-        };
         Mock::given(method(verb))
-            .and(path(mutation_path))
+            .and(path(publication_path(verb, id)))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"guid":id}})))
-            .expect(1)
             .mount(&self.server)
             .await;
         let metadata = json!({"data":{"guid":id,"name":p.name,"version":p.version,"skillHash":p.sha256,"description":"Weekly review","isPrivate":true,"createdBy":f.owner,"sharedWithUsers":[],"sharedWithOrgs":[],"grants":[],"metadata":{"category":"plain"}}});
@@ -274,6 +304,14 @@ impl Registry {
         for request in phase {
             self.assert_identity(request, f, marker);
         }
+    }
+}
+
+fn publication_path(verb: &str, id: &str) -> String {
+    if verb == "PUT" {
+        format!("/api/v1/skills/{id}")
+    } else {
+        "/api/v1/skills".to_owned()
     }
 }
 
