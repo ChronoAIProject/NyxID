@@ -193,11 +193,14 @@ export function BillingAllowanceDetails({
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     groups[0] ? [groups[0].selectionId] : [],
   );
+  const [pickerOpen, setPickerOpen] = useState(false);
   const selected = groups.filter((group) => selectedIds.includes(group.selectionId));
   if (!groups.length) return null;
   return (
     <div className="allowance-explorer">
       <BillingMetricPicker
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
         values={selected.map(({ selectionId }) => selectionId)}
         onChange={setSelectedIds}
         options={groups.map(({ selectionId, rows }) => {
@@ -227,7 +230,9 @@ export function BillingAllowanceDetails({
       />
       <div role="region" aria-label={translateUi("Selected allowance balances")}>
         {selected.length === 0 ? (
-          <p className="empty-inline">{translateUi("Select metrics to inspect allowance balances.")}</p>
+          <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>
+            {translateUi("Select metrics to inspect allowance balances.")}
+          </Button>
         ) : (
           selected.map(({ periodKey, rows }) => (
             <div className="allowance-inspector" key={periodKey}>
