@@ -10,9 +10,11 @@ export const DESKTOP_OWNER_FIELD_MAX_BYTES = 16384;
 /** Maximum raw UTF-8 bytes accepted by a single `type_text` frame. */
 export const DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES = 8192;
 
-// At ~45 ms per unmapped key, 650 takes ~29 s, leaving half the legacy
-// 60 s signing window for input queued immediately after the paste.
-export const LEGACY_PASTE_MAX_SLOW_CHARS = 650;
+// Legacy nodes type unmapped keys at ~45 ms each and stop answering the
+// backend's 10 s desktop heartbeat until they finish. The viewer drops a
+// desktop after 30 s without a heartbeat, so typing must end within ~20 s.
+// 250 takes ~11 s, which also leaves the 60 s signing window for queued keys.
+export const LEGACY_PASTE_MAX_SLOW_CHARS = 250;
 
 const TYPE_TEXT_WRAPPER_BYTES = textEncoder.encode(
   JSON.stringify({ tool: "type_text", arguments: { text: "" } }),

@@ -816,11 +816,14 @@ logging to a website and then hand back the control to nyxbot".
     into ordered code-point-aligned frames and refuses larger pastes before
     sending any frame, showing the paste size and remaining allowance.
     If the flag is absent or false, each paste must fit in one frame, stay within
-    the remaining field budget and contain at most 650 code points above U+00FF.
+    the remaining field budget and contain at most 250 code points above U+00FF.
     Older Linux nodes type characters missing from the X11 keymap inline while
-    reading their socket. At an estimated 45 ms per such character, 650 takes
-    about 29 seconds, leaving time for the following key in the 60-second
-    signature window. Actual timing depends on the keymap and machine load.
+    reading their socket, so they do not answer the backend's 10-second desktop
+    heartbeat until typing ends. The viewer closes a desktop after 30 seconds
+    without a heartbeat. At an estimated 45 ms per such character, 250 takes
+    about 11 seconds, which stays inside that window and leaves time for the
+    following key in the 60-second signature window. Actual timing depends on
+    the keymap and machine load.
     The viewer refuses the entire paste when it exceeds a legacy paste limit
     and explains that a machine update enables long pastes. The node
     processes binary `Kind::Input` frames strictly in FIFO sequence order per
