@@ -18,7 +18,9 @@ use crate::{
 const ACTIVE: &str = "c1-allocated-v2-active.json";
 const ACTIVE_STREAM: &str = "00000000-0000-4000-8000-000000000001";
 
-pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, setup: &Value) {
+mod partial;
+
+pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, case_id: &str, setup: &Value) {
     if let Some(available) = setup["provider_available"].as_bool() {
         f.provider.available.store(available, Ordering::SeqCst);
     }
@@ -37,10 +39,14 @@ pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, setup: &Value
     }
     if let Some(prior) = setup.get("predecessor").filter(|value| !value.is_null()) {
         assert_eq!(setup["apply_all_other_eligible_components"], false);
-        assert_eq!(
-            metric(f, prior, false).await.unwrap(),
-            FactApplicationStatus::Applied
-        );
+        if case_id == "c1-partial-components" {
+            partial::seed_predecessor(f, prior).await;
+        } else {
+            assert_eq!(
+                metric(f, prior, None).await.unwrap(),
+                FactApplicationStatus::Applied
+            );
+        }
     }
 }
 
@@ -117,7 +123,14 @@ async fn drain(f: &Fixture, config: &AppConfig, target: Option<&str>) {
     panic!("golden application pass exceeded its bound");
 }
 
-pub(super) async fn operation(f: &Fixture, fixture: &Configurable, action: &str, step: &Value) {
+pub(super) async fn operation(
+    f: &Fixture,
+    fixture: &Configurable,
+    router: &Router,
+    case_id: &str,
+    action: &str,
+    step: &Value,
+) {
     match action {
         "enable_prospective_policy" => install_policy(f, &Value::Null).await,
         "process_applications" => {
@@ -131,21 +144,20 @@ pub(super) async fn operation(f: &Fixture, fixture: &Configurable, action: &str,
             }
         }
         "apply_validated_metric" | "retry_application" => {
+            if case_id == "c1-partial-components" {
+                partial::run(f, fixture, router, action == "retry_application", step).await;
+                return;
+            }
             let candidate = &step["candidate"];
             let before = wallet(f).await.pending_lago_debits;
             let ledger = f.db.collection::<Document>("billing_ledger");
             let ledger_before = ledger.count_documents(doc! {}).await.unwrap();
-            let incomplete = fixture.setup["apply_all_other_eligible_components"] == false
-                && candidate["evidence_revision"] == "2"
-                && fixture.setup["predecessor"].is_object()
-                && (step["expected_result"] == "event_pending"
-                    || step["operation"] == "retry_application" && ledger_before == 1);
-            let result = metric(f, candidate, incomplete).await;
+            let result = metric(f, candidate, None).await;
             match step["expected_result"].as_str() {
                 Some("same_application" | "apply_delta_once") => {
                     assert_eq!(result.unwrap(), FactApplicationStatus::Applied);
                 }
-                Some("held" | "event_pending") => {
+                Some("held") => {
                     assert!(matches!(result, Err(Error::Unavailable)))
                 }
                 None => {}
@@ -212,29 +224,11 @@ async fn verify_segments(f: &Fixture, target: &str, setup: &Value) {
 async fn metric(
     f: &Fixture,
     candidate: &Value,
-    incomplete: bool,
+    pin: Option<PriceSegment>,
 ) -> Result<FactApplicationStatus, Error> {
-    let mut event: Value = serde_json::from_slice(&file(ACTIVE)).unwrap();
-    let revision = integer(&candidate["evidence_revision"]);
-    let quantity = integer(&candidate["quantity"]);
-    let rate = Credits::from_pico(integer(&candidate["pinned_rate_pico_per_unit"]).into()).unwrap();
-    let fact = &mut event["facts"][0];
-    assert_eq!(fact["fact_id"], candidate["fact_id"]);
-    assert_eq!(candidate["metric"], "sandbox_cpu_millis_seconds");
-    assert_eq!(
-        i128::from(quantity) * rate.pico(),
-        integer(&candidate["cumulative_pico"]).into()
-    );
-    let start = integer(&fact["start_ms"]);
-    let end = integer(&fact["end_ms"]);
-    let component_width = (end - start) / 1000;
-    assert_eq!(quantity % component_width, 0);
-    fact["evidence_revision"] = json!(revision.to_string());
-    fact["allocation"]["cpu_millis"] = json!((quantity / component_width).to_string());
-    fact["quantities"]["sandbox_cpu_millis_seconds"] = json!(quantity.to_string());
+    let (event, start, end, rate) = candidate_event(candidate);
     let bytes = serde_json::to_vec(&event).unwrap();
     let parsed = parse_event(&bytes).unwrap();
-    assert_eq!(event["producer_namespace"], candidate["producer_namespace"]);
     let wallet = wallet(f).await;
     let target = ProviderTarget {
         wallet_id: wallet.id.clone(),
@@ -257,7 +251,7 @@ async fn metric(
             policy_epoch: candidate["policy_epoch"].as_str().unwrap(),
             target: &target,
             wallet: &wallet,
-            prices: vec![PriceSegment {
+            prices: vec![pin.unwrap_or_else(|| PriceSegment {
                 start_ms: start,
                 end_ms: end,
                 rate_card_id: "fixture-card".into(),
@@ -265,15 +259,32 @@ async fn metric(
                 lago_metric_code: "fixture-cpu".into(),
                 rate,
                 tax: Some(crate::services::billing::taxes::zero_snapshot()),
-            }],
+            })],
         },
     )
     .await;
-    // A missing sibling component invalidates the whole fact transaction.
-    let result = if incomplete {
-        result.and(Err(Error::Unavailable))
-    } else {
-        result
-    };
     transaction_service::finish(&mut session, result).await
+}
+
+fn candidate_event(candidate: &Value) -> (Value, i64, i64, Credits) {
+    let mut event: Value = serde_json::from_slice(&file(ACTIVE)).unwrap();
+    let revision = integer(&candidate["evidence_revision"]);
+    let quantity = integer(&candidate["quantity"]);
+    let rate = Credits::from_pico(integer(&candidate["pinned_rate_pico_per_unit"]).into()).unwrap();
+    let fact = &mut event["facts"][0];
+    assert_eq!(fact["fact_id"], candidate["fact_id"]);
+    assert_eq!(candidate["metric"], "sandbox_cpu_millis_seconds");
+    assert_eq!(
+        i128::from(quantity) * rate.pico(),
+        integer(&candidate["cumulative_pico"]).into()
+    );
+    let start = integer(&fact["start_ms"]);
+    let end = integer(&fact["end_ms"]);
+    let component_width = (end - start) / 1000;
+    assert_eq!(quantity % component_width, 0);
+    fact["evidence_revision"] = json!(revision.to_string());
+    fact["allocation"]["cpu_millis"] = json!((quantity / component_width).to_string());
+    fact["quantities"]["sandbox_cpu_millis_seconds"] = json!(quantity.to_string());
+    assert_eq!(event["producer_namespace"], candidate["producer_namespace"]);
+    (event, start, end, rate)
 }

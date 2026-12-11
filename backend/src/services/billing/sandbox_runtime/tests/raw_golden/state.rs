@@ -32,7 +32,10 @@ impl Configurable {
             f.db.collection::<Document>(crate::models::service_account::COLLECTION_NAME);
         let scopes = format!("{READ_SCOPE} {WRITE_SCOPE}");
         accounts
-            .update_one(doc! {"_id":actor}, doc! {"$set":{"allowed_scopes":&scopes}})
+            .update_one(
+                doc! {"_id":actor},
+                doc! {"$set":{"allowed_scopes":&scopes,"credential_generation":0_i64}},
+            )
             .await
             .unwrap();
         let mut account = accounts
@@ -77,7 +80,13 @@ impl Configurable {
         bearer
     }
 
-    pub(super) async fn configure_case(&mut self, f: &Fixture, initial: &Value, setup: &Value) {
+    pub(super) async fn configure_case(
+        &mut self,
+        f: &Fixture,
+        case_id: &str,
+        initial: &Value,
+        setup: &Value,
+    ) {
         if initial["ingest_enabled"] == false {
             self.state.config.sandbox_usage.ingest = false;
         }
@@ -88,7 +97,7 @@ impl Configurable {
                 .unwrap();
         }
         self.setup = setup.clone();
-        finance::configure(f, &mut self.state.config, setup).await;
+        finance::configure(f, &mut self.state.config, case_id, setup).await;
     }
 }
 
@@ -297,6 +306,7 @@ pub(super) async fn operation(
     f: &Fixture,
     fixture: &Configurable,
     router: &Router,
+    case_id: &str,
     step: &Value,
     observed: &mut Observations,
 ) {
@@ -339,7 +349,7 @@ pub(super) async fn operation(
         | "process_applications"
         | "apply_validated_metric"
         | "retry_application") => {
-            finance::operation(f, fixture, action, step).await;
+            finance::operation(f, fixture, router, case_id, action, step).await;
         }
         other => panic!("unsupported NyxID operation {other}"),
     }
