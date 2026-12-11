@@ -64,6 +64,8 @@ interface LiveTurn {
   replyCursor?: number;
   replyId?: string;
   replyKey: string;
+  terminal?: "completed" | "failed" | "cancelled";
+  missingReply?: { messageId: string; blockId: string };
   /** A checkpoint must cover every missing event and every delta withheld since. */
   recoverThroughCursor?: number;
 }
@@ -81,8 +83,13 @@ function matchesLiveTurn(turn: LiveTurn, activeTurn: ActiveTurn) {
 
 function restoreReply(turn: LiveTurn, activeTurn: ActiveTurn) {
   const reply = activeTurn.reply;
-  if (!reply || (turn.replyId && turn.replyId !== reply.message_id) ||
-    reply.cursor <= (turn.replyCursor ?? 0) || reply.cursor < (turn.recoverThroughCursor ?? 0)) return;
+  if (turn.terminal || !reply || reply.cursor <= (turn.replyCursor ?? 0) ||
+    reply.cursor < (turn.recoverThroughCursor ?? 0)) return;
+  const missing = turn.missingReply;
+  if (missing) {
+    if (reply.message_id !== missing.messageId || reply.block_id !== missing.blockId ||
+      (turn.streamTurnId && turn.streamTurnId !== activeTurn.turn_id)) return;
+  } else if (turn.replyId && turn.replyId !== reply.message_id) return;
   if (turn.streamTurnId !== activeTurn.turn_id && reply.block_id !== turn.streamBlockId) return;
   if (reply.block_id === turn.streamBlockId) turn.streamTurnId ??= activeTurn.turn_id;
   const message: LiveMessage = {
@@ -101,12 +108,21 @@ function restoreReply(turn: LiveTurn, activeTurn: ActiveTurn) {
   };
   turn.replyCursor = reply.cursor;
   turn.replyId = reply.message_id;
+  turn.missingReply = undefined;
   turn.recoverThroughCursor = undefined;
 }
 
 function applyLiveEvent(turn: LiveTurn, event: DirectTurnEvent) {
-  if (event.event === "message.started" && event.role === "assistant") turn.replyId = event.message_id;
+  if (event.event === "message.started" && event.role === "assistant") {
+    turn.replyId = event.message_id;
+    turn.missingReply = undefined;
+  }
   if ("block_id" in event) turn.streamBlockId = event.block_id;
+  if (event.event === "block.started" && turn.recoverThroughCursor !== undefined &&
+    !turn.state.messages.some((row) => row.id === event.message_id)) {
+    // A block names its reply even when the preceding message.started was lost.
+    turn.missingReply = { messageId: event.message_id, blockId: event.block_id };
+  }
   if (turn.recoverThroughCursor !== undefined && event.event === "block.delta") {
     turn.recoverThroughCursor = event.cursor;
     turn.state = { ...turn.state, lastCursor: event.cursor };
@@ -115,8 +131,8 @@ function applyLiveEvent(turn: LiveTurn, event: DirectTurnEvent) {
   turn.state = applyDirectTurnEvent(turn.state, event);
   if (event.event === "block.started" || event.event === "block.delta" || event.event === "block.completed") {
     // A full block repairs the text only if its message and block actually exist.
-    if (turn.recoverThroughCursor !== undefined &&
-      !turn.state.messages.some((row) => row.blocks.some((block) => block.block_id === event.block_id))) {
+    if (turn.recoverThroughCursor !== undefined && (turn.missingReply ||
+      !turn.state.messages.some((row) => row.blocks.some((block) => block.block_id === event.block_id)))) {
       turn.recoverThroughCursor = event.cursor;
       return;
     }
@@ -277,10 +293,6 @@ export function contextResetCopy(reason: string | null | undefined): string {
   }
 }
 
-function active(row: NyxAgentConversation | undefined): boolean {
-  return Boolean(row?.active_turn);
-}
-
 class NyxAgentDeadlineError extends Error {
   constructor() {
     super("The connection was interrupted. The assistant may still be working.");
@@ -327,6 +339,8 @@ export class NyxAgentTransport {
   private historyApplied = new Map<string, number>();
   private consumedRetries = new Map<string, Set<string>>();
   private acceptedTurns = new Map<string, string>();
+  private endedTurns = new Map<string, Set<string>>();
+  private terminalOutcomes = new Map<string, { turnId: string; status: "completed_text" | "error" | "stopped" }>();
   private reviewCards = new Map<string, string>();
   private live = new Map<string, LiveTurn>();
   private requests = new Set<AbortController>();
@@ -340,13 +354,16 @@ export class NyxAgentTransport {
   /** Per reply: its folded decisions, kept by reference while unchanged. */
   private decisionViews = new Map<string, { key: string; rows: readonly NyxAgentAcknowledgement[] }>();
 
-  private hasSavedCheckpoint(id: string, turn: ActiveTurn, rows: readonly NyxAgentMessage[]) {
-    const replyId = turn.reply?.message_id;
-    if (!replyId) return !!findTurnReply(rows, turn.turn_id);
-    const keys = this.replyKeys.get(id)?.get(turn.turn_id)?.replies;
-    const replyKey = keys?.get(replyId);
-    return rows.some((row) => row.role === "assistant" && !row.voice && row.via !== "voice" &&
-      row.turn_id === turn.turn_id && (row.id === replyId || (replyKey && keys?.get(row.id) === replyKey)));
+  private rememberEndedTurn(id: string, turnId: string) {
+    const ended = this.endedTurns.get(id) ?? new Set<string>();
+    ended.add(turnId);
+    this.endedTurns.set(id, ended);
+  }
+
+  private withoutEndedTurn(conversation: NyxAgentConversation) {
+    const turn = conversation.active_turn;
+    return turn && this.endedTurns.get(conversation.id)?.has(turn.turn_id)
+      ? { ...conversation, active_turn: null } : conversation;
   }
 
   private rememberReplyKeys(id: string, turnId: string, live?: LiveTurn, polledReplyId?: string) {
@@ -402,6 +419,8 @@ export class NyxAgentTransport {
     this.historyApplied.clear();
     this.consumedRetries.clear();
     this.acceptedTurns.clear();
+    this.endedTurns.clear();
+    this.terminalOutcomes.clear();
     this.reviewCards.clear();
     this.views.clear();
     this.replyKeys.clear();
@@ -432,7 +451,11 @@ export class NyxAgentTransport {
   /** The cached row for any thread, whichever agent it belongs to. */
   getConversation(id?: string): NyxAgentConversation | undefined {
     if (!id) return undefined;
-    return this.live.get(id)?.conversation ?? this.histories.get(id)?.conversation ?? this.index.get(id);
+    const live = this.live.get(id);
+    if (live && !live.terminal && !live.settled) return live.conversation;
+    const stored = this.histories.get(id)?.conversation;
+    const indexed = this.index.get(id);
+    return stored?.active_turn || !indexed?.active_turn ? stored ?? indexed ?? live?.conversation : indexed;
   }
 
   /** Drop locally held conversations when an agent is removed or access ends. */
@@ -447,6 +470,8 @@ export class NyxAgentTransport {
       this.histories.delete(row.id);
       this.consumedRetries.delete(row.id);
       this.acceptedTurns.delete(row.id);
+      this.endedTurns.delete(row.id);
+      this.terminalOutcomes.delete(row.id);
       this.reviewCards.delete(row.id);
       this.views.delete(row.id);
       this.replyKeys.delete(row.id);
@@ -487,11 +512,8 @@ export class NyxAgentTransport {
   }
 
   isRunning(id?: string) {
-    return (
-      this.live.has(id ?? "draft") ||
-      active(id ? this.index.get(id) : undefined) ||
-      active(this.getHistory(id)?.conversation)
-    );
+    const live = this.live.get(id ?? "draft");
+    return Boolean(live && !live.terminal && !live.settled) || !!this.getActiveTurnId(id);
   }
 
   /** Every thread, or only one agent's threads when `agentId` is given. */
@@ -519,13 +541,19 @@ export class NyxAgentTransport {
     } while (cursor);
     if (mutationRevision !== this.mutationRevision) return this.getConversations(agentId);
     for (const [id, turn] of this.live) {
-      if (isNyxAgentConversationId(id) && (!agentId || turn.conversation.agent?.id === agentId)) {
+      if (!turn.terminal && !turn.settled && isNyxAgentConversationId(id) && (!agentId || turn.conversation.agent?.id === agentId)) {
         const current = rows.get(id);
         if (current) {
           turn.conversation = { ...turn.conversation, title: current.title, title_source: current.title_source };
         }
         rows.set(id, turn.conversation);
       }
+    }
+    for (const [id, row] of rows) {
+      const reconciled = this.withoutEndedTurn(row);
+      const previous = this.getConversation(id);
+      rows.set(id, reconciled !== row && previous?.active_turn
+        ? { ...reconciled, active_turn: previous.active_turn } : reconciled);
     }
     if (agentId) {
       // Replace only this agent's threads; other agents' rows stay as they are.
@@ -540,6 +568,7 @@ export class NyxAgentTransport {
 
   async history(id: string, beforeSeq?: number, reviewCard?: string | null) {
     const generation = this.identity();
+    const indexedTurnAtRequest = this.index.get(id)?.active_turn;
     const onError = [...this.historyReadObservers].map((observe) => observe(id));
     const request = (this.historyRequests.get(id) ?? 0) + 1;
     this.historyRequests.set(id, request);
@@ -601,19 +630,24 @@ export class NyxAgentTransport {
       page.conversation.active_turn = { ...page.conversation.active_turn, waiting_for_capacity: false, capacity_wait_note_origin: null };
     }
     const live = this.live.get(id);
-    const activeTurn = page.conversation.active_turn;
-    const possibleReplies = (existing?.messages ?? []).filter((message) => !live?.baseMessageIds.has(message.id));
-    const streamStillActive = !!live && !!activeTurn && activeTurn.turn_id === live.streamTurnId;
-    if (activeTurn && !streamStillActive && this.hasSavedCheckpoint(id, activeTurn, possibleReplies)) {
-      // A reconnect can return an active snapshot of an already saved reply.
-      page.conversation.active_turn = existing?.conversation.active_turn ?? null;
+    const previousTurn = existing?.conversation.active_turn;
+    if (!beforeSeq && !page.conversation.active_turn) {
+      for (const observed of [previousTurn, indexedTurnAtRequest]) {
+        if (observed && (!live || live.terminal || live.streamTurnId !== observed.turn_id)) {
+          this.rememberEndedTurn(id, observed.turn_id);
+        }
+      }
+    }
+    const received = page.conversation;
+    page.conversation = this.withoutEndedTurn(received);
+    if (page.conversation !== received && previousTurn && !this.endedTurns.get(id)?.has(previousTurn.turn_id)) {
+      page.conversation.active_turn = previousTurn;
     }
     const checkpoint = page.conversation.active_turn;
-    if (checkpoint) {
-      const previous = existing?.conversation.active_turn;
-      if (previous?.turn_id === checkpoint.turn_id && (previous.reply?.cursor ?? 0) > (checkpoint.reply?.cursor ?? 0)) {
-        checkpoint.reply = previous.reply;
-      }
+    const streamStillActive = !!live && !live.terminal && checkpoint?.turn_id === live.streamTurnId && !!live.streamTurnId;
+    if (checkpoint && previousTurn?.turn_id === checkpoint.turn_id &&
+      (previousTurn.reply?.cursor ?? 0) > (checkpoint.reply?.cursor ?? 0)) {
+      checkpoint.reply = previousTurn.reply;
     }
     if (live) {
       const matchingTurn = checkpoint && matchesLiveTurn(live, checkpoint) ? checkpoint : undefined;
@@ -629,7 +663,7 @@ export class NyxAgentTransport {
       const allRepliesSaved = !!keys && [...keys.replies.values()].every((key) => matchedKeys.has(key));
       const interrupted = settledInterruptedTurn(page, turnId);
       // A saved earlier reply cannot end the reader for a later reply in the turn.
-      const candidate = streamStillActive ? undefined
+      const candidate = streamStillActive || live.missingReply ? undefined
         : allRepliesSaved && active ? active
         : keys && keys.replies.size > 1 ? undefined
         : findTurnReply(stored, turnId, live.replyId) ?? interrupted;
@@ -639,6 +673,7 @@ export class NyxAgentTransport {
           keys.replies.set(settled.id, activeKey || keys.pending);
         }
         live.settled = settled;
+        if (turnId && settled.turn_id === turnId) this.rememberEndedTurn(id, turnId);
         live.controller.abort();
       }
       live.conversation = {
@@ -667,15 +702,22 @@ export class NyxAgentTransport {
       before_seq,
       messages: [...merged.values()].sort((a, b) => a.seq - b.seq),
     };
-    if (checkpoint && !streamStillActive &&
-        this.hasSavedCheckpoint(id, checkpoint, history.messages.filter((message) => !live?.baseMessageIds.has(message.id)))) {
-      history.conversation.active_turn = null;
+    const outcome = this.terminalOutcomes.get(id);
+    if (outcome) {
+      const latestReply = history.messages.at(-1);
+      if ((checkpoint && checkpoint.turn_id !== outcome.turnId) ||
+        (latestReply && latestReply.turn_id !== outcome.turnId && history.messages.some((row) => row.turn_id === outcome.turnId && row.seq < latestReply.seq))) {
+        this.terminalOutcomes.delete(id);
+      }
     }
     this.histories.set(id, history);
     const notice = this.interrupted.get(id);
     const settled = settledInterruptedTurn(history, notice?.turnId);
     if (settled && settled.error_code !== "turn_lost") this.interrupted.delete(id);
-    this.index.set(id, page.conversation);
+    const indexed = this.index.get(id);
+    const observedActive = indexed && this.withoutEndedTurn(indexed).active_turn;
+    this.index.set(id, !page.conversation.active_turn && observedActive
+      ? { ...page.conversation, active_turn: observedActive } : page.conversation);
     this.changed();
     return history;
   }
@@ -750,6 +792,8 @@ export class NyxAgentTransport {
     this.histories.delete(id);
     this.consumedRetries.delete(id);
     this.acceptedTurns.delete(id);
+    this.endedTurns.delete(id);
+    this.terminalOutcomes.delete(id);
     this.reviewCards.delete(id);
     this.views.delete(id);
     this.replyKeys.delete(id);
@@ -820,17 +864,16 @@ export class NyxAgentTransport {
   }
 
   /**
-   * The turn this page currently sees running, live or polled. Loaded
-   * history is authoritative, including its explicit idle state; the index is
-   * only a fallback before history loads, since a slower index page can land
-   * after a newer history snapshot.
+   * Prefer the local stream and the latest transcript. The index can announce
+   * a new turn before the next transcript read, and ended IDs are fenced in both.
    */
   getActiveTurnId(id?: string): string | undefined {
     const key = id ?? "draft";
-    const live = this.live.get(key)?.conversation.active_turn?.turn_id;
+    const stream = this.live.get(key);
+    const live = stream && !stream.terminal && !stream.settled ? stream.conversation.active_turn?.turn_id : undefined;
     if (live) return live;
-    const history = this.histories.get(key);
-    if (history) return history.conversation.active_turn?.turn_id ?? undefined;
+    const historical = this.histories.get(key)?.conversation.active_turn?.turn_id;
+    if (historical) return historical;
     return this.index.get(key)?.active_turn?.turn_id ?? undefined;
   }
 
@@ -842,7 +885,7 @@ export class NyxAgentTransport {
     const history = this.getHistory(id);
     const observedLive = this.live.get(id ?? "draft");
     const live = observedLive?.settled ? undefined : observedLive;
-    const conversation = live?.conversation ?? history?.conversation ?? this.index.get(id ?? "");
+    const conversation = id ? this.getConversation(id) : live?.conversation;
     let messages: ChatMessage[] = (history?.messages ?? []).map((message) => {
       const cached = this.settledViews.get(message);
       if (cached) return cached;
@@ -894,7 +937,7 @@ export class NyxAgentTransport {
     const turnStatus = conversation
       ? deriveTurnStatus({
           activeTurn: conversation.active_turn,
-          live: Boolean(live),
+          live: Boolean(live && !live.terminal),
           pendingApproval: Boolean(
             (history?.acknowledgements ?? []).some((row) => row.status === "pending")
             || (history?.approvals ?? []).some((row) => pendingChatApproval(row, Date.now())),
@@ -944,11 +987,12 @@ export class NyxAgentTransport {
 
       const additions = optimistic.filter((message) => message.role === "assistant" || !matchingUser)
         .map((message) => {
-          const streaming = message.role === "assistant" && message.id === activeReplyId;
+          const activeReply = message.role === "assistant" && message.id === activeReplyId;
+          const streaming = activeReply && !live.terminal;
           const settled = settledMessages.get(message.id);
           const settledView = settled && this.settledViews.get(settled);
           if (!streaming && settledView) return settledView;
-          const cached = streaming ? undefined : this.liveViews.get(message);
+          const cached = activeReply ? undefined : this.liveViews.get(message);
           if (cached && cached.id === id && cached.settled === settled) return cached.view;
           const view: ChatMessage = {
             actionOutcome: settled?.action_outcome,
@@ -958,12 +1002,12 @@ export class NyxAgentTransport {
             renderKey: message.role === "assistant" ? currentKeys?.replies.get(message.id) : undefined,
             role: settled?.role ?? message.role,
             feedback: supportedFeedback(settled?.feedback),
-            errorCode: settled?.error_code ?? (streaming ? live.state.activeTurn?.error?.code : undefined),
-            error: streaming && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
+            errorCode: settled?.error_code ?? (activeReply ? live.state.activeTurn?.error?.code : undefined),
+            error: activeReply && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
             channelDelivery: settled?.turn_metadata?.channel_delivery,
-            turnMetadata: streaming ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata
+            turnMetadata: activeReply ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata
               ? { attempts: settled.turn_metadata.attempts, capacityWaitMs: settled.turn_metadata.capacity_wait_ms } : undefined,
-            errorDetail: streaming && live.state.activeTurn?.error?.stage ? {
+            errorDetail: activeReply && live.state.activeTurn?.error?.stage ? {
               failureReason: live.state.activeTurn.turnMetadata?.failureReason,
               attempts: live.state.activeTurn.error.attempts, capacityWaitMs: live.state.activeTurn.error.capacity_wait_ms,
               stage: live.state.activeTurn.error.stage,
@@ -981,7 +1025,7 @@ export class NyxAgentTransport {
             turnId: settled?.turn_id ?? (message.role === "assistant" ? liveTurnId : undefined),
             content: message.blocks.map((block) => block.text).join("\n\n"),
             timestamp: Date.parse(message.created_at),
-            status: streaming ? (live.state.activeTurn?.status === "failed" ? "error" : "streaming") : "complete",
+            status: activeReply && live.state.activeTurn?.status === "failed" ? "error" : streaming ? "streaming" : "complete",
             ...(streaming ? { turnStatus } : {}),
             ...(message.attachments?.length
               ? images(id, message.attachments)
@@ -989,12 +1033,12 @@ export class NyxAgentTransport {
                 ? liveActivity
                 : settledImages.get(message.id)),
           };
-          if (!streaming) this.liveViews.set(message, { id, settled, view });
+          if (!activeReply) this.liveViews.set(message, { id, settled, view });
           return view;
         });
       messages.push(...additions);
     }
-    const running = Boolean(live || conversation?.active_turn);
+    const running = Boolean((live && !live.terminal) || conversation?.active_turn);
     const liveSettled = live?.state.activeTurn && ["completed", "failed", "cancelled"].includes(live.state.activeTurn.status);
     if (running && !liveSettled && !messages.some((message) => message.role === "assistant" && message.renderKey === activeRenderKey && activeRenderKey !== undefined)) {
       messages.push({
@@ -1132,11 +1176,11 @@ export class NyxAgentTransport {
       expectedTurnCount: messages.filter((message) => message.role === "user" && !message.steering).length,
       status: running
         ? "streaming"
-        : tail?.error_code === "cancelled"
+        : this.terminalOutcomes.get(id ?? "draft")?.status ?? (tail?.error_code === "cancelled"
           ? "stopped"
           : tail?.status === "failed"
             ? "error"
-            : "completed_text",
+            : "completed_text"),
     };
   }
 
@@ -1322,6 +1366,7 @@ export class NyxAgentTransport {
             if (event.event === "turn.status") {
               if (turn.streamTurnId && turn.streamTurnId !== event.turn_id) {
                 turn.replyId = undefined;
+                turn.missingReply = undefined;
                 turn.streamBlockId = undefined;
                 turn.recoverThroughCursor = undefined;
                 turn.replyCursor = undefined;
@@ -1338,6 +1383,7 @@ export class NyxAgentTransport {
                 onAdopt(key);
               }
               turn.streamTurnId = event.turn_id;
+              if (this.terminalOutcomes.get(key)?.turnId !== event.turn_id) this.terminalOutcomes.delete(key);
               if (event.engine_accepted) this.acceptedTurns.set(key, event.turn_id);
               const accepted = this.acceptedTurns.get(key) === event.turn_id;
               const previous = turn.conversation.active_turn?.turn_id === event.turn_id
@@ -1402,9 +1448,21 @@ export class NyxAgentTransport {
               turn.retrying = false;
             }
             applyLiveEvent(turn, event);
-            this.changed();
             if (event.event === "turn.completed") {
               terminal = true;
+              turn.terminal = event.status;
+              this.rememberEndedTurn(key, event.turn_id);
+              const history = this.histories.get(key);
+              this.terminalOutcomes.set(key, {
+                turnId: event.turn_id,
+                status: event.status === "cancelled" || event.error?.code === "cancelled" ? "stopped"
+                  : event.status === "failed" ? "error" : "completed_text",
+              });
+              turn.conversation = this.withoutEndedTurn(turn.conversation);
+              if (history) this.histories.set(key, { ...history, conversation: this.withoutEndedTurn(history.conversation) });
+              const indexed = this.index.get(key);
+              if (indexed) this.index.set(key, this.withoutEndedTurn(indexed));
+              this.changed();
               if (event.status === "failed" && event.error?.code !== "cancelled") {
                 reportFailure(undefined, event.error?.code ?? "other", event.turn_id);
               }
@@ -1413,6 +1471,7 @@ export class NyxAgentTransport {
               }
               break; // A terminal event owns the outcome, including trailing transport cleanup.
             }
+            this.changed();
           }
           if (terminal) break;
         }
@@ -1449,9 +1508,10 @@ export class NyxAgentTransport {
       streamError = error;
     } finally {
       this.requests.delete(controller);
-      if (generation === this.generation) {
+      if (generation === this.generation && this.live.get(key) === turn) {
         if (adopted) await this.history(key).catch(() => undefined);
-        this.current(generation);
+      }
+      if (generation === this.generation && this.live.get(key) === turn) {
         // Keep text already received if the connection fails between checkpoints.
         const history = this.histories.get(key);
         const activeTurn = history?.conversation.active_turn;

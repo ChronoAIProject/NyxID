@@ -892,13 +892,16 @@ export function useAssistant(
 
   async function loadOlder() {
     const id = selected.current;
-    const before = latestHistory.current?.before_seq;
-    if (!id || !before || loadingOlder) return;
+    const currentHistory = latestHistory.current;
+    const before = currentHistory?.before_seq;
+    if (!id || !currentHistory || !before || loadingOlder) return false;
+    const firstSeq = currentHistory.messages[0]?.seq ?? before;
     const localEpoch = epoch.current;
     const operation = reopenSequence.current;
     setLoadingOlder(true);
     try {
-      await refreshHistory(id, before);
+      const history = await refreshHistory(id, before);
+      return (history?.messages[0]?.seq ?? firstSeq) < firstSeq;
     } catch (cause) {
       if (
         mounted.current &&
@@ -907,6 +910,7 @@ export function useAssistant(
         reopenSequence.current === operation
       )
         setError(() => (errorMessage(cause)));
+      return false;
     } finally {
       if (
         mounted.current &&

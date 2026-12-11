@@ -1853,11 +1853,16 @@ text while it continues reading the stream. A checkpoint for the same turn
 replaces the text when its cursor covers every missing event and withheld
 delta, including when it equals the last received cursor. Older checkpoints
 leave recovery to the next history refresh. A full block can also restore the
-text. The browser then appends only newer deltas in order.
+text. If a gap obscures a new reply's start, a received block and a checkpoint
+with the same turn, reply and block recover its identity. The browser then
+appends only newer deltas in order.
 History checkpoints also provide partial replies after reload or connection
 loss, including across replicas.
-A durable reply discovered through history immediately replaces a stalled live
-view and closes its reader on Web. Recovery never resends the initiating request.
+Web keeps an explicitly active turn running, including after reload and between
+durable replies. Once current history shows the turn idle, its durable replies
+can replace a stalled live view and close its reader. A terminal stream event
+settles its turn immediately, and later history or index snapshots for that
+turn cannot restore activity. Recovery never resends the initiating request.
 Web and mobile show an ordinary assistant reply as one transcript row from
 generation through persistence. The row retains a render key through an API
 message ID change. Reconciliation is scoped to the conversation and turn, with
@@ -1870,6 +1875,7 @@ older pages preserve the reading anchor. TanStack Virtual measures Web rows and
 FlatList owns the native reading anchor while follow mode is paused. Loading
 an earlier page also preserves the measured position of the first loaded
 message as the pagination control and virtualized cell measurements change.
+Failed or empty pages release the measured anchor.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
 (two seconds without them). The notification stream reconnects after 45 seconds

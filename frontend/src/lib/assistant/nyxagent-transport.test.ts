@@ -3416,3 +3416,139 @@ it("keeps an explicit second checkpoint on reconnect when only the first reply i
     { id: first.id, content: first.text }, { id: "a2", content: "Second is streaming" },
   ]);
 });
+
+describe("reply persistence and turn settlement", () => {
+  const activeTurn = (turn_id = "turn") => ({ turn_id, started_at: start, activities: [], attachments: [] });
+  const checkpoint = (message_id: string, block_id: string, cursor: number, text: string) => ({
+    ...activeTurn(), reply: { message_id, block_id, cursor, text },
+  });
+  const block = (message_id: string, block_id: string, text: string, cursor: number) => ({
+    event: "block.started", message_id, block_id, index: 0, block: { type: "text", block_id, text }, cursor,
+  });
+
+  it.each([false, true])("keeps a reloaded turn active with an already saved reply (checkpoint %s)", async (hasCheckpoint) => {
+    const page = history();
+    const running = hasCheckpoint ? checkpoint("a", "b1", 4, "Answer") : activeTurn();
+    page.conversation.active_turn = running;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => json(endpoint.includes("before_seq=")
+      ? { ...page, conversation: { ...page.conversation, active_turn: null }, messages: [] } : page);
+    const transport = new NyxAgentTransport();
+    await transport.history(id);
+    await transport.history(id, 1);
+    expect(transport.isRunning(id)).toBe(true);
+    expect(transport.getActiveTurnId(id)).toBe("turn");
+    expect(transport.session(id).status).toBe("streaming");
+    expect(transport.session(id).messages.filter((row) => row.id === "a")).toHaveLength(1);
+
+    page.conversation.active_turn = null;
+    await transport.history(id);
+    page.conversation.active_turn = running;
+    await transport.history(id);
+    expect(transport.isRunning(id)).toBe(false);
+  });
+
+  it("recovers a missing second reply start using the matching block and checkpoint", async () => {
+    const page = history();
+    page.messages = page.messages.slice(0, 1);
+    let reader!: ReadableStreamDefaultController<Uint8Array>;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+      ? new Response(new ReadableStream({ start(controller) { reader = controller; } })) : json(page);
+    const transport = new NyxAgentTransport();
+    const sending = transport.send(id, "Question", vi.fn());
+    await vi.waitFor(() => expect(reader).toBeDefined());
+    page.conversation.active_turn = checkpoint("a1", "b1", 4, "First answer");
+    reader.enqueue(sseBytes(runningStatus,
+      { event: "message.started", message_id: "a1", role: "assistant" }, block("a1", "b1", "First answer", 3),
+      { event: "message.completed", message_id: "a1" }, block("a2", "b2", "Second", 6)));
+    const answers = () => transport.session(id).messages.filter((row) => row.role === "assistant");
+    await vi.waitFor(() => expect(transport.getHistory(id)).toBeDefined());
+    expect(answers().map((row) => row.content)).toEqual(["First answer"]);
+    page.conversation.active_turn = checkpoint("a2", "wrong-block", 6, "Wrong block");
+    await transport.history(id);
+    expect(answers().map((row) => row.content)).toEqual(["First answer"]);
+    page.conversation.active_turn = checkpoint("a2", "b2", 6, "Second");
+    await transport.history(id);
+    expect(answers().map((row) => row.content)).toEqual(["First answer", "Second"]);
+    expect(new Set(answers().map((row) => row.renderKey)).size).toBe(2);
+    page.conversation.active_turn = checkpoint("a1", "b1", 7, "Late first checkpoint");
+    await transport.history(id);
+    reader.enqueue(sseBytes({ event: "block.delta", block_id: "b2", text: " answer", cursor: 7 }));
+    await vi.waitFor(() => expect(answers().map((row) => row.content)).toEqual(["First answer", "Second answer"]));
+    reader.enqueue(sseBytes({ event: "turn.completed", turn_id: "turn", status: "completed", error: null, cursor: 8 }));
+    await sending;
+  });
+
+  it.each([
+    ["completed", "completed_text", false], ["failed", "error", false], ["cancelled", "stopped", false],
+    ["completed", "completed_text", true], ["failed", "error", true], ["cancelled", "stopped", true],
+  ] as const)("retains terminal %s as %s when the final read fails: %s", async (status, outcome, fails) => {
+    const page = history();
+    page.messages = page.messages.map((row) => ({ ...row, turn_id: "prior", error_code: "cancelled" }));
+    let reader!: ReadableStreamDefaultController<Uint8Array>;
+    let failHistory = false;
+    let indexTurn = activeTurn();
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+      if (endpoint.endsWith("/turns")) return new Response(new ReadableStream({ start(controller) { reader = controller; } }));
+      if (endpoint.includes("/conversations?")) return json({ conversations: [{ ...page.conversation, active_turn: indexTurn }], next_cursor: null });
+      return failHistory ? json({}, 503) : json(page);
+    };
+    const transport = new NyxAgentTransport();
+    await transport.history(id);
+    const sending = transport.send(id, "Question", vi.fn());
+    await vi.waitFor(() => expect(reader).toBeDefined());
+    reader.enqueue(sseBytes(runningStatus, { event: "message.started", message_id: "a1", role: "assistant" }, block("a1", "b1", "First", 3)));
+    await vi.waitFor(() => expect(transport.session(id).messages.at(-1)?.content).toBe("First"));
+    page.conversation.active_turn = checkpoint("a1", "b1", 3, "First");
+    await transport.history(id);
+    failHistory = fails;
+    reader.enqueue(sseBytes({ event: "turn.completed", turn_id: "turn", status, error: null, cursor: 4 }));
+    await sending;
+    expect(transport.session(id).status).toBe(outcome);
+    expect(transport.isRunning(id)).toBe(false);
+    expect(transport.getActiveTurnId(id)).toBeUndefined();
+    expect(transport.session(id).messages.some((row) => row.status === "streaming")).toBe(false);
+    failHistory = false;
+    await transport.list();
+    await transport.history(id);
+    expect(transport.session(id).status).toBe(outcome);
+    expect(transport.isRunning(id)).toBe(false);
+    indexTurn = activeTurn("next-turn");
+    await transport.list();
+    expect(transport.isRunning(id)).toBe(true);
+    expect(transport.getActiveTurnId(id)).toBe("next-turn");
+    indexTurn = activeTurn();
+    await transport.list();
+    await transport.history(id);
+    expect(transport.getActiveTurnId(id)).toBe("next-turn");
+    await expect(transport.send(id, "Duplicate", vi.fn())).rejects.toThrow("already active");
+  });
+
+  it("leaves the next stream mounted when the previous final history read returns", async () => {
+    const page = history();
+    const readers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    let finish!: (response: Response) => void;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+      ? new Response(new ReadableStream({ start(controller) { readers.push(controller); } }))
+      : readers.length === 1 ? new Promise<Response>((resolve) => { finish = resolve; }) : json(page);
+    const transport = new NyxAgentTransport();
+    const first = transport.send(id, "First", vi.fn());
+    await vi.waitFor(() => expect(readers).toHaveLength(1));
+    readers[0]!.enqueue(sseBytes(runningStatus,
+      { event: "message.started", message_id: "a1", role: "assistant" }, block("a1", "b1", "First answer", 3),
+      { event: "turn.completed", turn_id: "turn", status: "completed", error: null, cursor: 4 }));
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    expect(transport.session(id).messages.at(-1)).toMatchObject({ content: "First answer", status: "complete" });
+    const second = transport.send(id, "Second", vi.fn());
+    await vi.waitFor(() => expect(readers).toHaveLength(2));
+    readers[1]!.enqueue(sseBytes({ ...runningStatus, turn_id: "next" },
+      { event: "message.started", message_id: "a2", role: "assistant" }, block("a2", "b2", "Second", 3)));
+    await vi.waitFor(() => expect(transport.getActiveTurnId(id)).toBe("next"));
+    finish(json({ ...page, conversation: { ...page.conversation, active_turn: activeTurn() } }));
+    await first;
+    readers[1]!.enqueue(sseBytes({ event: "block.delta", block_id: "b2", text: " answer", cursor: 4 }));
+    await vi.waitFor(() => expect(transport.session(id).messages.at(-1)?.content).toBe("Second answer"));
+    expect(transport.getActiveTurnId(id)).toBe("next");
+    readers[1]!.enqueue(sseBytes({ event: "turn.completed", turn_id: "next", status: "completed", error: null, cursor: 5 }));
+    await second;
+  });
+});

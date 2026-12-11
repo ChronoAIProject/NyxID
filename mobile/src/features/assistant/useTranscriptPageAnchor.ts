@@ -71,7 +71,7 @@ export function useTranscriptPageAnchor(
     };
   }, [cancel, firstKey, focused, list, offset]);
 
-  function load(loadOlder: () => Promise<void>) {
+  function load(loadOlder: () => Promise<boolean>) {
     cancel();
     const currentList = list.current;
     const view = firstKey && cells.current.get(firstKey);
@@ -80,7 +80,9 @@ export function useTranscriptPageAnchor(
     view.measureInWindow((_x, y, _width, height) => {
       if (revision.current !== request || list.current !== currentList) return;
       if (height > 0) anchor.current = { list: currentList, key: firstKey, y };
-      void loadOlder();
+      void loadOlder().then((prepended) => {
+        if (!prepended && revision.current === request) cancel();
+      });
     });
   }
   return { register, load, cancel };

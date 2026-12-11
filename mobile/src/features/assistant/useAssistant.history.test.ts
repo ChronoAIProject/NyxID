@@ -366,7 +366,7 @@ test("paging history keeps existing rows and releases its own loading on timeout
   assert.equal(x.h.value().loadingOlder, true);
   assert.equal(x.request(1).before, 5);
   context.mock.timers.tick(ASSISTANT_HISTORY_TIMEOUT_MS);
-  await earlier;
+  assert.equal(await earlier, false);
   await x.h.settle();
   assert.equal(x.h.value().loadingOlder, false);
   assert.equal(x.h.value().history?.messages.length, 6);
@@ -375,9 +375,25 @@ test("paging history keeps existing rows and releases its own loading on timeout
   const olderPage = savedHistory();
   olderPage.messages = olderPage.messages.filter((message) => message.seq < 5);
   x.request(2).pending.resolve(olderPage);
-  await retry;
+  assert.equal(await retry, true);
   await x.h.settle();
   assert.equal(x.h.value().history?.messages.length, 10);
+  assert.equal(x.h.value().history?.before_seq, null);
+});
+
+test("paging history reports when the response does not prepend rows", async (context) => {
+  const x = setup();
+  context.after(() => x.h.unmount());
+  const page = savedHistory();
+  page.before_seq = 5;
+  page.messages = page.messages.filter((message) => message.seq >= 5);
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const earlier = x.h.value().loadOlder();
+  x.request(1).pending.resolve({ ...page, messages: [], before_seq: null });
+  assert.equal(await earlier, false);
+  await x.h.settle();
+  assert.equal(x.h.value().history?.messages[0]?.seq, 5);
   assert.equal(x.h.value().history?.before_seq, null);
 });
 

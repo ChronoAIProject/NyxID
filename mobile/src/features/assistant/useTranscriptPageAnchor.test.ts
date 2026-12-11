@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { hookHarness } from "./assistantHookTestHarness";
 import type { useTranscriptPageAnchor } from "./useTranscriptPageAnchor";
 
-test("corrects the first message's measured position after native prepend anchoring", () => {
+function setupAnchor() {
   let firstKey = "current-page";
   let y = 215;
   const offset = { current: 0 };
@@ -32,20 +32,46 @@ test("corrects the first message's measured position after native prepend anchor
     measureInWindow: (receive: (x: number, y: number, width: number, height: number) => void) =>
       receive(0, y, 350, 50),
   } as unknown as Parameters<ReturnType<typeof hook>["register"]>[1]);
-  h.value().load(async () => {
-    firstKey = "earlier-page";
-    // Native anchoring moved too far after the header and estimated cells changed.
-    offset.current = 3145;
-    y = -54;
-    h.render();
+  return {
+    h, commands, frames,
+    changeFirstKey() {
+      firstKey = "earlier-page";
+      // Native anchoring moved too far after the header and estimated cells changed.
+      offset.current = 3145;
+      y = -54;
+      h.render();
+    },
+    flushFrames() {
+      for (let count = 0; count < 5; count += 1) {
+        const current = [...frames.values()];
+        frames.clear();
+        for (const callback of current) callback();
+      }
+    },
+    get position() { return y; },
+  };
+}
+
+test("corrects the first message's measured position after native prepend anchoring", (context) => {
+  const x = setupAnchor();
+  context.after(() => x.h.unmount());
+  x.h.value().load(async () => {
+    x.changeFirstKey();
+    return true;
   });
-  for (let count = 0; count < 5; count += 1) {
-    const current = [...frames.values()];
-    frames.clear();
-    for (const callback of current) callback();
-  }
-  assert.deepEqual(commands, [2876]);
-  assert.equal(y, 215);
-  assert.equal(frames.size, 0);
-  h.unmount();
+  x.flushFrames();
+  assert.deepEqual(x.commands, [2876]);
+  assert.equal(x.position, 215);
+  assert.equal(x.frames.size, 0);
+});
+
+test("a page with no prepend cannot correct a later unrelated first-row change", async (context) => {
+  const x = setupAnchor();
+  context.after(() => x.h.unmount());
+  x.h.value().load(async () => false);
+  await x.h.settle();
+  x.changeFirstKey();
+  x.flushFrames();
+  assert.deepEqual(x.commands, []);
+  assert.equal(x.frames.size, 0);
 });
