@@ -1862,10 +1862,13 @@ it does not restart the call. The active panel is a compact composer control bar
 inside the same composer surface with status, microphone mute, speaker mute and
 End. Settings, tasks, resume, conflict/rejoin and Grok Hold to talk remain
 accessible. Prices, payer and billing explanations live under **Credit usage** in
-voice settings, outside the active controls. The waveform intentionally requests
-microphone permission and starts the exact available saved configuration
-after source validation. First use opens account settings before capture. The
-composer chevron opens the same account editor, including before a thread exists;
+voice settings, outside the active controls. The Web disclosure shows duration
+and each applicable token or start rate on separate rows in the interface
+language. It displays the full precision of configured rates, including zero,
+with the payer and billing explanations below the rates. The waveform
+intentionally requests microphone permission and starts the exact available
+saved configuration after source validation. First use opens account settings
+before capture. The composer chevron opens the same account editor, including before a thread exists;
 it saves defaults without starting media. Changes there apply to the next call. OpenAI defaults to Automatic hands-free input;
 an explicit saved mode remains authoritative and Grok requires Hold to talk. An
 unavailable saved source never silently selects another paid provider. The

@@ -63,8 +63,8 @@ export function creditUnit(amount: string): "credit" | "credits" {
   return amount === one || amount === `-${one}` ? "credit" : "credits";
 }
 
-export function formatCreditAmount(value: string): string {
-  const amount = formatExactCredits(value);
+export function formatCreditAmount(value: string, digits = 6): string {
+  const amount = formatExactCredits(value, digits);
   return creditUnit(amount) === "credit"
     ? translateUi("{{value}} credit", { value: amount })
     : translateUi("{{value}} credits", { value: amount });
