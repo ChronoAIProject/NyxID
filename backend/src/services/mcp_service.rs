@@ -2168,9 +2168,24 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
 async fn fetch_and_parse_user_spec(
     spec_url: &str,
     owner_id: &str,
+    user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let fetched = api_docs_service::fetch_spec_with_size_scoped(spec_url, owner_id).await?;
+    let spec = fetched.value;
+    let started = std::time::Instant::now();
+    let (mut parsed, budget_exhausted) =
+        openapi_parser::parse_openapi_spec_for_url_with_stats(&spec, spec_url)?;
+    let duration = started.elapsed();
+    if budget_exhausted || duration >= std::time::Duration::from_millis(100) {
+        tracing::info!(
+            user_service_id,
+            spec_bytes = fetched.byte_len,
+            endpoint_count = parsed.len(),
+            parse_ms = duration.as_millis() as u64,
+            budget_exhausted,
+            "Parsed user OpenAPI spec"
+        );
+    }
     let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
         .filter(|hosted| hosted.as_ref() == spec.as_ref());
     if hosted.is_some() {
@@ -2300,7 +2315,7 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
-    match fetch_and_parse_user_spec(spec_url, owner_id).await {
+    match fetch_and_parse_user_spec(spec_url, owner_id, user_service_id).await {
         Ok(mut parsed) if !parsed.endpoints.is_empty() => {
             // A hosted catalog overlay is served from NyxID's own copy, never
             // fetched: it is as much a catalog contract as a stored row.
@@ -12537,6 +12552,31 @@ mod tests {
         };
         assert!(prepared("{\"a\":\"&_method=DELETE&\"}"));
         assert!(!prepared("Body=please+remove+it&To=1"));
+    }
+
+    #[tokio::test]
+    async fn mounted_spec_lists_operation_with_a_partially_resolved_body() {
+        use serde_json::json;
+        let _cache_guard = crate::services::api_docs_service::SpecCacheTestGuard::acquire();
+        let url = "https://example.com/referenced-body.json";
+        let mut spec = json!({
+            "openapi": "3.0.3",
+            "paths": {"/entry": {"post": {"operationId": "save_entry",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/alias0"}}}}
+            }}}
+        });
+        for index in 0..24 {
+            spec[format!("alias{index}")] = json!({"$ref": format!("#/alias{}", index + 1)});
+        }
+        spec["alias24"] = json!({"type": "string"});
+        crate::services::api_docs_service::cache_test_spec(url, Some("owner"), spec);
+        let parsed = try_user_spec_endpoints(url, "owner", "service")
+            .await
+            .unwrap();
+        assert_eq!(parsed.endpoints.len(), 1);
+        let endpoint = &parsed.endpoints[0];
+        assert_eq!(endpoint.name, "save_entry");
+        assert!(endpoint.request_body_schema.as_ref().unwrap()["$ref"].is_string());
     }
 
     /// A service that mounts NyxID's hosted overlay by URL gets it from the

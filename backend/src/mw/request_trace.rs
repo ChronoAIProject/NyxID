@@ -1,7 +1,7 @@
 //! HTTP diagnostics use the route registered with the router.
-use std::borrow::Cow;
-
 use axum::{extract::OriginalUri, http::Request};
+
+pub(crate) const MAX_SERVICE_BYTES: usize = 100;
 
 pub(crate) fn route_label(extensions: &axum::http::Extensions) -> &str {
     extensions
@@ -9,7 +9,11 @@ pub(crate) fn route_label(extensions: &axum::http::Extensions) -> &str {
         .map_or("<unmatched>", axum::extract::MatchedPath::as_str)
 }
 
-fn service_label<'a, B>(request: &'a Request<B>, route: &str) -> Option<Cow<'a, str>> {
+pub(crate) fn service_label<'a, B>(
+    request: &'a Request<B>,
+    route: &str,
+    decoded: &'a mut [u8; MAX_SERVICE_BYTES],
+) -> Option<&'a str> {
     let (prefix, parameters) = route.split_once('{')?;
     let (name, _) = parameters.split_once('}')?;
     match (prefix, name) {
@@ -31,11 +35,11 @@ fn service_label<'a, B>(request: &'a Request<B>, route: &str) -> Option<Cow<'a, 
         .get::<OriginalUri>()
         .map_or(request.uri(), |uri| &uri.0);
     let segment = uri.path().strip_prefix(prefix)?.split('/').next()?;
-    let service = urlencoding::decode(segment).ok()?;
+    let service = decode_service(segment, decoded)?;
     if name == "service_id" {
-        uuid::Uuid::try_parse(&service).ok()?;
+        uuid::Uuid::try_parse(service).ok()?;
     } else if service.is_empty()
-        || service.len() > 100
+        || service.len() > MAX_SERVICE_BYTES
         || service
             .chars()
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
@@ -45,13 +49,40 @@ fn service_label<'a, B>(request: &'a Request<B>, route: &str) -> Option<Cow<'a, 
     Some(service)
 }
 
+// Decode into bounded scratch space so repeated percent-encoded services need no heap allocation.
+// Like urlencoding::decode, preserve literal percent signs that do not start a valid escape.
+fn decode_service<'a>(
+    segment: &'a str,
+    decoded: &'a mut [u8; MAX_SERVICE_BYTES],
+) -> Option<&'a str> {
+    if !segment.as_bytes().contains(&b'%') {
+        return Some(segment);
+    }
+    let mut input = segment.as_bytes();
+    let mut len = 0;
+    while let Some((&byte, rest)) = input.split_first() {
+        let out = decoded.get_mut(len)?;
+        if byte == b'%'
+            && let Some(pair) = rest.get(..2)
+            && hex::decode_to_slice(pair, std::slice::from_mut(out)).is_ok()
+        {
+            input = &rest[2..];
+        } else {
+            *out = byte;
+            input = rest;
+        }
+        len += 1;
+    }
+    std::str::from_utf8(&decoded[..len]).ok()
+}
+
 pub fn span<B>(request: &Request<B>) -> tracing::Span {
     let path = route_label(request.extensions());
     tracing::info_span!(
         "http_request",
         method = %request.method(),
         path = %path,
-        service = service_label(request, path).as_deref(),
+        service = service_label(request, path, &mut [0; MAX_SERVICE_BYTES]),
     )
 }
 
@@ -61,6 +92,30 @@ mod tests {
     use tower::ServiceExt;
     use tower_http::trace::TraceLayer;
     use tracing::instrument::WithSubscriber;
+
+    #[test]
+    fn bounded_service_decoding_preserves_trace_labels() {
+        let encoded_limit = "%61".repeat(super::MAX_SERVICE_BYTES);
+        for segment in [
+            "plain",
+            "%61%62",
+            "%E4%B8%AD",
+            "%FF",
+            "trailing%",
+            "bad%GG",
+            "%%61",
+            &encoded_limit,
+        ] {
+            assert_eq!(
+                super::decode_service(segment, &mut [0; super::MAX_SERVICE_BYTES]),
+                urlencoding::decode(segment).ok().as_deref(),
+            );
+        }
+        assert!(
+            super::decode_service(&(encoded_limit + "b"), &mut [0; super::MAX_SERVICE_BYTES])
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn http_logs_record_route_labels() {

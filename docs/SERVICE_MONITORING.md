@@ -441,6 +441,34 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
+The listener exposes five HTTP metrics for requests admitted to the public and
+API routers. Each observed `{route,service}` pair produces one sample per family.
+A process restart clears all pairs and counters.
+
+| Family | Type | Meaning |
+| --- | --- | --- |
+| `nyxid_http_requests_in_flight` | Gauge | Requests whose handler is running or whose response body is still open, including SSE streams. |
+| `nyxid_http_request_body_bytes_in_flight` | Gauge | Bytes the shared request-body reader has read for requests still in flight. |
+| `nyxid_http_request_body_bytes_total` | Counter | Bytes read through the shared reader, including partial reads. |
+| `nyxid_http_large_request_bodies_total` | Counter | Bodies for which the shared reader has read at least 1 MiB (1,048,576 bytes), counted once when they reach the threshold. |
+| `nyxid_http_requests_total` | Counter | Requests counted at admission, including requests still in flight. |
+
+`route` is the matched template (for example, `/api/v1/proxy/s/{slug}/{*path}`)
+or `<unmatched>`. `service` is the decoded slug or validated service UUID from
+the HTTP request trace, or the empty string when the trace has no service.
+Each process keeps up to 900 exact pairs. Further pairs share
+`service="_other"` for their route, with room for 99 such pairs and one
+final `route="_other",service="_other"` pair. Existing pairs keep their counters.
+This bounds each HTTP family at 1,000 samples per process.
+
+The shared reader accounts for data frames as they arrive, including a frame
+that triggers its byte limit. A request rejected on Content-Length before the
+first read contributes zero bytes. Both gauges release their contribution on
+response-body completion, error or drop, or if the handler is cancelled or
+panics. Body bytes measure input read by unfinished requests. Allocator usage,
+response buffers and handlers that bypass the shared reader are outside this
+measurement.
+
 JSON and the worker gauges use the same `Jobs::snapshot()` and monotonic 60-second stale
 rule. Scrapes only read memory: no MongoDB, downstream calls, tasks or timestamp
 updates. Scheduled waits emit genuine worker heartbeats every 15 seconds;
@@ -557,9 +585,10 @@ terminating Pods, and retain `up == 0` as a distinct scrape failure by matching
   unless on(cluster, namespace, pod) up{<nyxid_selector>}
 ```
 
-A successful scrape must contain the complete contract: five workers each with
-an enabled gauge and three timestamps, 25 state series, `nyxid_draining` and twelve assistant capacity counter series,
-58 samples in total. Anchor missing-series detection on the successful target:
+Missing-series detection checks the 58 fixed samples on each successful target.
+They comprise the worker enabled, timestamp and state gauges, `nyxid_draining`
+and the twelve assistant capacity counters. The query selects those families
+explicitly so its count is independent of HTTP traffic.
 
 ```promql
 (up{<nyxid_selector>} == 1)

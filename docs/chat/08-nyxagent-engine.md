@@ -1850,12 +1850,15 @@ so a new thread remains recoverable if its first SSE event is lost.
 Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
 the browser requests that conversation's history and holds the intact reply
 text while it continues reading the stream. A checkpoint for the same turn
-replaces the text when its cursor covers every missing event and withheld
-delta, including when it equals the last received cursor. Older checkpoints
-leave recovery to the next history refresh. A full block can also restore the
-text. If a gap obscures a new reply's start, a received block and a checkpoint
-with the same turn, reply and block recover its identity. The browser then
-appends only newer deltas in order.
+and block replaces the text once its cursor reaches the first missing event.
+The browser appends newer withheld deltas in cursor order until the next gap,
+where it requests history again. Earlier checkpoints leave the visible text
+intact. Each recovering turn buffers up to 512 deltas and 256 KiB of UTF-16
+text and block IDs. Exceeding either limit discards the buffer and requires
+a checkpoint covering all missing events and withheld deltas. A full block
+can also restore the text.
+If a gap obscures a new reply's start, the received block identifies the reply.
+Recovery requires a checkpoint for that same turn, reply and block.
 History checkpoints also provide partial replies after reload or connection
 loss, including across replicas.
 Web keeps an explicitly active turn running, including after reload and between

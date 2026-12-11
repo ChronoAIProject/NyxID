@@ -145,10 +145,9 @@ existing liveness response, including 200 throughout the drain.
 | --- | --- | --- |
 | `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
-Scrapes read only process-local worker observations and never affect business
-readiness. See [worker monitoring](SERVICE_MONITORING.md#background-worker-health)
-for the six metric families, restart/drain semantics, Pod discovery and rollout
-acceptance and the deployment and monitoring owners’ verification responsibilities.
+Scrapes read process-local worker, NyxAgent capacity and HTTP request metrics.
+The [listener and metric contract](SERVICE_MONITORING.md#listener-and-metric-contract)
+defines the families, labels, cardinality limits and restart behavior.
 
 ## Cluster coordination
 
