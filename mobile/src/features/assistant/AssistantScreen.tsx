@@ -1778,10 +1778,11 @@ export function AssistantScreen({
               styles.transcript,
               transcriptColumnStyle(chatColumn.maxWidth),
             ]}
-            // Native anchoring owns the reading position while scroll-follow is paused.
+            // FlatList accounts for its header when forwarding the minimum to ScrollView.
+            // The first message is eligible even while the paging button is present.
             maintainVisibleContentPosition={
               messages.length && !transcriptScroll.following
-                ? { minIndexForVisible: assistant.history?.before_seq ? 1 : 0 }
+                ? { minIndexForVisible: 0 }
                 : undefined
             }
             {...transcriptScroll.listProps}

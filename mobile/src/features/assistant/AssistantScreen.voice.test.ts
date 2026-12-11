@@ -1448,6 +1448,7 @@ test("reading voice history retains native row anchoring when older messages are
     });
   const visible = row("visible", 20);
   x.assistant.history!.messages = [visible];
+  x.assistant.history!.before_seq = 20;
   x.harness.render();
   x.button("Open voice call")!.props.onPress();
   await x.harness.settle();
@@ -1458,6 +1459,7 @@ test("reading voice history retains native row anchoring when older messages are
     0,
   );
   x.assistant.history!.messages = [row("older", 19), visible];
+  x.assistant.history!.before_seq = null;
   x.harness.render();
   assert.equal(
     list().props.maintainVisibleContentPosition?.minIndexForVisible,

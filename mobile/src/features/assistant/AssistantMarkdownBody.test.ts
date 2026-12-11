@@ -11,17 +11,53 @@ const parserRequire = createRequire(
 );
 const MarkdownIt = parserRequire("markdown-it");
 
+function markdownHarness(
+  nodes = (text: string) => [{ type: "paragraph", content: text, children: [] }] as any[],
+  renderRules: Record<string, (...args: any[]) => unknown> = {},
+) {
+  const captured = {
+    rules: {} as Record<string, (...args: any[]) => any>,
+    styles: {} as Record<string, any>,
+    renderer: undefined as object | undefined,
+    parses: [] as { text: string; markdown: unknown }[],
+  };
+  return {
+    captured,
+    module: {
+      __esModule: true,
+      MarkdownIt,
+      renderRules,
+      styles: { body: {}, heading1: { fontSize: 32 }, heading2: { fontSize: 24 } },
+      removeTextStyleProps: (style: object) => style,
+      parser(text: string, project: (parsed: any[]) => unknown, markdown: unknown) {
+        captured.parses.push({ text, markdown });
+        return project(nodes(text));
+      },
+      AstRenderer: class {
+        constructor(rules: typeof captured.rules, styles: typeof captured.styles) {
+          captured.rules = rules;
+          captured.styles = styles;
+          captured.renderer = this;
+        }
+        renderNode(node: { type: string; content?: string }) {
+          return node.content ?? node.type;
+        }
+      },
+    },
+  };
+}
+const styleSheet = { create: <T,>(styles: T) => styles };
+
 test("private and crew message bodies are memoized and keep parser props stable across parent updates", () => {
   let colors = { textPrimary: "black", primaryOnTint: "purple" };
+  const { module, captured } = markdownHarness();
   const h = hookHarness<any>({
-    "react/jsx-runtime": { jsx: (type: any, props: any) => ({ type, props }) },
-    "react-native": { Text: "Text" },
-    "react-native-markdown-display": {
-      __esModule: true,
-      default: "Markdown",
-      MarkdownIt,
-      renderRules: {},
+    "react/jsx-runtime": {
+      jsx: (type: any, props: any) => ({ type, props }),
+      jsxs: (type: any, props: any) => ({ type, props }),
     },
+    "react-native": { Text: "Text", View: "View", StyleSheet: styleSheet },
+    "react-native-markdown-display": module,
     "expo-web-browser": {},
     "../../theme/ThemeContext": { useTheme: () => ({ colors }) },
     "./assistantSelectableMarkdown": {
@@ -43,32 +79,36 @@ test("private and crew message bodies are memoized and keep parser props stable 
   for (const initial of ["Saved reply", "Streaming reply"]) {
     let text = initial;
     h.mount(() => Body.type({ text }));
-    const first = h.value();
+    const { styles, rules, renderer } = captured;
+    const firstParse = captured.parses.at(-1)!;
+    const initialParseCount = captured.parses.length;
     // Every surface retains the full base style (crew previously replaced
     // nested heading, link and code objects with incomplete overrides).
-    assert.equal(first.props.style.heading1.lineHeight, 29);
-    assert.ok(first.props.style.heading1.fontFamily);
-    assert.equal(first.props.style.heading2.lineHeight, 25);
-    assert.equal(first.props.style.link.textDecorationLine, "underline");
-    assert.ok(first.props.style.code_inline.fontFamily);
-    assert.equal(first.props.style.fence.fontSize, 12);
-    assert.ok(first.props.style.fence.borderRadius);
+    assert.equal(styles.heading1.lineHeight, 29);
+    assert.ok(styles.heading1.fontFamily);
+    assert.equal(styles.heading2.lineHeight, 25);
+    assert.equal(styles.link.textDecorationLine, "underline");
+    assert.ok(styles.code_inline.fontFamily);
+    assert.equal(styles.fence.fontSize, 12);
+    assert.ok(styles.fence.borderRadius);
     h.render();
-    assert.equal(h.value().props.style, first.props.style);
-    assert.equal(h.value().props.rules, first.props.rules);
-    assert.equal(h.value().props.markdownit, first.props.markdownit);
-    assert.equal(h.value().props.onLinkPress, first.props.onLinkPress);
+    assert.equal(captured.styles, styles);
+    assert.equal(captured.rules, rules);
+    assert.equal(captured.renderer, renderer);
+    assert.equal(captured.parses.length, initialParseCount);
     assert.equal(
-      h.value().props.rules.textgroup({ key: "body" }, [], [], {}),
+      captured.rules.textgroup({ key: "body" }, [], [], {}),
       "selectable",
     );
     text = "Updated stream";
     h.render();
-    assert.equal(h.value().props.children, text);
+    assert.equal(h.value().props.children[0].props.children[0], text);
+    assert.equal(captured.parses.at(-1)?.text, text);
+    assert.equal(captured.parses.at(-1)?.markdown, firstParse.markdown);
     colors = { textPrimary: "white", primaryOnTint: "violet" };
     h.render();
-    assert.equal(h.value().props.style.body.color, "white");
-    assert.notEqual(h.value().props.style, first.props.style);
+    assert.equal(captured.styles.body.color, "white");
+    assert.notEqual(captured.styles, styles);
     h.unmount();
     colors = { textPrimary: "black", primaryOnTint: "purple" };
   }
@@ -78,6 +118,11 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
   const opened: string[] = [];
   const focused: number[] = [];
   const emails: string[] = [];
+  const types = ["heading1", "paragraph", "fence", "table", "heading2", "paragraph", "blockquote", "bullet_list", "image"];
+  const { module, captured } = markdownHarness(
+    () => types.map((type) => ({ type, children: [] })),
+    { list_item: () => "ordinary list item" },
+  );
   const h = hookHarness<any>({
     "react/jsx-runtime": {
       jsx: (type: any, props: any) => ({ type, props }),
@@ -87,6 +132,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
       Text: "Text",
       View: "View",
       ScrollView: "ScrollView",
+      StyleSheet: styleSheet,
       AccessibilityInfo: {
         setAccessibilityFocus: (handle: number) => focused.push(handle),
       },
@@ -97,12 +143,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
         },
       },
     },
-    "react-native-markdown-display": {
-      __esModule: true,
-      default: "Markdown",
-      MarkdownIt,
-      renderRules: { list_item: () => "ordinary list item" },
-    },
+    "react-native-markdown-display": module,
     "expo-web-browser": {
       openBrowserAsync: async (url: string) => opened.push(url),
     },
@@ -123,7 +164,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
   ) => ({ key: "node", attributes, children });
   for (const text of ["GFM", "Crew GFM"]) {
     h.mount(() => Body.type({ text }));
-    const { rules } = h.value().props;
+    const { rules } = captured;
     for (const checked of [true, false]) {
       const task = rules.list_item(
         node({ "data-task-checked": String(checked) }),
@@ -136,35 +177,16 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
       assert.equal(checkbox.props.onPress, undefined);
     }
     assert.equal(rules.list_item(node(), []), "ordinary list item");
-    const types = [
-      "heading1",
-      "paragraph",
-      "fence",
-      "table",
-      "heading2",
-      "paragraph",
-      "blockquote",
-      "bullet_list",
-      "image",
-    ];
-    const body = rules.body(
-      {
-        ...node(),
-        children: types.map((type, i) => ({ type, key: String(i) })),
-      },
-      types,
-      [],
-      { _VIEW_SAFE_body: { color: "white" } },
-    );
+    const body = h.value();
     assert.deepEqual(
-      body.props.children.map((child: any) => child.props.style.marginTop),
+      Array.from(body.props.children, (child: any) => child.props.style.marginTop),
       [0, 8, 12, 12, 16, 8, 12, 12, 12],
     );
     assert.equal(
       body.props.children.at(-1).props.style.marginBottom,
       undefined,
     );
-    assert.equal(h.value().props.style.paragraph.marginBottom, 0);
+    assert.equal(captured.styles.paragraph.marginBottom, 0);
     const table = rules.table(
       node({}, [{ type: "thead", children: [{ children: [1, 2, 3] }] }]),
       ["cells"],
@@ -238,18 +260,15 @@ test("hosted connect links render one button under their block and keep plain wo
   const origin = "https://app.example.test";
   const href = `${origin}/connect/nyx_clk_synthetic_review`;
   const opened: { url: string; trigger?: number }[] = [];
+  let blocksToRender: any[] = [];
+  const { module, captured } = markdownHarness(() => blocksToRender);
   const h = hookHarness<any>({
     "react/jsx-runtime": {
       jsx: (type: any, props: any) => ({ type, props }),
       jsxs: (type: any, props: any) => ({ type, props }),
     },
-    "react-native": { Text: "Text", View: "View", ScrollView: "ScrollView" },
-    "react-native-markdown-display": {
-      __esModule: true,
-      default: "Markdown",
-      MarkdownIt,
-      renderRules: {},
-    },
+    "react-native": { Text: "Text", View: "View", ScrollView: "ScrollView", StyleSheet: styleSheet },
+    "react-native-markdown-display": module,
     "expo-web-browser": {},
     "../../theme/ThemeContext": { useTheme: () => ({ colors: darkColors }) },
     "./assistantSelectableMarkdown": { assistantSelectableMarkdown: {} },
@@ -274,8 +293,6 @@ test("hosted connect links render one button under their block and keep plain wo
   const Body = h.load(
     fileURLToPath(new URL("./AssistantMarkdownBody.tsx", import.meta.url)),
   ).AssistantMarkdownBody as any;
-  h.mount(() => Body.type({ text: "connect", variant: "private" }));
-  const { rules } = h.value().props;
   const link = (target: string, text: string) => ({
     type: "link",
     attributes: { href: target },
@@ -291,7 +308,7 @@ test("hosted connect links render one button under their block and keep plain wo
     attributes: {},
     children: [
       paragraph("a", [
-        { type: "text", content: "Your mailbox needs connecting. " },
+        { type: "text", content: "Your mailbox needs connecting. ", children: [] },
         link(href, "Connect your email securely"),
       ]),
       paragraph("b", [link("https://example.test/docs", "docs")]),
@@ -304,10 +321,13 @@ test("hosted connect links render one button under their block and keep plain wo
       ]),
     ],
   };
-  const body = rules.body(ast, ["A", "B", "C", "D"], [], {
-    _VIEW_SAFE_body: {},
-  });
-  const blocks = body.props.children;
+  blocksToRender = ast.children.map((node, index) => ({
+    ...node,
+    content: ["A", "B", "C", "D"][index],
+  }));
+  h.mount(() => Body.type({ text: "connect" }));
+  const { rules } = captured;
+  const blocks = h.value().props.children;
   const buttons = (block: any) =>
     block.props.children[1].filter(
       (child: any) => child.type === "AssistantConnectButton",
