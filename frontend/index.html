@@ -16,21 +16,83 @@
   <body class="bg-background text-foreground antialiased" style="background-color:#0D0D0D">
     <!--nyxid-app-root:start-->
     <div id="root">
-      <section id="nyxid-boot-shell" style="background:#0D0D0D;color:#F5F5F5;font:1rem/1.5 system-ui,sans-serif;max-width:42rem;padding:1.5rem">
-        <h1 style="font-size:1.5rem;font-weight:600;margin:0 0 0.75rem">NyxID</h1>
-        <div role="status" aria-live="polite">
-          <p lang="en">Loading NyxID. If this page stays here, retry.</p>
-          <p lang="zh-CN">正在加载 NyxID。如果页面一直停留在这里，请重试。</p>
-          <p lang="zh-TW">正在載入 NyxID。如果頁面一直停留在這裡，請重試。</p>
+      <style>
+        #nyxid-boot-shell {
+          position: fixed;
+          inset: 0;
+          display: grid;
+          grid-template-rows: 1fr auto 1fr;
+          justify-items: center;
+          align-items: start;
+          overflow: auto;
+          padding: 1rem;
+          background: #0D0D0D;
+          color: #BABAC1;
+          font: 400 0.875rem/1.5 "Mona Sans", "Noto Sans SC", system-ui, sans-serif;
+          text-align: center;
+        }
+        #nyxid-boot-shell h1 { grid-row: 2; margin: 0; }
+        #nyxid-boot-shell img { display: block; }
+        #nyxid-boot-shell p { margin: 0; }
+        .boot-feedback { grid-row: 3; padding-top: 1rem; }
+        .boot-slow span { display: block; }
+        .boot-sr {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+          white-space: nowrap;
+        }
+        #nyxid-boot-retry {
+          display: inline-block;
+          margin-top: 0.75rem;
+          padding: 0.375rem 1rem;
+          border: 1px solid #414148;
+          border-radius: 0.5rem;
+          background: #222225;
+          color: #EFEFF1;
+          font-weight: 500;
+          text-decoration: none;
+        }
+        #nyxid-boot-retry:hover { background: #2C2C30; }
+        #nyxid-boot-retry:focus-visible { outline: 2px solid #9775FA; outline-offset: 3px; }
+
+        [data-boot-language="en"] #nyxid-boot-shell [lang]:not([lang="en"]),
+        [data-boot-language="zh-CN"] #nyxid-boot-shell [lang]:not([lang="zh-CN"]),
+        [data-boot-language="zh-TW"] #nyxid-boot-shell [lang]:not([lang="zh-TW"]),
+        html:not([data-boot-language]) .boot-loading [lang]:not([lang="en"]) { display: none; }
+
+        /* A discrete visibility change also keeps Retry out of the tab order while waiting. */
+        @keyframes nyxid-boot-hidden { from, to { visibility: hidden; } }
+        .boot-delayed { animation: nyxid-boot-hidden 0s 8s backwards; }
+        .boot-loading { animation: nyxid-boot-hidden 0s 8s forwards; }
+        #nyxid-boot-shell:has(noscript p) .boot-loading,
+        #nyxid-boot-shell:has(noscript p) .boot-slow { display: none; }
+        #nyxid-boot-shell:has(noscript p) #nyxid-boot-retry { animation: none; }
+      </style>
+      <section id="nyxid-boot-shell">
+        <h1><img src="/nyxid-coloured-icon.svg" width="48" height="48" alt="" /><span class="boot-sr">NyxID</span></h1>
+        <div class="boot-feedback">
+          <div role="status" aria-live="polite">
+            <span class="boot-sr boot-loading">
+              <span lang="en">Loading NyxID</span>
+              <span lang="zh-CN">正在加载 NyxID</span>
+              <span lang="zh-TW">正在載入 NyxID</span>
+            </span>
+            <p class="boot-slow boot-delayed">
+              <span lang="en">NyxID is taking longer than usual to load.</span>
+              <span lang="zh-CN">NyxID 加载时间比平时长。</span>
+              <span lang="zh-TW">NyxID 載入時間比平常久。</span>
+            </p>
+            <noscript>
+              <p lang="en">Enable JavaScript, then retry.</p>
+              <p lang="zh-CN">请启用 JavaScript，然后重试。</p>
+              <p lang="zh-TW">請啟用 JavaScript，然後重試。</p>
+            </noscript>
+          </div>
+          <a id="nyxid-boot-retry" class="boot-delayed" href=""><span lang="en">Retry</span> <span lang="zh-CN">重试</span> <span lang="zh-TW">重試</span></a>
         </div>
-        <p style="margin:0.75rem 0">
-          <a id="nyxid-boot-retry" href="" style="color:#B9DCFF;text-decoration:underline"><span lang="en">Retry</span> <span lang="zh-CN">重试</span> <span lang="zh-TW">重試</span></a>
-        </p>
-        <noscript>
-          <p lang="en">Enable JavaScript, then retry.</p>
-          <p lang="zh-CN">请启用 JavaScript，然后重试。</p>
-          <p lang="zh-TW">請啟用 JavaScript，然後重試。</p>
-        </noscript>
       </section>
     </div>
     <!--nyxid-app-root:end-->
