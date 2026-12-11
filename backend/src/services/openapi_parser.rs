@@ -1336,6 +1336,60 @@ mod tests {
     }
 
     #[test]
+    fn cross_referenced_schemas_stop_at_the_root_budget() {
+        use serde_json::{Map, json};
+        // Every schema references every other schema. Expanding along each
+        // simple reference path grows factorially, so twelve schemas never
+        // finish without an allowance.
+        const SCHEMAS: usize = 12;
+        let schemas: Map<String, Value> = (0..SCHEMAS)
+            .map(|i| {
+                let properties: Map<String, Value> = (0..SCHEMAS)
+                    .filter(|&k| k != i)
+                    .map(|k| {
+                        let target = format!("#/components/schemas/S{k}");
+                        (format!("p{k}"), json!({ "$ref": target }))
+                    })
+                    .collect();
+                (
+                    format!("S{i}"),
+                    json!({"type": "object", "properties": properties}),
+                )
+            })
+            .collect();
+        let schema = |i: usize| json!({ "$ref": format!("#/components/schemas/S{i}") });
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": schemas},
+            "paths": {"/graph": {"post": {
+                "requestBody": {"content": {"application/json": {"schema": schema(0)}}},
+                "responses": {"200": {"content": {"application/json": {"schema": schema(1)}}}}
+            }}}
+        });
+        let mut budget = ExpansionBudget::default();
+        let started = std::time::Instant::now();
+        let endpoints = parse_spec_value(&spec, false, &mut budget).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(budget.exhausted);
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].path, "/graph");
+        fn nodes(value: &Value) -> usize {
+            1 + match value {
+                Value::Array(values) => values.iter().map(nodes).sum::<usize>(),
+                Value::Object(fields) => fields.values().map(nodes).sum(),
+                _ => 0,
+            }
+        }
+        let body = endpoints[0].request_body_schema.as_ref().unwrap();
+        assert_eq!(body["type"], "object");
+        assert!(nodes(body) <= ROOT_NODE_LIMIT);
+        // Each resolved root stays within its allowance; the endpoint keeps at
+        // most the request and response roots plus a little metadata.
+        let total = nodes(&serde_json::to_value(&endpoints).unwrap());
+        assert!(total <= 2 * ROOT_NODE_LIMIT + 256, "{total} nodes");
+    }
+
+    #[test]
     fn binary_response_checks_share_one_allowance_across_operations() {
         use serde_json::json;
         let success =
