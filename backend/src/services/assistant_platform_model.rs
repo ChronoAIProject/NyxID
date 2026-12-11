@@ -156,6 +156,15 @@ async fn agent_scope(
 /// No content, credentials or private route identity is persisted here.
 pub(crate) use crate::models::assistant_platform_model::Admission;
 
+pub(crate) fn incompatible_turn(row: &AssistantConversation) -> bool {
+    row.guest_turn
+        || row.guest_model_setup
+        || row
+            .active_turn
+            .as_ref()
+            .is_some_and(|t| t.channel_adapter_origin.is_some())
+}
+
 pub(crate) async fn bind_in_session(
     db: &Database,
     session: &mut ClientSession,
@@ -165,13 +174,7 @@ pub(crate) async fn bind_in_session(
         return Ok(());
     }
     // Never manufacture an original person for an owner-paid guest or external voice key.
-    if row.guest_turn
-        || row.guest_model_setup
-        || row
-            .active_turn
-            .as_ref()
-            .is_some_and(|t| t.channel_adapter_origin.is_some())
-    {
+    if incompatible_turn(row) {
         return Err(unavailable());
     }
     let agent = db
@@ -319,20 +322,27 @@ pub(crate) async fn selection_plan(
     person: &str,
     model: &str,
 ) -> AppResult<execution::Plan> {
+    selection_plan_for(
+        &state.db,
+        person,
+        model,
+        state.config.billing_rate_cache_ttl_secs,
+    )
+    .await
+}
+
+pub(crate) async fn selection_plan_for(
+    db: &Database,
+    person: &str,
+    model: &str,
+    rate_ttl: u64,
+) -> AppResult<execution::Plan> {
     // This only validates a plan; it never sends the probe. Sixteen is the
     // certified Responses adapter's minimum and is accepted by every supported
     // family. A one-token probe would incorrectly hide valid Responses routes.
     let request = execution::Request::parse_async(http::Method::POST, "chat/completions".into(),
         json!({"model":model,"messages":[{"role":"user","content":"Model capability validation"}],"max_tokens":16}), person).await?;
-    let plan = execution::Plan::load(
-        &state.db,
-        person,
-        model,
-        None,
-        state.config.billing_rate_cache_ttl_secs,
-        &request,
-    )
-    .await?;
+    let plan = execution::Plan::load(db, person, model, None, rate_ttl, &request).await?;
     let cap = &plan.model.capabilities;
     if cap.tools != Some(true)
         || cap.streaming != Some(true)

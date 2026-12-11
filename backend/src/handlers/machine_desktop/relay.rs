@@ -64,6 +64,7 @@ pub(super) async fn relay(
             "viewer_id":viewer,
             "display":row.display,"session_id":row.session_id,
             "controller":row.status,
+            "owner_paste_chunks":ready.owner_paste_chunks,
             "reason":row.reason
         }),
     )

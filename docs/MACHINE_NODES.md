@@ -816,10 +816,22 @@ logging to a website and then hand back the control to nyxbot".
     the pause across panel remounts and reconnects for the same account, node,
     display, and context. It blocks local input and hand-back. A replacement
     desktop requires a fresh disposable environment.
-    The web viewer splits pastes up to the remaining field budget into ordered
-    code-point-aligned frames (never splitting a UTF-8 scalar value or UTF-16
-    surrogate pair) and refuses pastes over the limit before sending any frame,
-    showing the paste size, limit, and guidance to paste in parts. The node
+    The web viewer uses `owner_paste_chunks` from the desktop WebSocket's
+    `connected` message. The backend copies the flag from the admitted profile.
+    Nodes with queued owner input and fast text insertion advertise `true`.
+    On these nodes the viewer splits pastes up to the remaining field budget
+    into ordered code-point-aligned frames without splitting a UTF-8 scalar
+    value or UTF-16 surrogate pair. It refuses larger pastes before
+    sending any frame, showing the paste size and remaining allowance.
+    If the flag is absent or false, each paste must fit in one frame after
+    accounting for JSON escaping, stay within the remaining field budget, and
+    contain at most 650 code points above U+00FF.
+    Older Linux nodes type characters missing from the X11 keymap inline while
+    reading their socket. At an estimated 45 ms per such character, 650 takes
+    about 29 seconds, leaving time for the following key in the 60-second
+    signature window. Actual timing depends on the keymap and machine load.
+    The viewer refuses the entire paste when it exceeds a legacy paste limit
+    and explains that a machine update enables long pastes. The node
     processes binary `Kind::Input` frames strictly in FIFO sequence order per
     desktop on a bounded queue without blocking the node WebSocket reader, and
     surfaces authorized owner input refusals back over `Kind::DesktopActivity`
@@ -1393,6 +1405,11 @@ This document describes what shipped. Also update:
   the web, takes control for a login (the agent requests it with
   `nyx__machine_request_control`), and hands back; the agent continues without
   ever seeing what the owner typed.
+  - With `owner_paste_chunks` absent or false, a paste that needs multiple
+    frames or exceeds the legacy character limit is refused with a warning
+    and sends zero input frames. A smaller valid paste can follow. With the
+    capability true, the same paste splits into ordered frames if it fits
+    the remaining field budget. An active privacy pause blocks both paths.
 - **Saved logins (D16).** With a saved GitHub login (password plus TOTP),
   NyxBot signs in to github.com in the machine container's managed browser by
   itself. No secret value appears anywhere the model, transcript, logs or audit

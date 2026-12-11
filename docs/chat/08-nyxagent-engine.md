@@ -1162,12 +1162,7 @@ woken with the members' replies (`group_settled`) once the group is quiet. Each 
 (`group_id`, `group_seen_seq`) with its own key, grants and memory, seeing only
 the transcript lines it has not been given.
 
-Role-to-profile routing (`assistant_profile_routes`, admin
-`GET/PUT /api/v1/admin/assistant/profile-routes`) validates and stores a NyxAgent
-profile per role and per specialist specialty, but is inactive
-(`ROUTING_ACTIVE = false`): a new specialist starts with NyxBot's model, and
-each agent's new threads use that agent's own configured model (see
-[NyxBot model selection](#nyxbot-model-selection)).
+See [NyxBot model policy](14-model-policy.md) for Auto and scoped model choices.
 
 ## Channel bots
 
@@ -2594,6 +2589,8 @@ UserManaged and Platform connections and drops Internal catalog entries before
 ranking. Native `nyxid` virtual tools remain subject to their separate guest
 authorization; including that virtual catalog does not grant execution access.
 # NyxBot model selection
+
+The [model policy](14-model-policy.md) defines selection for enabled cohorts. The following controls apply outside those cohorts.
 
 `GET /assistant/nyxagent/models` returns NyxAgent's live model list for the
 calling owner (cached per owner for a minute; `available: false` marks a listed

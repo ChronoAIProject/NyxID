@@ -171,6 +171,7 @@ pub const CAPABILITIES: &[&str] = &[
     CHAT_HANDOFF,
     super::mcp_session_storage::READINESS,
     super::billing::transfers::READINESS,
+    super::assistant_model_policy::FLAG,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     super::platform_model_service::REGISTRY_READINESS,

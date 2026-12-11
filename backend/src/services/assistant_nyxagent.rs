@@ -1337,10 +1337,9 @@ pub fn parse_turn(bytes: &[u8]) -> AppResult<TurnRequest> {
             .agent_id
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_err())
-        || request
-            .model
-            .as_deref()
-            .is_some_and(|model| !valid_model(model))
+        || request.model.as_deref().is_some_and(|model| {
+            !valid_model(model) && !super::assistant_model_policy::automatic(model)
+        })
         || request.retry_of.as_deref().is_some_and(|id| {
             id.is_empty()
                 || id.len() > 128
@@ -2950,6 +2949,9 @@ pub(crate) async fn begin_owner_turn_in_session(
             .ok_or_else(not_found)?
     } else {
         AssistantConversation {
+            policy_reason: None,
+            policy_notice_turn: None,
+            policy_notice_at: None,
             gallery_skill: None,
             gallery_skillset: None,
             meta_grant: None,
@@ -2957,6 +2959,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             automation_v2: false,
             artifact_head: None,
             collaboration: None,
+            model_choice: start.model.clone().or_else(|| agent.model_choice.clone()),
             owner_model_route: None,
             invocation_controlled: false,
             credential_invocation_id: None,
@@ -2990,7 +2993,12 @@ pub(crate) async fn begin_owner_turn_in_session(
             } else {
                 crate::models::assistant_conversation::TitleSource::Provisional
             },
-            model: start.model.clone().unwrap_or_else(|| agent.model.clone()),
+            model: start
+                .model
+                .as_deref()
+                .map(super::assistant_model_policy::legacy_default)
+                .unwrap_or(&agent.model)
+                .into(),
             access_mode: AccessMode::Full,
             nyxagent_session_id: None,
             nyxagent_instruction_binding: None,
@@ -4548,8 +4556,8 @@ pub(crate) async fn begin_owner_turn_in_session(
         .await?;
     }
     row.updated_at = now;
-    Box::pin(super::assistant_platform_model::bind_in_session(
-        db, session, &mut row,
+    Box::pin(super::assistant_model_policy::bind_turn(
+        db, session, &mut row, start, metadata,
     ))
     .await?;
     Box::pin(super::assistant_service_execution::bind_owner_selection(
@@ -4815,6 +4823,11 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                model_policy_reason: row.policy_reason.clone(),
+                model_policy_notice: row
+                    .model_choice
+                    .clone()
+                    .filter(|_| row.policy_notice_turn.as_deref() == Some(turn.turn_id.as_str())),
                 channel_bot_notices: if turn.origin == TurnOrigin::Event
                     && turn.events.iter().any(|e| e.channel_bot.is_some())
                 {
@@ -5326,15 +5339,17 @@ pub async fn change_model(
     id: &str,
     model: &str,
 ) -> AppResult<(String, AssistantConversation)> {
-    if !valid_model(model) {
+    if !valid_model(model) && !super::assistant_model_policy::automatic(model) {
         return Err(AppError::AssistantModelUnavailable);
     }
     let current = get(db, user_id, id).await?;
     if current.active_turn.is_some() {
         return Err(AppError::AssistantTurnActive);
     }
+    let agent = super::assistant_team_service::agent_for_conversation(db, &current).await?;
+    let enabled =
+        super::assistant_model_policy::check_pick(db, user_id, &agent.user_id, model).await?;
     if model.starts_with("nyxid/") {
-        let agent = super::assistant_team_service::agent_for_conversation(db, &current).await?;
         super::assistant_platform_model::validate_selection(
             db,
             user_id,
@@ -5344,23 +5359,33 @@ pub async fn change_model(
         )
         .await?;
     }
-    if super::assistant_team_service::agent_for_conversation(db, &current)
-        .await?
-        .destroyed_at
-        .is_some()
-    {
+    if agent.destroyed_at.is_some() {
         return Err(AppError::Conflict(
             "That agent was destroyed; its threads are read-only".into(),
         ));
     }
-    if current.model == model {
-        return Ok((current.model.clone(), current));
+    let previous = super::assistant_model_policy::preference(
+        &current.model,
+        current.model_choice.as_deref(),
+        enabled,
+        super::assistant_model_policy::channel_work(&current),
+    )
+    .to_owned();
+    if previous == model && (!enabled || current.model_choice.is_some()) {
+        return Ok((previous, current));
     }
-    let updated = db.collection::<AssistantConversation>(CONVERSATIONS).find_one_and_update(
-        doc! {"_id": id, "user_id": user_id, "active_turn": bson::Bson::Null},
-        doc! {"$set": {"model": model, "owner_model_route": bson::Bson::Null, "nyxagent_session_id": bson::Bson::Null, "nyxagent_instruction_binding": bson::Bson::Null, "nyxagent_last_response_id": bson::Bson::Null, "context_reset_at": bson::DateTime::now(), "context_reset_reason": "model_changed"}},
-    ).return_document(ReturnDocument::After).await?.ok_or(AppError::AssistantTurnActive)?;
-    Ok((current.model, updated))
+    let mut set = doc! {"model_choice":enabled.then_some(model),"policy_notice_at":null,"policy_notice_turn":null,"policy_reason":null};
+    if !super::assistant_model_policy::automatic(model) && model != current.model {
+        set.extend(
+            doc! {"model":model,"owner_model_route":null,"nyxagent_session_id":null,
+            "nyxagent_instruction_binding":null,"nyxagent_last_response_id":null,
+            "context_reset_at":bson::DateTime::now(),"context_reset_reason":"model_changed"},
+        );
+    }
+    let updated=db.collection::<AssistantConversation>(CONVERSATIONS).find_one_and_update(
+        doc!{"_id":id,"user_id":user_id,"active_turn":null,"model":&current.model,"model_choice":current.model_choice.as_deref()},
+        doc!{"$set":set}).return_document(ReturnDocument::After).await?.ok_or(AppError::AssistantTurnActive)?;
+    Ok((previous, updated))
 }
 
 /// Audit a model selection: who chose which model for which thread or agent.
@@ -5370,7 +5395,13 @@ pub async fn audit_model_change(
     row: &AssistantConversation,
     previous: &str,
 ) {
-    if previous == row.model {
+    let selected = super::assistant_model_policy::preference(
+        &row.model,
+        row.model_choice.as_deref(),
+        row.model_choice.is_some(),
+        super::assistant_model_policy::channel_work(row),
+    );
+    if previous == selected {
         return;
     }
     let _ = super::audit_service::log_actor_event(
@@ -5378,7 +5409,7 @@ pub async fn audit_model_change(
         actor,
         "assistant_model_changed",
         Some(json!({"scope": "conversation", "conversation_id": row.id,
-            "agent_id": row.agent_id, "old": previous, "new": row.model})),
+            "agent_id": row.agent_id, "old": previous, "new": selected})),
     )
     .await;
 }
@@ -5618,6 +5649,7 @@ pub(crate) fn restart_enabled(db: &Database, owner: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct RestartMetadata {
+    pub policy_snapshot: Option<super::assistant_model_policy::AdmissionSnapshot>,
     pub deployment: Option<crate::models::assistant_conversation::ReattachDeployment>,
     pub models: Vec<super::assistant_nyxagent_model_cache::ModelInfo>,
 }
@@ -6114,6 +6146,8 @@ pub(crate) async fn finish_turn_inner(
                                 error.response_id = detail.response_id.clone().map(String::into_boxed_str);
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                model_policy_reason: saved.turn_metadata.as_ref().and_then(|m| m.model_policy_reason.clone()),
+                                model_policy_notice: None,
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
                                 channel_bot_notices: Vec::new(),
                                 channel_text_completeness: Default::default(),

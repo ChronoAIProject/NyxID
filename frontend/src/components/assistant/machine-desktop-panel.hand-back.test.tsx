@@ -73,11 +73,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function connect(socket: Socket, controller = "agent") {
+async function connect(socket: Socket, controller = "agent", ownerPasteChunks?: boolean) {
   socket.message({
     type: "connected",
     session_id: desktopSession,
     controller,
+    owner_paste_chunks: ownerPasteChunks,
   });
   await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
 }
@@ -286,7 +287,9 @@ it("uncertain delivery blocks input and hand-back across reconnect and remount w
   expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
   fireEvent.keyDown(canvas, { key: "Enter" });
-  fireEvent.paste(canvas, { clipboardData: { getData: () => "second synthetic text" } });
+  const multiFramePaste = { clipboardData: { getData: () => "a".repeat(8193) } };
+  fireEvent.paste(canvas, multiFramePaste);
+  expect(screen.queryByText(/older NyxID/i)).not.toBeInTheDocument();
   await handBack();
   expect(inputs(socket)).toHaveLength(1);
   expect(commands(socket)).toEqual([]);
@@ -295,7 +298,9 @@ it("uncertain delivery blocks input and hand-back across reconnect and remount w
   expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
   act(() => vi.advanceTimersByTime(1500));
   const next = Socket.instances[1]!;
-  await connect(next, "owner");
+  await connect(next, "owner", true);
+  next.message({ type: "state", controller: "owner", controls: true });
+  fireEvent.paste(screen.getByLabelText(/Machine screen/), multiFramePaste);
   expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
   expect(inputs(next)).toEqual([]);
   cleanup();

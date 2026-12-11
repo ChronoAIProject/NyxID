@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/button";
 import { translateUi } from "@/i18n/use-ui-translation";
 import {
   DESKTOP_INPUT_MAX_BYTES, DESKTOP_OWNER_FIELD_MAX_BYTES, DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
+  LEGACY_PASTE_MAX_SLOW_CHARS,
   type DesktopInputErrorReason,
 } from "@/lib/machine-desktop";
 import type { DesktopPrivacyPause } from "./use-machine-desktop-privacy-pause";
@@ -19,6 +20,7 @@ export type InputNotice =
       readonly remainingBytes: number;
       readonly limitBytes: number;
     }
+  | { readonly kind: "legacy_limit" }
   | { readonly kind: "socket_busy" }
   | {
       readonly kind: "node_refused";
@@ -31,6 +33,14 @@ function formatInputNotice(notice: InputNotice): string {
   const locale = getFormattingLocale();
   const formatBytes = (value: number) => value.toLocaleString(locale);
   switch (notice.kind) {
+    case "legacy_limit":
+      return translateUi(
+        "This machine runs an older NyxID version. Each paste must fit in one input frame (up to {{limit}} UTF-8 bytes and {{count}} characters above U+00FF, such as Chinese characters or emoji). Try a smaller paste or update the machine to allow long pastes.",
+        {
+          limit: formatBytes(DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES),
+          count: LEGACY_PASTE_MAX_SLOW_CHARS,
+        },
+      );
     case "paste_too_large":
       return translateUi(
         "Paste is too large ({{bytes}} bytes; limit is {{limit}} bytes). Nothing was sent. Paste the text in smaller parts.",

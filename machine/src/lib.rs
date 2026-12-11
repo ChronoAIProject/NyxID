@@ -85,6 +85,9 @@ pub struct MachineProfile {
     pub authority_timing_v1: bool,
     /// Exact turn/job cancellation; absent on older nodes.
     pub exact_cancel: bool,
+    /// Queued owner desktop input with fast insertion of unmapped text.
+    #[serde(default)]
+    pub owner_paste_chunks: bool,
     /// Absent on old nodes; never inferred from protocol v2 alone.
     pub separated: Option<context::Support>,
     /// Live mechanism evidence for new setup selection; absent on older nodes.
@@ -284,6 +287,13 @@ mod exact_cancel_tests {
             "cancel_exact"
         );
         assert_eq!(serde_json::to_value(Operation::Cancel).unwrap(), "cancel");
+    }
+
+    #[test]
+    fn owner_paste_chunks_requires_explicit_support() {
+        let old: MachineProfile =
+            serde_json::from_value(serde_json::json!({"version": 1})).unwrap();
+        assert!(!old.owner_paste_chunks);
     }
 
     #[test]

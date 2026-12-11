@@ -77,6 +77,7 @@ impl Registry {
             saved_login_ids: vec![],
             created_by: "user".into(),
             model: "nyxagent/channel".into(),
+            model_choice: None,
             owner_model_route: None,
             guest_model_notices: Default::default(),
             guest_approval_refusals: Default::default(),

@@ -1118,6 +1118,7 @@ impl Runtime {
             browser: self.config.browser,
             authority_versions: vec![2, 3],
             exact_cancel: true,
+            owner_paste_chunks: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
             separation_choice: self.config.separation_choice,
@@ -4095,6 +4096,13 @@ mod authority_runtime_tests {
 
     fn exec(a: &nyxid_machine::authority::Authority, job: &str, background: bool) -> Value {
         json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"runtime_id":a.runtime_id,"job_id":job,"command":"sleep 30","background":background})
+    }
+
+    #[tokio::test]
+    async fn current_profile_advertises_owner_paste_chunks() {
+        let (_root, runtime, _authority, _receiver) = fixture().await;
+        assert!(runtime.profile().await.owner_paste_chunks);
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

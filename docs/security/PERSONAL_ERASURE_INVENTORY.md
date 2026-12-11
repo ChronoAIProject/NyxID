@@ -534,6 +534,7 @@ backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_task
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
+backend/src/models/assistant_model_policy.rs: COLLECTION_NAME=assistant_model_policies | updated_by (administrator attribution); personal scope keyed by the person UUID
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
 backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
 backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)

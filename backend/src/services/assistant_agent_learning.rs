@@ -1689,6 +1689,7 @@ pub(crate) mod tests {
             saved_login_ids: Vec::new(),
             created_by: "learning-test-owner".into(),
             model: "test".into(),
+            model_choice: None,
             owner_model_route: None,
             guest_model_notices: Default::default(),
             guest_approval_refusals: Default::default(),

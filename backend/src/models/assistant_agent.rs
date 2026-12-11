@@ -170,6 +170,8 @@ pub struct AssistantAgent {
     pub created_by: String,
     /// NyxAgent profile for new threads.
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_choice: Option<String>,
     #[serde(default)]
     pub owner_model_route: Option<Box<OwnerModelRoute>>,
     /// Closed-reason notification timestamps; BSON datetimes, never guest text.

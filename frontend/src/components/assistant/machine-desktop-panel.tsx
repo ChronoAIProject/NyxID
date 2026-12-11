@@ -144,6 +144,7 @@ export function MachineDesktopPanel({
   const panel = useRef<HTMLElement>(null);
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
+  const ownerPasteChunks = useRef(false);
   const sequence = useRef(0n);
   const fieldTracker = useRef(new OwnerFieldTracker());
   const granted = useRef(false);
@@ -486,6 +487,7 @@ export function MachineDesktopPanel({
             ) {
               if (typeof message.name === "string") setMachineName(message.name);
               session.current = message.session_id;
+              ownerPasteChunks.current = message.owner_paste_chunks === true;
               sequence.current = 0n;
               fieldTracker.current.reset();
               established = true;
@@ -664,8 +666,12 @@ export function MachineDesktopPanel({
   const sendText = useCallback(
     (text: string) => {
       if (!granted.current || privacyBlocked()) return;
-      const plan = planDesktopPaste(text, fieldTracker.current.bytes);
+      const plan = planDesktopPaste(text, fieldTracker.current.bytes, ownerPasteChunks.current);
       if (plan.kind === "empty") return;
+      if (plan.kind === "legacy_limit") {
+        setInputNotice(plan);
+        return;
+      }
       if (plan.kind === "too_large") {
         setInputNotice(
           plan.usedFieldBytes > 0 && plan.bytes <= plan.limitBytes

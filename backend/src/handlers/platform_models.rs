@@ -24,6 +24,8 @@ pub struct PublicModel {
     pub description: String,
     pub capabilities: Capabilities,
     pub availability: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_order: Option<usize>,
     pub retail_prices: Vec<RetailPrice>,
 }
 impl From<&PlatformModel> for PublicModel {
@@ -34,6 +36,7 @@ impl From<&PlatformModel> for PublicModel {
             description: row.description.clone(),
             capabilities: row.capabilities.clone(),
             availability: "unavailable",
+            policy_order: None,
             retail_prices: vec![],
         }
     }
@@ -421,6 +424,7 @@ pub async fn public_list(
         &state.db,
         &snapshot,
         catalog_scope.as_ref(),
+        None,
         query.after.as_deref(),
         limit,
     )

@@ -81,7 +81,7 @@ async fn reconnect(resolution: Resolution) {
         crate::services::assistant_authority_tests::orchestrator_fixture("machine_desktop_startup"),
     )
     .await;
-    let node = machines::node(&f, &f.owner).await;
+    let mut node = machines::node(&f, &f.owner).await;
     let (old, old_peer, _old_requests) =
         machines::peer_before_status(&f, &node, json!({"streaming":true})).await;
     machines::publish_profile(&f.state, &node, &old).await;
@@ -106,10 +106,12 @@ async fn reconnect(resolution: Resolution) {
     assert!(requests.try_recv().is_err());
     match resolution {
         Resolution::Report => {
+            node.machine.as_mut().unwrap().owner_paste_chunks = true;
             machines::publish_profile(&f.state, &node, &fence).await;
             let connected: Value =
                 serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
             assert_eq!(connected["type"], "connected");
+            assert_eq!(connected["owner_paste_chunks"], true);
             let open = timeout(Duration::from_secs(5), requests.recv())
                 .await
                 .unwrap()

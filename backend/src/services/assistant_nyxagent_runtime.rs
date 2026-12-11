@@ -891,9 +891,13 @@ pub(crate) async fn turn_notes(
     }
     let owner = row.user_id.as_str();
     notes.push_str(
-        &team::roster_note(&state.db, owner)
-            .await
-            .unwrap_or_default(),
+        &super::assistant_model_policy::with_request_cohort(
+            owner.to_owned(),
+            row.policy_reason.is_some(),
+            team::roster_note(&state.db, owner),
+        )
+        .await
+        .unwrap_or_default(),
     );
     if let Some(since) = previous_user_message {
         notes.push_str(
@@ -1311,6 +1315,7 @@ async fn prepare_manager_worker(
         .flatten()
         .unwrap_or_default();
         let metadata = engine::RestartMetadata {
+            policy_snapshot: None,
             deployment: None,
             models,
         };

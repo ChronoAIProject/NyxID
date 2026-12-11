@@ -944,6 +944,8 @@ are not real runtime certification. Enable only after paired long-conversation,
 function-loop, image delivery, stop/revocation and compaction tests pass on the
 actual NyxAgent release, with support on every live replica and recorded activation.
 
+The [NyxBot model policy](chat/14-model-policy.md) governs assistant model choices and Auto routes.
+
 ### Selection and public discovery
 
 `GET /api/v1/assistant/nyxagent/platform-models` is a first-party human companion
