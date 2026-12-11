@@ -1,17 +1,17 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, sharedPlaywright } from "./playwright.shared";
 
 const baseURL = process.env.NYXID_PRODUCTION_TEST_URL;
 if (!baseURL) throw new Error("Start the production nginx harness and set NYXID_PRODUCTION_TEST_URL");
 
 export default defineConfig({
+  ...sharedPlaywright,
   fullyParallel: false,
   workers: 1,
-  forbidOnly: !!process.env.CI,
-  retries: 0,
   reporter: [["list"], ["json", { outputFile: process.env.NYXID_PRODUCTION_RESULTS ?? "test-results/production-policy.json" }]],
   timeout: 45_000,
   use: {
-    ...devices["Desktop Chrome"], baseURL,
+    ...desktopChrome, baseURL,
     permissions: ["microphone"],
     launchOptions: {
       executablePath: process.env.NYXID_CHROME_EXECUTABLE,

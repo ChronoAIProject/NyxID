@@ -224,6 +224,12 @@ const ASSISTANT_AVATARS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const ASSISTANT_MODEL_POLICY_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::assistant_model_policy::FLAG,
+    description: "Apply scoped model choices and Auto routing at turn admission.",
+    default_enabled: false,
+};
+
 pub const ASSISTANT_MODEL_CONTROLS_FLAG_KEY: &str = "assistant:model-controls";
 const ASSISTANT_MODEL_CONTROLS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_MODEL_CONTROLS_FLAG_KEY,
@@ -348,6 +354,12 @@ pub const ASSISTANT_LIVE_TURN_GATE_FLAG_KEY: &str = "assistant:live-turn-gate";
 const ASSISTANT_LIVE_TURN_GATE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
     description: "Require assistant conversation keys to have a live turn before execution.",
+    default_enabled: false,
+};
+
+const SAVED_LOGIN_CREATIONS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::saved_login_service::receipt_create::FLAG,
+    description: "Enable receipt-backed saved-login creation after the fleet supports receipt cleanup.",
     default_enabled: false,
 };
 
@@ -575,6 +587,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
+    ASSISTANT_MODEL_POLICY_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -597,6 +610,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
+    SAVED_LOGIN_CREATIONS_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
@@ -660,6 +674,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     STAGING_QR_LOGIN,
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
+    ASSISTANT_MODEL_POLICY_FLAG,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -682,6 +697,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
+    SAVED_LOGIN_CREATIONS_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
@@ -3855,6 +3871,7 @@ mod tests {
                 "auth:staging-qr-login",
                 "assistant:nyxagent-engine",
                 "assistant:avatars",
+                "assistant:model-policy",
                 "assistant:model-controls",
                 "assistant:workspace-preview",
                 "assistant:cma-sandboxes",
@@ -3877,6 +3894,7 @@ mod tests {
                 "assistant:live-turn-gate",
                 "assistant:owner-invocations",
                 "assistant:machine-capabilities",
+                "assistant:saved-login-creations",
                 "assistant:machine-contexts",
                 "assistant:org-instruction-v1",
                 "permissions:execution-v1",

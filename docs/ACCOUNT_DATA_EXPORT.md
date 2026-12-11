@@ -204,6 +204,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |
 | `assistant` | `assistant_message_feedback` | `user_id`, `message_id`, `vote`, `comment`, `created_at`, `updated_at` |
 | `assistant` | `assistant_messages` | `user_id`, `conversation_id`, `role`, `text`, `created_at` |
+| `assistant` | `assistant_model_policies` | `revision`, `updated_at` |
 | `assistant` | `assistant_notifications` | `user_id`, `kind`, `created_at`, `updated_at`, `expires_at` |
 | `assistant` | `assistant_onboarding` | `intro_version`, `outcome`, `topics`, `work_style`, `created_at`, `updated_at` |
 | `assistant` | `assistant_resources` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
@@ -308,7 +309,10 @@ OAuth codes and states, raw access or refresh tokens, API-key prefixes and
 hints, push and webhook tokens, private keys, KMS/JWK identifiers, wrapped
 keys, DEKs, nonces, signatures, HMACs, ciphertext, binary payloads, encrypted
 file contents, transient lease/coordination/deduplication records, erasure
-bookkeeping, and retained financial or integrity content. MCP session IDs and their storage hashes are excluded, along with the session's
+bookkeeping, and retained financial or integrity content. Saved-login
+create receipts are transient coordination records and their request
+identifiers and keyed fingerprints are excluded. The account section includes
+only the existing safe saved-login metadata. MCP session IDs and their storage hashes are excluded, along with the session's
 `absolute_expires_at` and `slot_recovery_revision`. Notification and slot projections
 use the fields listed above across both formats. The shared `security_rollouts`
 issuance fence revision is excluded as fleet metadata. Decimal128 values are emitted as decimal strings;

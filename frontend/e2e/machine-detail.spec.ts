@@ -74,12 +74,9 @@ for (const width of [1440, 320]) {
     page.on("pageerror", (error) => errors.add(error.message));
     const mock = await installMachineMock(page);
     await page.goto("/assistant/machines");
-    await page
-      .getByRole("button", {
-        name: `Details for ${mock.machineName}`,
-        exact: true,
-      })
-      .click();
+    const opener = page.getByRole("button", { name: `Details for ${mock.machineName}`, exact: true });
+    await opener.focus();
+    await page.keyboard.press("Enter");
     await expect(page).toHaveURL(new RegExp(`machine=${machineId}`));
     const panel = detail(page);
     await expect(panel.getByRole("tab")).toHaveCount(4);
@@ -108,6 +105,8 @@ for (const width of [1440, 320]) {
     await expect(panel.getByRole("button", { name: "Close", exact: true })).toHaveCount(1);
     for (const name of Object.keys(tabs) as (keyof typeof tabs)[]) {
       await selectTab(panel, name);
+      const section = name === "events" ? "activity" : name === "overview" ? null : name;
+      await expect.poll(() => new URL(page.url()).searchParams.get("section")).toBe(section);
       await expect(panel.getByRole("tabpanel")).toBeVisible();
       await expect
         .poll(
@@ -138,9 +137,10 @@ for (const width of [1440, 320]) {
       fullPage: true,
       animations: "disabled",
     });
-    await panel.getByRole("button", { name: "Close", exact: true }).click();
+    await page.keyboard.press("Escape");
     await expect(page).toHaveURL(/\/assistant\/machines$/);
     await expect(panel).toHaveCount(0);
+    await expect(opener).toBeFocused();
     await show(page);
     await page.reload();
     await expect(
@@ -314,6 +314,72 @@ test("harness blocks unknown API reads, writes and external fetches locally", as
   expect(mock.unknown).toContain("DELETE /never-configured");
 });
 
+test("opens Machine Access from the connected pairing page", async ({ page }) => {
+  const mock = await installMachineMock(page, { agents: true, assigned: true });
+  const code = "ABCD-2345";
+  const setup = {
+    id: machineId,
+    hostname: "fixture-work-mac",
+    os: "macos",
+    ip: "203.0.113.7",
+    choices: { name: mock.machineName, where: "this_computer", capabilities: ["shell", "files"] },
+    expires_at: "2099-01-01T00:00:00Z",
+    conversation_id: null,
+    machine: null,
+  };
+  let connected = false;
+  await page.route("**/api/v1/machines/pair/preview", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ code });
+    await route.fulfill({ json: { ...setup, status: "pending" } });
+  });
+  await page.route("**/api/v1/machines/pair/decide", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ code, approve: true, automatic_updates: true });
+    await route.fulfill({ json: { ...setup, status: "approved" } });
+  });
+  await page.route(`**/api/v1/machines/setups/${machineId}`, (route) =>
+    route.fulfill({
+      json: connected
+        ? { ...setup, status: "connected", machine: { os: "macos", arch: "arm64", roots: ["/workspace"], shell: true, files: true } }
+        : { ...setup, status: "approved" },
+    }),
+  );
+  await page.route("**/api/v1/nodes", (route) =>
+    route.fulfill({ json: { nodes: [{
+      id: machineId,
+      name: mock.machineName,
+      owner: { kind: "user", id: "test-user", display_name: "Owner" },
+      is_connected: true,
+      status: "online",
+      machine: { os: "macos", arch: "arm64", roots: ["/workspace"], shell: true, files: true },
+    }] } }),
+  );
+
+  await page.goto(`/assistant/machines/pair?code=${code}`);
+  await page.getByRole("button", { name: "Review", exact: true }).click();
+  await expect(page.getByText(setup.hostname, { exact: true })).toBeVisible();
+  const approve = page.getByRole("button", { name: "Approve pairing", exact: true });
+  await expect(approve).toBeDisabled();
+  await page.getByRole("switch", { name: "I started this setup and recognize this machine.", exact: true }).click();
+  await approve.click();
+  await expect(page.getByText("Approved. Waiting for the machine…", { exact: true })).toBeVisible();
+  const reviewAccess = page.getByRole("link", { name: "Review machine access", exact: true });
+  await expect(reviewAccess).toHaveCount(0);
+
+  connected = true;
+  await expect(page.getByText("Machine connected", { exact: true })).toBeVisible();
+  await reviewAccess.click();
+
+  await expect.poll(() => {
+    const url = new URL(page.url());
+    return { path: url.pathname, machine: url.searchParams.get("machine"), section: url.searchParams.get("section") };
+  }).toEqual({ path: "/assistant/machines", machine: machineId, section: "access" });
+  const panel = detail(page);
+  await expect(panel.getByRole("tab", { name: tabs.access })).toHaveAttribute("aria-selected", "true");
+  await expect(panel.getByRole("combobox", { name: "Agent for machine access" })).toBeVisible();
+});
+
 test("reviews workspace approval inside Details for a Personal connection machine with capability editing off", async ({
   page,
 }) => {
@@ -418,14 +484,25 @@ test("reviews workspace approval inside Details for a Personal connection machin
   await selectTab(panel, "access");
   await panel.getByRole("combobox", { name: "Agent for machine access" }).click();
   await page.getByRole("option", { name: new RegExp(`^${agent.display_name}`) }).click();
-  const request = panel.getByRole("button", { name: "Request shared legacy owner approval" });
+  await expect(panel.getByText("Approval needed", { exact: true })).toBeVisible();
+  await expect(panel.getByText("This agent needs your approval to use this machine. Choose an access option below.", { exact: true })).toBeVisible();
+  const request = panel.getByRole("button", { name: "Request approval for shared access", exact: true });
+  const reviewLink = panel.getByRole("link", { name: "Review machine access approval", exact: true });
+  const riskDetails = panel.locator("details").filter({ hasText: "Shared access risks" });
+  await expect(riskDetails).toHaveJSProperty("open", false);
+  await expect(panel.getByText(/may read node tokens, signing secrets, and stored credentials/)).toBeVisible();
+  await expect(riskDetails.getByText(/Workspace roots constrain file tools/)).toBeHidden();
   await expect(request).toBeDisabled();
-  await panel.getByRole("switch", { name: /I explicitly choose shared legacy/ }).click();
+  await expect(reviewLink).toHaveCount(0);
+  await panel.getByRole("switch", { name: "I choose shared access and understand the risk of running commands.", exact: true }).click();
   await request.click();
+  await expect(panel.getByText("Approval requested. Review the request to continue.", { exact: true })).toBeVisible();
+  await expect(reviewLink).toHaveAttribute("href", `/assistant?c=${conversation}&card=${cardId}`);
   await expect(panel.getByText(summary, { exact: false }).first()).toBeVisible();
   expect(allowed).toBe(false);
   await panel.getByRole("button", { name: "Allow", exact: true }).click();
   await expect(panel.getByText("Shared legacy", { exact: true })).toBeVisible();
+  await expect(reviewLink).toHaveCount(0);
   expect(allowed).toBe(true);
   expect(new URL(page.url()).pathname).toBe("/assistant/machines");
 });

@@ -295,6 +295,9 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_notifications" | "assistant_guest_approval_notifications" => {
             roundtrip::<crate::models::assistant_notification::AssistantNotification>(row)
         }
+        "assistant_model_policies" => {
+            roundtrip::<crate::models::assistant_model_policy::Policy>(row)
+        }
         "assistant_onboarding" => {
             roundtrip::<crate::models::assistant_onboarding::AssistantOnboarding>(row)
         }

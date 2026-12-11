@@ -535,8 +535,12 @@ enum MachineError {
     DevBrowser(#[from] dev_browser::Failure),
     #[error(transparent)]
     SecureBrowser(#[from] browser::Failure),
+    #[error("secure_browser_screenshot_refused")]
+    SecureBrowserScreenshotRefused,
     #[error("saved logins require the secure browser")]
     SecureBrowserRequired,
+    #[error(transparent)]
+    DesktopInput(#[from] desktop::DesktopInputFailure),
     #[error("machine operation refused")]
     File(FileFailure),
     #[error("machine operation refused")]
@@ -561,6 +565,9 @@ impl From<anyhow::Error> for MachineError {
         }
         if let Some(browser) = error.downcast_ref::<dev_browser::Failure>() {
             return Self::DevBrowser(*browser);
+        }
+        if let Some(desktop) = error.downcast_ref::<desktop::DesktopInputFailure>() {
+            return Self::DesktopInput(*desktop);
         }
         error.downcast::<Self>().unwrap_or(Self::Operation)
     }
@@ -636,10 +643,15 @@ impl MachineError {
             ),
             Self::DevBrowser(error) => (12413, Cow::Borrowed(error.message())),
             Self::SecureBrowser(error) => (12413, Cow::Borrowed(error.message())),
+            Self::SecureBrowserScreenshotRefused => (
+                12424,
+                Cow::Borrowed(nyxid_machine::SECURE_BROWSER_SCREENSHOT_GUIDANCE),
+            ),
             Self::SecureBrowserRequired => (
                 12413,
                 Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
+            Self::DesktopInput(failure) => (12407, Cow::Borrowed(failure.public_message())),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
                 Cow::Borrowed(
@@ -1103,6 +1115,7 @@ impl Runtime {
             browser: self.config.browser,
             authority_versions: vec![2, 3],
             exact_cancel: true,
+            owner_paste_chunks: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
             separation_choice: self.config.separation_choice,
@@ -1666,6 +1679,26 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, None)
+            .await
+    }
+
+    pub(super) async fn handle_desktop_input_frame(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        sequence: u64,
+    ) -> Value {
+        self.handle_with_input_sequence(request, signing_secret, Some(sequence))
+            .await
+    }
+
+    async fn handle_with_input_sequence(
+        self: &Arc<Self>,
+        request: Request,
+        signing_secret: &[u8],
+        input_sequence: Option<u64>,
+    ) -> Value {
         if request.parameters.get("owner_job_access").is_some()
             && self.owner_job_access(&request).is_none()
         {
@@ -1768,7 +1801,9 @@ impl Runtime {
                 ReceiptExecutionGuard::new(self.operation_receipts.clone(), request_id.clone());
             let metadata_receipt = request.operation == Operation::Exec
                 && request.version == nyxid_machine::authority::EXTERNAL_VERSION;
-            let result = self.handle_uncached(request, signing_secret, true).await;
+            let result = self
+                .handle_uncached(request, signing_secret, true, input_sequence)
+                .await;
             let mut receipt = result.clone();
             if metadata_receipt && let Some(fields) = receipt.as_object_mut() {
                 fields.remove("stdout");
@@ -1778,7 +1813,8 @@ impl Runtime {
             receipt_guard.finish(receipt).await;
             return result;
         }
-        self.handle_uncached(request, signing_secret, false).await
+        self.handle_uncached(request, signing_secret, false, input_sequence)
+            .await
     }
 
     async fn handle_uncached(
@@ -1786,6 +1822,7 @@ impl Runtime {
         mut request: Request,
         signing_secret: &[u8],
         already_verified: bool,
+        input_sequence: Option<u64>,
     ) -> Value {
         if request.version == 2 {
             self.ensure_authority_watch();
@@ -1942,6 +1979,14 @@ impl Runtime {
                 .authority
                 .as_ref()
                 .is_some_and(|a| a.mode == "separated")
+                || (request.parameters["context_id"].as_str().is_some()
+                    && matches!(
+                        request.operation,
+                        Operation::DesktopOpen
+                            | Operation::DesktopClose
+                            | Operation::DesktopControl
+                            | Operation::DesktopInput
+                    ))
             {
                 return json!({"error":{"code":12419,"message":"separated_requires_linux: use a separate machine container or VM"}});
             }
@@ -1950,6 +1995,16 @@ impl Runtime {
         request.parameters["_machine_authority"] =
             serde_json::to_value(&request.authority).unwrap_or(Value::Null);
         request.parameters["_machine_request_id"] = json!(request.request_id);
+        if let Some(object) = request.parameters.as_object_mut() {
+            match input_sequence {
+                Some(sequence) => {
+                    object.insert("_desktop_input_sequence".into(), json!(sequence));
+                }
+                None => {
+                    object.remove("_desktop_input_sequence");
+                }
+            }
+        }
         let agent_operation = !matches!(
             request.operation,
             Operation::Cancel
@@ -2000,6 +2055,12 @@ impl Runtime {
                 if let MachineError::BrowserPolicyMismatch { setup_command } = &error {
                     result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
                     result["error"]["setup_command"] = json!(setup_command);
+                }
+                if let MachineError::DesktopInput(failure) = &error {
+                    result["error"]["reason"] = json!(failure.reason());
+                    if let Some(limit_bytes) = failure.limit_bytes() {
+                        result["error"]["limit_bytes"] = json!(limit_bytes);
+                    }
                 }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
@@ -2313,12 +2374,15 @@ impl Runtime {
                     result
                 })
             }
+            Operation::Browser if nyxid_machine::is_secure_browser_screenshot(&parameters) => {
+                Err(MachineError::SecureBrowserScreenshotRefused.into())
+            }
             Operation::Browser => {
                 let result = match parameters["browser"].as_str().unwrap_or("secure") {
                     "secure" => {
                         if matches!(
                             parameters["action"].as_str(),
-                            Some("evaluate" | "console" | "network" | "screenshot")
+                            Some("evaluate" | "console" | "network")
                         ) {
                             bail!(
                                 "This action requires browser=dev; secure never exposes DevTools"
@@ -2569,13 +2633,14 @@ impl Runtime {
                 } else {
                     None
                 };
-                // Flip admission and cancellation before any work that can wait.
+                session.flush_owner_text(&self.redactor).await?;
+                // Fence agent admission before stopping drivers or preempting jobs.
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
                 session.controller = viewer;
                 session.control_revision = revision;
+                session.last_input_sequence = 0;
                 session.budget.reset();
                 session.frame_revision += 1;
-                let text = std::mem::take(&mut session.owner_text);
                 drop(session_guard);
                 if owner {
                     if (cfg!(target_os = "macos")
@@ -2585,13 +2650,6 @@ impl Runtime {
                         driver.stop().await;
                     }
                     self.jobs.preempt_identity(self.identity.uid).await;
-                }
-                if !text.is_empty() {
-                    self.redactor
-                        .lock()
-                        .await
-                        .register(&text)
-                        .map_err(anyhow::Error::msg)?;
                 }
                 if !owner {
                     if (cfg!(target_os = "macos")
@@ -3102,7 +3160,13 @@ impl Runtime {
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
+        if let Some((_, task)) = self.dev_desktop.input_queue.get() {
+            task.abort();
+        }
         if let Some(task) = self.desktop.capture.get() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.desktop.input_queue.get() {
             task.abort();
         }
         if let Some(driver) = &self.driver {
@@ -3947,6 +4011,45 @@ mod authority_runtime_tests {
         request.signature = nyxid_machine::signing::sign(&request, b"authority test");
         request
     }
+    #[tokio::test]
+    async fn secure_browser_screenshot_returns_retry_guidance_before_browser_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(
+            &Config {
+                browser: Some(true),
+                allow_root: true,
+                roots: vec![root.path().into()],
+                ..Default::default()
+            },
+            "node",
+            &root.path().join("identity"),
+        )
+        .unwrap();
+        for parameters in [
+            json!({"action":"screenshot"}),
+            json!({"browser":"secure","action":"screenshot"}),
+        ] {
+            let request = signed(&runtime, Operation::Browser, parameters, None);
+            let result = runtime.handle(request, b"authority test").await;
+            assert_eq!(result["error"]["code"], 12424, "{result}");
+            let message = result["error"]["message"].as_str().unwrap();
+            for hint in [
+                "passwords",
+                "private account data",
+                "nyx__machine_browser",
+                "browser=dev",
+                "action=navigate",
+                "action=screenshot",
+                "tab_id",
+                "no saved logins",
+                "nyx__machine_computer",
+            ] {
+                assert!(message.contains(hint), "missing {hint} in {message}");
+            }
+            assert!(result.get("content").is_none());
+        }
+    }
+
     async fn fixture() -> (
         tempfile::TempDir,
         Arc<Runtime>,
@@ -4097,6 +4200,13 @@ mod authority_runtime_tests {
 
     fn exec(a: &nyxid_machine::authority::Authority, job: &str, background: bool) -> Value {
         json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"runtime_id":a.runtime_id,"job_id":job,"command":"sleep 30","background":background})
+    }
+
+    #[tokio::test]
+    async fn current_profile_advertises_owner_paste_chunks() {
+        let (_root, runtime, _authority, _receiver) = fixture().await;
+        assert!(runtime.profile().await.owner_paste_chunks);
+        runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -5656,8 +5766,12 @@ while True:
                 jobs::Exec {
                     scope: cancellation::Scope::default(),
                     job_id: job_id.clone(),
+                    // Keep /bin/sh alive as the group leader on every POSIX
+                    // shell (macOS bash exec-optimizes a single command, while
+                    // Linux dash always forks) so shutdown exercises process-
+                    // group SIGTERM grace rather than only a direct child PID.
                     command: format!(
-                        "python3 '{}' '{}' '{}'",
+                        "python3 '{}' '{}' '{}'; true",
                         job_script.display(),
                         job_ready.display(),
                         events.display(),

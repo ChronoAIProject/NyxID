@@ -2945,7 +2945,7 @@ async fn dispatch_agent_settings(
             )
             .await?;
             (
-                json!({"agent": agent.name, "id": agent.id, "model": agent.model,
+                json!({"agent": agent.name, "id": agent.id, "model": crate::services::assistant_model_policy::preference(&agent.model, agent.model_choice.as_deref(), crate::services::assistant_model_policy::active(db, owner).await?, false),
                     "display_name": agent.display_name, "persona": agent.persona}),
                 false,
             )
@@ -4634,7 +4634,7 @@ pub async fn update_agent(
 ) -> AppResult<Json<Value>> {
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &owner).await?;
+    let features = engine::require_enabled_features(&state.db, &owner).await?;
     if body.name.is_some()
         || body.model.is_some()
         || body.access_mode_override.is_some()
@@ -4671,7 +4671,7 @@ pub async fn update_agent(
     .await?;
     Ok(Json(json!({"id": agent.id, "name": agent.name,
         "description": agent.description, "display_name": agent.display_name,
-        "persona": agent.persona, "avatar": crate::services::assistant_avatar_service::view(agent.avatar.as_ref()), "voice_instructions": agent.voice_instructions, "model": agent.model,
+        "persona": agent.persona, "avatar": crate::services::assistant_avatar_service::view(agent.avatar.as_ref()), "voice_instructions": agent.voice_instructions, "model": crate::services::assistant_model_policy::preference(&agent.model, agent.model_choice.as_deref(), features.iter().any(|k| k == crate::services::assistant_model_policy::FLAG), false),
         "access_mode_override": agent.access_mode_override,
         "channel_checking_notice": agent.channel_checking_notice})))
 }
@@ -5056,95 +5056,6 @@ pub async fn update_settings(
     )
     .await;
     Ok(Json(SettingsResponse::new(after, system_skills_enabled)))
-}
-
-// ---------------------------------------------------------------------------
-// Admin: role-to-profile routing (stored now, inactive)
-// ---------------------------------------------------------------------------
-
-#[derive(Serialize)]
-pub struct ProfileRoutesResponse {
-    /// False until routing is enabled in code; routes are validated and kept.
-    active: bool,
-    orchestrator: Option<String>,
-    subagent: Option<String>,
-    channel: Option<String>,
-    subagent_roles: std::collections::BTreeMap<String, String>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
-fn routes_response(
-    row: Option<crate::models::assistant_profile_route::AssistantProfileRoutes>,
-) -> ProfileRoutesResponse {
-    let active = crate::services::assistant_profile_routing::ROUTING_ACTIVE;
-    match row {
-        Some(row) => ProfileRoutesResponse {
-            active,
-            orchestrator: row.orchestrator,
-            subagent: row.subagent,
-            channel: row.channel,
-            subagent_roles: row.subagent_roles,
-            updated_at: Some(row.updated_at),
-        },
-        None => ProfileRoutesResponse {
-            active,
-            orchestrator: None,
-            subagent: None,
-            channel: None,
-            subagent_roles: Default::default(),
-            updated_at: None,
-        },
-    }
-}
-
-pub async fn get_profile_routes(
-    State(state): State<AppState>,
-    auth: AuthUser,
-) -> AppResult<Json<ProfileRoutesResponse>> {
-    crate::handlers::admin_helpers::require_admin(&state, &auth).await?;
-    Ok(Json(routes_response(
-        crate::services::assistant_profile_routing::get(&state.db).await?,
-    )))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileRoutesRequest {
-    orchestrator: Option<String>,
-    subagent: Option<String>,
-    channel: Option<String>,
-    #[serde(default)]
-    subagent_roles: std::collections::BTreeMap<String, String>,
-}
-
-pub async fn put_profile_routes(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Json(body): Json<ProfileRoutesRequest>,
-) -> AppResult<Json<ProfileRoutesResponse>> {
-    super::login_client_context::require_first_party_human(&auth)?;
-    crate::handlers::admin_helpers::require_admin(&state, &auth).await?;
-    let admin = auth.user_id.to_string();
-    let row = crate::services::assistant_profile_routing::set(
-        &state.db,
-        &admin,
-        crate::services::assistant_profile_routing::RoutesUpdate {
-            orchestrator: body.orchestrator,
-            subagent: body.subagent,
-            channel: body.channel,
-            subagent_roles: body.subagent_roles,
-        },
-    )
-    .await?;
-    let _ = crate::services::audit_service::log_actor_event(
-        state.db.clone(),
-        &crate::services::audit_service::AuditActor::from_auth_user(&auth),
-        "assistant_profile_routes_updated",
-        Some(json!({"roles": row.subagent_roles.len(), "active":
-            crate::services::assistant_profile_routing::ROUTING_ACTIVE})),
-    )
-    .await;
-    Ok(Json(routes_response(Some(row))))
 }
 
 /// How often NyxID resolves watches and retries deferred wake-ups.

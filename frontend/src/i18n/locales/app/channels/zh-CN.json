@@ -667,6 +667,7 @@
   "Verify Bot checks app credentials only. Callback setup, each member’s identity, and a real conversation are separate steps.": "“验证机器人”仅检查应用凭据。回调设置、每位成员的身份以及真实对话是单独的步骤。",
   "Verify Bot checks the existing manager webhook. Review any setup errors in Admin → Platform Credentials → Telegram — bot creation.": "“验证机器人”会检查现有的管理机器人 Webhook。请在“管理 → 平台凭据 → Telegram — 机器人创建”中查看任何设置错误。",
   "Video": "视频",
+  "View details for {{value1}}": "查看 {{value1}} 的详情",
   "View messages": "查看消息",
   "Waiting for Meta...": "正在等待 Meta...",
   "Waiting for a verified bot creation from the Telegram account that opened this setup.": "正在等待来自发起此设置的 Telegram 账号的已验证机器人创建。",

@@ -263,6 +263,7 @@ class GateReuseTests(unittest.TestCase):
             "Cargo.lock": True,
             # Preserve the existing narrow machine integration triggers.
             "frontend/scripts/machine-seccomp.ts": True,
+            "frontend/src/lib/machine-desktop.ts": True,
             "frontend/src/schemas/machines.ts": True,
             "frontend/src/routes/index.tsx": False,
             "frontend/package-lock.json": False,

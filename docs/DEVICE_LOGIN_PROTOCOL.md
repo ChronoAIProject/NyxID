@@ -513,6 +513,26 @@ credential identity and scopes remain equal.
   from `78cb26b3^`, exercised by `installedScanner.test.ts`. This proves source/parser
   compatibility, not physical-iPhone behavior.
 
+## Agent Key login
+
+`nyxid login --agent-key` authorizes a CLI profile with a child login
+credential attached to an existing or newly created Agent Key. The [key
+issuance spec](API_KEY_ISSUANCE.md) governs parent permissions and credential
+lifetimes. The links and approval code in [Constructing an approval
+link](#constructing-an-approval-link) also apply to this exchange.
+
+- **Routes**: `POST /auth/agent-key/{request,poll,preview}` are public with shared per-IP limits. `POST /auth/agent-key/{options,approve,deny}` live in `api_v1_human_only`; session/access JWTs for people are required, and API-key, service-account, delegated, and relay tokens are rejected. Approver actions have per-IP and per-user limits. `GET/DELETE /auth/agent-key/self` live outside the human-only group and require the calling child credential; DELETE can revoke itself even without a write scope. `GET /api-keys/{id}/credentials` and `DELETE /api-keys/{id}/credentials/{credential_id}` inherit key-management auth and personal/org ACLs; API-key callers are rejected by that router, and mutation requires write authority.
+
+- **Credential model**: `api_key_credentials` stores only a SHA-256 hash of each `nyxid_ag_` secret, its parent ID, copied owner, sanitized label, request ID, lifecycle metadata, and bounded expiry. `validate_api_key` returns the live parent plus `api_key_credential_id`; scopes, restrictions, bindings, rate limits, and audit attribution stay on the parent. Existing-key selection never edits or rotates that key. New-key creation uses the existing scope-authorized validation path, defaults both allow-all flags to false, and discards the primary secret; delivery always uses a child.
+
+- **Exchange**: `agent_key_login_requests` stores domain-separated HMACs of the opaque `nyx_akl_` device code and user code. Approval atomically commits the pending claim, optional key insertion, child issuance, and encrypted delivery in a MongoDB transaction. Pending requests last 10 minutes; approval opens a 60-second delivery window. Poll atomically claims approved -> delivered once and unsets ciphertext. Deny races only on pending. Failed approval transactions commit no orphaned key or credential. Poll/preview expiry and the `AGENT_KEY_LOGIN_SWEEP_INTERVAL_SECS` sweep (default 60; 0 disables) revoke undelivered children; terminal TTL never removes an unfinished cleanup marker. New rows set legacy `key_was_created=false` with separate `key_created_by_approval` attribution, so old sweepers cannot delete reused parents. Legacy pending-created parents remain ineligible for new consumers until delivered.
+
+- **Revocation**: logout revokes only the calling child (`logout`); the key detail page revokes a child (`web_revoke`). Parent revoke/rotation deactivates children (`parent_revoked`/`parent_rotated`), and parent/child expiry is checked live. Metadata-only approval, denial, delivery, and revocation audits never contain codes or secrets.
+
+- **Anti-phishing and privacy**: share the CLI's code-free `verification_uri_complete` and `user_code` separately; the human must enter the code manually. CLI links contain only validated preferences. Browser-owned QR links retain their existing code-prefill contract. The public `/login/agent-key` page follows the device approval URL contract: validate and retain the code/hints, perform a non-mutating preview for a valid URL code, and require Continue for manually entered codes. Malformed input fails visibly. Phone QR contains a user code, never a credential; scanning/deep linking prefills both web and mobile. Preview, scanning and verification never approve. Review echoes the code through final confirmation and instructs the approver to match the requesting device/terminal and reject a mismatch (RFC 8628 §§3.3.1, 5.4). Approval always requires review, key selection, permission confirmation, and an explicit decision with >=750 ms throttling. `/login/code` minting is unaffected. The computer's QR path uses anonymous preview polling at >=5 seconds, component state only, and clears temporary state at terminal/unmount without storing account credentials or cookies.
+
+- **CLI profiles**: atomic mode-0600 `token`, `auth_kind=agent_key`, safe `agent_key.json`, and existing `base_url` handling. Stale account access/refresh/user files are removed. Saved Agent Key credentials never refresh, parse JWT expiry, or prompt for account login. `whoami`/`status` use live self metadata; explicit/env credential precedence stays unchanged. `session refresh` exits 3; bounded logout clears the matching local login after best-effort server revocation, preserving a newer concurrent login.
+
 ## MFA skip for app-approved sign-ins
 
 `PUT /api/v1/users/me/security` accepts only

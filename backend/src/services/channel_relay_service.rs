@@ -477,6 +477,20 @@ pub(crate) async fn store_outbound_with_guest_turn(
             .await?;
     }
 
+    // The send and its history row have succeeded. A summary write failure must
+    // not trigger another send; management reads also consult retained history.
+    if db
+        .collection::<bson::Document>(crate::models::channel_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": conversation_id, "user_id": user_id, "channel_bot_id": channel_bot_id },
+            doc! { "$max": { "last_message_at": bson::DateTime::from_chrono(message.created_at) } },
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!(%conversation_id, "Could not update route last message time");
+    }
+
     Ok(message)
 }
 

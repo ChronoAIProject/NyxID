@@ -17,6 +17,13 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Debug, thiserror::Error)]
+#[error("machine_file_not_found")]
+pub(super) struct MissingShareSource;
+
+// Private machine-transfer-worker exit status. Its stdout contains only file bytes.
+const MISSING_SHARE_SOURCE_EXIT: i32 = 44;
+
 const LIMIT: u64 = 5 * 1024 * 1024;
 const UPLOAD_LIMIT: u64 = nyxid_machine::MAX_ATTACHMENT_UPLOAD_BYTES as u64;
 
@@ -82,6 +89,12 @@ pub async fn execute(
     })
     .await;
     if !matches!(result, Ok(Ok(()))) {
+        if matches!(&result, Ok(Err(error)) if error.is::<MissingShareSource>()) {
+            let _ = sender.send(NodeWsMessage::Text(
+                json!({"type":"proxy_error","request_id":id,"status":404,"error":"machine_file_not_found","reason":"machine_file_not_found","retryable":false}).to_string()
+            )).await;
+            return;
+        }
         let reason = match &result {
             Ok(Err(error)) => match error.downcast_ref::<super::MachineError>() {
                 Some(super::MachineError::OwnerInControl) => "owner_in_control",
@@ -313,7 +326,12 @@ impl Runtime {
             .context("file worker output unavailable")?;
         input.write_u32_le(header.len() as u32).await?;
         input.write_all(&header).await?;
-        sender.send(NodeWsMessage::Text(json!({"type":"proxy_response_start","request_id":id,"status":200,"headers":{"content-type":"application/octet-stream"}}).to_string())).await?;
+        let start = || {
+            sender.send(NodeWsMessage::Text(json!({"type":"proxy_response_start","request_id":id,"status":200,"headers":{"content-type":"application/octet-stream"}}).to_string()))
+        };
+        if operation == Operation::SaveAttachment {
+            start().await?;
+        }
         let upload = async {
             let mut stream = upload.into_stream();
             let mut size = 0u64;
@@ -335,6 +353,15 @@ impl Runtime {
             let mut size = 0u64;
             loop {
                 let length = output.read(&mut chunk).await?;
+                if operation == Operation::ShareFile && size == 0 {
+                    // A replica forwarding an open HTTP stream cannot preserve
+                    // its terminal error. Report an absent source before headers.
+                    if length == 0 && child.wait().await?.code() == Some(MISSING_SHARE_SOURCE_EXIT)
+                    {
+                        return Err(MissingShareSource.into());
+                    }
+                    start().await?;
+                }
                 size += length as u64;
                 if size > limit.max(1024) {
                     bail!("file output limit exceeded");
@@ -392,7 +419,14 @@ pub fn worker() -> Result<()> {
                 roots.write_stream(path, &mut input, length, "create", None, Some(hash))?;
             serde_json::to_writer(&mut output, &json!({"sha256":sha256,"bytes":length}))?;
         }
-        Operation::ShareFile => roots.stream_read(path, &mut output, limit)?,
+        Operation::ShareFile => {
+            if let Err(error) = roots.stream_read(path, &mut output, limit) {
+                if error.is::<MissingShareSource>() {
+                    std::process::exit(MISSING_SHARE_SOURCE_EXIT);
+                }
+                return Err(error);
+            }
+        }
         _ => bail!("invalid file transfer operation"),
     }
     output.flush()?;

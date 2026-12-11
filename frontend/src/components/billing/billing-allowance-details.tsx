@@ -3,7 +3,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { billingMetricLabel } from "@/lib/billing-units";
+import { allowanceRecurrenceLabel, billingMetricLabel } from "@/lib/billing-units";
 import { number, timestamp } from "@/lib/billing-display";
 import { formatPercent, stackStatus } from "@/lib/benefit-stack";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,12 @@ import type { UserAllowanceBalance } from "@/schemas/billing-credits";
 import { BillingMetricPicker } from "./billing-metric-picker";
 
 type AllowanceGroup = [string, UserAllowanceBalance[]];
+
+function allowanceSelectionId(rows: readonly UserAllowanceBalance[]): string {
+  const { service_id, metric, recurrence } = rows[0]!.allowance;
+  const allowanceIds = [...new Set(rows.map((row) => row.allowance.id))].sort();
+  return JSON.stringify([service_id, metric, recurrence, allowanceIds]);
+}
 
 function UsedGauge({
   used,
@@ -27,6 +33,7 @@ function UsedGauge({
   const percent =
     limit > 0 ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0;
   const formatted = formatPercent(percent);
+  const usedLabel = translateUi("{{percent}}% used", { percent: formatted });
   const reservedPercent =
     limit > 0
       ? Math.min(100 - percent, Math.max(0, (reserved / limit) * 100))
@@ -49,7 +56,9 @@ function UsedGauge({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
-        aria-valuetext={`${formatted}% used${reserved > 0 ? `; ${number(reserved)} held` : ""}`}
+        aria-valuetext={reserved > 0
+          ? translateUi("{{percent}}% used; {{held}} held", { percent: formatted, held: number(reserved) })
+          : usedLabel}
       >
         <span
           className="allowance-consumed"
@@ -62,7 +71,7 @@ function UsedGauge({
           style={{ width: `${reservedPercent}%` }}
         />
       </span>
-      <span className="benefit-meter-caption">{formatted}{translateUi("% used")}</span>
+      <span className="benefit-meter-caption">{usedLabel}</span>
     </span>
   );
 }
@@ -83,10 +92,10 @@ function AllowanceGroupDetails({ rows }: { rows: UserAllowanceBalance[] }) {
           {billingMetricLabel(balance.allowance.metric)}
         </strong>
         <span className="capitalize">
-          {balance.allowance.recurrence.replaceAll("_", " ")}
+          {allowanceRecurrenceLabel(balance.allowance.recurrence)}
         </span>
         <span>
-          {rows.length} {rows.length === 1 ? translateUi("allowance") : translateUi("allowances")}
+          {translateUi("{{count}} allowances", { count: rows.length })}
         </span>
         <dl>
           <div>
@@ -176,37 +185,43 @@ export function BillingAllowanceDetails({
   families: { name: string; units: AllowanceGroup[] }[];
 }) {
   useUiTranslation();
-  const groups = families.flatMap((family) => family.units);
-  const [selectedKeys, setSelectedKeys] = useState<string[]>(() =>
-    groups[0] ? [groups[0][0]] : [],
+  const groups = families.flatMap((family) => family.units).map(([periodKey, rows]) => ({
+    periodKey,
+    selectionId: allowanceSelectionId(rows),
+    rows,
+  }));
+  const [selectedIds, setSelectedIds] = useState<string[]>(() =>
+    groups[0] ? [groups[0].selectionId] : [],
   );
-  const selected = groups.filter(([key]) => selectedKeys.includes(key));
+  const selected = groups.filter((group) => selectedIds.includes(group.selectionId));
   if (!groups.length) return null;
   return (
     <div className="allowance-explorer">
       <BillingMetricPicker
-        values={selected.map(([key]) => key)}
-        onChange={setSelectedKeys}
-        options={groups.map(([key, rows]) => {
+        values={selected.map(({ selectionId }) => selectionId)}
+        onChange={setSelectedIds}
+        options={groups.map(({ selectionId, rows }) => {
           const balance = rows[0]!;
           const exhausted = rows.filter(
             (row) =>
               row.consumed_quantity >=
               (row.total_quantity ?? row.allowance.quantity),
           ).length;
-          const recurrence = balance.allowance.recurrence.replaceAll("_", " ");
+          const recurrence = allowanceRecurrenceLabel(balance.allowance.recurrence);
+          const detail = [recurrence, translateUi("{{count}} allowances", { count: rows.length })];
+          if (exhausted > 0) detail.push(translateUi("{{count}} used up", { count: exhausted }));
           const label = billingMetricLabel(balance.allowance.metric);
           const sameMetricWindows = groups.filter(
-            ([, other]) =>
+            ({ rows: other }) =>
               other[0]!.allowance.metric === balance.allowance.metric,
           ).length;
           return {
-            id: key,
+            id: selectionId,
             label:
               sameMetricWindows > 1
                 ? `${label} · ${recurrence} · ${timestamp(balance.period_start)}`
                 : label,
-            detail: `${recurrence} · ${rows.length} ${rows.length === 1 ? "allowance" : "allowances"}${exhausted > 0 ? ` · ${exhausted} used up` : ""}`,
+            detail: detail.join(" · "),
           };
         })}
       />
@@ -214,8 +229,8 @@ export function BillingAllowanceDetails({
         {selected.length === 0 ? (
           <p className="empty-inline">{translateUi("Select metrics to inspect allowance balances.")}</p>
         ) : (
-          selected.map(([key, rows]) => (
-            <div className="allowance-inspector" key={key}>
+          selected.map(({ periodKey, rows }) => (
+            <div className="allowance-inspector" key={periodKey}>
               <AllowanceGroupDetails rows={rows} />
             </div>
           ))

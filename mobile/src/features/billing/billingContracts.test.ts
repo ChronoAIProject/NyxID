@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { allowancesSchema, billingOrganizationsSchema, grantsSchema, serviceUsage, usageSchema, walletSchema, walletReadinessSchema } from "./billingContracts";
 import { billingDate, creditUnits, decimalCredits, expiryLabel, formatCredits, legacyCredits, sumCredits } from "./credits";
-import { allowanceFixture, grantFixture, organizationsFixture, ORG_ADMIN, ORG_MEMBER, usageFixture, walletFixture } from "./billingFixtures";
+import { allowanceFixture, grantFixture, organizationsFixture, ORG_ADMIN, ORG_MEMBER, ORG_VIEWER, usageFixture, walletFixture } from "./billingFixtures";
 
 test("decimal credits preserve all twelve places and integers beyond floating-point precision", () => {
   for (const [raw, formatted] of [
@@ -69,9 +69,9 @@ test("grant expiry, service limits and allowance periods retain their exact valu
   assert.throws(() => allowancesSchema.parse({ allowances: [{ ...allowanceFixture, remaining_quantity: -1 }] }));
 });
 
-test("benefit account options allow org Admins and Members, excluding Viewers and unknown roles", () => {
+test("benefit account options follow known membership roles and exclude unknown roles", () => {
   const rows = billingOrganizationsSchema.parse({ orgs: [...organizationsFixture.orgs, { ...organizationsFixture.orgs[0], your_role: "future-role" }] });
-  assert.deepEqual(rows.map((row) => row.id), [ORG_ADMIN, ORG_MEMBER]);
+  assert.deepEqual(rows.map((row) => row.id), [ORG_ADMIN, ORG_MEMBER, ORG_VIEWER]);
 });
 
 

@@ -171,6 +171,7 @@ export const nyxAgentConversationSchema = z.object({
     })
     .nullable(),
   context_reset_at: z.string().nullable(),
+  policy_notice_at: z.string().nullish(),
   context_reset_reason: z.string().nullable().optional(),
   /** `orchestrator` on NyxBot's threads, `subagent` on a specialist's. */
   role: historyEnum(["orchestrator", "subagent"]).default("orchestrator"),
@@ -230,6 +231,7 @@ const channelBotNoticeSchema = z.object({
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
 const turnMetadataSchema = z.object({
+  model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
@@ -312,6 +314,7 @@ export type NyxAgentActionConfirmation = z.infer<typeof nyxAgentActionConfirmati
 
 /** One NyxAgent model offered for selection. */
 export const nyxAgentModelSchema = z.object({
+  policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
   available: z.boolean(),

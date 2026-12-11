@@ -1558,6 +1558,14 @@ async fn server_run(cli: Cli) {
             {
                 tracing::warn!(%error, "Oracle lifecycle cleanup pass failed");
             }
+            if services::shutdown::process().is_draining() {
+                break;
+            }
+            if let Err(error) =
+                services::catalog_deactivation_service::sweep(&lifecycle_cleanup_db).await
+            {
+                tracing::warn!(%error, "Catalog service deactivation cleanup pass failed");
+            }
         }
     });
     let login_cleanup_db = state.db.clone();

@@ -27,6 +27,7 @@ import {
   useDeleteChannelConversation,
 } from "@/hooks/use-channel-conversations";
 import { useApiKeys } from "@/hooks/use-api-keys";
+import type { ApiKey } from "@/types/api";
 import { useOrgs } from "@/hooks/use-orgs";
 import { useAuthStore } from "@/stores/auth-store";
 import {
@@ -111,6 +112,10 @@ import {
   statusBadgeVariant,
   statusLabel,
 } from "./channel-bot-detail.helpers";
+
+function routeKeyLabel(key: ApiKey) {
+  return `${key.name} · ${key.id}`;
+}
 
 function routeWarning(code: string | undefined) {
   if (!code) return null;
@@ -407,11 +412,11 @@ function GuestRouteDialog({ routeId, ownerOrgId, onClose }: {
         {route.data && route.data.guest_access_state !== "hosted" && (
           <div className="space-y-2">
             <Select value={selectedKey} onValueChange={setSelection}>
-              <SelectTrigger aria-label={translateUi("Agent key")}>
+              <SelectTrigger aria-label={translateUi("Agent key")} className="h-auto [&>span]:line-clamp-none [&>span]:break-words">
                 <SelectValue placeholder={translateUi("Select an agent key")} />
               </SelectTrigger>
               <SelectContent>
-                {options.map((key) => <SelectItem key={key.id} value={key.id}>{key.name}</SelectItem>)}
+                {options.map((key) => <SelectItem key={key.id} value={key.id}>{routeKeyLabel(key)}</SelectItem>)}
               </SelectContent>
             </Select>
             <p className="type-secondary text-muted-foreground">
@@ -591,7 +596,7 @@ export function AddRouteDialog({
                 value={watch("agent_api_key_id") ?? ""}
                 onValueChange={(value) => setValue("agent_api_key_id", value)}
               >
-                <SelectTrigger id="agent_api_key_id">
+                <SelectTrigger id="agent_api_key_id" className="h-auto [&>span]:line-clamp-none [&>span]:break-words">
                   <SelectValue placeholder={translateUi("Select an API key")} />
                 </SelectTrigger>
                 <SelectContent>
@@ -601,7 +606,7 @@ export function AddRouteDialog({
                       value={key.id}
                       disabled={Boolean(routeAgentIssue(key, ownerOrgId))}
                     >
-                      {key.name}
+                      {routeKeyLabel(key)}
                       {key.platform ? translateUi(" ({{platform}})", { platform: key.platform }) : ""}
                       {routeAgentIssue(key, ownerOrgId) ? ` — ${routeAgentIssue(key, ownerOrgId)}` : ""}
                     </SelectItem>
@@ -1189,7 +1194,7 @@ export function ChannelBotDetailPage() {
   const ownerOrg = ownerOrgId
     ? (orgs ?? []).find((o) => o.id === ownerOrgId)
     : undefined;
-  const memberReadOnly = ownerOrg?.your_role === "member";
+  const memberReadOnly = bot?.can_manage === false || ownerOrg?.your_role === "member" || ownerOrg?.your_role === "viewer";
   const activitySummary = useChannelActivities("bot", botId, activityTypes.length > 0 && !memberReadOnly);
   const { data: apiKeys } = useApiKeys({ orgId: ownerOrgId, enabled: Boolean(bot) && !memberReadOnly });
   const deleteMutation = useDeleteChannelBot();
@@ -1202,7 +1207,7 @@ export function ChannelBotDetailPage() {
   const [verificationContext, setVerificationContext] = useState<{ id: string; updatedAt: string; previousCheckId: string | null } | null>(null);
 
   const apiKeyNames: ReadonlyMap<string, string> = new Map(
-    (apiKeys ?? []).map((k) => [k.id, k.name]),
+    (apiKeys ?? []).map((k) => [k.id, routeKeyLabel(k)]),
   );
 
   const ownerLabel = ownerOrgId
@@ -1273,7 +1278,6 @@ export function ChannelBotDetailPage() {
       <DetailRow label={translateUi("Bot Username")} value={bot.platform_bot_username || "-"} />
       <DetailRow label={translateUi("Status")} value={statusLabel(bot.status)} />
     </DetailSection>
-    <ChannelBotHealthCard botId={bot.id} />
   </div>;
 
   return (

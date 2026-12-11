@@ -50,6 +50,7 @@ export interface MachineProfile {
   computer: boolean;
   browser?: boolean | null;
   authority_versions?: number[];
+  owner_paste_chunks?: boolean;
   separated?: {
     available: boolean;
     landlock_abi: number | null;

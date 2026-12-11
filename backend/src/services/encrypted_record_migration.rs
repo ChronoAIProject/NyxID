@@ -76,6 +76,7 @@ enum Adapter {
     AuthDevice,
     MetaConsentAssets,
     ChannelGuestReplyHandle,
+    GeminiCallSignature,
 }
 
 struct Entry {
@@ -398,6 +399,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::ChannelGuestReplyHandle,
         fields: &["thread_id"],
     },
+    Entry {
+        collection: "gemini_call_signatures",
+        adapter: Adapter::GeminiCallSignature,
+        fields: &["signature_encrypted"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -601,16 +607,26 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST) => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GeminiCallSignature))
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
         Some(previous_labels::BEFORE_CLIENT_SIGNING_DIGEST) => project_labels(
             &row,
-            REGISTRY.iter().map(|entry| {
-                let fields = if entry.collection == "provider_configs" {
-                    &["client_id_encrypted", "client_secret_encrypted"][..]
-                } else {
-                    entry.fields
-                };
-                (entry.collection, fields)
-            }),
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GeminiCallSignature))
+                .map(|entry| {
+                    let fields = if entry.collection == "provider_configs" {
+                        &["client_id_encrypted", "client_secret_encrypted"][..]
+                    } else {
+                        entry.fields
+                    };
+                    (entry.collection, fields)
+                }),
         )?,
         Some(previous_labels::BEFORE_CHANNEL_GUEST_DIGEST) => project_labels(
             &row,
@@ -925,6 +941,12 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::GeminiCallSignature => {
+            Box::pin(super::platform_model_execution::signatures::verify(
+                keys, row,
+            ))
+            .await
+        }
         Adapter::ChannelGuestReplyHandle => {
             if !has_material(entry, row) {
                 return Ok(());
@@ -1119,6 +1141,12 @@ async fn migrate(
         }
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::migrate(
+                db, keys, row,
+            ))
+            .await
+        }
+        Adapter::GeminiCallSignature => {
+            Box::pin(super::platform_model_execution::signatures::rewrap(
                 db, keys, row,
             ))
             .await

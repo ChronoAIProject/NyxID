@@ -29,6 +29,8 @@ impl AppError {
             | Self::MachineCapabilityDisabled
             | Self::MachineNotAllowed
             | Self::MachinePathOutsideRoots
+            | Self::SecureBrowserScreenshotRefused
+            | Self::MachineFileNotFound
             | Self::MachineJobNotFound
             | Self::MachineConfirmationDeclined
             | Self::MachineLimitExceeded
@@ -266,7 +268,10 @@ impl AppError {
             | Self::WalletSuspended
             | Self::WalletPaymentReview
             | Self::BillingProfileSyncPending
-            | Self::InvoicePdfUnavailable => false,
+            | Self::InvoicePdfUnavailable
+            | Self::SavedLoginCreateConflict
+            | Self::SavedLoginCreateUnavailable
+            | Self::SavedLoginCreateRetry => false,
         };
         counted
             && self.status_code().is_client_error()

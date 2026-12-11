@@ -1,3 +1,4 @@
+import { modelDisplayName } from "./nyxbot-labels";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
@@ -10,6 +11,7 @@ import { billingError } from "@/lib/assistant/billing-error";
 import {
   applyDirectTurnEvent,
   drainDirectSseBuffer,
+  type DirectTurnEvent,
   type DirectTurnState,
 } from "@/lib/assistant/direct-transport";
 import { getAssistantIdentityUserId, subscribeAssistantIdentity } from "@/lib/assistant/identity";
@@ -48,8 +50,9 @@ type NyxAgentMessage = NyxAgentHistory["messages"][number];
 type LiveMessage = DirectTurnState["messages"][number];
 
 interface LiveTurn {
-  /** Identity received from this send, never inferred from a history checkpoint. */
+  /** Bound by this send's turn ID or a checkpoint matching its streamed block. */
   streamTurnId?: string;
+  streamBlockId?: string;
   state: DirectTurnState;
   conversation: NyxAgentConversation;
   controller: AbortController;
@@ -58,13 +61,25 @@ interface LiveTurn {
   retrying?: boolean;
   settled?: NyxAgentMessage;
   replyCursor?: number;
+  /** A checkpoint must cover every missing event and every delta withheld since. */
+  recoverThroughCursor?: number;
 }
 
-function restoreReply(turn: LiveTurn, activeTurn: NyxAgentConversation["active_turn"]) {
-  const reply = activeTurn?.reply;
-  if (!reply || reply.cursor <= (turn.replyCursor ?? 0)) return;
+type ActiveTurn = NonNullable<NyxAgentConversation["active_turn"]>;
+
+function matchesLiveTurn(turn: LiveTurn, activeTurn: ActiveTurn) {
+  if (turn.streamTurnId) return activeTurn.turn_id === turn.streamTurnId;
+  if (turn.recoverThroughCursor !== undefined) {
+    return turn.streamBlockId !== undefined && activeTurn.reply?.block_id === turn.streamBlockId;
+  }
   const currentTurn = turn.state.activeTurn?.turnId ?? turn.conversation.active_turn?.turn_id;
-  if (currentTurn && currentTurn !== activeTurn.turn_id) return;
+  return !currentTurn || currentTurn === activeTurn.turn_id;
+}
+
+function restoreReply(turn: LiveTurn, activeTurn: ActiveTurn) {
+  const reply = activeTurn.reply;
+  if (!reply || reply.cursor <= (turn.replyCursor ?? 0) || reply.cursor < (turn.recoverThroughCursor ?? 0)) return;
+  if (reply.block_id === turn.streamBlockId) turn.streamTurnId ??= activeTurn.turn_id;
   const message: LiveMessage = {
     id: reply.message_id, role: "assistant", schema_version: 1,
     created_at: activeTurn.started_at,
@@ -80,6 +95,27 @@ function restoreReply(turn: LiveTurn, activeTurn: NyxAgentConversation["active_t
       : [...turn.state.messages, message],
   };
   turn.replyCursor = reply.cursor;
+  turn.recoverThroughCursor = undefined;
+}
+
+function applyLiveEvent(turn: LiveTurn, event: DirectTurnEvent) {
+  if ("block_id" in event) turn.streamBlockId = event.block_id;
+  if (turn.recoverThroughCursor !== undefined && event.event === "block.delta") {
+    turn.recoverThroughCursor = event.cursor;
+    turn.state = { ...turn.state, lastCursor: event.cursor };
+    return;
+  }
+  turn.state = applyDirectTurnEvent(turn.state, event);
+  if (event.event === "block.started" || event.event === "block.delta" || event.event === "block.completed") {
+    // A full block repairs the text only if its message and block actually exist.
+    if (turn.recoverThroughCursor !== undefined &&
+      !turn.state.messages.some((row) => row.blocks.some((block) => block.block_id === event.block_id))) {
+      turn.recoverThroughCursor = event.cursor;
+      return;
+    }
+    turn.replyCursor = event.cursor;
+    turn.recoverThroughCursor = undefined;
+  }
 }
 
 function toolCalls(
@@ -507,8 +543,8 @@ export class NyxAgentTransport {
       }
     }
     if (live) {
-      restoreReply(live, page.conversation.active_turn);
-      const turnId = live.state.activeTurn?.turnId ?? live.conversation.active_turn?.turn_id;
+      const matchingTurn = activeTurn && matchesLiveTurn(live, activeTurn) ? activeTurn : undefined;
+      if (matchingTurn) restoreReply(live, matchingTurn);
       const candidate = settledInterruptedTurn(page, live.streamTurnId);
       const settled = candidate && !live.baseMessageIds.has(candidate.id) ? candidate : undefined;
       if (settled) {
@@ -519,7 +555,7 @@ export class NyxAgentTransport {
         ...live.conversation,
         title: page.conversation.title,
         title_source: page.conversation.title_source,
-        ...(activeTurn && (!turnId || activeTurn.turn_id === turnId) ? { active_turn: activeTurn } : {}),
+        ...(matchingTurn ? { active_turn: matchingTurn } : {}),
       };
     }
     // Preserve older pages during the running-turn poll and deduplicate by seq.
@@ -868,6 +904,27 @@ export class NyxAgentTransport {
         status: "complete",
       });
     }
+    const notices = (history?.messages ?? []).flatMap((message) => {
+      const model = message.turn_metadata?.model_policy_notice;
+      return model === undefined ? [] : [{ turn: message.turn_id, at: Date.parse(message.created_at), model }];
+    });
+    const active = conversation?.active_turn;
+    if (active && conversation.policy_notice_at &&
+      !notices.some((note) => note.turn === active.turn_id) &&
+      Date.parse(conversation.policy_notice_at) >= Date.parse(active.started_at)) {
+      notices.push({ turn: active.turn_id, at: Date.parse(conversation.policy_notice_at), model: conversation.model });
+    }
+    for (const note of notices) {
+      const position = messages.findIndex((message) => message.timestamp >= note.at);
+      messages.splice(position < 0 ? messages.length : position, 0, {
+        id: `model-policy:${note.turn}`, role: "system", timestamp: note.at, status: "complete",
+        content: note.model
+          ? translateUi("{{model}} is unavailable. Auto chose the model for this turn.", {
+            model: modelDisplayName({ id: note.model, label: note.model }),
+          })
+          : translateUi("Your selected model is unavailable. Auto chose the model for this turn."),
+      });
+    }
     // Build a linear, exact-turn join. A settled decision folds into its
     // reply's turn summary (beside the tool call that raised it); pending
     // cards, expired requests and authored-skill reviews keep their own virtual row and stable
@@ -1172,6 +1229,9 @@ export class NyxAgentTransport {
               this.index.set(key, turn.conversation);
             }
             if (!adopted) throw new Error("Assistant did not identify the conversation.");
+            const gap = event.cursor > turn.state.lastCursor + 1;
+            const startsRecovery = gap && turn.recoverThroughCursor === undefined;
+            if (gap) turn.recoverThroughCursor = event.cursor - 1;
             if (event.event === "turn.notice" && event.code === "context_reset") {
               turn.resetBeforeMessageId = turn.state.messages.at(-1)?.id;
               this.changed();
@@ -1202,21 +1262,15 @@ export class NyxAgentTransport {
                 }
                 this.changed();
               }).catch(() => undefined);
+            } else if (startsRecovery || (event.event === "turn.notice" && event.code === "image_input_unavailable")) {
+              void this.history(key).catch(() => undefined);
             }
             if (event.event === "turn.notice" && event.code === "retrying") {
               turn.retrying = true;
             } else if (event.event !== "turn.notice") {
               turn.retrying = false;
             }
-            if (event.event === "turn.notice" && event.code === "image_input_unavailable") {
-              void this.history(key).catch(() => undefined);
-              this.changed();
-              continue;
-            }
-            turn.state = applyDirectTurnEvent(turn.state, event);
-            if (event.event === "block.started" || event.event === "block.delta" || event.event === "block.completed") {
-              turn.replyCursor = event.cursor;
-            }
+            applyLiveEvent(turn, event);
             this.changed();
             if (event.event === "turn.completed") {
               terminal = true;

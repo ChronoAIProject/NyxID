@@ -24,16 +24,17 @@ export const savedLoginSchema = z.object({
   confirm_each_sign_in: z.boolean(),
 });
 export type SavedLoginInput = z.infer<typeof savedLoginSchema>;
-export interface SavedLogin {
-  id: string;
-  owner_id: string;
-  label: string;
-  allowed_origins: string[];
-  username_hint: string;
-  has_password: boolean;
-  has_totp: boolean;
-  confirm_each_sign_in: boolean;
-  created_at: string;
-  updated_at: string;
-  last_used_at: string | null;
-}
+export const savedLoginMetadataSchema = z.object({
+  id: z.string().min(1),
+  owner_id: z.string().min(1),
+  label: z.string(),
+  allowed_origins: z.array(z.string()),
+  username_hint: z.string(),
+  has_password: z.boolean(),
+  has_totp: z.boolean(),
+  confirm_each_sign_in: z.boolean(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  last_used_at: z.string().nullable(),
+});
+export type SavedLogin = z.infer<typeof savedLoginMetadataSchema>;

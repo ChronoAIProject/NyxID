@@ -29,6 +29,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+mod authority;
+mod startup;
+#[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
+use authority::live_session;
+use authority::{AUTHORITY_INTERVAL, DesktopAuthority};
+
 #[derive(Deserialize)]
 pub struct DesktopQuery {
     pub conversation_id: Option<String>,
@@ -402,139 +410,6 @@ async fn send_json(socket: &mut WebSocket, value: Value) -> bool {
         .is_ok()
 }
 
-async fn live_session(state: &AppState, actor: &str, id: uuid::Uuid) -> AppResult<bool> {
-    use crate::models::{
-        session::{COLLECTION_NAME as SESSIONS, Session},
-        user::{COLLECTION_NAME as USERS, User, UserType},
-    };
-    use mongodb::bson::doc;
-    let Some(user) = state
-        .db
-        .collection::<User>(USERS)
-        .find_one(doc! {"_id": actor, "is_active": true})
-        .await?
-    else {
-        return Ok(false);
-    };
-    let Some(session) = state
-        .db
-        .collection::<Session>(SESSIONS)
-        .find_one(crate::services::session_authority::authenticated(doc! {
-            "_id": id.to_string(), "user_id": actor, "revoked": false,
-            "expires_at": {"$gt": bson::DateTime::from_chrono(Utc::now())}
-        }))
-        .await?
-    else {
-        return Ok(false);
-    };
-    Ok(user.user_type == UserType::Person
-        && (!user.mfa_enabled || crate::services::session_authority::satisfies_mfa(&session)))
-}
-
-const AUTHORITY_INTERVAL: Duration = Duration::from_secs(10);
-const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(3);
-
-struct DesktopAuthority<'a> {
-    state: &'a AppState,
-    actor: &'a str,
-    session: Option<uuid::Uuid>,
-    identity: MachineDesktop,
-    checked: tokio::sync::watch::Sender<Instant>,
-    failed: std::sync::atomic::AtomicBool,
-}
-
-impl<'a> DesktopAuthority<'a> {
-    fn new(
-        state: &'a AppState,
-        actor: &'a str,
-        session: Option<uuid::Uuid>,
-        row: &MachineDesktop,
-    ) -> Self {
-        Self {
-            state,
-            actor,
-            session,
-            identity: row.clone(),
-            checked: tokio::sync::watch::channel(Instant::now()).0,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    async fn check(&self) -> AppResult<()> {
-        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(AppError::MachineNotAllowed);
-        }
-        let result = tokio::time::timeout(AUTHORITY_TIMEOUT, async {
-            let id = self.session.ok_or(AppError::MachineNotAllowed)?;
-            if !live_session(self.state, self.actor, id).await? {
-                return Err(AppError::Unauthorized("Desktop session ended".into()));
-            }
-            let node = authorized(self.state, self.actor, &self.identity.node_id).await?;
-            authorized_context(
-                self.state,
-                &node,
-                self.actor,
-                self.identity.context_id.as_deref(),
-            )
-            .await?;
-            if self.identity.display == nyxid_machine::desktop::Display::Dev
-                && !node.machine.as_ref().is_some_and(|m| m.browser_tools)
-            {
-                return Err(AppError::MachineNotAllowed);
-            }
-            let current = desktop::get(&self.state.db, &self.identity.id)
-                .await?
-                .ok_or(AppError::MachineNotAllowed)?;
-            if current.session_id != self.identity.session_id
-                || current.user_id != self.identity.user_id
-                || current.node_id != self.identity.node_id
-                || current.context_id != self.identity.context_id
-                || current.display != self.identity.display
-            {
-                return Err(AppError::MachineNotAllowed);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap_or(Err(AppError::MachineNotAllowed));
-        if result.is_err() {
-            self.failed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.checked.send_replace(Instant::now());
-        }
-        result
-    }
-
-    async fn fresh(&self) -> AppResult<()> {
-        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(AppError::MachineNotAllowed);
-        }
-        let stale = self.checked.borrow().elapsed() >= AUTHORITY_INTERVAL;
-        if stale {
-            self.check().await?;
-        }
-        Ok(())
-    }
-
-    async fn command(
-        &self,
-        operation: Operation,
-        parameters: Value,
-        secret: &[u8],
-    ) -> AppResult<()> {
-        self.fresh().await?;
-        command(
-            self.state,
-            &self.identity.node_id,
-            operation,
-            parameters,
-            secret,
-        )
-        .await
-    }
-}
-
 async fn relay(
     state: AppState,
     node: Node,
@@ -546,10 +421,16 @@ async fn relay(
 ) {
     let viewer = uuid::Uuid::new_v4().to_string();
     let mut started = false;
+    let mut node_exchange_ended = false;
+    let mut setup_failure = None;
+    let mut admitted = None;
     let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
     // Resource/session checks stay independent of every setup and I/O await.
     let authority_ended = async {
-        let mut interval = tokio::time::interval(AUTHORITY_INTERVAL);
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + AUTHORITY_INTERVAL,
+            AUTHORITY_INTERVAL,
+        );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
@@ -558,38 +439,25 @@ async fn relay(
             }
         }
     };
-    // No subscription or node effect may race the first successful check.
-    if authority.check().await.is_err() {
-        close_authority(&mut socket).await;
-        return;
-    }
     let authority_failed = tokio::select! {
         biased;
         _ = authority_ended => true,
         _ = async {
-    let Ok(mut frames) = state
-        .node_dispatch
-        .open_machine_desktop(&node.id, &row.session_id, &viewer)
-        .await
-    else {
-        return;
+    let (ready, mut frames) = match startup::open(&authority, &mut socket, &secret).await {
+        Ok(opened) => opened,
+        Err(failure) => {
+            setup_failure = Some(failure);
+            return;
+        }
     };
-    if authority.command(
-        Operation::DesktopOpen,
-        json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id,"refresh_frame":true}),
-        &secret,
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
+    let ready = admitted.insert(ready);
     audit(&state, &row, "session_start");
     started = true;
     if !send_json(
         &mut socket,
         json!({
             "type":"connected",
+            "owner_paste_chunks":ready.owner_paste_chunks,
             "name":node.name,
             "viewer_id":viewer,
             "display":row.display,"session_id":row.session_id,
@@ -628,13 +496,14 @@ async fn relay(
                     break;
                 }
                 if authority.command(
-                    Operation::DesktopOpen,
+                    ready, Operation::DesktopOpen,
                     json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id}),
                     &secret,
                 )
                 .await
                 .is_err()
                 {
+                    node_exchange_ended = true;
                     break;
                 }
                 if !send_json(
@@ -662,7 +531,10 @@ async fn relay(
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    node_exchange_ended = true;
+                    break;
+                }
             },
             incoming = socket.next() => {
                 let Some(Ok(message)) = incoming else {
@@ -722,11 +594,9 @@ async fn relay(
                         .encode() else {
                             break;
                         };
-                        if state
-                            .node_dispatch
-                            .machine_desktop_input(&node.id, &viewer, frame)
-                            .is_err()
+                        if frames.send_input(&state.node_dispatch, frame).is_err()
                         {
+                            node_exchange_ended = true;
                             break;
                         }
                     }
@@ -748,7 +618,7 @@ async fn relay(
                                 Some("refresh_frame") => {
                                     if last_refresh.elapsed() >= Duration::from_secs(1) {
                                         authority.command(
-                                            Operation::DesktopOpen,
+                                            ready, Operation::DesktopOpen,
                                             json!({
                                                 "display": row.display,
                                                 "session_id": row.session_id,
@@ -767,7 +637,7 @@ async fn relay(
                                         engine::request_stop(&state.db, &row.user_id, id).await?;
                                     }
                                     authority.command(
-                                        Operation::DesktopControl,
+                                        ready, Operation::DesktopControl,
                                         json!({
                                             "display":row.display,"session_id":row.session_id,
                                             "context_id":row.context_id,
@@ -798,7 +668,7 @@ async fn relay(
                                     )
                                     .await?;
                                     authority.command(
-                                        Operation::DesktopControl,
+                                        ready, Operation::DesktopControl,
                                         json!({
                                             "display":row.display,"session_id":row.session_id,
                                             "context_id":row.context_id,
@@ -832,6 +702,10 @@ async fn relay(
                             Err(AppError::ValidationError(message)) => json!({
                                 "type":"error", "message":message
                             }),
+                            Err(AppError::NodeOffline(_)) => {
+                                node_exchange_ended = true;
+                                break;
+                            }
                             Err(_) => json!({
                                 "type":"error",
                                 "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
@@ -854,23 +728,16 @@ async fn relay(
     }
         } => false,
     };
-    if authority_failed || authority.failed.load(std::sync::atomic::Ordering::Relaxed) {
-        close_authority(&mut socket).await;
+    if let Some(failure) = setup_failure {
+        startup::close(&mut socket, failure).await;
+    } else if authority_failed || authority.failed() {
+        startup::close(&mut socket, startup::Failure::Policy).await;
+    } else if node_exchange_ended && let Some(ready) = admitted.as_ref() {
+        startup::close_exchange(&authority, &mut socket, ready).await;
     }
     if started {
         audit(&state, &row, "session_end");
     }
-}
-
-async fn close_authority(socket: &mut WebSocket) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-            code: 1008,
-            reason: "Desktop session ended".into(),
-        }))),
-    )
-    .await;
 }
 
 fn audit(state: &AppState, row: &MachineDesktop, outcome: &str) {
@@ -1164,6 +1031,7 @@ mod tests {
             .unwrap();
         let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
         assert_eq!(connected["type"], "connected");
+        assert_eq!(connected["owner_paste_chunks"], false);
         let open = tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()
@@ -1195,7 +1063,31 @@ mod tests {
         })
         .await
         .unwrap();
-        let _ = socket.close(None).await;
+        f.state.node_ws_manager.unregister_connection(&node.id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut offline_notice = false;
+            while let Some(message) = socket.next().await {
+                match message.unwrap() {
+                    ClientMessage::Text(text) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "error" {
+                            assert_eq!(value["code"], "node_offline");
+                            offline_notice = true;
+                        }
+                    }
+                    ClientMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), 1013);
+                        assert_eq!(frame.reason, "node_offline");
+                        assert!(offline_notice);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("desktop relay ended without the node-offline notice");
+        })
+        .await
+        .unwrap();
         server.abort();
         peer.abort();
         f.state.db.drop().await.unwrap();

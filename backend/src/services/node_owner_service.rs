@@ -97,37 +97,89 @@ pub async fn matches_live_fence(
         == 1)
 }
 
-pub async fn invalidate_current(
+pub async fn invalidate_current_with_audit(
     db: &mongodb::Database,
     node_id: &str,
+    audit_intent: Option<crate::models::security_effect_intent::SecurityEffectIntent>,
 ) -> AppResult<Option<InvalidatedNodeOwner>> {
-    let now = bson::DateTime::from_chrono(Utc::now());
-    let options = FindOneAndUpdateOptions::builder()
-        .return_document(ReturnDocument::Before)
-        .build();
-    let previous = db
-        .collection::<Node>(NODES)
-        .find_one_and_update(
-            doc! {
-                "_id": node_id,
-                "connection_owner": { "$ne": null },
-            },
-            doc! {
-                "$unset": { "connection_owner": "" },
-                "$set": {
-                    "status": NodeStatus::Offline.as_str(),
-                    "updated_at": now,
+    let Some(intent) = audit_intent else {
+        let now = bson::DateTime::from_chrono(Utc::now());
+        let options = FindOneAndUpdateOptions::builder()
+            .return_document(ReturnDocument::Before)
+            .build();
+        let previous = db
+            .collection::<Node>(NODES)
+            .find_one_and_update(
+                doc! {
+                    "_id": node_id,
+                    "connection_owner": { "$ne": null },
                 },
-            },
-        )
-        .with_options(options)
-        .await?;
-    Ok(previous
-        .and_then(|node| node.connection_owner)
-        .map(|owner| InvalidatedNodeOwner {
-            fence: NodeOwnerFence::from_owner(node_id, &owner),
-            internal_base_url: owner.internal_base_url,
-        }))
+                doc! {
+                    "$unset": { "connection_owner": "" },
+                    "$set": {
+                        "status": NodeStatus::Offline.as_str(),
+                        "updated_at": now,
+                    },
+                },
+            )
+            .with_options(options)
+            .await?;
+        return Ok(previous
+            .and_then(|node| node.connection_owner)
+            .map(|owner| InvalidatedNodeOwner {
+                fence: NodeOwnerFence::from_owner(node_id, &owner),
+                internal_base_url: owner.internal_base_url,
+            }));
+    };
+
+    let db = db.clone();
+    let node_id = node_id.to_owned();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<Option<InvalidatedNodeOwner>> = async {
+                let now = bson::DateTime::from_chrono(Utc::now());
+                let previous = db
+                    .collection::<Node>(NODES)
+                    .find_one_and_update(
+                        doc! {
+                            "_id": &node_id,
+                            "connection_owner": { "$ne": null },
+                        },
+                        doc! {
+                            "$unset": { "connection_owner": "" },
+                            "$set": {
+                                "status": NodeStatus::Offline.as_str(),
+                                "updated_at": now,
+                            },
+                        },
+                    )
+                    .return_document(ReturnDocument::Before)
+                    .session(&mut *session)
+                    .await?;
+                let invalidated = previous
+                    .and_then(|node| node.connection_owner)
+                    .map(|owner| InvalidatedNodeOwner {
+                        fence: NodeOwnerFence::from_owner(&node_id, &owner),
+                        internal_base_url: owner.internal_base_url,
+                    });
+                if invalidated.is_some() {
+                    super::security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(&intent),
+                    )
+                    .await?;
+                }
+                Ok(invalidated)
+            }
+            .await;
+            super::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)
 }
 
 pub fn live_owner(node: &Node, now: DateTime<Utc>) -> Option<&NodeConnectionOwner> {

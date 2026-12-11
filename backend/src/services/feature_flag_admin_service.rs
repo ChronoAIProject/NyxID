@@ -428,7 +428,9 @@ async fn mutate_in_session(
             };
             if matches!(
                 key,
-                flags::ORG_AGENT_ACCESS_FLAG_KEY | super::org_service_approvers::FLAG
+                flags::ORG_AGENT_ACCESS_FLAG_KEY
+                    | super::org_service_approvers::FLAG
+                    | super::assistant_model_policy::FLAG
             ) && enabled.is_none()
                 && before.as_ref().is_some_and(|row| !row.enabled)
                 && flags::clear_enables_inherited_override(

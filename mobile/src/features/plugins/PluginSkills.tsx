@@ -9,6 +9,7 @@ import { ActivityIndicator, Alert, StyleSheet, Text, View } from "react-native";
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, Check, ChevronsUpDown } from "lucide-react-native";
+import * as WebBrowser from "expo-web-browser";
 import {
   SettingsGroup,
   SettingsRow,
@@ -18,11 +19,14 @@ import { OfflineBanner } from "../../components/OfflineBanner";
 import { useNetworkStatus } from "../../hooks/useNetworkStatus";
 import { WorkspaceSelectionSheet } from "../../components/workspace/WorkspaceSelectionField";
 import {
+  Field,
   Label,
   Notice,
   WorkspacePage,
 } from "../../components/workspace/WorkspaceUI";
 import { agentsApi } from "../../lib/api/agentsApi";
+import { getCurrentUserProfileRequest } from "../../lib/api/http";
+import { getFrontendUrl } from "../../lib/env";
 import { pluginSkillsApi as api } from "../../lib/api/pluginSkillsApi";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
 import { spacing, typeScale } from "../../theme/designTokens";
@@ -39,9 +43,13 @@ import {
 } from "../../app/WorkspaceHeader";
 import { newAssistantChatParams } from "../../app/assistantChatParams";
 import { SkillLibrary } from "./SkillLibrary";
+import { SkillLearning } from "./SkillLearning";
+import { skillManagementWeb } from "./skillManagementWeb";
+import { useAccountSecurityRefresh } from "../account/useAccountSecurityRefresh";
 import {
   assertSkillRevision,
   buildSkillSelection,
+  parsePreloadPaths,
   SKILL_HISTORY_LABELS,
   type SkillChange,
   type SkillVersion,
@@ -248,17 +256,23 @@ export function PluginSkillPage({
 /** Back stays native, but cannot leave while a pin write is in flight. */
 function SkillPageGuard({
   busy,
+  dirty,
   onBack,
 }: {
   busy: boolean;
+  dirty: boolean;
   onBack: () => void;
 }) {
-  useAppLanguage();
+  const { t } = useAppLanguage();
   useWorkspaceBack({
     active: false,
     onBack,
     defaultRole: "back",
     disabled: busy,
+    discardOnClose: dirty ? {
+      title: t("Discard unsaved changes?"),
+      message: t("Your unsaved preload paths will be discarded."),
+    } : undefined,
   });
   return null;
 }
@@ -273,10 +287,10 @@ function AgentSkillsManager({
   view?: SkillView;
 }) {
   const { t } = useAppLanguage();
-  const currentTranslation = useRef(t);
-  currentTranslation.current = t;
   const { colors } = useTheme();
   const client = useQueryClient();
+  const currentTranslation = useRef(t);
+  currentTranslation.current = t;
   const focused = useIsFocused();
   const { isConnected } = useNetworkStatus();
   const canFetch = focused && isConnected;
@@ -302,7 +316,10 @@ function AgentSkillsManager({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useLocalizedState<string>();
   const [notice, setNotice] = useLocalizedState<string>();
+  const [preloadDraft, setPreloadDraft] = useState<{ revision: number; value: string }>();
+  const [needsReload, setNeedsReload] = useState(false);
   const lock = useRef(false);
+  const browserLock = useRef(false);
   const authEpoch = useRef(getAuthEpoch());
   const currentKey = [...ROOT, agent.id] as const;
   const current = useQuery({
@@ -312,6 +329,16 @@ function AgentSkillsManager({
     retry: false,
   });
   const currentReady = Boolean(current.data) && !current.isError;
+  const profile = useQuery({
+    queryKey: ["account", "profile"],
+    queryFn: ({ signal }) => getCurrentUserProfileRequest(signal),
+    enabled: canFetch,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const features = profile.data?.capabilities?.enabled_features ?? [];
+  const offerActivation = features.includes("assistant:skill-pin-disable");
+  const offerLearning = features.includes("assistant:agent-learning") && !agent.share_role;
   useEffect(() => {
     const timer = setTimeout(() => {
       setSearchQuery(catalogInput.trim().slice(0, 200));
@@ -378,15 +405,24 @@ function AgentSkillsManager({
       });
   }
   async function refresh() {
-    if (!currentCanFetch.current) return;
     await Promise.all([
       client.invalidateQueries({ queryKey: currentKey }),
       client.invalidateQueries({ queryKey: [...ROOT, "history", agent.id] }),
       client.invalidateQueries({ queryKey: [...ROOT, "test", agent.id] }),
     ]);
   }
-  async function run(action: () => Promise<void>) {
-    if (lock.current || !currentCanFetch.current) return;
+  const writeScope = useAccountSecurityRefresh(() => {
+    if (currentCanFetch.current) void refresh();
+  });
+  async function run(action: (guard: () => void, markSent: () => void) => Promise<void>) {
+    if (lock.current || needsReload || !currentCanFetch.current || !writeScope()) return;
+    const ticket = writeScope.capture();
+    let sent = false;
+    function guard() {
+      ticket.assertCurrent();
+      if (!currentCanFetch.current)
+        throw new Error(currentTranslation.current("Reconnect before changing this agent's skills."));
+    }
     lock.current = true;
     setBusy(true);
     setError(undefined);
@@ -394,18 +430,21 @@ function AgentSkillsManager({
     try {
       if (authEpoch.current !== getAuthEpoch())
         throw localizedError("Your account session changed. Reopen Plugins to continue.");
-      await action();
+      await action(guard, () => { sent = true; });
     } catch (cause) {
-      setError(() => (failure(cause)));
+      if (authEpoch.current === getAuthEpoch()) {
+        if (sent) setNeedsReload(true);
+        setError(() => failure(cause));
+      }
     } finally {
       lock.current = false;
       setBusy(false);
     }
   }
-  async function change(change: SkillChange) {
+  async function change(change: SkillChange | { type: "preload"; skillId: string; paths: string[] }) {
     const baseline = current.data;
     if (!baseline || !currentReady) return;
-    await run(async () => {
+    await run(async (guard, markSent) => {
       const [latest, latestAgent] = await Promise.all([
         api.current(agent.id),
         agentsApi.detail(agent.id),
@@ -416,20 +455,34 @@ function AgentSkillsManager({
       )
         throw localizedError("This agent can no longer be changed. Reload to review its current state.");
       assertSkillRevision(agent.id, baseline, latest);
-      const selection = buildSkillSelection(latest, change);
-      if (authEpoch.current !== getAuthEpoch())
-        throw localizedError("Your account session changed. Reopen Plugins to continue.");
-      if (!currentCanFetch.current)
-        throw new Error(
-          currentTranslation.current(
-            translateApp("Reconnect before changing this agent's skills."),
-          ),
-        );
-      await api.write(agent.id, selection);
+      guard();
+      if (change.type === "preload") {
+        const attached = latest.skills.find((item) => item.skill_id === change.skillId);
+        if (!attached || attached.disabled)
+          throw localizedError("Enable this skill before changing its preload.");
+        markSent();
+        await api.preload(agent.id, change.skillId, {
+          expected_revision: latest.revision,
+          paths: change.paths,
+        }, guard);
+      } else {
+        const selection = buildSkillSelection(latest, change);
+        markSent();
+        await api.write(agent.id, selection, guard);
+      }
       await refresh();
+      guard();
+      const reloaded = client.getQueryState(currentKey);
+      if (reloaded?.status !== "success" || reloaded.isInvalidated)
+        throw localizedError("Reload attached skills to confirm the saved change.");
+      setPreloadDraft(undefined);
       setTesting(false);
       setNotice(
-        () => (change.type === "detach"
+        () => (change.type === "preload"
+          ? translateApp("Skill preload saved.")
+          : change.type === "activation"
+            ? translateApp("Skill activation saved.")
+            : change.type === "detach"
           ? translateApp("Skill removed from agent.")
           : translateApp("Exact skill version attached.")),
       );
@@ -441,6 +494,38 @@ function AgentSkillsManager({
   const pins = current.data?.skills ?? [];
   const pin = pins.find((item) => item.skill_id === detail?.id);
   const metadata = detail ? current.data?.metadata[detail.id] : undefined;
+  const currentPaths = (metadata?.preload_paths ?? []).join("\n");
+  const preloadValue = preloadDraft?.value ?? currentPaths;
+  const preloadDirty = preloadValue !== currentPaths;
+  const preloadStale = preloadDirty && preloadDraft?.revision !== current.data?.revision;
+  let preloadPaths: string[] | undefined;
+  let preloadError: string | undefined;
+  try {
+    preloadPaths = parsePreloadPaths(preloadValue);
+  } catch (cause) {
+    preloadError = failure(cause);
+  }
+  async function openSkillsWeb(proposalId?: string) {
+    if (browserLock.current || !writeScope() || !currentCanFetch.current) return;
+    browserLock.current = true;
+    try {
+      await WebBrowser.openBrowserAsync(skillManagementWeb(getFrontendUrl(), agent.id, proposalId));
+    } catch (cause) {
+      if (writeScope()) setError(() => failure(cause));
+    } finally {
+      browserLock.current = false;
+      if (authEpoch.current === getAuthEpoch()) await refresh();
+    }
+  }
+  function startDraft() {
+    if (!pin || pin.disabled || pin.dependencies.length || !currentReady || !offerLearning || agent.owner_kind === "org") return;
+    const basePin = { skill_id: pin.skill_id, version: pin.version, sha256: pin.sha256 };
+    void run(async (guard) => {
+      const { proposal_id } = await api.startDraft(agent.id, basePin, guard);
+      guard();
+      navigation.push("SkillDraft", { agentId: agent.id, proposalId: proposal_id, basePin });
+    });
+  }
   const latestVersion =
     versionPage === 1
       ? versions.data?.items.find((item) => !item.deprecated)
@@ -480,6 +565,29 @@ function AgentSkillsManager({
       )}
       {!detail && notice && <Notice tone="success" message={notice} />}
       {!detail && error && <Notice tone="error" message={error} />}
+      {needsReload && (
+        <SettingsGroup footer={translateApp("Reload attached skills to confirm the saved change.")}>
+          <SettingsRow
+            label={translateApp("Reload attached skills")}
+            disabled={busy || !canFetch}
+            onPress={() => void current.refetch().then((result) => {
+              if (result.isSuccess && writeScope()) {
+                setNeedsReload(false);
+                setPreloadDraft(undefined);
+                setError(undefined);
+              }
+            })}
+          />
+        </SettingsGroup>
+      )}
+      {!skillPage && offerLearning && (
+        <SkillLearning
+          agentId={agent.id}
+          active={canFetch}
+          onOpenWeb={openSkillsWeb}
+          onEdit={(proposalId) => navigation.push("SkillDraft", { agentId: agent.id, proposalId })}
+        />
+      )}
       {!skillPage && (
         <SkillLibrary
           agentName={titleOf(agent)}
@@ -529,7 +637,7 @@ function AgentSkillsManager({
       )}
       {skillPage && (
         <View style={styles.stack}>
-          <SkillPageGuard busy={busy} onBack={() => navigation.goBack()} />
+          <SkillPageGuard busy={busy} dirty={preloadDirty} onBack={() => navigation.goBack()} />
           {error && (
             <>
               <Notice tone="error" message={error} />
@@ -598,7 +706,7 @@ function AgentSkillsManager({
                 footer={
                   pin?.disabled
                     ? translateApp(
-                        "This skill is disabled. Ask NyxBot to enable it before changing its version.",
+                        "Enable this skill before changing its version.",
                       )
                     : undefined
                 }
@@ -639,7 +747,7 @@ function AgentSkillsManager({
                       version: latestVersion.version,
                     })}
                     tone="action"
-                    disabled={busy || !currentReady || Boolean(pin?.disabled)}
+                    disabled={busy || needsReload || preloadDirty || !currentReady || Boolean(pin?.disabled)}
                     onPress={() => {
                       openView("versions", latestVersion.version);
                     }}
@@ -649,7 +757,7 @@ function AgentSkillsManager({
                   label={pin ? translateApp("Choose exact version")
                       : translateApp("Attach exact version")
                   }
-                  disabled={busy || !currentReady}
+                  disabled={busy || needsReload || preloadDirty || !currentReady}
                   onPress={() => {
                     openView("versions");
                     setVersionPage(1);
@@ -657,10 +765,71 @@ function AgentSkillsManager({
                   }}
                 />
               </SettingsGroup>
+              {pin && (
+                <SettingsGroup
+                  title={translateApp("Activation & preload")}
+                  inset={false}
+                  footer={translateApp("Enter one package path per line, including SKILL.md. Clear all paths to turn preload off. Changing the pinned version resets preload.")}
+                >
+                  <SettingsRow
+                    label={translateApp("Skill activation")}
+                    value={pin.disabled ? translateApp("Disabled") : translateApp("Enabled")}
+                  />
+                  {offerActivation && (
+                    <SettingsRow
+                      label={pin.disabled ? translateApp("Enable skill") : translateApp("Disable skill")}
+                      tone="action"
+                      disabled={busy || needsReload || !canFetch || !currentReady || preloadDirty}
+                      onPress={() => void change({ type: "activation", skillId: pin.skill_id, disabled: !pin.disabled })}
+                    />
+                  )}
+                  <Field
+                    label={translateApp("Preload file paths")}
+                    multiline
+                    autoCorrect={false}
+                    editable={!pin.disabled && !busy && !needsReload && !preloadStale && canFetch && currentReady}
+                    value={preloadValue}
+                    onChangeText={(value) => {
+                      if (current.data)
+                        setPreloadDraft({ revision: current.data.revision, value });
+                    }}
+                  />
+                  <SettingsRow
+                    label={translateApp("Preloaded content")}
+                    value={translateApp("{{size}} bytes", { size: (metadata?.preload_bytes ?? 0).toLocaleString(appLocale()) })}
+                  />
+                  {preloadDirty && preloadError && <Notice tone="error" message={preloadError} />}
+                  {preloadStale && (
+                    <Notice tone="error" message={t("Attached skills changed. Reset the preload draft to continue.")} />
+                  )}
+                  <SettingsRow
+                    label={translateApp("Save preload")}
+                    tone="action"
+                    disabled={pin.disabled || busy || needsReload || preloadStale || !canFetch || !currentReady || !preloadDirty || !preloadPaths}
+                    onPress={() => {
+                      if (preloadPaths && !preloadStale) void change({ type: "preload", skillId: pin.skill_id, paths: preloadPaths });
+                    }}
+                  />
+                  {preloadDirty && (
+                    <SettingsRow
+                      label={t("Reset preload draft")}
+                      disabled={busy}
+                      onPress={() => setPreloadDraft(undefined)}
+                    />
+                  )}
+                </SettingsGroup>
+              )}
               <SettingsGroup
                 inset={false}
-                footer={translateApp("To change this skill, ask NyxBot.")}
               >
+                {pin && offerLearning && !pin.disabled && !pin.dependencies.length && agent.owner_kind !== "org" && (
+                  <SettingsRow
+                    label={t("Edit skill files")}
+                    tone="action"
+                    disabled={busy || !canFetch || !currentReady}
+                    onPress={startDraft}
+                  />
+                )}
                 <SettingsRow
                   label={translateApp("Ask NyxBot")}
                   tone="action"
@@ -955,7 +1124,7 @@ function AgentSkillsManager({
                 footer={
                   pin?.disabled
                     ? translateApp(
-                        "Ask NyxBot to enable this skill before updating its exact version.",
+                        "Enable this skill before changing its version.",
                       )
                     : !pin && pins.length >= 16
                       ? translateApp(

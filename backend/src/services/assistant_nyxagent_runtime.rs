@@ -891,9 +891,13 @@ pub(crate) async fn turn_notes(
     }
     let owner = row.user_id.as_str();
     notes.push_str(
-        &team::roster_note(&state.db, owner)
-            .await
-            .unwrap_or_default(),
+        &super::assistant_model_policy::with_request_cohort(
+            owner.to_owned(),
+            row.policy_reason.is_some(),
+            team::roster_note(&state.db, owner),
+        )
+        .await
+        .unwrap_or_default(),
     );
     if let Some(since) = previous_user_message {
         notes.push_str(
@@ -1033,6 +1037,9 @@ pub(crate) fn owner_context(
             .transpose()?,
     })
 }
+
+// Scoped to one engine POST. The connector also checks the catalog slug, path and method.
+tokio::task_local! { pub(super) static CAPACITY_RETRY: bool; }
 
 #[allow(clippy::too_many_arguments)]
 async fn request(
@@ -1308,6 +1315,7 @@ async fn prepare_manager_worker(
         .flatten()
         .unwrap_or_default();
         let metadata = engine::RestartMetadata {
+            policy_snapshot: None,
             deployment: None,
             models,
         };
@@ -1698,6 +1706,7 @@ async fn drive_owner_turn(
                 instruction_context.as_ref().map(|context| &context.binding).or(recovered_binding.as_ref()),
                 if retained_settlement { engine::SettlementCondition::WorkerWindow(settlement_window.clone()) }
                     else { engine::SettlementCondition::Worker },
+                Some(&state.jobs.capacity),
             )
         },
     )
@@ -3274,8 +3283,9 @@ async fn execute_turn_inner(
             admission.as_ref().expect("request window");
         let (capacity_deadline, capacity_deadline_at) = (*capacity_deadline, *capacity_deadline_at);
         if tokio::time::Instant::now() >= capacity_deadline
-            && let Some(error) = capacity_error.take()
+            && let Some(mut error) = capacity_error.take()
         {
+            error.capacity_exhausted = true;
             return Err(error);
         }
         if super::channel_guest_access::is_hosted_conversation(&row.id) {
@@ -3423,8 +3433,9 @@ async fn execute_turn_inner(
             .start(state, row, capacity_deadline_at)
             .await?;
         if tokio::time::Instant::now() >= capacity_deadline
-            && let Some(error) = capacity_error.take()
+            && let Some(mut error) = capacity_error.take()
         {
+            error.capacity_exhausted = true;
             return Err(error);
         }
         let bounds = stream_bounds();
@@ -3460,29 +3471,30 @@ async fn execute_turn_inner(
             deadline.saturating_duration_since(dispatched),
             bounds.no_progress,
         );
+        let capacity_retry = capacity_error.as_ref().is_some_and(|error| {
+            error.http_status == Some(503)
+                && error.upstream_code.as_deref() == Some("capacity_exceeded")
+        });
+        let post = request(
+            state,
+            egress,
+            authority,
+            credential,
+            "POST",
+            "v1/responses",
+            Some(request_body),
+            Some(&request_key),
+            turn.restart_admission
+                .as_deref()
+                .and_then(|admission| admission.reattach.as_ref())
+                .map(|deployment| {
+                    contract::NyxAgentDestination(deployment.destination_hash.clone())
+                }),
+            policy,
+        );
         let response = acknowledgement
             .wait(
-                first_byte.wait(
-                    &state.db,
-                    row,
-                    request(
-                        state,
-                        egress,
-                        authority,
-                        credential,
-                        "POST",
-                        "v1/responses",
-                        Some(request_body),
-                        Some(&request_key),
-                        turn.restart_admission
-                            .as_deref()
-                            .and_then(|admission| admission.reattach.as_ref())
-                            .map(|deployment| {
-                                contract::NyxAgentDestination(deployment.destination_hash.clone())
-                            }),
-                        policy,
-                    ),
-                ),
+                first_byte.wait(&state.db, row, CAPACITY_RETRY.scope(capacity_retry, post)),
                 state,
                 row,
                 events,
@@ -3805,8 +3817,11 @@ async fn execute_turn_inner(
                     attempt.log("backoff");
                     acknowledgement
                         .wait(
-                            tokio::time::sleep_until(
-                                (tokio::time::Instant::now() + delay).min(capacity_deadline),
+                            state.jobs.capacity.for_turn(turn.origin).backoff(
+                                exact_capacity,
+                                tokio::time::sleep_until(
+                                    (tokio::time::Instant::now() + delay).min(capacity_deadline),
+                                ),
                             ),
                             state,
                             row,

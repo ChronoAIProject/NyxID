@@ -1,5 +1,6 @@
 @AGENTS.md
 
-All agent instructions for this repository are in [AGENTS.md](AGENTS.md) (section numbers unchanged). Read it first. Code comments that cite `CLAUDE.md §N` refer to the numbered [Critical Rules](AGENTS.md#critical-rules).
-
-Agent avatar storage, rollout, presentation, and renderer contracts are documented in [Agent avatars](docs/chat/13-agent-avatars.md).
+Start with the [root agent guide](AGENTS.md). Use the
+[engineering documentation index](docs/ENGINEERING_INDEX.md) to open the
+contract for the subsystem you are changing. Source comments that cite a
+section number point to the [former numbered rules](docs/ENGINEERING_INDEX.md#former-numbered-rules).

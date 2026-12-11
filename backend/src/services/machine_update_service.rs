@@ -99,29 +99,160 @@ pub async fn get(db: &Database, node: &Node) -> AppResult<MachineUpdate> {
         .unwrap_or_else(|| MachineUpdate::new(&node.id, &node.user_id)))
 }
 
-pub async fn policy(db: &Database, node: &Node, automatic: bool) -> AppResult<()> {
-    super::node_service::guard_retired_hosted_node_mutation(db, &node.id, "update").await?;
-    // Ownership transfer cannot inherit an earlier owner's automatic-update consent.
-    if let Some(mut previous) = db
-        .collection::<MachineUpdate>(COLLECTION_NAME)
-        .find_one(doc! {"_id": &node.id, "user_id": {"$ne": &node.user_id}})
-        .await?
+async fn fence_node_and_owner_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    actor: &str,
+    node_id: &str,
+    owner_user_id: &str,
+) -> AppResult<()> {
+    let fenced = db
+        .collection::<bson::Document>(NODES)
+        .update_one(
+            doc! {
+                "_id": node_id,
+                "user_id": owner_user_id,
+                "is_active": true,
+            },
+            doc! {"$inc": {"machine_authority_fence": 1_i64}},
+        )
+        .session(&mut *session)
+        .await?;
+    if fenced.matched_count != 1 {
+        return Err(AppError::NodeNotFound("Machine not found".into()));
+    }
+    if !super::org_membership_authority::fence_owner_write_in_session(
+        db,
+        session,
+        actor,
+        owner_user_id,
+    )
+    .await?
     {
+        return Err(AppError::MachineNotAllowed);
+    }
+    Ok(())
+}
+
+/// Load the current owner's `MachineUpdate` row inside the caller's session.
+/// If a row from a previous owner exists (after node ownership transfer),
+/// archive and remove it so ownership transfer never inherits an earlier
+/// owner's automatic-update consent or attempt state.
+async fn load_or_clear_owner_row_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    node_id: &str,
+    owner_user_id: &str,
+) -> AppResult<Option<MachineUpdate>> {
+    let Some(existing) = db
+        .collection::<MachineUpdate>(COLLECTION_NAME)
+        .find_one(doc! {"_id": node_id})
+        .session(&mut *session)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if existing.user_id != owner_user_id {
+        let mut previous = existing;
         previous.phase = "failed".into();
         previous.code = Some("machine_ownership_changed".into());
-        archive(db, &previous).await?;
+        archive_in_session(db, session, &previous).await?;
         db.collection::<MachineUpdate>(COLLECTION_NAME)
-            .delete_one(doc! {"_id": &node.id, "user_id": &previous.user_id})
+            .delete_one(doc! {"_id": node_id, "user_id": &previous.user_id})
+            .session(&mut *session)
             .await?;
+        return Ok(None);
     }
+    Ok(Some(existing))
+}
+
+#[cfg(test)]
+pub async fn policy(db: &Database, node: &Node, automatic: bool) -> AppResult<()> {
+    policy_for_actor(
+        db,
+        &super::audit_service::AuditActor {
+            user_id: node.user_id.clone(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        node,
+        automatic,
+    )
+    .await
+}
+
+pub async fn policy_for_actor(
+    db: &Database,
+    actor: &super::audit_service::AuditActor,
+    node: &Node,
+    automatic: bool,
+) -> AppResult<()> {
+    use super::{
+        api_key_mutation_service as transactions,
+        audit_service::required::{self, TextField},
+    };
+    super::node_service::guard_retired_hosted_node_mutation(db, &node.id, "update").await?;
+    let intent = required::intent_preserving_actor(
+        actor,
+        "machine_update_policy_changed",
+        Some(serde_json::json!({
+            "node_id": required::text(TextField::Identifier, &node.id),
+            "automatic": automatic,
+        })),
+    )?;
     let mut initial = bson::to_document(&MachineUpdate::new(&node.id, &node.user_id))
         .map_err(|_| AppError::Internal("Could not encode machine update policy".into()))?;
     for field in ["automatic", "updated_at"] {
         initial.remove(field);
     }
-    db.collection::<MachineUpdate>(COLLECTION_NAME).update_one(doc!{"_id":&node.id,"user_id":&node.user_id},
-        doc!{"$setOnInsert":initial,"$set":{"automatic":automatic,"updated_at":bson::DateTime::now()}}).upsert(true).await?;
-    Ok(())
+    let db = db.clone();
+    let actor_id = actor.user_id.clone();
+    let node_id = node.id.clone();
+    let owner_user_id = node.user_id.clone();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let result: AppResult<()> = async {
+                fence_node_and_owner_in_session(&db, session, &actor_id, &node_id, &owner_user_id)
+                    .await?;
+                let existing =
+                    load_or_clear_owner_row_in_session(&db, session, &node_id, &owner_user_id)
+                        .await?;
+                let previous_automatic = existing.as_ref().is_some_and(|row| row.automatic);
+                db.collection::<MachineUpdate>(COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id": &node_id, "user_id": &owner_user_id},
+                        doc! {
+                            "$setOnInsert": initial.clone(),
+                            "$set": {
+                                "automatic": automatic,
+                                "updated_at": bson::DateTime::now(),
+                            },
+                        },
+                    )
+                    .upsert(true)
+                    .session(&mut *session)
+                    .await?;
+                if previous_automatic != automatic {
+                    super::security_effect_service::enqueue_in_session(
+                        &db,
+                        session,
+                        std::slice::from_ref(&intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            transactions::transaction_result(result)
+        })
+        .await
+        .map_err(transactions::map_transaction_error)
 }
 
 pub async fn idle(db: &Database, node: &str) -> AppResult<bool> {
@@ -173,17 +304,13 @@ pub async fn begin(
     if automatic && !idle(db, &node.id).await? {
         return Err(AppError::Conflict("Machine is busy".into()));
     }
-    let row = get(db, node).await?;
-    if row.pending() {
-        return Err(AppError::Conflict(
-            "A machine update is already in progress".into(),
-        ));
-    }
-    policy(db, node, row.automatic).await?;
     use super::api_key_mutation_service as transactions;
     let now = Utc::now();
     let attempt = uuid::Uuid::new_v4().to_string();
     let deadline = now + Duration::minutes(if manual { 30 } else { 20 });
+    let phase = if manual { "manual_step" } else { "queued" };
+    let previous_version = current(node).to_owned();
+    let replace_companion = manual && legacy_companion(node);
     let filter = doc! {
         "_id": &node.id,
         "user_id": &node.user_id,
@@ -192,16 +319,32 @@ pub async fn begin(
     let update = doc! {"$set": {
         "attempt_id": &attempt,
         "requested_by": actor,
-        "previous_version": current(node),
+        "previous_version": &previous_version,
         "target_version": TARGET,
-        "phase": if manual {"manual_step"} else {"queued"},
-        "replace_companion": manual && legacy_companion(node),
+        "phase": phase,
+        "replace_companion": replace_companion,
         "code": null,
         "notify_pending": true,
         "requested_at": bson::DateTime::from_chrono(now),
         "deadline": bson::DateTime::from_chrono(deadline),
         "updated_at": bson::DateTime::from_chrono(now),
     }};
+    let fresh_row = MachineUpdate {
+        node_id: node.id.clone(),
+        user_id: node.user_id.clone(),
+        automatic: false,
+        attempt_id: Some(attempt.clone()),
+        requested_by: Some(actor.to_owned()),
+        previous_version: Some(previous_version),
+        target_version: Some(TARGET.into()),
+        phase: phase.into(),
+        replace_companion,
+        code: None,
+        notify_pending: true,
+        requested_at: Some(now),
+        deadline: Some(deadline),
+        updated_at: now,
+    };
     let watch = conversation.map(|conversation| {
         let mut watch = doc! {
             "_id": uuid::Uuid::new_v4().to_string(),
@@ -240,86 +383,86 @@ pub async fn begin(
     )?;
     let mut session = db.client().start_session().await?;
     let database = db.clone();
-    let previous_attempt = row.attempt_id.clone();
+    let node_id = node.id.clone();
+    let owner_user_id = node.user_id.clone();
+    let actor = actor.to_owned();
     let row = session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
-        .and_run(
-            (
-                database,
-                previous_attempt,
-                filter,
-                update,
-                watch,
-                actor.to_owned(),
-                intent,
-            ),
-            |session, (database, previous_attempt, filter, update, watch, actor, intent)| {
-                Box::pin(async move {
-                    let result: AppResult<MachineUpdate> = async {
-                        if let Some(id) = &previous_attempt {
-                            // Archive in the same transaction as replacement, so a delayed
-                            // change-stream watcher always finds the terminal outcome.
-                            if let Some(previous) = database
-                                .collection::<MachineUpdate>(COLLECTION_NAME)
-                                .find_one(doc! {"attempt_id": id})
-                                .session(&mut *session)
-                                .await?
-                            {
-                                let snapshot = MachineUpdateAttempt {
-                                    id: id.clone(),
-                                    user_id: previous.user_id.clone(),
-                                    state: previous,
-                                };
-                                database
-                                    .collection::<MachineUpdateAttempt>(ATTEMPTS_COLLECTION_NAME)
-                                    .replace_one(doc! {"_id": id}, snapshot)
-                                    .upsert(true)
-                                    .session(&mut *session)
-                                    .await?;
-                            }
-                        }
-                        let row = database
-                            .collection::<MachineUpdate>(COLLECTION_NAME)
-                            .find_one_and_update(filter.clone(), update.clone())
-                            .return_document(ReturnDocument::After)
-                            .session(&mut *session)
-                            .await?
-                            .ok_or_else(|| {
-                                AppError::Conflict("A machine update was already admitted".into())
-                            })?;
-                        if let Some(watch) = &watch {
-                            if !super::assistant_invocation_service::fence_in_session(
-                                database,
-                                session,
-                                actor,
-                                watch.get_str("invocation_id").ok(),
-                            )
-                            .await?
-                            {
-                                return Err(AppError::AssistantTurnRequired);
-                            }
-                            database
-                                .collection::<bson::Document>(
-                                    crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
-                                )
-                                .insert_one(watch)
-                                .session(&mut *session)
-                                .await?;
-                        }
-                        super::security_effect_service::enqueue_in_session(
-                            database,
-                            session,
-                            std::slice::from_ref(intent),
-                        )
-                        .await?;
-                        Ok(row)
+        .and_run2(async move |session| {
+            let result: AppResult<MachineUpdate> = async {
+                fence_node_and_owner_in_session(
+                    &database,
+                    session,
+                    &actor,
+                    &node_id,
+                    &owner_user_id,
+                )
+                .await?;
+                let existing = load_or_clear_owner_row_in_session(
+                    &database,
+                    session,
+                    &node_id,
+                    &owner_user_id,
+                )
+                .await?;
+                let row = if let Some(existing) = existing {
+                    if existing.pending() {
+                        return Err(AppError::Conflict(
+                            "A machine update is already in progress".into(),
+                        ));
                     }
-                    .await;
-                    transactions::transaction_result(result)
-                })
-            },
-        )
+                    // Archive in the same transaction as replacement, so a delayed
+                    // change-stream watcher always finds the terminal outcome.
+                    archive_in_session(&database, session, &existing).await?;
+                    database
+                        .collection::<MachineUpdate>(COLLECTION_NAME)
+                        .find_one_and_update(filter.clone(), update.clone())
+                        .return_document(ReturnDocument::After)
+                        .session(&mut *session)
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::Conflict("A machine update was already admitted".into())
+                        })?
+                } else {
+                    database
+                        .collection::<MachineUpdate>(COLLECTION_NAME)
+                        .insert_one(&fresh_row)
+                        .session(&mut *session)
+                        .await?;
+                    fresh_row.clone()
+                };
+                if let Some(watch) = &watch {
+                    if !super::assistant_invocation_service::fence_in_session(
+                        &database,
+                        session,
+                        &actor,
+                        watch.get_str("invocation_id").ok(),
+                    )
+                    .await?
+                    {
+                        return Err(AppError::AssistantTurnRequired);
+                    }
+                    database
+                        .collection::<bson::Document>(
+                            crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
+                        )
+                        .insert_one(watch)
+                        .session(&mut *session)
+                        .await?;
+                }
+                super::security_effect_service::enqueue_in_session(
+                    &database,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
+                .await?;
+                Ok(row)
+            }
+            .await;
+            transactions::transaction_result(result)
+        })
         .await
         .map_err(transactions::map_transaction_error)?;
     Ok(row)
@@ -459,7 +602,11 @@ pub async fn observe(db: &Database, node: &Node, report: Option<&Progress>) -> A
     Ok(())
 }
 
-async fn archive(db: &Database, row: &MachineUpdate) -> AppResult<()> {
+async fn archive_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    row: &MachineUpdate,
+) -> AppResult<()> {
     if let Some(id) = &row.attempt_id {
         db.collection::<MachineUpdateAttempt>(ATTEMPTS_COLLECTION_NAME)
             .replace_one(
@@ -471,6 +618,7 @@ async fn archive(db: &Database, row: &MachineUpdate) -> AppResult<()> {
                 },
             )
             .upsert(true)
+            .session(session)
             .await?;
     }
     Ok(())

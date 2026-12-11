@@ -1472,13 +1472,18 @@ function AutomationRuns({
                       <p>{translateUi("NyxID restarted during this run. Check completed actions before starting another run.")}</p>
                     ) : run.failure_reason && (run.failure_reason.stage !== "scheduler" || !run.reason) ? (
                       <p>
-                        {run.failure_reason.stage === "model_proxy"
-                          ? translateUi("Model request failed")
-                          : translateUi("Assistant request failed")}
-                        {": "}
-                        {run.failure_reason.code}
+                        {run.failure_reason.stage === "stream" && run.failure_reason.code === "turn_failed"
+                          ? translateUi("The reply was interrupted. The exact cause is unknown.")
+                          : run.failure_reason.code === "api_key_scope_forbidden"
+                            ? translateUi("The access key lacks permission for this model request.")
+                            : run.failure_reason.stage === "model_proxy"
+                              ? translateUi("Model request failed")
+                              : translateUi("Assistant request failed")}
                         {run.failure_reason.http_status != null &&
                           ` (HTTP ${run.failure_reason.http_status})`}
+                        {run.thread_id && run.failure_reason.stage === "stream" && (
+                          <> {translateUi("Open the thread to see diagnostic details.")}</>
+                        )}
                       </p>
                     ) : (
                       run.reason && run.reason !== run.notification_delivery?.reason && <p>{run.reason === "coordinator_timeout"
@@ -1519,7 +1524,7 @@ function AutomationRuns({
                         <Link
                           className={cn("rounded-sm type-row-title text-foreground underline decoration-line-strong underline-offset-3 hover:decoration-current", FOCUS)}
                           to="/assistant"
-                          search={{ c: run.thread_id }}
+                          search={{ c: run.thread_id, run: run.id }}
                         >{translateUi("Open thread")}</Link>
                       )}
                     </div>

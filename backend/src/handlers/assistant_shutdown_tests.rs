@@ -323,7 +323,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
         let text = response.text().await.unwrap();
         assert_eq!(
             text.lines().filter(|line| !line.starts_with('#')).count(),
-            46
+            58
         );
         assert!(
             text.lines()

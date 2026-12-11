@@ -6,6 +6,7 @@ import { isAgentAccessRefusal } from "./agentAccess";
 import { OrgGuestChannel, OrgGuestGrantsAdoption } from "./OrgGuestControls";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useRef,
@@ -82,6 +83,10 @@ import {
 import { useAgentAvatarsEnabled } from "../../lib/avatars/agentAvatarsFlag";
 import { rosterActivityLabel, rosterAvatarMood } from "./agentRosterMood";
 import { canEditAvatar } from "../../lib/avatars/agentAvatars";
+import {
+  canManageAgentChannels,
+  useChannelWebHandoff,
+} from "./useChannelWebHandoff";
 
 const ROOT = ["workspace", "agents"] as const;
 const errorMessage = (cause: unknown) =>
@@ -131,6 +136,7 @@ export function AgentsScreen({
   const { colors } = useTheme();
   const avatars = useAgentAvatarsEnabled();
   const queryClient = useQueryClient();
+  const channelWeb = useChannelWebHandoff();
   const focused = useIsFocused();
   const { isConnected } = useNetworkStatus();
   const [foreground, setForeground] = useState(
@@ -494,6 +500,11 @@ export function AgentsScreen({
     const maintain = agent?.can_maintain === true;
     const alive = agent && agent.status !== "destroyed";
     const profileEditable = !!agent && maintain && !!alive && !busy;
+    const manageChannels = Boolean(
+      agent && !detail.isError && canManageAgentChannels(agent),
+    );
+    const channelWebDisabled =
+      busy || channelWeb.opening || !focused || !foreground || !isConnected;
     const editProfile = (field: AgentProfileField) =>
       agent && profileEditable && onEditProfile
         ? () => onEditProfile(agent.id, field)
@@ -514,6 +525,7 @@ export function AgentsScreen({
       !!agent &&
       !!alive &&
       ((agent.can_use === true && !!onOpenChat) ||
+        manageChannels ||
         (maintain && !agent.share_role && !!(onOpenSkills || onOpenMachines)) ||
         (!agent.share_role && agent.owner_kind !== "org" && !!onOpenAutomations));
     return (
@@ -630,6 +642,13 @@ export function AgentsScreen({
                       onPress={() => onOpenAutomations(agent.id)}
                     />
                   )}
+                {manageChannels && (
+                  <SettingsRow
+                    label={translateApp("Manage channels on the web")}
+                    disabled={channelWebDisabled}
+                    onPress={() => void channelWeb.openChannels({ agentId: agent.id })}
+                  />
+                )}
               </SettingsGroup>
             )}
             {avatars && onEditAvatar && canEditAvatar(agent) && (
@@ -819,20 +838,41 @@ export function AgentsScreen({
                 }
               />
             )}
-            {!!agent.channels.length && (
+            {agent.channels.length > 0 && (
               <SettingsGroup inset={false} title={translateApp("Connected channels")}>
                 {agent.channels.map((channel) => {
                   const detail = channelDetail(channel);
+                  const openConnection = () =>
+                    void channelWeb.openChannels({
+                      agentId: agent.id,
+                      connectionId: channel.id,
+                    });
+                  const webLabel = translateApp("Manage {{name}} on the web", {
+                    name: channel.bot_label,
+                  });
                   return agent.owner_kind === "org" ? (
-                  <OrgGuestChannel key={`${getAuthEpoch()}:${channel.id}`} agent={agent} channel={channel} />
-                ) : (
-                  <SettingsRow
-                    key={channel.id}
-                    label={channel.bot_label}
-                    detail={detail.kind === "message" ? t(detail.value) : detail.value}
-                    value={channel.status}
-                  />
-                ); })}
+                    <Fragment key={`${getAuthEpoch()}:${channel.id}`}>
+                      <OrgGuestChannel agent={agent} channel={channel} />
+                      {manageChannels && (
+                        <SettingsRow
+                          label={webLabel}
+                          disabled={channelWebDisabled}
+                          onPress={openConnection}
+                        />
+                      )}
+                    </Fragment>
+                  ) : (
+                    <SettingsRow
+                      key={channel.id}
+                      label={channel.bot_label}
+                      detail={detail.kind === "message" ? t(detail.value) : detail.value}
+                      value={channel.status}
+                      accessibilityHint={manageChannels ? webLabel : undefined}
+                      disabled={manageChannels && channelWebDisabled}
+                      onPress={manageChannels ? openConnection : undefined}
+                    />
+                  );
+                })}
               </SettingsGroup>
             )}
             {agent.can_use !== false && <SettingsGroup inset={false} title={translateApp("Recent threads")}>

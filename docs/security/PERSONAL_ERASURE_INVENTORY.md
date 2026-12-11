@@ -34,7 +34,16 @@ internal claims, provider-operation payloads and coordination fields.
 `billing_wallet_setups` contains only recoverable personal setup coordination,
 uses the owner erasure admission fence and local inventory cleanup, and is excluded
 from account exports as transient coordination. Its provider dispatch receipts
-remain in the existing provisioner; financial evidence keeps its retention policy.
+remain in the existing provisioner. Financial evidence keeps its retention policy.
+
+`saved_login_create_receipts` is transient coordination. Bounded personal erasure
+removes receipts by either `user_id` or `actor_user_id` after closing admission.
+The unique `saved_login_create_scope` index starts with `user_id` and continues
+with `actor_user_id` and `request_id`. The `saved_login_create_actor` index starts
+with `actor_user_id` and includes `_id`. The `saved_login_create_purge` index
+expires each receipt at its BSON `purge_after` date. Organization deletion
+removes org-owned receipts after its deletion fence. D16 defines retention
+for [ordinary login deletion](../MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
 `billing_profiles` holds canonical editable buyer legal name, company registration,
 tax ID and billing address. Local personal erasure deletes the owner-keyed row;
@@ -282,13 +291,16 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 10 and includes personal group tasks,
+The base local inventory revision is 12 and includes personal group tasks,
 Browser SSO stores, crash reports, `billing_wallet_setups`,
-`billing_country_tax_states` and `billing_lago_customer_claims`. The effective
-revision is 11. It adds one to the base revision for personal
-`zoho_lark_transfers` receipts. Completed jobs below revision 11 receive combined
-local inventory repair under their surviving admission barrier; removal of a
-receipt leaves the external Drive file with its owner.
+`billing_country_tax_states`, `billing_lago_customer_claims` and
+`saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
+acting person's `user_id` using the owner-first unique index. Account exports
+exclude these private provider signatures as secret material. The effective revision is 13. It adds one to the
+base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
+revision 13 receive combined local inventory repair under their surviving
+admission barrier. Removing a Lark transfer receipt leaves the external Drive
+file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -522,6 +534,7 @@ backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_task
 backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
 backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
 backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
+backend/src/models/assistant_model_policy.rs: COLLECTION_NAME=assistant_model_policies | updated_by (administrator attribution); personal scope keyed by the person UUID
 backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
 backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
 backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
@@ -621,6 +634,7 @@ backend/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiati
 backend/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
 backend/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
 backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
+backend/src/models/saved_login_create_receipt.rs: COLLECTION_NAME=saved_login_create_receipts | user_id, actor_user_id
 backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
 backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
 backend/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id

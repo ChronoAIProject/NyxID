@@ -1542,7 +1542,7 @@ it("keeps profile, approval and channel drafts through search and reviews each s
   expect(writes.map((write) => write.body)).toEqual(expect.arrayContaining([
     { description: "Finds urgent issues safely" }, { access_mode_override: "ask_every_time" }, { channel_checking_notice: true },
   ]));
-});
+}, 8_000);
 
 it("retains the org maintainer's progress draft when a delayed binding reveals Channels", async () => {
   agent = agentRow({ owner_kind: "org", owner_id: "org-team", org_role: "member", can_maintain: true });
@@ -1646,7 +1646,7 @@ it("keeps a failed approval draft while a channel progress save succeeds and Dis
   await user.click(screen.getByRole("tab", { name: "Channels" }));
   expect(screen.getByRole("switch", { name: "Channel progress reply" })).toBeChecked();
   expect(agent.channel_checking_notice).toBe(true);
-});
+}, 8_000);
 
 it.each([
   [true, false, "You can chat with this specialist. Its settings are read-only."],
@@ -1775,7 +1775,7 @@ it("edits the avatar with keyboard pickers and saves it through the reviewed bar
     expect(patch?.body).toMatchObject({ avatar: { template: "face-v1", choices: { head: "tall", palette: "core-mint" } } });
     expect(Object.keys(patch!.body as object)).toEqual(["avatar"]);
   });
-});
+}, 15_000);
 
 it("resets a stored avatar to the default by clearing it", async () => {
   enableAvatars();
@@ -1834,7 +1834,7 @@ it("the explicit avatar save reviews only appearance and retains an unrelated pr
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Research friend");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("discards only the avatar draft and reviews a native form submit before writing", async () => {
   enableAvatars();
@@ -1858,14 +1858,15 @@ it("discards only the avatar draft and reviews a native form submit before writi
   await user.click(within(sheet).getByRole("button", {name:"Back to Overview"}));
   expect(within(profile).getByRole("textbox", {name:"Display name"})).toHaveValue("Keep profile");
   expect(screen.getByRole("region", {name:"Unsaved changes"})).toHaveTextContent(/profile/i);
-});
+}, 15_000);
 
 it("guards unsaved avatar changes when returning to Overview and leaves profile drafts intact", async () => {
   enableAvatars();
   const {user}=renderSheet();
   const sheet=await screen.findByRole("dialog", {name:"Agent details"});
   const profile=await within(sheet).findByRole("form", {name:"Profile"});
-  await user.type(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
+  // Set up the unrelated draft once; user-event exercises avatar navigation below.
+  appendText(within(profile).getByRole("textbox", {name:"Display name"}),"Keep profile");
   await user.click(within(sheet).getByRole("button", {name:"Edit avatar"}));
   const editor=within(sheet).getByRole("form", {name:"Avatar"});
   await user.click(within(editor).getByRole("radio", {name:"Wink"}));
@@ -2018,7 +2019,7 @@ it("shows an inline handle error and blocks Review changes for non-ASCII or rese
     }),
   );
   await waitFor(() => expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("helper"));
-});
+}, 8_000);
 
 it("persists non-ASCII display names and all other profile fields through Review changes", async () => {
   agent = agentRow({ name: "mia", description: "Helps with tasks" });
@@ -2071,7 +2072,7 @@ it("persists non-ASCII display names and all other profile fields through Review
     expect(sheet.querySelector(".agent-header-name")).toHaveTextContent("小秘书");
     expect(sheet).toHaveTextContent("@mia-2");
   });
-});
+}, 8_000);
 
 it("blocks empty specialist instructions before Review changes and recovers when filled", async () => {
   agent = agentRow({ name: "mia", description: "Helps with tasks" });

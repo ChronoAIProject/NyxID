@@ -71,6 +71,12 @@ const LEGACY_TEST_DB_QUARANTINE: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_TEST_DB_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_TEST_DB_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_TEST_DB_DROP_TIMEOUT: Duration = Duration::from_secs(3);
+// Server-side maxTimeMS for bounded test dropDatabase commands. Keeping this
+// strictly below the client timeout lets mongod cancel a dropDatabase blocked
+// on an abandoned transaction and immediately release its WiredTiger execution
+// write ticket instead of pinning it for transactionLifetimeLimitSeconds (60s+).
+const TEST_DB_DROP_SERVER_MAX_TIME: Duration = Duration::from_millis(1_500);
+const TEST_DB_EXIT_INFLIGHT_WAIT: Duration = Duration::from_secs(2);
 // A stale-drop claim fences producer renewal across the final lease check and
 // bounded dropDatabase call. The lease is deliberately much longer than the
 // drop timeout so ordinary scheduler stalls cannot reopen that race; expiry is
@@ -1378,10 +1384,14 @@ async fn sweep_stale_test_databases_under_lease(client: &mongodb::Client, now_se
         } else {
             None
         };
-        let dropped = matches!(
-            tokio::time::timeout(STALE_TEST_DB_DROP_TIMEOUT, client.database(&name).drop(),).await,
-            Ok(Ok(()))
-        );
+        let dropped = drop_test_database_bounded(
+            client,
+            &name,
+            TEST_DB_DROP_SERVER_MAX_TIME,
+            STALE_TEST_DB_DROP_TIMEOUT,
+        )
+        .await
+            == TestDbDropOutcome::Dropped;
         if let Some((run_id, claim_id)) = cleanup_claim.as_ref() {
             let _ = release_test_db_drop_claim_after_confirmed_drop(
                 &run_records,
@@ -1440,6 +1450,47 @@ pub(crate) async fn drop_test_database(db: &mongodb::Database) {
         .await
         .expect("test database cleanup client");
     client.database(db.name()).drop().await.unwrap();
+    complete_test_db_lifecycle_drop(db.name(), TestDbDropOutcome::Dropped);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestDbDropOutcome {
+    Dropped,
+    LockTimedOut,
+    TransientFailure,
+}
+
+fn is_max_time_ms_expired(error: &mongodb::error::Error) -> bool {
+    matches!(
+        error.kind.as_ref(),
+        mongodb::error::ErrorKind::Command(command) if command.code == 50
+    )
+}
+
+/// Issue `dropDatabase` with an explicit server-side `maxTimeMS` strictly below
+/// the client timeout so a database held by an abandoned transaction releases
+/// its MongoDB execution write ticket instead of hanging server-side until
+/// `transactionLifetimeLimitSeconds` expires.
+async fn drop_test_database_bounded(
+    client: &mongodb::Client,
+    db_name: &str,
+    server_max_time: Duration,
+    client_timeout: Duration,
+) -> TestDbDropOutcome {
+    let max_time_ms = i64::try_from(server_max_time.as_millis().max(1)).unwrap_or(i64::MAX);
+    match tokio::time::timeout(
+        client_timeout,
+        client.database(db_name).run_command(doc! {
+            "dropDatabase": 1_i32,
+            "maxTimeMS": max_time_ms,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => TestDbDropOutcome::Dropped,
+        Ok(Err(error)) if is_max_time_ms_expired(&error) => TestDbDropOutcome::LockTimedOut,
+        Ok(Err(_)) | Err(_) => TestDbDropOutcome::TransientFailure,
+    }
 }
 
 async fn test_db_cleanup_client(uri: &str) -> Option<mongodb::Client> {
@@ -1466,7 +1517,8 @@ async fn test_db_cleanup_operation_with_timeout<T>(
 /// Per-process recovery registry for databases that have not yet been dropped
 /// by their per-client lifecycle guard. Process exit retries the remaining set.
 ///
-static TEST_DB_CLEANUP: OnceLock<std::sync::Mutex<TestDbCleanup>> = OnceLock::new();
+static TEST_DB_CLEANUP: OnceLock<(std::sync::Mutex<TestDbCleanup>, std::sync::Condvar)> =
+    OnceLock::new();
 static TEST_DB_DROP_WORKERS: OnceLock<Option<TestDbDropWorkers>> = OnceLock::new();
 static TEST_DB_DROP_OBSERVERS: OnceLock<std::sync::Mutex<HashMap<String, SyncSender<bool>>>> =
     OnceLock::new();
@@ -1479,6 +1531,12 @@ struct TestDbCleanup {
     uri: Option<String>,
     /// Databases created this run that still need a successful drop.
     db_names: HashSet<String>,
+    /// Databases currently being dropped by a lifecycle worker thread.
+    in_flight: HashSet<String>,
+    /// Databases whose bounded drop hit server-side `MaxTimeMSExpired` (usually
+    /// because an abandoned transaction still holds a database lock); exit
+    /// cleanup skips sending a duplicate drop and leaves them to stale recovery.
+    lock_timed_out: HashSet<String>,
     /// Guards one-time `atexit` registration.
     hook_installed: bool,
 }
@@ -1488,6 +1546,8 @@ impl TestDbCleanup {
         Self {
             uri: None,
             db_names: HashSet::new(),
+            in_flight: HashSet::new(),
+            lock_timed_out: HashSet::new(),
             hook_installed: false,
         }
     }
@@ -1499,10 +1559,42 @@ impl TestDbCleanup {
         self.db_names.insert(db_name.to_string());
     }
 
-    fn complete_lifecycle_drop(&mut self, db_name: &str, dropped: bool) {
-        if dropped {
-            self.db_names.remove(db_name);
+    fn begin_lifecycle_drop(&mut self, db_name: &str) -> bool {
+        if !self.db_names.contains(db_name) || self.lock_timed_out.contains(db_name) {
+            return false;
         }
+        self.in_flight.insert(db_name.to_string())
+    }
+
+    fn complete_lifecycle_drop(&mut self, db_name: &str, outcome: TestDbDropOutcome) {
+        self.in_flight.remove(db_name);
+        match outcome {
+            TestDbDropOutcome::Dropped => {
+                self.db_names.remove(db_name);
+                self.lock_timed_out.remove(db_name);
+            }
+            TestDbDropOutcome::LockTimedOut => {
+                if self.db_names.contains(db_name) {
+                    self.lock_timed_out.insert(db_name.to_string());
+                }
+            }
+            TestDbDropOutcome::TransientFailure => {}
+        }
+    }
+
+    fn take_exit_cleanup(&mut self) -> (Option<String>, Vec<String>, bool) {
+        let uri = self.uri.clone();
+        let registered = std::mem::take(&mut self.db_names);
+        let mut pending_to_drop = Vec::new();
+        let mut had_skipped = false;
+        for name in registered {
+            if self.lock_timed_out.contains(&name) || self.in_flight.contains(&name) {
+                had_skipped = true;
+            } else {
+                pending_to_drop.push(name);
+            }
+        }
+        (uri, pending_to_drop, had_skipped)
     }
 
     fn is_registered(&self, db_name: &str) -> bool {
@@ -1693,6 +1785,33 @@ fn receive_test_db_drop_job(
         .ok()
 }
 
+struct InFlightLifecycleDropGuard {
+    db_name: String,
+    finished: bool,
+}
+
+impl InFlightLifecycleDropGuard {
+    fn new(db_name: String) -> Self {
+        Self {
+            db_name,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, outcome: TestDbDropOutcome) {
+        self.finished = true;
+        complete_test_db_lifecycle_drop(&self.db_name, outcome);
+    }
+}
+
+impl Drop for InFlightLifecycleDropGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            complete_test_db_lifecycle_drop(&self.db_name, TestDbDropOutcome::TransientFailure);
+        }
+    }
+}
+
 fn test_db_drop_worker(receiver: Arc<std::sync::Mutex<Receiver<TestDbDropJob>>>) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1702,6 +1821,14 @@ fn test_db_drop_worker(receiver: Arc<std::sync::Mutex<Receiver<TestDbDropJob>>>)
     };
     let mut clients = HashMap::<String, mongodb::Client>::new();
     while let Some(job) = receive_test_db_drop_job(&receiver) {
+        if !begin_test_db_lifecycle_drop(&job.db_name) {
+            notify_test_db_drop_observer(
+                &job.db_name,
+                !test_db_is_registered_for_cleanup(&job.db_name),
+            );
+            continue;
+        }
+        let in_flight_guard = InFlightLifecycleDropGuard::new(job.db_name.clone());
         let client = if let Some(client) = clients.get(&job.uri) {
             Some(client.clone())
         } else {
@@ -1711,50 +1838,68 @@ fn test_db_drop_worker(receiver: Arc<std::sync::Mutex<Receiver<TestDbDropJob>>>)
             }
             client
         };
-        let dropped = client.is_some_and(|client| {
+        let outcome = if let Some(client) = client {
             runtime.block_on(retry_test_db_lifecycle_drop(
                 TEST_DB_LIFECYCLE_DROP_RETRY_BACKOFF,
                 || {
                     let client = client.clone();
                     let db_name = job.db_name.clone();
                     async move {
-                        matches!(
-                            tokio::time::timeout(
-                                STALE_TEST_DB_DROP_TIMEOUT,
-                                client.database(&db_name).drop(),
-                            )
-                            .await,
-                            Ok(Ok(()))
+                        drop_test_database_bounded(
+                            &client,
+                            &db_name,
+                            TEST_DB_DROP_SERVER_MAX_TIME,
+                            STALE_TEST_DB_DROP_TIMEOUT,
                         )
+                        .await
                     }
                 },
             ))
-        });
-        complete_test_db_lifecycle_drop(&job.db_name, dropped);
-        notify_test_db_drop_observer(&job.db_name, dropped);
+        } else {
+            TestDbDropOutcome::TransientFailure
+        };
+        in_flight_guard.finish(outcome);
+        notify_test_db_drop_observer(&job.db_name, outcome == TestDbDropOutcome::Dropped);
     }
 }
 
-async fn retry_test_db_lifecycle_drop<F, Fut>(backoff: Duration, mut attempt: F) -> bool
+async fn retry_test_db_lifecycle_drop<F, Fut>(
+    backoff: Duration,
+    mut attempt: F,
+) -> TestDbDropOutcome
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future<Output = TestDbDropOutcome>,
 {
+    let mut last = TestDbDropOutcome::TransientFailure;
     for attempt_index in 0..TEST_DB_LIFECYCLE_DROP_MAX_ATTEMPTS {
-        if attempt().await {
-            return true;
+        last = attempt().await;
+        match last {
+            TestDbDropOutcome::Dropped | TestDbDropOutcome::LockTimedOut => return last,
+            TestDbDropOutcome::TransientFailure => {}
         }
         if attempt_index + 1 < TEST_DB_LIFECYCLE_DROP_MAX_ATTEMPTS {
             tokio::time::sleep(backoff).await;
         }
     }
-    false
+    last
+}
+
+fn test_db_cleanup_cell() -> &'static (std::sync::Mutex<TestDbCleanup>, std::sync::Condvar) {
+    TEST_DB_CLEANUP.get_or_init(|| {
+        (
+            std::sync::Mutex::new(TestDbCleanup::new()),
+            std::sync::Condvar::new(),
+        )
+    })
 }
 
 fn register_test_db_for_cleanup(uri: &str, db_name: &str) {
     TEST_DB_DROP_WORKERS.get_or_init(start_test_db_drop_workers);
-    let cell = TEST_DB_CLEANUP.get_or_init(|| std::sync::Mutex::new(TestDbCleanup::new()));
-    let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mutex, _) = test_db_cleanup_cell();
+    let mut guard = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.register(uri, db_name);
     if !guard.hook_installed {
         guard.hook_installed = true;
@@ -1769,18 +1914,31 @@ fn register_test_db_for_cleanup(uri: &str, db_name: &str) {
     }
 }
 
-fn complete_test_db_lifecycle_drop(db_name: &str, dropped: bool) {
-    let Some(cell) = TEST_DB_CLEANUP.get() else {
+fn begin_test_db_lifecycle_drop(db_name: &str) -> bool {
+    let Some((mutex, _)) = TEST_DB_CLEANUP.get() else {
+        return false;
+    };
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .begin_lifecycle_drop(db_name)
+}
+
+fn complete_test_db_lifecycle_drop(db_name: &str, outcome: TestDbDropOutcome) {
+    let Some((mutex, cvar)) = TEST_DB_CLEANUP.get() else {
         return;
     };
-    cell.lock()
+    mutex
+        .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .complete_lifecycle_drop(db_name, dropped);
+        .complete_lifecycle_drop(db_name, outcome);
+    cvar.notify_all();
 }
 
 fn test_db_is_registered_for_cleanup(db_name: &str) -> bool {
-    TEST_DB_CLEANUP.get().is_some_and(|cell| {
-        cell.lock()
+    TEST_DB_CLEANUP.get().is_some_and(|(mutex, _)| {
+        mutex
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_registered(db_name)
     })
@@ -1823,12 +1981,32 @@ extern "C" fn drop_test_databases_at_exit() {
     // callback would abort the process.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         stop_test_db_heartbeat();
-        let Some(cell) = TEST_DB_CLEANUP.get() else {
+        let Some((mutex, cvar)) = TEST_DB_CLEANUP.get() else {
             return;
         };
-        let (uri, db_names) = {
-            let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            (guard.uri.clone(), std::mem::take(&mut guard.db_names))
+        let (uri, db_names, had_skipped) = {
+            let mut guard = mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let wait_deadline = std::time::Instant::now() + TEST_DB_EXIT_INFLIGHT_WAIT;
+            while !guard.in_flight.is_empty() {
+                let Some(remaining) =
+                    wait_deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_result) = cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+                if wait_result.timed_out() {
+                    break;
+                }
+            }
+            guard.take_exit_cleanup()
         };
         let Some(uri) = uri else {
             return;
@@ -1869,16 +2047,16 @@ extern "C" fn drop_test_databases_at_exit() {
                 .await;
 
                 let cleanup = async {
-                    let mut all_dropped = true;
+                    let mut all_dropped = !had_skipped;
                     for name in db_names {
-                        all_dropped &= matches!(
-                            tokio::time::timeout(
-                                STALE_TEST_DB_DROP_TIMEOUT,
-                                client.database(&name).drop(),
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        );
+                        all_dropped &= drop_test_database_bounded(
+                            &client,
+                            &name,
+                            TEST_DB_DROP_SERVER_MAX_TIME,
+                            STALE_TEST_DB_DROP_TIMEOUT,
+                        )
+                        .await
+                            == TestDbDropOutcome::Dropped;
                     }
                     all_dropped
                 };
@@ -3006,6 +3184,7 @@ pub(crate) fn test_auto_connected_catalog_service()
         service_category: "connection".to_string(),
         requires_user_credential: false,
         is_active: true,
+        deactivation_cleanup_pending_at: None,
         created_by: "system".to_string(),
         caller_token_approved_destinations: Default::default(),
         approved_private_base_url: None,
@@ -3667,10 +3846,15 @@ mod tests {
         let mut cleanup = TestDbCleanup::new();
         cleanup.register("mongodb://test.invalid", "nyxid_test_failed_drop");
 
-        cleanup.complete_lifecycle_drop("nyxid_test_failed_drop", false);
+        assert!(cleanup.begin_lifecycle_drop("nyxid_test_failed_drop"));
+        cleanup.complete_lifecycle_drop(
+            "nyxid_test_failed_drop",
+            TestDbDropOutcome::TransientFailure,
+        );
         assert!(cleanup.is_registered("nyxid_test_failed_drop"));
 
-        cleanup.complete_lifecycle_drop("nyxid_test_failed_drop", true);
+        assert!(cleanup.begin_lifecycle_drop("nyxid_test_failed_drop"));
+        cleanup.complete_lifecycle_drop("nyxid_test_failed_drop", TestDbDropOutcome::Dropped);
         assert!(!cleanup.is_registered("nyxid_test_failed_drop"));
     }
 
@@ -3678,12 +3862,17 @@ mod tests {
     async fn lifecycle_drop_retries_transient_failures_and_stays_bounded() {
         let transient_attempts = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::clone(&transient_attempts);
-        assert!(
+        assert_eq!(
             retry_test_db_lifecycle_drop(Duration::ZERO, move || {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                std::future::ready(attempt == TEST_DB_LIFECYCLE_DROP_MAX_ATTEMPTS)
+                std::future::ready(if attempt == TEST_DB_LIFECYCLE_DROP_MAX_ATTEMPTS {
+                    TestDbDropOutcome::Dropped
+                } else {
+                    TestDbDropOutcome::TransientFailure
+                })
             })
-            .await
+            .await,
+            TestDbDropOutcome::Dropped
         );
         assert_eq!(
             transient_attempts.load(Ordering::SeqCst),
@@ -3692,16 +3881,61 @@ mod tests {
 
         let failed_attempts = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::clone(&failed_attempts);
-        assert!(
-            !retry_test_db_lifecycle_drop(Duration::ZERO, move || {
+        assert_eq!(
+            retry_test_db_lifecycle_drop(Duration::ZERO, move || {
                 attempts.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(false)
+                std::future::ready(TestDbDropOutcome::TransientFailure)
             })
-            .await
+            .await,
+            TestDbDropOutcome::TransientFailure
         );
         assert_eq!(
             failed_attempts.load(Ordering::SeqCst),
             TEST_DB_LIFECYCLE_DROP_MAX_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_timed_out_lifecycle_drop_stops_retrying_and_skips_duplicate_exit_drop() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempt_counter = Arc::clone(&attempts);
+        assert_eq!(
+            retry_test_db_lifecycle_drop(Duration::ZERO, move || {
+                attempt_counter.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(TestDbDropOutcome::LockTimedOut)
+            })
+            .await,
+            TestDbDropOutcome::LockTimedOut
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "a server-bounded MaxTimeMSExpired drop must not multiply retries against a locked database"
+        );
+
+        let mut cleanup = TestDbCleanup::new();
+        cleanup.register("mongodb://test.invalid", "nyxid_test_locked");
+        cleanup.register("mongodb://test.invalid", "nyxid_test_inflight");
+        cleanup.register("mongodb://test.invalid", "nyxid_test_pending");
+
+        assert!(cleanup.begin_lifecycle_drop("nyxid_test_locked"));
+        assert!(!cleanup.begin_lifecycle_drop("nyxid_test_locked"));
+        cleanup.complete_lifecycle_drop("nyxid_test_locked", TestDbDropOutcome::LockTimedOut);
+        assert!(cleanup.is_registered("nyxid_test_locked"));
+        assert!(!cleanup.begin_lifecycle_drop("nyxid_test_locked"));
+
+        assert!(cleanup.begin_lifecycle_drop("nyxid_test_inflight"));
+
+        let (uri, pending, had_skipped) = cleanup.take_exit_cleanup();
+        assert_eq!(uri.as_deref(), Some("mongodb://test.invalid"));
+        assert_eq!(pending, vec!["nyxid_test_pending".to_string()]);
+        assert!(
+            had_skipped,
+            "skipped locked or in-flight databases must keep the run record for stale recovery"
+        );
+        assert!(
+            !cleanup.begin_lifecycle_drop("nyxid_test_pending"),
+            "once exit cleanup claims a database, a late worker job must not send a duplicate drop"
         );
     }
 
@@ -4316,6 +4550,81 @@ mod tests {
             "expected at least ~{min_remaining:?} left in the bin, got {remaining} ms"
         );
     }
+    #[tokio::test]
+    async fn bounded_drop_releases_write_tickets_when_abandoned_transaction_locks_database() {
+        let locked_db = connect_transaction_test_database("drop_ticket_locked").await;
+        let unrelated_db = connect_transaction_test_database("drop_ticket_other").await;
+        let locked_name = locked_db.name().to_string();
+
+        // Hold an open uncommitted transaction on `locked_db`, matching what
+        // happens when a test runtime shuts down mid-transaction.
+        let mut session = locked_db.client().start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        locked_db
+            .collection::<Document>("holder")
+            .insert_one(doc! { "_id": "open-txn" })
+            .session(&mut session)
+            .await
+            .unwrap();
+
+        let uri = selected_test_database_uri();
+        let mut options = mongodb::options::ClientOptions::parse(uri).await.unwrap();
+        local_test_connection(&mut options);
+        options.max_pool_size = Some(16);
+        let drop_client = mongodb::Client::with_options(options).unwrap();
+
+        // Issue more concurrent drops than MongoDB 8's dynamic execution write
+        // tickets (8-9 on a 4-vCPU runner). Without server-side maxTimeMS these
+        // drops stay parked on mongod and starve writes on unrelated databases.
+        let mut drops = Vec::new();
+        for _ in 0..12 {
+            let client = drop_client.clone();
+            let name = locked_name.clone();
+            drops.push(tokio::spawn(async move {
+                drop_test_database_bounded(
+                    &client,
+                    &name,
+                    Duration::from_millis(400),
+                    Duration::from_secs(3),
+                )
+                .await
+            }));
+        }
+
+        let started = std::time::Instant::now();
+        for handle in drops {
+            assert_eq!(
+                handle.await.unwrap(),
+                TestDbDropOutcome::LockTimedOut,
+                "blocked dropDatabase must terminate server-side via MaxTimeMSExpired"
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded drops should all finish promptly, took {:?}",
+            started.elapsed()
+        );
+
+        // While `locked_db`'s transaction is STILL open, a write on an
+        // unrelated database must not be stalled by exhausted write tickets.
+        let write_started = std::time::Instant::now();
+        unrelated_db
+            .collection::<Document>("probe")
+            .insert_one(doc! { "_id": "unrelated-write" })
+            .await
+            .expect("write on unrelated database must succeed immediately");
+        assert!(
+            write_started.elapsed() < Duration::from_secs(2),
+            "unrelated write must not stall behind timed-out drops, took {:?}",
+            write_started.elapsed()
+        );
+
+        session.abort_transaction().await.unwrap();
+        drop(session);
+        drop_test_database(&locked_db).await;
+        drop_test_database(&unrelated_db).await;
+    }
+
     #[tokio::test]
     async fn local_seed_defaults_direct_but_preserves_explicit_topologies() {
         for (uri, expected) in [

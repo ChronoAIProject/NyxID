@@ -161,49 +161,8 @@ async fn save_node(f: &Fixture, node: &Node) {
         .unwrap();
 }
 
-pub(crate) async fn peer(
-    f: &Fixture,
-    node: &Node,
-    response: Value,
-) -> (
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::Receiver<nyxid_machine::Request>,
-) {
-    use super::node_ws_manager::{NodeCapabilitiesMsg, NodeOutboundMessage};
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
-    let manager = f.state.node_ws_manager.clone();
-    crate::test_utils::register_test_node_connection(&f.state, &node.id, sender).await;
-    let caps: NodeCapabilitiesMsg =
-        serde_json::from_value(json!({"machine":node.machine})).unwrap();
-    manager.record_capabilities(&node.id, &caps);
-    let key =
-        node_service::get_node_signing_secret(&f.state.db, &f.state.encryption_keys, &node.id)
-            .await
-            .unwrap();
-    let id = node.id.clone();
-    let (seen, requests) = tokio::sync::mpsc::channel(32);
-    let task = tokio::spawn(async move {
-        let mut replay = nyxid_machine::signing::ReplayGuard::default();
-        while let Some(message) = receiver.recv().await {
-            let NodeOutboundMessage::Text(text) = message else {
-                continue;
-            };
-            let request: nyxid_machine::Request = serde_json::from_str(&text).unwrap();
-            replay
-                .verify(&request, &id, &key, chrono::Utc::now().timestamp())
-                .unwrap();
-            manager.deliver_machine_result(
-                &id,
-                nyxid_machine::Response {
-                    request_id: request.request_id.clone(),
-                    result: response.clone(),
-                },
-            );
-            let _ = seen.try_send(request);
-        }
-    });
-    (task, requests)
-}
+mod peer_fixture;
+pub(crate) use peer_fixture::{peer, peer_before_status, publish_profile, register_ready_peer};
 
 #[tokio::test]
 async fn machine_authority_owner_guest_org_membership_offline_and_capabilities() {
@@ -1564,6 +1523,78 @@ async fn unsupported_computer_tools_return_advertised_names_and_browser_guidance
             .unwrap()
             .contains("nyx__machine_browser action=snapshot")
     );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn secure_browser_screenshot_refusal_guides_retry_on_the_developer_tab() {
+    let f = orchestrator_fixture("secure_browser_screenshot_refusal").await;
+    let node = node(&f, &f.owner).await;
+    let (task, mut requests) = peer(&f, &node, json!({"ok":true})).await;
+    let name = "nyx__machine_browser";
+    let activity_id = super::assistant_nyxagent::activity_started_for_turn(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        f.chat.turn_id.as_deref().unwrap(),
+        name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let refused = super::machine_activity_service::ACTIVITY_ID
+        .scope(
+            Some(activity_id.clone()),
+            Box::pin(call(
+                &f.state,
+                &f.chat,
+                name,
+                json!({"machine":node.id,"action":"screenshot"}),
+            )),
+        )
+        .await
+        .unwrap_err();
+    let error = super::assistant_account_tools::error_result_for(
+        refused,
+        Some(&f.chat),
+        &f.state.config.frontend_url,
+    )
+    .value;
+    assert_eq!(error["error_code"], 12424);
+    assert_eq!(error["error"], "secure_browser_screenshot_refused");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("action=navigate") && message.contains("action=screenshot"));
+    assert!(requests.try_recv().is_err());
+    let turn = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap();
+    let receipt = turn
+        .activities
+        .iter()
+        .find(|a| a.id == activity_id)
+        .unwrap()
+        .machine
+        .as_ref()
+        .unwrap();
+    assert_eq!(receipt.status, "error");
+    assert_eq!(receipt.error_code, Some(12424));
+    assert!(receipt.screenshot_id.is_none());
+
+    let result = Box::pin(call(
+        &f.state,
+        &f.chat,
+        name,
+        json!({"machine":node.id,"browser":"dev","action":"screenshot","tab_id":"dev-tab"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result["ok"], true);
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.parameters["browser"], "dev");
+    assert_eq!(request.parameters["tab_id"], "dev-tab");
+    task.abort();
     f.state.db.drop().await.unwrap();
 }
 

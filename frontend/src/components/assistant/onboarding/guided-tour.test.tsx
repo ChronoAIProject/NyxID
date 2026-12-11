@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GuidedTour } from "./guided-tour";
@@ -72,4 +72,40 @@ it("arrow keys typed into a field do not move the tour", async () => {
   screen.getByRole("textbox", { name: "Field" }).focus();
   await user.keyboard("{ArrowRight}");
   expect(screen.getByRole("dialog", { name: "Ask NyxBot anything" })).toBeTruthy();
+});
+
+it("shows narrow-screen users where to find agents and workspace tools", async () => {
+  const targets = <><div data-tour="composer" /><button data-tour="workspace-menu">Open chats</button></>;
+  const view = render(targets);
+  view.rerender(<>{targets}<GuidedTour onClose={vi.fn()} /></>);
+  await userEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByRole("dialog", { name: "Your workspace" })).toHaveTextContent("Open this menu to find your agents, chats, approvals and automations.");
+  expect(screen.getByRole("button", { name: "Done" })).toBeVisible();
+});
+
+it("repositions the active sidebar step when resizing hides its target", async () => {
+  let narrow = false;
+  const box = (left: number, width: number) => DOMRect.fromRect({ x: left, y: 10, width, height: 40 });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.tour === "sidebar") return box(250, narrow ? 0 : 100);
+    if (this.dataset.tour === "workspace-menu") return box(310, narrow ? 40 : 0);
+    return box(20, 100);
+  });
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(300);
+  vi.spyOn(window, "innerWidth", "get").mockImplementation(() => narrow ? 390 : 1512);
+  const targets = <><div data-tour="composer" /><aside data-tour="sidebar" /><button data-tour="workspace-menu">Open chats</button></>;
+  const view = render(targets);
+  const close = vi.fn();
+  view.rerender(<>{targets}<GuidedTour onClose={close} /></>);
+  await userEvent.click(screen.getByRole("button", { name: "Next" }));
+  const dialog = screen.getByRole("dialog", { name: "Your workspace" });
+  await waitFor(() => expect(parseFloat(dialog.style.left)).toBeGreaterThan(300));
+  narrow = true;
+  fireEvent(window, new Event("resize"));
+  await waitFor(() => {
+    expect(parseFloat(dialog.style.left)).toBeGreaterThanOrEqual(0);
+    expect(parseFloat(dialog.style.left) + dialog.offsetWidth).toBeLessThanOrEqual(390);
+  });
+  await userEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(close).toHaveBeenCalledOnce();
 });

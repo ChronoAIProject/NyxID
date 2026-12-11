@@ -453,6 +453,35 @@ Audit/billing evidence and required Machine lifecycle/fencing records are retain
 
 ### Admin Action Audit Logging
 
+New authoritative audit rows go through the chained append path in
+[audit_chain_service.rs](../backend/src/services/audit_chain_service.rs).
+Commit metadata-only `security_effect_intents` with the source mutation for
+admin account, role, group, and invite changes, service-account management and
+credential grants, Agent Key credential bindings, organization membership
+and invitation changes, OAuth broker binding/consent revocations, machine
+capability/context-mode configuration, saved-login creation/replacement/deletion,
+external Machine grant creation (API-key and OAuth consent), edit, manual
+revocation and automatic invalidation, machine settings, pairing decisions,
+update-policy changes and update requests, Telegram/personal-manager
+platform-binding review/denial/confirmation/revocation/unlinking, node lifecycle changes (registration-token creation,
+auth-token rotation, owner/admin/NyxBot node deletion, admin disconnect clearing
+a live owner record, ownership transfer, pending-credential
+creation/cancellation, service-binding creation/priority update/deletion, and
+device onboarding creation/revocation), catalog service
+creation/update/deactivation (including platform-key, credential, inference,
+default-header, billing-price and skill-curation changes), and connection
+credential-binding, platform-connection activation/cosmetics and per-user
+default-header changes.
+The relay chains each stable audit UUID once and deletes the intent on receipt.
+Preserve the original bounded non-secret audit facts. See the
+[audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)
+and the [organization audit trail](ORG_MODEL.md#audit-trail).
+
+Revocations commit CAE notification intents with the source write. Validate
+and pin destination addresses. An ambiguous dispatch stays uncertain, and
+terminal CAE rows expire 30 days after completion. Integrity exposes bounded
+queue health.
+
 All admin user management actions are recorded in the audit log with:
 
 - **Actor:** The admin performing the action (`user_id`)

@@ -1780,6 +1780,159 @@ it("repairs missed text and block events from a checkpoint without duplicating d
   await sending;
 });
 
+describe("live reply cursor gaps", () => {
+  const delta = (cursor: number, text: string) => ({ event: "block.delta", block_id: "text", cursor, text });
+
+  function checkpoint(cursor: number, text: string, turnId = "turn") {
+    const page = history();
+    page.messages.pop();
+    page.conversation.active_turn = {
+      turn_id: turnId, started_at: start, activities: [], attachments: [],
+      reply: { message_id: "reply", block_id: "text", cursor, text },
+    };
+    return page;
+  }
+
+  async function openReply(readHistory: (endpoint: string) => Response | Promise<Response>) {
+    const posts = vi.fn();
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+      if (!endpoint.endsWith("/turns")) return readHistory(endpoint);
+      posts();
+      return new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        stream.enqueue(sseBytes(
+          runningStatus,
+          { event: "message.started", message_id: "reply", role: "assistant" },
+          { event: "block.started", message_id: "reply", block_id: "text", index: 0,
+            block: { type: "text", block_id: "text", text: "" } },
+          { ...runningStatus, engine_accepted: true },
+          delta(5, "I "), delta(6, "found"), delta(7, " "),
+        ));
+      } }));
+    };
+    const transport = new NyxAgentTransport();
+    const sending = transport.send(id, "Question", vi.fn());
+    const content = () => transport.session(id).messages.at(-1)?.content;
+    await vi.waitFor(() => expect(content()).toBe("I found "));
+    return { transport, content, posts, sending,
+      emit: (...events: Record<string, unknown>[]) => stream.enqueue(sseBytes(...events)),
+      finish: async (cursor: number) => {
+        stream.enqueue(sseBytes({ event: "turn.completed", cursor, turn_id: "turn", status: "completed", error: null }));
+        stream.close();
+        await sending;
+      },
+    };
+  }
+
+  it("repairs the missing word at the same cursor and appends each subsequent delta once", async () => {
+    const read = vi.fn(() => json(checkpoint(9, "I found two issues.")));
+    const reply = await openReply(read);
+    try {
+      reply.emit(delta(9, "issues."));
+      await vi.waitFor(() => expect(reply.content()).toBe("I found two issues."));
+      expect(read).toHaveBeenCalledExactlyOnceWith(`/assistant/nyxagent/conversations/${id}?limit=100`);
+      reply.emit(delta(8, "two "), delta(9, "issues."), delta(10, " First"), delta(11, " issue:"));
+      await vi.waitFor(() => expect(reply.content()).toBe("I found two issues. First issue:"));
+    } finally {
+      await reply.finish(12);
+    }
+  });
+
+  it("holds the intact prefix through stale checkpoints and further gaps until a poll covers the text", async () => {
+    let page = checkpoint(7, "I found ");
+    const read = vi.fn(() => json(page));
+    const reply = await openReply(read);
+    reply.emit(delta(9, "issues."));
+    await vi.waitFor(() => expect(reply.transport.getHistory(id)?.conversation.active_turn?.reply?.cursor).toBe(7));
+    expect(reply.content()).toBe("I found ");
+    reply.emit(delta(11, " on Friday."), { event: "turn.continuing", turn_id: "turn", continuation: 1, cursor: 12 });
+    await vi.waitFor(() => expect(reply.transport.continuations(id)).toBe(1));
+    expect(read).toHaveBeenCalledOnce();
+    page = checkpoint(9, "I found two issues.");
+    await reply.transport.history(id);
+    expect(reply.content()).toBe("I found ");
+    page = checkpoint(11, "Unrelated reply", "another-turn");
+    await reply.transport.history(id);
+    expect(reply.content()).toBe("I found ");
+    page = checkpoint(11, "I found two issues. Both appeared on Friday.");
+    await reply.transport.history(id);
+    expect(reply.content()).toBe("I found two issues. Both appeared on Friday.");
+    await reply.finish(13);
+  });
+
+  it("applies a delayed gap refresh to its conversation after the user opens another", async () => {
+    const otherPage = history();
+    otherPage.conversation = conversation(other);
+    let resolveGap!: (response: Response) => void;
+    const readOriginal = vi.fn((): Response | Promise<Response> => json(history()))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveGap = resolve; }));
+    const reply = await openReply((endpoint) => endpoint.includes(other) ? json(otherPage) : readOriginal());
+    reply.emit(delta(9, "issues."));
+    await vi.waitFor(() => expect(resolveGap).toBeDefined());
+    await reply.transport.history(other);
+    const otherMessages = reply.transport.session(other).messages;
+    expect(reply.content()).toBe("I found ");
+    resolveGap(json(checkpoint(9, "I found two issues.")));
+    await vi.waitFor(() => expect(reply.content()).toBe("I found two issues."));
+    expect(reply.transport.session(other).messages).toEqual(otherMessages);
+    await reply.finish(10);
+  });
+
+  it("counts notices in stream order and resumes from a full block when history lags", async () => {
+    const read = vi.fn(() => json(checkpoint(7, "I found ")));
+    const reply = await openReply(read);
+    reply.emit({ event: "turn.notice", code: "image_input_unavailable", message: "Image unavailable", cursor: 8 },
+      delta(9, "two "));
+    await vi.waitFor(() => expect(reply.content()).toBe("I found two "));
+    expect(read).toHaveBeenCalledOnce();
+    reply.emit(delta(11, " today."));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(reply.content()).toBe("I found two ");
+    reply.emit({ event: "block.completed", block_id: "text", cursor: 12,
+      block: { type: "text", block_id: "text", text: "I found two issues today." } }, delta(13, " Both fixed."));
+    await vi.waitFor(() => expect(reply.content()).toBe("I found two issues today. Both fixed."));
+    await reply.finish(14);
+  });
+
+  it("settles from a saved final reply returned by the gap refresh with a single turn POST", async () => {
+    const page = history();
+    page.messages[1]!.text = "I found two issues.";
+    const reply = await openReply(() => json(page));
+    reply.emit(delta(9, "issues."));
+    await reply.sending;
+    expect(reply.transport.session(id).messages.at(-1)).toMatchObject({ content: "I found two issues.", status: "complete" });
+    expect(reply.transport.getInterruption(id)).toBeUndefined();
+    expect(reply.transport.isRunning(id)).toBe(false);
+    expect(reply.posts).toHaveBeenCalledOnce();
+  });
+
+  it("matches the streamed block before recovering when the initial turn status was lost", async () => {
+    const unrelated = checkpoint(9, "Another turn's text", "another-turn");
+    unrelated.conversation.active_turn!.reply!.block_id = "other-block";
+    let page = unrelated;
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+      ? new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        stream.enqueue(sseBytes(delta(9, "issues.")));
+      } })) : json(page);
+    const transport = new NyxAgentTransport();
+    const sending = transport.send(id, "Question", vi.fn());
+    try {
+      await vi.waitFor(() => expect(transport.getHistory(id)).toBeDefined());
+      expect(transport.session(id).messages.at(-1)?.content).toBe("");
+      page = checkpoint(9, "I found two issues.");
+      await transport.history(id);
+      expect(transport.session(id).messages.at(-1)?.content).toBe("I found two issues.");
+    } finally {
+      stream.enqueue(sseBytes({ event: "turn.completed", cursor: 10, turn_id: "turn", status: "completed", error: null }));
+      stream.close();
+      await sending;
+    }
+  });
+});
+
 it("shows a durable completed reply and releases a stalled stream without resending", async () => {
   const page = history();
   page.messages = page.messages.slice(0, 1);
@@ -1941,7 +2094,7 @@ it.each(["", "Partial reply"])("keeps stopped replies visible live and after tra
 
 function sseBytes(...events: Record<string, unknown>[]): Uint8Array {
   return new TextEncoder().encode(
-    events.map((event, i) => `data: ${JSON.stringify({ ...event, cursor: i + 1 })}\n\n`).join(""),
+    events.map((event, i) => `data: ${JSON.stringify({ cursor: i + 1, ...event })}\n\n`).join(""),
   );
 }
 

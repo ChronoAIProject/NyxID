@@ -420,7 +420,7 @@ pub enum AppError {
     #[error("External provider not configured: {0}")]
     ExternalProviderNotConfigured(String),
 
-    // 12400–12422: machine access, controller privacy and saved-login filling.
+    // 12400–12424: machine access, controller privacy and saved-login filling.
     #[error("Machine capability is disabled; the owner must enable it on the node")]
     MachineCapabilityDisabled,
 
@@ -494,6 +494,12 @@ pub enum AppError {
         "This machine has too many active operations; retry when an operation finishes. Running work continues."
     )]
     MachineAuthorityBusy,
+
+    #[error("File not found. Check the filename or relative path in this workspace.")]
+    MachineFileNotFound,
+
+    #[error("{}", nyxid_machine::SECURE_BROWSER_SCREENSHOT_GUIDANCE)]
+    SecureBrowserScreenshotRefused,
 
     #[error("Node not found: {0}")]
     NodeNotFound(String),
@@ -919,6 +925,17 @@ pub enum AppError {
     #[error("Billing is not configured: {0}")]
     BillingNotConfigured(String),
 
+    #[error(
+        "This saved login request ID already belongs to different details. Refresh the saved login list."
+    )]
+    SavedLoginCreateConflict,
+    #[error(
+        "This saved login request has expired or its login was removed. Refresh the saved login list."
+    )]
+    SavedLoginCreateUnavailable,
+    #[error("Saved login creation could not be confirmed. Retry with the same request ID.")]
+    SavedLoginCreateRetry,
+
     #[error("Credit transfer unavailable: {0}")]
     CreditTransferUnsupported(String),
 
@@ -1009,6 +1026,9 @@ impl AppError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::CreditTransferUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::SavedLoginCreateConflict => StatusCode::CONFLICT,
+            Self::SavedLoginCreateUnavailable => StatusCode::GONE,
+            Self::SavedLoginCreateRetry => StatusCode::SERVICE_UNAVAILABLE,
             Self::ToolOperationNotPublished => StatusCode::NOT_FOUND,
             Self::AssistantTurnRequired => StatusCode::CONFLICT,
             Self::AssistantModelUnavailable => StatusCode::BAD_REQUEST,
@@ -1078,6 +1098,8 @@ impl AppError {
             Self::MachinePermissionRevoked => StatusCode::FORBIDDEN,
             Self::MachineAuthorityStale => StatusCode::CONFLICT,
             Self::MachineAuthorityBusy => StatusCode::TOO_MANY_REQUESTS,
+            Self::MachineFileNotFound => StatusCode::NOT_FOUND,
+            Self::SecureBrowserScreenshotRefused => StatusCode::FORBIDDEN,
             Self::NodeNotFound(_) => StatusCode::NOT_FOUND,
             Self::NodeOffline(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NodeProxyTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -1272,6 +1294,9 @@ impl AppError {
             Self::CrashReportingUnavailable => 13400,
             Self::CrashReportConsentRequired => 13401,
             Self::CreditTransferUnsupported(_) => 13600,
+            Self::SavedLoginCreateConflict => 13700,
+            Self::SavedLoginCreateUnavailable => 13701,
+            Self::SavedLoginCreateRetry => 13702,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
             Self::ErasurePreparing => 12801,
@@ -1349,6 +1374,8 @@ impl AppError {
             Self::MachinePermissionRevoked => 12420,
             Self::MachineAuthorityStale => 12421,
             Self::MachineAuthorityBusy => 12422,
+            Self::MachineFileNotFound => 12423,
+            Self::SecureBrowserScreenshotRefused => 12424,
             Self::NodeNotFound(_) => 8000,
             Self::NodeOffline(_) => 8001,
             Self::NodeProxyTimeout => 8002,
@@ -1584,6 +1611,9 @@ impl AppError {
             Self::CrashReportingUnavailable => "crash_reporting_unavailable",
             Self::CrashReportConsentRequired => "crash_report_consent_required",
             Self::CreditTransferUnsupported(_) => "credit_transfer_unsupported",
+            Self::SavedLoginCreateConflict => "saved_login_create_conflict",
+            Self::SavedLoginCreateUnavailable => "saved_login_create_unavailable",
+            Self::SavedLoginCreateRetry => "saved_login_create_retry",
             Self::ToolOperationNotPublished => "tool_operation_not_published",
             Self::AssistantTurnRequired => "assistant_turn_required",
             Self::AssistantModelUnavailable => "model_unavailable",
@@ -1661,6 +1691,8 @@ impl AppError {
             Self::MachinePermissionRevoked => "machine_permission_revoked",
             Self::MachineAuthorityStale => "machine_authority_stale",
             Self::MachineAuthorityBusy => "machine_authority_busy",
+            Self::MachineFileNotFound => "machine_file_not_found",
+            Self::SecureBrowserScreenshotRefused => "secure_browser_screenshot_refused",
             Self::NodeNotFound(_) => "node_not_found",
             Self::NodeOffline(_) => "node_offline",
             Self::NodeProxyTimeout => "node_proxy_timeout",

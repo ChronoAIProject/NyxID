@@ -1048,6 +1048,16 @@
       }
     }
   ],
+  "assistant_model_policies": [
+    {
+      "_id": "fixture-value",
+      "allowed_models": ["nyxagent/chat"],
+      "routes": {"chat": "nyxagent/chat"},
+      "revision": "fixture-value",
+      "updated_by": "fixture-value",
+      "updated_at": {"$date": {"$numberLong": "1700000000000"}}
+    }
+  ],
   "assistant_notifications": [
     {
       "_id": "fixture-value",

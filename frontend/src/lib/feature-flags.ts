@@ -43,6 +43,7 @@ export const FEATURE_FLAG = {
   VOICE_OPENAI_PLATFORM: "assistant:voice-openai-platform",
   ASSISTANT_OWNER_INVOCATIONS: "assistant:owner-invocations",
   NYXAGENT_ENGINE: "assistant:nyxagent-engine",
+  ASSISTANT_MODEL_POLICY: "assistant:model-policy",
   ASSISTANT_MODEL_CONTROLS: "assistant:model-controls",
   ASSISTANT_WORKSPACE_PREVIEW: "assistant:workspace-preview",
   ASSISTANT_CMA_SANDBOXES: "assistant:cma-sandboxes",
@@ -54,6 +55,7 @@ export const FEATURE_FLAG = {
   // Default off: personalised blob avatars, moods and the avatar editor.
   ASSISTANT_AVATARS: "assistant:avatars",
   MACHINE_CAPABILITIES: "assistant:machine-capabilities",
+  SAVED_LOGIN_CREATIONS: "assistant:saved-login-creations",
   ORG_INSTRUCTION: "assistant:org-instruction-v1",
   EXECUTION_PERMISSIONS: "permissions:execution-v1",
   HOSTED_CONNECT_INTENT: "assistant:hosted-connect-intent-v1",

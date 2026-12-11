@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::OnceLock};
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use base64::{Engine, engine::general_purpose};
 use zeroize::Zeroizing;
 
@@ -309,7 +310,7 @@ pub trait TextRedactor {
 
 /// Borrowed composite view over two redactors (for example, the process-wide
 /// session redactor and a job-scoped env redactor). Patterns from both sets
-/// are matched in a single pass so overlapping secrets collapse cleanly and
+/// contribute to the same hidden intervals, and
 /// lookahead covers the longest pattern in either set.
 pub struct CombinedRedactor<'a> {
     first: &'a Redactor,
@@ -324,17 +325,12 @@ impl CombinedRedactor<'_> {
     }
 
     pub fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8> {
-        redact_window_sets(
-            &[&self.first.patterns, &self.second.patterns],
-            value,
-            start,
-            end,
-        )
+        redact_window_sets(&[self.first, self.second], value, start, end)
     }
 
     pub fn stream(&self, pending: &mut Zeroizing<Vec<u8>>, eof: bool) -> Vec<u8> {
         stream_sets(
-            &[&self.first.patterns, &self.second.patterns],
+            &[self.first, self.second],
             self.max_pattern_bytes(),
             pending,
             eof,
@@ -366,10 +362,167 @@ impl TextRedactor for CombinedRedactor<'_> {
     }
 }
 
+const CREDENTIAL_PATTERN_BYTES: usize = 1024 * 1024;
+const OWNER_PATTERN_BYTES: usize = 4 * 1024 * 1024;
+const INDEX_PREFIX_BYTES: usize = 64;
+
 #[derive(Default)]
 pub struct Redactor {
-    patterns: Vec<Zeroizing<String>>,
+    general: Registry,
+    credentials: Registry,
+}
+
+#[derive(Default)]
+struct Registry {
+    patterns: Vec<Pattern>,
+    matcher: OnceLock<AhoCorasick>,
     bytes: usize,
+    longest: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct Pattern {
+    text: Zeroizing<String>,
+    form: Form,
+}
+
+#[derive(PartialEq, Eq)]
+enum Form {
+    Literal,
+    Base64,
+    Hex,
+    Percent,
+}
+
+impl Pattern {
+    fn new(text: String, form: Form) -> Self {
+        Self {
+            text: Zeroizing::new(text),
+            form,
+        }
+    }
+
+    fn padding(&self) -> usize {
+        if self.form == Form::Base64 {
+            (4 - self.text.len() % 4) % 4
+        } else {
+            0
+        }
+    }
+
+    // A bounded prefix keeps index construction independent of the length of
+    // a paste. Each automaton hit is verified against the full stored pattern.
+    fn prefix(&self) -> &[u8] {
+        let bytes = self.text.as_bytes();
+        &bytes[..bytes.len().min(INDEX_PREFIX_BYTES)]
+    }
+
+    fn match_len(&self, candidate: &[u8]) -> Option<usize> {
+        let pattern = self.text.as_bytes();
+        let text = candidate.get(..pattern.len())?;
+        let matches = match self.form {
+            Form::Literal | Form::Base64 => text == pattern,
+            Form::Hex => text.eq_ignore_ascii_case(pattern),
+            Form::Percent => {
+                let mut escape_digits = 0;
+                pattern.iter().zip(text).all(|(&original, &byte)| {
+                    if escape_digits > 0 {
+                        escape_digits -= 1;
+                        original.eq_ignore_ascii_case(&byte)
+                    } else {
+                        if original == b'%' {
+                            escape_digits = 2;
+                        }
+                        original == byte
+                    }
+                })
+            }
+        };
+        if !matches {
+            return None;
+        }
+        let pad = self.padding();
+        let trailing = &candidate[pattern.len()..];
+        Some(
+            pattern.len()
+                + if trailing.starts_with(&b"=="[..pad]) {
+                    pad
+                } else {
+                    0
+                },
+        )
+    }
+}
+
+impl Registry {
+    fn register(&mut self, value: &str, limit: usize) -> Result<(), &'static str> {
+        use std::fmt::Write;
+        let mut percent = Zeroizing::new(String::with_capacity(3 * value.len()));
+        for byte in value.bytes() {
+            write!(percent, "%{byte:02X}").expect("write to string");
+        }
+        let mut candidates = vec![
+            Pattern::new(value.to_owned(), Form::Literal),
+            Pattern::new(general_purpose::STANDARD_NO_PAD.encode(value), Form::Base64),
+            Pattern::new(general_purpose::URL_SAFE_NO_PAD.encode(value), Form::Base64),
+            Pattern::new(hex::encode(value), Form::Hex),
+            Pattern {
+                text: percent,
+                form: Form::Percent,
+            },
+        ];
+        let url = urlencoding::encode(value);
+        if url != value {
+            candidates.push(Pattern::new(url.into_owned(), Form::Percent));
+        }
+        let mut additions = Vec::new();
+        for pattern in candidates {
+            if !self.patterns.contains(&pattern) && !additions.contains(&pattern) {
+                additions.push(pattern);
+            }
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+        let bytes: usize = additions.iter().map(|p| p.text.len()).sum();
+        if self.bytes + bytes > limit {
+            return Err("scrub registry full");
+        }
+        self.bytes += bytes;
+        for pattern in additions {
+            self.longest = self.longest.max(pattern.text.len() + pattern.padding());
+            self.patterns.push(pattern);
+        }
+        self.matcher.take();
+        Ok(())
+    }
+
+    fn record_matches(&self, value: &[u8], block: usize, lengths: &mut Vec<u16>) {
+        if self.patterns.is_empty() {
+            return;
+        }
+        let matcher = self.matcher.get_or_init(|| {
+            AhoCorasick::builder()
+                .kind(Some(AhoCorasickKind::ContiguousNFA))
+                .ascii_case_insensitive(true)
+                .build(self.patterns.iter().map(Pattern::prefix))
+                .expect("bounded scrub prefixes fit in the automaton")
+        });
+        let search = &value[..value.len().min(block + INDEX_PREFIX_BYTES - 1)];
+        for hit in matcher.find_overlapping_iter(search) {
+            if hit.start() >= block {
+                continue;
+            }
+            let pattern = &self.patterns[hit.pattern().as_usize()];
+            if let Some(len) = pattern.match_len(&value[hit.start()..]) {
+                if lengths.is_empty() {
+                    lengths.resize(block, 0);
+                }
+                // Percent-encoding is the longest form at 3 * MAX_SECRET_BYTES.
+                lengths[hit.start()] = lengths[hit.start()].max(u16::try_from(len).unwrap());
+            }
+        }
+    }
 }
 
 impl Redactor {
@@ -385,7 +538,7 @@ impl Redactor {
         if secret.len() < MIN_SECRET_BYTES {
             return Ok(());
         }
-        self.register_unchecked_min(secret)
+        self.general.register(secret, OWNER_PATTERN_BYTES)
     }
 
     /// Register an explicitly node-injected credential (such as a saved login
@@ -396,68 +549,19 @@ impl Redactor {
         if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             return Err("invalid secret length");
         }
-        self.register_unchecked_min(secret)
-    }
-
-    fn register_unchecked_min(&mut self, secret: &str) -> Result<(), &'static str> {
-        let mut additions: Vec<Zeroizing<String>> = [
-            secret.to_owned(),
-            general_purpose::STANDARD.encode(secret),
-            general_purpose::STANDARD_NO_PAD.encode(secret),
-            general_purpose::URL_SAFE.encode(secret),
-            general_purpose::URL_SAFE_NO_PAD.encode(secret),
-            hex::encode(secret),
-            hex::encode_upper(secret),
-            urlencoding::encode(secret).into_owned(),
-        ]
-        .into_iter()
-        .map(Zeroizing::new)
-        .collect();
-        let encoded = Zeroizing::new(
-            secret
-                .bytes()
-                .map(|byte| format!("%{byte:02X}"))
-                .collect::<String>(),
-        );
-        additions.push(Zeroizing::new(encoded.to_lowercase()));
-        additions.push(encoded);
-        let url = urlencoding::encode(secret);
-        let mut lower = Zeroizing::new(String::new());
-        let mut bytes = url.as_bytes().iter().copied();
-        while let Some(byte) = bytes.next() {
-            lower.push(byte as char);
-            if byte == b'%' {
-                for byte in bytes.by_ref().take(2) {
-                    lower.push((byte as char).to_ascii_lowercase());
-                }
-            }
-        }
-        additions.push(lower);
-        additions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        additions.dedup();
-        additions.retain(|value| !self.patterns.iter().any(|existing| **existing == **value));
-        let size: usize = additions.iter().map(|v| v.len()).sum();
-        if self.bytes.saturating_add(size) > 1024 * 1024 {
-            return Err("scrub registry full");
-        }
-        self.bytes += size;
-        self.patterns.extend(additions);
-        self.patterns
-            .sort_by_key(|value| std::cmp::Reverse(value.len()));
-        Ok(())
+        self.credentials.register(secret, CREDENTIAL_PATTERN_BYTES)
     }
 
     pub fn byte_len(&self) -> usize {
-        self.bytes
+        self.general.bytes + self.credentials.bytes
     }
 
     pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
+        self.byte_len() == 0
     }
 
     pub fn clear(&mut self) {
-        self.patterns.clear();
-        self.bytes = 0;
+        *self = Self::default();
     }
 
     pub fn combined<'a>(&'a self, other: &'a Redactor) -> CombinedRedactor<'a> {
@@ -468,18 +572,18 @@ impl Redactor {
     }
 
     pub fn max_pattern_bytes(&self) -> usize {
-        self.patterns.first().map_or(0, |value| value.len())
+        self.general.longest.max(self.credentials.longest)
     }
 
     /// Redact the requested byte window using context on both sides. Callers
     /// include max_pattern_bytes() of padding so paginated reads cannot recover
     /// a secret one byte at a time. Overlapping secrets form one hidden interval.
     pub fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8> {
-        redact_window_sets(&[&self.patterns], value, start, end)
+        redact_window_sets(&[self], value, start, end)
     }
 
     pub fn stream(&self, pending: &mut Zeroizing<Vec<u8>>, eof: bool) -> Vec<u8> {
-        stream_sets(&[&self.patterns], self.max_pattern_bytes(), pending, eof)
+        stream_sets(&[self], self.max_pattern_bytes(), pending, eof)
     }
 
     pub fn redact(&self, value: &str) -> String {
@@ -487,69 +591,73 @@ impl Redactor {
     }
 }
 
-fn redact_window_sets(
-    sets: &[&[Zeroizing<String>]],
+// Keep the longest match at each start in a bounded block. A match can end
+// beyond the block or window. Stream cuts advance through overlapping matches.
+fn redact_sets(
+    sets: &[&Redactor],
     value: &[u8],
     start: usize,
-    end: usize,
-) -> Vec<u8> {
-    let start = start.min(value.len());
-    let end = end.min(value.len()).max(start);
-    if sets.iter().all(|patterns| patterns.is_empty()) {
-        return value[start..end].to_vec();
-    }
+    mut end: usize,
+    extend_cut: bool,
+) -> (Vec<u8>, usize) {
     let mut output = Vec::new();
-    let mut covered_until = 0;
-    let mut emitted = false;
-    for index in 0..end {
-        if index >= covered_until {
-            emitted = false;
+    let mut cursor = start;
+    let mut offset = 0;
+    let mut lengths = Vec::new();
+    while offset < end {
+        let block = (end - offset).min(32 * 1024);
+        lengths.clear();
+        for set in sets {
+            set.general
+                .record_matches(&value[offset..], block, &mut lengths);
+            set.credentials
+                .record_matches(&value[offset..], block, &mut lengths);
         }
-        for patterns in sets {
-            for pattern in *patterns {
-                if value[index..].starts_with(pattern.as_bytes()) {
-                    covered_until = covered_until.max(index + pattern.len());
-                }
+        for (i, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                continue;
             }
-        }
-        if index >= start {
-            if index < covered_until {
-                if !emitted {
-                    output.extend_from_slice(b"[redacted]");
-                    emitted = true;
-                }
-            } else {
-                output.push(value[index]);
+            let index = offset + i;
+            let until = index + usize::from(len);
+            if extend_cut {
+                end = end.max(until);
             }
+            if until <= cursor {
+                continue;
+            }
+            if index >= cursor || output.is_empty() {
+                output.extend_from_slice(&value[cursor..index.max(cursor)]);
+                output.extend_from_slice(b"[redacted]");
+            }
+            cursor = until.min(end);
         }
+        offset += block;
     }
-    output
+    output.extend_from_slice(&value[cursor..end]);
+    (output, end)
+}
+
+fn redact_window_sets(sets: &[&Redactor], value: &[u8], start: usize, end: usize) -> Vec<u8> {
+    let end = end.min(value.len());
+    if start >= end {
+        return Vec::new();
+    }
+    redact_sets(sets, value, start, end, false).0
 }
 
 fn stream_sets(
-    sets: &[&[Zeroizing<String>]],
+    sets: &[&Redactor],
     max_pattern_bytes: usize,
     pending: &mut Zeroizing<Vec<u8>>,
     eof: bool,
 ) -> Vec<u8> {
-    let mut cut = if eof {
+    let cut = if eof {
         pending.len()
     } else {
         pending.len().saturating_sub(max_pattern_bytes)
     };
-    let mut index = 0;
-    while index < cut {
-        for patterns in sets {
-            for pattern in *patterns {
-                if pending[index..].starts_with(pattern.as_bytes()) {
-                    cut = cut.max(index + pattern.len());
-                }
-            }
-        }
-        index += 1;
-    }
-    let output = redact_window_sets(sets, pending, 0, cut);
-    pending.drain(..cut);
+    let (output, consumed) = redact_sets(sets, pending, 0, cut, true);
+    pending.drain(..consumed);
     output
 }
 
@@ -869,3 +977,6 @@ mod tests {
         assert_eq!(session.redact("shared_omega"), "shared_omega");
     }
 }
+
+#[cfg(test)]
+mod registry_tests;

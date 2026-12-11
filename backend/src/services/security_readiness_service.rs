@@ -158,6 +158,7 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,
     super::execution_permission_dispatch::proposals::continuation::READINESS,
@@ -170,6 +171,7 @@ pub const CAPABILITIES: &[&str] = &[
     CHAT_HANDOFF,
     super::mcp_session_storage::READINESS,
     super::billing::transfers::READINESS,
+    super::assistant_model_policy::FLAG,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     super::platform_model_service::REGISTRY_READINESS,
@@ -1023,6 +1025,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
     ];
     let required = if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
+    } else if key == super::saved_login_service::receipt_create::FLAG {
+        &[super::saved_login_service::receipt_create::READINESS][..]
     } else if key == models::FLAG {
         if model_capabilities
             .iter()
@@ -1230,7 +1234,7 @@ async fn ready_test_replica_inner(
         capabilities.push(AUTOMATION_COMPLETION);
     }
     ensure_indexes(&db).await.expect("test readiness indexes");
-    let mut row = SecurityReplica {
+    let row = SecurityReplica {
         id: local.identity.generation_id.clone(),
         instance_name: local.identity.instance_name.clone(),
         generation_id: local.identity.generation_id.clone(),
@@ -1309,14 +1313,26 @@ async fn ready_test_replica_inner(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
             }
-            row.observed_at = Utc::now();
-            replicas
-                .replace_one(doc! {"_id": &row.id}, &row)
-                .upsert(true)
-                .await
-                .expect("test replica heartbeat");
+            renew_test_replica(&replicas, &row).await;
         }
     })
+}
+
+#[cfg(test)]
+async fn renew_test_replica(
+    replicas: &mongodb::Collection<SecurityReplica>,
+    row: &SecurityReplica,
+) {
+    let mut defaults = bson::to_document(row).expect("serialize test replica");
+    defaults.remove("observed_at");
+    replicas
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$currentDate": {"observed_at": true}, "$setOnInsert": defaults},
+        )
+        .upsert(true)
+        .await
+        .expect("test replica heartbeat");
 }
 
 #[cfg(test)]

@@ -27,6 +27,9 @@ export const LoginPage = lazy(() =>
 export const RegisterPage = lazy(() =>
   import("@/pages/register").then((m) => ({ default: m.RegisterPage })),
 );
+export const VerifyEmailPage = lazy(() =>
+  import("@/pages/verify-email").then((m) => ({ default: m.VerifyEmailPage })),
+);
 export const CliAuthPage = lazy(() =>
   import("@/pages/cli-auth").then((m) => ({ default: m.CliAuthPage })),
 );

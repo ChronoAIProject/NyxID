@@ -1,5 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
+import { Trans } from "react-i18next";
+import { appI18n } from "@/i18n/instance";
 import { agentOwnerSections } from "@/lib/assistant/nyxbot-labels";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, MessageSquare, Plus, Sparkle } from "lucide-react";
@@ -709,10 +711,10 @@ export function NyxBotHome({
             <span>{date}</span>
           </div>
           <h1 className="max-w-[20ch] type-assistant-greeting text-foreground">
-            {translateUi(greetingFor(now))}
-            {firstName ? `, ${firstName}` : ""}
-            {". "}
-            {translateUi("Here is what got")} <em>{translateUi("done")}</em>.
+            {firstName
+              ? translateUi("{{greeting}}, {{name}}. ", { greeting: translateUi(greetingFor(now)), name: firstName })
+              : translateUi("{{greeting}}. ", { greeting: translateUi(greetingFor(now)) })}
+            <Trans i18n={appI18n} ns="app" i18nKey="Here is what got <em>done</em>." components={{ em: <em /> }} />
           </h1>
           <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
             {translateUi("NyxBot is your personal agent. Ask it anything below, or check in on your team.")}

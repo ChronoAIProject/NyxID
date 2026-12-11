@@ -23,7 +23,7 @@ const program = String.raw`
   let gesture;
   const distance = touches => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
   const center = touches => ({clientX: (touches[0].clientX + touches[1].clientX) / 2, clientY: (touches[0].clientY + touches[1].clientY) / 2});
-  const input = (tool, args) => { if (controls) bridge({type:'input', input:{tool, arguments:args}}); };
+  const input = (tool, args) => { if (controls) bridge({type:'input', generation, input:{tool, arguments:args}}); };
   document.addEventListener('touchstart', event => {
     event.preventDefault(); bridge({type:'interaction'});
     if (event.touches.length === 1) {
@@ -77,7 +77,12 @@ const program = String.raw`
       if (pendingUrl) { URL.revokeObjectURL(pendingUrl); pendingUrl = undefined; }
       canvas.width = 0; canvas.height = 0;
     },
-    control(value) { const next = value === true; if (next !== controls) gesture = undefined; controls = next; },
+    control(value, expected = generation) {
+      if (expected !== generation) return;
+      const next = value === true;
+      if (next !== controls) gesture = undefined;
+      controls = next;
+    },
     zoom(value) { if (value >= 1 && value <= 5) { scale = value; layout(); } },
     frame(frame) {
       if (frame.generation !== generation || pending) return;

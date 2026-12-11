@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render as renderView, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { AddRouteDialog, ChannelBotDetailPage } from "./channel-bot-detail";
@@ -17,18 +18,20 @@ const { refetch, apiKeys, queryState, create, verify, botFixture, health } = vi.
   health: vi.fn(),
   refetch: vi.fn(),
   apiKeys: vi.fn(),
-  queryState: { error: null as Error | null, routes: [] as Record<string, unknown>[] },
+  queryState: { error: null as Error | null, routes: [] as Record<string, unknown>[], keys: [] as Record<string, unknown>[] },
   create: vi.fn(),
   verify: vi.fn(),
-  botFixture: { platform: "lark", owner: "org-1", status: "active", role: "member" },
+  botFixture: { platform: "lark", owner: "org-1", status: "active", role: "member", canManage: undefined as boolean | undefined },
 }));
 vi.mock("@/hooks/use-api-keys", () => ({
   useApiKeys: (scope: unknown) => {
     apiKeys(scope);
-    return { data: [], isLoading: false, error: queryState.error, refetch };
+    return { data: queryState.keys, isLoading: false, error: queryState.error, refetch };
   },
 }));
 vi.mock("@/hooks/use-channel-conversations", () => ({
+  useChannelConversation: (id: string) => ({ data: queryState.routes.find((route) => route.id === id) }),
+  useUpdateChannelConversation: () => ({ mutate: vi.fn() }),
   useChannelConversations: () => ({ data: queryState.routes }),
   useDeleteChannelConversation: () => ({ mutateAsync: vi.fn() }),
   useCreateChannelConversation: () => ({ mutate: create, isPending: false }),
@@ -41,7 +44,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   queryState.error = null;
   queryState.routes = [];
-  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active", role: "member" });
+  queryState.keys = [];
+  Object.assign(botFixture, { platform: "lark", owner: "org-1", status: "active", role: "member", canManage: undefined });
   verify.mockReset().mockReturnValue({ mutateAsync: vi.fn() });
   health.mockReturnValue({ data: {
     platform: botFixture.platform, recommended_action: "verify",
@@ -68,6 +72,32 @@ it("loads the bot owner's keys and disables submission with no eligible keys", (
   expect(screen.getByRole("button", { name: "Add Route" })).toBeDisabled();
   expect(screen.getByText(/No agent keys exist/)).toBeInTheDocument();
   expect(create).not.toHaveBeenCalled();
+});
+
+it("matches same-name Add Route options to the key selected in guest access", async () => {
+  const user = userEvent.setup();
+  Object.assign(botFixture, { platform: "telegram", role: "admin" });
+  const firstId = "2a4efb19-b237-4269-8d85-143678c3e319";
+  const selectedId = "2a4efb19-b522-4f04-9be3-d40bab7891d4";
+  queryState.keys = [firstId, selectedId].map((id) => ({
+    id, key_prefix: "nyxid_ag", name: "Shared agent", platform: "generic",
+    is_active: true, callback_url: "https://agent.example/callback",
+  }));
+  queryState.routes = [{
+    id: "route", platform_conversation_id: "123", platform_conversation_type: "private",
+    is_active: true, agent_api_key_id: selectedId,
+  }];
+  render(<ChannelBotDetailPage />);
+  expect(screen.getByRole("cell", { name: `Shared agent · ${selectedId}` })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Add Route" }));
+  await user.click(screen.getByRole("combobox", { name: "Agent (API Key)" }));
+  expect(screen.getByRole("option", { name: `Shared agent · ${firstId} (generic)` })).toBeEnabled();
+  await user.click(screen.getByRole("option", { name: `Shared agent · ${selectedId} (generic)` }));
+  expect(screen.getByRole("combobox", { name: "Agent (API Key)" })).toHaveTextContent(selectedId);
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Actions" }));
+  await user.click(screen.getByRole("menuitem", { name: "Route guest access" }));
+  expect(screen.getByRole("combobox", { name: "Agent key" })).toHaveTextContent(selectedId);
 });
 
 it("has a working retry control when key loading fails", () => {
@@ -146,7 +176,7 @@ vi.mock("@/hooks/use-channel-bots", () => ({
   useChannelBot: () => ({ data: {
     id: "org-bot", user_id: botFixture.owner, platform: botFixture.platform, label: "Team helper",
     created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
-    status: botFixture.status, platform_bot_username: "team_helper", conversations_count: 7,
+    can_manage: botFixture.canManage, status: botFixture.status, platform_bot_username: "team_helper", conversations_count: 7,
     setup_instructions: ["Existing admin setup details"],
   }, isLoading: false }),
   useChannelBotHealth: (id: string) => health(id),
@@ -163,7 +193,7 @@ vi.mock("@/hooks/use-channel-activities", () => ({
 it("uses membership for read-only settings with main's detail response and no can_write field", () => {
   render(<ChannelBotDetailPage />);
   expect(screen.getByText("An organization admin can change these settings.")).toBeVisible();
-  expect(screen.getByRole("region", { name: "Channel health" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Channel health" })).not.toBeInTheDocument();
   expect(apiKeys).toHaveBeenCalledWith({ orgId: "org-1", enabled: false });
   expect(screen.queryByRole("button", { name: /Delete Bot|Add Route|Verify/i })).not.toBeInTheDocument();
 });
@@ -222,4 +252,12 @@ it.each(["messenger", "instagram"])("guides manual %s credential repair accordin
   page.rerender(<ChannelBotDetailPage />);
   expect(screen.queryByText(/nyxid channel-bot delivery org-bot --resume/)).toBeNull();
   expect(screen.getByText(/Run Verify Bot to check the saved credentials/)).toBeVisible();
+});
+
+it("uses the server read-only projection before organization metadata arrives", () => {
+  Object.assign(botFixture, { role: "admin", canManage: false });
+  render(<ChannelBotDetailPage />);
+  expect(screen.getByText("An organization admin can change these settings.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Verify Bot" })).toBeNull();
+  expect(screen.queryByText("Existing admin setup details")).toBeNull();
 });
