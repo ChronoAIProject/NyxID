@@ -701,6 +701,12 @@ function setup(
       fileURLToPath(new URL("./ChatHeaderActions.tsx", import.meta.url)),
     ),
   );
+  for (const name of ["AssistantTranscriptRow.tsx", "useTranscriptPageAnchor.ts"]) {
+    harness.mock(
+      `./${name.replace(/\.tsx?$/, "")}`,
+      harness.load(fileURLToPath(new URL(`./${name}`, import.meta.url))),
+    );
+  }
   const Screen = harness.load(
     fileURLToPath(new URL("./AssistantScreen.tsx", import.meta.url)),
   ).AssistantScreen as (input: typeof props) => Element;
@@ -2654,7 +2660,7 @@ test("the real transcript inserts a context-reset note at its boundary and rende
     render({ item: { ...messages[1], continuation_of: "ack" }, index: 1 }),
   );
   assert.equal(
-    continuation.props.children.join(""),
+    elements(continuation).find((node) => node.props.accessibilityLiveRegion === "polite")?.props.children.join(""),
     "Continuing after your decision",
   );
   x.harness.unmount();

@@ -1863,7 +1863,9 @@ generation through persistence. The row retains a render key through an API
 message ID change. Reconciliation is scoped to the conversation and turn, with
 the reply ID resolving ambiguity. Durable sequence controls message order and
 older pages preserve the reading anchor. TanStack Virtual measures Web rows and
-FlatList owns the native reading anchor while follow mode is paused.
+FlatList owns the native reading anchor while follow mode is paused. Loading
+an earlier page also preserves the measured position of the first loaded
+message as the pagination control and virtualized cell measurements change.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
 (two seconds without them). The notification stream reconnects after 45 seconds

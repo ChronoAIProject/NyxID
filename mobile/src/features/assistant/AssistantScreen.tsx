@@ -21,6 +21,7 @@ import {
   chatSurfaceStyles,
 } from "./ChatSurface";
 import { TranscriptViewport } from "./TranscriptViewport";
+import { useTranscriptPageAnchor } from "./useTranscriptPageAnchor";
 import { useLaunchInput } from "../../lib/performance/launchPerformance";
 import { useChatNativeFrames } from "../../lib/performance/useNativePerformance";
 import { ChatComposerInput, ChatComposerToolbar } from "./ChatComposerInput";
@@ -518,6 +519,10 @@ export function AssistantScreen({
     };
   }
   const transcriptKey = transcriptIdentity.current.key;
+  const firstSaved = savedMessages[0];
+  const pageAnchor = useTranscriptPageAnchor(
+    transcript, transcriptOffset, assistant.conversationId, firstSaved && messageKey(firstSaved), focused,
+  );
   const revealedMessage = useRef<string | undefined>(undefined);
   const messageTarget = route?.params?.messageId;
   const targetIndex = messageTarget ? voiceMessageIndex(messages, messageTarget) : -1;
@@ -1522,6 +1527,8 @@ export function AssistantScreen({
     <AssistantTranscriptRow
       item={item}
       previous={messages[index - 1]}
+      rowKey={messageKey(item)}
+      register={pageAnchor.register}
       retryText={retryInput(assistant.history, item)}
       retryDisabled={item.status === "failed" && (running || !online || recoveryRequired || loadingOlder)}
       checkDisabled={item.status === "failed" && (running || !online || loadingOlder)}
@@ -1787,6 +1794,7 @@ export function AssistantScreen({
             }
             {...transcriptScroll.listProps}
             onScrollBeginDrag={() => {
+              pageAnchor.cancel();
               transcriptScroll.listProps.onScrollBeginDrag();
               frameMetrics.beginDrag();
             }}
@@ -1842,7 +1850,7 @@ export function AssistantScreen({
                   }
                   onPress={() => {
                     transcriptScroll.pause();
-                    void assistant.loadOlder();
+                    pageAnchor.load(assistant.loadOlder);
                   }}
                 />
               ) : null
@@ -1939,7 +1947,10 @@ export function AssistantScreen({
         )}
         <JumpToLatest
           visible={!homeVisible && transcriptScroll.showJump}
-          onPress={transcriptScroll.follow}
+          onPress={() => {
+            pageAnchor.cancel();
+            transcriptScroll.follow();
+          }}
         />
         <ScrollEdgeFades edges={transcriptEdges.edges} color={colors.bg} />
       </TranscriptViewport>
