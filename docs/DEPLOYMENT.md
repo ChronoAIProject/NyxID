@@ -1285,6 +1285,8 @@ RUST_LOG=nyxid::services::auth_service=debug,nyxid=info
 
 Logs are written to stdout in a human-readable format. For JSON-structured logs suitable for log aggregation (ELK, Datadog, etc.), modify the tracing subscriber in `main.rs` to use `.json()` format.
 
+Request bodies of at least 1 MiB read through the shared body reader are logged at `info` under the `nyxid::large_request` target twice: when a declared `Content-Length` is accepted ("Large request body started") and after the body is read ("Large request body read"). Each line carries the byte count, the reader context, the process's resident memory in MiB (`rss_mib`, Linux only) and the request span's method, route and service; proxy requests also record the caller's user and Agent Key IDs. Body content is never logged. A request that is still in flight when a process exits has these lines but no completion log, which identifies requests that may have exhausted memory.
+
 ### Audit Log
 
 NyxID maintains an internal audit log in the `audit_log` MongoDB collection. Query it via the admin API:
