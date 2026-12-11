@@ -1127,6 +1127,20 @@ it("surfaces node input refusal frames while in control without disconnecting th
       data: makeRefusal({
         tool: "",
         event: "input_error",
+        input_tool: "press_key",
+        reason: "redactor_full",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/limit for hiding typed text from the agent/i);
+  expect(screen.getByRole("alert")).toHaveTextContent(/restart the NyxID node on this machine/i);
+  expect(screen.getByRole("alert")).toHaveTextContent(/agent may then see text typed before the restart/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
         input_tool: "type_text",
         reason: "input_refused",
       }),
