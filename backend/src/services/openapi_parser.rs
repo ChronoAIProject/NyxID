@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use serde_json::Value;
 
 use crate::errors::{AppError, AppResult};
 use crate::models::service_endpoint::{EndpointRisk, OperationResponseContract};
@@ -8,6 +8,7 @@ use crate::services::content_type::{
 };
 
 /// A single endpoint parsed from an OpenAPI/Swagger specification.
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct ParsedEndpoint {
     pub origin: Option<String>,
     pub source_operation_id: Option<String>,
@@ -48,7 +49,24 @@ enum Swagger2FormBodyKind {
 /// Use this when the spec has already been fetched through a hardened path
 /// (e.g., `api_docs_service::fetch_spec_json`).
 pub fn parse_openapi_spec_value(spec: &serde_json::Value) -> AppResult<Vec<ParsedEndpoint>> {
-    let mut endpoints = parse_hosted_openapi_spec_value(spec)?;
+    parse_spec_value(spec, false, &mut ExpansionBudget::default())
+}
+
+fn parse_spec_value(
+    spec: &Value,
+    hosted: bool,
+    budget: &mut ExpansionBudget,
+) -> AppResult<Vec<ParsedEndpoint>> {
+    let is_openapi3 = spec.get("openapi").is_some();
+    if !is_openapi3 && spec.get("swagger").is_none() {
+        return Err(AppError::BadRequest(
+            "Spec must contain an 'openapi' or 'swagger' key".to_string(),
+        ));
+    }
+    let mut endpoints = parse_endpoints_from_spec(spec, is_openapi3, budget)?;
+    if hosted {
+        return Ok(endpoints);
+    }
     // Resolve references/overrides first, then discard NyxID-only authority from
     // remote specifications, including markers hidden behind arbitrary refs.
     // Standard allowReserved remains available to remote producers.
@@ -73,16 +91,7 @@ pub fn parse_openapi_spec_value(spec: &serde_json::Value) -> AppResult<Vec<Parse
 pub(crate) fn parse_hosted_openapi_spec_value(
     spec: &serde_json::Value,
 ) -> AppResult<Vec<ParsedEndpoint>> {
-    let is_openapi3 = spec.get("openapi").is_some();
-    let is_swagger2 = spec.get("swagger").is_some();
-
-    if !is_openapi3 && !is_swagger2 {
-        return Err(AppError::BadRequest(
-            "Spec must contain an 'openapi' or 'swagger' key".to_string(),
-        ));
-    }
-
-    parse_endpoints_from_spec(spec, is_openapi3)
+    parse_spec_value(spec, true, &mut ExpansionBudget::default())
 }
 
 /// NyxID-owned extensions are honoured only when the supplied document is
@@ -94,10 +103,18 @@ pub(crate) fn parse_openapi_spec_for_url(
     spec: &serde_json::Value,
     url: &str,
 ) -> AppResult<Vec<ParsedEndpoint>> {
-    match super::api_docs_service::hosted_catalog_spec_for_url(url)? {
-        Some(hosted) if hosted.as_ref() == spec => parse_hosted_openapi_spec_value(&hosted),
-        _ => parse_openapi_spec_value(spec),
-    }
+    parse_openapi_spec_for_url_with_stats(spec, url).map(|(endpoints, _)| endpoints)
+}
+
+pub(crate) fn parse_openapi_spec_for_url_with_stats(
+    spec: &Value,
+    url: &str,
+) -> AppResult<(Vec<ParsedEndpoint>, bool)> {
+    let hosted = super::api_docs_service::hosted_catalog_spec_for_url(url)?
+        .is_some_and(|hosted| hosted.as_ref() == spec);
+    let mut budget = ExpansionBudget::default();
+    let endpoints = parse_spec_value(spec, hosted, &mut budget)?;
+    Ok((endpoints, budget.exhausted))
 }
 
 /// Fetch and parse an OpenAPI 3.x or Swagger 2.0 spec (JSON or YAML) from a URL.
@@ -154,8 +171,9 @@ pub async fn parse_openapi_spec(
 fn parse_endpoints_from_spec(
     spec: &serde_json::Value,
     is_openapi3: bool,
+    budget: &mut ExpansionBudget,
 ) -> AppResult<Vec<ParsedEndpoint>> {
-    validate_mcp_marker_locations(spec, spec, ProjectionObject::Document)?;
+    validate_mcp_marker_locations(spec, spec, ProjectionObject::Document, budget)?;
     let paths = spec
         .get("paths")
         .and_then(|p| p.as_object())
@@ -181,13 +199,13 @@ fn parse_endpoints_from_spec(
                 .map(str::to_string);
             let name = extract_name(operation, method, path);
             let description = extract_description(operation);
-            let parameters = extract_parameters_with_spec(operation, path_obj, spec)?;
+            let parameters = extract_parameters_with_spec(operation, path_obj, spec, budget)?;
             let request_body = if is_openapi3 {
-                extract_request_body_openapi3_with_spec(operation, spec)?
+                extract_request_body_openapi3_with_spec(operation, spec, budget)?
             } else {
-                extract_request_body_swagger2(operation, path_obj, spec)
+                extract_request_body_swagger2(operation, path_obj, spec, budget)
             };
-            let response = extract_response_contract(operation, spec, is_openapi3);
+            let response = extract_response_contract(operation, spec, is_openapi3, budget);
             let risk = operation
                 .get("x-aevatar-tool")
                 .and_then(|value| value.get("readOnly"))
@@ -262,11 +280,12 @@ fn extract_response_contract(
     operation: &serde_json::Value,
     spec: &serde_json::Value,
     is_openapi3: bool,
+    budget: &mut ExpansionBudget,
 ) -> OperationResponseContract {
     if is_openapi3 {
-        extract_openapi3_response_contract(operation, spec)
+        extract_openapi3_response_contract(operation, spec, budget)
     } else {
-        extract_swagger2_response_contract(operation, spec)
+        extract_swagger2_response_contract(operation, spec, budget)
     }
 }
 
@@ -300,13 +319,14 @@ fn success_responses(operation: &serde_json::Value) -> Vec<&serde_json::Value> {
 fn extract_openapi3_response_contract(
     operation: &serde_json::Value,
     spec: &serde_json::Value,
+    budget: &mut ExpansionBudget,
 ) -> OperationResponseContract {
     let mut content_types = Vec::new();
     let mut binary_artifact = false;
     let mut classifiable = false;
 
     for response in success_responses(operation) {
-        let Some(response) = resolve_response_refs(spec, response) else {
+        let Some(response) = budget.resolve(spec, response, RefKind::Response) else {
             continue;
         };
         let Some(content) = response.get("content").and_then(|value| value.as_object()) else {
@@ -314,11 +334,8 @@ fn extract_openapi3_response_contract(
         };
         for (content_type, media) in content {
             content_types.push(normalize_content_type(content_type));
-            let schema = media
-                .get("schema")
-                .map(|schema| resolve_schema_refs(spec, schema));
             let is_binary =
-                is_binary_content_type(content_type) || schema_is_binary(schema.as_ref());
+                is_binary_content_type(content_type) || schema_is_binary(media.get("schema"));
             binary_artifact |= is_binary;
             classifiable |= is_binary || is_concrete_content_type(content_type);
         }
@@ -335,6 +352,7 @@ fn extract_openapi3_response_contract(
 fn extract_swagger2_response_contract(
     operation: &serde_json::Value,
     spec: &serde_json::Value,
+    budget: &mut ExpansionBudget,
 ) -> OperationResponseContract {
     let mut content_types: Vec<String> = operation
         .get("produces")
@@ -349,13 +367,10 @@ fn extract_swagger2_response_contract(
     content_types.dedup();
 
     let binary_schema = success_responses(operation).into_iter().any(|response| {
-        let Some(response) = resolve_response_refs(spec, response) else {
+        let Some(response) = budget.resolve(spec, response, RefKind::Response) else {
             return false;
         };
-        let schema = response
-            .get("schema")
-            .map(|schema| resolve_schema_refs(spec, schema));
-        schema_is_binary(schema.as_ref())
+        schema_is_binary(response.get("schema"))
     });
     let binary_media = content_types
         .iter()
@@ -448,8 +463,16 @@ fn extract_description(operation: &serde_json::Value) -> Option<String> {
 pub(crate) fn mcp_enum_projection(
     parameter: &serde_json::Value,
 ) -> AppResult<Option<&Vec<serde_json::Value>>> {
+    checked_enum_projection(parameter, &mut ExpansionBudget::default(), false)
+}
+
+fn checked_enum_projection<'a>(
+    parameter: &'a Value,
+    budget: &mut ExpansionBudget,
+    incomplete: bool,
+) -> AppResult<Option<&'a Vec<Value>>> {
     if let Some(schema) = parameter.get("schema") {
-        validate_mcp_marker_locations(parameter, schema, ProjectionObject::Schema)?;
+        validate_mcp_marker_locations(parameter, schema, ProjectionObject::Schema, budget)?;
     }
     if parameter.get("x-nyxid-mcp-media").is_some() {
         return Err(AppError::BadRequest("MCP projection markers must be outside schemas and on their supported parameter/requestBody objects".into()));
@@ -457,6 +480,12 @@ pub(crate) fn mcp_enum_projection(
     let Some(marker) = parameter.get("x-nyxid-mcp-enum") else {
         return Ok(None);
     };
+    // Keep the declaration and marker together when its source enum is still a
+    // reference. The execution-time check always requires a verified subset.
+    if incomplete && (parameter.get("$ref").is_some() || parameter["schema"].get("$ref").is_some())
+    {
+        return Ok(None);
+    }
     let invalid = || {
         AppError::BadRequest(
         "x-nyxid-mcp-enum requires a named path/query parameter and a nonempty subset of its schema.enum".into()
@@ -582,6 +611,7 @@ fn validate_mcp_marker_locations(
     root: &serde_json::Value,
     value: &serde_json::Value,
     context: ProjectionObject,
+    budget: &mut ExpansionBudget,
 ) -> AppResult<()> {
     // Descriptions, security schemes and vendor extensions are opaque metadata.
     // Walk only structural OpenAPI objects and JSON Schema declarations.
@@ -595,8 +625,10 @@ fn validate_mcp_marker_locations(
             if !parameter_location {
                 return Err(AppError::BadRequest("x-nyxid-mcp-enum is supported only on a path/query parameter object, outside schema".into()));
             }
-            if let Some(resolved) = resolve_parameter_refs(root, value) {
-                mcp_enum_projection(&resolved)?;
+            if let Some((resolved, incomplete)) =
+                budget.resolve_with_status(root, value, RefKind::Parameter)
+            {
+                checked_enum_projection(&resolved, budget, incomplete)?;
             } else if contains_mcp_marker(value) {
                 return Err(AppError::BadRequest(
                     "Cannot resolve parameter carrying x-nyxid-mcp-enum".into(),
@@ -610,14 +642,18 @@ fn validate_mcp_marker_locations(
                         .into(),
                 ));
             }
-            if let Some(resolved) = resolve_request_body_refs(root, value) {
-                if let Some(marker) = resolved.get("x-nyxid-mcp-media") {
+            if let Some((resolved, incomplete)) =
+                budget.resolve_with_status(root, value, RefKind::RequestBody)
+            {
+                if let Some(marker) = resolved.get("x-nyxid-mcp-media")
+                    && !(incomplete && resolved.get("$ref").is_some())
+                {
                     let content = resolved["content"].as_object().ok_or_else(|| {
                         AppError::BadRequest(
                             "x-nyxid-mcp-media requires requestBody content".into(),
                         )
                     })?;
-                    select_openapi3_media(content, root, Some(marker))?;
+                    select_openapi3_media(content, Some(marker))?;
                 }
             } else if contains_mcp_marker(value) {
                 return Err(AppError::BadRequest(
@@ -634,12 +670,17 @@ fn validate_mcp_marker_locations(
                 {
                     continue;
                 }
-                validate_mcp_marker_locations(root, child, context.child(key))?;
+                validate_mcp_marker_locations(root, child, context.child(key), budget)?;
             }
         }
         serde_json::Value::Array(array) => {
             for (index, child) in array.iter().enumerate() {
-                validate_mcp_marker_locations(root, child, context.child(&index.to_string()))?;
+                validate_mcp_marker_locations(
+                    root,
+                    child,
+                    context.child(&index.to_string()),
+                    budget,
+                )?;
             }
         }
         _ => {}
@@ -653,36 +694,34 @@ fn extract_parameters(
     operation: &serde_json::Value,
     path_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    extract_parameters_with_spec(operation, path_obj, operation).expect("valid test parameters")
+    extract_parameters_with_spec(
+        operation,
+        path_obj,
+        operation,
+        &mut ExpansionBudget::default(),
+    )
+    .expect("valid test parameters")
 }
 
 fn extract_parameters_with_spec(
     operation: &serde_json::Value,
     path_obj: &serde_json::Map<String, serde_json::Value>,
     spec: &serde_json::Value,
+    budget: &mut ExpansionBudget,
 ) -> AppResult<Option<serde_json::Value>> {
     let mut all_params = Vec::new();
 
-    // Path-level parameters
-    if let Some(path_params) = path_obj.get("parameters").and_then(|v| v.as_array()) {
-        for p in path_params {
-            if let Some(mut param) = resolve_parameter_refs(spec, p) {
-                if let Some(projected) = mcp_enum_projection(&param)? {
-                    param["schema"]["enum"] = serde_json::Value::Array(projected.to_vec());
-                }
-                if should_include_parameter(&param) {
-                    merge_parameter(&mut all_params, param);
-                }
-            }
-        }
-    }
-
-    // Operation-level parameters (override path-level by name+in)
-    if let Some(op_params) = operation.get("parameters").and_then(|v| v.as_array()) {
-        for p in op_params {
-            if let Some(mut param) = resolve_parameter_refs(spec, p) {
-                if let Some(projected) = mcp_enum_projection(&param)? {
-                    param["schema"]["enum"] = serde_json::Value::Array(projected.to_vec());
+    // Later operation parameters override earlier path parameters by name and location.
+    for source in [path_obj.get("parameters"), operation.get("parameters")]
+        .into_iter()
+        .flatten()
+    {
+        for p in source.as_array().into_iter().flatten() {
+            if let Some((mut param, incomplete)) =
+                budget.resolve_with_status(spec, p, RefKind::Parameter)
+            {
+                if let Some(projected) = checked_enum_projection(&param, budget, incomplete)? {
+                    param["schema"]["enum"] = Value::Array(projected.to_vec());
                 }
                 if should_include_parameter(&param) {
                     merge_parameter(&mut all_params, param);
@@ -720,21 +759,28 @@ fn merge_parameter(params: &mut Vec<serde_json::Value>, param: serde_json::Value
 /// Extract requestBody schema for OpenAPI 3.x.
 #[cfg(test)]
 fn extract_request_body_openapi3(operation: &serde_json::Value) -> ParsedRequestBody {
-    extract_request_body_openapi3_with_spec(operation, operation).expect("valid test body")
+    extract_request_body_openapi3_with_spec(operation, operation, &mut ExpansionBudget::default())
+        .expect("valid test body")
 }
 
 fn extract_request_body_openapi3_with_spec(
     operation: &serde_json::Value,
     spec: &serde_json::Value,
+    budget: &mut ExpansionBudget,
 ) -> AppResult<ParsedRequestBody> {
     let Some(request_body) = operation.get("requestBody") else {
         return Ok(ParsedRequestBody::default());
     };
 
-    let Some(request_body) = resolve_request_body_refs(spec, request_body) else {
+    let Some((request_body, incomplete)) =
+        budget.resolve_with_status(spec, request_body, RefKind::RequestBody)
+    else {
         return Ok(ParsedRequestBody::default());
     };
 
+    if incomplete && request_body.get("$ref").is_some() {
+        return Ok(ParsedRequestBody::default());
+    }
     let Some(content) = request_body
         .get("content")
         .and_then(|content| content.as_object())
@@ -743,16 +789,14 @@ fn extract_request_body_openapi3_with_spec(
     };
 
     let Some((content_type, media)) =
-        select_openapi3_media(content, spec, request_body.get("x-nyxid-mcp-media"))?
+        select_openapi3_media(content, request_body.get("x-nyxid-mcp-media"))?
     else {
         return Ok(ParsedRequestBody::default());
     };
 
     Ok(ParsedRequestBody {
         content_type: Some(content_type.to_string()),
-        schema: media
-            .get("schema")
-            .map(|schema| resolve_schema_refs(spec, schema)),
+        schema: media.get("schema").cloned(),
         required: request_body
             .get("required")
             .and_then(|v| v.as_bool())
@@ -765,10 +809,13 @@ fn extract_request_body_swagger2(
     operation: &serde_json::Value,
     path_obj: &serde_json::Map<String, serde_json::Value>,
     spec: &serde_json::Value,
+    budget: &mut ExpansionBudget,
 ) -> ParsedRequestBody {
-    let find_body_param = |params: &serde_json::Value| -> Option<(serde_json::Value, bool)> {
+    let find_body_param = |budget: &mut ExpansionBudget,
+                           params: &serde_json::Value|
+     -> Option<(serde_json::Value, bool)> {
         params.as_array()?.iter().find_map(|p| {
-            let resolved = resolve_parameter_refs(spec, p)?;
+            let resolved = budget.resolve(spec, p, RefKind::Parameter)?;
             if resolved.get("in").and_then(|v| v.as_str()) == Some("body") {
                 Some((
                     resolved
@@ -786,13 +833,15 @@ fn extract_request_body_swagger2(
         })
     };
 
-    let find_form_data_kind = |params: &serde_json::Value| -> Option<(Swagger2FormBodyKind, bool)> {
+    let find_form_data_kind = |budget: &mut ExpansionBudget,
+                               params: &serde_json::Value|
+     -> Option<(Swagger2FormBodyKind, bool)> {
         let mut saw_form_fields = false;
         let mut saw_file_upload = false;
         let mut required = false;
 
         for param in params.as_array()? {
-            let Some(param) = resolve_parameter_refs(spec, param) else {
+            let Some(param) = budget.resolve(spec, param, RefKind::Parameter) else {
                 continue;
             };
 
@@ -823,11 +872,11 @@ fn extract_request_body_swagger2(
 
     // Check operation-level first, then path-level
     let (schema, required) = if let Some(params) = operation.get("parameters")
-        && let Some((schema, required)) = find_body_param(params)
+        && let Some((schema, required)) = find_body_param(budget, params)
     {
         (Some(schema), required)
     } else if let Some(params) = path_obj.get("parameters")
-        && let Some((schema, required)) = find_body_param(params)
+        && let Some((schema, required)) = find_body_param(budget, params)
     {
         (Some(schema), required)
     } else {
@@ -835,23 +884,19 @@ fn extract_request_body_swagger2(
     };
 
     let form_data = if let Some(params) = operation.get("parameters")
-        && let Some(form_data) = find_form_data_kind(params)
+        && let Some(form_data) = find_form_data_kind(budget, params)
     {
         Some(form_data)
     } else if let Some(params) = path_obj.get("parameters")
-        && let Some(form_data) = find_form_data_kind(params)
+        && let Some(form_data) = find_form_data_kind(budget, params)
     {
         Some(form_data)
     } else {
         None
     };
 
-    let resolved_schema = schema
-        .as_ref()
-        .map(|schema| resolve_schema_refs(spec, schema));
     let form_data_kind = form_data.as_ref().map(|(kind, _)| *kind);
-    let content_type =
-        extract_swagger2_consumes(operation, spec, resolved_schema.as_ref(), form_data_kind);
+    let content_type = extract_swagger2_consumes(operation, spec, schema.as_ref(), form_data_kind);
     let body_required = if schema.is_some() {
         required
     } else {
@@ -860,14 +905,13 @@ fn extract_request_body_swagger2(
 
     ParsedRequestBody {
         content_type,
-        schema: resolved_schema,
+        schema,
         required: body_required,
     }
 }
 
 fn select_openapi3_media<'a>(
     content: &'a serde_json::Map<String, serde_json::Value>,
-    spec: &serde_json::Value,
     marker: Option<&serde_json::Value>,
 ) -> AppResult<Option<(&'a str, &'a serde_json::Value)>> {
     if let Some(marker) = marker {
@@ -896,14 +940,14 @@ fn select_openapi3_media<'a>(
         return Ok(Some((content_type, selected.1)));
     }
     if let Some((content_type, media)) = content.iter().find(|(content_type, media)| {
-        is_concrete_content_type(content_type) && is_upload_media(content_type, media, spec)
+        is_concrete_content_type(content_type) && is_upload_media(content_type, media)
     }) {
         return Ok(Some((content_type.as_str(), media)));
     }
 
     if let Some((content_type, media)) = content
         .iter()
-        .find(|(content_type, media)| is_upload_media(content_type, media, spec))
+        .find(|(content_type, media)| is_upload_media(content_type, media))
     {
         return Ok(Some((content_type.as_str(), media)));
     }
@@ -1015,33 +1059,14 @@ fn is_concrete_content_type(content_type: &str) -> bool {
     normalized != "*/*" && !normalized.is_empty()
 }
 
-fn is_binary_media(
-    content_type: &str,
-    media: &serde_json::Value,
-    spec: &serde_json::Value,
-) -> bool {
-    is_binary_content_type(content_type)
-        || media
-            .get("schema")
-            .map(|schema| resolve_schema_refs(spec, schema))
-            .as_ref()
-            .is_some_and(|schema| schema_is_binary(Some(schema)))
+fn is_binary_media(content_type: &str, media: &Value) -> bool {
+    is_binary_content_type(content_type) || schema_is_binary(media.get("schema"))
 }
 
-fn is_upload_media(
-    content_type: &str,
-    media: &serde_json::Value,
-    spec: &serde_json::Value,
-) -> bool {
-    let resolved_schema = media
-        .get("schema")
-        .map(|schema| resolve_schema_refs(spec, schema));
-
-    is_binary_media(content_type, media, spec)
+fn is_upload_media(content_type: &str, media: &Value) -> bool {
+    is_binary_media(content_type, media)
         || (normalize_content_type(content_type).starts_with("multipart/")
-            && resolved_schema
-                .as_ref()
-                .is_some_and(|schema| schema_contains_binary_field(Some(schema))))
+            && schema_contains_binary_field(media.get("schema")))
 }
 
 fn normalize_parameter_name(location: &str, name: &str) -> String {
@@ -1071,215 +1096,394 @@ fn resolve_local_ref<'a>(
     root.pointer(pointer)
 }
 
-fn resolve_parameter_refs(
-    root: &serde_json::Value,
-    param: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let mut visited = HashSet::new();
-    resolve_parameter_refs_inner(root, param, &mut visited)
+const ROOT_NODE_LIMIT: usize = 4096;
+const PARSE_NODE_LIMIT: usize = 65_536;
+const REF_DEPTH_LIMIT: usize = 16;
+
+struct ExpansionBudget {
+    remaining: usize,
+    exhausted: bool,
 }
 
-fn resolve_request_body_refs(
-    root: &serde_json::Value,
-    request_body: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let mut visited = HashSet::new();
-    resolve_request_body_refs_inner(root, request_body, &mut visited)
-}
-
-fn resolve_response_refs(
-    root: &serde_json::Value,
-    response: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let mut visited = HashSet::new();
-    resolve_response_refs_inner(root, response, &mut visited)
-}
-
-fn resolve_response_refs_inner(
-    root: &serde_json::Value,
-    response: &serde_json::Value,
-    visited: &mut HashSet<String>,
-) -> Option<serde_json::Value> {
-    let mut resolved = if let Some(ref_str) = response.get("$ref").and_then(|value| value.as_str())
-    {
-        if !visited.insert(ref_str.to_string()) {
-            return Some(response.clone());
+impl Default for ExpansionBudget {
+    fn default() -> Self {
+        Self {
+            remaining: PARSE_NODE_LIMIT,
+            exhausted: false,
         }
-        let target = resolve_local_ref(root, response)?;
-        let expanded = resolve_response_refs_inner(root, target, visited)?;
-        visited.remove(ref_str);
-        expanded
-    } else {
-        response.clone()
-    };
+    }
+}
 
-    if let Some(content) = resolved
-        .get_mut("content")
-        .and_then(|content| content.as_object_mut())
-    {
-        for media in content.values_mut() {
-            if let Some(schema) = media.get_mut("schema") {
-                *schema = resolve_schema_refs(root, schema);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    Schema,
+    Parameter,
+    RequestBody,
+    Response,
+}
+
+impl ExpansionBudget {
+    fn resolve(&mut self, spec: &Value, source: &Value, kind: RefKind) -> Option<Value> {
+        self.resolve_with_status(spec, source, kind)
+            .map(|(value, _)| value)
+    }
+
+    fn resolve_with_status(
+        &mut self,
+        spec: &Value,
+        source: &Value,
+        kind: RefKind,
+    ) -> Option<(Value, bool)> {
+        let allowance = self.remaining.min(ROOT_NODE_LIMIT);
+        let mut expansion = RootExpansion {
+            spec,
+            remaining: allowance,
+            visited: Vec::new(),
+            exhausted: false,
+        };
+        // Inline values and retained references are part of the document. Reserve
+        // their space before spending any of the allowance on reference targets.
+        reserve_nodes(source, &mut expansion.remaining);
+        let mut result = source.clone();
+        let resolved = expansion.expand(&mut result, kind, 0);
+        let used = allowance - expansion.remaining;
+        self.remaining -= used;
+        self.exhausted |= expansion.exhausted;
+        resolved.then_some((result, expansion.exhausted))
+    }
+}
+
+// Charge containers, scalars and opaque metadata alike. Stop counting as
+// soon as the allowance runs out, before allocating a referenced subtree.
+fn reserve_nodes(value: &Value, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match value {
+        Value::Object(map) => map.values().all(|v| reserve_nodes(v, remaining)),
+        Value::Array(list) => list.iter().all(|v| reserve_nodes(v, remaining)),
+        _ => true,
+    }
+}
+
+struct RootExpansion<'a> {
+    spec: &'a Value,
+    remaining: usize,
+    visited: Vec<String>,
+    exhausted: bool,
+}
+
+impl RootExpansion<'_> {
+    fn expand(&mut self, value: &mut Value, kind: RefKind, depth: usize) -> bool {
+        if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+            if self.visited.iter().any(|seen| seen == reference) {
+                return true;
             }
-        }
-    }
-    if let Some(schema) = resolved.get_mut("schema") {
-        *schema = resolve_schema_refs(root, schema);
-    }
-    Some(resolved)
-}
-
-fn resolve_request_body_refs_inner(
-    root: &serde_json::Value,
-    request_body: &serde_json::Value,
-    visited: &mut HashSet<String>,
-) -> Option<serde_json::Value> {
-    let mut resolved = if let Some(ref_str) = request_body.get("$ref").and_then(|v| v.as_str()) {
-        if !visited.insert(ref_str.to_string()) {
-            return Some(request_body.clone());
-        }
-
-        let target = resolve_local_ref(root, request_body)?;
-        let mut expanded = resolve_request_body_refs_inner(root, target, visited)?;
-        visited.remove(ref_str);
-
-        if let (Some(request_body_obj), Some(expanded_obj)) =
-            (request_body.as_object(), expanded.as_object_mut())
-        {
-            for (key, value) in request_body_obj {
-                if key == "$ref" {
-                    continue;
+            if self.remaining == 0 || depth >= REF_DEPTH_LIMIT {
+                self.exhausted = true;
+                return true;
+            }
+            let Some(target) = resolve_local_ref(self.spec, value) else {
+                if kind != RefKind::Schema {
+                    return false;
                 }
-                expanded_obj.insert(key.clone(), value.clone());
-            }
-        }
-
-        expanded
-    } else {
-        request_body.clone()
-    };
-
-    if let Some(content) = resolved
-        .get_mut("content")
-        .and_then(|content| content.as_object_mut())
-    {
-        for media in content.values_mut() {
-            if let Some(schema) = media.get_mut("schema") {
-                *schema = resolve_schema_refs(root, schema);
-            }
-        }
-    }
-
-    Some(resolved)
-}
-
-fn resolve_parameter_refs_inner(
-    root: &serde_json::Value,
-    param: &serde_json::Value,
-    visited: &mut HashSet<String>,
-) -> Option<serde_json::Value> {
-    let mut resolved = if let Some(ref_str) = param.get("$ref").and_then(|v| v.as_str()) {
-        if !visited.insert(ref_str.to_string()) {
-            return Some(param.clone());
-        }
-
-        let target = resolve_local_ref(root, param)?;
-        let mut expanded = resolve_parameter_refs_inner(root, target, visited)?;
-        visited.remove(ref_str);
-
-        if let (Some(param_obj), Some(expanded_obj)) = (param.as_object(), expanded.as_object_mut())
-        {
-            for (key, value) in param_obj {
-                if key == "$ref" {
-                    continue;
+                for (key, sibling) in value.as_object_mut().expect("reference object") {
+                    if key != "$ref" {
+                        self.expand(sibling, kind, depth + 1);
+                    }
                 }
-                expanded_obj.insert(key.clone(), value.clone());
+                return true;
+            };
+            if !reserve_nodes(target, &mut self.remaining) {
+                self.exhausted = true;
+                return true;
             }
-        }
 
-        expanded
-    } else {
-        param.clone()
-    };
-
-    if let Some(schema) = resolved.get_mut("schema") {
-        *schema = resolve_schema_refs(root, schema);
-    }
-
-    Some(resolved)
-}
-
-fn resolve_schema_refs(root: &serde_json::Value, schema: &serde_json::Value) -> serde_json::Value {
-    let mut visited = HashSet::new();
-    resolve_schema_refs_inner(root, schema, &mut visited)
-}
-
-fn resolve_schema_refs_inner(
-    root: &serde_json::Value,
-    schema: &serde_json::Value,
-    visited: &mut HashSet<String>,
-) -> serde_json::Value {
-    if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
-        if !visited.insert(ref_str.to_string()) {
-            return schema.clone();
-        }
-
-        let resolved = resolve_local_ref(root, schema).unwrap_or(schema);
-        let mut expanded = resolve_schema_refs_inner(root, resolved, visited);
-        visited.remove(ref_str);
-
-        if let (Some(schema_obj), Some(expanded_obj)) =
-            (schema.as_object(), expanded.as_object_mut())
-        {
-            for (key, value) in schema_obj {
-                if key == "$ref" {
-                    continue;
+            self.visited.push(reference.to_owned());
+            let mut expanded = target.clone();
+            let resolved = self.expand(&mut expanded, kind, depth + 1);
+            self.visited.pop();
+            if !resolved {
+                return false;
+            }
+            if kind != RefKind::Response
+                && let Some(object) = expanded.as_object_mut()
+                && let Value::Object(siblings) = value.take()
+            {
+                for (key, mut sibling) in siblings {
+                    if key != "$ref" {
+                        if kind == RefKind::Schema {
+                            self.expand(&mut sibling, kind, depth + 1);
+                        } else {
+                            self.expand_field(&key, &mut sibling, kind, depth + 1);
+                        }
+                        object.insert(key, sibling);
+                    }
                 }
-                expanded_obj.insert(key.clone(), resolve_schema_refs_inner(root, value, visited));
+            }
+            *value = expanded;
+        } else if let Some(object) = value.as_object_mut() {
+            for (key, child) in object {
+                self.expand_field(key, child, kind, depth);
             }
         }
-
-        return expanded;
+        true
     }
 
-    let mut resolved = schema.clone();
-    let Some(obj) = resolved.as_object_mut() else {
-        return resolved;
-    };
-
-    if let Some(properties) = obj
-        .get_mut("properties")
-        .and_then(|value| value.as_object_mut())
-    {
-        for property_schema in properties.values_mut() {
-            *property_schema = resolve_schema_refs_inner(root, property_schema, visited);
-        }
-    }
-
-    if let Some(items) = obj.get_mut("items") {
-        *items = resolve_schema_refs_inner(root, items, visited);
-    }
-
-    if let Some(additional_properties) = obj.get_mut("additionalProperties")
-        && additional_properties.is_object()
-    {
-        *additional_properties = resolve_schema_refs_inner(root, additional_properties, visited);
-    }
-
-    for key in ["allOf", "anyOf", "oneOf"] {
-        if let Some(variants) = obj.get_mut(key).and_then(|value| value.as_array_mut()) {
-            for variant in variants {
-                *variant = resolve_schema_refs_inner(root, variant, visited);
+    fn expand_field(&mut self, key: &str, value: &mut Value, kind: RefKind, depth: usize) {
+        use RefKind::*;
+        match (kind, key) {
+            (Parameter | Response, "schema") | (Schema, "items" | "additionalProperties") => {
+                self.expand(value, Schema, depth);
             }
+            (RequestBody | Response, "content") => {
+                if let Some(media) = value.as_object_mut() {
+                    for entry in media.values_mut() {
+                        if let Some(schema) = entry.get_mut("schema") {
+                            self.expand(schema, Schema, depth);
+                        }
+                    }
+                }
+            }
+            (Schema, "properties") => {
+                if let Some(properties) = value.as_object_mut() {
+                    for schema in properties.values_mut() {
+                        self.expand(schema, Schema, depth);
+                    }
+                }
+            }
+            (Schema, "allOf" | "anyOf" | "oneOf") => {
+                if let Some(variants) = value.as_array_mut() {
+                    for schema in variants {
+                        self.expand(schema, Schema, depth);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-
-    resolved
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_overlays_fit_the_expansion_limits() {
+        fn check(name: &str, spec: &Value) {
+            let mut budget = ExpansionBudget::default();
+            let endpoints = parse_spec_value(spec, true, &mut budget).unwrap();
+            assert!(!endpoints.is_empty(), "{name}");
+            assert!(!budget.exhausted, "{name}");
+        }
+        for entry in
+            std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/specs/catalog")).unwrap()
+        {
+            let path = entry.unwrap().path();
+            let spec = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            check(path.file_name().unwrap().to_str().unwrap(), &spec);
+        }
+        for key in ["google-drive", "google-workspace"] {
+            check(
+                key,
+                &super::super::catalog_spec_registry::spec_for_key(key).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn shared_schemas_fit_the_root_budget_and_keep_remaining_references() {
+        use serde_json::json;
+        let reference = json!({"$ref": "#/components/schemas/Choices"});
+        let choices: Vec<usize> = (0..ROOT_NODE_LIMIT / 8).collect();
+        let schema = json!({"allOf": vec![reference.clone(); 12]});
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": {"Choices": {"type": "integer", "enum": choices}}},
+            "paths": {"/choices": {"post": {
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+                "responses": {"200": {"content": {"application/json": {"schema": schema}}}}
+            }}}
+        });
+        let mut budget = ExpansionBudget::default();
+        let started = std::time::Instant::now();
+        let endpoints = parse_spec_value(&spec, false, &mut budget).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(budget.exhausted);
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].method, "POST");
+        assert_eq!(endpoints[0].path, "/choices");
+        // Each enum integer uses at most three digits and a comma. The twelve
+        // schema wrappers, retained references, and endpoint metadata fit in 2 KiB.
+        let max_bytes = 4 * ROOT_NODE_LIMIT + 2048;
+        let bytes = serde_json::to_vec(&endpoints).unwrap().len();
+        assert!(
+            bytes <= max_bytes,
+            "{bytes} serialized bytes exceed {max_bytes}"
+        );
+        let body = endpoints[0].request_body_schema.as_ref().unwrap();
+        assert_eq!(body["allOf"][0]["type"], "integer");
+        assert_eq!(body["allOf"][11], reference);
+        fn nodes(value: &Value) -> usize {
+            1 + match value {
+                Value::Array(values) => values.iter().map(nodes).sum::<usize>(),
+                Value::Object(fields) => fields.values().map(nodes).sum(),
+                _ => 0,
+            }
+        }
+        assert!(nodes(&serde_json::to_value(endpoints).unwrap()) <= ROOT_NODE_LIMIT);
+    }
+
+    #[test]
+    fn cross_referenced_schemas_stop_at_the_root_budget() {
+        use serde_json::{Map, json};
+        // Every schema references every other schema. Expanding along each
+        // simple reference path grows factorially, so twelve schemas never
+        // finish without an allowance.
+        const SCHEMAS: usize = 12;
+        let schemas: Map<String, Value> = (0..SCHEMAS)
+            .map(|i| {
+                let properties: Map<String, Value> = (0..SCHEMAS)
+                    .filter(|&k| k != i)
+                    .map(|k| {
+                        let target = format!("#/components/schemas/S{k}");
+                        (format!("p{k}"), json!({ "$ref": target }))
+                    })
+                    .collect();
+                (
+                    format!("S{i}"),
+                    json!({"type": "object", "properties": properties}),
+                )
+            })
+            .collect();
+        let schema = |i: usize| json!({ "$ref": format!("#/components/schemas/S{i}") });
+        let spec = json!({
+            "openapi": "3.1.0",
+            "components": {"schemas": schemas},
+            "paths": {"/graph": {"post": {
+                "requestBody": {"content": {"application/json": {"schema": schema(0)}}},
+                "responses": {"200": {"content": {"application/json": {"schema": schema(1)}}}}
+            }}}
+        });
+        let mut budget = ExpansionBudget::default();
+        let started = std::time::Instant::now();
+        let endpoints = parse_spec_value(&spec, false, &mut budget).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(budget.exhausted);
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].path, "/graph");
+        fn nodes(value: &Value) -> usize {
+            1 + match value {
+                Value::Array(values) => values.iter().map(nodes).sum::<usize>(),
+                Value::Object(fields) => fields.values().map(nodes).sum(),
+                _ => 0,
+            }
+        }
+        let body = endpoints[0].request_body_schema.as_ref().unwrap();
+        assert_eq!(body["type"], "object");
+        assert!(nodes(body) <= ROOT_NODE_LIMIT);
+        // Each resolved root stays within its allowance; the endpoint keeps at
+        // most the request and response roots plus a little metadata.
+        let total = nodes(&serde_json::to_value(&endpoints).unwrap());
+        assert!(total <= 2 * ROOT_NODE_LIMIT + 256, "{total} nodes");
+    }
+
+    #[test]
+    fn binary_response_checks_share_one_allowance_across_operations() {
+        use serde_json::json;
+        let success =
+            json!({"200": {"content": {"application/json": {"schema": {"$ref": "#/binary"}}}}});
+        let spec = json!({"openapi": "3.1.0", "binary": {"type": "string", "format": "binary"},
+            "paths": {"/a": {"get": {"responses": success}}, "/b": {"get": {"responses": success}}}});
+        let mut budget = ExpansionBudget {
+            remaining: 8,
+            ..Default::default()
+        };
+        let endpoints = parse_spec_value(&spec, false, &mut budget).unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints[0].response.binary_artifact, Some(true));
+        assert_eq!(endpoints[1].response.binary_artifact, Some(false));
+        assert!(budget.exhausted);
+    }
+
+    #[test]
+    fn successive_roots_share_the_parse_allowance() {
+        use serde_json::json;
+        let reference = json!({"$ref": "#/leaf", "description": "local"});
+        let spec = json!({"leaf": {"type": "string"}});
+        let mut budget = ExpansionBudget {
+            remaining: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            budget.resolve(&spec, &reference, RefKind::Schema).unwrap(),
+            json!({"type": "string", "description": "local"})
+        );
+        assert!(!budget.exhausted);
+        for kind in [
+            RefKind::Parameter,
+            RefKind::RequestBody,
+            RefKind::Response,
+            RefKind::Schema,
+        ] {
+            assert_eq!(
+                budget.resolve(&spec, &reference, kind),
+                Some(reference.clone())
+            );
+            assert!(budget.exhausted);
+        }
+    }
+
+    #[test]
+    fn incomplete_parameter_enum_preserves_the_reference_and_execution_check() {
+        use serde_json::json;
+        let param = json!({"in": "query", "name": "color", "x-nyxid-mcp-enum": ["red"],
+            "schema": {"$ref": "#/colors"}});
+        let spec = json!({"openapi": "3.1.0", "colors": {"enum": ["red", "blue"]},
+            "paths": {"/colors": {"get": {"parameters": [param]}}}});
+        let mut budget = ExpansionBudget {
+            remaining: 0,
+            ..Default::default()
+        };
+        let endpoints = parse_spec_value(&spec, false, &mut budget).unwrap();
+        let parsed = &endpoints[0].parameters.as_ref().unwrap()[0];
+        assert_eq!(parsed, &param);
+        assert!(mcp_enum_projection(parsed).is_err());
+    }
+
+    #[test]
+    fn reference_depth_spans_the_response_and_its_schema() {
+        use serde_json::json;
+        let mut spec = json!({"response": {"schema": {"$ref": "#/schema0"}}});
+        for i in 0..REF_DEPTH_LIMIT {
+            spec[format!("schema{i}")] = json!({"$ref": format!("#/schema{}", i + 1)});
+        }
+        spec[format!("schema{REF_DEPTH_LIMIT}")] = json!({"format": "binary"});
+        let mut budget = ExpansionBudget::default();
+        let response = budget
+            .resolve(&spec, &json!({"$ref": "#/response"}), RefKind::Response)
+            .unwrap();
+        assert!(budget.exhausted);
+        assert_eq!(
+            response["schema"]["$ref"],
+            format!("#/schema{}", REF_DEPTH_LIMIT - 1)
+        );
+    }
+
+    #[test]
+    fn two_schema_cycle_keeps_the_repeated_reference() {
+        use serde_json::json;
+        let reference = json!({"$ref":"#/list"});
+        let spec = json!({
+            "list": {"items": {"$ref": "#/entry"}},
+            "entry": {"properties": {"list": reference}}
+        });
+        let mut budget = ExpansionBudget::default();
+        let list = budget.resolve(&spec, &reference, RefKind::Schema).unwrap();
+        assert_eq!(list["items"]["properties"]["list"], reference);
+        assert!(!budget.exhausted);
+    }
 
     #[test]
     fn parses_openapi_success_response_media_and_binary_capability() {
@@ -1525,9 +1729,14 @@ mod tests {
             }))
             .unwrap();
         let operation = &path_obj["get"];
-        let params = extract_parameters_with_spec(operation, &path_obj, &spec)
-            .unwrap()
-            .unwrap();
+        let params = extract_parameters_with_spec(
+            operation,
+            &path_obj,
+            &spec,
+            &mut ExpansionBudget::default(),
+        )
+        .unwrap()
+        .unwrap();
         let arr = params.as_array().unwrap();
 
         assert_eq!(arr.len(), 1);
@@ -1571,9 +1780,14 @@ mod tests {
             }))
             .unwrap();
         let operation = &path_obj["get"];
-        let params = extract_parameters_with_spec(operation, &path_obj, &spec)
-            .unwrap()
-            .unwrap();
+        let params = extract_parameters_with_spec(
+            operation,
+            &path_obj,
+            &spec,
+            &mut ExpansionBudget::default(),
+        )
+        .unwrap()
+        .unwrap();
         let arr = params.as_array().unwrap();
 
         assert_eq!(arr.len(), 1);
@@ -1617,9 +1831,14 @@ mod tests {
             }))
             .unwrap();
         let operation = &path_obj["post"];
-        let params = extract_parameters_with_spec(operation, &path_obj, &spec)
-            .unwrap()
-            .unwrap();
+        let params = extract_parameters_with_spec(
+            operation,
+            &path_obj,
+            &spec,
+            &mut ExpansionBudget::default(),
+        )
+        .unwrap()
+        .unwrap();
         let arr = params.as_array().unwrap();
 
         assert_eq!(arr.len(), 1);
@@ -1692,7 +1911,9 @@ mod tests {
             }
         });
 
-        let body = extract_request_body_openapi3_with_spec(&op, &spec).unwrap();
+        let body =
+            extract_request_body_openapi3_with_spec(&op, &spec, &mut ExpansionBudget::default())
+                .unwrap();
         assert_eq!(body.content_type.as_deref(), Some("application/zip"));
         assert!(body.required);
         assert_eq!(body.schema.unwrap()["format"], "binary");
@@ -1732,7 +1953,9 @@ mod tests {
             }
         });
 
-        let body = extract_request_body_openapi3_with_spec(&op, &spec).unwrap();
+        let body =
+            extract_request_body_openapi3_with_spec(&op, &spec, &mut ExpansionBudget::default())
+                .unwrap();
         assert_eq!(body.content_type.as_deref(), Some("application/zip"));
         assert!(body.required);
         assert_eq!(body.schema.unwrap()["format"], "binary");
@@ -1768,7 +1991,9 @@ mod tests {
             }
         });
 
-        let body = extract_request_body_openapi3_with_spec(&op, &spec).unwrap();
+        let body =
+            extract_request_body_openapi3_with_spec(&op, &spec, &mut ExpansionBudget::default())
+                .unwrap();
         assert_eq!(body.content_type.as_deref(), Some("application/zip"));
         assert_eq!(body.schema.unwrap()["format"], "binary");
     }
@@ -1958,7 +2183,8 @@ mod tests {
         let spec = serde_json::json!({
             "consumes": ["application/json"]
         });
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(body.content_type.as_deref(), Some("application/json"));
         assert!(body.schema.is_some());
         assert!(!body.required);
@@ -1978,7 +2204,8 @@ mod tests {
         let spec = serde_json::json!({
             "consumes": ["application/json"]
         });
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(body.content_type.as_deref(), Some("application/zip"));
         assert_eq!(body.schema.unwrap()["format"], "binary");
     }
@@ -1994,7 +2221,8 @@ mod tests {
         let path_obj: serde_json::Map<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({})).unwrap();
         let spec = serde_json::json!({});
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(
             body.content_type.as_deref(),
             Some("application/octet-stream")
@@ -2020,7 +2248,8 @@ mod tests {
                 }
             }
         });
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(
             body.content_type.as_deref(),
             Some("application/octet-stream")
@@ -2054,7 +2283,8 @@ mod tests {
                 }
             }
         });
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(
             body.content_type.as_deref(),
             Some("application/octet-stream")
@@ -2083,7 +2313,8 @@ mod tests {
                 }
             }
         });
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(body.content_type.as_deref(), Some("multipart/form-data"));
         assert!(body.schema.is_none());
         assert!(body.required);
@@ -2100,7 +2331,8 @@ mod tests {
         let path_obj: serde_json::Map<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({})).unwrap();
         let spec = serde_json::json!({});
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(body.content_type.as_deref(), Some("multipart/form-data"));
         assert!(body.schema.is_none());
         assert!(body.required);
@@ -2117,7 +2349,8 @@ mod tests {
         let path_obj: serde_json::Map<String, serde_json::Value> =
             serde_json::from_value(serde_json::json!({})).unwrap();
         let spec = serde_json::json!({});
-        let body = extract_request_body_swagger2(&op, &path_obj, &spec);
+        let body =
+            extract_request_body_swagger2(&op, &path_obj, &spec, &mut ExpansionBudget::default());
         assert_eq!(
             body.content_type.as_deref(),
             Some("application/x-www-form-urlencoded")
@@ -2163,9 +2396,8 @@ mod tests {
     #[test]
     fn is_binary_media_by_content_type() {
         let media = serde_json::json!({});
-        let spec = serde_json::json!({});
-        assert!(is_binary_media("application/octet-stream", &media, &spec));
-        assert!(is_binary_media("image/png", &media, &spec));
+        assert!(is_binary_media("application/octet-stream", &media));
+        assert!(is_binary_media("image/png", &media));
     }
 
     #[test]
@@ -2173,8 +2405,7 @@ mod tests {
         let media = serde_json::json!({
             "schema": { "type": "string", "format": "binary" }
         });
-        let spec = serde_json::json!({});
-        assert!(is_binary_media("application/json", &media, &spec));
+        assert!(is_binary_media("application/json", &media));
     }
 
     #[test]
@@ -2182,26 +2413,31 @@ mod tests {
         let media = serde_json::json!({
             "schema": { "type": "object" }
         });
-        let spec = serde_json::json!({});
-        assert!(!is_binary_media("application/json", &media, &spec));
+        assert!(!is_binary_media("application/json", &media));
     }
 
     #[test]
-    fn is_binary_media_resolves_schema_refs() {
-        let spec = serde_json::json!({
-            "components": {
-                "schemas": {
-                    "BinaryBlob": {
-                        "type": "string",
-                        "format": "binary"
-                    }
-                }
-            }
-        });
-        let media = serde_json::json!({
-            "schema": { "$ref": "#/components/schemas/BinaryBlob" }
-        });
-        assert!(is_binary_media("application/json", &media, &spec));
+    fn binary_response_media_uses_referenced_schema_format() {
+        use serde_json::json;
+        let schema = json!({"$ref": "#/binary"});
+        for (version, response) in [
+            (
+                "openapi",
+                json!({"content": {"application/json": {"schema": schema}}}),
+            ),
+            ("swagger", json!({"schema": schema})),
+        ] {
+            let spec = json!({(version): if version == "openapi" { "3.1.0" } else { "2.0" },
+                "binary": {"type": "string", "format": "binary"},
+                "file": response, "produces": ["application/json"],
+                "paths": {"/file": {"get": {"responses": {"200": {"$ref": "#/file"}}}}}});
+            let endpoints = parse_openapi_spec_value(&spec).unwrap();
+            assert_eq!(
+                endpoints[0].response.binary_artifact,
+                Some(true),
+                "{version}"
+            );
+        }
     }
 
     // ---- is_upload_media ----
@@ -2209,8 +2445,7 @@ mod tests {
     #[test]
     fn is_upload_media_detects_binary_content_type() {
         let media = serde_json::json!({});
-        let spec = serde_json::json!({});
-        assert!(is_upload_media("application/octet-stream", &media, &spec));
+        assert!(is_upload_media("application/octet-stream", &media));
     }
 
     #[test]
@@ -2223,8 +2458,7 @@ mod tests {
                 }
             }
         });
-        let spec = serde_json::json!({});
-        assert!(is_upload_media("multipart/form-data", &media, &spec));
+        assert!(is_upload_media("multipart/form-data", &media));
     }
 
     #[test]
@@ -2237,8 +2471,7 @@ mod tests {
                 }
             }
         });
-        let spec = serde_json::json!({});
-        assert!(!is_upload_media("multipart/form-data", &media, &spec));
+        assert!(!is_upload_media("multipart/form-data", &media));
     }
 
     // ---- normalize_parameter_name ----
@@ -2398,7 +2631,9 @@ mod tests {
                 "address": { "$ref": "#/components/schemas/Address" }
             }
         });
-        let resolved = resolve_schema_refs(&root, &schema);
+        let resolved = ExpansionBudget::default()
+            .resolve(&root, &schema, RefKind::Schema)
+            .unwrap();
         assert_eq!(
             resolved["properties"]["address"]["properties"]["street"]["type"],
             "string"
@@ -2418,7 +2653,9 @@ mod tests {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Item" }
         });
-        let resolved = resolve_schema_refs(&root, &schema);
+        let resolved = ExpansionBudget::default()
+            .resolve(&root, &schema, RefKind::Schema)
+            .unwrap();
         assert_eq!(resolved["items"]["type"], "string");
     }
 
@@ -2437,7 +2674,9 @@ mod tests {
                 { "properties": { "name": { "type": "string" } } }
             ]
         });
-        let resolved = resolve_schema_refs(&root, &schema);
+        let resolved = ExpansionBudget::default()
+            .resolve(&root, &schema, RefKind::Schema)
+            .unwrap();
         let all_of = resolved["allOf"].as_array().unwrap();
         assert_eq!(all_of[0]["properties"]["id"]["type"], "string");
     }
@@ -2460,9 +2699,10 @@ mod tests {
             }
         });
         let schema = serde_json::json!({"$ref": "#/components/schemas/Node"});
-        // Should not stack overflow -- the cycle is broken by the visited set
-        let resolved = resolve_schema_refs(&root, &schema);
-        assert_eq!(resolved["type"], "object");
+        let resolved = ExpansionBudget::default()
+            .resolve(&root, &schema, RefKind::Schema)
+            .unwrap();
+        assert_eq!(resolved["properties"]["children"]["items"], schema);
     }
 
     #[test]
@@ -2478,7 +2718,9 @@ mod tests {
             "type": "object",
             "additionalProperties": { "$ref": "#/components/schemas/Value" }
         });
-        let resolved = resolve_schema_refs(&root, &schema);
+        let resolved = ExpansionBudget::default()
+            .resolve(&root, &schema, RefKind::Schema)
+            .unwrap();
         assert_eq!(resolved["additionalProperties"]["type"], "string");
     }
 

@@ -168,6 +168,8 @@ The `/endpoints` response includes structured endpoint data:
 }
 ```
 
+OpenAPI and Swagger endpoint discovery charges inline values and local reference targets against an expansion budget of 4,096 JSON values per parameter, request body, or response and 65,536 per parse. Discovery keeps the `$ref` object and continues parsing when a target exceeds the remaining budget or would require more than 16 nested references.
+
 The parsed endpoint view applies declarative MCP projections: `x-nyxid-mcp-enum` on a path/query parameter narrows its declared enum, and `x-nyxid-mcp-media` on requestBody selects a declared media type. The complete hosted HTTP OpenAPI document retains all declared choices. Google upload tools therefore advertise media/base64 only while the HTTP spec also documents multipart/related.
 
 Published stored catalog Binary operations have a chat-only rendered schema
