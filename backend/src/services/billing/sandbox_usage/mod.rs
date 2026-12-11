@@ -7,7 +7,7 @@ use crate::{config::AppConfig, errors::AppError, services::coordination_service:
 
 use crate::services::transaction_service::{begin_journaled as durable_transaction, finish};
 
-use super::sandbox_runtime::{self, ProducerAuthority};
+use super::sandbox_runtime::{self, ProducerAuthority, digest as fingerprint};
 
 pub(super) mod application;
 pub(crate) mod completeness;
@@ -183,12 +183,6 @@ fn now() -> mongodb::bson::DateTime {
         return mongodb::bson::DateTime::from_millis(ms);
     }
     mongodb::bson::DateTime::now()
-}
-
-fn fingerprint(value: &impl Serialize) -> Result<String, Error> {
-    serde_json::to_vec(value)
-        .map(|bytes| contract::digest(&bytes))
-        .map_err(|_| Error::Invalid)
 }
 
 fn binary(bytes: &[u8]) -> mongodb::bson::Binary {

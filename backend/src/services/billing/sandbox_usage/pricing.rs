@@ -113,6 +113,7 @@ pub(super) fn source_keys(
                 &binding,
                 metric.as_str(),
             ))
+            .map_err(|_| super::Error::Invalid)
         })
         .collect::<Result<Vec<_>, _>>()?;
     keys.sort_unstable();

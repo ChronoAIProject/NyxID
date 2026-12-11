@@ -118,7 +118,7 @@ async fn advance_in_session(
         || event.sandbox_id != stream.sandbox_id
         || event.source_epoch != stream.source_epoch
         || event.basis.as_str() != stream.basis
-        || fingerprint(&event.owner_ref)? != stream.owner_fingerprint
+        || fingerprint(&event.owner_ref).map_err(|_| Error::Invalid)? != stream.owner_fingerprint
         || next.correction != parsed.is_correction()
         || event.previous_event_digest != stream.validated_digest
     {

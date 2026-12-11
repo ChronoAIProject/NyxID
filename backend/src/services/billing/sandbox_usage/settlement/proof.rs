@@ -437,7 +437,8 @@ pub(super) async fn revalidate_proof(
                 .ok_or(Error::Unavailable)?;
             if live.effective_from != card.effective_from
                 || live.plan_code != card.plan_code
-                || fingerprint(&live.prices)? != fingerprint(&card.prices)?
+                || fingerprint(&live.prices).map_err(|_| Error::Invalid)?
+                    != fingerprint(&card.prices).map_err(|_| Error::Invalid)?
             {
                 return Err(Error::Unavailable);
             }

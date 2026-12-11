@@ -86,7 +86,7 @@ fn quantities(quantity: &SandboxUsageQuantity) -> [i64; 3] {
     ]
 }
 
-fn digest<T: serde::Serialize>(value: &T) -> AppResult<String> {
+pub(super) fn digest<T: serde::Serialize>(value: &T) -> AppResult<String> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).map_err(|_| invalid("Invalid Sandbox billing input"))?;
     Ok(hex::encode(Sha256::digest(bytes)))
