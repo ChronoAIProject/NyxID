@@ -1,3 +1,4 @@
+import type { AssistantLiveReply } from "./assistantStream";
 import type { AssistantTurnPerformance, ChatTurnTimings } from "./assistantTurnPerformance";
 import { buildApiError } from "../../lib/api/responseError";
 import {
@@ -31,6 +32,9 @@ const A = `nyxa-${"a".repeat(32)}`;
 const B = `nyxa-${"b".repeat(32)}`;
 
 function expand(element: Element): Element {
+  const type = element.type as { $$typeof?: symbol; type?: (props: unknown) => Element } | null;
+  if (type?.$$typeof === Symbol.for("react.memo") && type.type)
+    return expand(type.type(element.props));
   if (typeof element.type === "function")
     return expand((element.type as (props: unknown) => Element)(element.props));
   return {
@@ -152,6 +156,7 @@ function setup(
         message_count: 12,
       } as Record<string, any>,
       messages: [] as AssistantMessage[],
+      before_seq: null as number | null,
       waiting: [],
       acknowledgements: [] as AssistantAcknowledgement[],
       approvals: [] as ReturnType<typeof historySchema.parse>["approvals"],
@@ -174,6 +179,7 @@ function setup(
     inputAttachments: [],
     online: true,
     sending: false,
+    live: undefined as AssistantLiveReply | undefined,
     loading: false,
     loadingOlder: false,
     recoveryRequired: false,
@@ -698,6 +704,12 @@ function setup(
       fileURLToPath(new URL("./ChatHeaderActions.tsx", import.meta.url)),
     ),
   );
+  for (const name of ["AssistantTranscriptRow.tsx", "useTranscriptPageAnchor.ts"]) {
+    harness.mock(
+      `./${name.replace(/\.tsx?$/, "")}`,
+      harness.load(fileURLToPath(new URL(`./${name}`, import.meta.url))),
+    );
+  }
   const Screen = harness.load(
     fileURLToPath(new URL("./AssistantScreen.tsx", import.meta.url)),
   ).AssistantScreen as (input: typeof props) => Element;
@@ -1445,6 +1457,7 @@ test("reading voice history retains native row anchoring when older messages are
     });
   const visible = row("visible", 20);
   x.assistant.history!.messages = [visible];
+  x.assistant.history!.before_seq = 20;
   x.harness.render();
   x.button("Open voice call")!.props.onPress();
   await x.harness.settle();
@@ -1455,6 +1468,7 @@ test("reading voice history retains native row anchoring when older messages are
     0,
   );
   x.assistant.history!.messages = [row("older", 19), visible];
+  x.assistant.history!.before_seq = null;
   x.harness.render();
   assert.equal(
     list().props.maintainVisibleContentPosition?.minIndexForVisible,
@@ -2649,7 +2663,7 @@ test("the real transcript inserts a context-reset note at its boundary and rende
     render({ item: { ...messages[1], continuation_of: "ack" }, index: 1 }),
   );
   assert.equal(
-    continuation.props.children.join(""),
+    elements(continuation).find((node) => node.props.accessibilityLiveRegion === "polite")?.props.children.join(""),
     "Continuing after your decision",
   );
   x.harness.unmount();
@@ -3252,6 +3266,39 @@ test("home composer sends to NyxBot and adoption leaves a normal chat with its o
   x.assistant.openConversation(A);
   x.harness.render();
   assert.equal(x.input().props.value, "Draft for the adopted thread");
+  x.harness.unmount();
+});
+
+test("the first send carries the same list and reply key through draft adoption", () => {
+  const x = setup(undefined, false);
+  const list = () => x.all().find((node) => node.type === "FlatList")!;
+  x.assistant.sending = true;
+  x.assistant.live = { localReplyKey: "first-send", cursor: 0, blocks: [] };
+  x.harness.render();
+  const listKey = list().key;
+  const replyKey = list().props.keyExtractor(list().props.data.at(-1));
+
+  x.assistant.live = {
+    ...x.assistant.live, conversationId: A, turnId: "first-turn", messageId: "first-message",
+  };
+  x.adopt(A);
+  assert.equal(list().key, listKey);
+  assert.equal(list().props.keyExtractor(list().props.data.at(-1)), replyKey);
+  x.harness.unmount();
+});
+
+test("a terminal reply awaiting history keeps its body without the working status", () => {
+  const x = setup(A, false);
+  x.assistant.live = {
+    conversationId: A, turnId: "terminal-turn", messageId: "reply", terminal: "completed",
+    cursor: 3, localReplyKey: "pending-save", blocks: [{ id: "b", index: 0, text: "Complete reply" }],
+  };
+  x.harness.render();
+  const list = x.all().find((node) => node.type === "FlatList")!;
+  const item = list.props.data.at(-1);
+  const row = elements(expand(list.props.renderItem({ item, index: list.props.data.length - 1 })));
+  assert.equal(row.find((node) => node.type === "ReplyBody")?.props.text, "Complete reply");
+  assert.equal(row.some((node) => node.type === "AssistantTurnStatus"), false);
   x.harness.unmount();
 });
 

@@ -480,7 +480,9 @@ export const TextBlock = memo(function TextBlock({
   // live tail is re-parsed per frame. Splitting is refused wherever it could
   // change meaning, in which case this is a whole-text parse as before.
   const { prefix, tail } = useMemo(
-    () => allowHandoff ? { prefix: "", tail: revealed } : splitStableMarkdown(revealed),
+    () => allowHandoff && revealed.includes("nyxbot-handoff")
+      ? { prefix: "", tail: revealed }
+      : splitStableMarkdown(revealed),
     [revealed, allowHandoff],
   );
 

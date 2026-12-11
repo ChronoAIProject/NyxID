@@ -1857,10 +1857,30 @@ intact. Each recovering turn buffers up to 512 deltas and 256 KiB of UTF-16
 text and block IDs. Exceeding either limit discards the buffer and requires
 a checkpoint covering all missing events and withheld deltas. A full block
 can also restore the text.
+If a gap obscures a new reply's start, the received block identifies the reply.
+Recovery requires a checkpoint for that same turn, reply and block.
 History checkpoints also provide partial replies after reload or connection
 loss, including across replicas.
-A durable reply discovered through history immediately replaces a stalled live
-view and closes its reader. Recovery never resends the initiating request.
+Web keeps an explicitly active turn running, including after reload and between
+durable replies. Once current history shows the turn idle, its durable replies
+can replace a stalled live view and close its reader. If a gap obscured the
+new reply's start, settlement requires its exact ordinary reply ID in the
+idle history for that turn. A terminal stream event
+settles its turn immediately, and later history or index snapshots for that
+turn cannot restore activity. Recovery never resends the initiating request.
+Web and mobile show an ordinary assistant reply as one transcript row from
+generation through persistence. The row retains a render key through an API
+message ID change. Reconciliation is scoped to the conversation and turn, with
+the reply ID resolving ambiguity. When a Web turn streams multiple replies,
+each keeps its own row and key. Persisting an earlier reply does not stop the
+reader for a later reply in that turn. Mobile keeps terminal text visible
+without the working indicator while it retries history until the reply is saved.
+Durable sequence controls message order and
+older pages preserve the reading anchor. TanStack Virtual measures Web rows and
+FlatList owns the native reading anchor while follow mode is paused. Loading
+an earlier page also preserves the measured position of the first loaded
+message as the pagination control and virtualized cell measurements change.
+Failed or empty pages release the measured anchor.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
 (two seconds without them). The notification stream reconnects after 45 seconds

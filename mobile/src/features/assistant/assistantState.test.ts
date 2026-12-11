@@ -218,3 +218,30 @@ test("model approval refusal has specific fallback copy for live turns", () => {
   assert.match(storedAssistantError("model_approval_required"), /Review Approval settings/);
   assert.match(storedAssistantError("unknown-future-code"), /could not complete/);
 });
+
+test("late active checkpoints cannot restore a saved reply after reconnect", () => {
+  const saved = history([1]);
+  saved.messages.push({ ...message(2, "assistant", "The full reply"), id: "durable" });
+  const stale = history([1]);
+  stale.conversation.active_turn = {
+    turn_id: "turn-1", started_at: stale.conversation.created_at, attachments: [], activities: [],
+    reply: { message_id: "stream", block_id: "b", cursor: 3, text: "The" },
+  };
+  const latest = mergeAssistantHistory(saved, stale);
+  assert.equal(latest.conversation.active_turn, null);
+  assert.equal(latest.messages, saved.messages);
+  assert.equal(latest.messages[1]?.text, "The full reply");
+});
+
+test("an older page retains the newest active checkpoint and unchanged rows", () => {
+  const latest = history([3, 4], 3);
+  latest.conversation.active_turn = {
+    turn_id: "turn-live", started_at: latest.conversation.created_at, attachments: [], activities: [],
+    reply: { message_id: "r", block_id: "b", cursor: 9, text: "Current text" },
+  };
+  const older = history([1, 2, 3]);
+  const merged = mergeAssistantHistory(latest, older, true);
+  assert.deepEqual(merged.messages.map(({ seq }) => seq), [1, 2, 3, 4]);
+  assert.equal(merged.messages[2], latest.messages[0]);
+  assert.equal(merged.conversation.active_turn, latest.conversation.active_turn);
+});

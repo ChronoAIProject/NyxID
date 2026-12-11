@@ -1,5 +1,18 @@
+import { longMarkdownPrefix, longMarkdownTail, markdownAppendCases } from "../../../../../shared/assistantStreamingFixtures";
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+const parsed = vi.hoisted(() => [] as string[]);
+vi.mock("react-markdown", async (original) => {
+  const actual = await original<typeof import("react-markdown")>();
+  return {
+    ...actual,
+    default: (props: React.ComponentProps<typeof actual.default>) => {
+      parsed.push(props.children ?? "");
+      return <actual.default {...props} />;
+    },
+  };
+});
 import { splitStableMarkdown } from "@/lib/assistant/markdown-stream";
 
 /**
@@ -105,5 +118,39 @@ describe("TextBlock splitting", () => {
       const whole = await renderTextBlock(text, { split: false });
       expect(split, `diverged at ${String(length)} chars`).toBe(whole);
     }
+  });
+});
+
+describe("shared streaming Markdown workload", () => {
+  it.each(markdownAppendCases)("matches full rendering after each append for %s", async (_name, chunks) => {
+    let text = "";
+    for (const chunk of chunks) {
+      text += chunk;
+      expect(await renderTextBlock(text, { split: true })).toBe(await renderTextBlock(text, { split: false }));
+    }
+  });
+
+  it("parses the long prefix once and keeps its heading and list mounted", async () => {
+    vi.doUnmock("@/lib/assistant/markdown-stream");
+    vi.resetModules();
+    const { TextBlock } = await import("@/components/assistant/blocks/text-block");
+    parsed.length = 0;
+    let tail: string = longMarkdownTail[0];
+    const view = render(<TextBlock text={longMarkdownPrefix + tail} />);
+    const heading = view.getByRole("heading", { name: "Status" });
+    const list = view.getByText("Nested detail");
+    for (const chunk of longMarkdownTail.slice(1)) {
+      tail += chunk;
+      view.rerender(<TextBlock text={longMarkdownPrefix + tail} />);
+    }
+    expect(view.getByRole("heading", { name: "Status" })).toBe(heading);
+    expect(view.getByText("Nested detail")).toBe(list);
+    expect(parsed).toHaveLength(5);
+    expect(parsed.filter((text) => text.startsWith("# Status"))).toHaveLength(1);
+    for (let count = 1; count <= longMarkdownTail.length; count += 1) {
+      expect(await renderTextBlock(longMarkdownPrefix + longMarkdownTail.slice(0, count).join(""), { split: false })).toContain("Nested detail");
+    }
+    expect(parsed).toHaveLength(9);
+    expect(parsed.filter((text) => text.startsWith("# Status"))).toHaveLength(5);
   });
 });

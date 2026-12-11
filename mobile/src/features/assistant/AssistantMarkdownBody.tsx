@@ -1,16 +1,22 @@
 import { useAppLanguage } from "../../i18n/LanguageProvider";
-import { memo, useCallback, useContext, useMemo, useRef } from "react";
+import { memo, useCallback, useContext, useMemo, useRef, type ReactNode } from "react";
 import {
   AccessibilityInfo,
   findNodeHandle,
   Linking,
   ScrollView,
+  StyleSheet,
   Text,
   View,
 } from "react-native";
-import Markdown, {
+import {
+  AstRenderer,
   MarkdownIt,
+  parser,
+  removeTextStyleProps,
   renderRules,
+  styles as defaultMarkdownStyles,
+  type ASTNode,
   type RenderRules,
 } from "react-native-markdown-display";
 import * as WebBrowser from "expo-web-browser";
@@ -28,37 +34,49 @@ import {
   safeAssistantLinkUrl,
 } from "./assistantMarkdown";
 
+import { splitStableMarkdown } from "../../../../shared/assistantMarkdownStream";
+
 const markdown = configureAssistantMarkdown(
   MarkdownIt(assistantMarkdownOptions),
 );
-type MarkdownNode = {
-  type?: string;
-  content?: string;
-  attributes?: Record<string, string>;
-  children?: MarkdownNode[];
-};
+// The published declaration describes a single node and View, but parser
+// passes the root's children to the supplied projection and returns its result.
+const parseNodes = parser as unknown as (
+  text: string,
+  project: (nodes: ASTNode[]) => ASTNode[],
+  tokenizer: typeof markdown,
+) => ASTNode[];
 
-function nodeText(node: MarkdownNode): string {
-  return (node.children ?? [])
-    .map((child) => child.content ?? nodeText(child))
-    .join("");
+function nodeText(node: ASTNode): string {
+  return node.children.map((child) => child.content ?? nodeText(child)).join("");
 }
 
-/** Connector links (hosted connect and add-service) inside one block, in reading order. */
-function connectLinks(
-  node: MarkdownNode | undefined,
-  found: { href: string; label: string }[] = [],
-) {
-  if (!node) return found;
+type ConnectLink = { href: string; label: string };
+type RenderedBlock = { type: string; content: ReactNode; links: ConnectLink[] };
+
+function connectLinks(node: ASTNode, found: ConnectLink[] = []) {
   if (node.type === "link") {
-    const href = node.attributes?.href ?? "";
+    const href = node.attributes.href ?? "";
     const target = assistantLinkTarget(href, firstPartyFrontendUrls());
     if (target?.kind === "connect" || target?.kind === "service")
       found.push({ href, label: assistantLinkLabel(target, nodeText(node)) });
     return found;
   }
-  for (const child of node.children ?? []) connectLinks(child, found);
+  for (const child of node.children) connectLinks(child, found);
   return found;
+}
+
+function renderMarkdownBlocks(text: string, renderer: AstRenderer): RenderedBlock[] {
+  if (!text) return [];
+  const nodes = parseNodes(text, (result) => result, markdown);
+  const body = { type: "body", children: nodes };
+  return nodes.map((node) => ({
+    type: node.type,
+    // The enclosing View owns the global block position. A block can move
+    // across the parse boundary without changing keys in its own subtree.
+    content: renderer.renderNode({ ...node, index: 0 }, [body]),
+    links: connectLinks(node),
+  }));
 }
 
 function openLink(url: string) {
@@ -91,9 +109,11 @@ function replyRenderRules(overrides: RenderRules): RenderRules {
 export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
   text,
   onLinkPress = openLink,
+  reusePrefix = true,
 }: {
   text: string;
   onLinkPress?: (url: string) => boolean;
+  reusePrefix?: boolean;
 }) {
   const { t } = useAppLanguage();
   const { colors } = useTheme();
@@ -180,47 +200,8 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
   const rules = useMemo(() => {
     const overrides: RenderRules = {
       ...assistantSelectableMarkdown,
-      body: (node, children, _parents, styles) => {
-        // Each connector link gets one button under the block that names it.
-        const shown = new Set<string>();
-        return (
-          <View key={node.key} style={styles._VIEW_SAFE_body}>
-            {children.map((child, index) => {
-              const type = node.children[index]?.type ?? "";
-              const previous = node.children[index - 1]?.type ?? "";
-              const gap =
-                index === 0
-                  ? 0
-                  : type === "heading1"
-                    ? 20
-                    : type.startsWith("heading")
-                      ? 16
-                      : previous.startsWith("heading")
-                        ? 8
-                        : 12;
-              const connect = [];
-              for (const link of connectLinks(node.children[index])) {
-                if (shown.has(link.href)) continue;
-                shown.add(link.href);
-                connect.push(link);
-              }
-              return (
-                <View key={`${type}-${index}`} style={{ marginTop: gap }}>
-                  {child}
-                  {connect.map(({ href, label }) => (
-                    <AssistantConnectButton
-                      key={href}
-                      label={label}
-                      href={href}
-                      onPress={(trigger) => openHref(href, trigger)}
-                    />
-                  ))}
-                </View>
-              );
-            })}
-          </View>
-        );
-      },
+      blocklink: (node, children, parents, styles) =>
+        renderRules.blocklink?.(node, children, parents, styles, onLinkPress),
       link: (node, children) => {
         const target = assistantLinkTarget(
           node.attributes.href,
@@ -483,16 +464,49 @@ export const AssistantMarkdownBody = memo(function AssistantMarkdownBody({
       ),
     };
     return replyRenderRules(overrides);
-  }, [markdownStyle, colors, openHref, t]);
+  }, [markdownStyle, colors, onLinkPress, openHref, t]);
+  const styles = useMemo(() => {
+    const merged: typeof defaultMarkdownStyles = { ...defaultMarkdownStyles, ...markdownStyle };
+    for (const [name, defaults] of Object.entries(defaultMarkdownStyles)) {
+      merged[name] = { ...defaults, ...merged[name] };
+    }
+    for (const [name, style] of Object.entries(merged)) {
+      merged[`_VIEW_SAFE_${name}`] = removeTextStyleProps(style);
+    }
+    return StyleSheet.create(merged);
+  }, [markdownStyle]);
+  const renderer = useMemo(() => new AstRenderer(rules, styles), [rules, styles]);
+  const { prefix, tail } = reusePrefix ? splitStableMarkdown(text) : { prefix: "", tail: text };
+  const settled = useMemo(() => renderMarkdownBlocks(prefix, renderer), [prefix, renderer]);
+  const live = useMemo(() => renderMarkdownBlocks(tail, renderer), [tail, renderer]);
+  const shown = new Set<string>();
+  const blocks = [...settled, ...live];
+
   return (
-    <Markdown
-      markdownit={markdown}
-      mergeStyle
-      style={markdownStyle}
-      rules={rules}
-      onLinkPress={onLinkPress}
-    >
-      {text}
-    </Markdown>
+    <View style={styles._VIEW_SAFE_body}>
+      {blocks.map(({ type, content, links }, index) => {
+        const previous = blocks[index - 1]?.type ?? "";
+        const gap = index === 0 ? 0 : type === "heading1" ? 20
+          : type.startsWith("heading") ? 16 : previous.startsWith("heading") ? 8 : 12;
+        const connect = links.filter(({ href }) => {
+          if (shown.has(href)) return false;
+          shown.add(href);
+          return true;
+        });
+        return (
+          <View key={`${type}-${index}`} style={{ marginTop: gap }}>
+            {content}
+            {connect.map(({ href, label }) => (
+              <AssistantConnectButton
+                key={href}
+                label={label}
+                href={href}
+                onPress={(trigger) => openHref(href, trigger)}
+              />
+            ))}
+          </View>
+        );
+      })}
+    </View>
   );
 });

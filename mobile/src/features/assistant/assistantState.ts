@@ -1,3 +1,4 @@
+import { findTurnReply } from "../../../../shared/assistantReplyIdentity";
 import allowedCardContinuation from "../../../../shared/allowed-card-continuation.json";
 import { translateApp } from "../../i18n/appTranslation";
 import type {
@@ -17,7 +18,22 @@ export function mergeAssistantHistory(
   const messages = new Map(
     previous.messages.map((message) => [message.seq, message]),
   );
-  for (const message of page.messages) messages.set(message.seq, message);
+  for (const message of page.messages) {
+    const existing = messages.get(message.seq);
+    if (!existing || JSON.stringify(existing) !== JSON.stringify(message))
+      messages.set(message.seq, message);
+  }
+  const rows = [...messages.values()].sort((a, b) => a.seq - b.seq);
+  const incoming = page.conversation.active_turn;
+  const prior = previous.conversation.active_turn;
+  let active = olderPage ? prior : incoming;
+  if (active && findTurnReply(rows, active.turn_id, active.reply?.message_id)) {
+    active = prior && !findTurnReply(rows, prior.turn_id, prior.reply?.message_id) ? prior : null;
+  }
+  if (active && prior?.turn_id === active.turn_id &&
+      (prior.reply?.cursor ?? 0) > (active.reply?.cursor ?? 0)) {
+    active = { ...active, reply: prior.reply };
+  }
   const previousEnd = previous.messages.at(-1)?.seq;
   const pageStart = page.messages[0]?.seq;
   // A long background interval can create more than one latest page. Keep
@@ -30,7 +46,13 @@ export function mergeAssistantHistory(
   return {
     ...page,
     before_seq: olderPage || newGap ? page.before_seq : previous.before_seq,
-    messages: [...messages.values()].sort((a, b) => a.seq - b.seq),
+    conversation: { ...page.conversation, active_turn: active },
+    messages: rows.length === previous.messages.length &&
+      rows.every((row, index) => row === previous.messages[index]) ? previous.messages : rows,
+    acknowledgements: JSON.stringify(previous.acknowledgements) === JSON.stringify(page.acknowledgements)
+      ? previous.acknowledgements : page.acknowledgements,
+    cma_operations: JSON.stringify(previous.cma_operations) === JSON.stringify(page.cma_operations)
+      ? previous.cma_operations : page.cma_operations,
   };
 }
 
