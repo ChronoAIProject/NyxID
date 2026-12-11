@@ -18,6 +18,8 @@ use std::sync::{
 
 #[path = "mcp_retry_defensive_tests.rs"]
 mod retry_defensive;
+#[path = "mcp_skill_runtime_chain_tests.rs"]
+mod skill_runtime_chain;
 #[path = "mcp_skill_source_tests.rs"]
 mod skill_source;
 #[path = "mcp_zoho_lark_transfer_tests.rs"]

@@ -1,6 +1,9 @@
 #[path = "assistant_skill_authoring_tests/historical.rs"]
 mod historical;
 
+#[path = "assistant_skill_authoring_tests/runtime_chain.rs"]
+pub(crate) mod runtime_chain;
+
 use super::*;
 use crate::{
     models::{
