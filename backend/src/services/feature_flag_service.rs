@@ -97,7 +97,7 @@ pub const CMA_SANDBOX_RATE_SYNC_FLAG_KEY: &str = "experimental:cma-sandbox-rate-
 const CMA_SANDBOX_RATE_SYNC_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: CMA_SANDBOX_RATE_SYNC_FLAG_KEY,
     description: "Synchronize CMA Sandbox rate cards to Lago (global only). Disabling preserves existing rates and does not change billing admission gates.",
-    default_enabled: true,
+    default_enabled: false,
 };
 
 pub const CRASH_REPORTS_FLAG_KEY: &str = "diagnostics:crash-reports";

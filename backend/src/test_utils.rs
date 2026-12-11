@@ -2082,6 +2082,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         cloud_response_cache_max_entry_bytes: 1024 * 1024,
         cloud_response_cache_max_entries: 256,
         billing_enabled: false,
+        sandbox_usage: Default::default(),
         billing_allocations_enabled: false,
         billing_stripe_purchases: None,
         billing_stripe_checkout_buyer_details: false,

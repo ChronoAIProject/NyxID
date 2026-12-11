@@ -489,6 +489,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Install the additive Sandbox usage schema, then exit.
+    MigrateSandboxUsage,
     /// Create or disable the environment-managed browser SSO registration.
     BrowserSsoClient {
         #[arg(long)]
@@ -655,6 +657,13 @@ async fn server_run(cli: Cli) {
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
     config.validate_metrics_config();
+    config
+        .sandbox_usage
+        .validate(
+            config.billing_enabled,
+            config.billing_reconcile_interval_secs,
+        )
+        .expect("Invalid Sandbox usage configuration");
     if config.trusted_proxy_ips.is_empty() {
         tracing::warn!(
             "TRUSTED_PROXY_IPS is empty; forwarded client IPs and Cloudflare country headers cannot be verified. Requester attribution will be unavailable when the observed peer is an internal proxy, and strict public per-IP limits may collapse to that proxy address."
@@ -671,6 +680,12 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    if matches!(post_db_command, Some(Commands::MigrateSandboxUsage)) {
+        services::billing::sandbox_usage::schema::migrate(&db)
+            .await
+            .expect("Sandbox usage schema migration failed");
+        return;
+    }
     let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
         .await
         .expect("Failed to resolve browser cookie configuration");
@@ -1246,6 +1261,10 @@ async fn server_run(cli: Cli) {
         db.clone(),
         Arc::new(config.clone()),
     ));
+    billing
+        .prepare_sandbox_usage_debit()
+        .await
+        .expect("Sandbox usage debit prerequisites are not ready");
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await
@@ -1515,6 +1534,8 @@ async fn server_run(cli: Cli) {
         state.jobs.billing_reconcile.clone(),
     );
     state.billing.spawn_refresh_worker();
+    let _sandbox_validation_worker =
+        services::billing::sandbox_usage::validation::spawn(&state.db, &state.config);
     services::billing::wallet_setup::spawn(state.billing.clone(), state.db.clone());
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
         .await

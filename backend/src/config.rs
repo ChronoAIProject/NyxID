@@ -754,6 +754,7 @@ pub struct AppConfig {
     /// Master billing switch. P1 uses this only as passive configuration;
     /// later phases wire the charging gate behind it.
     pub billing_enabled: bool,
+    pub(crate) sandbox_usage: crate::services::billing::sandbox_usage::Config,
     pub billing_stripe_purchases: Option<crate::services::billing::stripe::StripeSettings>,
     pub billing_stripe_checkout_buyer_details: bool,
     pub billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy,
@@ -1869,6 +1870,11 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES),
             billing_enabled: parse_bool_env("BILLING_ENABLED", false),
+            sandbox_usage: crate::services::billing::sandbox_usage::Config {
+                ingest: parse_bool_env("BILLING_SANDBOX_USAGE_INGEST_ENABLED", false),
+                debit: parse_bool_env("BILLING_SANDBOX_USAGE_DEBIT_ENABLED", false),
+                namespace: env::var("BILLING_SANDBOX_USAGE_PRODUCER_NAMESPACE").ok(),
+            },
             billing_stripe_purchases,
             billing_stripe_checkout_buyer_details: parse_bool_env("BILLING_STRIPE_CHECKOUT_BUYER_DETAILS", false),
             billing_country_tax: crate::services::billing::country_tax::CountryTaxPolicy::from_env(),
@@ -2526,6 +2532,7 @@ mod tests {
             cloud_response_cache_max_entries:
                 crate::services::cloud_response_cache::DEFAULT_MAX_ENTRIES,
             billing_enabled: false,
+            sandbox_usage: Default::default(),
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
             billing_stripe_checkout_buyer_details: false,

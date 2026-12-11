@@ -20,6 +20,7 @@ use crate::{
 
 mod evidence;
 mod prices;
+pub(super) use prices::verify_provider_prices;
 mod windows;
 
 #[cfg(test)]
@@ -99,6 +100,16 @@ pub struct ProducerAuthority {
     credential_generation: i64,
     service_id: String,
     settings_revision: i64,
+    required_scope: &'static str,
+}
+
+impl ProducerAuthority {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(super) fn service_id(&self) -> &str {
+        &self.service_id
+    }
 }
 
 pub async fn authorize_producer(
@@ -107,8 +118,18 @@ pub async fn authorize_producer(
     scopes: &str,
     token_jti: &str,
 ) -> AppResult<ProducerAuthority> {
+    authorize_producer_for_scope(db, actor_id, scopes, token_jti, WRITE_SCOPE).await
+}
+
+pub(super) async fn authorize_producer_for_scope(
+    db: &Database,
+    actor_id: &str,
+    scopes: &str,
+    token_jti: &str,
+    required_scope: &'static str,
+) -> AppResult<ProducerAuthority> {
     use crate::models::service_account::{COLLECTION_NAME, ServiceAccount, ServiceAccountPurpose};
-    if !scopes.split_whitespace().any(|s| s == WRITE_SCOPE) || token_jti.is_empty() {
+    if !scopes.split_whitespace().any(|s| s == required_scope) || token_jti.is_empty() {
         return Err(AppError::Forbidden(
             "Sandbox billing requires an authorized producer".into(),
         ));
@@ -123,7 +144,7 @@ pub async fn authorize_producer(
         || !account
             .allowed_scopes
             .split_whitespace()
-            .any(|s| s == WRITE_SCOPE)
+            .any(|s| s == required_scope)
     {
         return Err(AppError::Forbidden(
             "Sandbox billing producer scope is unavailable".into(),
@@ -135,15 +156,15 @@ pub async fn authorize_producer(
         credential_generation: account.credential_generation,
         service_id: settings.service_id,
         settings_revision: settings.revision,
+        required_scope,
     })
 }
 
-async fn fence_producer(
+pub(super) async fn fence_producer(
     db: &Database,
     session: &mut ClientSession,
     producer: &ProducerAuthority,
 ) -> AppResult<()> {
-    use crate::models::service_account::{COLLECTION_NAME, ServiceAccount, ServiceAccountPurpose};
     let changed = db.collection::<Document>(crate::models::sandbox_billing_settings::COLLECTION_NAME).update_one(
         doc! {"_id": &producer.service_id, "authorized_producer_service_account_id": &producer.id, "revision": producer.settings_revision},
         doc! {"$inc": {"admission_revision": 1_i64}},
@@ -153,34 +174,14 @@ async fn fence_producer(
             "Sandbox producer authorization changed".into(),
         ));
     }
-    let account = db
-        .collection::<ServiceAccount>(COLLECTION_NAME)
-        .find_one(doc! {"_id":&producer.id,"is_active":true,})
-        .session(&mut *session)
-        .await?
-        .ok_or_else(|| AppError::Forbidden("Sandbox billing producer changed".into()))?;
-    if account.credential_generation != producer.credential_generation
-        || account.purpose != ServiceAccountPurpose::General
-        || !account
-            .allowed_scopes
-            .split_whitespace()
-            .any(|s| s == WRITE_SCOPE)
-    {
-        return Err(AppError::Forbidden(
-            "Sandbox billing producer scope was removed".into(),
-        ));
-    }
-    let changed = db
-        .collection::<Document>(COLLECTION_NAME)
-        .update_one(
-            doc! {"_id":&producer.id,"is_active":true,},
-            doc! {"$inc":{"sandbox_billing_revision":1_i64}},
-        )
-        .session(&mut *session)
-        .await?;
-    if changed.matched_count != 1 {
-        return Err(conflict("Sandbox producer admission raced"));
-    }
+    fence_producer_account(
+        db,
+        session,
+        &producer.id,
+        producer.required_scope,
+        Some(producer.credential_generation),
+    )
+    .await?;
     // AuthUser verified this persisted JWT. Touch it so revocation conflicts
     // with the same transaction, rather than admitting from a stale extractor.
     let token = db.collection::<crate::models::service_account_token::ServiceAccountToken>(crate::models::service_account_token::COLLECTION_NAME)
@@ -191,7 +192,7 @@ async fn fence_producer(
         || !token
             .scope
             .split_whitespace()
-            .any(|scope| scope == WRITE_SCOPE)
+            .any(|scope| scope == producer.required_scope)
     {
         return Err(AppError::Forbidden(
             "Sandbox producer token authority changed".into(),
@@ -209,6 +210,45 @@ async fn fence_producer(
         return Err(AppError::Forbidden(
             "Sandbox producer token is no longer active".into(),
         ));
+    }
+    Ok(())
+}
+
+pub(super) async fn fence_producer_account(
+    db: &Database,
+    session: &mut ClientSession,
+    producer_id: &str,
+    scope: &str,
+    expected_generation: Option<i64>,
+) -> AppResult<()> {
+    use crate::models::service_account::{COLLECTION_NAME, ServiceAccount, ServiceAccountPurpose};
+    let account = db
+        .collection::<ServiceAccount>(COLLECTION_NAME)
+        .find_one(doc! {"_id":producer_id,"is_active":true})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| AppError::Forbidden("Sandbox billing producer changed".into()))?;
+    if expected_generation.is_some_and(|generation| generation != account.credential_generation)
+        || account.purpose != ServiceAccountPurpose::General
+        || !account
+            .allowed_scopes
+            .split_whitespace()
+            .any(|s| s == scope)
+    {
+        return Err(AppError::Forbidden(
+            "Sandbox billing producer scope was removed".into(),
+        ));
+    }
+    let changed = db
+        .collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":producer_id,"is_active":true},
+            doc! {"$inc":{"sandbox_billing_revision":1_i64}},
+        )
+        .session(&mut *session)
+        .await?;
+    if changed.matched_count != 1 {
+        return Err(conflict("Sandbox producer admission raced"));
     }
     Ok(())
 }

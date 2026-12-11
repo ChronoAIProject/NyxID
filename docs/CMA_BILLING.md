@@ -16,8 +16,9 @@ charge synchronization, rate cache and chained audit infrastructure.
 
 The seed is idempotent, audited, and never overwrites runtime changes. It does
 not enable billing. There is no separate wallet or top-up path. Ordinary HTTP
-proxy calls cannot create allocation-time usage; these units require dedicated
-window admission. Zero-price trials stay outside paid admission.
+proxy calls cannot create allocation-time usage. Sandbox usage reaches the
+existing meter through dedicated window admission or the raw evidence API.
+Zero-price trials stay outside paid admission.
 
 ## Authority and account eligibility
 
@@ -71,6 +72,53 @@ Readback verifies exactly one standard
 charge per metric, the accepted exact price, no charge filters/minimums/proration,
 and nonrecurring `sum_agg(quantity)` definitions. Missing proof, stale cache,
 partial sync and provider failures deny new admission.
+
+## Raw usage evidence
+
+Raw evidence capture uses the same authorized General-purpose producer account.
+The issued token and live account require *billing:sandbox-usage:write* for
+submissions and *billing:sandbox-usage:read* for reads and capability discovery.
+The configured producer namespace and NyxID JWT issuer bind received evidence.
+Raw custody operates independently of the wallet and payment provider.
+
+The operations live under */api/v1/billing/sandboxes*.
+
+| Operation | Result |
+| --- | --- |
+| OPTIONS /usage-events | Returns supported event schema versions and the receipt and completeness versions. |
+| POST /usage-events | Persists one exact UTF-8 JSON event and returns a receipt. |
+| GET /usage-receipts/{event_id} | Returns the same receipt and current processing status. |
+| GET /usage-cursors/{stream_id} | Returns contiguous custody and validation positions and paged gaps. |
+| POST /usage-completeness | Persists one immutable, revisioned completeness statement. |
+| GET /usage-completeness/{statement_id} | Returns its receipt and current validation status. |
+
+The request limit is 512 KiB. The receiver accepts allocated schemas 1 and 2
+and measured schema 1. It rejects duplicate JSON members, unknown fields and
+noncanonical integer representations. Every receipt hashes the exact accepted
+bytes and is returned after majority-journaled custody. First custody returns
+201. Identical bytes replay with 200 and the original receipt. Conflicting
+event identities, stream positions or statement revisions return 409.
+Reads use *Cache-Control: private, no-store*. An invalidated cursor page
+returns 409 and the producer starts with an unpaged read. GET and OPTIONS
+reject nonempty bodies with 400 and `{"error":"invalid_request"}`.
+Completeness scope, capture and interval times use whole-second boundaries.
+
+Validation checks the stream chain, trusted owner binding and completeness
+references. Receipt processing advances independently of custody. Financial
+application requires validated allocated schema 2 and an authorized prospective
+policy epoch. Schema 1 and measured usage remain shadow. For eligible slices,
+one application applies a metric revision once across policy epochs. Corrections
+use the original prices and apply the difference. The existing wallet,
+meter, delivery and audit ledger record the same transaction. The balance
+calculation subtracts pending Lago exposure until provider reconciliation.
+A provider snapshot waits while outstanding raw deliveries could cause a
+partial balance refresh to count already-applied usage twice.
+Both raw usage switches default off. The one-shot `nyxid-server migrate-sandbox-usage`
+command installs the versioned indexes and readiness marker before opt-in.
+Ordinary startup leaves that schema untouched. Debit requires a positive billing
+reconciliation interval. Turning either raw switch off pauses delivery of queued
+raw meter rows and preserves their pending wallet exposure and receipts.
+See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ## Producer API
 

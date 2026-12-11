@@ -4,6 +4,7 @@ use crate::{
     services::{
         audit_service::AuditActor,
         billing::sandbox_rates::{self, PublishRateCard},
+        feature_flag_service::{self as flags, CMA_SANDBOX_RATE_SYNC_FLAG_KEY, FlagTarget},
     },
 };
 use std::collections::BTreeMap;
@@ -184,6 +185,16 @@ async fn rate_change_caps_coverage_and_preserves_delayed_usage_at_accepted_price
         },
         &actor(&f),
         &[42; 32],
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.billing.retry_sandbox_rate_cards().await.unwrap(), 0);
+    flags::set_platform_override(
+        &f.db,
+        CMA_SANDBOX_RATE_SYNC_FLAG_KEY,
+        &FlagTarget::Global,
+        true,
+        &f.owner,
     )
     .await
     .unwrap();

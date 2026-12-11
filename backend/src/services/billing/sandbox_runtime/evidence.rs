@@ -182,6 +182,11 @@ pub(in crate::services::billing) async fn verify_usage_provider_rate(
     if !METRICS.contains(&row.metric) {
         return Ok(None);
     }
+    if super::super::sandbox_usage::application::is_raw_origin(row) {
+        return super::super::sandbox_usage::provider::verify_delivery(db, lago, row)
+            .await
+            .map(Some);
+    }
     let window = db.collection::<SandboxBillingWindow>(WINDOW_COLLECTION)
         .find_one(doc! {"_id":&row.billing_request_id,"owner_id":&row.billing_owner_id,"finalized_at":{"$ne":bson::Bson::Null}})
         .await?.ok_or_else(|| unavailable("Sandbox usage lacks accepted evidence"))?;

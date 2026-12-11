@@ -557,6 +557,21 @@ impl BillingReconciler {
                 runtime_billing.retry_sandbox_rate_cards().await,
             )
             .unwrap_or_default();
+        if self.config.sandbox_usage.debit_enabled() {
+            for _ in 0..32 {
+                if !continue_reconcile() {
+                    break;
+                }
+                let applied = runtime_billing.apply_sandbox_usage().await.map_err(|_| {
+                    AppError::BillingProviderUnavailable(
+                        "Sandbox usage application deferred".into(),
+                    )
+                });
+                if report.record("sandbox_application", applied) == Some(false) {
+                    break;
+                }
+            }
+        }
         if !continue_reconcile() {
             return Ok(stats);
         }
@@ -785,17 +800,24 @@ impl BillingReconciler {
             tracing::warn!(error = %error, "usage delivery receipt repair deferred");
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
+        let mut filter = doc! {
+            "status": "finalized",
+            "released": true,
+            "lago_acked": false,
+            "wallet_id": { "$ne": null },
+            "quantity": { "$ne": null },
+            "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
+        };
+        if !self.config.sandbox_usage.debit_enabled() {
+            filter.insert(
+                "operation",
+                doc! {"$ne": super::sandbox_usage::application::RAW_ORIGIN},
+            );
+        }
         let rows: Vec<Document> = self
             .db
             .collection::<Document>(USAGE_METER)
-            .find(doc! {
-                "status": "finalized",
-                "released": true,
-                "lago_acked": false,
-                "wallet_id": { "$ne": null },
-                "quantity": { "$ne": null },
-                "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
-            })
+            .find(filter)
             .sort(doc! { "updated_at": 1 })
             .limit(MAX_RECONCILE_PUSH_BATCH)
             .await?
@@ -818,6 +840,7 @@ impl BillingReconciler {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
+                            && !super::sandbox_usage::application::is_raw_origin(&row)
                             && funding.lago_billable_quantity_micros.unwrap_or_default() <= 0
                     }) {
                         mark_lago_acked(&self.db, &row.id).await?;
@@ -1189,6 +1212,7 @@ mod tests {
     pub(super) fn billing_enabled_config() -> crate::config::AppConfig {
         crate::config::AppConfig {
             billing_enabled: true,
+            sandbox_usage: Default::default(),
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
             ..test_app_config()

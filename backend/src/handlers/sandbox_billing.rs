@@ -17,6 +17,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+mod raw_usage;
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/quotes", post(quote))
@@ -25,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/cursors/{sandbox_id}", get(cursor))
         .route("/windows/{window_id}/evidence", post(evidence))
         .layer(DefaultBodyLimit::max(512 * 1024))
+        .merge(raw_usage::router())
 }
 
 async fn authorize(state: &AppState, auth: &AuthUser) -> AppResult<ProducerAuthority> {
