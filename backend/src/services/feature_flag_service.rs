@@ -1553,7 +1553,11 @@ pub(crate) fn reset_unready_flag_throttle() {
 /// Readiness gates admin activation; existing flag reads remain available.
 /// Throttle locally before diagnostic I/O, then share a one-minute emission
 /// window per flag across replicas so enabled flags that cannot serve remain visible.
-async fn warn_if_flag_in_effect_unready(db: &mongodb::Database, user_id: &str, flag_key: &str) {
+pub(super) async fn warn_if_flag_in_effect_unready(
+    db: &mongodb::Database,
+    user_id: &str,
+    flag_key: &str,
+) {
     let throttle_key = flag_key.to_owned();
     // Isolated test databases model independent deployments in one process.
     #[cfg(test)]

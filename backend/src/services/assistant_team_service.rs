@@ -3715,7 +3715,14 @@ pub(crate) async fn summaries_for_agents(
     let by_thread = request_agents(db, owner, &requests, &rows).await?;
     let mut running = match snapshot {
         Some(_) => BTreeMap::new(),
-        None => running_agents(db, owner).await?,
+        None => {
+            model_policy::with_request_cohort(
+                owner.to_owned(),
+                policy_enabled,
+                running_agents(db, owner),
+            )
+            .await?
+        }
     };
     let owners = super::org_agent_service::owners_for_page(
         db,
