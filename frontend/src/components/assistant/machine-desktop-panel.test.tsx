@@ -917,7 +917,7 @@ it("refuses a long paste on a connection without chunk support and accepts a sma
   const alert = screen.getByRole("alert");
   expect(alert).toHaveTextContent(/older NyxID/i);
   expect(alert).toHaveTextContent(/8,?192/);
-  expect(alert).toHaveTextContent(/650/);
+  expect(alert).toHaveTextContent(/250/);
   expect(alert).toHaveTextContent(/update/i);
 
   pasteText(canvas, "short note");
