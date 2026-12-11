@@ -917,7 +917,7 @@ it("shows Reconnecting and keeps End call available in the composer", () => {
   mock.connectionStatus = "reconnecting";
   render(<VoicePanel threadId="thread" onClose={vi.fn()} onViewChange={vi.fn()} />);
   expect(screen.getByText("Reconnecting")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "End call", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "End call" }));
   expect(mock.end).toHaveBeenCalledOnce();
 });
 

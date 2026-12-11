@@ -83,13 +83,15 @@ class Peer {
 class Socket {
   static OPEN = 1;
   static current: Socket;
+  readonly url: URL;
   readyState = 1;
   onmessage?: (e: { data: string | ArrayBuffer }) => void;
   onclose?: () => void;
   onerror?: () => void;
   send = vi.fn();
   close = vi.fn();
-  constructor(readonly url: URL) {
+  constructor(url: URL) {
+    this.url = url;
     Socket.current = this;
   }
   snapshot(changes: Partial<typeof session> = {}) {
@@ -328,7 +330,7 @@ describe("voice media boundaries", () => {
     );
     expect(client.isClosed).toBe(false);
     expect(track.enabled).toBe(true);
-    expect(JSON.parse(Socket.current.send.mock.calls[0][0])).toMatchObject({
+    expect(JSON.parse(Socket.current.send.mock.calls[0]?.[0] ?? "null")).toMatchObject({
       type: "heartbeat",
       generation: 2,
     });
