@@ -3389,7 +3389,21 @@ pub(super) async fn model_policy_snapshot(
     if !policy::active_for_turn(&state.db, &actor, start).await? {
         return Ok(None);
     }
-    let agent = if let Some(id) = &start.conversation_id {
+    let agent = if start.origin == TurnOrigin::Group
+        && let Some(access) = start.org_access.as_ref()
+        && access.shared().is_none()
+        && let Some(id) = &start.conversation_id
+    {
+        let row = access.conversation(&state.db, &actor, id).await?;
+        if row.collaboration.is_some() {
+            return Err(crate::services::org_group_service::missing());
+        }
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .ok_or_else(crate::services::org_group_service::missing)?;
+        access.agent(&state.db, &actor, agent_id).await?
+    } else if let Some(id) = &start.conversation_id {
         let row = engine::get(&state.db, &actor, id).await?;
         team::agent_for_conversation(&state.db, &row).await?
     } else if let Some(id) = &start.agent_id {

@@ -32,6 +32,7 @@ use crate::{
     },
     services::{
         assistant_acknowledgement_service::{self as acks, ChatAuthority, Decider},
+        assistant_model_policy as model_policy,
         assistant_nyxagent::{
             self as engine, TurnError, TurnStart, excerpt, identifier, live_turn,
         },
@@ -1914,7 +1915,7 @@ async fn execute_authorized_tool_impl(
                 )).await?;
             }
         }
-        engine::require_enabled(&state.db, &chat.user_id).await?;
+        let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
         let mut outcome = if let Some(part) = recovery {
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,
@@ -1941,7 +1942,11 @@ async fn execute_authorized_tool_impl(
                 false,
             )
         } else {
-            dispatch(state, chat, name, args, delegation_approved).await?
+            model_policy::with_request_cohort(
+                chat.user_id.clone(),
+                features.iter().any(|key| key == model_policy::FLAG),
+                dispatch(state, chat, name, args, delegation_approved),
+            ).await?
         };
         if let Some(preview) = &channel_preview { outcome.0["channel_preview"] = json!(preview); }
         settings_noop = name == "update_settings"
@@ -4080,12 +4085,16 @@ pub async fn list_agents(
     Query(query): Query<AgentsQuery>,
 ) -> AppResult<Json<Value>> {
     let owner = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &owner).await?;
-    let (mut agents, destroyed_truncated) = agent_responses(
-        &state,
-        &owner,
-        query.include_destroyed.unwrap_or(false),
-        None,
+    let features = engine::require_enabled_features(&state.db, &owner).await?;
+    let (mut agents, destroyed_truncated) = model_policy::with_request_cohort(
+        owner.clone(),
+        features.iter().any(|key| key == model_policy::FLAG),
+        agent_responses(
+            &state,
+            &owner,
+            query.include_destroyed.unwrap_or(false),
+            None,
+        ),
     )
     .await?;
     if super::login_client_context::require_first_party_human(&auth).is_err() {
@@ -4507,14 +4516,18 @@ pub async fn get_agent(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let owner = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &owner).await?;
+    let features = engine::require_enabled_features(&state.db, &owner).await?;
     let agent = team::agent(&state.db, &owner, &id).await?;
-    let mut response = agent_responses(&state, &owner, true, Some(&agent))
-        .await?
-        .0
-        .into_iter()
-        .find(|row| row.summary.id == agent.id)
-        .ok_or_else(|| AppError::NotFound("Agent not found".into()))?;
+    let mut response = model_policy::with_request_cohort(
+        owner.clone(),
+        features.iter().any(|key| key == model_policy::FLAG),
+        agent_responses(&state, &owner, true, Some(&agent)),
+    )
+    .await?
+    .0
+    .into_iter()
+    .find(|row| row.summary.id == agent.id)
+    .ok_or_else(|| AppError::NotFound("Agent not found".into()))?;
     let now = Utc::now();
     let threads = if response.summary.can_use {
         team::threads_for(&state.db, &owner, &agent, 100).await?
