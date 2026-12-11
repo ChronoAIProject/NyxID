@@ -52,6 +52,8 @@ export function BillingMultiSelect({
   onOpenChange,
 }: BillingMultiSelectProps) {
   useUiTranslation();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const chipEditButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const editInvoker = useRef<HTMLButtonElement>(null);
   const [internalOpen, setInternalOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -76,6 +78,7 @@ export function BillingMultiSelect({
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger asChild>
             <Button
+              ref={triggerRef}
               variant="outline"
               aria-label={translateUi("Filter {{value1}}", { value1: label.toLowerCase() })}
               disabled={disabled}
@@ -189,12 +192,13 @@ export function BillingMultiSelect({
           className="flex flex-wrap items-center gap-1.5"
           aria-label={translateUi("Selected {{value1}}", { value1: label.toLowerCase() })}
         >
-          {values.map((value) => (
+          {values.map((value, index) => (
             <div
               key={value}
               className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2.5 py-1 text-13"
             >
               <button
+                ref={(button) => { chipEditButtons.current[index] = button; }}
                 type="button"
                 className="min-w-0 break-words rounded text-left type-row-title outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Edit {{value1}} filter: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
@@ -213,7 +217,15 @@ export function BillingMultiSelect({
                 type="button"
                 className="shrink-0 rounded p-1 text-muted-foreground hover:bg-overlay-strong hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Remove {{value1}}: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
-                onClick={() => remove(value)}
+                onClick={(event) => {
+                  if (event.detail === 0) {
+                    const target = chipEditButtons.current[index + 1]
+                      ?? chipEditButtons.current[index - 1]
+                      ?? triggerRef.current;
+                    target?.focus();
+                  }
+                  remove(value);
+                }}
               >
                 <X className="size-3" aria-hidden="true" />
               </button>
