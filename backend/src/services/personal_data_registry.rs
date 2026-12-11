@@ -5477,28 +5477,36 @@ mod tests {
     }
 
     #[test]
-    fn every_personal_owner_selector_names_a_model_or_document_field() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
-        let mut fields = BTreeSet::new();
-        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
-        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
-            let Ok(entries) = fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    gather(&path, fields, field_regex);
-                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
-                    && let Ok(source) = fs::read_to_string(path)
-                {
-                    for capture in field_regex.captures_iter(&source) {
-                        fields.insert(capture[1].to_owned());
-                    }
-                }
+    #[should_panic(
+        expected = "scoped_owner_fixture uses owner field missing_owner absent from model/document declarations"
+    )]
+    fn model_field_scanner_rejects_absent_owner_fields() {
+        let source = r"
+            struct Model {
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
             }
-        }
-        gather(&root, &mut fields, &field_regex);
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields = field_regex
+            .captures_iter(source)
+            .map(|capture| capture[1].to_owned())
+            .collect();
+        let entry = Entry {
+            collection: "scoped_owner_fixture",
+            owner: OwnerSelector::Fields(&[
+                "crate_field",
+                "parent_field",
+                "module_field",
+                "missing_owner",
+            ]),
+            ..ENTRIES[0]
+        };
+        assert_owner_fields_declared(&[entry], &fields);
+    }
+
+    fn assert_owner_fields_declared(entries: &[Entry], fields: &BTreeSet<String>) {
         let documented = BTreeSet::from([
             "actor".to_owned(),
             "usages".to_owned(),
@@ -5528,7 +5536,7 @@ mod tests {
             // The storage model is in services::openclaw_channel_service.
             "nyxid_user_id".to_owned(),
         ]);
-        for entry in ENTRIES {
+        for entry in entries {
             let OwnerSelector::Fields(owner_fields) = entry.owner else {
                 continue;
             };
@@ -5542,6 +5550,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_personal_owner_selector_names_a_model_or_document_field() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let mut fields = BTreeSet::new();
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    gather(&path, fields, field_regex);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
+                    && let Ok(source) = fs::read_to_string(path)
+                {
+                    for capture in field_regex.captures_iter(&source) {
+                        fields.insert(capture[1].to_owned());
+                    }
+                }
+            }
+        }
+        gather(&root, &mut fields, &field_regex);
+        assert_owner_fields_declared(ENTRIES, &fields);
     }
 
     #[test]
