@@ -6,7 +6,7 @@ export const longMarkdownTail = [
   " through the list",
   " and checking the results",
   " for every requested service.",
-];
+] as const;
 
 export const markdownAppendCases = [
   ["late reference", [introduction + "[Guide][docs]\n\nMore prose", "\n\n> [docs]: https://example.com/guide"]],

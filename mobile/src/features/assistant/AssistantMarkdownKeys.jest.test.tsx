@@ -92,7 +92,7 @@ it("reuses the native heading and list across splitting and three more chunks", 
   const heading = screen.getByText("Status");
   const item = screen.getByText("Nested detail");
   mockParsed.length = 0;
-  let tail = longMarkdownTail[0]!;
+  let tail: string = longMarkdownTail[0];
   await view.rerender(<AssistantMarkdownBody text={longMarkdownPrefix + tail} />);
   // Keep measuring the same heading and list while the established tail grows.
   expect(screen.getByText("Status")).toBe(heading);
