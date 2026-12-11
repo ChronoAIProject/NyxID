@@ -3,9 +3,9 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::errors::{AppError, AppResult};
-pub use crate::models::telegram_bot_request::{
-    TelegramDiagnostic, TelegramFailure, TelegramReason,
-};
+#[cfg(test)]
+pub use crate::models::telegram_bot_request::TelegramReason;
+pub use crate::models::telegram_bot_request::{TelegramDiagnostic, TelegramFailure};
 
 /// Preserve ordinary reqwest redirects, but never redirect an ORIGINAL request
 /// to the production Telegram API origin and /bot{credential}/{method} path.
@@ -61,40 +61,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub struct TelegramApi<'a> {
     pub http: &'a reqwest::Client,
     pub base_url: &'a str,
-}
-
-impl TelegramDiagnostic {
-    fn new(failure: TelegramFailure, status: Option<u16>, code: Option<i32>) -> Self {
-        let status = status.filter(|status| (100..=599).contains(status));
-        let reason = match code.and_then(|code| u16::try_from(code).ok()).or(status) {
-            Some(429) => TelegramReason::RateLimited,
-            Some(401) => TelegramReason::Unauthorized,
-            Some(403) => TelegramReason::Forbidden,
-            Some(400) => TelegramReason::BadRequest,
-            Some(500..=599) => TelegramReason::ProviderUnavailable,
-            _ => TelegramReason::Unknown,
-        };
-        Self {
-            failure,
-            http_status: status,
-            error_code: code,
-            reason,
-            retry_after: None,
-        }
-    }
-
-    pub fn uncertain(&self) -> bool {
-        !matches!(
-            self.failure,
-            TelegramFailure::HttpRejected | TelegramFailure::ProviderRejected
-        )
-    }
-
-    pub fn app_error(&self) -> AppError {
-        AppError::ChannelPlatformError(
-            "Telegram request failed; retry or check the manager configuration".into(),
-        )
-    }
 }
 
 impl<'a> TelegramApi<'a> {

@@ -2180,7 +2180,7 @@ The only new surface is `POST /requests` for external creation and the response 
 Prerequisite for agent tool execution. Backend + frontend changes to properly render tool approvals.
 
 **Backend (modified):**
-- `backend/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
+- `nyxid-core/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
 - `backend/src/services/approval_service.rs` -- add `create_tool_approval_request()` function
 - `backend/src/handlers/approvals.rs` -- add `create_request` handler (`POST /requests`), new request/response types (`CreateToolApprovalRequest`, `CreateApprovalResponse`). Existing `get_request_by_id` adds optional `tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive` fields to `ApprovalRequestItem` (additive, no behavior change -- `null` for existing proxy approvals). Aevatar polls the existing `GET /requests/{id}` endpoint and checks for `"rejected"` status.
 - `backend/src/routes.rs` -- add `POST /requests` to approval routes
@@ -2219,15 +2219,15 @@ gantt
 ```
 
 **Backend (new):**
-- `backend/src/models/channel_bot.rs`
-- `backend/src/models/channel_conversation.rs`
-- `backend/src/models/channel_message.rs`
+- `nyxid-core/src/models/channel_bot.rs`
+- `nyxid-core/src/models/channel_conversation.rs`
+- `nyxid-core/src/models/channel_message.rs`
 - `backend/src/services/channel_platform.rs` (trait + types)
 
 **Backend (modified):**
-- `backend/src/models/mod.rs` -- register modules
+- `nyxid-core/src/models/mod.rs` -- register modules
 - `backend/src/services/mod.rs` -- register module
-- `backend/src/errors/mod.rs` -- new error variants (10000-10005)
+- `nyxid-core/src/errors/mod.rs` -- new error variants (10000-10005)
 - `backend/src/config.rs` -- new env vars
 - `backend/src/db.rs` -- new indexes
 
@@ -2606,7 +2606,7 @@ Bot links have their own collection and terminal state transitions. The existing
 
 | Responsibility | Implementation |
 |---|---|
-| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../backend/src/models/channel_connect_link.rs) |
+| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../nyxid-core/src/models/channel_connect_link.rs) |
 | Owner checks, renewable claims, atomic bot association, completion, recovery, and delivery | [`services/channel_connect_link_service.rs`](../backend/src/services/channel_connect_link_service.rs) |
 | Request validation, public preview, human setup, and managed progress streaming | [`handlers/channel_connect_links.rs`](../backend/src/handlers/channel_connect_links.rs) |
 | Bot creation with an optional link claim | [`services/channel_bot_service.rs`](../backend/src/services/channel_bot_service.rs) |

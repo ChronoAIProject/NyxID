@@ -96,3 +96,28 @@ assert_not_impl!(
     crate::services::node_ws_manager::CredentialUpdateParams,
     std::fmt::Display
 );
+
+assert_not_impl!(
+    crate::models::default_request_header::ResolvedDefaultRequestHeader,
+    std::fmt::Display
+);
+
+assert_not_impl!(
+    crate::models::default_request_header::StoredDefaultRequestHeader,
+    std::fmt::Display
+);
+
+assert_not_impl!(
+    crate::models::default_request_header::SecretHeaders,
+    std::fmt::Display
+);
+
+assert_not_impl!(
+    crate::models::channel_meta::AssetCredential,
+    std::fmt::Debug
+);
+
+assert_not_impl!(
+    crate::models::channel_meta::AssetCredential,
+    std::fmt::Display
+);

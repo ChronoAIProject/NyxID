@@ -25,7 +25,7 @@ These choices require corresponding edits to the design document before implemen
 
 ## 1. Account authority and credential boundary
 
-Files: `backend/src/models/service_account.rs`, `services/service_account_service.rs`, `handlers/admin_service_accounts.rs`, `mw/auth.rs`, and their callers/tests.
+Files: `nyxid-core/src/models/service_account.rs`, `services/service_account_service.rs`, `handlers/admin_service_accounts.rs`, `mw/auth.rs`, and their callers/tests.
 
 Add serde-defaulted `platform_protected`, `purpose: general | curation`, and optional curation-grant data. The grant optionally names exactly one `ornn_proxy_service_id` for content authoring. Define exact `catalog:skills:read` and `catalog:skills:write` scopes and require both the verified token scope and live account grant. Grant service IDs resolve only to catalog `DownstreamService` rows; no user/org instances, wildcard, empty-as-all, or arbitrary client labels. Validate cardinality, UUIDs, existence, expiry, and budget limits.
 
@@ -49,7 +49,7 @@ the endpoint policy necessary in addition to the role. No new policy framework i
 
 ## 2. Recommendation state and history
 
-Files: `backend/src/models/downstream_service.rs`, new small model/service modules, `backend/src/db.rs` indexes and existing service serializers.
+Files: `nyxid-core/src/models/downstream_service.rs`, new small model/service modules, `backend/src/db.rs` indexes and existing service serializers.
 
 Add `skills_revision` with legacy default zero and optional `recommended_skill_refs`. References contain source, immutable skill ID/name, exact version, SHA-256, and bounded dependency pins where supplied. Validate shape, lengths, duplicates, count and payload limits; reject mutable tag/version selectors for exact references. NyxID does not fetch package bytes.
 

@@ -1,6 +1,6 @@
 /**
  * NyxID's own auth rejections carry a NUMERIC `error_code` from
- * `backend/src/errors/mod.rs`: 1001 `unauthorized`, 2000
+ * `nyxid-core/src/errors/mod.rs`: 1001 `unauthorized`, 2000
  * `authentication_failed`, 2001 `token_expired`, 2002 `mfa_required`.
  * Aevatar's rejections never carry that field, so its presence is the
  * discriminator between "your NyxID session is dead" and "the chat backend

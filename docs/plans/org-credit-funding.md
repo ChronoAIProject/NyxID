@@ -18,10 +18,10 @@ This plan specifies two related capabilities for funding an organization in NyxI
 2. **Two-effect `voided_credits` + `granted_credits` saga & name-lookup recovery REMOVED and PROHIBITED:** A nonunique `name` plus a local lease cannot prevent an earlier timed-out provider request from committing after a recovery lookup, creating a double-debit/double-credit hazard; `granted_credits` also corrupts classification, consumption priority, and purchase provenance.
 3. **Implementation correctness separated from production enablement:** A live invoice/tax checklist or default-off flag does not cure an unsafe provider protocol. Unpatched Lago fails closed (`13600 CreditTransferUnsupported`, HTTP `501 Not Implemented`), while the full atomic extension and NyxID integration must be implemented and integration-tested locally.
 4. **Versioned atomic provider extension (`wallet-transfer-v1`) + replay-safe lot-targeted expiry + local deliverable required:** Specify and build a local pinned Lago v1.50.0 (`32efd359`) extension + real Rails/PostgreSQL integration tests covering BOTH (a) atomic cross-wallet transfer (`POST/GET /api/v1/wallet_transfers`: unique `(organization_id, operation_id)` replay key, immutable canonical request/receipt, both `Customers::LockService` prepaid-credit advisory locks in stable ID order + locked active traceable wallets, matching currency/rate + exact `decimal(30,5)` and integer-cents compatibility, explicit `TrackConsumptionService` settled purchase-lot allocation, destination settled `purchased` fragments retaining `original_settled_at` without `BillPaidCreditJob`/payment and without incrementing usage-consumption counters, post-commit refresh/webhooks) AND (b) replay-safe explicit lot-targeted purchased expiry (`POST/GET /api/v1/wallet_expirations`: unique `(organization_id, operation_id)`, `Customers::LockService` lock, specific-inbound `VoidService`/`TrackConsumptionService` depletion of named `purchased` lots so mixed wallets with provider-`granted` credits never mis-consume granted lots; **no generic-void fallback is permitted for transferred purchased expiry**), alongside NyxID's hold/fence, lock-serialized receipt recovery, balanced `AccountingV2` journal, and lot-targeted expiry integration (§5.3–§5.4). Production provider deployment remains unauthorized.
-5. **Exact auth & error contracts matched to codebase:** Auth calls `crate::mw::auth::require_first_party_human(&auth_user)` (`backend/src/mw/auth.rs:5354`) plus live active `UserType::Person` verification and transactional `org_membership_authority::fence_live_member` — **never** infer first-party human authority from `mfa_enabled`. All HTTP statuses and numeric codes strictly match `backend/src/errors/mod.rs` (e.g. `BadRequest` = `1000`, `ValidationError` = `1008`, `InsufficientCredits` = `11300`/`402`, `SecurityReadinessUnavailable` = `12900`/`503`, `CreditTransferUnsupported` = `13600`/`501`).
+5. **Exact auth & error contracts matched to codebase:** Auth calls `crate::mw::auth::require_first_party_human(&auth_user)` (`backend/src/mw/auth.rs:5354`) plus live active `UserType::Person` verification and transactional `org_membership_authority::fence_live_member` — **never** infer first-party human authority from `mfa_enabled`. All HTTP statuses and numeric codes strictly match `nyxid-core/src/errors/mod.rs` (e.g. `BadRequest` = `1000`, `ValidationError` = `1008`, `InsufficientCredits` = `11300`/`402`, `SecurityReadinessUnavailable` = `12900`/`503`, `CreditTransferUnsupported` = `13600`/`501`).
 6. **Consumed parent-grant reclaim & capped-grant ceiling rebasing fixed:** `request_reclaim_tree` fences and cascades reclaim even after a parent grant's full remainder is transferred (`status = Consumed`) on both `request_revoke_grant` and `revoke_grant_immediate`; child grants clear `schedule_origin = None`; capped grants rebase each transferred service limit to `new_limit = min(rule_available(rule), transfer_amount)` with `consumed = 0, reserved = 0` (retaining `limit = 0` for exhausted caps; rejecting `realizable == 0`).
 7. **Issuer recipient-policy compatibility finalized (`allow_org_transfer: bool`, legacy default `false`):** Existing personal, org-member, and group benefits are NEVER silently widened. Authoring `allow_org_transfer: true` on one-shot grants (`POST /api/v1/admin/credits/{grants,allocations}`) or recurring schedules (`POST/PATCH /api/v1/admin/credits/{schedules,allocations/schedules}`) requires `billing:org-credit-funding-v1` serving readiness and is restricted to `BillingTargetKind::SelectedUsers` (individually selected personal `UserType::Person` recipients; `OrgMembers`, `Groups`, and `AllUsers` remain strictly non-transferable per-seat personal benefits). Schedules freeze `allow_org_transfer` per materialized period; transferred child grants always set `allow_org_transfer = false`.
-8. **Exact `Credits` money bound (`10^34 - 1` picocredits) respected:** `Credits::MAX_PICO` (`backend/src/models/credits.rs:12`) is `9_999_999_999_999_999_999_999_999_999_999_999` (`10^34 - 1`, 34 Decimal128 digits), so multiplying two `Credits` values overflows `i128`/`u128`. v1 retains **full-remainder-only** transfer for capped grants (`!service_limits.is_empty()`), rebasing ceilings via checked subtraction/min with zero multiplication, plus extreme-value and zero-ceiling tests.
+8. **Exact `Credits` money bound (`10^34 - 1` picocredits) respected:** `Credits::MAX_PICO` (`nyxid-core/src/models/credits.rs:12`) is `9_999_999_999_999_999_999_999_999_999_999_999` (`10^34 - 1`, 34 Decimal128 digits), so multiplying two `Credits` values overflows `i128`/`u128`. v1 retains **full-remainder-only** transfer for capped grants (`!service_limits.is_empty()`), rebasing ceilings via checked subtraction/min with zero multiplication, plus extreme-value and zero-ceiling tests.
 9. **Default-off rollout + serving-fleet old-writer drain preserved:** `experimental:org-credit-funding` defaults `false`, `LAGO_WALLET_TRANSFER_CAPABILITY=v1` (`AppConfig::lago_wallet_transfer_v1`) defaults `false`, `allow_org_transfer` defaults `false`, and `security_readiness_service::require_serving(db, "billing:org-credit-funding-v1")` blocks activation and `allow_org_transfer: true` authoring until all pre-feature writers are drained.
 
 ### 1.2 Documented Product Assumptions (Locked)
@@ -40,13 +40,13 @@ This plan specifies two related capabilities for funding an organization in NyxI
 
 ## 2. Verified Current-State Baseline
 
-- **Wallet model & availability:** `backend/src/models/billing_wallet.rs` (`available_credits` = `balance_credits - reserved_credits - pending_lago_debits - pending_topup_expiry_credits`; `active_topup_expiry`).
+- **Wallet model & availability:** `nyxid-core/src/models/billing_wallet.rs` (`available_credits` = `balance_credits - reserved_credits - pending_lago_debits - pending_topup_expiry_credits`; `active_topup_expiry`).
 - **Provider balance sync:** `backend/src/services/billing/webhook.rs` (`provider_effective_balance` = Lago `wallet_balance_exact` − Lago `current_usage`; `apply_provider_snapshot` defers via `billing_wallet_refresh_requests` 1-second worker when `active_settlement` or `active_topup_expiry` is present, journaling drift against `external:lago`).
 - **Lago client & pinned v1.50.0 reality:** `backend/src/services/billing/lago_client.rs` (`ensure_wallet` provisions `rate_amount: "1"` → 1 credit = 1 USD = 100 cents; `create_wallet_topup` sets `paid_credits` + `invoice_requires_successful_payment: true`). Per pinned Lago API v1.50.0 inspection (`docs/plans/org-credit-funding-provider-contract.md`, commit `32efd35931cca340050c2623d811b14e75d78de9`): `wallet_transactions` has no cross-wallet transfer, no replay/idempotency key or unique `name`, and no source purchase-lot selector; `paid_credits` enqueues `BillPaidCreditJob`; `granted_credits` retains granted classification and takes consumption priority ahead of purchased funds; credit columns use `decimal(30,5)` while remaining monetary amounts use integer cents.
 - **Purchased-credit expiry:** `backend/src/services/billing/topup_expiry.rs` (`PURCHASED_CREDIT_LIFETIME_DAYS = 365`, FIFO over `is_settled_purchase`, protects `pending_lago_debits + reserved_credits`).
-- **Grants, ceilings & schedules:** `backend/src/models/{credit_grant,credit_service_limit,credit_schedule,credit_schedule_period}.rs`, `backend/src/services/billing/{grants,service_limits,schedules,summaries}.rs`.
-- **Ledger & account checkpoints:** `backend/src/models/billing_ledger.rs`, `backend/src/services/billing/{ledger,account_reconciliation}.rs`, `backend/src/services/admin_usage_service/free_grants.rs` (`AccountingV2` balanced debit/credit postings; `Debit` increases `wallet:*`/`grant:*` asset balances, `Credit` decreases them; `free_grants` counts only `grant_issued` and `grant_consumed`).
-- **Auth, errors & transactional authority fencing:** `backend/src/mw/auth.rs` (`require_first_party_human` at line 5354, `delegated_read_denied_path` blocks `/api/v1/billing/*`); `backend/src/errors/mod.rs` (highest reserved block `13300–13302`); `backend/src/services/org_membership_authority.rs` (`fence_org`, `fence_live_member`, `fence_person_authority_loss`, `ensure_other_admin`, `finish`); `backend/src/services/{org_service,admin_user_service,personal_erasure_service}.rs`.
+- **Grants, ceilings & schedules:** `nyxid-core/src/models/{credit_grant,credit_service_limit,credit_schedule,credit_schedule_period}.rs`, `backend/src/services/billing/{grants,service_limits,schedules,summaries}.rs`.
+- **Ledger & account checkpoints:** `nyxid-core/src/models/billing_ledger.rs`, `backend/src/services/billing/{ledger,account_reconciliation}.rs`, `backend/src/services/admin_usage_service/free_grants.rs` (`AccountingV2` balanced debit/credit postings; `Debit` increases `wallet:*`/`grant:*` asset balances, `Credit` decreases them; `free_grants` counts only `grant_issued` and `grant_consumed`).
+- **Auth, errors & transactional authority fencing:** `backend/src/mw/auth.rs` (`require_first_party_human` at line 5354, `delegated_read_denied_path` blocks `/api/v1/billing/*`); `nyxid-core/src/errors/mod.rs` (highest reserved block `13300–13302`); `backend/src/services/org_membership_authority.rs` (`fence_org`, `fence_live_member`, `fence_person_authority_loss`, `ensure_other_admin`, `finish`); `backend/src/services/{org_service,admin_user_service,personal_erasure_service}.rs`.
 - **UI & CLI:** `frontend/src/pages/{billing,org-detail}.tsx`, `frontend/src/components/billing/{billing-wallet-card,available-benefits,billing-topup-history}.tsx`, `frontend/src/components/assistant/assistant-account-panel.tsx`, `cli/src/cli.rs`, `cli/src/cli/billing.rs`, `cli/src/commands/billing.rs`.
 
 ---
@@ -57,7 +57,7 @@ All new MongoDB models obey root `AGENTS.md` §1: never use `#[serde(skip_serial
 
 ### 3.1 New Collection: `billing_credit_transfers`
 
-File: `backend/src/models/billing_credit_transfer.rs`, `COLLECTION_NAME = "billing_credit_transfers"`.
+File: `nyxid-core/src/models/billing_credit_transfer.rs`, `COLLECTION_NAME = "billing_credit_transfers"`.
 
 ```rust
 pub enum CreditTransferTriggerKind { Manual, LinkedAuto } // snake_case
@@ -108,7 +108,7 @@ Indexes in `backend/src/db.rs`:
 
 ### 3.2 New Collection: `billing_transferred_purchase_lots`
 
-File: `backend/src/models/billing_transferred_purchase_lot.rs`, `COLLECTION_NAME = "billing_transferred_purchase_lots"`.
+File: `nyxid-core/src/models/billing_transferred_purchase_lot.rs`, `COLLECTION_NAME = "billing_transferred_purchase_lots"`.
 
 Tracks confirmed `wallet-transfer-v1` destination settled purchased fragments and their original 365-day expiry:
 - `id: String` (`_id`, deterministic UUID v5 `"transferred-purchase-lot:{transfer_id}:{dest_lago_txn_id}"`)
@@ -125,7 +125,7 @@ Indexes in `backend/src/db.rs`:
 
 ### 3.3 New Collection: `billing_funding_links`
 
-File: `backend/src/models/billing_funding_link.rs`, `COLLECTION_NAME = "billing_funding_links"`.
+File: `nyxid-core/src/models/billing_funding_link.rs`, `COLLECTION_NAME = "billing_funding_links"`.
 
 ```rust
 pub enum FundingLinkStatus {
@@ -164,19 +164,19 @@ Indexes in `backend/src/db.rs`:
 
 ### 3.4 Additive Fields on Existing Models (Serde-Defaulted)
 
-1. **`BillingWallet` (`backend/src/models/billing_wallet.rs`):**
+1. **`BillingWallet` (`nyxid-core/src/models/billing_wallet.rs`):**
    - `#[serde(default, with = "crate::models::credits::whole")] pub pending_transfer_out_credits: Credits`
      - **MUST** be subtracted in `available_credits()`, `available_with_overdraft_credits()`, `reservation.rs::try_reserve_prepaid` `$expr`, and added to `protected` in `topup_expiry.rs`.
    - `#[serde(default, skip_serializing_if = "Option::is_none")] #[schema(ignore)] pub active_wallet_transfer: Option<WalletTransferLock>` (`transfer_id`, `role: Source | Destination`, `amount`, `created_at`).
    - `PurchasedCreditExpiryItem`: add `#[serde(default, skip_serializing_if = "Option::is_none")] pub transferred_lot_id: Option<String>`.
-2. **`BillingTopUpSession` (`backend/src/models/billing_topup_session.rs`):**
+2. **`BillingTopUpSession` (`nyxid-core/src/models/billing_topup_session.rs`):**
    - `#[serde(default, with = "crate::models::credits::whole")] pub transferred_out_credits: Credits`.
-3. **`CreditGrant` (`backend/src/models/credit_grant.rs`):**
+3. **`CreditGrant` (`nyxid-core/src/models/credit_grant.rs`):**
    - `#[serde(default)] pub allow_org_transfer: bool` (legacy default `false`; always `false` on org recipients and transferred child grants).
    - `#[serde(default, skip_serializing_if = "Option::is_none")] pub transfer_origin: Option<CreditGrantTransferOrigin>` (`transfer_id`, `source_grant_id`, `donor_user_id`, `transferred_at`).
    - `#[serde(default, with = "crate::models::credits::whole")] pub transferred_out: Credits`.
    - Sparse index `{ "transfer_origin.source_grant_id": 1 }` (`credit_grants_transfer_source`) in `db.rs`.
-4. **`CreditSchedule` (`backend/src/models/credit_schedule.rs`) & `CreditSchedulePeriod` (`backend/src/models/credit_schedule_period.rs`):**
+4. **`CreditSchedule` (`nyxid-core/src/models/credit_schedule.rs`) & `CreditSchedulePeriod` (`nyxid-core/src/models/credit_schedule_period.rs`):**
    - `#[serde(default)] pub allow_org_transfer: bool` (legacy default `false`; restricted to `BillingTargetKind::SelectedUsers` personal recipients on both create and update; frozen per materialized period; propagated to person grants in `schedules.rs::grants_for_recipients`; authoring `true` requires `billing:org-credit-funding-v1` readiness).
 
 ---
@@ -219,8 +219,8 @@ All transfer and funding-link endpoints require:
 - `org_service::delete_org_user`: add BOTH non-terminal `billing_credit_transfers` (`destination_owner_id == org_id`) AND non-revoked `billing_funding_links` (`org_id`) to `blocker_specs`, AND wrap the final org `users.delete_one` in a `fence_org` transaction that re-verifies zero non-terminal transfers and zero non-revoked links (closing TOCTOU windows).
 - `personal_erasure_service/local.rs::source`: inside the final `users.delete_one` transaction, re-verify zero non-terminal `billing_credit_transfers` (`source_owner_id == user_id`) and zero non-revoked `billing_funding_links` (`donor_user_id == user_id`), and scrub any optional free-text `note` on retained `billing_credit_transfers` (`source_owner_id == user_id`) to `null`. Terminal transfer receipts, revoked links, and ledger entries remain intact as financial/lifecycle receipts.
 
-### 4.6 Public Error Mapping (`backend/src/errors/mod.rs` & `AGENTS.md` §3)
-Every public status and numeric code strictly matches `backend/src/errors/mod.rs`:
+### 4.6 Public Error Mapping (`nyxid-core/src/errors/mod.rs` & `AGENTS.md` §3)
+Every public status and numeric code strictly matches `nyxid-core/src/errors/mod.rs`:
 - **Existing variants:**
   - `BadRequest(_)` → `400 Bad Request` (`1000`, `"bad_request"`)
   - `ValidationError(_)` → `400 Bad Request` (`1008`, `"validation_error"`)
@@ -266,7 +266,7 @@ A personal grant is eligible for transfer to `destination_org_id` iff ALL hold:
 5. `grant.status == Active`, `grant.issued_ledgered_at.is_some()`, `grant.revoke_requested_at.is_none()`, `grant.active_settlement.is_none()` (if `Some`, help `funding::complete_grant_lock` outside the tx once and retry), `grant.expires_at.is_none_or(|e| e > now)`.
 
 #### Capped-Grant Ceiling Rebasing & Exact `Credits` Range (`MAX_PICO = 10^34 - 1`)
-- **`Credits` representation (`backend/src/models/credits.rs:12`):** `Credits(i128)` accepts up to `MAX_PICO = 9_999_999_999_999_999_999_999_999_999_999_999` (`10^34 - 1` picocredits, 34 Decimal128 significant digits). Multiplying two `Credits` values in `i128`/`u128` overflows (`10^68 >> 2^128`), so naive proportional ceiling multiplication is prohibited.
+- **`Credits` representation (`nyxid-core/src/models/credits.rs:12`):** `Credits(i128)` accepts up to `MAX_PICO = 9_999_999_999_999_999_999_999_999_999_999_999` (`10^34 - 1` picocredits, 34 Decimal128 significant digits). Multiplying two `Credits` values in `i128`/`u128` overflows (`10^68 >> 2^128`), so naive proportional ceiling multiplication is prohibited.
 - **Uncapped grant (`source.service_limits.is_empty()`):**
   - Partial or full transfer allowed: `amount > 0 && amount <= available_grant(&source)?`.
   - Destination `service_limits = vec![]`.

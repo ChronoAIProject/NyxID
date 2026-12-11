@@ -947,7 +947,7 @@ beyond the NyxID backend, the npm registry, and TLS.
 ## Error codes
 
 Oracle errors occupy the **11000–11099** block (see
-`backend/src/errors/mod.rs`):
+`nyxid-core/src/errors/mod.rs`):
 
 | Code | Variant | HTTP |
 |---|---|---|

@@ -22,6 +22,11 @@ def tokens(text, file):
     return [t.text if t.kind in ("ident", "punct") else "" for t in lex(text, file)]
 
 
+def backend_sources(root):
+    for package in ("backend", "nyxid-core"):
+        yield from (root / package).rglob("*.rs")
+
+
 def needs_single_provider_builds(root):
     # Positive feature gates are included by --all-features. An exclusion or
     # an alternative module can select different code with just one provider.
@@ -41,7 +46,7 @@ def needs_single_provider_builds(root):
         return any(contains_feature(t.items) if isinstance(t, Group) else t == Tok("ident", "feature")
                    for t in items)
 
-    for path in (root / "backend").rglob("*.rs"):
+    for path in backend_sources(root):
         text = path.read_text()
         if "CARGO_FEATURE_" in text or re.search(r"\bcfg_if\b", text):
             return True
@@ -143,7 +148,7 @@ def controls():
 def check(root):
     controls()
     check_visibility((root / "backend/src/crypto/aes.rs").read_text())
-    files = sorted((root / "backend").rglob("*.rs"))
+    files = sorted(backend_sources(root))
     failures = []
     for path in files:
         file = path.relative_to(root).as_posix()

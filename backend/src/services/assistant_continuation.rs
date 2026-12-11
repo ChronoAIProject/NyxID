@@ -198,15 +198,25 @@ pub const HARD_MAX: i32 = 32;
 pub const INSTRUCTION: &str = "Continue the task where you left off. Observe current state before repeating an action whose result was uncertain. Do not repeat completed work. Stop when the task is complete or an owner decision is needed.";
 
 pub use crate::models::assistant_conversation::Continuations;
-impl Continuations {
-    pub fn new(maximum: i32) -> Self {
+pub(crate) trait ContinuationPolicy {
+    fn new(maximum: i32) -> Self;
+    fn next(
+        &mut self,
+        code: &str,
+        bound: bool,
+        progress: Option<String>,
+    ) -> Result<bool, TurnError>;
+}
+
+impl ContinuationPolicy for Continuations {
+    fn new(maximum: i32) -> Self {
         Self {
             maximum: maximum.clamp(0, HARD_MAX) as u32,
             count: 0,
             previous: None,
         }
     }
-    pub fn next(
+    fn next(
         &mut self,
         code: &str,
         bound: bool,

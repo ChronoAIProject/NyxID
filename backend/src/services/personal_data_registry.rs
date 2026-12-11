@@ -4266,6 +4266,11 @@ mod tests {
             }
         }
         gather(&root, &registry, &mut files);
+        gather(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src"),
+            &registry,
+            &mut files,
+        );
         let source_seen = scan_collection_calls(&files)
             .unwrap_or_else(|errors| panic!("unresolved production collection calls: {errors:?}"));
         let registered: BTreeSet<String> = ENTRIES
@@ -4923,7 +4928,7 @@ mod tests {
 
     #[test]
     fn persisted_history_actor_shapes_and_redaction_registry_are_complete() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src/models");
         let structures = regex::Regex::new(r"(?s)pub struct (\w+)\s*\{(.*?)\n\}").unwrap();
         let fields = regex::Regex::new(
             r"(?m)^\s*pub\s+(\w+):[^\n]*\b(HistoryActor|HistoryContext|ServiceChangeSummary)\b",
@@ -5391,7 +5396,7 @@ mod tests {
 
     #[test]
     fn every_personal_owner_selector_names_a_model_or_document_field() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src/models");
         let mut fields = BTreeSet::new();
         let field_regex =
             regex::Regex::new(r"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:").unwrap();

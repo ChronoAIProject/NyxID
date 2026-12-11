@@ -18,7 +18,7 @@ describe("status-contract", () => {
   });
 
   it("covers every UserApiKey.status the backend writes", () => {
-    // `backend/src/models/user_api_key.rs` — an unregistered status would
+    // `nyxid-core/src/models/user_api_key.rs` — an unregistered status would
     // fall back to a bare pill with no explanation, which is what the
     // credential domain exists to prevent.
     for (const status of [

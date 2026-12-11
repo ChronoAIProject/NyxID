@@ -808,7 +808,7 @@ than assigning it the non-API-key default `General` purpose.
 
 These examples adopt contract `1b5aea084` DTO behavior. Public Ready/success cases
 belong only in test fixtures until runtime proof exists. Numeric production
-error codes remain owned by `backend/src/errors/mod.rs`; this proposal allocates
+error codes remain owned by `nyxid-core/src/errors/mod.rs`; this proposal allocates
 no new numeric block.
 
 Adopt candidate GET `/api/v1/admin/platform-bots/{id}/runtime`. It is an
@@ -1050,9 +1050,9 @@ their first production edit.
 
 | Owner | Exact paths and scope |
 | --- | --- |
-| Part 3, assigned existing files | `backend/src/mw/auth.rs`, `backend/src/handlers/mcp_transport.rs`, `backend/src/handlers/proxy.rs`, `backend/src/handlers/llm_gateway.rs`, `backend/src/services/llm_gateway_service.rs`, `backend/src/models/api_key.rs`, `backend/src/services/key_service.rs`, `backend/src/services/platform_inference_service.rs`, `backend/src/services/platform_guide_service.rs`, and their existing in-file tests |
+| Part 3, assigned existing files | `backend/src/mw/auth.rs`, `backend/src/handlers/mcp_transport.rs`, `backend/src/handlers/proxy.rs`, `backend/src/handlers/llm_gateway.rs`, `backend/src/services/llm_gateway_service.rs`, `nyxid-core/src/models/api_key.rs`, `backend/src/services/key_service.rs`, `backend/src/services/platform_inference_service.rs`, `backend/src/services/platform_guide_service.rs`, and their existing in-file tests |
 | Part 3, additional ownership confirmed in candidate v1 | `backend/src/handlers/api_keys.rs`, `backend/src/services/api_key_mutation_service.rs`, `backend/src/services/api_key_credential_service.rs` for generic purpose confinement; `backend/src/services/llm_usage_service.rs` only if public metering integration requires it |
-| Part 3, proposed new files | `backend/src/services/platform_public_policy.rs`, `platform_public_agent_service.rs`, `platform_public_credential_service.rs`, `platform_public_budget_service.rs`; `backend/src/models/platform_public_session.rs`, `platform_public_credential.rs`, `platform_public_turn.rs`, `platform_public_call_reservation.rs`, `platform_public_runtime_proof.rs`; reviewed corpus `backend/content/platform-public-faq.json` |
+| Part 3, proposed new files | `backend/src/services/platform_public_policy.rs`, `platform_public_agent_service.rs`, `platform_public_credential_service.rs`, `platform_public_budget_service.rs`; `nyxid-core/src/models/platform_public_session.rs`, `platform_public_credential.rs`, `platform_public_turn.rs`, `platform_public_call_reservation.rs`, `platform_public_runtime_proof.rs`; reviewed corpus `backend/content/platform-public-faq.json` |
 | Additional ownership requested for key confinement | `backend/src/handlers/agent_bindings.rs`, `backend/src/services/agent_binding_service.rs`. These parent-resolution/binding paths need explicit public-purpose denial even if ordinary owner access succeeds. They are not assigned by candidate v1; Part 5 must assign them before editing. Existing login files need owner-supplied regression tests only unless the frozen contract finds another bypass. |
 | Part 3, billing-core scope if required | `backend/src/services/billing/mod.rs`, `backend/src/services/billing/route_context.rs`, and `backend/src/services/billing/reservation.rs` for a narrow public admission bridge. Keep ledger/funding behavior unchanged; any further file is assigned before editing. `owner_resolver.rs` retains ordinary behavior and needs no global sponsor override. |
 | Part 2, exclusive | Existing assistant conversation/credential models and assistant engine, credential, team, acknowledgement, continuation, and assistant handler files listed in the workstream allocation. Part 2 also owns the common adapter, personal turn service, and origin producer. Part 3 supplies policy inputs and adversarial cases only. |

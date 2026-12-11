@@ -4283,6 +4283,7 @@ dependencies = [
  "mongodb",
  "nyxid-cli",
  "nyxid-cloud-auth",
+ "nyxid-core",
  "nyxid-machine",
  "nyxid-machine-updater",
  "nyxid-permissions",
@@ -4425,6 +4426,32 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "nyxid-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bson",
+ "chrono",
+ "hex",
+ "mongodb",
+ "nyxid-machine",
+ "nyxid-permissions",
+ "nyxid-service-adapters",
+ "proc-macro2",
+ "rand 0.8.6",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "utoipa",
+ "uuid",
  "zeroize",
 ]
 

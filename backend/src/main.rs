@@ -15,14 +15,13 @@ mod config;
 mod crypto;
 mod db;
 mod downstream_disconnect;
-mod errors;
+pub use nyxid_core::{errors, exact_credit_model, redaction};
 mod handlers;
 mod login_cli;
-mod models;
+pub mod models;
 mod mw;
 #[cfg(test)]
 mod pool_starvation_tests;
-mod redaction;
 mod routes;
 mod services;
 mod shutdown_servers;

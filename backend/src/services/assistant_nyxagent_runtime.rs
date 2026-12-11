@@ -2,6 +2,7 @@
 //! HTTP adapters subscribe to events; execution owns its permit and persistence.
 use crate::models::assistant_agent::AssistantAgent;
 use crate::models::assistant_conversation::TurnOrigin;
+use crate::services::assistant_continuation::ContinuationPolicy;
 use crate::services::assistant_nyxagent::{excerpt, identifier};
 use crate::services::{assistant_group_service as groups, assistant_team_service as team};
 use chrono::{DateTime, Utc};

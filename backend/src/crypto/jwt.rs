@@ -178,15 +178,7 @@ pub struct Claims {
     pub assistant_forward: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cnf {
-    /// SHA-256 thumbprint of the DPoP proof JWK (RFC 7638).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jkt: Option<String>,
-    /// SHA-256 thumbprint of the client certificate DER (RFC 8705).
-    #[serde(default, rename = "x5t#S256", skip_serializing_if = "Option::is_none")]
-    pub x5t_s256: Option<String>,
-}
+pub use crate::models::oauth_broker_binding::Cnf;
 
 pub const RELAY_REPLY_AUDIENCE: &str = "channel-relay/reply";
 pub(crate) const GUEST_RELAY_REPLY_AUDIENCE: &str = "channel-relay/guest-reply-v1";

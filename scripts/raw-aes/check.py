@@ -14,6 +14,7 @@ import tempfile
 import time
 
 import receivers
+import source_policy
 
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parent.parent
@@ -31,7 +32,7 @@ def cargo(root, args, env=None, compiled=None):
     messages = []
     for line in proc.stdout.splitlines():
         event = json.loads(line)
-        backend = Path(event.get("manifest_path", "")) == root.resolve() / "backend/Cargo.toml"
+        backend = Path(event.get("manifest_path", "")) in {root.resolve() / "backend/Cargo.toml", root.resolve() / "nyxid-core/Cargo.toml"}
         if compiled is not None and backend and event["reason"] == "compiler-artifact":
             compiled.add(Path(event["target"]["src_path"]).resolve())
             for output in map(Path, event["filenames"]):
@@ -62,7 +63,7 @@ def inventory(root, conf, mode, options, compiled=None, strict_command=None):
     stamp = hashlib.sha256(policy.encode()).hexdigest()[:16]
     # On full CI add the inventory lints to the workspace Clippy command itself.
     # Leave its target selection, warning level, RUSTFLAGS and cache lane intact.
-    command = list(strict_command or ["clippy", "--locked", "--no-deps", "-p", "nyxid", *options, "--"])
+    command = list(strict_command or ["clippy", "--locked", "--no-deps", "-p", "nyxid", "-p", "nyxid-core", *options, "--"])
     command.insert(command.index("--"), "--message-format=json")
     command.extend(["--cfg", "aes_inventory_" + stamp, "--force-warn=clippy::disallowed_methods",
                     "--force-warn=clippy::disallowed_types"])
@@ -98,7 +99,6 @@ def check_inventory(root, conf, profile, strict_command=None):
     elif profile == "kms":
         modes = [("kms-targets", ["--all-features", "--all-targets"])]
     if profile != "dev":
-        import source_policy
         if source_policy.needs_single_provider_builds(root):
             modes.extend((feature, ["--features", feature, "--all-targets"])
                          for feature in ("aws-kms", "gcp-kms"))
@@ -115,7 +115,7 @@ def check_inventory(root, conf, profile, strict_command=None):
             raise RuntimeError("default Clippy inventory did not reach the raw and census controls")
         return
     candidates = re.compile(r"\b(?:EncryptionKeys|Aes\d+\w*|aes_gcm|encrypt|decrypt|rewrap|observe|(?:open|seal)_census_record|\w+_with_aad)\b")
-    for file in (root / "backend").rglob("*.rs"):
+    for file in source_policy.backend_sources(root):
         if file.resolve() not in compiled and candidates.search(file.read_text()):
             raise RuntimeError(f"unresolved AES candidate outside the compiled targets: {file}")
     print(f"Checked {len(compiled)} Rust sources reached by Cargo targets")
@@ -304,7 +304,6 @@ def main():
     elif args.command:
         parser.error("only dev takes a Cargo command")
     if args.check in ("pr", "dev"):
-        import source_policy
         source_policy.check(ROOT)
     if args.check == "pr":
         return

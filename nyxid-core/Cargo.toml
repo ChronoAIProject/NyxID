@@ -1,0 +1,38 @@
+[package]
+name = "nyxid-core"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum.workspace = true
+bson.workspace = true
+chrono.workspace = true
+hex = "0.4.3"
+mongodb.workspace = true
+nyxid-machine = { path = "../machine" }
+nyxid-permissions = { path = "../permissions" }
+rand = "0.8.5"
+serde.workspace = true
+serde_bytes = "0.11"
+serde_json.workspace = true
+sha2 = "0.10.9"
+thiserror = "2.0.18"
+tracing.workspace = true
+utoipa = { version = "5.4", features = ["axum_extras", "uuid", "chrono"] }
+uuid.workspace = true
+zeroize = { version = "1", features = ["serde"] }
+
+[features]
+test-support = []
+
+[dev-dependencies]
+nyxid-service-adapters = { path = "../service-adapters" }
+proc-macro2 = "1.0.106"
+tokio.workspace = true
+
+[package.metadata.dist]
+dist = false

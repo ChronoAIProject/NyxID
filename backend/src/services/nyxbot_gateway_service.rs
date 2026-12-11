@@ -1028,32 +1028,6 @@ mod creator_tests;
 #[path = "nyxbot_gateway_http_tests.rs"]
 mod http_tests;
 
-use crate::models::gateway_reply::{Code, Observation};
-impl Code {
-    pub fn parse(value: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(value.clone()).ok()
-    }
-}
-impl Observation {
-    pub fn status_class(&self) -> Option<&'static str> {
-        self.status.map(|status| match status {
-            200..=299 => "2xx",
-            300..=399 => "3xx",
-            400..=499 => "4xx",
-            500..=599 => "5xx",
-            _ => "other",
-        })
-    }
-    pub fn admitted(&self) -> bool {
-        self.status == Some(409) && self.code == Some(Code::RoutedReplyInProgress)
-    }
-    pub fn retryable(&self) -> bool {
-        self.admitted()
-            || self.failure.is_some()
-            || (self.status == Some(503) && self.code == Some(Code::RoutedReplyUnavailable))
-    }
-}
-
 #[cfg(test)]
 mod reply_contract_tests {
     use super::*;
