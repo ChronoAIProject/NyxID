@@ -15,7 +15,7 @@ use crate::models::user::{
     COLLECTION_NAME as USERS, PROVIDER_DISPLAY_NAME, ServiceViewPreferences, ServiceViewSource,
     ServiceViewState, ServiceViewType, User,
 };
-use crate::mw::auth::AuthUser;
+use crate::mw::auth::{AuthUser, ProfileAccount};
 use crate::services::{admin_user_service, personal_data_registry, role_service};
 use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 
@@ -812,36 +812,32 @@ impl DeleteAccountResponse {
 /// Returns the profile of the currently authenticated user.
 pub async fn get_me(
     State(state): State<AppState>,
-    auth_user: AuthUser,
+    ProfileAccount(user_model): ProfileAccount,
 ) -> AppResult<Json<UserProfileResponse>> {
-    let user_id = auth_user.user_id.to_string();
-
-    let user_model = state
-        .db
-        .collection::<User>(USERS)
-        .find_one(doc! { "_id": &user_id })
-        .await?
-        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
-
-    let platform_role = role_service::resolve_platform_role(&state.db, &user_model).await?;
-    let role = platform_role.as_str().to_string();
+    let user_id = &user_model.id;
+    use crate::models::role::{
+        ADMIN_USAGE_READ_PERMISSION, CATALOG_SERVICES_WRITE_PERMISSION,
+        CREDIT_GRANTS_WRITE_PERMISSION, TOOLS_WRITE_PERMISSION,
+    };
+    let roles = async {
+        let role = role_service::profile_role(&state.db, &user_model).await?;
+        let permissions = role_service::profile_permissions(&state.db, &user_model, role).await?;
+        Ok((role, permissions))
+    };
+    let ((platform_role, permissions), enabled_features) = tokio::try_join!(
+        roles,
+        crate::services::feature_flag_service::resolve_personal_features(&state.db, user_id)
+    )?;
+    let role = platform_role.as_str().to_owned();
     let (is_admin, is_operator) = platform_role.legacy_flags();
-    let manage_credit_grants =
-        role_service::can_manage_credit_grants(&state.db, &user_model, platform_role).await?;
-    let manage_tools =
-        role_service::can_manage_tools(&state.db, &user_model, platform_role).await?;
-    let manage_catalog =
-        role_service::can_manage_catalog(&state.db, &user_model, platform_role).await?;
-    let read_admin_usage =
-        role_service::can_read_admin_usage(&state.db, &user_model, platform_role).await?;
-    let feature_flags =
-        role_service::feature_flag_access(&state.db, &user_model, platform_role).await?;
-    // Personal-surface feature-flag resolution: org-aware specificity, so an
-    // org override can override the global baseline for its members
-    // (sidebar, /assistant guard).
-    let enabled_features =
-        crate::services::feature_flag_service::resolve_personal_features(&state.db, &user_id)
-            .await?;
+    let operator_holds =
+        |permission| role_service::operator_has_permission(platform_role, &permissions, permission);
+    let manage_credit_grants = operator_holds(CREDIT_GRANTS_WRITE_PERMISSION);
+    let manage_tools = operator_holds(TOOLS_WRITE_PERMISSION);
+    let manage_catalog = operator_holds(CATALOG_SERVICES_WRITE_PERMISSION);
+    let read_admin_usage = platform_role.has_admin_read()
+        || permissions.iter().any(|p| p == ADMIN_USAGE_READ_PERMISSION);
+    let feature_flags = role_service::feature_flags_for_permissions(platform_role, &permissions);
     Ok(Json(UserProfileResponse {
         user_type: user_model.user_type,
         id: user_model.id,
@@ -901,9 +897,9 @@ pub async fn get_me(
 /// inventories; it must never be served from the assistant-effect nest.
 pub async fn get_account_authorization(
     State(state): State<AppState>,
-    auth_user: AuthUser,
+    account: ProfileAccount,
 ) -> AppResult<Json<AccountAuthorizationEvidenceResponse>> {
-    let Json(profile) = get_me(State(state), auth_user).await?;
+    let Json(profile) = get_me(State(state), account).await?;
     Ok(Json(
         AccountAuthorizationEvidenceResponse::from_profile_response(&profile),
     ))
@@ -1069,6 +1065,15 @@ pub async fn delete_me(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn profile(
+        state: State<AppState>,
+        auth: AuthUser,
+    ) -> AppResult<Json<UserProfileResponse>> {
+        let account = ProfileAccount::load(&state, &auth).await?;
+        get_me(state, account).await
+    }
+
     use crate::models::user::UserType;
     use crate::services::role_service;
     use crate::test_utils::{connect_test_database, test_app_state, test_auth_user, test_user};
@@ -1096,7 +1101,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let Json(profile) = get_me(State(state.clone()), test_auth_user(&user_id))
+            let Json(profile) = profile(State(state.clone()), test_auth_user(&user_id))
                 .await
                 .unwrap();
             let json = serde_json::to_value(profile).unwrap();
@@ -1265,7 +1270,7 @@ mod tests {
             .unwrap();
         role_service::seed_system_roles(&db).await.unwrap();
         let state = test_app_state(db.clone());
-        let before = get_me(State(state.clone()), test_auth_user(&user_id))
+        let before = profile(State(state.clone()), test_auth_user(&user_id))
             .await
             .unwrap()
             .0;
@@ -1278,7 +1283,7 @@ mod tests {
         .await
         .unwrap()
         .0;
-        let loaded = get_me(State(state.clone()), test_auth_user(&user_id))
+        let loaded = profile(State(state.clone()), test_auth_user(&user_id))
             .await
             .unwrap()
             .0;
@@ -1313,7 +1318,7 @@ mod tests {
                 .unwrap(),
             "preserve"
         );
-        let other = get_me(State(state.clone()), test_auth_user(&other_id))
+        let other = profile(State(state.clone()), test_auth_user(&other_id))
             .await
             .unwrap()
             .0;
@@ -1330,7 +1335,7 @@ mod tests {
         let _ = save_services_view(State(state.clone()), test_auth_user(&user_id), Json(clear))
             .await
             .unwrap();
-        let reset = get_me(State(state), test_auth_user(&user_id))
+        let reset = profile(State(state), test_auth_user(&user_id))
             .await
             .unwrap()
             .0;
@@ -1466,7 +1471,7 @@ mod tests {
             .expect("insert user");
         let state = test_app_state(db);
 
-        let response = get_me(State(state), test_auth_user(&user_id))
+        let response = profile(State(state), test_auth_user(&user_id))
             .await
             .expect("get profile");
 
@@ -1491,7 +1496,7 @@ mod tests {
             .await
             .expect("seed platform roles");
 
-        let response = get_me(State(test_app_state(db)), test_auth_user(&user_id))
+        let response = profile(State(test_app_state(db)), test_auth_user(&user_id))
             .await
             .expect("get profile");
 
@@ -1605,7 +1610,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let response = get_me(State(state.clone()), test_auth_user(&user_id))
+            let response = profile(State(state.clone()), test_auth_user(&user_id))
                 .await
                 .unwrap()
                 .0;

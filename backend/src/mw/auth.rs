@@ -1313,6 +1313,37 @@ async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) 
     Ok(())
 }
 
+/// Requests for account details can consume the user read by the credential verifier.
+pub struct ProfileAccount(pub User);
+
+impl ProfileAccount {
+    pub(crate) async fn load(state: &AppState, auth: &AuthUser) -> Result<Self, AppError> {
+        state
+            .db
+            .collection::<User>(USERS)
+            .find_one(doc! {"_id":auth.user_id.to_string()})
+            .await?
+            .map(Self)
+            .ok_or_else(|| AppError::NotFound("User not found".into()))
+    }
+}
+
+impl FromRequestParts<AppState> for ProfileAccount {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let mut account = None;
+        let auth = AuthUser::authenticate(parts, state, Some(&mut account)).await?;
+        match account {
+            Some(user) => Ok(Self(user)),
+            None => Self::load(state, &auth).await,
+        }
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
@@ -1321,13 +1352,21 @@ impl FromRequestParts<AppState> for AuthUser {
     /// Checks in order:
     /// 1. Authorization header (Bearer token)
     /// 2. Session cookie
-    #[allow(clippy::manual_async_fn)]
-    fn from_request_parts(
+    async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        async move {
-            let authenticated = async {
+    ) -> Result<Self, Self::Rejection> {
+        Self::authenticate(parts, state, None).await
+    }
+}
+
+impl AuthUser {
+    async fn authenticate(
+        parts: &mut Parts,
+        state: &AppState,
+        account: Option<&mut Option<User>>,
+    ) -> Result<Self, AppError> {
+        let authenticated = async {
             let request_ip = super::rate_limit::AuditIp::from_transport(&parts.headers, &parts.extensions, state).0;
             let request_ua = extract_request_user_agent(parts);
             // Nested routers strip their mount prefixes from `parts.uri`.
@@ -1517,18 +1556,17 @@ impl FromRequestParts<AppState> for AuthUser {
                         .map_err(|_| AppError::Unauthorized("Invalid token subject".to_string()))?;
 
                     let user_id_str = user_id.to_string();
-                    let unflagged_client = crate::services::oauth_token_authority_service::validate_claims(&state.db, &claims).await?;
-                    if let Some(client_id) = unflagged_client.as_deref() {
+                    let access = crate::services::oauth_token_authority_service::validate_access(&state.db, &claims).await?;
+                    if let Some(client_id) = access.unflagged_client_id.as_deref() {
                         check_app_management(state, parts, client_id).await?;
                     }
 
                     // Verify the user account is still active
-                    let user_model = state
-                        .db
-                        .collection::<User>(USERS)
-                        .find_one(doc! { "_id": &user_id_str })
-                        .await
-                        .map_err(|e| AppError::Internal(format!("User lookup failed: {e}")))?;
+                    let user_model = match access.user {
+                        Some(user) if user.id == user_id_str => Some(user),
+                        _ => state.db.collection::<User>(USERS).find_one(doc! {"_id": &user_id_str})
+                            .await.map_err(|e| AppError::Internal(format!("User lookup failed: {e}")))?,
+                    };
 
                     let user = match user_model {
                         Some(u) if u.is_active => u,
@@ -1661,11 +1699,9 @@ impl FromRequestParts<AppState> for AuthUser {
                         if let Some(id) = claims.sid.as_deref() {
                             let id = Uuid::parse_str(id)
                                 .map_err(|_| AppError::Unauthorized("Invalid session".into()))?;
-                            let live = state.db.collection::<Session>(SESSIONS).find_one(crate::services::session_authority::authenticated(doc! {
-                                "_id": id.to_string(), "user_id": &user_id_str, "revoked": false,
-                                "expires_at": {"$gt": bson::DateTime::from_chrono(chrono::Utc::now())}
-                            })).await?;
-                            let Some(live) = live else {
+                            let Some(live) = access.session.filter(|s|
+                                s.id == id.to_string() && s.user_id == user_id_str && s.expires_at > chrono::Utc::now()
+                            ) else {
                                 return Err(AppError::Unauthorized(
                                     "Session expired or revoked".into(),
                                 ));
@@ -1698,7 +1734,7 @@ impl FromRequestParts<AppState> for AuthUser {
                         None
                     };
                     let oauth_lineage = jwt::authority_lineage(&claims);
-                    return Ok(AuthUser {
+                    let auth = AuthUser {
                         execution_enrolled: first_party_session && state.execution_enrollment.candidate(&user, &[]),
                         execution_permission: None,
                         mfa_assured,
@@ -1733,7 +1769,11 @@ impl FromRequestParts<AppState> for AuthUser {
                         rate_limit_burst: None,
                         ip_address: request_ip.clone(),
                         user_agent: request_ua.clone(),
-                    });
+                    };
+                    if let Some(slot) = account {
+                        *slot = Some(user);
+                    }
+                    return Ok(auth);
                 }
             }
 
@@ -1807,7 +1847,7 @@ impl FromRequestParts<AppState> for AuthUser {
                                 // included in OAuth tokens that explicitly request
                                 // those scopes. Session users can retrieve RBAC
                                 // data via the /oauth/userinfo endpoint instead.
-                                return Ok(AuthUser {
+                                let auth = AuthUser {
                                     execution_enrolled: state.execution_enrollment.candidate(&u, &[]),
                                     execution_permission: None,
                                     mfa_assured: sess.mfa_assured == Some(true),
@@ -1841,7 +1881,11 @@ impl FromRequestParts<AppState> for AuthUser {
                                     rate_limit_burst: None,
                                     ip_address: request_ip.clone(),
                                     user_agent: request_ua.clone(),
-                                });
+                                };
+                                if let Some(slot) = account {
+                                    *slot = Some(u);
+                                }
+                                return Ok(auth);
                             }
                             _ => {
                                 // User not found or inactive -- reject session
@@ -1911,21 +1955,20 @@ impl FromRequestParts<AppState> for AuthUser {
                 "No valid authentication credentials provided".to_string(),
             ))
             }.await?;
-            let history_path = parts
-                .extensions
-                .get::<axum::extract::OriginalUri>()
-                .map_or_else(|| parts.uri.path(), |original| original.0.path());
-            if (parts.method != axum::http::Method::GET && parts.method != axum::http::Method::HEAD
-                || history_path.ends_with("/connect/oauth"))
-                && !["/api/v1/proxy/", "/api/v1/llm/", "/mcp"]
-                    .iter()
-                    .any(|prefix| history_path.starts_with(prefix))
-            {
-                crate::services::service_history::context::authenticated(&state.db, &authenticated)
-                    .await?;
-            }
-            Ok(authenticated)
+        let history_path = parts
+            .extensions
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |original| original.0.path());
+        if (parts.method != axum::http::Method::GET && parts.method != axum::http::Method::HEAD
+            || history_path.ends_with("/connect/oauth"))
+            && !["/api/v1/proxy/", "/api/v1/llm/", "/mcp"]
+                .iter()
+                .any(|prefix| history_path.starts_with(prefix))
+        {
+            crate::services::service_history::context::authenticated(&state.db, &authenticated)
+                .await?;
         }
+        Ok(authenticated)
     }
 }
 
@@ -2428,9 +2471,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            for (name, value, expected, expected_reads) in [
-                ("cookie", cookie.as_str(), AuthMethod::Session, 1),
-                ("authorization", bearer.as_str(), AuthMethod::AccessToken, 2),
+            for (name, value, expected) in [
+                ("cookie", cookie.as_str(), AuthMethod::Session),
+                ("authorization", bearer.as_str(), AuthMethod::AccessToken),
             ] {
                 let mut parts = request_parts_with_headers(&[(name, value)]);
                 reads.store(0, Ordering::SeqCst);
@@ -2446,7 +2489,7 @@ mod tests {
                 } else {
                     assert!(matches!(result, Err(AppError::MfaStepUpRequired)));
                 }
-                assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
+                assert_eq!(reads.load(Ordering::SeqCst), 1);
             }
         }
         // Even session-shaped credentials for an org are not human authority.
@@ -2457,9 +2500,9 @@ mod tests {
             )
             .await
             .unwrap();
-        for (name, value, expected_reads) in [
-            ("cookie", cookie.as_str(), 1),
-            ("authorization", bearer.as_str(), 2),
+        for (name, value) in [
+            ("cookie", cookie.as_str()),
+            ("authorization", bearer.as_str()),
         ] {
             let mut parts = request_parts_with_headers(&[(name, value)]);
             reads.store(0, Ordering::SeqCst);
@@ -2471,7 +2514,7 @@ mod tests {
                 require_derived_mfa(auth.derived_mfa_authority()),
                 Err(AppError::Forbidden(_))
             ));
-            assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
         }
         db.drop().await.unwrap();
     }

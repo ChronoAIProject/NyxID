@@ -1295,31 +1295,46 @@ pub async fn resolve_personal_features(
     db: &mongodb::Database,
     user_id: &str,
 ) -> AppResult<Vec<String>> {
-    let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+    Ok(personal_feature_snapshot(db, user_id).await?.enabled)
+}
 
-    // One query for the platform rows (`org_user_id: null`) plus every
-    // membership org's rows — no per-org fan-out on the hot /users/me path.
-    let mut scope_keys: Vec<bson::Bson> = vec![bson::Bson::Null];
-    scope_keys.extend(
-        memberships
-            .iter()
-            .map(|m| bson::Bson::String(m.org_user_id.clone())),
-    );
-    let rows: Vec<FeatureFlagOverride> = db
-        .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .find(doc! { "org_user_id": { "$in": scope_keys } })
-        .await?
-        .try_collect()
-        .await?;
+pub(crate) struct PersonalFeatures {
+    pub enabled: Vec<String>,
+    pub memberships: Vec<crate::models::org_membership::OrgMembership>,
+}
+
+pub(crate) async fn personal_feature_snapshot(
+    db: &mongodb::Database,
+    user_id: &str,
+) -> AppResult<PersonalFeatures> {
+    let scoped_rows = async {
+        let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+
+        // One query for the platform rows (`org_user_id: null`) plus every
+        // membership org's rows — no per-org fan-out on the hot /users/me path.
+        let mut scope_keys: Vec<bson::Bson> = vec![bson::Bson::Null];
+        scope_keys.extend(
+            memberships
+                .iter()
+                .map(|m| bson::Bson::String(m.org_user_id.clone())),
+        );
+        let rows: Vec<FeatureFlagOverride> = db
+            .collection::<FeatureFlagOverride>(COLLECTION_NAME)
+            .find(doc! { "org_user_id": { "$in": scope_keys } })
+            .await?
+            .try_collect()
+            .await?;
+        Ok((memberships, rows))
+    };
+    let ((memberships, rows), definitions) = tokio::try_join!(scoped_rows, list_definitions(db))?;
     let (org_rows, platform): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|row| row.org_user_id.is_some());
     let membership_roles: Vec<(String, OrgRole)> = memberships
-        .into_iter()
-        .map(|m| (m.org_user_id, m.role))
+        .iter()
+        .map(|m| (m.org_user_id.clone(), m.role))
         .collect();
 
-    let definitions = list_definitions(db).await?;
-    Ok(resolve_personal_definitions(
+    let enabled = resolve_personal_definitions(
         definitions
             .iter()
             .map(|d| (d.key.as_str(), d.default_enabled, d.id.as_deref())),
@@ -1327,7 +1342,11 @@ pub async fn resolve_personal_features(
         &org_rows,
         &membership_roles,
         user_id,
-    ))
+    );
+    Ok(PersonalFeatures {
+        enabled,
+        memberships,
+    })
 }
 
 /// Resolve just the built-in diagnostics flag, sharing its override snapshot

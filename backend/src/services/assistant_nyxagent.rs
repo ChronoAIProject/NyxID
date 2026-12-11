@@ -1359,9 +1359,17 @@ pub async fn require_enabled(db: &Database, user_id: &str) -> AppResult<()> {
     require_enabled_features(db, user_id).await.map(|_| ())
 }
 pub async fn require_enabled_features(db: &Database, user_id: &str) -> AppResult<Vec<String>> {
-    let features = feature_flag_service::resolve_personal_features(db, user_id).await?;
-    super::assistant_notification_service::cache_features(db, user_id, &features);
+    Ok(require_personal_features(db, user_id).await?.enabled)
+}
+
+pub(crate) async fn require_personal_features(
+    db: &Database,
+    user_id: &str,
+) -> AppResult<feature_flag_service::PersonalFeatures> {
+    let features = feature_flag_service::personal_feature_snapshot(db, user_id).await?;
+    super::assistant_notification_service::cache_features(db, user_id, &features.enabled);
     if features
+        .enabled
         .iter()
         .any(|key| key == feature_flag_service::NYXAGENT_ENGINE_FLAG_KEY)
     {
@@ -1956,6 +1964,11 @@ pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::R
         (
             crate::models::assistant_agent::COLLECTION_NAME,
             doc! {"user_id": 1, "kind": 1, "name": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_agent::COLLECTION_NAME,
+            doc! {"user_id": 1, "destroyed_at": 1, "created_at": 1, "_id": 1},
             false,
         ),
         (

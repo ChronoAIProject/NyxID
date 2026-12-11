@@ -239,6 +239,16 @@ impl OwnerGrants {
         owner_id: &str,
         memberships: &[OrgMembership],
     ) -> AppResult<Self> {
+        Ok(Self::from_memberships_with_actor(db, owner_id, memberships)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn from_memberships_with_actor(
+        db: &mongodb::Database,
+        owner_id: &str,
+        memberships: &[OrgMembership],
+    ) -> AppResult<(Self, Option<User>)> {
         let mut ids = vec![owner_id.to_string()];
         ids.extend(
             memberships
@@ -246,15 +256,20 @@ impl OwnerGrants {
                 .filter(|m| m.revoked_at.is_none() && m.member_user_id == owner_id)
                 .map(|m| m.org_user_id.clone()),
         );
-        let owners: Vec<User> = db
+        let mut owners: Vec<User> = db
             .collection::<User>(USERS)
             .find(doc! { "_id": { "$in": &ids }, "is_active": true })
             .await?
             .try_collect()
             .await?;
-        let actor = owners.iter().find(|u| u.id == owner_id);
+        let actor = owners
+            .iter()
+            .position(|u| u.id == owner_id)
+            .map(|i| owners.swap_remove(i));
         let actor_active = actor.is_some();
-        let primary_org_id = actor.and_then(|user| user.primary_org_id.as_deref());
+        let primary_org_id = actor
+            .as_ref()
+            .and_then(|user| user.primary_org_id.as_deref());
         let mut ordered_memberships = memberships.to_vec();
         ordered_memberships.sort_by(|left, right| {
             let left_is_primary = primary_org_id == Some(left.org_user_id.as_str());
@@ -264,15 +279,15 @@ impl OwnerGrants {
                 .then_with(|| left.created_at.cmp(&right.created_at))
                 .then_with(|| left.org_user_id.cmp(&right.org_user_id))
         });
+        let owners = owners.iter().chain(actor.iter());
         let org_owner_ids = owners
-            .iter()
+            .clone()
             .filter(|u| u.user_type.is_org())
             .map(|u| u.id.clone())
             .collect();
         let readable_owner_ids: HashSet<String> = owners
-            .into_iter()
             .filter(|u| actor_active && (u.id == owner_id || u.user_type.is_org()))
-            .map(|u| u.id)
+            .map(|u| u.id.clone())
             .collect();
         let active_owner_ids = readable_owner_ids
             .iter()
@@ -287,13 +302,16 @@ impl OwnerGrants {
             })
             .cloned()
             .collect();
-        Ok(Self {
-            actor_id: owner_id.to_string(),
-            active_owner_ids,
-            readable_owner_ids,
-            org_owner_ids,
-            memberships: ordered_memberships,
-        })
+        Ok((
+            Self {
+                actor_id: owner_id.to_string(),
+                active_owner_ids,
+                readable_owner_ids,
+                org_owner_ids,
+                memberships: ordered_memberships,
+            },
+            actor,
+        ))
     }
 
     pub(crate) fn active_owner_ids(&self) -> &HashSet<String> {

@@ -1101,13 +1101,18 @@ pub async fn list(
     Query(query): Query<PageQuery>,
 ) -> AppResult<Json<IndexResponse>> {
     let user_id = auth.user_id.to_string();
-    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let snapshot = engine::require_personal_features(&state.db, &user_id).await?;
+    let features = &snapshot.enabled;
     let artifacts_enabled = features.iter().any(|key| {
         key == crate::services::feature_flag_service::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY
     });
     let limit = limit(query.limit)?;
-    crate::services::assistant_team_service::ensure_nyxbot(&state.db, &user_id).await?;
-    let agents = crate::services::assistant_team_service::agents(&state.db, &user_id, true).await?;
+    let agents = crate::services::assistant_team_service::conversation_agents(
+        &state.db,
+        &user_id,
+        &snapshot.memberships,
+    )
+    .await?;
     let agent = query
         .agent_id
         .as_deref()
@@ -1129,10 +1134,11 @@ pub async fn list(
     rows.truncate(limit as usize);
     let next_cursor = more.then(|| engine::index_cursor(rows.last().expect("nonempty page")));
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let counts = acknowledgements::pending_counts(&state.db, &user_id, &ids).await?;
-    let chats =
-        super::nyxbot::chats::thread_details(&state, &user_id, &rows.iter().collect::<Vec<_>>())
-            .await?;
+    let row_refs = rows.iter().collect::<Vec<_>>();
+    let (counts, chats) = tokio::try_join!(
+        acknowledgements::pending_counts(&state.db, &user_id, &ids),
+        super::nyxbot::chats::thread_details(&state, &user_id, &row_refs),
+    )?;
     let mut conversations: Vec<_> = rows
         .into_iter()
         .map(|row| {
@@ -1151,8 +1157,20 @@ pub async fn list(
             dto
         })
         .collect();
+    let selections = conversations
+        .iter()
+        .map(|c| c.model.as_str())
+        .filter(|id| id.starts_with("nyxid/"))
+        .collect();
+    let visible = crate::services::platform_model_service::visible_selections(
+        &state.db, &user_id, &snapshot, selections,
+    )
+    .await?;
     for dto in &mut conversations {
-        dto.project_model(&state.db, &user_id).await?;
+        if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
+            dto.model.clear();
+            dto.model_unavailable = true;
+        }
     }
     let receipts = conversations
         .iter_mut()
