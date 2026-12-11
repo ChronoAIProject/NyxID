@@ -1411,6 +1411,8 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
             inactive,
             admin_only,
             member_access,
+            identity_propagation_mode,
+            identity_jwt_audience,
             forward_access_token,
             inject_delegation_token,
             delegation_token_scope,
@@ -1429,6 +1431,8 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
                     || no_node
                     || admin_only
                     || member_access
+                    || identity_propagation_mode.is_some()
+                    || identity_jwt_audience.is_some()
                 {
                     bail!("Catalog administration cannot be combined with connection options");
                 }
@@ -1515,6 +1519,12 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
                 body.insert("admin_only".into(), Value::Bool(true));
             } else if member_access {
                 body.insert("admin_only".into(), Value::Bool(false));
+            }
+            if let Some(value) = identity_propagation_mode {
+                user_service_body.insert("identity_propagation_mode".into(), Value::String(value));
+            }
+            if let Some(value) = identity_jwt_audience {
+                user_service_body.insert("identity_jwt_audience".into(), Value::String(value));
             }
             if let Some(value) = forward_access_token {
                 user_service_body.insert("forward_access_token".into(), Value::Bool(value));
@@ -3709,6 +3719,8 @@ mod command_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -3736,6 +3748,8 @@ mod command_tests {
         Mock::given(method("PUT"))
             .and(path("/api/v1/user-services/user-service-bravo"))
             .and(body_json(serde_json::json!({
+                "identity_propagation_mode": "jwt",
+                "identity_jwt_audience": "https://example.com",
                 "forward_access_token": true,
                 "inject_delegation_token": true,
                 "delegation_token_scope": "proxy:* sandbox:execute"
@@ -3764,6 +3778,8 @@ mod command_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: Some("jwt".into()),
+            identity_jwt_audience: Some("https://example.com".into()),
             forward_access_token: Some(true),
             inject_delegation_token: Some(true),
             delegation_token_scope: Some("proxy:* sandbox:execute".to_string()),
@@ -3999,6 +4015,8 @@ mod command_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4346,6 +4364,8 @@ mod branch_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4529,6 +4549,8 @@ mod branch_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4571,6 +4593,8 @@ mod branch_tests {
             inactive: false,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4613,6 +4637,8 @@ mod branch_tests {
             inactive: true,
             admin_only: false,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4655,6 +4681,8 @@ mod branch_tests {
             inactive: false,
             admin_only: true,
             member_access: false,
+            identity_propagation_mode: None,
+            identity_jwt_audience: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,

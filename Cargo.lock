@@ -4259,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "nyxid"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4358,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "nyxid-cli"
-version = "0.79.0"
+version = "0.79.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
