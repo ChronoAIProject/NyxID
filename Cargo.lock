@@ -4247,7 +4247,7 @@ dependencies = [
  "aws-sdk-kms",
  "axum",
  "axum-extra",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bson",
  "bytes",
  "cbc 0.1.2",
@@ -4340,7 +4340,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "comfy-table",
@@ -4432,7 +4432,7 @@ dependencies = [
 name = "nyxid-crypto"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305",
  "hkdf 0.12.4",
  "rand_core 0.6.4",
@@ -4449,7 +4449,7 @@ name = "nyxid-machine"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
- "base64 0.22.1",
+ "base64 0.23.1",
  "hex",
  "hmac 0.12.1",
  "semver",
@@ -4466,7 +4466,7 @@ name = "nyxid-machine-updater"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "const-oid 0.9.6",
  "futures",
@@ -4553,7 +4553,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.21.7",
  "chrono",
  "getrandom 0.2.17",
  "http 1.6.0",
