@@ -31,6 +31,9 @@ const A = `nyxa-${"a".repeat(32)}`;
 const B = `nyxa-${"b".repeat(32)}`;
 
 function expand(element: Element): Element {
+  const type = element.type as { $$typeof?: symbol; type?: (props: unknown) => Element } | null;
+  if (type?.$$typeof === Symbol.for("react.memo") && type.type)
+    return expand(type.type(element.props));
   if (typeof element.type === "function")
     return expand((element.type as (props: unknown) => Element)(element.props));
   return {

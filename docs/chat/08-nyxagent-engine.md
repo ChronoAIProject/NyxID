@@ -1851,7 +1851,13 @@ History checkpoints repair missing text or block-start events by cursor and
 provide partial replies after reload or connection loss, including across
 replicas. Delayed deltas and older polls cannot duplicate or rewind that text.
 A durable reply discovered through history immediately replaces a stalled live
-view and closes its reader. Recovery never resends the initiating request.
+view and closes its reader on Web. Recovery never resends the initiating request.
+Web and mobile show an ordinary assistant reply as one transcript row from
+generation through persistence. The row retains a render key through an API
+message ID change. Reconciliation is scoped to the conversation and turn, with
+the reply ID resolving ambiguity. Durable sequence controls message order and
+older pages preserve the reading anchor. TanStack Virtual measures Web rows and
+FlatList owns the native reading anchor while follow mode is paused.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
 (two seconds without them). The notification stream reconnects after 45 seconds

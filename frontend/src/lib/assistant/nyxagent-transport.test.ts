@@ -1,3 +1,4 @@
+import { longTranscriptPageSize, longTranscriptSize, transcriptFixtureText } from "../../../../shared/assistantStreamingFixtures";
 import retryHistory from "./__fixtures__/retry-duplicate-history.json";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
 import { fireEvent } from "@testing-library/react";
@@ -3110,4 +3111,55 @@ it("restores service_outcome from settled history and tolerates malformed entrie
   expect(tools?.[0]?.serviceOutcome).toEqual(outcome);
   expect(tools?.[1]?.serviceOutcome).toBeUndefined();
   expect(tools?.[2]?.serviceOutcome).toBeUndefined();
+});
+
+it("keeps one reply key across pagination, a changed durable ID and a delayed checkpoint", async () => {
+  let page = history();
+  const durable = { ...page.messages[1]!, id: "durable-id", seq: 82, turn_id: "live-turn", text: "The complete reply" };
+  const existing = { ...page.messages[0]!, id: "latest-user", seq: 81, turn_id: durable.turn_id };
+  const transcript = Array.from({ length: longTranscriptSize }, (_, index) => ({
+    ...page.messages[index % 2]!,
+    id: `fixture-${index + 1}`, seq: index + 1, turn_id: `history-${Math.floor(index / 2)}`,
+    text: transcriptFixtureText(index + 1),
+  }));
+  const older = transcript.slice(0, longTranscriptPageSize);
+  const latest = [...transcript.slice(longTranscriptPageSize), existing];
+  page = { ...page, messages: latest, before_seq: longTranscriptPageSize + 1 };
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) =>
+    endpoint.endsWith("/turns") ? new Response(new ReadableStream({ start(value) { controller = value; } })) :
+      endpoint.includes("before_seq=") ? json({ ...page, messages: older, before_seq: null }) : json(page);
+
+  const transport = new NyxAgentTransport();
+  const sending = transport.send(id, "Question", vi.fn());
+  await vi.waitFor(() => expect(controller).toBeDefined());
+  const provisional = transport.session(id).messages.at(-1)?.renderKey;
+  controller.enqueue(sseBytes(
+    { ...runningStatus, turn_id: durable.turn_id },
+    { event: "message.started", role: "assistant", message_id: "live-id" },
+    { event: "block.started", message_id: "live-id", block_id: "b", index: 0, block: { type: "text", block_id: "b", text: "The complete reply" } },
+  ));
+  await vi.waitFor(() => expect(transport.session(id).messages.at(-1)?.id).toBe("live-id"));
+  expect(transport.session(id).messages.at(-1)?.renderKey).toBe(provisional);
+  await transport.history(id, longTranscriptPageSize + 1);
+  expect(transport.session(id).messages[0]?.id).toBe(older[0]?.id);
+  const stale = {
+    ...page,
+    conversation: { ...page.conversation, active_turn: {
+      turn_id: durable.turn_id, started_at: start, activities: [], attachments: [],
+      reply: { message_id: "live-id", block_id: "b", cursor: 2, text: "The" },
+    } },
+  };
+  page = { ...page, messages: [...latest, durable] };
+  await transport.history(id);
+  await sending;
+  const completed = transport.session(id).messages;
+  expect(completed.map(({ id }) => id)).toEqual([...transcript, existing, durable].map(({ id }) => id));
+  expect(completed.at(-1)).toMatchObject({ renderKey: provisional, content: durable.text });
+  page = stale;
+  await transport.history(id);
+  const refreshed = transport.session(id).messages;
+  expect(refreshed[0]).toBe(completed[0]);
+  expect(refreshed.at(-1)).toBe(completed.at(-1));
+  expect(refreshed).toHaveLength(longTranscriptSize + 2);
 });

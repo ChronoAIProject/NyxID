@@ -1370,7 +1370,7 @@ export function ChatMessageList({
     enabled: windowed,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => estimateRowHeight(messages[index]),
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => messages[index]?.renderKey ?? messages[index]?.id ?? index,
     overscan: ROW_OVERSCAN,
     gap: rowGap,
     scrollMargin,
@@ -1461,7 +1461,7 @@ export function ChatMessageList({
   useLayoutEffect(() => {
     const conversationChanged =
       previousConversationRef.current !== session?.conversationId;
-    const previousTail = messages.findIndex((message) => message.id === previousLastMessageRef.current);
+    const previousTail = messages.findIndex((message) => (message.renderKey ?? message.id) === previousLastMessageRef.current);
     const latestUser = messages.findIndex((message) => message.id === latestUserMessageId);
     const newUserMessage = Boolean(
       latestUserMessageId &&
@@ -1473,7 +1473,7 @@ export function ChatMessageList({
     if (conversationChanged || newUserMessage) followingRef.current = true;
     previousConversationRef.current = session?.conversationId;
     previousUserMessageRef.current = latestUserMessageId;
-    previousLastMessageRef.current = messages.at(-1)?.id;
+    previousLastMessageRef.current = messages.at(-1)?.renderKey ?? messages.at(-1)?.id;
     previousWindowedRef.current = windowed;
     if (followingRef.current) pinRef.current(jump);
   }, [
@@ -1621,7 +1621,7 @@ export function ChatMessageList({
                 const message = messages[index]!;
                 return (
                   <MessageRow
-                    key={message.id}
+                    key={message.renderKey ?? message.id}
                     message={message}
                     conversationId={session?.conversationId}
                     feedbackEnabled={feedbackEnabled}

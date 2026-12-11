@@ -1,3 +1,4 @@
+import { findTurnReply } from "../../../../shared/assistantReplyIdentity";
 import { localizedError } from "../../i18n/localizedError";
 import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { translateApp } from "../../i18n/appTranslation";
@@ -208,7 +209,7 @@ export function useAssistant(
   }, [agentId]);
 
   const refreshHistory = useCallback(
-    (id: string, beforeSeq?: number, replace = false) => {
+    (id: string, beforeSeq?: number, replace = false): Promise<AssistantHistory | undefined> => {
       if (
         !mounted.current ||
         !activeRef.current ||
@@ -226,6 +227,12 @@ export function useAssistant(
         pending.sequence === historySequence.current
       )
         return pending.promise;
+
+      if (!beforeSeq && pending?.id === id && pending.beforeSeq) {
+        return pending.promise.catch(() => undefined).then(() =>
+          refreshHistory(id, undefined, replace),
+        );
+      }
 
       cancelHistory();
       const sequence = historySequence.current;
@@ -541,7 +548,7 @@ export function useAssistant(
       setError(undefined);
       setInputText(text);
       setInputAttachments(uploads?.attachments ?? []);
-      let reply = emptyLiveReply();
+      let reply: AssistantLiveReply = { ...emptyLiveReply(), localReplyKey: createIdempotencyKey() };
       let id = selected.current ?? uploads?.conversationId;
       if (id) reply.conversationId = id;
       setLive(reply);
@@ -627,7 +634,8 @@ export function useAssistant(
             if (mounted.current) {
               setSending(false);
               if (epoch.current === localEpoch) {
-                setLive(undefined);
+                const persisted = findTurnReply(latestHistory.current?.messages ?? [], reply.turnId, reply.messageId);
+                if (persisted || !reply.turnId || !reply.textCursor) setLive(undefined);
                 setInputText(undefined);
                 setInputAttachments([]);
               }
