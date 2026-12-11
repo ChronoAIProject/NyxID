@@ -127,7 +127,7 @@ function formatInputNotice(notice: InputNotice): string {
       }
       if (notice.reason === "redactor_full") {
         return translateUi(
-          "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.",
+          "The machine has reached its limit for hiding typed text from the agent. Restart the NyxID node on this machine to clear the limit. The agent may then see text typed before the restart.",
         );
       }
       if (notice.reason === "input_queue_full") {

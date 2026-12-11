@@ -2633,14 +2633,14 @@ impl Runtime {
                 } else {
                     None
                 };
-                // Flip admission and cancellation before any work that can wait.
+                session.flush_owner_text(&self.redactor).await?;
+                // Fence agent admission before stopping drivers or preempting jobs.
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
                 session.controller = viewer;
                 session.control_revision = revision;
                 session.last_input_sequence = 0;
                 session.budget.reset();
                 session.frame_revision += 1;
-                let text = std::mem::take(&mut session.owner_text);
                 drop(session_guard);
                 if owner {
                     if (cfg!(target_os = "macos")
@@ -2650,13 +2650,6 @@ impl Runtime {
                         driver.stop().await;
                     }
                     self.jobs.preempt_identity(self.identity.uid).await;
-                }
-                if !text.is_empty() {
-                    self.redactor
-                        .lock()
-                        .await
-                        .register(&text)
-                        .map_err(anyhow::Error::msg)?;
                 }
                 if !owner {
                     if (cfg!(target_os = "macos")

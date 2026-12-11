@@ -399,7 +399,11 @@ model knows when to use them. Names:
   - Process-wide session redaction covers node-injected credentials across all
     machine outputs — saved-login values of any non-empty length (including
     6-digit TOTP codes) and job-bound service gateway tokens — plus owner
-    desktop input of at least 8 UTF-8 bytes.
+    desktop input of at least 8 UTF-8 bytes. The node budgets 1 MiB of stored
+    patterns for credentials and a separate 4 MiB for owner text, including
+    encodings in each budget. Registration refuses a value if its new patterns
+    exceed the available space.
+    Registered values stay protected until the NyxID node process exits.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -799,9 +803,14 @@ logging to a website and then hand back the control to nyxbot".
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
     up to 16,384 UTF-8 bytes of `owner_text` per field (matching the redactor's
     16,384-byte secret cap) before flushing to the session redactor on `click`,
-    `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. The web
-    viewer uses `owner_paste_chunks` from the desktop WebSocket's `connected`
-    message. The backend copies this flag from the admitted machine profile.
+    `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. If the
+    field does not fit in the owner-text budget, the node keeps the pending
+    field and refuses the committing input (`redactor_full`) or control change.
+    The node keeps the current controller and revision. Restarting the NyxID
+    node on that machine clears the registry. The agent may then see text typed
+    before the restart. The web viewer uses `owner_paste_chunks` from the
+    desktop WebSocket's `connected` message. The backend copies this flag from
+    the admitted machine profile.
     Nodes with queued owner input and fast text insertion advertise `true`.
     On these nodes the viewer splits pastes up to the remaining field budget
     into ordered code-point-aligned frames and refuses larger pastes before
@@ -1079,9 +1088,9 @@ machine's disk. Owner takeover (D15) stays available for everything else.
 - **Transport.** The value travels only inside a signed machine request
   (D5). The node holds it in memory only until it is typed, and does not log
   it.
-- **Output scrubbing.** For a period after typing (at least the desktop
-  session), every output the node returns from that machine has the typed
-  values replaced with `[redacted]`. That covers computer-tool text,
+- **Output scrubbing.** For the lifetime of the node process, including across
+  desktop sessions, the node replaces registered values with `[redacted]`
+  in text output from that machine. That covers computer-tool text,
   accessibility trees, command output, file reads and job output. It is
   defence in depth against a "show password" toggle or a page echoing the
   value.
@@ -1133,7 +1142,8 @@ machine's disk. Owner takeover (D15) stays available for everything else.
     - browsers already refuse to copy or cut from password fields.
   - **Defence in depth.** Output scrubbing covers the exact value and its
     common encodings (base64, base64url, hex, URL-encoding), from all outputs
-    of that machine, for the scrub period.
+    of that machine while the node process holds the value. Desktop hand-back
+    and session closure preserve registered values.
   - **The one stated residual:** a website that deliberately writes the
     password back into its page as ordinary text could make it visible on
     screen, like to a person sitting at the keyboard. The Saved logins page,

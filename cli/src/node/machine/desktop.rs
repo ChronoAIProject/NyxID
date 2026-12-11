@@ -121,6 +121,23 @@ pub struct Session {
     last_hotkey_at: Option<Instant>,
 }
 
+impl Session {
+    pub(super) async fn flush_owner_text(
+        &mut self,
+        redactor: &Mutex<nyxid_machine::text::Redactor>,
+    ) -> Result<(), DesktopInputFailure> {
+        if !self.owner_text.is_empty() {
+            redactor
+                .lock()
+                .await
+                .register(&self.owner_text)
+                .map_err(|_| DesktopInputFailure::RedactorFull)?;
+            self.owner_text = Default::default();
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 pub(super) fn custody_test_session() -> Session {
     Session {
@@ -284,7 +301,6 @@ impl Runtime {
                 .translate(&mut args)
                 .map_err(|_| DesktopInputFailure::InputRefused)?;
         }
-        let mut text = None;
         if tool == "type_text" {
             let value = string(&args, "text").map_err(|_| DesktopInputFailure::InputRefused)?;
             if value.len() > OWNER_TYPE_TEXT_CHUNK_MAX_BYTES {
@@ -297,7 +313,7 @@ impl Runtime {
         } else if tool == "press_key" && args["key"] == "BACKSPACE" {
             active.owner_text.pop();
         } else if matches!(tool.as_str(), "click" | "drag" | "press_key" | "hotkey") {
-            text = Some(std::mem::take(&mut active.owner_text));
+            active.flush_owner_text(&self.redactor).await?;
         }
         active.refreshed = Instant::now();
         #[cfg(target_os = "macos")]
@@ -315,13 +331,6 @@ impl Runtime {
         let control = self.control_for(display).subscribe();
         let revision = *control.borrow();
         drop(session);
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            self.redactor
-                .lock()
-                .await
-                .register(&text)
-                .map_err(|_| DesktopInputFailure::RedactorFull)?;
-        }
         #[cfg(test)]
         {
             let test_hook = desktop.test_input.lock().expect("test input lock").clone();
@@ -1073,6 +1082,66 @@ mod tests {
         let redactor = fixture.runtime.redactor.lock().await;
         assert_eq!(redactor.redact(&full), "[redacted]");
         drop(redactor);
+        fixture.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_registry_preserves_pending_field_and_owner_control_on_retries() {
+        let mut fixture = TestDesktopFixture::new(Arc::new(|tool, _| {
+            assert_eq!(tool, "type_text");
+            Ok(())
+        }))
+        .await;
+        let field = {
+            let mut redactor = fixture.runtime.redactor.lock().await;
+            let mut index = 0;
+            loop {
+                let value = format!("{index:08}{}", "交".repeat(2600));
+                if redactor.register(&value).is_err() {
+                    break value;
+                }
+                index += 1;
+            }
+        };
+        let typed =
+            fixture.binary_input_frame(1, 1, "type_text", json!({"text":field}), &fixture.secret);
+        fixture.runtime.binary(&typed).await;
+        let epoch = *fixture.runtime.owner_control.borrow();
+        for seq in 2..=3 {
+            let enter = fixture.binary_input_frame(
+                seq,
+                1,
+                "press_key",
+                json!({"key":"ENTER"}),
+                &fixture.secret,
+            );
+            fixture.runtime.binary(&enter).await;
+            assert_eq!(
+                fixture.recv_activity_json().await["reason"],
+                "redactor_full"
+            );
+            let session = fixture.runtime.desktop.session.lock().await;
+            assert_eq!(session.as_ref().unwrap().owner_text.as_str(), field);
+        }
+        for _ in 0..2 {
+            let response = fixture.runtime.handle(
+                TestDesktopFixture::signed_request("test-node", Operation::DesktopControl,
+                    json!({"display":"secure", "session_id":fixture.session_id, "owner":false, "viewer_id":"owner-1", "revision":2}), &fixture.secret),
+                &fixture.secret,
+            ).await;
+            assert_eq!(response["error"]["code"], 12407);
+            assert_eq!(
+                response["error"]["message"],
+                DesktopInputFailure::RedactorFull.public_message()
+            );
+            let session = fixture.runtime.desktop.session.lock().await;
+            let active = session.as_ref().unwrap();
+            assert_eq!(active.controller.as_deref(), Some("owner-1"));
+            assert_eq!(active.control_revision, 1);
+            assert_eq!(active.last_input_sequence, 3);
+            assert_eq!(active.owner_text.as_str(), field);
+            assert_eq!(*fixture.runtime.owner_control.borrow(), epoch);
+        }
         fixture.runtime.shutdown().await;
     }
 
