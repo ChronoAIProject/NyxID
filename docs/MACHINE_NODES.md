@@ -836,16 +836,22 @@ logging to a website and then hand back the control to nyxbot".
     XTest when every character is producible by levels 0/1 of the active X11
     keyboard map; if any character is unmapped (such as CJK, emoji, or accented
     characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
-    dedicated X11 `CLIPBOARD` selection connection (`TARGETS`, `UTF8_STRING`,
-    `STRING`, `TEXT`), sends `Shift+Insert` with guaranteed `Shift` release,
-    waits up to 10 seconds while polling controller authority for a text target
-    request and a brief post-delivery quiescence window (100 ms idle, capped at
-    1 s) so follow-up target probes complete, then releases clipboard ownership
-    and destroys the temporary selection window so pasted bytes are not retained
-    in the remote clipboard. On timeout or clipboard refusal, ownership is
-    released without falling back to keystroke typing, the node logs a
-    metadata-only warning for the failing stage without logging text, and it
-    emits an `input_error` with reason `paste_not_accepted`.
+    dedicated X11 `CLIPBOARD` selection connection. Its `TARGETS` reply
+    advertises `TARGETS`, `UTF8_STRING`, `STRING`, `TEXT`, `text/plain` and
+    `text/plain;charset=utf-8`. Both MIME targets receive the chunk's UTF-8 bytes.
+    The node sends `Shift+Insert` with guaranteed `Shift` release and polls
+    controller authority while it waits up to 10 seconds for the first text
+    reply. It continues serving the chunk until requests have been quiet for
+    500 ms, with a 2-second deadline from the first text reply. If either
+    deadline expires, a supported conversion fails, or the node loses selection
+    ownership during the handshake, it logs the failing stage and emits an
+    `input_error` with reason `paste_not_accepted`.
+    The node destroys the selection window on completion, refusal or control
+    change, releasing the clipboard before processing the next input frame.
+    A refused paste has no keystroke fallback. Each clipboard paste produces
+    one info log with the ordered target names and their offsets from the
+    shortcut, reply and refusal counts, first text reply and release offsets
+    in milliseconds, and the outcome. Clipboard contents stay out of the log.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.

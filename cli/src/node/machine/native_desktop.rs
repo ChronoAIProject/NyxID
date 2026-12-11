@@ -236,8 +236,8 @@ pub(super) mod clipboard {
     /// Matches `OWNER_TYPE_TEXT_CHUNK_MAX_BYTES` so no INCR transfer is needed.
     pub const MAX_CLIPBOARD_BYTES: usize = OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
     pub const CLIPBOARD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
-    pub const CLIPBOARD_POST_DELIVERY_QUIET: Duration = Duration::from_millis(100);
-    pub const CLIPBOARD_POST_DELIVERY_MAX: Duration = Duration::from_secs(1);
+    pub const CLIPBOARD_POST_DELIVERY_QUIET: Duration = Duration::from_millis(500);
+    pub const CLIPBOARD_POST_DELIVERY_MAX: Duration = Duration::from_secs(2);
     #[cfg(target_os = "linux")]
     pub const CLIPBOARD_POLL_SLICE: Duration = Duration::from_millis(5);
 
@@ -309,12 +309,20 @@ pub(super) mod clipboard {
         pub utf8_string: u32,
         pub string: u32,
         pub text: u32,
+        pub text_plain: u32,
+        pub text_plain_utf8: u32,
         pub atom: u32,
     }
 
     impl SelectionAtoms {
-        pub fn advertised_targets(&self) -> [u32; 4] {
-            [self.targets, self.utf8_string, self.string, self.text]
+        fn text_targets(&self) -> [u32; 5] {
+            [
+                self.utf8_string,
+                self.string,
+                self.text,
+                self.text_plain,
+                self.text_plain_utf8,
+            ]
         }
     }
 
@@ -360,12 +368,11 @@ pub(super) mod clipboard {
         if request.target == atoms.targets {
             SelectionAction::SendTargets {
                 property,
-                targets: atoms.advertised_targets().to_vec(),
+                targets: std::iter::once(atoms.targets)
+                    .chain(atoms.text_targets())
+                    .collect(),
             }
-        } else if request.target == atoms.utf8_string
-            || request.target == atoms.string
-            || request.target == atoms.text
-        {
+        } else if atoms.text_targets().contains(&request.target) {
             SelectionAction::SendText {
                 property,
                 target_atom: request.target,
@@ -382,52 +389,44 @@ pub(super) mod clipboard {
         TimedOut,
     }
 
-    /// Tracks the X11 CLIPBOARD paste handshake lifecycle.
-    ///
-    /// Before the first text target reply (`UTF8_STRING`/`STRING`/`TEXT`), the
-    /// handshake waits up to `CLIPBOARD_DELIVERY_TIMEOUT`. After a text target
-    /// is served, it remains owner through a brief quiescence window
-    /// (`CLIPBOARD_POST_DELIVERY_QUIET` with no further `SelectionRequest`s,
-    /// capped at `CLIPBOARD_POST_DELIVERY_MAX`) so requestors such as Chromium
-    /// Blink can finish trailing `TARGETS` probes before committing the paste.
+    /// X11 acknowledges individual conversions. Chromium can request the same
+    /// selection again before committing the paste, including after a text reply.
     #[derive(Debug, Clone, Copy)]
     pub struct ClipboardWaitState {
         deadline: Instant,
-        delivered_at: Option<Instant>,
-        last_request_at: Option<Instant>,
+        delivered: bool,
+        last_request_at: Instant,
     }
 
     impl ClipboardWaitState {
         pub fn new(started_at: Instant) -> Self {
             Self {
                 deadline: started_at + CLIPBOARD_DELIVERY_TIMEOUT,
-                delivered_at: None,
-                last_request_at: None,
+                delivered: false,
+                last_request_at: started_at,
             }
         }
 
         pub fn has_delivered(&self) -> bool {
-            self.delivered_at.is_some()
+            self.delivered
         }
 
         pub fn note_request(&mut self, at: Instant) {
-            self.last_request_at = Some(at);
+            self.last_request_at = at;
         }
 
         pub fn note_text_delivered(&mut self, at: Instant) {
-            self.delivered_at.get_or_insert(at);
-            self.last_request_at = Some(at);
+            if !self.delivered {
+                self.deadline = at + CLIPBOARD_POST_DELIVERY_MAX;
+                self.delivered = true;
+            }
+            self.note_request(at);
         }
 
-        pub fn poll(&self, now: Instant) -> WaitDecision {
-            if let Some(delivered_at) = self.delivered_at {
-                let quiet_since = self.last_request_at.unwrap_or(delivered_at);
-                if now.saturating_duration_since(quiet_since) >= CLIPBOARD_POST_DELIVERY_QUIET
-                    || now.saturating_duration_since(delivered_at) >= CLIPBOARD_POST_DELIVERY_MAX
-                {
-                    return WaitDecision::Delivered;
-                }
-                return WaitDecision::Continue;
+        pub fn poll(&self, now: Instant, queue_empty: bool) -> WaitDecision {
+            let quiet_at = self.last_request_at + CLIPBOARD_POST_DELIVERY_QUIET;
+            if self.delivered && queue_empty && quiet_at <= now.min(self.deadline) {
+                return WaitDecision::Delivered;
             }
             if now >= self.deadline {
                 WaitDecision::TimedOut
@@ -437,7 +436,7 @@ pub(super) mod clipboard {
         }
     }
 
-    /// Sanitize an X11 atom name for metadata-only warning logs: printable ASCII
+    /// Sanitize an X11 atom name for metadata-only logs: printable ASCII
     /// up to 64 bytes, replacing non-printable bytes with `?`.
     pub fn sanitize_atom_name(bytes: &[u8]) -> String {
         if bytes.is_empty() {
@@ -1328,6 +1327,8 @@ mod tests {
             utf8_string: 102,
             string: 103,
             text: 104,
+            text_plain: 105,
+            text_plain_utf8: 106,
             atom: 4,
         };
         let req = |owner: u32, selection: u32, target: u32, property: u32| SelectionRequestInfo {
@@ -1344,12 +1345,25 @@ mod tests {
             handle_selection_request(&atoms, 50, req(50, atoms.clipboard, atoms.targets, 200)),
             SelectionAction::SendTargets {
                 property: 200,
-                targets: vec![atoms.targets, atoms.utf8_string, atoms.string, atoms.text],
+                targets: vec![
+                    atoms.targets,
+                    atoms.utf8_string,
+                    atoms.string,
+                    atoms.text,
+                    atoms.text_plain,
+                    atoms.text_plain_utf8
+                ],
             }
         );
 
-        // UTF8_STRING, STRING, and TEXT are answered with the chunk bytes.
-        for target in [atoms.utf8_string, atoms.string, atoms.text] {
+        // Each text conversion writes the chunk bytes with the requested type.
+        for target in [
+            atoms.utf8_string,
+            atoms.string,
+            atoms.text,
+            atoms.text_plain,
+            atoms.text_plain_utf8,
+        ] {
             assert_eq!(
                 handle_selection_request(&atoms, 50, req(50, atoms.clipboard, target, 201)),
                 SelectionAction::SendText {
@@ -1402,17 +1416,20 @@ mod tests {
         let t0 = Instant::now();
         let mut wait = ClipboardWaitState::new(t0);
         assert!(!wait.has_delivered());
-        assert_eq!(wait.poll(t0), WaitDecision::Continue);
+        assert_eq!(wait.poll(t0, true), WaitDecision::Continue);
 
         // Non-text TARGETS probes never mark delivery; deadline still expires.
         wait.note_request(t0 + Duration::from_millis(50));
         assert!(!wait.has_delivered());
         assert_eq!(
-            wait.poll(t0 + CLIPBOARD_DELIVERY_TIMEOUT - Duration::from_millis(1)),
+            wait.poll(
+                t0 + CLIPBOARD_DELIVERY_TIMEOUT - Duration::from_millis(1),
+                true
+            ),
             WaitDecision::Continue
         );
         assert_eq!(
-            wait.poll(t0 + CLIPBOARD_DELIVERY_TIMEOUT),
+            wait.poll(t0 + CLIPBOARD_DELIVERY_TIMEOUT, true),
             WaitDecision::TimedOut
         );
 
@@ -1422,15 +1439,23 @@ mod tests {
         let t_text = t0 + Duration::from_millis(1_800);
         delivered.note_text_delivered(t_text);
         assert!(delivered.has_delivered());
-        assert_eq!(delivered.poll(t_text), WaitDecision::Continue);
-        let t_trailing = t_text + Duration::from_millis(40);
+        assert_eq!(delivered.poll(t_text, true), WaitDecision::Continue);
+        let t_trailing = t_text + Duration::from_millis(300);
+        assert_eq!(delivered.poll(t_trailing, true), WaitDecision::Continue);
         delivered.note_request(t_trailing);
         assert_eq!(
-            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET - Duration::from_millis(1)),
+            delivered.poll(
+                t_trailing + CLIPBOARD_POST_DELIVERY_QUIET - Duration::from_millis(1),
+                true
+            ),
             WaitDecision::Continue
         );
         assert_eq!(
-            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET),
+            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET, false),
+            WaitDecision::Continue
+        );
+        assert_eq!(
+            delivered.poll(t_trailing + CLIPBOARD_POST_DELIVERY_QUIET, true),
             WaitDecision::Delivered
         );
 
@@ -1438,11 +1463,11 @@ mod tests {
         let mut capped = ClipboardWaitState::new(t0);
         capped.note_text_delivered(t_text);
         let t_near_cap = t_text + CLIPBOARD_POST_DELIVERY_MAX - Duration::from_millis(10);
-        capped.note_request(t_near_cap);
-        assert_eq!(capped.poll(t_near_cap), WaitDecision::Continue);
+        capped.note_text_delivered(t_near_cap);
+        assert_eq!(capped.poll(t_near_cap, false), WaitDecision::Continue);
         assert_eq!(
-            capped.poll(t_text + CLIPBOARD_POST_DELIVERY_MAX),
-            WaitDecision::Delivered
+            capped.poll(t_text + CLIPBOARD_POST_DELIVERY_MAX, true),
+            WaitDecision::TimedOut
         );
 
         // Atom name sanitization keeps printable ASCII and bounds length.
