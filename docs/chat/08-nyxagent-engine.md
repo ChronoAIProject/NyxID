@@ -1847,9 +1847,15 @@ fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
-History checkpoints repair missing text or block-start events by cursor and
-provide partial replies after reload or connection loss, including across
-replicas. Delayed deltas and older polls cannot duplicate or rewind that text.
+Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
+the browser requests that conversation's history and holds the intact reply
+text while it continues reading the stream. A checkpoint for the same turn
+replaces the text when its cursor covers every missing event and withheld
+delta, including when it equals the last received cursor. Older checkpoints
+leave recovery to the next history refresh. A full block can also restore the
+text. The browser then appends only newer deltas in order.
+History checkpoints also provide partial replies after reload or connection
+loss, including across replicas.
 A durable reply discovered through history immediately replaces a stalled live
 view and closes its reader. Recovery never resends the initiating request.
 History requests have a 15-second deadline and never pause the token reader;
