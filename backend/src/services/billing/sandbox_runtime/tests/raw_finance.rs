@@ -11,6 +11,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+mod cadence;
+
 fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
     let mut event = header(owner, stream, 2, Some(predecessor));
     event["schema_version"] = json!(2);
