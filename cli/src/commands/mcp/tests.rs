@@ -1,9 +1,6 @@
 use super::*;
 use crate::test_support::mock_auth;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
     matchers::{method, path},
@@ -11,28 +8,34 @@ use wiremock::{
 
 async fn rpc_server(sse: bool, expired: Option<&'static str>, result: Value) -> MockServer {
     let server = MockServer::start().await;
-    let calls = Arc::new(AtomicUsize::new(0));
+    let sessions = AtomicUsize::new(0);
     let respond = move |request: &Request| {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let id = body["id"].clone();
-        let result = match body["method"].as_str().unwrap() {
+        let rpc_method = body["method"].as_str().unwrap();
+        let generation = if rpc_method == "initialize" {
+            sessions.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            sessions.load(Ordering::SeqCst)
+        };
+        let session = format!("session-{generation}");
+        let result = match rpc_method {
             "initialize" => {
                 return ResponseTemplate::new(200)
-                    .insert_header("Mcp-Session-Id", "test-session")
+                    .insert_header("Mcp-Session-Id", session)
                     .set_body_json(json!({
                         "jsonrpc": "2.0", "id": id,
-                        "result": {"protocolVersion":"2025-06-18", "capabilities":{"tools":{}}}
+                        "result": {"protocolVersion":"2025-03-26", "capabilities":{"tools":{}}}
                     }));
             }
             "notifications/initialized" => {
-                assert_eq!(request.headers["mcp-session-id"], "test-session");
+                assert_eq!(request.headers["mcp-session-id"], session);
                 return ResponseTemplate::new(202);
             }
             "tools/list" | "tools/call" => {
-                assert_eq!(request.headers["mcp-session-id"], "test-session");
-                assert_eq!(request.headers["mcp-protocol-version"], "2025-06-18");
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                if n == 0
+                assert_eq!(request.headers["mcp-session-id"], session);
+                assert_eq!(request.headers["mcp-protocol-version"], "2025-03-26");
+                if generation == 1
                     && let Some(expired) = expired
                 {
                     return match expired {
@@ -63,7 +66,40 @@ async fn rpc_server(sse: bool, expired: Option<&'static str>, result: Value) -> 
         .respond_with(respond)
         .mount(&server)
         .await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
     server
+}
+
+async fn requests_before_close(server: &MockServer, session: &str) -> Vec<Request> {
+    let mut requests = server.received_requests().await.unwrap();
+    let close = requests.pop().expect("expected a final DELETE");
+    assert_eq!(close.method, "DELETE");
+    assert_eq!(close.url.path(), "/mcp");
+    assert_eq!(close.headers["authorization"], "Bearer test-access-token");
+    assert_eq!(close.headers["mcp-session-id"], session);
+    assert_eq!(
+        close.headers["mcp-protocol-version"],
+        requests.last().unwrap().headers["mcp-protocol-version"]
+    );
+    assert!(requests.iter().all(|r| r.method != "DELETE"));
+    requests
+}
+
+fn rpc_methods(requests: &[Request]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|request| {
+            assert_eq!(request.method, "POST");
+            serde_json::from_slice::<Value>(&request.body).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -90,20 +126,9 @@ async fn mcp_tools_and_call_handshake_json_and_sse_keep_schemas_and_session_head
         })
         .await
         .unwrap();
-        let methods = server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<Value>(&request.body).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>();
+        let requests = requests_before_close(&server, "session-1").await;
         assert_eq!(
-            methods,
+            rpc_methods(&requests),
             ["initialize", "notifications/initialized", "tools/list"]
         );
         let server = rpc_server(
@@ -121,6 +146,11 @@ async fn mcp_tools_and_call_handshake_json_and_sse_keep_schemas_and_session_head
         })
         .await
         .unwrap();
+        let requests = requests_before_close(&server, "session-1").await;
+        assert_eq!(
+            rpc_methods(&requests),
+            ["initialize", "notifications/initialized", "tools/call"]
+        );
     }
 }
 
@@ -137,20 +167,9 @@ async fn mcp_reinitializes_once_for_http_404_and_rpc_session_expiry() {
         })
         .await
         .unwrap();
-        let methods = server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<Value>(&request.body).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>();
+        let requests = requests_before_close(&server, "session-2").await;
         assert_eq!(
-            methods,
+            rpc_methods(&requests),
             [
                 "initialize",
                 "notifications/initialized",
@@ -197,8 +216,47 @@ async fn mcp_is_error_and_pending_have_distinct_exit_codes_and_no_replay() {
                 .exit_code,
             exit
         );
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        let requests = requests_before_close(&server, "session-1").await;
+        assert_eq!(
+            rpc_methods(&requests),
+            ["initialize", "notifications/initialized", "tools/call"]
+        );
     }
+}
+
+#[tokio::test]
+async fn mcp_call_closes_session_when_the_response_stream_ends_without_a_result() {
+    let server = rpc_server(true, None, Value::Null).await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"method":"tools/call"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(": keepalive\n\n", "text/event-stream"),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = run(McpCommands::Call {
+        timeout_secs: 0,
+        tool: "tool".into(),
+        args: "{}".into(),
+        envelope: false,
+        auth: mock_auth(server.uri()),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "MCP SSE stream ended without the requested result; inspect execution state before retrying a call"
+    );
+    let requests = requests_before_close(&server, "session-1").await;
+    assert_eq!(
+        rpc_methods(&requests),
+        ["initialize", "notifications/initialized", "tools/call"]
+    );
 }
 
 #[tokio::test]
@@ -303,6 +361,24 @@ async fn mcp_service_discovery_enumerates_more_than_25_tools_without_execution()
     })
     .await
     .unwrap();
+    requests_before_close(&server, "session").await;
+}
+
+#[tokio::test]
+async fn mcp_discover_only_reads_the_catalog() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/mcp/config"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"services": []})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    run(McpCommands::Discover {
+        auth: mock_auth(server.uri()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -324,6 +400,7 @@ async fn mcp_initialize_404_is_http_error_without_reinitialization() {
     assert_eq!(error.status(), reqwest::StatusCode::NOT_FOUND);
     assert_eq!(error.request_path(), "/mcp");
     assert!(error.to_string().contains("No MCP route"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -413,4 +490,5 @@ async fn mcp_service_discovery_fails_if_catalog_operation_schema_is_missing() {
             .to_string()
             .contains("incomplete: no schema for test__missing")
     );
+    requests_before_close(&server, "session-1").await;
 }
