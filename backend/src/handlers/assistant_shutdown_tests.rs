@@ -321,10 +321,22 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
+        // HTTP request series grow with each route the process has served.
         assert_eq!(
-            text.lines().filter(|line| !line.starts_with('#')).count(),
+            text.lines()
+                .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
+                .count(),
             58
         );
+        for family in [
+            "requests_in_flight",
+            "requests_total",
+            "request_body_bytes_in_flight",
+            "request_body_bytes_total",
+            "large_request_bodies_total",
+        ] {
+            assert!(text.contains(&format!("# TYPE nyxid_http_{family} ")));
+        }
         assert!(
             text.lines()
                 .any(|line| line == format!("nyxid_draining {}", u8::from(draining)))
