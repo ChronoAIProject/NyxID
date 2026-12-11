@@ -356,10 +356,20 @@ pub async fn list(
         )
     });
     let limit = query.limit.unwrap_or(50);
+    use crate::services::assistant_model_policy as policies;
+    let allowed_ids = if policies::active(&state.db, &person).await? {
+        policies::for_agent(&state.db, &person, &agent.user_id)
+            .await?
+            .into_iter()
+            .find_map(|row| row.allowed_models)
+    } else {
+        None
+    };
     let mut rows = registry::list_authorized(
         &state.db,
         &snapshot,
         (!agent.is_nyxbot()).then_some(&scope),
+        allowed_ids.as_deref(),
         query.after.as_deref(),
         limit,
     )
@@ -379,6 +389,9 @@ pub async fn list(
         .iter()
         .map(|row| {
             let mut model = super::platform_models::PublicModel::from(row);
+            model.policy_order = allowed_ids
+                .as_ref()
+                .and_then(|ids| ids.iter().position(|id| id == &row.public_id));
             model.retail_prices = prices
                 .remove(&row.id)
                 .unwrap_or_default()

@@ -69,6 +69,16 @@ Exchanges and key retrieval use the advertised
 API endpoints. See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md#tenant-integration)
 for tenant popup and redirect integration.
 
+## Vendor URN namespace
+
+Register NyxID extensions here under `urn:nyxid:params:oauth:<category>:<name>`.
+The `params:oauth` namespace follows the structure of `urn:ietf:params:oauth:*`
+so extension parsers can recognize the structure.
+
+- `urn:nyxid:params:oauth:token-type:binding-id` identifies an
+  `OauthBrokerBinding` handle as the RFC 8693 `subject_token_type` at
+  `/oauth/token` with the token-exchange `grant_type`.
+
 ## Discovery Endpoints
 
 ### OpenID Connect Discovery

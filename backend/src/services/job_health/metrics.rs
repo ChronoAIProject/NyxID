@@ -14,7 +14,7 @@ fn timestamp(value: Option<DateTime<Utc>>) -> f64 {
     value.map_or(0.0, |time| time.timestamp_millis() as f64 / 1000.0)
 }
 
-fn render(jobs: &Jobs, draining: bool) -> String {
+pub(crate) fn render(jobs: &Jobs, draining: bool) -> String {
     let snapshot = jobs.snapshot();
     let mut text = String::with_capacity(4096);
     // Names and labels are closed constants. Formatting into String cannot fail.
@@ -67,6 +67,7 @@ fn render(jobs: &Jobs, draining: bool) -> String {
     }
     writeln!(text, "# HELP nyxid_draining Whether this process is intentionally draining.\n# TYPE nyxid_draining gauge\nnyxid_draining {}", u8::from(draining))
         .expect("format metrics into String");
+    jobs.capacity.render(&mut text);
     text
 }
 

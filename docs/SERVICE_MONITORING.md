@@ -128,6 +128,29 @@ probe process restart; deploy a single probe replica as in its supplied manifest
 There is no status polling. A local 10-second display timer only ages badges and makes
 no network request.
 
+### Mobile connection details
+
+On iOS and Android, the Overview of an HTTP connection shows the same exact-service
+monitoring status. Refresh reads status, and Check now reloads the published
+observation. A missing readiness observation is Unknown. Only an explicit
+`not_configured` result displays Not configured. The card is hidden when
+`services:monitoring` is off or the server returns `monitoring_not_configured`.
+
+The app uses the server's `can_probe` and `can_manage` capabilities to offer
+manual checks, draft tests, saving and clearing owner configuration. Before
+these actions it rechecks account and connection authority. Save and clear use
+the revision displayed when the user began editing or confirmed the clear.
+After a save fails, the recovery read preserves the draft while it loads and
+if it fails. After a successful recovery read, the user must cancel the old
+draft and reopen the editor to review the latest saved values before saving.
+Draft test evidence stays in the current view for up to 60 seconds.
+
+On the same connection's Advanced tab, the app opens the exact connection in
+NyxID Web to manage routing, endpoints, request headers and special connection
+settings. The app rechecks access before opening Web, labels read-only access,
+and opens Overview for platform-managed connections. Returning to the app
+refreshes connection details.
+
 ## Bounds and errors
 
 Requests have a 16 KiB JSON body limit. Upstream responses are bounded to
@@ -397,13 +420,28 @@ label spoofing and gives `job` different meanings on `up` and application series
 The `worker` label also matches CMA's `cma_worker_*{worker=…}` convention.
 
 The fixed worker names are `turn_sweep`, `schedules`, `channel_polls`,
-`billing_reconcile`, `chain_verify`. These are 46 samples per process. No owner,
+`billing_reconcile`, `chain_verify`. The worker and drain gauges produce 46 samples per process. No owner,
 user/run ID, URL, token, error text or request ID is a label. The collector adds
 Pod/environment identity. Unobserved timestamps are **0**, never scrape time.
 Restart resets process-local observations: enabled jobs start as `starting`,
 disabled ones as `disabled`, and all timestamps reset to 0.
 
-JSON and metrics use the same `Jobs::snapshot()` and monotonic 60-second stale
+The listener also exports twelve process-local NyxAgent counter series. Each
+family starts at zero for the four engine attempt origins: `chat` (user, group
+and orchestrator), `trigger`, `channel` and `event`.
+
+| Counter | Meaning |
+| --- | --- |
+| `nyxid_assistant_capacity_refusals_total{origin}` | One per proven HTTP 503 `capacity_exceeded` response to an engine turn start, including attempts that later succeed. |
+| `nyxid_assistant_capacity_exhausted_total{origin}` | One per committed turn failure when its admission retry window expires after a proven refusal. The engine also retries `draining` and `session_busy` within this window. |
+| `nyxid_assistant_capacity_wait_seconds_total{origin}` | Monotonic time spent in backoff following a 503 `capacity_exceeded`, including partial sleeps interrupted by Stop or handoff. |
+
+Alert on any exhaustion with
+`sum by (origin) (increase(nyxid_assistant_capacity_exhausted_total[5m])) > 0`.
+For mean backoff per capacity refusal, divide the summed rate of wait seconds
+by the summed rate of refusals over the same window and origins.
+
+JSON and the worker gauges use the same `Jobs::snapshot()` and monotonic 60-second stale
 rule. Scrapes only read memory: no MongoDB, downstream calls, tasks or timestamp
 updates. Scheduled waits emit genuine worker heartbeats every 15 seconds;
 active passes require real progress checkpoints. Intentional deadline-bounded
@@ -520,23 +558,23 @@ terminating Pods, and retain `up == 0` as a distinct scrape failure by matching
 ```
 
 A successful scrape must contain the complete contract: five workers each with
-an enabled gauge and three timestamps, 25 state series and `nyxid_draining`,
-46 samples in total. Anchor missing-series detection on the successful target:
+an enabled gauge and three timestamps, 25 state series, `nyxid_draining` and twelve assistant capacity counter series,
+58 samples in total. Anchor missing-series detection on the successful target:
 
 ```promql
 (up{<nyxid_selector>} == 1)
   unless on(cluster, namespace, pod, instance)
-    (count by (cluster, namespace, pod, instance) ({__name__=~"nyxid_job_.*|nyxid_draining", <nyxid_selector>}) == 46)
+    (count by (cluster, namespace, pod, instance) ({__name__=~"nyxid_job_.*|nyxid_draining|nyxid_assistant_capacity_.*", <nyxid_selector>}) == 58)
 ```
 
 | Target | Missing-contract result |
 | --- | --- |
-| `up == 1`, 46 series | Healthy, dropped. |
-| `up == 1`, 0, 1–45 or more than 46 series | Fires. |
+| `up == 1`, 58 series | Healthy, dropped. |
+| `up == 1`, 0, 1–57 or more than 58 series | Fires. |
 | `up == 0` | Absent; classified as a scrape failure. |
 
 `count` returns an empty vector when every series is absent, so testing
-`count != 46` alone misses the zero-series case. For a per-worker diagnostic,
+`count != 58` alone misses the zero-series case. For a per-worker diagnostic,
 run this anchored query for each fixed worker (shown for `turn_sweep`):
 
 ```promql

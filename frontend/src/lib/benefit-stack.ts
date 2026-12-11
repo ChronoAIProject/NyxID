@@ -1,3 +1,4 @@
+import { translateUi } from "@/i18n/use-ui-translation";
 import { number } from "@/lib/billing-display";
 
 /** Distinct opacity steps; a longer stack merges its tail into the last one. */
@@ -81,13 +82,21 @@ export function formatPercent(percent: number): string {
  * rounded up to a spent-looking 100%.
  */
 export function overallCaption(percent: number): string {
-  if (percent <= 0) return "Unused";
+  if (percent <= 0) return translateUi("Unused");
   const whole = Math.round(percent);
   const text =
     percent >= 10 && (whole < 100 || percent >= 100)
       ? number(whole)
       : formatPercent(percent);
-  return `${text}% used`;
+  return translateUi("{{percent}}% used", { percent: text });
+}
+
+function itemTooltip(item: StackItem) {
+  return translateUi("{{label}} · {{percent}}% used · {{detail}}", {
+    label: item.label,
+    percent: formatPercent(item.percent),
+    detail: item.detail,
+  });
 }
 
 function build(
@@ -111,7 +120,7 @@ function build(
     step: item.step,
     share: shares[index]!,
     status: item.status,
-    tooltip: `${item.label} · ${formatPercent(item.percent)}% used · ${item.detail}`,
+    tooltip: itemTooltip(item),
     merged: 1,
   });
   let entries: StackEntry[];
@@ -124,22 +133,18 @@ function build(
       : tail.some((item) => item.status === "warning")
         ? "warning"
         : "normal";
+    const more = translateUi("{{length}} more", { length: tail.length });
     entries = [
       ...head.map(entry),
       {
         key: "more",
-        label: `${tail.length} more`,
-        short: `${tail.length} more`,
+        label: more,
+        short: more,
         legend: "",
         step: STACK_STEPS - 1,
         share: tailShares.reduce((sum, share) => sum + share, 0),
         status: worst,
-        tooltip: tail
-          .map(
-            (item) =>
-              `${item.label} · ${formatPercent(item.percent)}% used · ${item.detail}`,
-          )
-          .join("\n"),
+        tooltip: tail.map(itemTooltip).join("\n"),
         merged: tail.length,
       },
     ];
@@ -180,9 +185,10 @@ export function equalShareStack(inputs: readonly StackInput[]): Stack {
 export function stackValueText(stack: Stack): string {
   return [
     overallCaption(stack.overall),
-    ...stack.items.map(
-      (item) => `${item.label} ${formatPercent(item.percent)}% used`,
-    ),
+    ...stack.items.map(item => translateUi("{{label}} {{percent}}% used", {
+      label: item.label,
+      percent: formatPercent(item.percent),
+    })),
   ].join("; ");
 }
 

@@ -575,6 +575,10 @@ Delegation tokens can only access a subset of NyxID endpoints:
 | `identity_include_name` | bool | `true` | Include `X-NyxID-User-Name` header |
 | `identity_jwt_audience` | string | (base_url) | `aud` claim in identity assertion JWT |
 
+A connection owner can set the signed identity mode and audience with
+`nyxid service update <connection-id> --identity-propagation-mode jwt --identity-jwt-audience <audience>`.
+Omitting either flag preserves that setting.
+
 ### OAuth Client Settings (for Token Exchange)
 
 | Field | Type | Description |

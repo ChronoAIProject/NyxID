@@ -4,7 +4,7 @@ import { ConsentBanner } from "@/components/consent-banner";
 import { useAuthStore } from "@/stores/auth-store";
 import { useConsentStore } from "@/stores/consent-store";
 import { initTelemetry, capture, identify } from "@/lib/telemetry";
-import { installCrashReporting, crashRootOptions } from "@/lib/crash-reporting/install";
+import { installCrashReporting, reportingRootOptions } from "@/lib/crash-reporting/install";
 import { subscribeCrashPermission } from "@/lib/crash-reporting/permission-refresh";
 import { discardUnrelatedSkillSetup, pendingSkillSetupLanding } from "@/lib/assistant/skill-template-handoff";
 import { parsePublicPath, publishedRoute } from "./publication";
@@ -21,7 +21,7 @@ export async function startPublicSession(
   subscribeCrashPermission(queryClient);
   const consent = document.createElement("div");
   document.body.append(consent);
-  createRoot(consent, crashRootOptions).render(
+  createRoot(consent, reportingRootOptions).render(
     <QueryClientProvider client={queryClient}>
       <ConsentBanner />
     </QueryClientProvider>,

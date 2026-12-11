@@ -408,6 +408,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
             Some(("assistant", "assistant_guest_approval_notifications"))
         }
         "assistant_notifications" => Some(("assistant", "assistant_notifications")),
+        "assistant_model_policies" => Some(("assistant", "assistant_model_policies")),
         "assistant_onboarding" => Some(("assistant", "assistant_onboarding")),
         "assistant_resources" => Some(("assistant", "assistant_resources")),
         "assistant_service_execution" => Some(("assistant", "assistant_service_execution")),
@@ -816,6 +817,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         "assistant_notifications" | "assistant_guest_approval_notifications" => {
             &["user_id", "kind", "created_at", "updated_at", "expires_at"]
         }
+        "assistant_model_policies" => &["revision", "updated_at"],
         "assistant_onboarding" => &[
             "intro_version",
             "outcome",
@@ -1884,6 +1886,25 @@ async fn query_rows(
     let mut pipeline = base;
     pipeline.push(doc! {"$sort": sort});
     pipeline.push(doc! {"$limit": SUBSECTION_ROW_CAP + 1});
+    let mut policy_enabled = false;
+    if collection == "assistant_conversations" {
+        let owner = filter
+            .get_str("user_id")
+            .map_err(|_| AppError::Internal("Missing conversation export owner".into()))?;
+        policy_enabled = super::feature_flag_service::personal_flag_enabled(
+            db,
+            owner,
+            super::assistant_model_policy::FLAG,
+        )
+        .await?;
+        projection.insert("model_choice", 1);
+        projection.insert("automation_thread", 1);
+        projection.insert("active_turn.origin", 1);
+        projection.insert(
+            "has_automation_work",
+            doc! {"$ne":[{"$ifNull":["$active_turn.automation_work", null]}, null]},
+        );
+    }
     pipeline.push(doc! {"$project": projection});
     let mut cursor = db
         .collection::<Document>(collection)
@@ -1895,6 +1916,25 @@ async fn query_rows(
     let mut truncated = total_count > SUBSECTION_ROW_CAP as u64;
     while let Some(mut row) = cursor.try_next().await? {
         restrict_row(collection, &filter, &mut row);
+        if collection == "assistant_conversations"
+            && let Ok(model) = row.get_str("model")
+        {
+            let channel = row.get_bool("automation_thread").unwrap_or(false)
+                || row.get_bool("has_automation_work").unwrap_or(false)
+                || matches!(
+                    row.get_document("active_turn")
+                        .and_then(|t| t.get_str("origin")),
+                    Ok("channel" | "trigger")
+                );
+            let choice = super::assistant_model_policy::preference(
+                model,
+                row.get_str("model_choice").ok(),
+                policy_enabled,
+                channel,
+            )
+            .to_owned();
+            row.insert("model", choice);
+        }
         if items.len() == SUBSECTION_ROW_CAP as usize {
             truncated = true;
             break;
@@ -2980,6 +3020,77 @@ mod tests {
             result,
             Err(ExportSpecError(collection)) if collection == "collection_added_after_registry"
         ));
+    }
+
+    #[tokio::test]
+    async fn conversation_export_uses_the_cohorts_legacy_preference_and_redacts_auto_routes() {
+        use crate::services::{
+            assistant_model_policy as policy, feature_flag_service as flags,
+            security_readiness_service as readiness,
+        };
+        let db =
+            crate::test_utils::connect_transaction_test_database("export_model_preference").await;
+        let actor = uuid::Uuid::new_v4().to_string();
+        db.collection("users")
+            .insert_one(crate::test_utils::test_user(
+                &actor,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        db.collection::<Document>("assistant_conversations").insert_many([
+            doc!{"_id":"1","user_id":&actor,"model":"nyxagent/chat"},
+            doc!{"_id":"2","user_id":&actor,"model":"nyxagent/research"},
+            doc!{"_id":"3","user_id":&actor,"model":"nyxagent/channel","automation_thread":true},
+            doc!{"_id":"4","user_id":&actor,"model":"nyxagent/chat","model_choice":"nyxagent/chat"},
+            doc!{"_id":"5","user_id":&actor,"model":"nyxid/private","model_choice":"auto"},
+        ]).await.unwrap();
+        readiness::ready_test_replica(&db).await;
+        for enabled in [false, true] {
+            flags::set_platform_override(
+                &db,
+                policy::FLAG,
+                &flags::FlagTarget::Global,
+                enabled,
+                &actor,
+            )
+            .await
+            .unwrap();
+            let page = query_rows(
+                &db,
+                "assistant_conversations",
+                doc! {"user_id":&actor},
+                &["model"],
+                doc! {"_id":1},
+                &mut ExportBudget::new(1024 * 1024),
+            )
+            .await
+            .unwrap();
+            let models: Vec<_> = page
+                .items
+                .iter()
+                .map(|row| row["model"].as_str().unwrap())
+                .collect();
+            if enabled {
+                assert_eq!(
+                    models,
+                    ["auto", "auto-thinking", "auto", "nyxagent/chat", "auto"]
+                );
+            } else {
+                assert_eq!(
+                    models,
+                    [
+                        "nyxagent/chat",
+                        "nyxagent/research",
+                        "nyxagent/channel",
+                        "nyxagent/chat",
+                        "nyxagent/chat"
+                    ]
+                );
+            }
+        }
+        readiness::stop_test_replica(&db).await;
+        crate::test_utils::drop_test_database(&db).await;
     }
 
     #[tokio::test]

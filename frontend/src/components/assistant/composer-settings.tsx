@@ -61,9 +61,11 @@ export function ComposerSettings({
 }) {
   useUiTranslation();
   const [pricingOpen, setPricingOpen] = useState(false);
-  const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const thinking = model === "nyxagent/research";
-  const nextThinkingModel = thinking ? "nyxagent/chat" : "nyxagent/research";
+  const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
+  const modelControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
+  const advancedControls = modelPolicy || modelControls;
+  const thinking = model === (modelPolicy ? "auto-thinking" : "nyxagent/research");
+  const nextThinkingModel = modelPolicy ? (thinking ? "auto" : "auto-thinking") : (thinking ? "nyxagent/chat" : "nyxagent/research");
   const menuLabel = advancedControls
     ? "Model and permissions"
     : "Thinking and permissions";
@@ -71,7 +73,8 @@ export function ComposerSettings({
   const settings = useNyxBotSettings();
   const changeModel = useChangeNyxAgentModel();
   const changePermissions = useUpdateNyxBotSettings();
-  const options = modelOptions(models.data, model);
+  const pickerModel = modelPolicy && thinking ? "auto" : model;
+  const options = modelOptions(models.data, pickerModel);
   const selected = options.find((row) => row.id === model);
   const name = model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
   const mode = agentOverride ?? settings.data?.access_mode;
@@ -133,16 +136,16 @@ export function ComposerSettings({
         aria-label={menuLabel}
         className="w-56 max-w-[calc(100vw-2rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-1"
       >
-        {!advancedControls && (
+        {(!advancedControls || (modelPolicy && (model === "auto" || thinking))) && (
           <DropdownMenuItem
             role="menuitemcheckbox"
             aria-label={translateUi("Thinking mode")}
             aria-checked={thinking}
             disabled={
               modelLocked ||
-              !options.some(
+              (!modelPolicy && !options.some(
                 (row) => row.id === nextThinkingModel && row.available,
-              )
+              ))
             }
             className="min-h-8 px-2"
             onSelect={(event) => {
@@ -182,7 +185,7 @@ export function ComposerSettings({
                 <DropdownMenuItem
                   key={row.id}
                   role="menuitemradio"
-                  aria-checked={model === row.id}
+                  aria-checked={pickerModel === row.id}
                   disabled={modelLocked || !row.available}
                   onSelect={() => selectModel(row.id)}
                   className="min-h-8 px-2"
@@ -195,7 +198,7 @@ export function ComposerSettings({
                       ? translateUi(" (unavailable)")
                       : ""}
                   </span>
-                  {model === row.id && (
+                  {pickerModel === row.id && (
                     <Check aria-hidden className="shrink-0" />
                   )}
                 </DropdownMenuItem>

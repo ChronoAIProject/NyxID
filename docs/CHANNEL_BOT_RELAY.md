@@ -1903,6 +1903,11 @@ relay Gateway diagnostics. The Channel Bots **Ingestion** column and cards show
 `Gateway connected`, `Gateway <state>`, or `Gateway` when no state is available
 (#2155); `webhook_registered` continues to describe only webhook registration.
 Other platforms retain their webhook registration or polling labels.
+
+Each bot card opens its details through a link named for the destination and bot.
+Delete is a separate sibling button with its own accessible name and confirmation
+dialog. Activating Delete keeps the user on the Channel Bots list.
+
 Each bot's `user_id` identifies its personal or organization owner. `scope=all`
 requires the same admin access as individual organization listings: member-only,
 viewer-only and revoked memberships do not contribute bots. Memberships pointing
@@ -1918,6 +1923,16 @@ Existing authentication requirements apply, including delegated `account:read`
 for metadata reads; this does not grant bot-management access to Agent Keys.
 
 ### Conversation Routes (authenticated, human-only)
+
+Studio shows the public Agent Key record ID alongside the key name in Add Route,
+the route list and route guest access. Operators can match an assigned key even
+when several keys share a name and platform.
+
+For bot routes, Last Message includes outbound replies and agent-initiated sends.
+The owner’s route list and detail return the later of the saved route timestamp
+and the newest retained message for that owner and route. A route with neither
+has a null `last_message_at`. New outbound history advances the saved timestamp
+so it survives normal message expiry.
 
 | Method | Path | Description |
 |---|---|---|

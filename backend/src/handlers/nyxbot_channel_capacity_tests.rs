@@ -178,6 +178,33 @@ async fn channel_capacity_case(name: &str, outcome: CapacityOutcome) {
             .unwrap(),
         1
     );
+    let metrics = crate::services::job_health::metrics::render(&f.state.jobs, false);
+    for (name, count) in [
+        (
+            "refusals_total",
+            if waits_past_old_deadline { 2 } else { 1 },
+        ),
+        (
+            "exhausted_total",
+            usize::from(outcome == CapacityOutcome::Expired),
+        ),
+    ] {
+        assert!(
+            metrics
+                .lines()
+                .any(|s| s
+                    == format!("nyxid_assistant_capacity_{name}{{origin=\"channel\"}} {count}"))
+        );
+    }
+    let wait: f64 = metrics
+        .lines()
+        .find_map(|s| {
+            s.strip_prefix("nyxid_assistant_capacity_wait_seconds_total{origin=\"channel\"} ")
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(wait > 0.0);
     match outcome {
         CapacityOutcome::Accepted => {
             assert_eq!(saved.text, "One answer");

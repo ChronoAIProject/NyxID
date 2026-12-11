@@ -74,6 +74,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   AccessibilityInfo,
@@ -202,7 +203,7 @@ import {
 import { assistantVoiceFeatures } from "../../lib/api/assistantVoiceApi";
 import { assistantApi } from "../../lib/api/assistantApi";
 import { assistantUploadsApi } from "../../lib/api/assistantUploadsApi";
-import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { getAuthEpoch, subscribeAuthEpoch } from "../../lib/auth/authEpoch";
 import { safeAssistantLinkUrl } from "./assistantMarkdown";
 import { retryInput } from "./assistantState";
 import type { AssistantAcknowledgement } from "./assistantTypes";
@@ -214,6 +215,7 @@ import {
 type AssistantScreenProps = {
   contextual?: boolean;
   route?: {
+    key?: string;
     params?: AssistantParams;
   };
 };
@@ -299,13 +301,28 @@ export function AssistantScreen({
   const bubble = chatBubbleColors(mode, bubblePalette);
   const chatColumn = useChatColumn();
   const transcriptEdges = useScrollEdges();
-  const adoptedId = useRef<string | undefined>(undefined);
+  const draftKey = assistantDraftKey(
+    route?.params?.agentId,
+    route?.params?.conversationId,
+    route?.params?.draftId,
+    (route?.params?.home === true && !route.params.draft) || !route?.params,
+  );
+  const draftOwner = useRef(draftKey);
+  const draftEpoch = useSyncExternalStore(
+    subscribeAuthEpoch,
+    getAuthEpoch,
+    getAuthEpoch,
+  );
+  const draftScopeRevision = useRef(0);
+  const adoption = useRef<
+    { id: string; from: string; epoch: number } | undefined
+  >(undefined);
   const assistant = useAssistant(
     route?.params?.conversationId,
     route?.params?.agentId,
     (id) => {
       if (route?.params?.conversationId === id) return;
-      adoptedId.current = id;
+      adoption.current = { id, from: draftKey, epoch: draftEpoch };
       navigation.setParams({
         conversationId: id,
         messageId: undefined,
@@ -318,22 +335,16 @@ export function AssistantScreen({
     },
     route?.params?.acknowledgementId,
   );
-  const draftKey = assistantDraftKey(
-    route?.params?.agentId,
-    route?.params?.conversationId,
-    route?.params?.draftId,
-    (route?.params?.home === true && !route.params.draft) || !route?.params,
-  );
-  const draftOwner = useRef(draftKey);
-  const [draft, setDraft] = useState(
-    () => assistantDraftStore.get<string>(`text:${draftKey}`) ?? "",
+  const draft = useSyncExternalStore(
+    assistantDraftStore.subscribe,
+    () => assistantDraftStore.text(`text:${draftKey}`),
+    () => "",
   );
   const [composerGeneration, setComposerGeneration] = useState(0);
-  const draftRevision = useRef(0);
+  const ownsDraft = () =>
+    draftOwner.current === draftKey && getAuthEpoch() === draftEpoch;
   function updateDraft(value: string) {
-    draftRevision.current += 1;
-    assistantDraftStore.set(`text:${draftOwner.current}`, value);
-    setDraft(value);
+    if (ownsDraft()) assistantDraftStore.set(`text:${draftKey}`, value);
   }
   const [sheet, setSheet] = useState<"agents" | "permissions">();
   const [localError, setLocalError] = useLocalizedState<string>();
@@ -639,7 +650,10 @@ export function AssistantScreen({
       // Apple's recognizer only fills the composer: no NyxID voice service,
       // feature flag or thread eligibility is involved.
       !destroyed,
-    onInsert: (text) => updateDraft(appendDictation(draft, text)),
+    onInsert: (text) =>
+      updateDraft(
+        appendDictation(assistantDraftStore.text(`text:${draftKey}`), text),
+      ),
   });
   const canSend =
     canCompose &&
@@ -685,17 +699,28 @@ export function AssistantScreen({
       conversation?.active_turn?.stop_requested,
   });
   const voiceAvailable = trailingControl.kind === "voice";
+  const composerEditable =
+    !destroyed &&
+    !assistant.recoveryRequired &&
+    !route?.params?.openLatest &&
+    (!running || guidance.canSteer);
+  const voiceConversationVisible =
+    !!voiceThread && voiceThread === assistant.conversationId;
+  const launchSurfaceVisible =
+    focused && !sheet && !connection.open && !uploads.pickerVisible;
   const launchInputLayout = useLaunchInput(
     "chat_composer",
-    focused && canCompose && (homeVisible || transcriptScroll.ready) && !sheet && !dictation.active &&
-      !voiceThread && !openingVoice && !voicePreferencesOpen && !uploads.picking && !uploads.session.sending,
+    launchSurfaceVisible &&
+      composerEditable &&
+      !assistant.restricted &&
+      !voiceConversationVisible &&
+      !dictation.active,
     draftKey,
   );
   const voiceContext = useRef({
     agentId: assistant.agentId,
     conversationId: assistant.conversationId,
     epoch: getAuthEpoch(),
-    revision: draftRevision.current,
     voiceAllowed: canCompose && voiceAvailable,
     focused,
   });
@@ -703,7 +728,6 @@ export function AssistantScreen({
     agentId: assistant.agentId,
     conversationId: assistant.conversationId,
     epoch: getAuthEpoch(),
-    revision: draftRevision.current,
     voiceAllowed: canCompose && voiceAvailable,
     focused,
   };
@@ -739,7 +763,11 @@ export function AssistantScreen({
     if (!focused || !canCompose || !voiceAvailable || voiceOpening.current)
       return;
     if (voiceThread === assistant.conversationId && voiceThread) return;
-    const scope = { ...voiceContext.current, revision: draftRevision.current };
+    const scope = {
+      ...voiceContext.current,
+      draftScopeRevision: draftScopeRevision.current,
+      revision: assistantDraftStore.revision(`text:${draftKey}`),
+    };
     const controller = new AbortController();
     voiceOpening.current = controller;
     setOpeningVoice(true);
@@ -751,7 +779,9 @@ export function AssistantScreen({
       voiceContext.current.voiceAllowed &&
       voiceContext.current.focused &&
       getAuthEpoch() === scope.epoch &&
-      draftRevision.current === scope.revision;
+      draftScopeRevision.current === scope.draftScopeRevision &&
+      assistantDraftStore.revision(`text:${draftOwner.current}`) ===
+        scope.revision;
     try {
       if (Keyboard.isVisible())
         await dismissKeyboardForVoice(controller.signal);
@@ -770,7 +800,7 @@ export function AssistantScreen({
         }
         await uploads.session.consumeDraft();
         if (!current()) return;
-        adoptedId.current = id;
+        adoption.current = { id, from: draftKey, epoch: draftEpoch };
         assistant.openConversation(id);
         navigation.setParams({
           conversationId: id,
@@ -852,22 +882,22 @@ export function AssistantScreen({
     setLocalError(undefined);
   }, [assistant.conversationId]);
   useLayoutEffect(() => {
+    if (draftOwner.current === draftKey) return;
+    const previousKey = draftOwner.current;
+    draftOwner.current = draftKey;
+    const pending = adoption.current;
+    adoption.current = undefined;
     // Persisting the first turn's identity is not a user switching chats.
     if (
-      adoptedId.current &&
-      route?.params?.conversationId === adoptedId.current
+      pending &&
+      pending.from === previousKey &&
+      pending.epoch === getAuthEpoch() &&
+      route?.params?.conversationId === pending.id
     ) {
-      adoptedId.current = undefined;
-      const value =
-        assistantDraftStore.get<string>(`text:${draftOwner.current}`) ?? "";
-      assistantDraftStore.delete(`text:${draftOwner.current}`);
-      assistantDraftStore.set(`text:${draftKey}`, value);
-      draftOwner.current = draftKey;
+      assistantDraftStore.moveText(`text:${previousKey}`, `text:${draftKey}`);
       return;
     }
-    draftRevision.current += 1;
-    draftOwner.current = draftKey;
-    setDraft(assistantDraftStore.get<string>(`text:${draftKey}`) ?? "");
+    draftScopeRevision.current += 1;
   }, [draftKey]);
   useEffect(() => {
     if (!stopProtected) return;
@@ -953,9 +983,7 @@ export function AssistantScreen({
     afterPickerDismissal(() => navigation.push("Notifications"));
   }
 
-  const hasVoicePreferences =
-    !!voiceThread && voiceThread === assistant.conversationId;
-  const voiceMenuSurface = hasVoicePreferences ? voiceSurfaceToken : undefined;
+  const voiceMenuSurface = voiceConversationVisible ? voiceSurfaceToken : undefined;
   function openVoicePreferences() {
     if (
       getAuthEpoch() === voiceEpoch &&
@@ -1129,7 +1157,18 @@ export function AssistantScreen({
   });
 
   async function sendDraft() {
-    if (!(canSend || canGuideSend) || !composerPress.current("send")) return;
+    const submittedDraft = assistantDraftStore.text(`text:${draftKey}`);
+    if (
+      !ownsDraft() ||
+      submittedDraft !== draft ||
+      !(canSend || canGuideSend) ||
+      !composerPress.current("send")
+    )
+      return;
+    const scopeRevision = draftScopeRevision.current;
+    const ownsSendDraft = () =>
+      getAuthEpoch() === draftEpoch &&
+      draftScopeRevision.current === scopeRevision;
     const epoch = running ? null : beginPerformanceSample();
     const sample = epoch === null
       ? undefined
@@ -1143,9 +1182,15 @@ export function AssistantScreen({
     transcriptScroll.follow();
     await perform(() =>
       submitAssistantDraft({
-        draft,
-        updateDraft,
-        getRevision: () => draftRevision.current,
+        draft: submittedDraft,
+        updateDraft: (value) => {
+          if (ownsSendDraft())
+            assistantDraftStore.set(`text:${draftOwner.current}`, value);
+        },
+        getRevision: () =>
+          ownsSendDraft()
+            ? assistantDraftStore.revision(`text:${draftOwner.current}`)
+            : -1,
         send: async (text) => {
           if (running) return guidance.submit(text, uploads.files.length);
           try {
@@ -1658,6 +1703,7 @@ export function AssistantScreen({
         {homeVisible ? (
           <NyxBotHome
             key={getAuthEpoch()}
+            launchRouteKey={launchSurfaceVisible && !contextual && !voiceThread ? route?.key : undefined}
                   widePanel={widePanel}
                   scrollProps={{
               style: styles.fill,
@@ -1899,7 +1945,7 @@ export function AssistantScreen({
       <ChatComposerDock>
         {/* Voice mode slides up in place of the composer; the chat above stays
             on screen, so its cards and links work during the call. */}
-        {voiceThread && voiceThread === assistant.conversationId ? (
+        {voiceConversationVisible ? (
           <AssistantVoiceConversation
             key={`voice:${voiceThread}`}
             thread={voiceThread}
@@ -1995,13 +2041,8 @@ export function AssistantScreen({
               dictation={dictation}
               value={draft}
               onChangeText={updateDraft}
-              generation={`${draftKey}:${composerGeneration}`}
-              editable={
-                !destroyed &&
-                !assistant.recoveryRequired &&
-                !route?.params?.openLatest &&
-                (!running || guidance.canSteer)
-              }
+              generation={`${draftEpoch}:${draftKey}:${composerGeneration}`}
+              editable={composerEditable}
               accessibilityLabel={translateApp("Message to assistant")}
                     placeholder={
                 guidance.canSteer

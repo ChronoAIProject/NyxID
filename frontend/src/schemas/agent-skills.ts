@@ -230,7 +230,7 @@ export const learningApprovalSchema = z.object({
   acknowledgement: z.object({ acknowledgement_id: z.string() }).optional(),
 });
 
-/** `GET /agents/{id}/skills/{skill_id}/preview`: the pinned version as the agent reads it. */
+/** Owner package preview from `GET /agents/{id}/skills/{skill_id}/preview`. */
 export const attachedSkillPreviewSchema = z.object({
   skill_id: z.string(),
   name: z.string(),

@@ -184,10 +184,10 @@ pub mod assistant_group_collaboration;
 pub mod assistant_group_task;
 pub mod assistant_message;
 pub mod assistant_message_feedback;
+pub mod assistant_model_policy;
 pub mod assistant_notification;
 pub mod assistant_onboarding;
 pub mod assistant_platform_model;
-pub mod assistant_profile_route;
 pub mod assistant_settings;
 pub mod assistant_skill_draft_attempt;
 pub mod assistant_wake;
@@ -216,6 +216,7 @@ pub mod machine_desktop;
 pub mod machine_job;
 pub mod machine_receipt;
 pub mod saved_login;
+pub(crate) mod saved_login_create_receipt;
 
 pub mod machine_setup;
 pub mod machine_update;
@@ -286,6 +287,7 @@ pub mod cma_session_origin;
 pub mod org_channel;
 pub mod voice_responses;
 
+pub mod gemini_call_signature;
 pub mod generated_artifact;
 
 pub mod platform_model;

@@ -1,0 +1,256 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MachineDesktopPanel } from "./machine-desktop-panel";
+
+vi.mock("@/hooks/use-machine-access", () => ({
+  useMachineContexts: () => ({ data: [], isError: false }),
+}));
+
+class Socket {
+  static OPEN = 1;
+  static instances: Socket[] = [];
+  readyState = 1;
+  bufferedAmount = 0;
+  onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
+  onopen: (() => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  send = vi.fn();
+  close = vi.fn();
+  constructor() {
+    Socket.instances.push(this);
+  }
+  message(value: unknown) {
+    act(() => this.onmessage?.({ data: JSON.stringify(value) }));
+  }
+}
+
+const desktopSession = "12345678-1234-4234-8234-123456789abc";
+
+function framePacket(sequence: bigint) {
+  const payload = new Uint8Array(24 + 3);
+  payload.set([78, 89, 88, 68]);
+  const payloadView = new DataView(payload.buffer);
+  [1280, 800, 0, 0, 1280, 800].forEach((value, n) => payloadView.setUint16(4 + n * 2, value));
+  payloadView.setBigUint64(16, 0n);
+  const bytes = new Uint8Array(30 + payload.length);
+  bytes.set([78, 89, 88, 77, 1, 0]);
+  const hex = desktopSession.replaceAll("-", "");
+  for (let n = 0; n < 16; n++) bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
+  new DataView(bytes.buffer).setBigUint64(22, sequence);
+  bytes.set(payload, 30);
+  return bytes.buffer;
+}
+
+async function drawFullFrame(socket: Socket, target: HTMLElement) {
+  const visible = { drawImage: vi.fn(), clearRect: vi.fn() };
+  const surface = { drawImage: vi.fn() };
+  const pending: FrameRequestCallback[] = [];
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    return (this === target ? visible : surface) as unknown as CanvasRenderingContext2D;
+  });
+  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
+  vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => pending.push(cb)));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  await act(async () => socket.onmessage?.({ data: framePacket(1n) }));
+  act(() => {
+    for (const cb of pending.splice(0)) cb(0);
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  Socket.instances = [];
+  vi.stubGlobal("WebSocket", Socket);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    clearRect: vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function connect(socket: Socket, controller = "agent") {
+  socket.message({
+    type: "connected",
+    session_id: desktopSession,
+    controller,
+  });
+  await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
+}
+
+async function setup() {
+  render(<MachineDesktopPanel nodeId="node" initialContextId="context" />);
+  const socket = Socket.instances[0]!;
+  await connect(socket);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  socket.message({ type: "state", controller: "owner", controls: true });
+  socket.send.mockClear();
+  return socket;
+}
+
+async function handBack() {
+  await act(async () => fireEvent.submit(
+    screen.getByRole("button", { name: "Hand back" }).closest("form")!,
+  ));
+}
+
+function commands(socket: Socket) {
+  return socket.send.mock.calls.flatMap(([value]) =>
+    typeof value === "string" ? [JSON.parse(value) as unknown] : [],
+  );
+}
+
+function inputs(socket: Socket) {
+  return socket.send.mock.calls.filter(([value]) => value instanceof ArrayBuffer);
+}
+
+it("a rejected Hand-back note remains correctable without replacing the socket", async () => {
+  const socket = await setup();
+  const note = "字".repeat(1000);
+  expect(new TextEncoder().encode(note)).toHaveLength(3000);
+  fireEvent.change(screen.getByLabelText("Hand-back note"), { target: { value: note } });
+  await handBack();
+  expect(commands(socket)).toEqual([{ type: "hand_back", note }]);
+  socket.message({ type: "error", message: "Hand-back note is too long" });
+
+  for (let n = 0; n < 6; n++) {
+    act(() => vi.advanceTimersByTime(10000));
+    socket.message({ type: "state", controller: "owner", controls: true });
+    fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  }
+  expect(inputs(socket)).toEqual([]);
+  expect(screen.getByRole("alert")).toHaveTextContent("Hand-back note is too long");
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeEnabled();
+  expect(screen.getByLabelText("Hand-back note")).toHaveValue(note);
+
+  fireEvent.change(screen.getByLabelText("Hand-back note"), { target: { value: "logged in" } });
+  await handBack();
+  expect(commands(socket).at(-1)).toEqual({ type: "hand_back", note: "logged in" });
+  expect(screen.queryByRole("button", { name: "Hand back" })).not.toBeInTheDocument();
+  socket.message({ type: "state", controller: "owner", controls: true });
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toEqual([]);
+
+  socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  socket.message({ type: "state", controller: "owner", controls: true });
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toEqual([]);
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  socket.message({ type: "state", controller: "owner", controls: true });
+  expect(screen.getByLabelText("Hand-back note")).toHaveValue("");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toHaveLength(1);
+  expect(Socket.instances).toHaveLength(1);
+});
+
+it.each([false, true])("an incomplete server hand-back remains recoverable after lease expiry (reconnect: %s)", async (reconnect) => {
+  let socket = await setup();
+  await handBack();
+  socket.message({ type: "error", message: "The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover." });
+  socket.message({ type: "state", controller: "returning", controls: false });
+  expect(screen.getByRole("alert")).toHaveTextContent("The control change could not finish");
+  for (let n = 0; n < 5; n++) {
+    act(() => vi.advanceTimersByTime(10000));
+    socket.message({ type: "state", controller: "returning", controls: false });
+  }
+  if (reconnect) {
+    const oldSocket = socket;
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(oldSocket.close).toHaveBeenCalledOnce();
+    socket = Socket.instances[1]!;
+    await connect(socket, "returning");
+    socket.message({ type: "state", controller: "returning", controls: false });
+  }
+  const take = screen.getByRole("button", { name: "Take control" });
+  expect(take).toBeEnabled();
+  socket.message({ type: "state", controller: "owner", controls: true });
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toEqual([]);
+  socket.send.mockClear();
+
+  fireEvent.click(take);
+  fireEvent.click(take);
+  expect(commands(socket)).toEqual([{ type: "take_control" }]);
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toEqual([]);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toHaveLength(1);
+  await handBack();
+  socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  fireEvent.keyDown(screen.getByLabelText(/Machine screen/), { key: "x" });
+  expect(inputs(socket)).toHaveLength(1);
+  expect(Socket.instances).toHaveLength(reconnect ? 2 : 1);
+});
+
+it.each(["close", "error"] as const)("keeps the Reconnect overlay after a socket %s despite a control recovery", async (failure) => {
+  const socket = await setup();
+  await handBack();
+  socket.message({ type: "error", message: "Hand-back note is too long" });
+  act(() => {
+    if (failure === "close") {
+      socket.readyState = 3;
+      socket.onclose?.({ code: 1008, reason: "Desktop disconnected. Reconnect to continue." });
+    } else {
+      socket.onmessage?.({ data: "{" });
+    }
+  });
+  const message = failure === "close"
+    ? "Desktop disconnected. Reconnect to continue."
+    : "The desktop connection returned an invalid message.";
+  socket.message({ type: "state", controller: "agent", controls: false });
+  expect(screen.getByRole("alert")).toHaveTextContent(message);
+  expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  if (failure === "error") {
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    socket.message({ type: "state", controller: "owner", controls: true });
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  }
+});
+
+it("drops the address and Enter following a shortcut pressed before takeover confirmation after refresh", async () => {
+  const first = await setup();
+  await handBack();
+  first.message({ type: "state", controller: "agent", controls: false });
+  cleanup();
+
+  render(<MachineDesktopPanel nodeId="node" initialContextId="context" />);
+  const socket = Socket.instances[1]!;
+  await connect(socket);
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  canvas.focus();
+  const press = (key: string, ctrlKey = false) => fireEvent.keyDown(document.activeElement!, { key, ctrlKey });
+  press("l", true);
+  expect(inputs(socket)).toHaveLength(0);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  act(() => vi.advanceTimersByTime(500));
+  const address = "https://example.test/ticket";
+  for (const key of address) press(key);
+  press("Enter");
+  expect(inputs(socket)).toHaveLength(0);
+
+  canvas.focus();
+  press("l", true);
+  socket.message({ type: "state", controller: "owner", controls: true });
+  for (const key of address) press(key);
+  press("Enter");
+  const payloads = inputs(socket).map(([frame]) => JSON.parse(new TextDecoder().decode(frame.slice(30))));
+  expect(payloads).toEqual([
+    { tool: "hotkey", arguments: { keys: ["CTRL", "L"] } },
+    ...Array.from(address, text => ({ tool: "type_text", arguments: { text } })),
+    { tool: "press_key", arguments: { key: "ENTER" } },
+  ]);
+});

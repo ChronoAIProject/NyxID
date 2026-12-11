@@ -104,6 +104,90 @@
   .public-docs .public-docs-search{padding:0 11px}
 }
 
+/* ---- docs articles: a header that says where the page sits, then previous/next at the end ---- */
+.public-docs .docs-article-head{position:relative;isolation:isolate;margin-bottom:32px;padding-bottom:28px;border-bottom:1px solid var(--site-rule)}
+/* a faint version of the site's violet glow, behind the title only, so articles stay calm to read */
+.public-docs .docs-article-head::before{content:"";position:absolute;z-index:-1;left:-120px;top:-90px;width:560px;height:300px;background:radial-gradient(closest-side,rgba(151,117,250,.13),transparent);pointer-events:none}
+.public-docs .docs-article-crumb{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0 0 16px;font-family:var(--site-mono);font-size:11.5px;line-height:1.5;letter-spacing:.09em;text-transform:uppercase;color:var(--site-faint)}
+.public-docs .docs-article-crumb span:first-child{color:var(--site-violet)}
+.public-docs .docs-article-head h1{max-width:22ch;font-size:clamp(34px,3.6vw,48px);font-weight:500;letter-spacing:-.04em;line-height:1.08;text-wrap:balance;color:var(--site-ink)}
+.public-docs .docs-article-lead{max-width:60ch;margin-top:16px;font-size:18px;line-height:1.6;text-wrap:pretty;color:var(--site-body)}
+.public-docs .docs-pager{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:56px;padding-top:28px;border-top:1px solid var(--site-rule)}
+.public-docs .docs-pager-link{display:grid;gap:6px;min-height:76px;padding:16px 18px;border:1px solid var(--site-rule);border-radius:14px;background:var(--site-surface);transition:border-color .2s,transform .2s cubic-bezier(.23,1,.32,1)}
+.public-docs .docs-pager-link.is-next{grid-column:2;justify-items:end;text-align:right}
+.public-docs .docs-pager-label{display:inline-flex;align-items:center;gap:6px;font-family:var(--site-mono);font-size:11.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--site-faint)}
+.public-docs .docs-pager-label svg{width:13px;height:13px;transition:transform .2s cubic-bezier(.23,1,.32,1)}
+.public-docs .docs-pager-title{font-size:17px;font-weight:500;line-height:1.35;color:var(--site-ink)}
+.public-docs .docs-pager-link:active{transform:scale(.99)}
+/* the current page in the sidebar: a violet bar at its left edge instead of a grey fill */
+.public-docs .docs-nav-link[aria-current="page"]{position:relative;background:transparent}
+.public-docs .docs-nav-link[aria-current="page"]::before{content:"";position:absolute;left:0;top:6px;bottom:6px;width:2px;border-radius:2px;background:var(--site-violet)}
+@media (hover:hover) and (pointer:fine){
+  .public-docs .docs-pager-link:hover{border-color:var(--site-rule-strong);transform:translateY(-2px)}
+  .public-docs .docs-pager-link.is-previous:hover .docs-pager-label svg{transform:translateX(-3px)}
+  .public-docs .docs-pager-link.is-next:hover .docs-pager-label svg{transform:translateX(3px)}
+}
+@media (max-width:640px){
+  .public-docs .docs-pager{grid-template-columns:1fr}
+  .public-docs .docs-pager-link.is-next{grid-column:1}
+  .public-docs .docs-article-head::before{left:-60px;width:360px}
+}
+@media (prefers-reduced-motion:reduce){
+  .public-docs :is(.docs-pager-link,.docs-pager-label svg){transition:none}
+}
+
+/* ---- docs landing: the public site's violet glow under the bar, then the paths and concepts as numbered indexes ---- */
+.public-docs .docs-landing{--dl-ease:cubic-bezier(.23,1,.32,1);--glow-a:.17;--glow-b:.07;font-size:16px;line-height:1.55;color:var(--site-ink)}
+.public-docs[data-theme="dark"] .docs-landing{--glow-a:.22;--glow-b:.1}
+@media (prefers-color-scheme:dark){.public-docs:not([data-theme]) .docs-landing{--glow-a:.22;--glow-b:.1}}
+/* the same width and side padding as the docs bar (max-w-7xl, px-4 / sm:px-6), so the left and right edges line up */
+.public-docs .docs-landing-wrap{width:100%;max-width:80rem;margin-inline:auto;padding-inline:1rem}
+@media (min-width:640px){.public-docs .docs-landing-wrap{padding-inline:1.5rem}}
+.public-docs .docs-landing h1{max-width:14ch;font-size:clamp(40px,5vw,72px);font-weight:500;letter-spacing:-.05em;line-height:1.02;text-wrap:balance;color:var(--site-ink)}
+.public-docs .docs-landing-label{margin:0 0 22px;font-family:var(--site-mono);font-size:11.5px;line-height:1.5;letter-spacing:.09em;text-transform:uppercase;color:var(--site-faint)}
+.public-docs .docs-landing-lead{max-width:50ch;margin-top:24px;font-size:clamp(16px,1.4vw,19px);line-height:1.6;text-wrap:pretty;color:var(--site-body)}
+.public-docs .docs-landing-num{font-family:var(--site-mono);font-size:12px;letter-spacing:.04em;font-variant-numeric:tabular-nums;color:var(--site-faint);transition:color .15s}
+/* the hero reaches up under the fixed bar so the glow starts at the top of the window */
+.public-docs .docs-landing-hero{position:relative;isolation:isolate;overflow:hidden;margin-top:-3.5rem;padding:calc(3.5rem + 80px) 0 56px}
+.public-docs .docs-landing-glow{position:absolute;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(42% 52% at 74% 46%,rgba(151,117,250,var(--glow-a)),transparent 70%),radial-gradient(40% 34% at 10% 100%,rgba(166,114,251,var(--glow-b)),transparent 70%);-webkit-mask:linear-gradient(to bottom,#000 72%,transparent);mask:linear-gradient(to bottom,#000 72%,transparent)}
+.public-docs .docs-landing-rise{animation:docs-landing-rise 450ms var(--dl-ease) both;animation-delay:calc(var(--i,0) * 60ms + 60ms)}
+@keyframes docs-landing-rise{from{opacity:0;transform:translateY(10px)}}
+/* one row per way of using NyxID: number, name, what it is, and its first page */
+.public-docs .docs-landing-paths{margin:0;padding:0;list-style:none;border-top:1px solid var(--site-rule-strong)}
+.public-docs .docs-landing-paths li{border-bottom:1px solid var(--site-rule)}
+.public-docs .docs-landing-path{display:grid;grid-template-columns:56px 240px minmax(0,1fr) 250px;align-items:center;gap:16px 24px;min-height:84px;padding:18px 12px;border-radius:12px;transition:background .2s}
+.public-docs .docs-landing-path-name{display:inline-flex;align-items:center;gap:10px;font-size:20px;font-weight:600;letter-spacing:-.02em;color:var(--site-ink)}
+.public-docs .docs-landing-path-name svg{width:18px;height:18px;flex:none;color:var(--site-violet)}
+.public-docs .docs-landing-path-text{font-size:15.5px;color:var(--site-body)}
+.public-docs .docs-landing-path-first{justify-self:end;display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:500;white-space:nowrap;color:var(--site-violet)}
+.public-docs .docs-landing-path-first svg{width:15px;height:15px;transition:transform .2s var(--dl-ease)}
+.public-docs .docs-landing-concepts{padding-top:72px;padding-bottom:24px}
+.public-docs .docs-landing-concepts>.docs-landing-label{margin:0;padding-bottom:16px;border-bottom:1px solid var(--site-rule)}
+.public-docs .docs-landing-concept-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));column-gap:32px;margin:0;padding:0;list-style:none}
+.public-docs .docs-landing-concept{display:flex;align-items:baseline;gap:16px;min-height:52px;padding:14px 4px;border-bottom:1px solid var(--site-rule);font-size:16px;color:var(--site-ink);transition:color .15s}
+@media (hover:hover) and (pointer:fine){
+  .public-docs .docs-landing-path:hover{background:var(--site-hover)}
+  .public-docs .docs-landing-path:hover .docs-landing-path-first svg{transform:translateX(3px)}
+  .public-docs .docs-landing-concept:hover,.public-docs .docs-landing-concept:hover .docs-landing-num{color:var(--site-violet)}
+}
+@media (max-width:1000px){
+  .public-docs .docs-landing-path{grid-template-columns:44px minmax(0,1fr) auto}
+  .public-docs .docs-landing-path-text{grid-column:2/-1;grid-row:2}
+  .public-docs .docs-landing-concept-list{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:700px){
+  .public-docs .docs-landing-hero{padding:calc(3.5rem + 56px) 0 48px}
+  .public-docs .docs-landing-path{grid-template-columns:32px minmax(0,1fr);padding:16px 4px}
+  .public-docs .docs-landing-path-first{grid-column:2;grid-row:3;justify-self:start}
+  .public-docs .docs-landing-concept-list{grid-template-columns:1fr}
+  .public-docs .docs-landing-concepts{padding-top:56px}
+}
+@media (prefers-reduced-motion:reduce){
+  .public-docs .docs-landing-rise{animation:docs-landing-fade 300ms ease-out both;animation-delay:calc(var(--i,0) * 60ms)}
+  .public-docs .docs-landing-path-first svg{transition:none}
+}
+@keyframes docs-landing-fade{from{opacity:0}}
+
 /* ---- sign-in: the form on the paper, the landing page's closing painting on its own ground ---- */
 .public-auth .public-auth-form{background:var(--site-bg);border-right:1px solid var(--site-rule)}
 .public-auth .public-auth-top{display:flex;align-items:center;justify-content:space-between;gap:16px}

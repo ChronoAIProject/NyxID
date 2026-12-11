@@ -87,6 +87,39 @@ pub async fn create(
     .await?;
     Ok((StatusCode::CREATED, Json(login.into())))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRequest {
+    pub request_id: String,
+    pub login: service::Input,
+}
+
+pub async fn create_keyed(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<Owner>,
+    Json(request): Json<CreateRequest>,
+) -> AppResult<(StatusCode, Json<Metadata>)> {
+    use service::receipt_create::{CreateOutcome, create_for_actor};
+    require_first_party_human(&auth)?;
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    let owner = query.owner_id.as_deref().unwrap_or(&actor.user_id);
+    let outcome = Box::pin(create_for_actor(
+        &state.db,
+        &state.encryption_keys,
+        &actor,
+        owner,
+        request.request_id,
+        request.login,
+    ))
+    .await?;
+    let (status, row) = match outcome {
+        CreateOutcome::Created(row) => (StatusCode::CREATED, row),
+        CreateOutcome::Replayed(row) => (StatusCode::OK, row),
+    };
+    Ok((status, Json(row.into())))
+}
+
 pub async fn replace(
     State(state): State<AppState>,
     auth: AuthUser,

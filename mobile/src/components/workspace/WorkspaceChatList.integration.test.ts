@@ -145,6 +145,7 @@ function setup(current?: WorkspaceChatTarget, options: SetupOptions = {}) {
   const historyQueries: QueryOptions[] = [];
   const agentQueries: QueryOptions[] = [];
   const agentRefreshes: unknown[] = [];
+  const channelWebOpens: unknown[] = [];
   let epoch = 17;
   let online = options.online !== false;
   let onAppState: ((state: string) => void) | undefined;
@@ -297,6 +298,12 @@ function setup(current?: WorkspaceChatTarget, options: SetupOptions = {}) {
     "../../lib/api/agentsApi": { agentsApi: {} },
     "../../lib/api/assistantApi": { assistantApi: {} },
     "../../lib/api/groupsApi": { groupsApi: {} },
+    "../../features/agents/useChannelWebHandoff": {
+      useChannelWebHandoff: () => ({
+        opening: false,
+        openChannels: (target: unknown) => channelWebOpens.push(target ?? "all"),
+      }),
+    },
     "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
     "../../theme/ThemeContext": { useTheme: () => ({ colors: lightColors }) },
     "../../theme/designTokens": { fonts: {} },
@@ -389,6 +396,7 @@ function setup(current?: WorkspaceChatTarget, options: SetupOptions = {}) {
     selections,
     creations,
     agentRefreshes,
+    channelWebOpens,
     all,
     label,
     press,
@@ -428,6 +436,16 @@ function setup(current?: WorkspaceChatTarget, options: SetupOptions = {}) {
     },
   };
 }
+
+test("the workspace drawer exposes channel management before any channel has chats", () => {
+  const drawer = setup(undefined, { history: "empty" });
+  drawer.more("Manage channels on the web");
+  assert.deepEqual(drawer.channelWebOpens, ["all"]);
+  const picker = setup(undefined, { mode: "picker" });
+  assert.equal(picker.all().some((row) =>
+    row.type === "Pressable" && content(row) === "Manage channels on the web"
+  ), false);
+});
 
 test("cached agents refresh immediately on reopen, foreground and reconnect with a thirty-second polling fallback", async () => {
   for (const live of [false, true]) {

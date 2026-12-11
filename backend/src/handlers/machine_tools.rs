@@ -604,6 +604,9 @@ pub fn call<'a>(
         }
         let started = std::time::Instant::now();
         let mut result = match operation {
+            Operation::Browser if nyxid_machine::is_secure_browser_screenshot(&arguments) => {
+                Err(AppError::SecureBrowserScreenshotRefused)
+            }
             Operation::SaveAttachment => {
                 save_attachment(state, chat, &node, &arguments, authority.clone()).await
             }
@@ -1062,7 +1065,6 @@ async fn transfer(
     result_limit: usize,
     authority: Option<Box<Authority>>,
 ) -> AppResult<Vec<u8>> {
-    use crate::services::node_ws_manager::{ProxyResponseType, StreamChunk};
     parameters["max_bytes"] = json!(attachment_transfer_limit(operation, &parameters)?);
     let request = signed_request(state, node, operation, parameters, authority).await?;
     let response = state
@@ -1070,10 +1072,30 @@ async fn transfer(
         .proxy_upload(request.with_parameters_owner(), body)
         .await
         .map_err(|error| error.error)?;
-    let ProxyResponseType::Streaming(mut stream) = response else {
-        return Err(AppError::ValidationError(
-            "Machine did not open a file stream".into(),
-        ));
+    read_transfer(operation, response, result_limit).await
+}
+
+async fn read_transfer(
+    operation: Operation,
+    response: crate::services::node_ws_manager::ProxyResponseType,
+    result_limit: usize,
+) -> AppResult<Vec<u8>> {
+    use crate::services::node_ws_manager::{ProxyResponseType, StreamChunk};
+    let mut stream = match response {
+        ProxyResponseType::Streaming(stream) => stream,
+        ProxyResponseType::Complete(reply)
+            if operation == Operation::ShareFile
+                && reply.status == 404
+                && serde_json::from_slice::<Value>(&reply.body)
+                    .is_ok_and(|body| body["error"] == "machine_file_not_found") =>
+        {
+            return Err(AppError::MachineFileNotFound);
+        }
+        ProxyResponseType::Complete(_) => {
+            return Err(AppError::ValidationError(
+                "Machine did not open a file stream".into(),
+            ));
+        }
     };
     let mut bytes = Vec::new();
     let mut started = false;
@@ -1113,6 +1135,58 @@ async fn transfer(
 #[cfg(test)]
 mod attachment_transfer_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn share_file_distinguishes_missing_source_from_interruption() {
+        use crate::services::node_ws_manager::{NodeProxyResponse, ProxyResponseType, StreamChunk};
+        let refused = || {
+            ProxyResponseType::Complete(NodeProxyResponse {
+                request_id: String::new(),
+                status: 404,
+                headers: vec![],
+                body: br#"{"error":"machine_file_not_found"}"#.to_vec(),
+            })
+        };
+        let missing = read_transfer(Operation::ShareFile, refused(), 100)
+            .await
+            .unwrap_err();
+        assert_eq!(missing.error_code(), 12423);
+        assert_eq!(missing.status_code(), axum::http::StatusCode::NOT_FOUND);
+        let tool_result = crate::services::assistant_account_tools::error_result(missing);
+        assert!(tool_result.is_error);
+        assert!(
+            tool_result.value["message"]
+                .as_str()
+                .unwrap()
+                .contains("relative path")
+        );
+        assert_eq!(
+            read_transfer(Operation::SaveAttachment, refused(), 100)
+                .await
+                .unwrap_err()
+                .error_code(),
+            1008
+        );
+        let (sender, receiver) = tokio::sync::mpsc::channel(3);
+        sender
+            .try_send(StreamChunk::Start {
+                status: 200,
+                headers: vec![],
+            })
+            .unwrap();
+        sender.try_send(StreamChunk::Data(vec![1])).unwrap();
+        sender
+            .try_send(StreamChunk::Error("machine_transfer_refused".into()))
+            .unwrap();
+        let error = read_transfer(
+            Operation::ShareFile,
+            ProxyResponseType::Streaming(receiver.into()),
+            100,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code(), 1008);
+    }
 
     #[test]
     fn assistant_attachment_transfers_preserve_legacy_images_and_bound_large_uploads() {

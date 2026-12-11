@@ -313,6 +313,7 @@ impl Family {
                 Adapter::AssistantCredential
                 | Adapter::Attachment
                 | Adapter::GeneratedArtifact
+                | Adapter::GeminiCallSignature
                 | Adapter::ToolResult
                 | Adapter::Public
                 | Adapter::Capability

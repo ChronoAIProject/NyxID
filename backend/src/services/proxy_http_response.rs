@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct HttpResponseContext {
     pub service_id: String,
     pub path: String,
-    pub nyxagent_admission: bool,
+    pub admission_origin: Option<crate::models::assistant_conversation::TurnOrigin>,
     pub model_request: Option<super::assistant_model_observer::ModelRequest>,
     pub response_builder: http::response::Builder,
     pub status: StatusCode,
@@ -75,7 +75,7 @@ async fn relay_response_inner(
     let HttpResponseContext {
         service_id,
         path,
-        nyxagent_admission,
+        admission_origin,
         model_request,
         response_builder,
         status,
@@ -96,7 +96,7 @@ async fn relay_response_inner(
     let setup_model = model_request
         .as_ref()
         .is_some_and(|request| request.is_setup());
-    let bounded_admission_body = nyxagent_admission && matches!(status.as_u16(), 409 | 503);
+    let bounded_admission_body = admission_origin.is_some() && matches!(status.as_u16(), 409 | 503);
     if status.is_success()
         && let Some(request) = &model_request
         && request.accepted().await.is_err()
@@ -604,9 +604,13 @@ async fn relay_response_inner(
                 request_len + response_len,
             )
         });
-        let rejected_admission =
-            proven_nyxagent_refusal(nyxagent_admission, status.as_u16(), &response_body);
-        if rejected_admission {
+        let refusal = admission_origin.and_then(|origin| {
+            nyxagent_refusal(status.as_u16(), &response_body).map(|code| (origin, code))
+        });
+        if let Some((origin, code)) = refusal {
+            if code == "capacity_exceeded" {
+                state.jobs.capacity.for_turn(origin).refused();
+            }
             // Returning the refusal admits a retry. Its funding must be free first.
             // Poll funding separately from the deep proxy stack, and await its
             // durable release before allowing the provider retry.
@@ -663,14 +667,10 @@ async fn relay_response_inner(
     Ok(response)
 }
 
-pub(crate) fn proven_nyxagent_refusal(engine: bool, status: u16, body: &[u8]) -> bool {
-    engine
-        && serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
-            .is_some_and(|code| {
-                crate::services::assistant_nyxagent::admission_refusal(status, &code)
-            })
+pub(crate) fn nyxagent_refusal(status: u16, body: &[u8]) -> Option<String> {
+    let envelope: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let code = envelope["error"]["code"].as_str()?;
+    super::assistant_nyxagent::admission_refusal(status, code).then(|| code.to_owned())
 }
 
 pub(crate) async fn observe_model_response(

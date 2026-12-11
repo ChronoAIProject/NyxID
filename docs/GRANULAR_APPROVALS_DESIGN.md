@@ -121,9 +121,9 @@ The verb default applies only after explicit per-service/granular and org policy
 resolution. Explicit true still gates reads, explicit false allows writes, Deny
 still wins over Session bypass, and guests are refused whenever approval would
 be required. Auto-connected behavior and scheduled/durable authorization remain
-unchanged. See [the all-replica cutover](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
-before relying on new-user write approval. The design history below describes
-the original granular-policy work.
+unchanged. See [security rollout readiness](SECURITY_ROLLOUT_READINESS.md#required-approval-and-delivery)
+for how older replicas interpret absent preferences and Writes only selections.
+The design history below describes the original granular-policy work.
 
 ---
 

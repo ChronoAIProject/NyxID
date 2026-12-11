@@ -50,7 +50,10 @@ a replay on the native app starts at the questions. It then has three parts:
    spotlight tour of the live screen. The tour visits the composer, the
    suggestions, the agents, **Create new agent**, Approvals and Automations.
    Targets are found by their `data-tour` attributes, and steps whose target
-   is not on screen are skipped.
+   is not on screen are skipped. When the sidebar is in a closed mobile drawer,
+   the tour highlights the menu button that opens agents, chats, approvals and
+   automations. Resizing the window updates the available targets and the
+   position of the current step.
 
 ## Storage and API
 
@@ -88,8 +91,13 @@ a replay on the native app starts at the questions. It then has three parts:
 - the user has no `assistant_conversations` row.
 
 Existing NyxBot users are therefore never interrupted, and no backfill is
-needed. The web intro appears on first run. Returning web users can explicitly
-reopen the workspace tour from [Learn](SKILL_TEMPLATES.md#signed-in-learn).
+needed. The web intro appears on first-run Home. A recognized account panel in
+the URL takes precedence, including a link to Chats & channels. Closing the
+panel lets the intro appear on eligible Home. A temporary panel visit hides the
+intro and preserves its step and unsaved choices while the account remains
+eligible. If the server confirms completion, leaving for a panel ends the intro,
+including when confirmation arrives during that visit. Returning web users can
+explicitly reopen the workspace tour from [Learn](SKILL_TEMPLATES.md#signed-in-learn).
 It opens the existing tour without resetting onboarding answers or the Home
 draft, and dismissing it does not reopen it after a reload.
 The native app also offers replay

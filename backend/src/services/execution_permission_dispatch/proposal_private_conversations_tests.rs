@@ -1,12 +1,7 @@
 use super::*;
 use proposals::v3::{AssistantVersion, CHOICE, READINESS};
 
-async fn readiness(f: &mut Fixture, enabled: bool) {
-    // Stop the fixture heartbeat so it cannot restore a capability during the test.
-    if let Some(heartbeat) = f.heartbeat.take() {
-        heartbeat.abort();
-        let _ = heartbeat.await;
-    }
+async fn readiness(f: &Fixture, enabled: bool) {
     let mut update = doc! {"$set":{"observed_at":bson::DateTime::now()}};
     update.insert(
         if enabled { "$addToSet" } else { "$pull" },
@@ -206,14 +201,14 @@ async fn private_conversations_old_readers_refuse_and_readiness_changes_deduplic
         v2: Option<serde_json::Value>,
     }
     let (mut f, first) = assistant("private_conversations_old_reader").await;
-    readiness(&mut f, false).await;
+    readiness(&f, false).await;
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     let old = proposal(&f).await;
     assert_eq!(AssistantVersion::of(&old).unwrap(), AssistantVersion::V1);
     old_choices_unchanged(&old);
     assert_eq!(proposals::proposal(&old).unwrap().choices.len(), 4);
     let old_bytes = bson::to_vec(old.execution_proposal.as_ref().unwrap()).unwrap();
-    readiness(&mut f, true).await;
+    readiness(&f, true).await;
     let _ = f.call("/proxy/s/execution-fixture/status").await;
     assert_eq!(count(&f, "approval_requests").await, 1);
     assert_eq!(
@@ -277,7 +272,7 @@ async fn private_conversations_old_readers_refuse_and_readiness_changes_deduplic
 #[tokio::test]
 async fn private_conversations_readiness_loss_blocks_decision_and_resume() {
     for phase in ["decision", "resume"] {
-        let (mut f, first) = assistant(&format!("private_conversations_readiness_{phase}")).await;
+        let (f, first) = assistant(&format!("private_conversations_readiness_{phase}")).await;
         let _ = f.call("/proxy/s/execution-fixture/status").await;
         let request = proposal(&f).await;
         assert_eq!(
@@ -290,7 +285,7 @@ async fn private_conversations_readiness_loss_blocks_decision_and_resume() {
                 .unwrap();
             finish(&f, &first, "Waiting").await;
         }
-        readiness(&mut f, false).await;
+        readiness(&f, false).await;
         if phase == "decision" {
             assert!(matches!(
                 proposals::decide(&f.state, &f.owner, &request.id, &decision(&request, CHOICE))

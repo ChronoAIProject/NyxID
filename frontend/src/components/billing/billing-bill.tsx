@@ -40,11 +40,11 @@ const money = (amount: string, currency: string) =>
   }).format(Number(amount));
 const percent = (value: string) => decimalCredits(parseCredits(value));
 const PAYMENT_STATUS: Record<string, string> = {
-  succeeded: "Paid",
+  succeeded: "Invoice paid",
   pending: "Pending",
   failed: "Failed",
 };
-const paymentStatus = (status: string) => PAYMENT_STATUS[status] ?? "Unknown";
+const paymentStatus = (status: string) => translateUi(PAYMENT_STATUS[status] ?? "Unknown");
 const note =
   "Only wallet-funded usage appears on this bill. Usage covered by grants or allowances is excluded and is not taxed.";
 
@@ -175,7 +175,7 @@ export function BillingBill({ enabled, ownerId }: { enabled: boolean; ownerId?: 
               </>
             )
           )}
-          <p className="text-text-tertiary">{note}</p>
+          <p className="text-text-tertiary">{translateUi(note)}</p>
         </CardContent>
       </Card>
       <Card>

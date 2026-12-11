@@ -672,6 +672,136 @@ Compact headlines compute their displayed digits with integer arithmetic. Chart
 geometry may use Number projections; money labels retain exact decimals. CLI
 output prefers exact amounts, including top-up verification arithmetic.
 
+### Model credit eligibility v1
+
+The versioned request/response shapes are published in
+[`model-credit-eligibility.v1.schema.json`](../backend/specs/model-credit-eligibility.v1.schema.json).
+
+`POST /api/v1/llm/credit-eligibility` is an authenticated read-only funding
+observation for a proposed bounded model phase. It accepts `version: 1`, an
+existing `connection_id`, `protocol: "openai_chat"`, a nonempty `model` label and
+`maximum_credits`. A supported observation also supplies `request_body`, the exact
+UTF-8 JSON string to send to Chat Completions, including the same `model`. A
+missing body returns `unsupported` / `request_bound_required`. The envelope is
+limited to 16 KiB and the embedded body to 8 KiB of UTF-8; larger queries receive
+HTTP 413 or a validation error before funding reads. Model labels contain 1–256
+Unicode scalar values and no control characters. The 8 KiB bound also applies to
+CMA conversation and tool-output history: a larger phase has no observation from
+this version and uses ordinary proxy admission. Clients do not truncate or alter
+the proposed request to obtain a funding signal. The amount is a net monetary
+ceiling supplied by the caller,
+not a prediction of token usage. It is an exact decimal string in Credits,
+greater than zero and at most 1,000,000, with at most twelve nonzero fractional
+digits. A supplied payer, wallet, pool, credential or tariff is rejected.
+
+The first supported route is a person's own active direct HTTP inference
+connection using the OpenAI Chat Completions protocol, a legacy Lago prepaid
+wallet without Stripe usage-period enrollment, and one positive synced
+token-price lane. The route is the same connection's
+`POST /api/v1/proxy/s/{slug}/v1/chat/completions`. Its live resource owner,
+credential class, billing rollout, price-cache selection, entitlement and
+funding rules select the personal payer and tariff. Existing scoped monetary
+grants are applied before the remaining wallet share, with exact service limits,
+holds and tax. The exact supplied body uses the proxy's shared
+`with_llm_request_bound` estimator: text input is estimated from its UTF-8 byte
+length, image input uses the same media rules, and output reserves the largest
+positive `max_tokens` / `max_completion_tokens` (default 4,096), clamped to
+1–131,072 per choice, times `n` clamped to 1–16. The cached token rate prices
+that input-plus-output bound with the same exact arithmetic as admission. The
+phase ceiling must cover this reservation; smaller ceilings return `unsupported`
+with `ceiling_below_admission_minimum`. Reusing an observation for a different
+body, including different whitespace, caps or choices, requires a new query.
+Any active unit allowance on the selected service (including
+definitions for other recipients), resale, multiple price components, organization
+resources, pooled/node/managed routes, assistant credentials, and
+agent credential overrides and operation-scoped keys return `unsupported`; they are never guessed to be
+unfunded. A missing or stale dependency returns `temporarily_unverifiable`.
+
+Session callers and ordinary access tokens or General Agent Keys need the
+existing proxy capability. Delegated callers need `proxy` or `proxy:*`, with
+their effective service restrictions intact. Authorization precedes all funding
+reads. Scheduled-invocation credentials are rejected by authentication before
+the handler; they do not receive an `unsupported` observation. There is no
+caller-selected owner. The response omits raw wallet balances, grant inventory,
+provider accounts and other owners' identities. The funding comparison itself
+is authorized information: repeated probes can infer the caller's available
+funding, including fine precision. Proxy scope deliberately grants this bounded
+comparison, not a guarantee of balance secrecy. Shared coordination counters
+limit each owner/credential to six attempts per fixed UTC minute and each owner
+to 60 attempts per UTC hour across credentials and replicas (HTTP 429). Owner
+attempts count even when the credential window refuses them. These limits bound
+probing and provider work; they do not eliminate inference over time.
+The owner budget is shared by first-party and third-party callers. HTTP 429
+means the optional observation is unavailable; CMA proceeds through ordinary
+admission and does not retry the preflight in a loop. This version does not
+promise a dedicated first-party quota or more than 60 observations per owner
+per hour.
+
+An observation that reaches entitlement validation makes an uncached Lago
+entitlement GET, as the real reservation gate does. No provider mutation is
+performed. Provider failures and the ten-second observation timeout return
+`temporarily_unverifiable`. The shared limiter has a separate two-second
+timeout and fails closed before funding reads.
+
+The response includes `version`, `status` (`eligible`, `insufficient`,
+`unsupported`, `temporarily_unverifiable`), a stable `reason`, `observed_at`,
+`maximum_credits` and nullable `pricing_revision`. The revision binds the selected
+catalog, credential lane, model and current exact rate-cache identity. The
+revision changes on a rate-cache refresh, including one with unchanged prices;
+clients treat it as an observation identity rather than a price-change event. Funding
+balances and applicable tax are observed in a read-only MongoDB snapshot. When
+prospective country-tax readiness is enabled, a nonzero wallet share requires
+the same ready country/profile/fingerprint evidence as proxy admission; missing
+or held readiness returns `temporarily_unverifiable` with `tax_unavailable`.
+Grant-only funding does not require wallet tax readiness. The query never
+reconciles readiness or assigns provider taxes. Busy settlement states are
+temporarily unverifiable; the query does not finish them. A suspended wallet
+returns `insufficient` / `wallet_suspended`, requiring owner action rather than
+blind retry. Disabled billing returns `unsupported` / `billing_not_required`
+without requiring price synchronization, rate-cache or provider readiness.
+An eligible result means this ceiling fits the observed supported funding
+context. It does not reserve credits, promise future dispatch or validate a
+provider's model availability. Other spending and policy changes can invalidate
+the result immediately.
+
+The query creates no usage row, allowance period, wallet, hold, charge, dispatch
+permission or model call. Only the existing coordination rate counters are
+written; wallet, usage, ledger, grant, allowance, tax and rate state remain
+unchanged. The embedded request body is neither stored nor logged. The query
+neither decrypts nor refreshes a credential and
+does not refresh tax or price caches. Dispatch repeats its ordinary authorization,
+pricing and funding checks. Atomic phase reservation is a separate contract.
+
+```json
+{
+  "version": 1,
+  "connection_id": "3490fb26-7299-4c33-ae51-f30ec0243578",
+  "protocol": "openai_chat",
+  "model": "example-model",
+  "maximum_credits": "0.25",
+  "request_body": "{\"model\":\"example-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":128}"
+}
+```
+
+```json
+{
+  "version": 1,
+  "status": "eligible",
+  "reason": "funded",
+  "observed_at": "2026-12-08T00:00:00Z",
+  "maximum_credits": "0.25",
+  "pricing_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+}
+```
+
+Confirmed lack of funds returns `status: "insufficient"` and
+`reason: "insufficient_credits"` with the same observation and price fields.
+A stale rate returns `status: "temporarily_unverifiable"`,
+`reason: "pricing_unavailable"` and a null revision. A node route returns
+`status: "unsupported"` and `reason: "route_unsupported"`. Authentication or
+service-scope failures use the normal HTTP 401/403/404 responses and expose no
+funding result.
+
 ### Stream usage checkpoints
 
 Funded HTTP event streams make a best-effort checkpoint of protocol-confirmed

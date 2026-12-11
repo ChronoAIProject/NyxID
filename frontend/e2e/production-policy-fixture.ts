@@ -2,7 +2,7 @@ import { test as base, expect } from "@playwright/test";
 import fs from "node:fs";
 
 export const test = base.extend<{ productionPolicy: void }>({
-  productionPolicy: [async ({ context, page }, use, testInfo) => {
+  productionPolicy: [async ({ context, javaScriptEnabled, page }, use, testInfo) => {
     if (!process.env.NYXID_PRODUCTION_TEST_URL) { await use(); return; }
     const violations: unknown[] = [];
     await context.exposeBinding("__nyxidPolicyViolation", (_source, value) => { violations.push(value); });
@@ -26,7 +26,9 @@ export const test = base.extend<{ productionPolicy: void }>({
     // CSP events and exposeBinding delivery are asynchronous. Depending on page
     // keeps it alive until this auto-fixture has drained the browser task queue;
     // otherwise page teardown can discard a just-queued rejection event.
-    await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    if (javaScriptEnabled) {
+      await page.evaluate(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    }
     for (const item of allowed) {
       await expect.poll(() => violations.some((value) => {
         const violation = value as { directive: string; blocked: string };

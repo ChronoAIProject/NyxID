@@ -36,7 +36,10 @@ use crate::services::assistant_nyxagent_runtime::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{assistant_conversation::AssistantConversation, assistant_message::AssistantMessage},
+    models::{
+        assistant_conversation::{AssistantConversation, TurnOrigin},
+        assistant_message::AssistantMessage,
+    },
     mw::{auth::AuthUser, rate_limit::DirectChatPermit},
     services::{
         assistant_acknowledgement_service as acknowledgements,
@@ -381,6 +384,8 @@ pub struct ConversationResponse {
     pending_acknowledgements: u32,
     active_turn: Option<ActiveTurnResponse>,
     context_reset_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_notice_at: Option<DateTime<Utc>>,
     context_reset_reason: Option<String>,
     role: crate::models::assistant_conversation::AgentRole,
     /// Presentation eligibility only; never an execution or permission grant.
@@ -458,8 +463,16 @@ impl ConversationResponse {
         self
     }
 }
-impl From<AssistantConversation> for ConversationResponse {
-    fn from(row: AssistantConversation) -> Self {
+impl ConversationResponse {
+    pub(crate) fn from_row(row: AssistantConversation, policy_enabled: bool) -> Self {
+        use crate::services::assistant_model_policy::{channel_work, preference};
+        let model = preference(
+            &row.model,
+            row.model_choice.as_deref(),
+            policy_enabled,
+            channel_work(&row),
+        )
+        .to_owned();
         let active_turn = engine::live_turn(&row, Utc::now()).map(|turn| ActiveTurnResponse {
             continued_after_restart: turn
                 .restart_admission
@@ -513,7 +526,7 @@ impl From<AssistantConversation> for ConversationResponse {
             id: row.id,
             title: row.title,
             title_source: row.title_source,
-            model: row.model,
+            model,
             model_unavailable: false,
             access_mode: crate::models::assistant_conversation::AccessMode::Full,
             created_at: row.created_at,
@@ -522,6 +535,7 @@ impl From<AssistantConversation> for ConversationResponse {
             pending_acknowledgements: 0,
             active_turn,
             context_reset_at: row.context_reset_at,
+            policy_notice_at: row.policy_notice_at,
             context_reset_reason: row.context_reset_reason,
             role: row.role,
             agent: row.shared_agent_thread.then(|| AgentRefResponse {
@@ -632,6 +646,10 @@ struct ChannelBotNoticeResponse {
 
 #[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_policy_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_policy_notice: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     channel_bot_notices: Vec<Option<ChannelBotNoticeResponse>>,
     failure_reason: Option<TurnFailureReasonResponse>,
@@ -870,6 +888,14 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                model_policy_reason: data.model_policy_reason,
+                model_policy_notice: data.model_policy_notice.map(|model| {
+                    if model.starts_with("nyxid/") {
+                        String::new()
+                    } else {
+                        model
+                    }
+                }),
                 channel_bot_notices: data
                     .channel_bot_notices
                     .into_iter()
@@ -1112,10 +1138,15 @@ pub async fn list(
         .map(|row| {
             let count = counts.get(&row.id).copied().unwrap_or(0);
             let agent_id = row.agent_id.clone();
-            let mut dto = ConversationResponse::from(row)
-                .with_artifacts(artifacts_enabled)
-                .with_agent(agent_id.as_deref(), &agents)
-                .with_chat(&chats);
+            let mut dto = ConversationResponse::from_row(
+                row,
+                features
+                    .iter()
+                    .any(|k| k == crate::services::assistant_model_policy::FLAG),
+            )
+            .with_artifacts(artifacts_enabled)
+            .with_agent(agent_id.as_deref(), &agents)
+            .with_chat(&chats);
             dto.pending_acknowledgements = count;
             dto
         })
@@ -1381,9 +1412,14 @@ pub async fn history(
         crate::services::assistant_stream_checkpoint::reply_for_snapshot(&conversation, turn)
             .cloned()
     });
-    let mut conversation = ConversationResponse::from(conversation)
-        .with_agent(agent_id.as_deref(), &agents)
-        .with_chat(&chats);
+    let mut conversation = ConversationResponse::from_row(
+        conversation,
+        features
+            .iter()
+            .any(|k| k == crate::services::assistant_model_policy::FLAG),
+    )
+    .with_agent(agent_id.as_deref(), &agents)
+    .with_chat(&chats);
     conversation.project_model(&state.db, &user_id).await?;
     if let Some(turn) = conversation.active_turn.as_mut() {
         turn.reply = reply.map(Into::into);
@@ -1406,6 +1442,36 @@ pub async fn history(
             turn.attachments
                 .retain(|a| a.origin != "generated_artifact");
         }
+    }
+    // Platform names in an old notice follow the same live entitlement as the current selection.
+    let mut public_labels = std::collections::HashMap::new();
+    for notice in rows
+        .iter_mut()
+        .filter_map(|row| row.turn_metadata.as_mut()?.model_policy_notice.as_mut())
+    {
+        if !notice.starts_with("nyxid/") {
+            continue;
+        }
+        let label = if let Some(label) = public_labels.get(notice) {
+            String::clone(label)
+        } else {
+            let label = match crate::services::platform_model_service::authorized_model(
+                &state.db, &user_id, notice,
+            )
+            .await
+            {
+                Ok(model) => model.display_name,
+                Err(
+                    AppError::Forbidden(_)
+                    | AppError::NotFound(_)
+                    | AppError::SecurityReadinessUnavailable,
+                ) => String::new(),
+                Err(error) => return Err(error),
+            };
+            public_labels.insert(notice.clone(), label.clone());
+            label
+        };
+        *notice = label;
     }
     let mut messages: Vec<MessageResponse> = rows.into_iter().map(Into::into).collect();
     for message in &mut messages {
@@ -2114,7 +2180,13 @@ pub async fn change_model(
     )
     .await;
     Ok(Json(
-        ConversationResponse::from(row).with_artifacts(artifacts_enabled),
+        ConversationResponse::from_row(
+            row,
+            features
+                .iter()
+                .any(|k| k == crate::services::assistant_model_policy::FLAG),
+        )
+        .with_artifacts(artifacts_enabled),
     ))
 }
 pub async fn rename(
@@ -2137,10 +2209,15 @@ pub async fn rename(
     let count = counts.get(&row.id).copied().unwrap_or(0);
     let agent_id = row.agent_id.clone();
     let chats = super::nyxbot::chats::thread_details(&state, &user_id, &[&row]).await?;
-    let mut dto = ConversationResponse::from(row)
-        .with_artifacts(artifacts_enabled)
-        .with_agent(agent_id.as_deref(), &agents)
-        .with_chat(&chats);
+    let mut dto = ConversationResponse::from_row(
+        row,
+        features
+            .iter()
+            .any(|k| k == crate::services::assistant_model_policy::FLAG),
+    )
+    .with_artifacts(artifacts_enabled)
+    .with_agent(agent_id.as_deref(), &agents)
+    .with_chat(&chats);
     dto.project_model(&state.db, &user_id).await?;
     dto.pending_acknowledgements = count;
     let receipts = dto
@@ -2352,6 +2429,8 @@ pub async fn delete(
 
 #[derive(Clone, Serialize)]
 pub struct ModelResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_order: Option<usize>,
     id: String,
     label: String,
     available: bool,
@@ -2368,6 +2447,7 @@ use crate::services::assistant_nyxagent_model_cache::{InferenceCredential, Model
 impl From<ModelInfo> for ModelResponse {
     fn from(row: ModelInfo) -> Self {
         Self {
+            policy_order: None,
             id: row.id,
             label: row.label,
             available: row.available,
@@ -2454,6 +2534,18 @@ pub(crate) async fn require_available_model(
     auth: &AuthUser,
     model: &str,
 ) -> AppResult<()> {
+    if crate::services::assistant_model_policy::automatic(model) {
+        return if crate::services::assistant_model_policy::active(
+            &state.db,
+            &auth.user_id.to_string(),
+        )
+        .await?
+        {
+            Ok(())
+        } else {
+            Err(AppError::AssistantModelUnavailable)
+        };
+    }
     if !engine::valid_model(model) {
         return Err(AppError::AssistantModelUnavailable);
     }
@@ -2538,18 +2630,72 @@ pub async fn models(
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
     let policy = request.extensions().get::<BillingRoutePolicy>().copied();
-    Ok(Json(
-        live_models(&state, &auth, policy).await.unwrap_or_else(|| {
-            vec![ModelResponse {
-                id: engine::DEFAULT_MODEL.into(),
-                label: "Default model".into(),
+    use crate::services::assistant_model_policy as policies;
+    let rows = if policies::active(&state.db, &user_id).await? {
+        super::login_client_context::require_first_party_human(&auth)?;
+        #[derive(Deserialize)]
+        struct Context {
+            agent_id: Option<String>,
+            conversation_id: Option<String>,
+        }
+        let Query(context) = Query::<Context>::try_from_uri(request.uri())
+            .map_err(|_| AppError::BadRequest("Invalid model selection context".into()))?;
+        let owner = match (context.agent_id, context.conversation_id) {
+            (Some(id), None) => {
+                crate::services::assistant_team_service::agent(&state.db, &user_id, &id)
+                    .await?
+                    .user_id
+            }
+            (None, Some(id)) => {
+                let row = engine::get_public(&state.db, &user_id, &id).await?;
+                crate::services::assistant_team_service::agent_for_conversation(&state.db, &row)
+                    .await?
+                    .user_id
+            }
+            (None, None) => user_id.clone(),
+            _ => {
+                return Err(AppError::BadRequest(
+                    "Choose one model selection context".into(),
+                ));
+            }
+        };
+        Some(policies::for_agent(&state.db, &user_id, &owner).await?)
+    } else {
+        None
+    };
+    let mut models = live_models(&state, &auth, policy).await.unwrap_or_else(|| {
+        vec![ModelResponse {
+            policy_order: None,
+            id: engine::DEFAULT_MODEL.into(),
+            label: "Default model".into(),
+            available: true,
+            inference_credential: None,
+            description: None,
+            input_modalities: None,
+        }]
+    });
+    if let Some(rows) = rows {
+        models.retain(|row| policies::allowed(&rows, &row.id));
+        if let Some(list) = rows.iter().find_map(|row| row.allowed_models.as_ref()) {
+            for row in &mut models {
+                row.policy_order = list.iter().position(|id| id == &row.id);
+            }
+            models.sort_by_key(|row| row.policy_order);
+        }
+        models.insert(
+            0,
+            ModelResponse {
+                policy_order: None,
+                id: policies::AUTO.into(),
+                label: "Auto".into(),
                 available: true,
                 inference_credential: None,
                 description: None,
                 input_modalities: None,
-            }]
-        }),
-    ))
+            },
+        );
+    }
+    Ok(Json(models))
 }
 
 // Fresh request: no caller query, Authorization, Cookie, debug capture, or other
@@ -2576,6 +2722,7 @@ async fn proxy(
         None,
         policy,
         None,
+        TurnOrigin::User,
     )
     .await
 }
@@ -2616,6 +2763,7 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
+    origin: TurnOrigin,
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET"
@@ -2704,7 +2852,7 @@ async fn proxy_raw(
     if method == "POST" && path == "v1/responses" {
         request
             .extensions_mut()
-            .insert(super::proxy::NyxAgentAdmission);
+            .insert(super::proxy::NyxAgentAdmission(origin));
     }
     let mut headers = crate::models::default_request_header::SecretHeaders::default();
     headers.push_secret((
@@ -2732,6 +2880,7 @@ async fn proxy_raw(
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    origin: TurnOrigin,
     turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
@@ -2744,6 +2893,7 @@ pub(crate) fn http_egress(
         state,
         auth,
         turn_usage: None,
+        origin: TurnOrigin::User,
     })
 }
 
@@ -2755,6 +2905,10 @@ pub(crate) fn turn_http_egress(
     std::sync::Arc::new(HttpNyxAgentEgress {
         state,
         auth,
+        origin: row
+            .active_turn
+            .as_ref()
+            .map_or(TurnOrigin::User, |turn| turn.origin),
         turn_usage: crate::services::billing::turn_usage_identity(row),
     })
 }
@@ -2990,6 +3144,7 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                         request.destination,
                         request.billing_policy,
                         self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                        self.origin,
                     )
                 })
                 .await
@@ -3005,7 +3160,9 @@ pub async fn turns(
     request: Request<Body>,
 ) -> AppResult<Response> {
     let user_id = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &user_id).await?;
+    use crate::services::assistant_model_policy as policies;
+    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let policy_enabled = features.iter().any(|key| key == policies::FLAG);
     let (parts, body) = request.into_parts();
     let bytes =
         super::body_limit::read_body(body, engine::MAX_REQUEST_BYTES, "Assistant turn").await?;
@@ -3049,20 +3206,22 @@ pub async fn turns(
             .and_then(|v| v.split(';').next())
             .and_then(crate::services::assistant_title_service::language);
     }
-    if start.conversation_id.is_none() && start.agent_id.is_none() && start.model.is_none() {
-        start.model = Some(
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Orchestrator,
-                engine::DEFAULT_MODEL,
-            )
-            .await,
-        );
+    if start.conversation_id.is_none()
+        && start.agent_id.is_none()
+        && start.model.is_none()
+        && !policy_enabled
+    {
+        start.model = Some(engine::DEFAULT_MODEL.into());
     }
     if let Some(model) = input.model.as_deref().filter(|m| m.starts_with("nyxid/")) {
         require_available_model(&state, &auth, model).await?;
     }
-    let (row, receiver) = start_turn(&state, auth, &start, policy, permit).await?;
+    let (row, receiver) = policies::with_request_cohort(
+        user_id,
+        policy_enabled,
+        start_turn(&state, auth, &start, policy, permit),
+    )
+    .await?;
     let mut response = subscribe_events(receiver);
     if let Ok(id) = row.id.parse() {
         response.headers_mut().insert("x-nyxid-conversation-id", id);
@@ -3112,7 +3271,6 @@ pub(crate) async fn start_turn_with_voice(
     let user_id = auth.user_id.to_string();
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
-    use crate::models::assistant_conversation::TurnOrigin;
     use crate::services::security_readiness_service as readiness;
     let team_candidate = matches!(start.origin, TurnOrigin::Orchestrator | TurnOrigin::Group)
         && start.automation_work.is_none()
@@ -3130,7 +3288,7 @@ pub(crate) async fn start_turn_with_voice(
     {
         let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
     }
-    let metadata = if engine::restart_enabled(&state.db, &user_id)
+    let mut metadata = if engine::restart_enabled(&state.db, &user_id)
         && (!team_candidate || team_ready)
         && voice_request_id.is_none()
         && !start.guest
@@ -3144,6 +3302,15 @@ pub(crate) async fn start_turn_with_voice(
     } else {
         None
     };
+    if let Some(snapshot) = box_nyxagent_future(|| {
+        model_policy_snapshot(state, &auth, start, voice_request_id.is_none())
+    })
+    .await?
+    {
+        metadata
+            .get_or_insert_with(Default::default)
+            .policy_snapshot = Some(snapshot);
+    }
     let claim = box_nyxagent_future(|| {
         engine::claim_turn(
             &state.db,
@@ -3211,6 +3378,67 @@ fn box_turn_driver(
     Box::pin(run_turn(state, auth, row, text, credential, policy, permit, events).in_current_span())
 }
 
+pub(super) async fn model_policy_snapshot(
+    state: &AppState,
+    auth: &AuthUser,
+    start: &engine::TurnStart,
+    permit_platform: bool,
+) -> AppResult<Option<crate::services::assistant_model_policy::AdmissionSnapshot>> {
+    use crate::services::{assistant_model_policy as policy, assistant_team_service as team};
+    let actor = auth.user_id.to_string();
+    if !policy::active_for_turn(&state.db, &actor, start).await? {
+        return Ok(None);
+    }
+    let agent = if let Some(id) = &start.conversation_id {
+        let row = engine::get(&state.db, &actor, id).await?;
+        team::agent_for_conversation(&state.db, &row).await?
+    } else if let Some(id) = &start.agent_id {
+        team::agent(&state.db, &actor, id).await?
+    } else {
+        team::ensure_nyxbot(&state.db, &actor).await?
+    };
+    let policies = policy::for_agent(&state.db, &actor, &agent.user_id).await?;
+    let targets = policy::targets(&policies);
+    let mut unavailable_profiles = std::collections::HashSet::new();
+    if targets.iter().any(|id| id.starts_with("nyxagent/")) {
+        let models = live_models(state, auth, Some(SERVER_TURN_POLICY))
+            .await
+            .unwrap_or_default();
+        unavailable_profiles.extend(
+            targets
+                .iter()
+                .copied()
+                .filter(|id| {
+                    id.starts_with("nyxagent/")
+                        && !models.iter().any(|m| m.id == *id && m.available)
+                })
+                .map(str::to_owned),
+        );
+    }
+    let platform_rate_ttl = if permit_platform
+        && !start.guest
+        && targets.iter().any(|id| id.starts_with("nyxid/"))
+        && crate::services::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &actor,
+            crate::services::platform_model_service::FLAG,
+        )
+        .await?
+        && platform_bridge_ready(state, auth).await
+    {
+        Some(state.config.billing_rate_cache_ttl_secs)
+    } else {
+        None
+    };
+    Ok(Some(policy::AdmissionSnapshot {
+        actor,
+        agent_id: agent.id,
+        policies,
+        unavailable_profiles,
+        platform_rate_ttl,
+    }))
+}
+
 pub(super) async fn restart_metadata(
     state: &AppState,
     auth: &AuthUser,
@@ -3238,6 +3466,7 @@ pub(super) async fn restart_metadata(
                         Some(destination),
                         policy,
                         None,
+                        TurnOrigin::User,
                     )
                 })
                 .await
@@ -3261,7 +3490,11 @@ pub(super) async fn restart_metadata(
     } else {
         Vec::new()
     };
-    engine::RestartMetadata { deployment, models }
+    engine::RestartMetadata {
+        deployment,
+        models,
+        policy_snapshot: None,
+    }
 }
 
 #[cfg(test)]

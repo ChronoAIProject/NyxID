@@ -171,6 +171,7 @@ fn preexisting_message_row_without_diagnostics_remains_readable() {
 const SESSION: &str = "conv_11111111111111111111111111111111";
 const RESPONSE: &str = "resp_11111111111111111111111111111111_22222222222222222222222222222222";
 struct Capture {
+    peer: Option<std::net::SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     body: Value,
@@ -203,6 +204,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             None,
             Some(SERVER_TURN_POLICY),
             None,
+            TurnOrigin::User,
         )
         .await
         .unwrap();
@@ -250,6 +252,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
             None,
+            TurnOrigin::User,
         )
         .await;
         if succeeds {
@@ -335,7 +338,7 @@ async fn setup_options_with_tool_gate(
     let upstream = Router::new().route(
         "/v1/responses",
         post(
-            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
                 let image_state = image_state.clone();
                 let sink = sink.clone();
                 let attempts = attempts.clone();
@@ -351,7 +354,7 @@ async fn setup_options_with_tool_gate(
                         let digest = progress::call_digest("read", &json!({}), "first-result");
                         progress::completed(&image_state.db, OWNER, &row.id, &started, &digest).await.unwrap();
                     }
-                    sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                    sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
                     let multipart = matches!(failure, Some("multipart_success" | "multipart_budget"));
                     let delay_first = matches!(failure, Some("delay_before_image" | "delay_image_success" | "delay_image_failure"));
@@ -586,7 +589,12 @@ async fn register_upstream(state: &AppState, upstream: Router) -> tokio::task::J
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, upstream).await.unwrap();
+        axum::serve(
+            listener,
+            upstream.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     let mut row = crate::models::downstream_service::test_helpers::dummy_service();
     row.id = Uuid::new_v4().to_string();
@@ -640,7 +648,7 @@ async fn setup_stream(
             let sink = sink.clone();
             let frames = frames.clone();
             async move {
-                sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                sink.lock().await.push(Capture { peer: None, uri, headers, body, received_at: std::time::Instant::now() });
                 tokio::time::sleep(header_delay).await;
                 let stream = async_stream::stream! {
                     let mut sequence = 0u64;
@@ -1479,7 +1487,7 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     assert!(!call.headers.contains_key("tracestate"));
     assert_eq!(call.body["input"], "hello");
     assert!(call.body.get("previous_response_id").is_none());
-    let dto = serde_json::to_string(&ConversationResponse::from(row.clone())).unwrap();
+    let dto = serde_json::to_string(&ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert!(!dto.contains(key.raw_key.as_str()));
     assert!(
         !dto.contains(
@@ -5335,6 +5343,29 @@ async fn capacity_refusals_recover_after_old_retry_limit_and_slow_proof_respects
 }
 
 #[tokio::test]
+async fn capacity_retries_use_new_connections_and_ordinary_starts_reuse_the_pool() {
+    let (state, calls, server) = setup_script(None, Duration::ZERO, vec!["http_capacity"; 2]).await;
+    for _ in 0..2 {
+        assert_eq!(run_turn_to_reply(&state).await.status, "completed");
+    }
+    let calls = calls.lock().await;
+    assert_eq!(calls.len(), 4);
+    let peers: Vec<_> = calls.iter().map(|c| c.peer.unwrap()).collect();
+    assert_ne!(peers[0], peers[1]);
+    assert_ne!(peers[0], peers[2]);
+    assert_ne!(peers[1], peers[2]);
+    assert_eq!(peers[0], peers[3]);
+    for retry in &calls[1..3] {
+        assert_eq!(
+            retry.headers["idempotency-key"],
+            calls[0].headers["idempotency-key"]
+        );
+        assert_eq!(retry.body, calls[0].body);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn stop_during_capacity_wait_releases_owner_permit_without_replay() {
     let (state, calls, server) =
         setup_script(None, Duration::ZERO, vec!["http_capacity_long"; 100]).await;
@@ -6603,7 +6634,7 @@ async fn the_engine_request_start_clears_a_queue_marker_left_behind() {
     let row = engine::get(&state.db, OWNER, &row.id).await.unwrap();
     let turn = row.active_turn.as_ref().unwrap();
     assert!(turn.queued_at.is_none() && turn.queue_deadline.is_none());
-    let view = serde_json::to_value(ConversationResponse::from(row)).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row, false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], false);
     server.abort();
 }
@@ -6694,7 +6725,7 @@ async fn a_turn_beyond_the_running_limit_waits_queued_then_runs() {
         engine::TURN_QUEUE_WAIT_SECS as i64
     );
     // Clients that predate `queued` still see a waiting turn with its clock.
-    let view = serde_json::to_value(ConversationResponse::from(row.clone())).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], true);
     assert_eq!(view["active_turn"]["waiting_for_capacity"], true);
     assert_eq!(view["active_turn"]["steering_allowed"], false);
@@ -6853,9 +6884,10 @@ fn generated_active_turn_fields_are_hidden_when_disabled_in_all_conversation_res
         ]}
     }).unwrap();
     for enabled in [false, true] {
-        let response =
-            serde_json::to_value(ConversationResponse::from(row.clone()).with_artifacts(enabled))
-                .unwrap();
+        let response = serde_json::to_value(
+            ConversationResponse::from_row(row.clone(), false).with_artifacts(enabled),
+        )
+        .unwrap();
         let files = response["active_turn"]["attachments"].as_array().unwrap();
         assert_eq!(files.len(), if enabled { 2 } else { 1 });
         assert_eq!(files[0]["origin"], "tool");

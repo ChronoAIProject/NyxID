@@ -24,8 +24,8 @@ export function MachineDetailLayout({
   readonly onRefresh: () => void;
   readonly refreshing: boolean;
   readonly panels: DetailPanels;
-  readonly tab: string;
-  readonly onTabChange: (value: string) => void;
+  readonly tab: MachineDetailSection;
+  readonly onTabChange: (value: MachineDetailSection) => void;
   readonly onClose?: () => void;
   readonly inSheet?: boolean;
 }) {
@@ -80,7 +80,7 @@ export function MachineDetailLayout({
         </div>
       </div>
       <Tabs value={tab} onValueChange={async (value) => {
-        if (!guard || await guard.confirmDiscard()) onTabChange(value);
+        if (!guard || await guard.confirmDiscard()) onTabChange(value as MachineDetailSection);
       }} className="min-w-0">
         <div className="relative min-w-0">
         <TabsList ref={tabList} className="flex w-full justify-start overflow-x-auto pr-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden" aria-label={translateUi("Machine detail sections")}>

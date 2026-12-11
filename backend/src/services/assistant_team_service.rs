@@ -38,8 +38,8 @@ use crate::{
         api_key_mutation_service as transactions,
         assistant_activity::{ActivityState, ThreadActivity},
         assistant_agent_credential_service::{self as credentials, KeyAuthority},
+        assistant_model_policy as model_policy,
         assistant_nyxagent::{self as engine, excerpt, identifier, live_turn},
-        assistant_profile_routing::{self as routing, RouteRole},
         assistant_settings_service, audit_service, key_service, mcp_service,
         node_ws_manager::NodeWsManager,
     },
@@ -238,10 +238,10 @@ pub async fn ensure_nyxbot(db: &Database, owner: &str) -> AppResult<AssistantAge
             "Organizations cannot own NyxBot".into(),
         ));
     }
-    let agent = nyxbot_profile(
-        owner,
-        routing::model_for(db, RouteRole::Orchestrator, engine::DEFAULT_MODEL).await,
-    );
+    let mut agent = nyxbot_profile(owner, engine::DEFAULT_MODEL.into());
+    if super::assistant_model_policy::active(db, owner).await? {
+        agent.model_choice = Some(super::assistant_model_policy::AUTO.into());
+    }
     let context = (db.clone(), owner.to_owned(), agent);
     super::transaction_service::run_db_only(db, &context, |session, (db, owner, agent)| {
         Box::pin(async move {
@@ -293,6 +293,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         operation_scope_revisions: Default::default(),
         created_by: "user".into(),
         model,
+        model_choice: None,
         owner_model_route: None,
         guest_model_notices: Default::default(),
         guest_approval_refusals: Default::default(),
@@ -336,10 +337,10 @@ pub(crate) async fn ensure_nyxbot_in_session(
         ));
     }
     super::erasure_admission::fence_in_session(db, owner, session).await?;
-    let model =
-        routing::model_for_in_session(db, RouteRole::Orchestrator, engine::DEFAULT_MODEL, session)
-            .await;
-    let agent = nyxbot_profile(owner, model);
+    let mut agent = nyxbot_profile(owner, engine::DEFAULT_MODEL.into());
+    if super::assistant_model_policy::active(db, owner).await? {
+        agent.model_choice = Some(super::assistant_model_policy::AUTO.into());
+    }
     collection.insert_one(&agent).session(session).await?;
     Ok(agent)
 }
@@ -982,6 +983,9 @@ async fn create_thread_with_kind(
     super::erasure_admission::fence_in_session(db, actor, session).await?;
     let now = Utc::now();
     let mut row = AssistantConversation {
+        policy_reason: None,
+        policy_notice_turn: None,
+        policy_notice_at: None,
         gallery_skill: gallery.as_ref().and_then(|gallery| gallery.launch.clone()),
         gallery_skillset: gallery
             .as_ref()
@@ -991,6 +995,15 @@ async fn create_thread_with_kind(
         automation_v2: false,
         artifact_head: None,
         collaboration: collaboration.clone(),
+        model_choice: model_policy::active(db, actor).await?.then(|| {
+            model_policy::preference(
+                &agent.model,
+                agent.model_choice.as_deref(),
+                true,
+                automation_thread,
+            )
+            .to_owned()
+        }),
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,
@@ -1603,7 +1616,7 @@ async fn create_specialist_inner(
     if request
         .specialty
         .as_deref()
-        .is_some_and(|value| !routing::valid_specialty(value))
+        .is_some_and(|value| !super::assistant_model_policy::valid_specialty(value))
     {
         return Err(AppError::ValidationError(
             "specialty uses up to 32 lowercase letters, digits, hyphens or underscores".into(),
@@ -1635,23 +1648,18 @@ async fn create_specialist_inner(
     let limit = assistant_settings_service::get(db, owner)
         .await?
         .max_live_subagents;
+    let policy_enabled = model_policy::active(db, actor).await?;
     let model = if let Some(row) = &planned {
         row.resources
             .runtime_model_id
             .clone()
             .ok_or_else(|| AppError::Conflict("Approved model is missing".into()))?
     } else {
-        routing::model_for(
-            db,
-            RouteRole::Subagent {
-                specialty: request.specialty.as_deref(),
-            },
-            &nyxbot
-                .as_ref()
-                .ok_or_else(|| AppError::Conflict("Owner agent is unavailable".into()))?
-                .model,
-        )
-        .await
+        nyxbot
+            .as_ref()
+            .ok_or_else(|| AppError::Conflict("Owner agent is unavailable".into()))?
+            .model
+            .clone()
     };
     let now = Utc::now();
     let agent = AssistantAgent {
@@ -1699,6 +1707,19 @@ async fn create_specialist_inner(
         operation_scopes: Default::default(),
         operation_scope_revisions: Default::default(),
         created_by: request.created_by.into(),
+        model_choice: policy_enabled.then(|| {
+            if planned.is_some() {
+                model.clone()
+            } else {
+                model_policy::preference(
+                    &model,
+                    nyxbot.as_ref().and_then(|a| a.model_choice.as_deref()),
+                    true,
+                    false,
+                )
+                .to_owned()
+            }
+        }),
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
@@ -2005,15 +2026,29 @@ pub async fn patch_agent(
             None => {}
         }
     }
+    let mut model_policy_enabled = false;
     if let Some(model) = policy.model {
-        if !super::assistant_nyxagent::valid_model(model) {
+        if !super::assistant_nyxagent::valid_model(model)
+            && !super::assistant_model_policy::automatic(model)
+        {
             return Err(AppError::AssistantModelUnavailable);
         }
         if model.starts_with("nyxid/") {
             super::assistant_platform_model::validate_selection(db, actor, &current, model, false)
                 .await?;
         }
-        set.insert("model", model);
+        let enabled =
+            super::assistant_model_policy::check_pick(db, actor, &current.user_id, model).await?;
+        model_policy_enabled = enabled;
+        if enabled {
+            set.insert("model_choice", model);
+        } else {
+            unset.insert("model_choice", "");
+        }
+        set.insert(
+            "model",
+            super::assistant_model_policy::legacy_default(model),
+        );
     }
     match policy.access_mode_override {
         Some(Some(mode)) => {
@@ -2109,7 +2144,7 @@ pub async fn patch_agent(
                 .await;
         }
         if policy_change {
-            audit_agent_policy(db, audit_actor, &current, &updated).await?;
+            audit_agent_policy(db, audit_actor, &current, &updated, model_policy_enabled).await?;
         }
     }
     Ok(updated)
@@ -2151,14 +2186,27 @@ async fn audit_agent_policy(
     actor: &audit_service::AuditActor,
     current: &AssistantAgent,
     updated: &AssistantAgent,
+    model_policy_enabled: bool,
 ) -> AppResult<()> {
-    if updated.model != current.model {
+    let before = model_policy::preference(
+        &current.model,
+        current.model_choice.as_deref(),
+        model_policy_enabled,
+        false,
+    );
+    let after = model_policy::preference(
+        &updated.model,
+        updated.model_choice.as_deref(),
+        model_policy_enabled,
+        false,
+    );
+    if before != after {
         let _ = audit_service::log_actor_event(
             db.clone(),
             actor,
             "assistant_model_changed",
             Some(serde_json::json!({"scope": "agent", "agent_id": updated.id,
-                "owner_id": updated.user_id, "old": current.model, "new": updated.model})),
+                "owner_id": updated.user_id, "old": before, "new": after})),
         )
         .await;
     }
@@ -3661,6 +3709,7 @@ pub(crate) async fn summaries_for_agents(
     reply_chars: usize,
     snapshot: Option<&AgentActivitySnapshot>,
 ) -> AppResult<Vec<AgentSummary>> {
+    let policy_enabled = model_policy::active(db, owner).await?;
     let names = slug_names(db, &rows, owner).await?;
     let requests = pending_requests(db, owner).await?;
     let by_thread = request_agents(db, owner, &requests, &rows).await?;
@@ -3761,8 +3810,17 @@ pub(crate) async fn summaries_for_agents(
             (0, _) | (_, None) => None,
             (chars, Some(home)) => last_reply(db, owner, home, chars).await?,
         };
-        let public_model =
-            super::assistant_platform_model::public_selection(db, owner, &agent.model).await?;
+        let public_model = super::assistant_platform_model::public_selection(
+            db,
+            owner,
+            model_policy::preference(
+                &agent.model,
+                agent.model_choice.as_deref(),
+                policy_enabled,
+                false,
+            ),
+        )
+        .await?;
         out.push(AgentSummary {
             share_role: None,
             owner_id: agent.user_id.clone(),

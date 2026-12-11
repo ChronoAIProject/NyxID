@@ -12,6 +12,7 @@ import { ApiError } from "@/lib/api-client";
 import {
   exactCredits,
   formatExactCredits,
+  creditUnit,
   formatCreditAmount,
   availableCreditTotal,
 } from "@/lib/credits";
@@ -138,7 +139,7 @@ export function AvailableBenefits({
                 <>
                   {formatExactCredits(total)}{" "}
                   <span className="type-secondary text-muted-foreground">
-                    {money(total).endsWith(" credits") ? translateUi("credits") : translateUi("credit")}
+                    {translateUi(creditUnit(formatExactCredits(total)))}
                   </span>
                 </>
               )}
@@ -152,7 +153,7 @@ export function AvailableBenefits({
         )}
         {!ownerId && !actions && !wallet.isLoading && !wallet.data && <WalletReadinessNotice readiness={wallet.readiness} error={wallet.error} automaticRefreshPaused={wallet.automaticRefreshPaused} onRetry={() => void wallet.refetch()} />}
         {!ownerId && data && walletAvailable === null && view === "summary" && <p className="mt-2 type-secondary text-muted-foreground">{translateUi("Available grants: {{amount}}. Wallet balance is unavailable.", {
-          amount: `${formatExactCredits(data.summary.unreserved)} ${translateUi(money(data.summary.unreserved).endsWith(" credits") ? "credits" : "credit")}`,
+          amount: money(data.summary.unreserved),
         })}</p>}
         {suspended && (
           <p role="alert" className="mt-2 type-secondary-emphasis text-warning">{translateUi("Usage is suspended until billing is restored.")}</p>
@@ -231,7 +232,7 @@ export function AvailableBenefits({
                       {g.reason || translateUi("Credit grant")}
                     </strong>
                     <span className="capitalize text-muted-foreground">
-                      {grantState(g)}
+                      {translateUi(grantState(g))}
                     </span>
                   </div>
                   <p className="tabular-nums">{translateUi("Available:")}{" "}

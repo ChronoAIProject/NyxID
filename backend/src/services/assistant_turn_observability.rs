@@ -13,7 +13,7 @@ use super::{
 use crate::{
     errors::AppResult,
     models::{
-        assistant_conversation::{ActiveTurn, AssistantConversation, COLLECTION_NAME, TurnOrigin},
+        assistant_conversation::{ActiveTurn, AssistantConversation, COLLECTION_NAME},
         assistant_message::TurnMetadata,
     },
 };
@@ -22,12 +22,7 @@ use super::assistant_engine_policy as policy;
 pub use super::assistant_engine_policy::CAPACITY_ACKNOWLEDGEMENT;
 
 pub fn origin(turn: &ActiveTurn) -> &'static str {
-    match turn.origin {
-        TurnOrigin::Channel => "channel",
-        TurnOrigin::Event => "event",
-        TurnOrigin::Trigger => "trigger",
-        _ => "chat",
-    }
+    super::job_health::capacity::Origin::from(turn.origin).label()
 }
 
 pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
@@ -46,6 +41,8 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
             (accepted - started).num_milliseconds().max(0) as u64
         });
     TurnMetadata {
+        model_policy_reason: None,
+        model_policy_notice: None,
         eligibility_revision: 0,
         channel_bot_notices: Vec::new(),
         channel_text_completeness: Default::default(),

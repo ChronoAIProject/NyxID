@@ -1,5 +1,6 @@
 //! Real production-router handshakes: signed JWTs, live sessions, no AuthUser injection.
 use super::*;
+use crate::services::machine_integration_tests::register_ready_peer;
 use crate::{
     crypto::{jwt, token::hash_token},
     models::session::{Session, SessionPurpose},
@@ -85,7 +86,7 @@ async fn handshake(
     for (key, value) in headers {
         req.headers_mut().append(
             axum::http::HeaderName::from_bytes(key.as_bytes()).unwrap(),
-            value.parse().unwrap(),
+            axum::http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     match connect_async(req).await {
@@ -587,16 +588,9 @@ async fn peer(
     tokio::task::JoinHandle<()>,
     std::sync::Arc<tokio::sync::Notify>,
 ) {
-    use crate::services::node_ws_manager::{NodeCapabilitiesMsg, NodeOutboundMessage};
+    use crate::services::node_ws_manager::NodeOutboundMessage;
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    register_test_node_connection(state, &node.id, tx).await;
-    state.node_ws_manager.record_capabilities(
-        &node.id,
-        &NodeCapabilitiesMsg {
-            machine: node.machine.clone(),
-            ..Default::default()
-        },
-    );
+    register_ready_peer(state, node, tx).await;
     let manager = state.node_ws_manager.clone();
     let node_id = node.id.clone();
     let stalled = std::sync::Arc::new(tokio::sync::Notify::new());

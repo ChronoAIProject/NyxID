@@ -201,9 +201,7 @@ function BillingContent({
   const topUpBilling = useTopUpBilling();
   const catalog = catalogQuery.data ?? [];
   const services = groupRows(catalog, usageQuery.data?.rows ?? [], "service");
-  const selected = search.services.filter((key) =>
-    services.some((group) => group.key === key),
-  );
+  const selected = search.services;
   const rows = selected.length
     ? services
         .filter((group) => selected.includes(group.key))
@@ -268,25 +266,13 @@ function BillingContent({
       replace,
     });
   }
-  // Prune selections without usage only once the authoritative usage query
-  // for this period has settled; this also migrates the legacy `service`.
-  const selectionStale =
-    selected.length !== search.services.length ||
-    rawSearch.service !== undefined;
-  const pruneSelection = useEffectEvent(() =>
+  const hasLegacyService = rawSearch.service !== undefined;
+  const migrateLegacyService = useEffectEvent(() =>
     updateSearch({ services: selected }, true),
   );
-  const selectionKey = JSON.stringify(selected);
   useEffect(() => {
-    if (usageQuery.isSuccess && !usageQuery.isFetching && selectionStale)
-      pruneSelection();
-  }, [
-    usageQuery.isSuccess,
-    usageQuery.isFetching,
-    selectionStale,
-    selectionKey,
-    search.tab,
-  ]);
+    if (hasLegacyService) migrateLegacyService();
+  }, [hasLegacyService]);
   const topUpReady = Boolean(wallet) && walletReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
   const topUpSettled =
     !walletQuery.isLoading && !(!ownerId && walletQuery.readiness?.retryable) && (topUpReady || !usageQuery.isLoading || !wallet);
@@ -376,7 +362,14 @@ function BillingContent({
     if (value === "billing/benefits") return <AvailableBenefits catalog={catalog} view="details" />;
     if (value === "billing/bill") return <BillingBill enabled={billingReady && (!ownerId || Boolean(wallet?.lago_subscription_id))} ownerId={ownerId} />;
     if (value === "billing/activity") return <BillingActivity />;
-    return <>{filters}{usageQuery.isError ? <ErrorBanner message={errorMessage(usageQuery.error, "Failed to load billing usage.")} onRetry={() => void usageQuery.refetch()} /> : usageQuery.isLoading ? <Skeleton className="h-[320px] w-full" /> : <BillingUsageExplorer catalog={catalog} rows={rows} totals={selected.length ? undefined : usageQuery.data?.totals} view={value === "usage/charts" ? "charts" : "explorer"} />}</>;
+    const fallback = usageQuery.isError
+      ? <ErrorBanner message={errorMessage(usageQuery.error, "Failed to load billing usage.")} onRetry={() => void usageQuery.refetch()} />
+      : usageQuery.isLoading && <Skeleton className="h-[320px] w-full" />;
+    return <>
+      {filters}
+      <BillingUsageExplorer catalog={catalog} rows={rows} totals={selected.length ? undefined : usageQuery.data?.totals}
+        view={value === "usage/charts" ? "charts" : "explorer"} fallback={fallback} />
+    </>;
   }
   return <AvailableBenefitsProvider key={ownerId ?? "personal"} ownerId={ownerId}><GroupedFormScope viewport><div className="billing-page flex min-h-0 flex-1 flex-col gap-6">
     <Tabs value={tab} onValueChange={value => updateSearch({ tab: value === "usage" ? "usage" : "billing", section: undefined })} className="tabbed-billing flex min-h-0 flex-1 flex-col">
@@ -451,7 +444,7 @@ function UsageFilters({
           onChange={(value) => onPeriodChange(value as BillingUsagePeriod)}
           options={Object.entries(periods).map(([value, label]) => ({
             value,
-            label,
+            label: translateUi(label),
           }))}
         />
       </div>

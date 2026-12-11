@@ -138,6 +138,7 @@ pub struct Admission {
     pub claim: Option<engine::OwnerTurnClaim>,
 }
 
+#[cfg(test)]
 pub async fn admit(
     db: &Database,
     owner: &str,
@@ -145,6 +146,18 @@ pub async fn admit(
     digest: &str,
     start: &engine::TurnStart,
     keys: &std::sync::Arc<crate::crypto::aes::EncryptionKeys>,
+) -> AppResult<Admission> {
+    admit_with_metadata(db, owner, key, digest, start, keys, None).await
+}
+
+pub(crate) async fn admit_with_metadata(
+    db: &Database,
+    owner: &str,
+    key: &str,
+    digest: &str,
+    start: &engine::TurnStart,
+    keys: &std::sync::Arc<crate::crypto::aes::EncryptionKeys>,
+    metadata: Option<engine::RestartMetadata>,
 ) -> AppResult<Admission> {
     // Read before provisioning, including for deleted conversations. A receipt
     // remains a receipt forever; it can never become a fresh submission.
@@ -211,6 +224,7 @@ pub async fn admit(
         turn_count: 0,
         created_at: Utc::now(),
     };
+    let metadata = metadata.map(std::sync::Arc::new);
     let mut start = start.clone();
     start.invocation_id = Some(invocation.id.clone());
     let mut session = db.client().start_session().await?;
@@ -238,7 +252,17 @@ pub async fn admit(
                     .session(&mut *session)
                     .await?;
                 let claim = Box::pin(engine::begin_owner_turn_in_session(
-                    &db2, session, &keys, &owner2, &start, &ids, &agent, learning, None, None, None,
+                    &db2,
+                    session,
+                    &keys,
+                    &owner2,
+                    &start,
+                    &ids,
+                    &agent,
+                    learning,
+                    None,
+                    None,
+                    metadata.as_deref(),
                 ))
                 .await?
                 .into_started()?;

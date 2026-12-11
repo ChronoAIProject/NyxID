@@ -73,17 +73,22 @@ export function useMachineSetup(id: string | undefined) {
     queryKey: ["machine-setup", id],
     queryFn: () => api.get<MachineSetup>(`/machines/setups/${id}`),
     enabled: Boolean(id),
-    refetchInterval: (query) =>
-      [
-        "connected",
-        "expired",
-        "declined",
-        "failed",
-        "permissions_missing",
-        "offline",
-      ].includes(query.state.data?.status ?? "")
-        ? false
-        : 1000,
+    refetchInterval: (query) => {
+      switch (query.state.data?.status) {
+        case "expired":
+        case "declined":
+        case "failed":
+          return false;
+        case "connected":
+        case "selection_required":
+        case "permissions_missing":
+        case "offline":
+          // The owner live stream does not publish node presence or deletion.
+          return 5000;
+        default:
+          return 1000;
+      }
+    },
   });
 }
 

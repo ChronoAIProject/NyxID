@@ -9,6 +9,8 @@ import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import type { OwnershipResource } from "@/types/ownership-transfers";
 import { appI18n } from "@/i18n";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import type { SshTerminalService } from "@/lib/ssh-terminal-availability";
 
 const {
   hooks,
@@ -27,6 +29,11 @@ const {
       isLoading: false,
       error: null as unknown,
       refetch: vi.fn(),
+    },
+    sshService: {
+      data: undefined as SshTerminalService | undefined,
+      isPending: false,
+      error: null as Error | null,
     },
     canTransfer: false,
     transferResource: null as OwnershipResource | null,
@@ -95,6 +102,10 @@ vi.mock("@/hooks/use-keys", () => ({
     isPending: false,
   }),
   useCatalogEntry: () => ({ data: hooks.catalogEntry }),
+}));
+
+vi.mock("@/hooks/use-services", () => ({
+  useService: () => hooks.sshService,
 }));
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({
@@ -249,6 +260,7 @@ beforeEach(() => {
     refetch: vi.fn(),
   };
   hooks.catalogEntry = undefined;
+  hooks.sshService = { data: undefined, isPending: false, error: null };
   hooks.nodes = [];
   mockCopyToClipboard.mockResolvedValue(undefined);
 });
@@ -1114,7 +1126,86 @@ describe("KeyDetailPage — node-routed extras", () => {
 });
 
 describe("KeyDetailPage — SSH branch", () => {
+  const sshService: SshTerminalService = {
+    id: "ssh-svc-1",
+    is_active: true,
+    service_type: "ssh",
+    ssh_config: {
+      host: "fixture.test",
+      port: 22,
+      ssh_auth_mode: "cert",
+      certificate_auth_enabled: true,
+      certificate_ttl_minutes: 15,
+      allowed_principals: ["deploy"],
+      ca_public_key: null,
+    },
+  };
+
+  it("uses service configuration even when the connection has a CA public key", async () => {
+    hooks.key.data = makeKey({
+      service_type: "ssh",
+      catalog_service_id: "ssh-svc-1",
+      ssh_ca_public_key: "ssh-ed25519 fixture",
+    });
+    hooks.sshService.isPending = true;
+    const user = userEvent.setup();
+    const page = <TooltipProvider><KeyDetailPage /></TooltipProvider>;
+    const { rerender } = render(page);
+    const terminal = screen.getByRole("button", { name: "Terminal" });
+    expect(terminal).toHaveAccessibleDescription("Checking SSH service configuration…");
+
+    hooks.sshService = { data: undefined, isPending: false, error: new Error("offline") };
+    rerender(<TooltipProvider><KeyDetailPage /></TooltipProvider>);
+    expect(terminal).toHaveAccessibleDescription("Could not load SSH service configuration. Try again.");
+
+    hooks.sshService = {
+      data: { ...sshService, ssh_config: { ...sshService.ssh_config!, certificate_auth_enabled: false } },
+      isPending: false,
+      error: null,
+    };
+    rerender(<TooltipProvider><KeyDetailPage /></TooltipProvider>);
+    expect(terminal).toHaveAttribute("aria-disabled", "true");
+    expect(terminal).toHaveAccessibleDescription(/certificate authentication is not enabled/i);
+    act(() => terminal.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/certificate authentication is not enabled/i);
+    await user.keyboard("{Enter}");
+    await user.click(terminal);
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["node_key", ["deploy"], null],
+    ["proxy_only", ["deploy"], /proxy-only/i],
+    ["node_key", [], /no ssh principal/i],
+  ] as const)("uses connection mode %s and catalog principals %j", async (mode, principals, reason) => {
+    hooks.key.data = makeKey({
+      service_type: "ssh",
+      catalog_service_id: "ssh-svc-1",
+      ssh_auth_mode: mode,
+      ssh_allowed_principals: ["stale-principal"],
+    });
+    hooks.sshService.data = {
+      ...sshService,
+      ssh_config: { ...sshService.ssh_config!, allowed_principals: principals },
+    };
+    const user = userEvent.setup();
+    render(<TooltipProvider><KeyDetailPage /></TooltipProvider>);
+    const terminal = screen.getByRole("button", { name: "Terminal" });
+    await user.click(terminal);
+    if (reason) {
+      expect(terminal).toHaveAccessibleDescription(reason);
+      expect(mockNavigate).not.toHaveBeenCalled();
+    } else {
+      expect(mockNavigate).toHaveBeenCalledWith({
+        to: "/ssh/$serviceId/terminal",
+        params: { serviceId: "ssh-svc-1" },
+        search: { principal: "deploy", returnKeyId: "key-1" },
+      });
+    }
+  });
+
   it("renders SSH connection details and routes the terminal button to the SSH terminal", async () => {
+    hooks.sshService.data = sshService;
     hooks.key.data = makeKey({
       service_type: "ssh",
       api_key_id: null,
@@ -1250,7 +1341,7 @@ it.each([true, false])("offers Advanced to an authorized catalog owner for a pla
 it("shows Monitoring only for flagged people and usable HTTP service overview", () => {
   useAuthStore.setState({ user: { ...useAuthStore.getState().user!, capabilities: { enabled_features: ["services:monitoring"] } } });
   hooks.key.data = makeKey();
-  const view = render(<KeyDetailPage />);
+  const view = render(<KeyDetailPage />, { wrapper: TooltipProvider });
   expect(screen.getByTestId("service-monitoring")).toHaveTextContent("key-1");
   act(() => { routerState.search = { tab: "advanced" }; });
   expect(screen.queryByTestId("service-monitoring")).not.toBeInTheDocument();

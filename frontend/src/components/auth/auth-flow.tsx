@@ -1,4 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { ResendVerification } from "./resend-verification";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState, useRef } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -127,6 +128,7 @@ interface AuthFlowProps {
   readonly initialInviteCode?: string;
   readonly enableEmailLogin?: boolean;
   readonly allowAppHandoff?: boolean;
+  readonly fromMobile?: boolean;
 }
 
 export function AuthFlow({
@@ -136,6 +138,7 @@ export function AuthFlow({
   initialInviteCode,
   enableEmailLogin = false,
   allowAppHandoff = false,
+  fromMobile = false,
 }: AuthFlowProps) {
   useUiTranslation();
   const normalizedInitialInviteCode =
@@ -150,6 +153,7 @@ export function AuthFlow({
   );
   const [startingSocial, setStartingSocial] = useState(false);
   const [inviteError, setInviteError] = useState(false);
+  const [checkInbox, setCheckInbox] = useState(false);
   const [fadeOpacity, setFadeOpacity] = useState(1);
   const fadingRef = useRef(false);
   const navigate = useNavigate();
@@ -268,8 +272,12 @@ export function AuthFlow({
         email: data.email,
         password: data.password,
         invite_code: data.inviteCode,
+        ...(fromMobile ? { from_mobile: true } : {}),
       });
-      toast.info(translateUi(result.message || "Registration processed. Sign in to continue."));
+      setCheckInbox(result.email_verification_enabled === true);
+      if (!result.email_verification_enabled) {
+        toast.info(translateUi(result.message || "Registration processed. Sign in to continue."));
+      }
       slideToPanel(0);
     } catch (error) {
       if (error instanceof ApiError) {
@@ -344,6 +352,16 @@ export function AuthFlow({
             <h1 className="type-assistant-dialog-title">{translateUi("Welcome back")}</h1>
             <p className="mt-2 type-assistant-intro text-muted-foreground">{translateUi("Sign in to your account")}</p>
           </div>
+
+          {checkInbox && (
+            <div className="mb-4 space-y-3">
+              <p role="status" className="rounded-lg bg-overlay p-3 type-body text-foreground">
+                {translateUi("If a new account was created, check your inbox for a verification link.")}
+              </p>
+              <ResendVerification key={registerForm.getValues("email")}
+                email={registerForm.getValues("email")} fromMobile={fromMobile} />
+            </div>
+          )}
 
           {socialError && (
             <div className="mb-4">

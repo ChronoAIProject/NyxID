@@ -125,7 +125,7 @@ export function useBillingProfileEditor(ownerId?: string) {
         form.setError(key, {
           message:
             key === "legal_name"
-              ? translateUi("Enter the company legal name.")
+              ? translateUi(issue.message)
               : key === "country"
                 ? translateUi("Enter a two-letter country code, such as SG.")
                 : translateUi("Check the billing details and try again."),

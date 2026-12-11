@@ -240,6 +240,7 @@ pub(super) async fn ensure_catalog_indexes(db: &Database) -> mongodb::error::Res
             _ => return Err(error),
         }
     }
+    crate::services::catalog_deactivation_service::ensure_downstream_service_index(db).await?;
     Ok(())
 }
 

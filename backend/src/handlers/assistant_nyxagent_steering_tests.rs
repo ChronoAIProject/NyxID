@@ -34,6 +34,7 @@ async fn fixture(status: u16, code: &'static str, support: bool) -> Fixture {
         async move {
             let response_id = body["expected_response_id"].clone();
             sink.lock().await.push(Capture {
+                peer: None,
                 uri,
                 headers,
                 body,

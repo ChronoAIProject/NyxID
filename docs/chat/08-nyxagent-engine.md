@@ -386,6 +386,11 @@ deletes the conversation instead. Rotation and revocation remain available to th
 
 ## Authority: NyxBot access modes and granted specialists
 
+`assistant_acknowledgement_service::known_action_class` is the closed
+classifier for native, meta and machine tools. For service operations use the
+catalog/HTTP effect classification. Keep `confirmation_needed` and
+`confirm_action` as the common gate for direct and routed actions.
+
 NyxBot is involved in a specialist's work only when the turn's admission
 snapshot says so: `ActiveTurn.report_to` (the exact assigning NyxBot thread) or
 `ActiveTurn.with_nyxbot` (a personal group whose current members include the
@@ -1115,7 +1120,7 @@ event drained into it is bound to that same target; an `event` turn takes the
 one target every drained event is bound to and is otherwise `None`. An assigned
 owner-decided action-card `user` continuation retains its target only under the
 live assignment, destination and unmixed-event checks in
-[orchestrator §8](09-nyxbot-orchestrator.md). Other `user`,
+[orchestrator §8](09-nyxbot-orchestrator.md#8-permission-requests-specialist--nyxbot). Other `user`,
 `channel`, `trigger` and `group` turns are `None` (a group turn sets
 `with_nyxbot` when the owner's NyxBot is a current member of that personal
 group). Unbound, legacy or mixed events never create involvement.
@@ -1157,12 +1162,7 @@ woken with the members' replies (`group_settled`) once the group is quiet. Each 
 (`group_id`, `group_seen_seq`) with its own key, grants and memory, seeing only
 the transcript lines it has not been given.
 
-Role-to-profile routing (`assistant_profile_routes`, admin
-`GET/PUT /api/v1/admin/assistant/profile-routes`) validates and stores a NyxAgent
-profile per role and per specialist specialty, but is inactive
-(`ROUTING_ACTIVE = false`): a new specialist starts with NyxBot's model, and
-each agent's new threads use that agent's own configured model (see
-[NyxBot model selection](#nyxbot-model-selection)).
+See [NyxBot model policy](14-model-policy.md) for Auto and scoped model choices.
 
 ## Channel bots
 
@@ -2596,6 +2596,8 @@ ranking. Native `nyxid` virtual tools remain subject to their separate guest
 authorization; including that virtual catalog does not grant execution access.
 # NyxBot model selection
 
+The [model policy](14-model-policy.md) defines selection for enabled cohorts. The following controls apply outside those cohorts.
+
 `GET /assistant/nyxagent/models` returns NyxAgent's live model list for the
 calling owner (cached per owner for a minute; `available: false` marks a listed
 model NyxAgent cannot serve). When the list cannot be read it returns the
@@ -2797,6 +2799,10 @@ admitted authenticated human messages reset the chat budget. See the
 ### Model failure attribution and capacity admission
 
 Only explicit pre-acceptance status/code pairs above prove a capacity refusal.
+After HTTP 503 `capacity_exceeded`, the next turn-start POST uses a fresh TCP
+connection so a Kubernetes ClusterIP can select a worker again. This also
+applies when a surviving replica resumes a saved capacity refusal. The Service
+can select the same worker on the new connection.
 Admission is scoped to each upstream request. Refusal retries keep the same request
 identity and fixed window from its first dispatch: 120 seconds for interactive,
 channel and event requests, or at most ten minutes for trigger requests. The first

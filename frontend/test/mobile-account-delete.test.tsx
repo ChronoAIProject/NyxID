@@ -80,6 +80,7 @@ function harness() {
         if (name === "react/jsx-runtime") return jsxRuntime;
         if (name === "@tanstack/react-query") return query;
         if (name === "react-native") return native;
+        if (name === "@react-navigation/native") return { useFocusEffect: React.useEffect };
         if (name === "react-native-safe-area-context") return { SafeAreaView: box };
         if (name === "@react-native-async-storage/async-storage") return { __esModule: true, default: {
           getItem: async (key: string) => deviceStorage.get(key) ?? null,
@@ -89,6 +90,7 @@ function harness() {
         if (name === "react-native-svg") return { __esModule: true, default: box, Circle: () => null, Path: () => null };
         // Icon components are presentational; any named icon renders nothing.
         if (name === "expo/fetch") return { fetch: transport };
+        if (name === "expo-web-browser") return { openBrowserAsync: vi.fn() };
         if (name === "lucide-react-native") return new Proxy({ __esModule: true }, { get: (target, key) => key in target ? target[key as keyof typeof target] : () => null });
         if (name === "expo-linear-gradient") return { LinearGradient: box };
         // Shared page containers animate the Duo rail inset; outside the

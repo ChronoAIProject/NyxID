@@ -22,6 +22,7 @@ export const retailComponentSchema = z.object({
   explicit_free: z.boolean(),
 });
 export const publicModelSchema = z.object({
+  policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   display_name: z.string(),
   description: z.string(),

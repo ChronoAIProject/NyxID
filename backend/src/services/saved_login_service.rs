@@ -1,4 +1,12 @@
 //! Write-only website credentials. All access uses the polymorphic owner ACL.
+mod preparation;
+mod receipt_authority;
+pub(crate) mod receipt_create;
+mod receipt_identity;
+pub(crate) mod receipt_indexes;
+#[cfg(test)]
+pub(crate) use receipt_authority::TEST_CLOCK as receipt_test_clock;
+
 use crate::crypto::record_field;
 use chrono::Utc;
 use futures::TryStreamExt;
@@ -199,109 +207,69 @@ pub async fn put_for_actor(
         .as_ref()
         .map(|row| row.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let secret_context_version = keys.contextual_record_writes().then_some(3);
-    let username_encrypted = encrypt_field(
-        keys,
-        &record_id,
-        owner,
-        "username_encrypted",
-        input.username.as_bytes(),
-    )
-    .await?;
-    let password_encrypted = match &input.password {
-        Some(value) => Some(
-            encrypt_field(
-                keys,
-                &record_id,
-                owner,
-                "password_encrypted",
-                value.as_bytes(),
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let totp_secret_encrypted = match &input.totp_secret {
-        Some(value) => Some(
-            encrypt_field(
-                keys,
-                &record_id,
-                owner,
-                "totp_secret_encrypted",
-                value.as_bytes(),
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let now = Utc::now();
-    let login = SavedLogin {
-        id: record_id,
-        secret_context_version,
-        user_id: owner.into(),
-        label: input.label.trim().into(),
-        allowed_origins: input.allowed_origins,
-        username_encrypted,
-        password_encrypted,
-        totp_secret_encrypted,
-        username_hint: "••••••".into(),
-        confirm_each_sign_in: input.confirm_each_sign_in,
-        created_at: existing.as_ref().map(|row| row.created_at).unwrap_or(now),
-        updated_at: now,
-        last_used_at: existing.as_ref().and_then(|row| row.last_used_at),
-    };
-    let intent = if id.is_some() {
-        required::intent_preserving_actor(
-            actor,
-            "saved_login_replaced",
-            Some(serde_json::json!({
-                "login_id": required::text(TextField::Identifier, &login.id),
-            })),
-        )?
-    } else {
-        required::intent_preserving_actor(
-            actor,
-            "saved_login_created",
-            Some(serde_json::json!({
-                "login_id": required::text(TextField::Identifier, &login.id),
-                "owner_id": required::text(TextField::Identifier, &login.user_id),
-            })),
-        )?
-    };
+    let login =
+        preparation::prepare_login(keys, record_id, owner, existing.as_ref(), input).await?;
+    let intent = preparation::write_intent(actor, &login, id.is_some())?;
     let mut session = db.client().start_session().await?;
+    let db = db.clone();
+    let actor_id = actor_id.to_owned();
+    let owner = owner.to_owned();
+    let is_replace = id.is_some();
+    let replace_filter = if is_replace {
+        Some(secret_predicate(
+            existing_source.as_ref().ok_or_else(invalid)?,
+        ))
+    } else {
+        None
+    };
+    let stored = login.clone();
     session
         .start_transaction()
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    let result: AppResult<()> = async {
-        super::erasure_admission::fence_in_session(db, actor_id, &mut session).await?;
-        if owner != actor_id {
-            super::erasure_admission::fence_in_session(db, owner, &mut session).await?;
-        }
-        if id.is_some() {
-            let result = db
-                .collection::<SavedLogin>(COLLECTION_NAME)
-                .replace_one(
-                    secret_predicate(existing_source.as_ref().ok_or_else(invalid)?),
-                    &login,
+        .and_run2(async move |session| {
+            let result: AppResult<()> = async {
+                super::erasure_admission::fence_in_session(&db, &actor_id, session).await?;
+                if owner != actor_id {
+                    super::erasure_admission::fence_in_session(&db, &owner, session).await?;
+                }
+                if !super::org_membership_authority::fence_owner_write_in_session(
+                    &db, session, &actor_id, &owner,
                 )
-                .session(&mut session)
+                .await?
+                {
+                    return Err(AppError::Forbidden(
+                        "Saved logins require owner or organization admin access".into(),
+                    ));
+                }
+                if let Some(filter) = replace_filter.as_ref() {
+                    let result = db
+                        .collection::<SavedLogin>(COLLECTION_NAME)
+                        .replace_one(filter.clone(), &stored)
+                        .session(&mut *session)
+                        .await?;
+                    if result.matched_count != 1 {
+                        return Err(AppError::NotFound("Saved login not found".into()));
+                    }
+                } else {
+                    db.collection::<SavedLogin>(COLLECTION_NAME)
+                        .insert_one(&stored)
+                        .session(&mut *session)
+                        .await?;
+                }
+                security_effect_service::enqueue_in_session(
+                    &db,
+                    session,
+                    std::slice::from_ref(&intent),
+                )
                 .await?;
-            if result.matched_count != 1 {
-                return Err(AppError::NotFound("Saved login not found".into()));
+                Ok(())
             }
-        } else {
-            db.collection::<SavedLogin>(COLLECTION_NAME)
-                .insert_one(&login)
-                .session(&mut session)
-                .await?;
-        }
-        security_effect_service::enqueue_in_session(db, &mut session, &[intent]).await?;
-        Ok(())
-    }
-    .await;
-    super::org_membership_authority::finish(session, result).await?;
+            .await;
+            super::api_key_mutation_service::transaction_result(result)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)?;
     Ok(login)
 }
 
@@ -331,10 +299,12 @@ pub async fn delete_for_actor(db: &Database, actor: &AuditActor, id: &str) -> Ap
         })),
     )?;
     let db = db.clone();
+    let actor_id = actor.user_id.clone();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = Box::pin(async {
@@ -345,6 +315,18 @@ pub async fn delete_for_actor(db: &Database, actor: &AuditActor, id: &str) -> Ap
                     .await?;
                 if deleted.deleted_count != 1 {
                     return Err(AppError::NotFound("Saved login not found".into()));
+                }
+                if !super::org_membership_authority::fence_owner_write_in_session(
+                    &db,
+                    session,
+                    &actor_id,
+                    &login.user_id,
+                )
+                .await?
+                {
+                    return Err(AppError::Forbidden(
+                        "Saved logins require owner or organization admin access".into(),
+                    ));
                 }
                 Box::pin(super::machine_access_service::quarantine_login_in_session(
                     &db, &id, session,

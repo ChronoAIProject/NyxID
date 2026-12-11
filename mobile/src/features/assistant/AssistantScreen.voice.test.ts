@@ -89,6 +89,7 @@ function setup(
   platform = "ios",
   reducedMotion = false,
   translations: Record<string, string> = {},
+  sharedDraftStore?: ReturnType<typeof createAssistantDraftStore>,
 ) {
   let onAdopt: ((id: string) => void) | undefined;
   let headerOptions: Record<string, any> = {};
@@ -101,6 +102,7 @@ function setup(
   const nativePerf = {
     frames: [] as { focused: boolean; streaming: boolean; scope: unknown }[],
     events: [] as string[],
+    launchInput: undefined as { target: string; eligible: boolean } | undefined,
   };
   const alerts: { text: string; style?: string; onPress?: () => void }[][] = [];
   const drafts: {
@@ -110,6 +112,8 @@ function setup(
   }[] = [];
   const featureQueries: { enabled: boolean }[] = [];
   let epoch = 7;
+  const authListeners = new Set<() => void>();
+  const draftStore = sharedDraftStore ?? createAssistantDraftStore(() => epoch);
   // Ordinary iPhone width: below the persistent-sidebar breakpoint.
   let windowWidth = 390;
   let bellEnabled = false;
@@ -241,6 +245,7 @@ function setup(
     },
     blocked: false,
     picking: false,
+    pickerVisible: false,
     pick: async () => {},
     choose: (extra?: any) => events.push(["choose-attachment", extra]),
     remove: (key: string) => {
@@ -272,7 +277,7 @@ function setup(
     },
     "./assistantDraftStore": {
       assistantDraftKey,
-      assistantDraftStore: createAssistantDraftStore(() => epoch),
+      assistantDraftStore: draftStore,
     },
     "./ChatIdentityHeader": headerModule,
     "react-native-safe-area-context": {
@@ -528,6 +533,11 @@ function setup(
         pause: () => {},
       }),
     },
+    "../../lib/performance/launchPerformance": {
+      useLaunchInput: (target: string, eligible: boolean) => () => {
+        nativePerf.launchInput = { target, eligible };
+      },
+    },
     "../../lib/performance/useNativePerformance": {
       useChatNativeFrames: (options: { focused: boolean; streaming: boolean; scope: unknown }) => {
         nativePerf.frames.push(options);
@@ -635,7 +645,15 @@ function setup(
         },
       },
     },
-    "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
+    "../../lib/auth/authEpoch": {
+      getAuthEpoch: () => epoch,
+      subscribeAuthEpoch(listener: () => void) {
+        authListeners.add(listener);
+        return () => {
+          authListeners.delete(listener);
+        };
+      },
+    },
     "../notifications/useNotifications": {
       useNotificationIndicator: () => ({
         enabled: bellEnabled,
@@ -735,6 +753,7 @@ function setup(
     alerts,
     drafts,
     featureQueries,
+    draftStore,
     draft,
     adopt: (id: string) => {
       assistant.conversationId = id;
@@ -802,6 +821,7 @@ function setup(
       all().find((element) => element.type === "AssistantMentionInput")!,
     setEpoch: (value: number) => {
       epoch = value;
+      authListeners.forEach((listener) => listener());
     },
     setFocused: (value: boolean) => {
       focused = value;
@@ -3238,6 +3258,132 @@ test("home composer sends to NyxBot and adoption leaves a normal chat with its o
   x.harness.unmount();
 });
 
+test("adopting a first send carries text entered after dispatch to the saved chat", async () => {
+  const x = setup(undefined, false);
+  const admission = deferred<boolean>();
+  const send = x.assistant.send;
+  x.assistant.send = async (...args) => {
+    await send(...args);
+    return admission.promise;
+  };
+  x.input().props.onChangeText("First message");
+  x.harness.flush();
+  x.button("Send message")!.props.onPress();
+  await x.harness.settle();
+  assert.deepEqual(
+    x.events.find(([name]) => name === "send"),
+    ["send", "First message", undefined],
+  );
+  assert.equal(x.input().props.value, "");
+
+  x.input().props.onChangeText("Follow-up typed during the first send");
+  x.harness.flush();
+  x.adopt(A);
+  admission.resolve(true);
+  await x.harness.settle();
+  assert.equal(x.props.route.params.conversationId, A);
+  assert.equal(x.input().props.value, "Follow-up typed during the first send");
+
+  x.props.route.params = { home: true };
+  x.assistant.openConversation();
+  x.harness.render();
+  assert.equal(x.input().props.value, "");
+  x.harness.unmount();
+});
+
+test("a refused send restores its text only if the composer has no newer edits", async () => {
+  for (const newerText of [undefined, "My next message"]) {
+    const x = setup(A, false);
+    const admission = deferred<boolean>();
+    x.assistant.send = () => admission.promise;
+    x.input().props.onChangeText("Keep me if sending fails");
+    x.harness.flush();
+    x.button("Send message")!.props.onPress();
+    await x.harness.settle();
+    assert.equal(x.input().props.value, "");
+
+    if (newerText !== undefined) x.input().props.onChangeText(newerText);
+    x.harness.flush();
+    admission.resolve(false);
+    await x.harness.settle();
+    assert.equal(
+      x.input().props.value,
+      newerText ?? "Keep me if sending fails",
+    );
+    x.harness.unmount();
+  }
+});
+
+test("a refused send from a previous route cannot replace the open chat's draft", async () => {
+  const x = setup(A, false);
+  const admission = deferred<boolean>();
+  x.assistant.send = () => admission.promise;
+  x.input().props.onChangeText("Message from chat A");
+  x.harness.flush();
+  x.button("Send message")!.props.onPress();
+  await x.harness.settle();
+  assert.equal(x.input().props.value, "");
+
+  x.props.route.params = { conversationId: B };
+  x.assistant.openConversation(B);
+  x.harness.render();
+  x.input().props.onChangeText("Draft in chat B");
+  x.harness.flush();
+  admission.resolve(false);
+  await x.harness.settle();
+  assert.equal(x.input().props.value, "Draft in chat B");
+  x.harness.unmount();
+});
+
+test("two mounted surfaces for the same chat observe each other's draft edits", () => {
+  const first = setup(A, false);
+  const second = setup(A, false, "ios", false, {}, first.draftStore);
+  first.input().props.onChangeText("Shared draft");
+  first.harness.flush();
+  second.harness.flush();
+  assert.equal(second.input().props.value, "Shared draft");
+
+  second.input().props.onChangeText("Edited on the second surface");
+  second.harness.flush();
+  first.harness.flush();
+  assert.equal(first.input().props.value, "Edited on the second surface");
+  second.harness.unmount();
+  first.harness.unmount();
+});
+
+test("a new account cannot see a draft or write through the previous composer callback", () => {
+  const x = setup(A, false);
+  const previousComposer = x.input().props.onChangeText;
+  previousComposer("Previous account's private draft");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Previous account's private draft");
+
+  x.setEpoch(8);
+  x.harness.flush();
+  assert.equal(x.input().props.value, "");
+  x.input().props.onChangeText("Current account's private draft");
+  previousComposer("Late native input");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Current account's private draft");
+  x.harness.unmount();
+});
+
+test("switching between accounts with empty drafts renews the native composer generation", () => {
+  const x = setup(A, false);
+  const previous = x.input().props;
+  assert.equal(previous.value, "");
+  x.setEpoch(8);
+  x.harness.flush();
+  const current = x.input().props;
+  assert.equal(current.value, "");
+  assert.notEqual(current.generation, previous.generation);
+  previous.onChangeText("Late text from the previous account");
+  current.onChangeText("Typing in the new account");
+  x.harness.flush();
+  assert.equal(x.input().props.value, "Typing in the new account");
+  x.harness.unmount();
+});
+
 test("explicit NyxBot draft mode overrides the navigator's initial home parameter", () => {
   const x = setup(undefined, false);
   x.props.route.params = { home: true, draft: true };
@@ -3660,6 +3806,77 @@ test("a batched reply commits through the matching saved bubble after the live r
   assert.equal(body(1).onTextCommit, undefined);
   x.harness.unmount();
 });
+
+test("chat input launch readiness follows editing offline, steering and screen visibility", () => {
+  const view = setup(A);
+  function check(editable: boolean, eligible = editable) {
+    const input = view.input();
+    assert.equal(input.props.editable, editable);
+    input.props.onInputLayout();
+    assert.deepEqual(view.nativePerf.launchInput, {
+      target: "chat_composer",
+      eligible,
+    });
+  }
+
+  view.assistant.online = false;
+  view.harness.render();
+  check(true);
+  view.input().props.onChangeText("Offline draft");
+  view.harness.flush();
+  assert.equal(view.input().props.value, "Offline draft");
+
+  view.assistant.online = true;
+  view.assistant.history!.conversation.active_turn = {
+    turn_id: "turn",
+    steering_allowed: true,
+  };
+  view.guidance.canSteer = true;
+  view.harness.render();
+  check(true);
+  view.guidance.canSteer = false;
+  view.harness.render();
+  check(false);
+
+  view.guidance.canSteer = true;
+  view.uploads.pickerVisible = true;
+  view.harness.render();
+  check(true, false);
+  view.uploads.pickerVisible = false;
+  view.harness.render();
+  check(true);
+  view.setFocused(false);
+  check(true, false);
+  view.setFocused(true);
+  view.setDictating(true);
+  check(true, false);
+  view.harness.unmount();
+});
+
+for (const platform of ["ios", "android"] as const) {
+  for (const modal of ["attachments", "connections"] as const) {
+    test(`${platform} Home and input launch eligibility wait for ${modal} to close`, (t) => {
+      const view = setup(undefined, false, platform);
+      t.after(() => view.harness.unmount());
+      Object.assign(view.props.route, { key: "home-route" });
+      const connection = Object.assign(view.connection, { open: false });
+      const check = (visible: boolean) => {
+        view.harness.render();
+        view.input().props.onInputLayout();
+        const home = view.all().find((node) => node.type === "NyxBotHome")!;
+        assert.equal(view.nativePerf.launchInput?.eligible, visible);
+        assert.equal(home.props.launchRouteKey, visible ? "home-route" : undefined);
+      };
+      check(true);
+      if (modal === "attachments") view.uploads.pickerVisible = true;
+      else connection.open = true;
+      check(false);
+      view.uploads.pickerVisible = false;
+      connection.open = false;
+      check(true);
+    });
+  }
+}
 
 test("transcript handlers forward frame boundaries while retaining scroll follow", () => {
   const view = setup("thread-a");

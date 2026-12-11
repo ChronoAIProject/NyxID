@@ -1655,6 +1655,9 @@ fn live_turn_expires_at_the_exact_ttl_boundary() {
 
 fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
     AssistantConversation {
+        policy_reason: None,
+        policy_notice_turn: None,
+        policy_notice_at: None,
         gallery_skill: None,
         gallery_skillset: None,
         meta_grant: None,
@@ -1662,6 +1665,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         automation_v2: false,
         artifact_head: None,
         collaboration: None,
+        model_choice: None,
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,

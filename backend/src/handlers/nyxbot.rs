@@ -4186,16 +4186,7 @@ async fn start_chat_turn(
         conversation_id: exists.then(|| conversation_id.clone()),
         new_id: (!exists).then(|| conversation_id.clone()),
         text: message,
-        model: Some(
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Channel,
-                &crate::services::assistant_team_service::agent(&state.db, &actor, &agent_id)
-                    .await?
-                    .model,
-            )
-            .await,
-        ),
+        model: None,
         origin: TurnOrigin::Channel,
         // The owner's own thread is not a channel thread: it only remembers
         // which chat to answer asynchronously.

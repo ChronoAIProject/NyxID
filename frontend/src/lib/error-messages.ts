@@ -89,3 +89,7 @@ export function translateErrorMessage(
     id: trace[1],
   })}`;
 }
+
+export function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}

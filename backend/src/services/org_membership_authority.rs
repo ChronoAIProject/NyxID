@@ -17,15 +17,28 @@ fn last_admin() -> AppError {
     AppError::Conflict("Cannot remove or demote the last active admin; promote another active person or delete the organization first".into())
 }
 
+fn org_fence_filter(org: &str) -> bson::Document {
+    // Inactive organizations retain membership management/cleanup. Their
+    // members must not become unable to leave merely because the org was
+    // disabled. Actual organization deletion still contends on this row.
+    doc! {"_id": org, "user_type": "org", "platform_personal_deleting": {"$ne": true}}
+}
+
+fn live_member_fence_filter(member: &str) -> bson::Document {
+    doc! {
+        "_id": member,
+        "user_type": {"$ne": "org"},
+        "is_active": true,
+        "platform_personal_deleting": {"$ne": true},
+    }
+}
+
 pub(crate) async fn fence_org(db: &Database, org: &str, tx: &mut ClientSession) -> AppResult<()> {
     let result = db
         .collection::<bson::Document>(USERS)
         .update_one(
-            // Inactive organizations retain membership management/cleanup. Their
-            // members must not become unable to leave merely because the org was
-            // disabled. Actual organization deletion still contends on this row.
-            doc! {"_id":org,"user_type":"org","platform_personal_deleting":{"$ne":true}},
-            doc! {"$inc":{"membership_authority_revision":1_i64}},
+            org_fence_filter(org),
+            doc! {"$inc": {"membership_authority_revision": 1_i64}},
         )
         .session(tx)
         .await?;
@@ -42,16 +55,74 @@ pub(crate) async fn fence_live_member(
     member: &str,
     tx: &mut ClientSession,
 ) -> AppResult<()> {
-    let result = db.collection::<bson::Document>(USERS).update_one(
-        doc! {"_id":member,"user_type":{"$ne":"org"},"is_active":true,"platform_personal_deleting":{"$ne":true}},
-        doc! {"$inc":{"membership_authority_revision":1_i64}},
-    ).session(tx).await?;
+    let result = db
+        .collection::<bson::Document>(USERS)
+        .update_one(
+            live_member_fence_filter(member),
+            doc! {"$inc": {"membership_authority_revision": 1_i64}},
+        )
+        .session(tx)
+        .await?;
     if result.matched_count != 1 {
         return Err(AppError::Conflict(
             "Membership requires an active personal account".into(),
         ));
     }
     Ok(())
+}
+
+/// Commit-time write fence matching `resolve_owner_access(..).can_write()`:
+/// direct ownership short-circuits with zero commands; org-owned writes fence
+/// the org, active acting person, and active Admin membership row in-session
+/// so concurrent demotion, removal, or departure causes a WriteConflict.
+pub(crate) async fn fence_owner_write_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    actor: &str,
+    owner: &str,
+) -> AppResult<bool> {
+    if actor == owner {
+        return Ok(true);
+    }
+    let users = db.collection::<bson::Document>(USERS);
+    if users
+        .update_one(
+            org_fence_filter(owner),
+            doc! {"$inc": {"membership_authority_revision": 1_i64}},
+        )
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Ok(false);
+    }
+    if users
+        .update_one(
+            live_member_fence_filter(actor),
+            doc! {"$inc": {"membership_authority_revision": 1_i64}},
+        )
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Ok(false);
+    }
+    let membership = db
+        .collection::<bson::Document>(MEMBERSHIPS)
+        .update_one(
+            doc! {
+                "org_user_id": owner,
+                "member_user_id": actor,
+                "role": OrgRole::Admin.as_str(),
+                "revoked_at": bson::Bson::Null,
+            },
+            doc! {"$inc": {"membership_authority_revision": 1_i64}},
+        )
+        .session(tx)
+        .await?;
+    Ok(membership.matched_count == 1)
 }
 
 /// The caller already holds the shared org write fence. Counting membership

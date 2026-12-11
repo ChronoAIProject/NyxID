@@ -43,7 +43,8 @@ test("human desktop streams through its own origin under enforcing CSP with sepa
   });
   await page.goto(`/assistant/machines/${id}/desktop`);
   const viewer = page.getByRole("region", { name: "Live machine desktop", exact: true });
-  await expect(viewer.getByRole("button", { name: "Take control" })).toBeEnabled();
+  await expect(viewer.getByText("Waiting for the desktop image…")).toBeVisible();
+  await expect(viewer.getByRole("button", { name: "Take control" })).toBeDisabled();
   expect(sockets).toEqual([
     `${new URL(page.url()).origin.replace(/^http/, "ws")}/api/v1/assistant/nyxagent/machines/${id}/desktop`,
   ]);
@@ -66,6 +67,7 @@ test("human desktop streams through its own origin under enforcing CSP with sepa
   const canvas = viewer.getByLabel(/Machine screen/);
   await expect(canvas).toHaveAttribute("width", "2");
   await expect(canvas).toHaveAttribute("height", "2");
+  await expect(viewer.getByRole("button", { name: "Take control" })).toBeEnabled();
   const red = await canvas.evaluate((node) =>
     (node as HTMLCanvasElement).getContext("2d")!.getImageData(0, 0, 1, 1).data[0]);
   expect(red).toBeGreaterThan(240);

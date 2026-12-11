@@ -1489,6 +1489,7 @@ impl super::platform_manager_contract::ManagerLifecycleProducer for LifecyclePro
         .await?
         .ok_or_else(unavailable)?;
         let mut revoked = false;
+        let mut audit_intents = Vec::new();
         if let Some(row) = latest_for_sender(
             db,
             session,
@@ -1510,6 +1511,27 @@ impl super::platform_manager_contract::ManagerLifecycleProducer for LifecyclePro
                 None,
             )
             .await?;
+            if revoked {
+                use super::audit_service::{
+                    AuditActor,
+                    required::{self, TextField},
+                };
+                audit_intents.push(required::intent_preserving_actor(
+                    &AuditActor {
+                        user_id: row.user_id.clone(),
+                        ip_address: None,
+                        user_agent: None,
+                        api_key_id: None,
+                        api_key_name: None,
+                    },
+                    "platform_personal_binding_revoked",
+                    Some(serde_json::json!({
+                        "binding_id": required::text(TextField::Identifier, &row.id),
+                        "generation": row.generation,
+                        "source": "manager_chat",
+                    })),
+                )?);
+            }
         }
         db.collection::<Document>(crate::models::platform_link_intent::COLLECTION_NAME).update_many(doc! {"platform_config_id":&update.profile_id,"manager_authority_epoch":controls.manager_authority_epoch,scope::actor_key(&update.sender,false):scope::actor_value(&update.sender),scope::destination_key(&update.sender,false):scope::destination_value(&update.sender),"state":"pending"},doc! {"$set":{"state":"cancelled"}}).session(&mut *session).await?;
         db.collection::<Document>(crate::models::platform_link_intent::CHALLENGES).update_many(doc! {"platform_config_id":&update.profile_id,"manager_authority_epoch":controls.manager_authority_epoch,scope::actor_key(&update.sender,false):scope::actor_value(&update.sender),scope::destination_key(&update.sender,false):scope::destination_value(&update.sender),"state":{"$in":["review","awaiting_chat_confirmation"]}},doc! {"$set":{"state":"cancelled"}}).session(&mut *session).await?;
@@ -1518,8 +1540,7 @@ impl super::platform_manager_contract::ManagerLifecycleProducer for LifecyclePro
             telegram_sender_id,
             telegram_chat_id,
         } = &update.sender
-        {
-            super::platform_binding_service::unlink_sender_in_session(
+            && let Some(intent) = super::platform_binding_service::unlink_sender_in_session(
                 db,
                 session,
                 &update.profile_id,
@@ -1527,8 +1548,11 @@ impl super::platform_manager_contract::ManagerLifecycleProducer for LifecyclePro
                 &telegram_sender_id.to_string(),
                 &telegram_chat_id.to_string(),
             )
-            .await?;
+            .await?
+        {
+            audit_intents.push(intent);
         }
+        super::security_effect_service::enqueue_in_session(db, session, &audit_intents).await?;
         self.public
             .revoke_public_sessions_in_session(
                 db,

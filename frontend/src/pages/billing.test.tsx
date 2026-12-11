@@ -1,5 +1,5 @@
 import type { BillingSection } from "@/lib/billing-sections";
-import "@/i18n";
+import { appI18n } from "@/i18n";
 import { consumeBillingCheckoutReturn } from "@/lib/billing-checkout-return";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { act, render, screen, within, waitFor } from "@testing-library/react";
@@ -12,7 +12,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { billingSearchSchema, type BillingWalletReadiness } from "@/schemas/billing";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApiError } from "@/lib/api-client";
@@ -191,6 +191,25 @@ function twoServiceRows() {
     }),
   ];
 }
+// A first visit has no data until the query resolves. Revisits read the cached report.
+function mockUsagePeriods(initialPeriod: string, rows: ReturnType<typeof row>[]) {
+  const pending = { ...query(undefined), isLoading: true, isFetching: true, isSuccess: false };
+  const reports = new Map([[initialPeriod, query(usage(rows))]]);
+  const listeners = new Set<() => void>();
+  mocks.usage.mockImplementation((period: string) =>
+    useSyncExternalStore(
+      (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      () => reports.get(period) ?? pending,
+    ),
+  );
+  return (period: string) => act(() => {
+    reports.set(period, query(usage(rows)));
+    listeners.forEach((listener) => listener());
+  });
+}
 beforeEach(() => {
   user = userEvent.setup({ delay: null });
   vi.resetAllMocks();
@@ -239,6 +258,46 @@ beforeEach(() => {
   mocks.catalog.mockReturnValue(query(billingCatalog));
   mocks.activity.mockReturnValue(query([]));
 });
+describe.each([
+  { language: "zh-CN", range: "时间范围", hours: "最近 24 小时", all: "全部时间", filter: "筛选服务", empty: "没有匹配的服务。", bill: "本期账单" },
+  { language: "zh-TW", range: "時間範圍", hours: "最近 24 小時", all: "所有時間", filter: "篩選服務", empty: "沒有符合的服務。", bill: "本期帳單" },
+])("personal billing in $language", ({ language, range, hours, all, filter, empty, bill }) => {
+  beforeEach(() => { pageRoute = "/billing"; });
+  afterEach(async () => { await appI18n.changeLanguage("en"); });
+
+  it("shows all five localized usage ranges and retains the selected range across views", async () => {
+    await renderPage("/billing?tab=usage", false);
+    await act(() => appI18n.changeLanguage(language));
+    const trigger = () => screen.getByRole("combobox", { name: range });
+    expect(trigger()).toHaveTextContent("最近 30 天");
+    await user.click(trigger());
+    expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual([
+      hours, "最近 7 天", "最近 30 天", "最近 90 天", all,
+    ]);
+    await user.click(screen.getByRole("option", { name: "最近 7 天" }));
+    await visitBilling("usage/explorer");
+    expect(trigger()).toHaveTextContent("最近 7 天");
+  });
+
+  it("renders a complete localized sentence for an unmatched service search", async () => {
+    await renderPage();
+    await act(() => appI18n.changeLanguage(language));
+    await user.click(screen.getByRole("button", { name: filter }));
+    const search = picker().getByRole("textbox");
+    await user.type(search, "no-such-service");
+    expect(picker().getByText(empty)).toBeVisible();
+    await user.clear(search);
+    expect(picker().getAllByRole("checkbox").length).toBeGreaterThan(0);
+  });
+
+  it("opens the statement from its localized billing entry", async () => {
+    await renderPage("/billing", false);
+    await act(() => appI18n.changeLanguage(language));
+    await user.click(screen.getByRole("button", { name: bill }));
+    expect(screen.getByRole("heading", { name: bill })).toBeVisible();
+  });
+});
+
 describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
   beforeEach(() => {
     pageRoute = route;
@@ -485,6 +544,45 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(document.querySelector(".expandable-service > summary")).toBeVisible();
     expect(history.length).toBe(1);
   });
+  it("keeps Output tokens and Agent on the first and repeat visits to another period", async () => {
+    const resolve = mockUsagePeriods("30d", [
+      row({ metric: "input_tokens" }),
+      row({ metric: "output_tokens" }),
+    ]);
+    await renderPage("/billing?tab=usage&section=usage/charts", false);
+    await user.click(screen.getByRole("button", { name: "Filter metrics" }));
+    await user.click(option("input tokens"));
+    await user.click(option("output tokens"));
+    await user.click(picker().getByRole("button", { name: "Done" }));
+    await select("Compare quantities by", "Agent");
+    await select("Time range", "Last 90 days");
+    expect(screen.queryByRole("combobox", { name: "Compare quantities by" })).toBeNull();
+    resolve("90d");
+    for (const next of ["Last 30 days", "Last 90 days"]) {
+      expect(screen.getByRole("combobox", { name: "Compare quantities by" })).toHaveTextContent("Agent");
+      expect(screen.getByRole("img", { name: /by agent.*output tokens/i })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Remove metric: input tokens" })).toBeNull();
+      await select("Time range", next);
+    }
+    expect(screen.getByRole("img", { name: /by agent.*output tokens/i })).toBeVisible();
+  });
+  it("keeps Model grouping and the service filter on first visits from seven days", async () => {
+    const resolve = mockUsagePeriods("7d", [row({ model: "Model A" }), row({ service_slug: "free-service" })]);
+    await renderPage("/billing?tab=usage&period=7d");
+    await user.click(serviceFilter());
+    await selectServices(["Example LLM"]);
+    await select("Group by", "Model");
+    for (const [label, period] of [["Last 30 days", "30d"], ["Last 90 days", "90d"]] as const) {
+      await select("Time range", label);
+      expect(screen.queryByRole("combobox", { name: "Group by" })).toBeNull();
+      resolve(period);
+      expect(screen.getByRole("combobox", { name: "Group by" })).toHaveTextContent("Model");
+      expect(screen.getByText("Model A", { selector: ".expandable-name > strong" })).toBeVisible();
+      expect(servicesChip("Example LLM")).toBeVisible();
+      await select("Time range", "Last 7 days");
+      expect(screen.getByRole("combobox", { name: "Group by" })).toHaveTextContent("Model");
+    }
+  });
   it("defaults to Billing and preserves the wallet and top-up history actions", async () => {
     await renderPage("/billing");
     expect(screen.getByRole("tab", { name: "Billing" })).toHaveAttribute(
@@ -683,7 +781,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     );
     expect(servicesParam(history)).toEqual(expected);
   });
-  it("prunes unknown services only after the usage query settles", async () => {
+  it("retains explicit service keys while loading and after a partial match", async () => {
     let state: ReturnType<typeof query> = {
       ...query(undefined),
       isLoading: true,
@@ -703,19 +801,34 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     state = query(usage([row()]));
     await rerender();
     await waitFor(() =>
-      expect(servicesParam(history)).toEqual(["example-llm"]),
+      expect(servicesParam(history)).toEqual(["example-llm", "gone"]),
     );
   });
-  it("resets an unavailable service after a time change while keeping history independent", async () => {
+  it("keeps a service and Requests through an empty period while keeping history independent", async () => {
     mocks.usage.mockImplementation((period) =>
-      query(usage(period === "24h" ? [] : [row()])),
+      query(usage(period === "24h" ? [] : period === "7d" ? [row()] : twoServiceRows())),
     );
-    const { history } = await renderPage(
-      `/billing?tab=usage&services=${encodeURIComponent('["example-llm"]')}&period=7d`,
-    );
+    const { history } = await renderPage("/billing?tab=usage&period=90d&section=usage/charts", false);
+    await user.click(serviceFilter());
+    await selectServices(["Free service"]);
+    await user.click(screen.getByRole("button", { name: "Filter metrics" }));
+    await user.click(picker().getByRole("button", { name: "Clear" }));
+    await user.click(option("requests"));
+    await user.click(picker().getByRole("button", { name: "Done" }));
     await select("Time range", "Last 24 hours");
-    await waitFor(() => expect(servicesParam(history)).toBeUndefined());
     expect(screen.getByText("No usage in this period.")).toBeVisible();
+    await select("Time range", "Last 90 days");
+    expect(servicesParam(history)).toEqual(["free-service"]);
+    expect(servicesChip("Free service")).toBeVisible();
+    await user.click(serviceFilter());
+    expect(option("Free service")).toBeChecked();
+    expect(option("Example LLM")).not.toBeChecked();
+    await user.click(picker().getByRole("button", { name: "Done" }));
+    expect(screen.getByRole("img", { name: /by service.*Free service: requests 10/i })).toBeVisible();
+    await select("Time range", "Last 7 days");
+    expect(screen.getByText("No usage in this period.")).toBeVisible();
+    await select("Time range", "Last 90 days");
+    expect(servicesParam(history)).toEqual(["free-service"]);
     await user.click(screen.getByRole("tab", { name: "Billing" }));
     await visitBilling("billing/topup");
     expect(
@@ -754,7 +867,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
   });
   it.each([
     "/billing?tab=billing&service=all&action=topup",
-    `/billing?tab=billing&services=${encodeURIComponent('["gone"]')}&action=topup`,
+    "/billing?tab=billing&service=free-service&action=topup",
   ])(
     "keeps the top-up deep link through filter cleanup when usage settles before the wallet (%s)",
     async (url) => {
@@ -773,10 +886,10 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
         ),
       );
       const { history } = await renderPage(url);
-      // Usage has settled, so legacy/stale filters are cleaned up first...
+      // Legacy service syntax is migrated before the wallet is ready.
       await waitFor(() =>
         expect(history.location.search).not.toMatch(
-          /(?:service|services|panelService|panelServices)=/,
+          /(?:service|panelService)=/,
         ),
       );
       expect(history.location.search).toContain(
@@ -1027,6 +1140,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     );
     await renderPage();
     await visitBilling("billing/activity");
+    expect(screen.getByText("Daily personal agent requests across all services. Open Usage to filter by service.")).toBeVisible();
     expect(
       screen.getByRole("img", {
         name: "Daily activity: 58 requests and 4 errors across 7 UTC days",

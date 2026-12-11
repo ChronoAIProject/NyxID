@@ -8,6 +8,7 @@ This guide covers common development tasks, codebase conventions, and how to ext
 
 - [Local Development Setup](#local-development-setup)
 - [Codebase Conventions](#codebase-conventions)
+- [Frontend conventions](#frontend-conventions)
 - [Adding a New Endpoint](#adding-a-new-endpoint)
 - [Adding an OAuth Provider](#adding-an-oauth-provider)
 - [Configuring Identity Propagation](#configuring-identity-propagation)
@@ -97,6 +98,15 @@ handlers/ --> services/ --> models/
 - Use `futures::TryStreamExt` for `.try_collect()` on MongoDB cursors
 - Batch fetch related documents to avoid N+1 queries (see `delegation_service.rs` for pattern)
 
+Production collection additions and removal of a collection's last production
+use require an update to the
+[personal data registry](../backend/src/services/personal_data_registry.rs).
+Its source-scan test checks the registry, including ownership selectors and
+erasure/export disposition. Personal collections also need owner indexes and
+coverage in the [personal erasure inventory](security/PERSONAL_ERASURE_INVENTORY.md).
+See subsystem specs for deterministic IDs explicitly used for deduplication or
+compatibility.
+
 ### Response Patterns
 
 - Handlers use dedicated response structs -- never serialize model structs to API responses
@@ -160,7 +170,21 @@ audit_service::log_async(
 
 This is fire-and-forget (spawned via `tokio::spawn`). It does not block the request.
 
----
+### Frontend conventions
+
+- Define domain schemas in `frontend/src/schemas/` with Zod and use React Hook Form
+  with `@hookform/resolvers`. Use the lint-enforced
+  [useAppForm wrapper](../frontend/src/components/ui/form.tsx) for forms.
+  Its `setValue` marks fields dirty and touched and validates by default,
+  including Select, Switch, Checkbox, and custom editor values. Prefills and
+  normalization should opt out with `{ shouldDirty: false, shouldTouch: false }`.
+- Keep domain TanStack Query hooks in `frontend/src/hooks/` and use the
+  existing Zustand auth store. Reuse Radix and shadcn-style UI primitives
+  under `frontend/src/components/ui/`. Keep `console.log` out of production code.
+- Add copy in sorted order to all supported locale files and sync the catalogs.
+  The [localization contract](MULTILINGUAL.md) gives commands for current and
+  pre-split web and mobile branches. Use the [design system](../DESIGN.md)
+  for visual decisions.
 
 ## Adding a New Endpoint
 
