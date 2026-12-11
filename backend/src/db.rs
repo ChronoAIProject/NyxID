@@ -1620,6 +1620,19 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     trigger_deliveries
         .create_index(
             IndexModel::builder()
+                .keys(doc! {"source": 1, "updated_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("trigger_delivery_pending_recovery".to_owned())
+                        .partial_filter_expression(doc! {"status":"pending"})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    trigger_deliveries
+        .create_index(
+            IndexModel::builder()
                 .keys(doc! { "trigger_id": 1, "event_id": 1 })
                 .options(
                     IndexOptions::builder()

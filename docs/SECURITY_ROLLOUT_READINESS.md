@@ -218,6 +218,8 @@ revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+`triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation
