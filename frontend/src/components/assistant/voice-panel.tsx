@@ -279,6 +279,7 @@ export function VoicePanel({
           choices.find((o) => o.available && o.default_model) ??
           choices.find((o) => o.available));
   const isGrok = option?.voice.protocol === "xai_realtime";
+  const startNewCall = !isGrok && voice.hasConnected;
   const inputMode =
     active && callPreferences
       ? callPreferences.input_mode
@@ -314,13 +315,14 @@ export function VoicePanel({
       : voice.connectionStatus === "audio"
         ? "Preparing audio"
         : voice.connectionStatus === "reconnecting"
-          ? "Reconnecting"
+          ? translateUi("Reconnecting")
           : "Connecting"
     : voice.snapshot?.session.state === "active"
       ? "Connected"
       : voice.snapshot?.session.state === "closing"
         ? "Ending"
         : "Ready";
+  const initialConnection = voice.starting && voice.connectionStatus !== "reconnecting";
   const microphoneMuted = voice.snapshot?.session.muted ?? false;
   const canTalk =
     voice.connected &&
@@ -574,7 +576,7 @@ export function VoicePanel({
         <div className="flex min-h-9 flex-wrap items-center gap-1 border-b border-hairline pb-1.5">
           <span role="status" className="min-w-0 flex-1 text-primary">
             {active
-              ? voice.starting
+              ? initialConnection
                 ? translateUi("Connecting…")
                 : status
               : options.isPending
@@ -723,7 +725,7 @@ export function VoicePanel({
             className="text-destructive"
             aria-label={
               active
-                ? voice.starting
+                ? initialConnection
                   ? translateUi("Cancel voice connection")
                   : translateUi("End call")
                 : translateUi("Close voice")
@@ -792,7 +794,9 @@ export function VoicePanel({
           !loadingError &&
           !preparingCapture &&
           !voice.conflictSession && (
-            <Button size="sm" variant="outline" onClick={() => void start()}>{translateUi("Retry voice")}</Button>
+            <Button size="sm" variant="outline" onClick={() => void start()}>
+              {startNewCall ? translateUi("Start a new call") : translateUi("Retry voice")}
+            </Button>
           )}
         {voice.snapshot?.session.idle_warning && (
           <p role="status" className="mt-1 text-warning">{translateUi("Speak to keep this call open. It will end shortly.")}</p>
@@ -1032,7 +1036,11 @@ export function VoicePanel({
               void start();
             }}
           >
-            <Mic className="h-4 w-4" />{translateUi("Start voice")}</Button>
+            <Mic className="h-4 w-4" />
+            {startNewCall
+              ? translateUi("Start a new call")
+              : translateUi("Start voice")}
+          </Button>
         ) : (
           <>
             {inputMode === "push_to_talk" && (

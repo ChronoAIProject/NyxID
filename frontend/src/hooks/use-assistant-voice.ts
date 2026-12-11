@@ -24,6 +24,7 @@ export function useAssistantVoice(thread: string) {
   const [holding, setHolding] = useState(false);
   const [inputAccepting, setInputAccepting] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [hasConnected, setHasConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<VoiceSnapshot | null>(null);
   const [speakerMuted, setSpeakerMuted] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -74,6 +75,7 @@ export function useAssistantVoice(thread: string) {
     setHolding(false);
     setStarting(false);
     setConnected(false);
+    setHasConnected(false);
     setConnectionStatus(null);
     transport.current = { sequence: 0 };
     setRestoredEvent(null);
@@ -99,6 +101,7 @@ export function useAssistantVoice(thread: string) {
       transport.current = { sequence: 0 };
       setRestoredEvent(null);
       setStarting(true);
+      setHasConnected(false);
       setError(null);
       setSnapshot(null);
       setConflictSession(null);
@@ -141,6 +144,7 @@ export function useAssistantVoice(thread: string) {
             setConnectionStatus(status);
             setStarting(status !== "ready");
             setConnected(status === "ready");
+            if (status === "ready") setHasConnected(true);
             if (status !== "ready") {
               setHolding(false);
               setInputAccepting(false);
@@ -174,6 +178,7 @@ export function useAssistantVoice(thread: string) {
     setHolding(false);
     setStarting(false);
     setConnected(false);
+    setHasConnected(false);
     setInputAccepting(false);
     setConnectionStatus(null);
     setSnapshot(null);
@@ -239,6 +244,7 @@ export function useAssistantVoice(thread: string) {
           setConnectionStatus(status);
           setStarting(status !== "ready");
           setConnected(status === "ready");
+          if (status === "ready") setHasConnected(true);
           if (status !== "ready") {
             setHolding(false);
             setInputAccepting(false);
@@ -250,6 +256,7 @@ export function useAssistantVoice(thread: string) {
       },
     );
     client.current = next;
+    setHasConnected(false);
     setError(null);
     setSnapshot(null);
     next.rejoin(conflictSession);
@@ -260,6 +267,7 @@ export function useAssistantVoice(thread: string) {
     restoredEvent,
     holding,
     connected,
+    hasConnected,
     snapshot,
     starting,
     connectionStatus,
