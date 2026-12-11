@@ -3478,6 +3478,72 @@ describe("reply persistence and turn settlement", () => {
     await sending;
   });
 
+  it.each([true, false])("settles a stalled gap reader from the exact second reply in idle history (first refresh: %s)", async (firstRefresh) => {
+    const page = history();
+    const user = page.messages[0]!;
+    const first = { ...page.messages[1]!, id: "a1", text: "First answer" };
+    const second = { ...first, id: "a2", seq: 3, text: "Second answer" };
+    page.messages = [user, first];
+    let reader!: ReadableStreamDefaultController<Uint8Array>;
+    const cancelled = vi.fn();
+    const reads = vi.fn(() => json(page));
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+      ? new Response(new ReadableStream({ start(controller) { reader = controller; }, cancel: cancelled }))
+      : reads();
+    const transport = new NyxAgentTransport();
+    const sending = transport.send(id, "Question", vi.fn());
+    void sending.catch(() => undefined);
+    await vi.waitFor(() => expect(reader).toBeDefined());
+    reader.enqueue(sseBytes(runningStatus,
+      { event: "message.started", message_id: first.id, role: "assistant" },
+      block(first.id, "b1", first.text, 3), { event: "message.completed", message_id: first.id }));
+    const firstReply = () => transport.session(id).messages.find((row) => row.id === first.id);
+    await vi.waitFor(() => expect(firstReply()?.content).toBe(first.text));
+    const firstKey = firstReply()?.renderKey;
+    expect(firstKey).toBeDefined();
+
+    if (firstRefresh) page.messages = [user, first, second];
+    reader.enqueue(sseBytes(block(second.id, "b2", "Partial", 6)));
+    await vi.waitFor(() => expect(transport.getHistory(id)).toBeDefined());
+    expect(reads).toHaveBeenCalled();
+    if (!firstRefresh) {
+      expect(cancelled).not.toHaveBeenCalled();
+      for (const mismatched of [
+        { ...second, id: "other-reply" },
+        { ...second, turn_id: "other-turn" },
+        { ...second, via: "voice" as const },
+      ]) {
+        page.messages = [user, first, mismatched];
+        await transport.history(id);
+        expect(cancelled).not.toHaveBeenCalled();
+      }
+
+      page.messages = [user, first, second];
+      page.conversation.active_turn = activeTurn();
+      await transport.history(id);
+      expect(cancelled).not.toHaveBeenCalled();
+      page.conversation.active_turn = null;
+      await transport.history(id, 2);
+      expect(cancelled).not.toHaveBeenCalled();
+      await transport.history(id);
+    }
+    expect(cancelled).toHaveBeenCalledOnce();
+    await sending;
+
+    const replies = () => transport.session(id).messages.filter((row) => row.role === "assistant");
+    const settled = replies();
+    expect(settled.map(({ id, content, status }) => [id, content, status])).toEqual([
+      [first.id, first.text, "complete"], [second.id, second.text, "complete"],
+    ]);
+    expect(settled[0]?.renderKey).toBe(firstKey);
+    expect(settled[1]?.renderKey).toBe(`${firstKey}:${second.id}`);
+    page.conversation.active_turn = checkpoint(second.id, "b2", 6, "Partial");
+    page.messages = [user, first];
+    await transport.history(id);
+    expect(transport.isRunning(id)).toBe(false);
+    expect(replies()).toEqual(settled);
+  });
+
   it.each([
     ["completed", "completed_text", false], ["failed", "error", false], ["cancelled", "stopped", false],
     ["completed", "completed_text", true], ["failed", "error", true], ["cancelled", "stopped", true],

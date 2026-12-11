@@ -1860,7 +1860,9 @@ History checkpoints also provide partial replies after reload or connection
 loss, including across replicas.
 Web keeps an explicitly active turn running, including after reload and between
 durable replies. Once current history shows the turn idle, its durable replies
-can replace a stalled live view and close its reader. A terminal stream event
+can replace a stalled live view and close its reader. If a gap obscured the
+new reply's start, settlement requires its exact ordinary reply ID in the
+idle history for that turn. A terminal stream event
 settles its turn immediately, and later history or index snapshots for that
 turn cannot restore activity. Recovery never resends the initiating request.
 Web and mobile show an ordinary assistant reply as one transcript row from

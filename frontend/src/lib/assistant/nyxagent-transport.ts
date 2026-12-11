@@ -366,15 +366,15 @@ export class NyxAgentTransport {
       ? { ...conversation, active_turn: null } : conversation;
   }
 
-  private rememberReplyKeys(id: string, turnId: string, live?: LiveTurn, polledReplyId?: string) {
+  private rememberReplyKeys(id: string, turnId: string, live?: LiveTurn, additionalReplyId?: string) {
     const turns = this.replyKeys.get(id) ?? new Map<string, TurnReplyKeys>();
     const keys = turns.get(turnId) ?? { pending: live?.replyKey ?? turnReplyKey(id, turnId), replies: new Map<string, string>() };
     for (const reply of live ? liveReplies(live) : []) {
       if (keys.replies.has(reply.id)) continue;
       keys.replies.set(reply.id, keys.replies.size ? `${keys.pending}:${reply.id}` : keys.pending);
     }
-    if (!live && polledReplyId && !keys.replies.has(polledReplyId)) {
-      keys.replies.set(polledReplyId, keys.replies.size ? `${keys.pending}:${polledReplyId}` : keys.pending);
+    if (additionalReplyId && !keys.replies.has(additionalReplyId)) {
+      keys.replies.set(additionalReplyId, keys.replies.size ? `${keys.pending}:${additionalReplyId}` : keys.pending);
     }
     turns.set(turnId, keys);
     this.replyKeys.set(id, turns);
@@ -656,6 +656,12 @@ export class NyxAgentTransport {
       const keys = turnId ? this.rememberReplyKeys(id, turnId, live) : undefined;
       const stored = page.messages.filter((message) =>
         message.role === "assistant" && message.turn_id === turnId && !live.baseMessageIds.has(message.id));
+      const missingReplyId = live.missingReply?.messageId;
+      // Only a current idle page with the exact ordinary reply can settle a gap
+      // before a checkpoint has restored the missing start event.
+      const savedMissingReply = missingReplyId && !beforeSeq && !received.active_turn
+        ? stored.find((message) => message.id === missingReplyId && !message.voice && message.via !== "voice")
+        : undefined;
       const matches = keys ? replyKeysForRows(keys, stored, !matchingTurn) : new Map<string, string>();
       const activeKey = live.replyId && keys?.replies.get(live.replyId);
       const active = stored.find((message) => matches.get(message.id) === activeKey && !!activeKey);
@@ -663,14 +669,16 @@ export class NyxAgentTransport {
       const allRepliesSaved = !!keys && [...keys.replies.values()].every((key) => matchedKeys.has(key));
       const interrupted = settledInterruptedTurn(page, turnId);
       // A saved earlier reply cannot end the reader for a later reply in the turn.
-      const candidate = streamStillActive || live.missingReply ? undefined
+      const candidate = missingReplyId ? savedMissingReply
+        : streamStillActive ? undefined
         : allRepliesSaved && active ? active
         : keys && keys.replies.size > 1 ? undefined
         : findTurnReply(stored, turnId, live.replyId) ?? interrupted;
       const settled = candidate && !live.baseMessageIds.has(candidate.id) ? candidate : undefined;
       if (settled) {
         if (keys && settled.turn_id === turnId) {
-          keys.replies.set(settled.id, activeKey || keys.pending);
+          if (savedMissingReply) this.rememberReplyKeys(id, turnId, live, savedMissingReply.id);
+          else keys.replies.set(settled.id, activeKey || keys.pending);
         }
         live.settled = settled;
         if (turnId && settled.turn_id === turnId) this.rememberEndedTurn(id, turnId);
@@ -948,7 +956,7 @@ export class NyxAgentTransport {
         })
       : null;
     const activeReplyId = live ? live.replyId : conversation?.active_turn?.reply?.message_id;
-    const currentKeys = liveTurnId ? this.rememberReplyKeys(id ?? "draft", liveTurnId, live, activeReplyId) : undefined;
+    const currentKeys = liveTurnId ? this.rememberReplyKeys(id ?? "draft", liveTurnId, live, live ? undefined : activeReplyId) : undefined;
     const keys = this.replyKeys.get(id ?? "draft");
     const activeRenderKey = (activeReplyId ? currentKeys?.replies.get(activeReplyId) : undefined)
       ?? currentKeys?.pending ?? live?.replyKey;
