@@ -109,7 +109,9 @@ let track: { enabled: boolean; stop: ReturnType<typeof vi.fn> };
 let microphone: ReturnType<typeof vi.fn>;
 let audio: HTMLAudioElement;
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   mocks.capture.mockReset();
   mocks.enqueue.mockReset();
   mocks.flush.mockReset();
@@ -373,6 +375,85 @@ describe("voice media boundaries", () => {
       await client.end();
     },
   );
+
+  it.each([false, true])("honors Mute during an unfinished Unmute after recovery (mute fails: %s)", async (muteFails) => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    Socket.current.snapshot({ muted: true, control_revision: 1 });
+
+    let finishUnmute!: (value: unknown) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishUnmute = resolve; }));
+    const unmuting = client.mute(false);
+    Socket.current.onclose?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    Socket.current.snapshot({ muted: false, control_revision: 2 });
+    expect(track.enabled).toBe(false);
+    const muting = client.mute(true);
+    expect(track.enabled).toBe(false);
+
+    let finishMute!: (value: unknown) => void;
+    let rejectMute!: (reason: Error) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finishMute = resolve;
+      rejectMute = reject;
+    }));
+    finishUnmute({ ...session, muted: false, control_revision: 2 });
+    await Promise.resolve();
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      expect.stringContaining(session.id),
+      expect.objectContaining({ action: "mute", expected_revision: 2 }),
+    );
+    Socket.current.snapshot({ muted: false, control_revision: 2 });
+    expect(track.enabled).toBe(false);
+    if (muteFails) rejectMute(new Error("mute was not confirmed"));
+    else finishMute({ ...session, muted: true, control_revision: 3 });
+    await Promise.all([unmuting, muting]);
+    expect(track.enabled).toBe(false);
+    expect(client.isClosed).toBe(muteFails);
+    await client.end();
+  });
+
+  it.each([-60_000, 60_000])("bounds recovery from the last heartbeat despite a %s ms wall-clock jump", async (offset) => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    const first = Socket.current;
+    first.snapshot();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(first.send).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + offset);
+    first.onclose?.();
+    expect(track.enabled).toBe(false);
+    expect(client.isClosed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Socket.current).not.toBe(first);
+    await vi.advanceTimersByTimeAsync(28_499);
+    expect(client.isClosed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.isClosed).toBe(true);
+    expect(track.stop).toHaveBeenCalledOnce();
+  });
+
+  it("drops a queued Mute if End closes the call before Unmute settles", async () => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    Socket.current.snapshot({ muted: true });
+    let finishUnmute!: (value: unknown) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishUnmute = resolve; }));
+    const unmuting = client.mute(false);
+    await client.mute(true);
+    await client.end();
+    finishUnmute({ ...session, control_revision: 1 });
+    await unmuting;
+    Socket.current.snapshot({ control_revision: 1 });
+    expect(track.enabled).toBe(false);
+    expect(mocks.post.mock.calls.map(([, request]) => request.action)).toEqual([
+      "unmute",
+      "end",
+    ]);
+  });
 
   it.each(["deadline", "retries", "media failure", "hang-up", "heartbeat send"])(
     "ends recovery on %s and fences all late events",

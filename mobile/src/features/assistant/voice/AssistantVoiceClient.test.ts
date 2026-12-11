@@ -1390,6 +1390,37 @@ function recoverySnapshot(socket: Socket, changes: Partial<VoiceSession> = {}) {
   socket.receive({ type: "snapshot", session: session(changes), captions: [], tasks: [] });
 }
 
+test("recovery keeps the latest Mute while an earlier Unmute response is outstanding", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  e.snapshot({ muted: true, control_revision: 1 });
+  const unmuteResponse = deferred<VoiceSession>();
+  const muteResponse = deferred<VoiceSession>();
+  e.responses.control = (input) =>
+    input.action === "unmute" ? unmuteResponse.promise : muteResponse.promise;
+  const unmuting = e.client.mute(false);
+  const replacement = new Socket();
+  e.responses.socket = async () => replacement;
+  e.socket.onclose!();
+  await e.clock.advance(1000);
+  const unmuted = { muted: false, control_revision: 2 };
+  recoverySnapshot(replacement, unmuted);
+  assert.equal(e.media.input, false);
+  await e.client.mute(true);
+  unmuteResponse.resolve(session(unmuted));
+  await setImmediate();
+  assert.deepEqual(e.controls.map(({ input }) => input.action), ["unmute", "mute"]);
+  assert.equal(e.controls.at(-1)?.input.expected_revision, 2);
+  recoverySnapshot(replacement, unmuted);
+  assert.equal(e.media.input, false);
+  muteResponse.resolve(session({ muted: true, control_revision: 3 }));
+  await unmuting;
+  assert.equal(e.media.input, false);
+  assert.equal(e.client.isClosed, false);
+  e.responses.control = async () => session({ state: "closed", control_revision: 4 });
+  await e.client.end();
+});
+
 test("OpenAI restores the same call only from the replacement socket's current active snapshot", async () => {
   const e = setup();
   await e.open("openai_live", "automatic");

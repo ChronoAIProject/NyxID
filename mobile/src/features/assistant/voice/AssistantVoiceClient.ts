@@ -186,6 +186,7 @@ export class AssistantVoiceClient {
   private readinessTimeout?: unknown;
   private pendingAudio?: { endMs: number; discard: boolean };
   private controlPending = false;
+  private pendingMute?: boolean;
   private readonly endingSessions = new Set<string>();
   private endPromise?: Promise<void>;
   private outstandingEnd?: VoiceSession;
@@ -988,40 +989,47 @@ export class AssistantVoiceClient {
   }
 
   async mute(muted: boolean) {
-    if (!this.session || this.closed || this.controlPending) return;
-    const session = this.session;
-    this.hold(false);
+    if (!this.session || this.closed) return;
+    if (this.controlPending && this.protocol !== "openai_live") return;
+    this.pendingMute = muted;
+    if (this.controlPending) return;
     this.controlPending = true;
+    this.hold(false);
     this.updateInput();
     try {
-      const next = voiceSessionSchema.parse(
-        await this.options.api.control(
-          this.options.conversationId,
-          session.id,
-          {
-            command_id: this.randomId(),
-            expected_revision: session.control_revision,
-            action: muted ? "mute" : "unmute",
-          },
-          this.abort.signal,
-        ),
-      );
-      if (this.closed) return;
-      if (next.id !== session.id) throw localizedError("Voice session changed");
-      if (
-        next.generation > this.session!.generation ||
-        (next.generation === this.session!.generation &&
-          next.control_revision >= this.session!.control_revision)
-      )
-        this.session = next;
-    } catch {
-      if (!this.closed)
-        this.fail(
-          () => (translateApp(
-            "Voice controls changed. End this call and start a new call.",
-          )),
-        );
+      while (this.pendingMute !== undefined && this.session && !this.closed) {
+        const desiredMute = this.pendingMute;
+        this.pendingMute = undefined;
+        try {
+          const next = voiceSessionSchema.parse(
+            await this.options.api.control(
+              this.options.conversationId,
+              this.session.id,
+              {
+                command_id: this.randomId(),
+                expected_revision: this.session.control_revision,
+                action: desiredMute ? "mute" : "unmute",
+              },
+              this.abort.signal,
+            ),
+          );
+          if (this.closed) return;
+          if (next.id !== this.session.id)
+            throw localizedError("Voice session changed");
+          if (isCurrentVoiceSession(next, this.session)) this.session = next;
+          if (this.protocol === "openai_live" && desiredMute && !this.session.muted)
+            throw localizedError("Voice state could not be verified. Start a new call.");
+        } catch {
+          if (this.closed) return;
+          if (!desiredMute && this.pendingMute !== undefined) continue;
+          this.fail(() =>
+            translateApp("Voice controls changed. End this call and start a new call."),
+          );
+          return;
+        }
+      }
     } finally {
+      this.pendingMute = undefined;
       this.controlPending = false;
       if (!this.closed) this.updateInput();
     }

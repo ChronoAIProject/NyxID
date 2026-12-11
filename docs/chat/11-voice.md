@@ -1770,12 +1770,16 @@ Web and native OpenAI clients keep the existing WebRTC peer during a control
 WebSocket outage and show **Reconnecting**. Up to six retries use 1, 2, 3, 4, 5
 and 6 second backoff. Connection setup and snapshot delivery share one deadline,
 estimated from the last heartbeat successfully sent plus the server's 30-second
-window. The server measures liveness from the last persisted heartbeat and owns
+window. Web measures elapsed time with a monotonic clock. The server measures
+liveness from the last persisted heartbeat and owns
 expiry. Opening the socket alone leaves the microphone paused. An active snapshot
 from the current socket must match the session ID and meet its current generation
 and control revision. The client sends a heartbeat on that socket before it
-restores input. Input then follows the existing mute state and pending mute
-control. Hold to talk requires a new press. Expiry, retry exhaustion, confirmed
+restores input. Input stays paused while a mute or unmute request is pending.
+If the user changes the OpenAI mute setting before the request completes, the client
+keeps the newest intent and submits it with the latest control revision. An
+unconfirmed OpenAI mute ends the local call with input disabled. Hold to talk
+requires a new press. Expiry, retry exhaustion, confirmed
 media failure and explicit End release local audio and cancel recovery. A new
 session requires another explicit Start. A closed snapshot with `server_update`
 is shown as “The call ended during a server update; start a new call”.

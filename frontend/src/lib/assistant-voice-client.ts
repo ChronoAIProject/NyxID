@@ -56,6 +56,7 @@ export class AssistantVoiceClient {
   private disposed = false;
   private held = false;
   private controlPending = false;
+  private pendingMute?: boolean;
   private connectedOnce = false;
   private speakerMuted = false;
   private connectionStatus?: VoiceConnectionStatus;
@@ -399,7 +400,7 @@ export class AssistantVoiceClient {
     if (!this.session || this.closed) return;
     if (this.recoveryExpired()) return;
     if (this.connectionStatus !== "reconnecting") this.setStatus("connecting");
-    const openedAt = Date.now();
+    const openedAt = performance.now();
     this.controlsReady = false;
     const url = new URL(
       apiUrl(`${this.path()}/${this.session.id}/stream`),
@@ -520,7 +521,7 @@ export class AssistantVoiceClient {
         this.reconnectDeadline = (this.lastHeartbeatAt ?? openedAt) + voiceHeartbeatWindowMs;
         if (this.recoveryExpired()) return;
         this.reconnectTimeout = setTimeout(
-          () => this.failControlRecovery(), this.reconnectDeadline - Date.now(),
+          () => this.failControlRecovery(), this.reconnectDeadline - performance.now(),
         );
       }
       const delays = this.peer ? openAIControlRetryDelaysMs : [1000, 2000, 4000, 8000, 15000, 30000];
@@ -564,11 +565,11 @@ export class AssistantVoiceClient {
     } catch {
       return false;
     }
-    this.lastHeartbeatAt = Date.now();
+    this.lastHeartbeatAt = performance.now();
     return true;
   }
   private recoveryExpired() {
-    if (this.reconnectDeadline === undefined || Date.now() < this.reconnectDeadline) return false;
+    if (this.reconnectDeadline === undefined || performance.now() < this.reconnectDeadline) return false;
     this.failControlRecovery();
     return true;
   }
@@ -676,28 +677,44 @@ export class AssistantVoiceClient {
     }
   }
   async mute(muted: boolean) {
-    if (!this.session || this.closed || this.controlPending) return;
-    if (muted) this.hold(false);
+    if (!this.session || this.closed) return;
+    if (this.controlPending && !this.peer) return;
+    // Keep the input gate closed across the in-flight command and any newer intent.
+    this.pendingMute = muted;
+    if (this.controlPending) return;
     this.controlPending = true;
+    if (muted || this.peer) this.hold(false);
     this.updateInput();
     try {
-      const next = voiceSessionSchema.parse(
-        await api.post(`${this.path()}/${this.session.id}/control`, {
-          command_id: crypto.randomUUID(),
-          expected_revision: this.session.control_revision,
-          action: muted ? "mute" : "unmute",
-        }),
-      );
-      if (this.closed || !this.session) return;
-      if (isCurrentVoiceSession(next, this.session)) this.session = next;
-    } catch {
-      if (this.closed) return;
-      this.onError("Voice controls changed. End this call and reconnect.");
-      if (this.peer && muted) {
-        void this.end();
-        this.dispose();
+      while (this.pendingMute !== undefined && this.session && !this.closed) {
+        const desiredMute = this.pendingMute;
+        this.pendingMute = undefined;
+        try {
+          const next = voiceSessionSchema.parse(
+            await api.post(`${this.path()}/${this.session.id}/control`, {
+              command_id: crypto.randomUUID(),
+              expected_revision: this.session.control_revision,
+              action: desiredMute ? "mute" : "unmute",
+            }),
+          );
+          if (this.closed || !this.session) return;
+          if (next.id !== this.session.id) throw new Error("Voice session changed");
+          if (isCurrentVoiceSession(next, this.session)) this.session = next;
+          if (this.peer && desiredMute && !this.session.muted)
+            throw new Error("Mute was not confirmed");
+        } catch {
+          if (this.closed) return;
+          if (!desiredMute && this.pendingMute !== undefined) continue;
+          this.onError("Voice controls changed. End this call and reconnect.");
+          if (this.peer && desiredMute) {
+            void this.end();
+            this.dispose();
+            return;
+          }
+        }
       }
     } finally {
+      this.pendingMute = undefined;
       this.controlPending = false;
       if (!this.closed) this.updateInput();
     }
