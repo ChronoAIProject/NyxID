@@ -68,6 +68,7 @@ pub(crate) fn render(jobs: &Jobs, draining: bool) -> String {
     writeln!(text, "# HELP nyxid_draining Whether this process is intentionally draining.\n# TYPE nyxid_draining gauge\nnyxid_draining {}", u8::from(draining))
         .expect("format metrics into String");
     jobs.capacity.render(&mut text);
+    jobs.requests.render(&mut text);
     text
 }
 

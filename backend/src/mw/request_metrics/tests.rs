@@ -1,0 +1,220 @@
+use super::*;
+use crate::handlers::body_limit::{read_body, read_request_body};
+use axum::{Router, http::StatusCode, routing::post};
+use futures::{FutureExt, stream};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+const ROUTE: &str = "/public/s/{slug}/{*path}";
+const LABELS: &str = r#"route="/public/s/{slug}/{*path}",service="demo""#;
+
+fn app(handler: axum::routing::MethodRouter, metrics: &Arc<Requests>) -> Router {
+    with_request_trace(Router::new().route(ROUTE, handler), Some(metrics.clone()))
+}
+
+fn request(body: Body) -> Request {
+    Request::post("/public/s/de%6Do/private/path?key=private")
+        .body(body)
+        .unwrap()
+}
+
+fn sample(metrics: &Requests, name: &str) -> u64 {
+    let mut text = String::new();
+    metrics.render(&mut text);
+    let prefix = format!("nyxid_http_{name}{{{LABELS}}} ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing {prefix}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn normal_response_releases_on_final_frame_and_counts_each_body_once() {
+    let metrics = Arc::new(Requests::default());
+    let app = app(
+        post(|request: Request| async {
+            read_request_body(request, 1 << 20, "test").await.unwrap();
+            "response"
+        }),
+        &metrics,
+    );
+    for (size, total, large) in [(3, 1, 0), (1 << 20, 2, 1)] {
+        let mut body = app
+            .clone()
+            .oneshot(request(Body::from(vec![0; size])))
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(body.size_hint().exact(), Some(8));
+        assert_eq!(sample(&metrics, "requests_in_flight"), 1);
+        assert_eq!(sample(&metrics, "requests_total"), total);
+        assert_eq!(
+            sample(&metrics, "request_body_bytes_in_flight"),
+            size as u64
+        );
+        assert_eq!(
+            sample(&metrics, "request_body_bytes_total"),
+            3 + large * (1 << 20)
+        );
+        assert_eq!(sample(&metrics, "large_request_bodies_total"), large);
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "response"
+        );
+        assert_eq!(sample(&metrics, "requests_in_flight"), 0);
+        assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
+    }
+}
+
+#[tokio::test]
+async fn open_response_streams_hold_their_bytes_until_eof_or_drop() {
+    let metrics = Arc::new(Requests::default());
+    let app = app(
+        post(|request: Request| async {
+            let (_, body) = request.into_parts();
+            read_body(body, 32, "split body").await.unwrap();
+            Body::from_stream(stream::iter([
+                Ok::<_, Infallible>(Bytes::from_static(b"first")),
+                Ok(Bytes::from_static(b"last")),
+            ]))
+        }),
+        &metrics,
+    );
+    let mut first = app
+        .clone()
+        .oneshot(request("one".into()))
+        .await
+        .unwrap()
+        .into_body();
+    let mut second = app
+        .oneshot(request("second".into()))
+        .await
+        .unwrap()
+        .into_body();
+    assert_eq!(sample(&metrics, "requests_in_flight"), 2);
+    assert!(first.frame().await.unwrap().is_ok());
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 9);
+    drop(first);
+    assert_eq!(sample(&metrics, "requests_in_flight"), 1);
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 6);
+    assert!(second.frame().await.unwrap().is_ok());
+    assert!(second.frame().await.unwrap().is_ok());
+    assert!(second.frame().await.is_none());
+    assert_eq!(sample(&metrics, "requests_in_flight"), 0);
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
+}
+
+#[tokio::test]
+async fn cancellation_during_upload_releases_visible_partial_bytes() {
+    let metrics = Arc::new(Requests::default());
+    let app = app(
+        post(|request: Request| async {
+            read_request_body(request, 2 << 20, "test").await.unwrap();
+        }),
+        &metrics,
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(2);
+    tx.try_send(Ok(vec![0; (1 << 20) - 1].into())).unwrap();
+    let mut call = Box::pin(app.oneshot(request(Body::from_stream(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    ))));
+    assert!(call.as_mut().now_or_never().is_none());
+    assert_eq!(
+        sample(&metrics, "request_body_bytes_in_flight"),
+        (1 << 20) - 1
+    );
+    assert_eq!(sample(&metrics, "large_request_bodies_total"), 0);
+    tx.try_send(Ok(Bytes::from_static(b"x"))).unwrap();
+    tx.try_send(Ok(Bytes::from_static(b"y"))).unwrap();
+    assert!(call.as_mut().now_or_never().is_none());
+    assert_eq!(
+        sample(&metrics, "request_body_bytes_in_flight"),
+        (1 << 20) + 1
+    );
+    assert_eq!(sample(&metrics, "large_request_bodies_total"), 1);
+    drop(call);
+    assert_eq!(sample(&metrics, "requests_in_flight"), 0);
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
+    assert_eq!(sample(&metrics, "request_body_bytes_total"), (1 << 20) + 1);
+}
+
+#[tokio::test]
+async fn handler_panic_and_body_limit_error_release_the_guard() {
+    let metrics = Arc::new(Requests::default());
+    async fn panics(request: Request) {
+        read_request_body(request, 8, "panic").await.unwrap();
+        panic!("handler panic")
+    }
+    let fail = app(post(panics), &metrics);
+    assert!(
+        tokio::spawn(fail.oneshot(request("read".into())))
+            .await
+            .unwrap_err()
+            .is_panic()
+    );
+    assert_eq!(sample(&metrics, "requests_in_flight"), 0);
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
+
+    let limited = app(
+        post(|request: Request| async { read_request_body(request, 4, "test").await }),
+        &metrics,
+    );
+    let response = limited.oneshot(request("oversized".into())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(sample(&metrics, "requests_in_flight"), 1);
+    assert_eq!(sample(&metrics, "request_body_bytes_total"), 13);
+    drop(response);
+    assert_eq!(sample(&metrics, "requests_in_flight"), 0);
+    assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
+}
+
+#[test]
+fn renders_escaped_labels_and_describes_all_five_families() {
+    let metrics = Requests::default();
+    drop(metrics.admit("route\\\"\n", "service\n\"\\"));
+    let mut text = String::new();
+    metrics.render(&mut text);
+    for (name, kind, value) in [
+        ("requests_in_flight", "gauge", 0),
+        ("request_body_bytes_in_flight", "gauge", 0),
+        ("request_body_bytes_total", "counter", 0),
+        ("large_request_bodies_total", "counter", 0),
+        ("requests_total", "counter", 1),
+    ] {
+        let name = format!("nyxid_http_{name}");
+        assert!(text.lines().any(|line| {
+            line.strip_prefix(&format!("# HELP {name} "))
+                .is_some_and(|s| !s.is_empty())
+        }));
+        assert!(
+            text.lines()
+                .any(|line| line == format!("# TYPE {name} {kind}"))
+        );
+        assert!(text.lines().any(|line| line
+            == format!(r#"{name}{{route="route\\\"\n",service="service\n\"\\"}} {value}"#)));
+    }
+}
+
+#[test]
+fn cap_preserves_known_pairs_and_bounds_both_levels_of_overflow() {
+    let metrics = Requests::default();
+    for i in 0..2_000 {
+        drop(metrics.admit("/proxy", &i.to_string()));
+    }
+    for i in 0..2_000 {
+        drop(metrics.admit(&format!("/route{i}"), "service"));
+    }
+    drop(metrics.admit("/proxy", "0"));
+    drop(metrics.admit("/proxy", "late"));
+    let mut text = String::new();
+    metrics.render(&mut text);
+    let totals: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("nyxid_http_requests_total{"))
+        .collect();
+    assert_eq!(totals.len(), 1_000);
+    assert!(totals.contains(&r#"nyxid_http_requests_total{route="/proxy",service="0"} 2"#));
+    assert!(totals.contains(&r#"nyxid_http_requests_total{route="/proxy",service="_other"} 1101"#));
+    assert!(totals.contains(&r#"nyxid_http_requests_total{route="_other",service="_other"} 1902"#));
+}

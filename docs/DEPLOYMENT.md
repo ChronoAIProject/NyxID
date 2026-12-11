@@ -1343,7 +1343,8 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves the five worker observations and NyxAgent capacity counters on a dedicated listener when
+The backend serves worker observations, NyxAgent capacity counters and per-route
+HTTP request and body-byte metrics on a dedicated listener when
 `METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
 explicit empty/malformed values and bind failures abort startup. Use
 `127.0.0.1:9091` for local inspection, with a distinct port for each backend on

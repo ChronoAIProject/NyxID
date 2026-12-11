@@ -7,7 +7,6 @@ use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw}
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod api_docs;
@@ -2157,11 +2156,15 @@ async fn server_run(cli: Cli) {
         .layer(Extension(per_ip_rate_limiter))
         .layer(Extension(global_rate_limiter))
         .layer(Extension(trusted_proxy_ranges))
-        .layer(Extension(rate_limit_exempt_ips))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(mw::request_trace::span::<axum::body::Body>),
-        )
-        .layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
+        .layer(Extension(rate_limit_exempt_ips));
+    let app = mw::request_metrics::with_request_trace(
+        app,
+        config
+            .metrics_bind_addr
+            .as_ref()
+            .map(|_| shutdown_state.jobs.requests.clone()),
+    );
+    let app = app.layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
     // Wrap last so early middleware errors (including rate limits) receive
     // the same deployment-controlled policy as handler responses.
     let app = mw::security_headers::with_response_headers_for_origin(app, &public_backend_url)
