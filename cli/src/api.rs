@@ -902,6 +902,18 @@ impl ApiClient {
             .context("MCP request failed; inspect execution state before retrying a call")
     }
 
+    pub(crate) async fn end_mcp_session(&self, session: &str, version: &str) {
+        let _ = self
+            .client
+            .delete(format!("{}/mcp", self.base_url_root()))
+            .bearer_auth(&self.access_token)
+            .header("MCP-Protocol-Version", version)
+            .header("Mcp-Session-Id", session)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await;
+    }
+
     pub async fn proxy_request(
         &mut self,
         method: &str,

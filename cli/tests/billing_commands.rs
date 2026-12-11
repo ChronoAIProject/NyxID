@@ -1263,6 +1263,12 @@ async fn mcp_json_and_sse_errors_have_binary_exit_one_or_two() {
             .expect(3)
             .mount(&server)
             .await;
+        Mock::given(method("DELETE"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("cleanup failed"))
+            .expect(1)
+            .mount(&server)
+            .await;
         let out = run(
             &server,
             &[
@@ -1283,6 +1289,7 @@ async fn mcp_json_and_sse_errors_have_binary_exit_one_or_two() {
             "{}",
             output_text(&out)
         );
+        assert!(out.stderr.is_empty(), "{}", output_text(&out));
         if pending {
             assert_eq!(json(&out)["execution_id"], ID);
         } else {
@@ -1678,7 +1685,7 @@ async fn non_idempotent_commands_refresh_before_work_and_never_replay_a_401_writ
             .await;
         Mock::given(|request: &Request| request.url.path() != "/api/v1/auth/refresh")
             .respond_with(|request: &Request| {
-                if request.url.path() == "/mcp" {
+                if request.url.path() == "/mcp" && request.method == "POST" {
                     let body: Value = serde_json::from_slice(&request.body).unwrap();
                     match body["method"].as_str().unwrap() {
                         "initialize" => {
@@ -1708,9 +1715,12 @@ async fn non_idempotent_commands_refresh_before_work_and_never_replay_a_401_writ
         );
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests[0].url.path(), "/api/v1/auth/refresh");
+        if args[0] == "mcp" {
+            assert_eq!(requests.last().unwrap().method, "DELETE");
+        }
         assert_eq!(
             requests.len(),
-            if args[0] == "mcp" { 4 } else { 2 },
+            if args[0] == "mcp" { 5 } else { 2 },
             "{args:?}"
         );
     }
@@ -1752,6 +1762,13 @@ async fn plain_execution_show_pending_is_success_but_wait_timeout_exits_two() {
 #[tokio::test]
 async fn mcp_timeout_returns_uncertain_bounds_and_exit_two_without_replay() {
     let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .and(wiremock::matchers::header("Mcp-Session-Id", "session"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/mcp"))
         .respond_with(|request: &Request| {
@@ -2059,6 +2076,12 @@ async fn catalog_apply_refreshes_saved_session_before_the_first_write() {
 async fn mcp_success_envelope_has_rfc3339_bounds_and_initialize_404_has_http_error() {
     for missing in [false, true] {
         let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(30)))
+            .expect(if missing { 0 } else { 1 })
+            .mount(&server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/mcp"))
             .respond_with(move |request: &Request| {
@@ -2083,7 +2106,7 @@ async fn mcp_success_envelope_has_rfc3339_bounds_and_initialize_404_has_http_err
             .expect(if missing { 1 } else { 3 })
             .mount(&server)
             .await;
-        let out = run(
+        let call = run(
             &server,
             &[
                 "mcp",
@@ -2095,8 +2118,10 @@ async fn mcp_success_envelope_has_rfc3339_bounds_and_initialize_404_has_http_err
                 "--output",
                 "json",
             ],
-        )
-        .await;
+        );
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+            .await
+            .expect("slow DELETE held the command open");
         if missing {
             assert_eq!(out.status.code(), Some(1));
             let value: Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -2106,7 +2131,12 @@ async fn mcp_success_envelope_has_rfc3339_bounds_and_initialize_404_has_http_err
             assert_eq!(value["body"], "No MCP route");
         } else {
             assert!(out.status.success(), "{}", output_text(&out));
+            assert!(out.stderr.is_empty(), "{}", output_text(&out));
             let value = json(&out);
+            assert_eq!(
+                value["result"],
+                json!({"content":[{"type":"text","text":"OK"}],"isError":false})
+            );
             let start = chrono::DateTime::parse_from_rfc3339(value["started_at"].as_str().unwrap())
                 .unwrap();
             let end = chrono::DateTime::parse_from_rfc3339(value["finished_at"].as_str().unwrap())
