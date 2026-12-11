@@ -147,6 +147,7 @@ pub struct Input {
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
     last_button_press: Option<super::drag::LastButtonPress>,
     last_hotkey_at: Option<std::time::Instant>,
+    recent_typing: super::clipboard::RecentTyping,
 }
 impl Input {
     pub fn for_display(
@@ -165,6 +166,7 @@ impl Input {
             stopped: None,
             last_button_press: None,
             last_hotkey_at: None,
+            recent_typing: Default::default(),
         })
     }
     pub fn stop_when(&mut self, stopped: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -308,7 +310,16 @@ impl Input {
 
     fn serve_clipboard(&self, bytes: &[u8], trace: &mut PasteTrace) -> Result<()> {
         super::clipboard::check_payload_size(bytes)?;
-        self.check_authority()?;
+        // A shortcut queued behind a long run of keys can reach Chromium too
+        // late to trigger a selection request, even while we own CLIPBOARD.
+        loop {
+            self.check_authority()?;
+            let delay = self.recent_typing.shortcut_delay(Instant::now());
+            if delay.is_zero() {
+                break;
+            }
+            std::thread::sleep(delay.min(super::clipboard::CLIPBOARD_POLL_SLICE));
+        }
         let (clipboard_conn, screen) = connect(self.display, self.endpoint.clone())
             .inspect_err(|err| Self::log_paste_x_error("connect", err))?;
         let clipboard_root = clipboard_conn.setup().roots[screen].root;
@@ -730,6 +741,8 @@ impl Input {
                                 .check()?;
                         }
                         result?;
+                        self.recent_typing
+                            .record_events(Instant::now(), if shifted { 4 } else { 2 });
                     }
                 } else {
                     self.paste_via_clipboard(text.as_bytes())?;

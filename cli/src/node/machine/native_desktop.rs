@@ -241,6 +241,28 @@ pub(super) mod clipboard {
     #[cfg(target_os = "linux")]
     pub const CLIPBOARD_POLL_SLICE: Duration = Duration::from_millis(5);
 
+    // XTest acknowledges injection before the focused application processes the events.
+    const TYPED_EVENT_ALLOWANCE: Duration = Duration::from_micros(600);
+    const MAX_TYPING_ALLOWANCE: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    pub struct RecentTyping {
+        estimated_drained_at: Option<Instant>,
+    }
+
+    impl RecentTyping {
+        pub fn record_events(&mut self, at: Instant, count: u32) {
+            let pending = self.shortcut_delay(at);
+            let allowance = (pending + TYPED_EVENT_ALLOWANCE * count).min(MAX_TYPING_ALLOWANCE);
+            self.estimated_drained_at = Some(at + allowance);
+        }
+
+        pub fn shortcut_delay(&self, at: Instant) -> Duration {
+            self.estimated_drained_at
+                .map_or(Duration::ZERO, |end| end.saturating_duration_since(at))
+        }
+    }
+
     pub fn char_to_keysym(ch: char) -> Option<u32> {
         match ch {
             '\n' => Some(0xff0d),
@@ -1403,6 +1425,63 @@ mod tests {
         assert_eq!(
             check_payload_size(&vec![b'x'; MAX_CLIPBOARD_BYTES + 1]),
             Err(DesktopInputFailure::TextLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn clipboard_after_large_typed_chunk_accepts_a_late_read_within_the_cap() {
+        use super::clipboard::{ClipboardWaitState, RecentTyping, WaitDecision};
+
+        let start = Instant::now();
+        let mut typing = RecentTyping::default();
+        for _ in 0..8_190 {
+            typing.record_events(start, 4);
+        }
+        let shortcut_at = start + typing.shortcut_delay(start);
+        assert_eq!(shortcut_at, start + Duration::from_secs(10));
+        let mut wait = ClipboardWaitState::new(shortcut_at);
+        assert_eq!(wait.poll(shortcut_at, true), WaitDecision::Continue);
+        let last_chance = start + Duration::from_secs(20) - Duration::from_millis(1);
+        assert_eq!(wait.poll(last_chance, false), WaitDecision::Continue);
+        assert_eq!(
+            wait.poll(start + Duration::from_secs(20), true),
+            WaitDecision::TimedOut
+        );
+
+        wait.note_text_delivered(last_chance);
+        assert_eq!(
+            wait.poll(last_chance + Duration::from_millis(499), true),
+            WaitDecision::Continue
+        );
+        assert_eq!(
+            wait.poll(last_chance + Duration::from_millis(500), true),
+            WaitDecision::Delivered
+        );
+    }
+
+    #[test]
+    fn clipboard_unfocused_timeout_accounts_only_for_recent_typing() {
+        use super::clipboard::{ClipboardWaitState, RecentTyping, WaitDecision};
+
+        let start = Instant::now();
+        let mut typing = RecentTyping::default();
+        let timeout = |at, typing: &RecentTyping, duration| {
+            let wait = ClipboardWaitState::new(at + typing.shortcut_delay(at));
+            assert_eq!(
+                wait.poll(at + duration - Duration::from_millis(1), true),
+                WaitDecision::Continue
+            );
+            assert_eq!(wait.poll(at + duration, true), WaitDecision::TimedOut);
+        };
+        timeout(start, &typing, Duration::from_secs(10));
+        typing.record_events(start, 1_000);
+        let later = start + Duration::from_millis(300);
+        typing.record_events(later, 500);
+        timeout(later, &typing, Duration::from_millis(10_600));
+        timeout(
+            later + Duration::from_millis(600),
+            &typing,
+            Duration::from_secs(10),
         );
     }
 
