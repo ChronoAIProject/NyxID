@@ -457,6 +457,7 @@ async fn relay(
         &mut socket,
         json!({
             "type":"connected",
+            "owner_paste_chunks":ready.owner_paste_chunks,
             "name":node.name,
             "viewer_id":viewer,
             "display":row.display,"session_id":row.session_id,
@@ -1030,6 +1031,7 @@ mod tests {
             .unwrap();
         let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
         assert_eq!(connected["type"], "connected");
+        assert_eq!(connected["owner_paste_chunks"], false);
         let open = tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()

@@ -31,6 +31,7 @@ import {
   DESKTOP_INPUT_MAX_BYTES,
   DESKTOP_OWNER_FIELD_MAX_BYTES,
   DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
+  LEGACY_PASTE_MAX_SLOW_CHARS,
   OwnerFieldTracker,
   desktopFrame,
   desktopInput,
@@ -59,6 +60,7 @@ type InputNotice =
       readonly remainingBytes: number;
       readonly limitBytes: number;
     }
+  | { readonly kind: "legacy_limit" }
   | { readonly kind: "socket_busy" }
   | {
       readonly kind: "node_refused";
@@ -71,6 +73,11 @@ function formatInputNotice(notice: InputNotice): string {
   const locale = getFormattingLocale();
   const formatBytes = (value: number) => value.toLocaleString(locale);
   switch (notice.kind) {
+    case "legacy_limit":
+      return translateUi(
+        "This machine runs an older NyxID version. Each paste must fit in one input frame (up to {{limit}} UTF-8 bytes and {{count}} characters above U+00FF, such as Chinese characters or emoji). Try a smaller paste or update the machine to allow long pastes.",
+        { limit: formatBytes(DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES), count: LEGACY_PASTE_MAX_SLOW_CHARS },
+      );
     case "paste_too_large":
       return translateUi(
         "Paste is too large ({{bytes}} bytes; limit is {{limit}} bytes). Nothing was sent. Paste the text in smaller parts.",
@@ -120,7 +127,7 @@ function formatInputNotice(notice: InputNotice): string {
       }
       if (notice.reason === "redactor_full") {
         return translateUi(
-          "The machine refused input because its session privacy scrub buffer is full. Hand back or reopen the desktop session before continuing.",
+          "The machine has reached its limit for hiding typed text from the agent. Restart the NyxID node on this machine to clear the limit. The agent may then see text typed before the restart.",
         );
       }
       if (notice.reason === "input_queue_full") {
@@ -245,6 +252,7 @@ export function MachineDesktopPanel({
   const panel = useRef<HTMLElement>(null);
   const socket = useRef<WebSocket | null>(null);
   const session = useRef("");
+  const ownerPasteChunks = useRef(false);
   const sequence = useRef(0n);
   const fieldTracker = useRef(new OwnerFieldTracker());
   const granted = useRef(false);
@@ -581,6 +589,7 @@ export function MachineDesktopPanel({
             ) {
               if (typeof message.name === "string") setMachineName(message.name);
               session.current = message.session_id;
+              ownerPasteChunks.current = message.owner_paste_chunks === true;
               sequence.current = 0n;
               fieldTracker.current.reset();
               established = true;
@@ -753,8 +762,12 @@ export function MachineDesktopPanel({
   const sendText = useCallback(
     (text: string) => {
       if (!granted.current) return;
-      const plan = planDesktopPaste(text, fieldTracker.current.bytes);
+      const plan = planDesktopPaste(text, fieldTracker.current.bytes, ownerPasteChunks.current);
       if (plan.kind === "empty") return;
+      if (plan.kind === "legacy_limit") {
+        setInputNotice(plan);
+        return;
+      }
       if (plan.kind === "too_large") {
         setInputNotice(
           plan.usedFieldBytes > 0 && plan.bytes <= plan.limitBytes

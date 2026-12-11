@@ -802,6 +802,7 @@ pub async fn list_authorized(
     db: &Database,
     snapshot: &EntitlementSnapshot,
     scope: Option<&HashSet<String>>,
+    allowed_ids: Option<&[String]>,
     after: Option<&str>,
     limit: u32,
 ) -> AppResult<Vec<PlatformModel>> {
@@ -834,8 +835,15 @@ pub async fn list_authorized(
         {"$or":[{"entitlements.all_people":true},{"entitlements.rules":{"$elemMatch":{"effect":"allow","$or":&subjects}}}]},
         {"entitlements.rules":{"$not":{"$elemMatch":{"effect":"deny","$or":subjects}}}}
     ]};
+    let mut ids = Document::new();
+    if let Some(list) = allowed_ids {
+        ids.insert("$in", list.to_vec());
+    }
     if let Some(after) = after {
-        query.insert("public_id", doc! {"$gt":after});
+        ids.insert("$gt", after);
+    }
+    if !ids.is_empty() {
+        query.insert("public_id", ids);
     }
     Ok(db
         .collection::<PlatformModel>(COLLECTION_NAME)

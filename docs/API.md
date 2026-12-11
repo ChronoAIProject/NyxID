@@ -10733,8 +10733,7 @@ supplies execution authority. Existing default/built-in skills remain separate.
 ### Assistant built-in skills
 
 Platform administrators manage the ordered public Ornn default skill set. These
-configuration endpoints follow the admin-only profile-routes posture and are
-independent of the rollout flag. Mutations require a first-party human session;
+configuration endpoints are independent of the rollout flag. Mutations require a first-party human session;
 API keys, service accounts, delegated/relay tokens and OAuth-client tokens are
 refused.
 

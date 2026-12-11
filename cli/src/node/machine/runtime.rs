@@ -1115,6 +1115,7 @@ impl Runtime {
             browser: self.config.browser,
             authority_versions: vec![2, 3],
             exact_cancel: true,
+            owner_paste_chunks: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
             separation_choice: self.config.separation_choice,
@@ -2632,14 +2633,14 @@ impl Runtime {
                 } else {
                     None
                 };
-                // Flip admission and cancellation before any work that can wait.
+                session.flush_owner_text(&self.redactor).await?;
+                // Fence agent admission before stopping drivers or preempting jobs.
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
                 session.controller = viewer;
                 session.control_revision = revision;
                 session.last_input_sequence = 0;
                 session.budget.reset();
                 session.frame_revision += 1;
-                let text = std::mem::take(&mut session.owner_text);
                 drop(session_guard);
                 if owner {
                     if (cfg!(target_os = "macos")
@@ -2649,13 +2650,6 @@ impl Runtime {
                         driver.stop().await;
                     }
                     self.jobs.preempt_identity(self.identity.uid).await;
-                }
-                if !text.is_empty() {
-                    self.redactor
-                        .lock()
-                        .await
-                        .register(&text)
-                        .map_err(anyhow::Error::msg)?;
                 }
                 if !owner {
                     if (cfg!(target_os = "macos")
@@ -4206,6 +4200,13 @@ mod authority_runtime_tests {
 
     fn exec(a: &nyxid_machine::authority::Authority, job: &str, background: bool) -> Value {
         json!({"conversation_id":a.conversation_id,"turn_id":a.turn_id,"runtime_id":a.runtime_id,"job_id":job,"command":"sleep 30","background":background})
+    }
+
+    #[tokio::test]
+    async fn current_profile_advertises_owner_paste_chunks() {
+        let (_root, runtime, _authority, _receiver) = fixture().await;
+        assert!(runtime.profile().await.owner_paste_chunks);
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

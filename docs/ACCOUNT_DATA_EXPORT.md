@@ -204,6 +204,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |
 | `assistant` | `assistant_message_feedback` | `user_id`, `message_id`, `vote`, `comment`, `created_at`, `updated_at` |
 | `assistant` | `assistant_messages` | `user_id`, `conversation_id`, `role`, `text`, `created_at` |
+| `assistant` | `assistant_model_policies` | `revision`, `updated_at` |
 | `assistant` | `assistant_notifications` | `user_id`, `kind`, `created_at`, `updated_at`, `expires_at` |
 | `assistant` | `assistant_onboarding` | `intro_version`, `outcome`, `topics`, `work_style`, `created_at`, `updated_at` |
 | `assistant` | `assistant_resources` | `user_id`, `conversation_id`, `created_at`, `expires_at` |

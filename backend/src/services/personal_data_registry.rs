@@ -836,12 +836,12 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_onboarding stores the person-owned assistant onboarding record keyed by _id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
-        collection: "assistant_profile_routes",
-        owner: OwnerSelector::NotPersonal,
-        erasure: Erasure::NotPersonal("shared or coordination record"),
-        export: Export::Excluded(ExclusionReason::NotPersonal),
-        export_selector: ExportSelector::None,
-        why: "assistant_profile_routes is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+        collection: "assistant_model_policies",
+        owner: OwnerSelector::Fields(&["_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("_id"),
+        why: "assistant_model_policies keys person overrides by owner UUID for export and erasure. Global and organization overrides use disjoint keys and retain administrator attribution.",
     },
     Entry {
         collection: "assistant_resources",

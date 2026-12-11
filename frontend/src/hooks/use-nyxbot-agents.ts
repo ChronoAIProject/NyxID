@@ -448,9 +448,10 @@ export function useStopNyxBotChannelThread() {
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
   const userId = useAuthStore((state) => state.user?.id);
   const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
+  const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const legacy = useQuery({
-    queryKey: nyxBotQueryKeys.models(userId),
-    queryFn: () => nyxBotApi.models(),
+    queryKey: policy ? [...nyxBotQueryKeys.models(userId), "policy", context] : nyxBotQueryKeys.models(userId),
+    queryFn: () => nyxBotApi.models(policy ? context : undefined),
     enabled: enabled && Boolean(userId),
     retry: false,
     staleTime: 60_000,
@@ -468,7 +469,7 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
           // cannot advertise prices or image support for this selection.
           const prices = model.retail_prices.filter((price) => price.available && Object.keys(price.variant).length === 0);
           rows.push({
-            id: model.id, label: model.display_name,
+            id: model.id, label: model.display_name, policy_order: model.policy_order,
             available: model.availability !== "unavailable" && prices.length > 0,
             input_modalities: prices.some((price) => price.image_input) ? ["text", "image"] : ["text"],
             description: ["Model usage billed to you", ...prices.flatMap((price) => price.components.map((part) =>
@@ -487,7 +488,12 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
   });
   // A platform outage never hides or authorizes legacy profiles. Cached platform
   // names cannot survive flag-off, actor changes or a failed live refresh.
-  return { ...legacy, data: legacy.data ? [...legacy.data, ...(platformEnabled && !platform.isError ? platform.data ?? [] : [])] : legacy.data };
+  const data = legacy.data && [...legacy.data, ...(platformEnabled && !platform.isError ? platform.data ?? [] : [])];
+  if (data && policy) {
+    const order = (row: NyxAgentModel) => row.id === "auto" ? -1 : row.policy_order ?? Number.MAX_SAFE_INTEGER;
+    data.sort((a, b) => order(a) - order(b));
+  }
+  return { ...legacy, data };
 }
 
 /** Select a thread's model; refreshes the thread and its agent's thread list. */

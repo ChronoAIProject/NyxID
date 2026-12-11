@@ -4448,6 +4448,7 @@ dependencies = [
 name = "nyxid-machine"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "hex",
  "hmac 0.12.1",

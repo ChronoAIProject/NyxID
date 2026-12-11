@@ -1,3 +1,5 @@
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -38,7 +40,8 @@ export function NyxAgentComposer({ conversation, agentModel, agentId, agentOverr
   useUiTranslation();
   const [draftModel, setDraftModel] = useState<string>();
   const models = useNyxAgentModels(true, { conversationId: conversation?.id, agentId });
-  const selectedModel = conversation?.model ?? draftModel ?? agentModel ?? "nyxagent/chat";
+  const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
+  const selectedModel = conversation?.model ?? draftModel ?? agentModel ?? (policy ? "auto" : "nyxagent/chat");
   const cannotViewImages = modelCannotViewImages(models.data?.find((model) => model.id === selectedModel));
   const [connectionId, setConnectionId] = useState<string>();
   const [connectionPickerOpen, setConnectionPickerOpen] = useState(false);
