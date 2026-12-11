@@ -162,7 +162,10 @@ pub(in crate::services::billing) async fn apply_in_session(
             .insert_one(&row)
             .session(&mut *session)
             .await?;
-        append_ledger(db, session, &row, base, tax).await?;
+        if base != Credits::ZERO || tax != Credits::ZERO {
+            ledger::append_in_session(db, session, ledger::usage_settlement_entry(&row, base, tax))
+                .await?;
+        }
         adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
         application.deliveries.push(ApplicationDelivery {
             row_id: row.id,
@@ -276,43 +279,6 @@ fn new_meter_row(
         finalized_at: Some(finalized_at),
         ..row
     })
-}
-
-async fn append_ledger(
-    db: &Database,
-    session: &mut ClientSession,
-    row: &UsageMeterRow,
-    base: Credits,
-    tax: Credits,
-) -> AppResult<()> {
-    let wallet = format!("wallet:{}", row.billing_owner_id);
-    let mut postings = Vec::new();
-    for (account, amount) in [
-        (format!("usage:{}", row.id), base),
-        (format!("tax:usage:{}", row.billing_owner_id), tax),
-    ] {
-        if amount < Credits::ZERO {
-            postings.extend(ledger::transfer(wallet.clone(), account, -amount));
-        } else {
-            postings.extend(ledger::transfer(account, wallet.clone(), amount));
-        }
-    }
-    if postings.is_empty() {
-        return Ok(());
-    }
-    ledger::append_in_session(
-        db,
-        session,
-        ledger::exact_entry(
-            &row.billing_owner_id,
-            &row.id,
-            "usage_settled",
-            format!("usage-settled:{}", row.id),
-            postings,
-            Some(row),
-        ),
-    )
-    .await
 }
 
 #[cfg(test)]

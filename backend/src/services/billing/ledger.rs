@@ -145,24 +145,7 @@ pub async fn record_usage_settled(
     if tax < Credits::ZERO || tax > credits {
         return Err(AppError::Internal("Invalid usage tax split".into()));
     }
-    let mut postings = transfer(
-        format!("usage:{}", row.id),
-        format!("wallet:{}", row.billing_owner_id),
-        credits.checked_sub(tax)?,
-    );
-    postings.extend(transfer(
-        format!("tax:usage:{}", row.billing_owner_id),
-        format!("wallet:{}", row.billing_owner_id),
-        tax,
-    ));
-    let entry = exact_entry(
-        &row.billing_owner_id,
-        &row.id,
-        "usage_settled",
-        format!("usage-settled:{}", row.id),
-        postings,
-        Some(row),
-    );
+    let entry = usage_settlement_entry(row, credits.checked_sub(tax)?, tax);
     if append_and_confirm_dedupe(db, entry).await {
         Ok(())
     } else {
@@ -170,6 +153,35 @@ pub async fn record_usage_settled(
             "usage ledger append is pending".into(),
         )))
     }
+}
+
+pub(super) fn usage_settlement_entry(
+    row: &UsageMeterRow,
+    base: Credits,
+    tax: Credits,
+) -> BillingLedgerEntry {
+    let wallet = format!("wallet:{}", row.billing_owner_id);
+    let postings = [
+        (format!("usage:{}", row.id), base),
+        (format!("tax:usage:{}", row.billing_owner_id), tax),
+    ]
+    .into_iter()
+    .flat_map(|(account, amount)| {
+        if amount < Credits::ZERO {
+            transfer(wallet.clone(), account, -amount)
+        } else {
+            transfer(account, wallet.clone(), amount)
+        }
+    })
+    .collect();
+    exact_entry(
+        &row.billing_owner_id,
+        &row.id,
+        "usage_settled",
+        format!("usage-settled:{}", row.id),
+        postings,
+        Some(row),
+    )
 }
 
 pub fn transfer(debit: String, credit: String, amount: Credits) -> Vec<BillingPosting> {
