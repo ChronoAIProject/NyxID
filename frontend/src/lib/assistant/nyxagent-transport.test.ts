@@ -3316,3 +3316,47 @@ it("keeps one reply key across pagination, a changed durable ID and a delayed ch
   expect(refreshed.at(-1)).toBe(completed.at(-1));
   expect(refreshed).toHaveLength(longTranscriptSize + 2);
 });
+
+it("keeps both same-turn replies and their independent keys through partial history and settlement", async () => {
+  let page = history();
+  const user = { ...page.messages[0]!, turn_id: "multi-turn" };
+  const first = { ...page.messages[1]!, id: "a1", turn_id: user.turn_id, text: "First answer" };
+  const second = { ...first, id: "saved-a2", seq: 3, text: "Second answer, continued" };
+  page = { ...page, messages: [user] };
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const cancelled = vi.fn();
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+    ? new Response(new ReadableStream({ start(value) { controller = value; }, cancel: cancelled }))
+    : json(page);
+  const transport = new NyxAgentTransport();
+  const sending = transport.send(id, "Question", vi.fn());
+  await vi.waitFor(() => expect(controller).toBeDefined());
+  controller.enqueue(sseBytes(
+    { ...runningStatus, turn_id: user.turn_id },
+    { event: "message.started", message_id: "a1", role: "assistant" },
+    { event: "block.started", message_id: "a1", block_id: "b1", index: 0, block: { type: "text", block_id: "b1", text: first.text } },
+    { event: "message.completed", message_id: "a1" },
+    { event: "message.started", message_id: "a2", role: "assistant" },
+    { event: "block.started", message_id: "a2", block_id: "b2", index: 0, block: { type: "text", block_id: "b2", text: "Second answer" } },
+  ));
+  const replies = () => transport.session(id).messages.filter((row) => row.role === "assistant");
+  await vi.waitFor(() => expect(replies().map(({ id }) => id)).toEqual(["a1", "a2"]));
+  const keys = replies().map((row) => row.renderKey);
+  expect(keys.every(Boolean)).toBe(true);
+  expect(new Set(keys).size).toBe(2);
+  expect(replies().map((row) => row.status)).toEqual(["complete", "streaming"]);
+
+  page = { ...page, messages: [user, first] };
+  await transport.history(id);
+  expect(replies().map(({ id }) => id)).toEqual(["a1", "a2"]);
+  expect(replies().map((row) => row.renderKey)).toEqual(keys);
+  expect(cancelled).not.toHaveBeenCalled();
+  controller.enqueue(sseBytes({ event: "block.delta", block_id: "b2", text: ", continued", cursor: 7 }));
+  await vi.waitFor(() => expect(replies().at(-1)?.content).toBe(second.text));
+
+  page = { ...page, messages: [user, first, second] };
+  await transport.history(id);
+  await sending;
+  expect(replies().map(({ id }) => id)).toEqual(["a1", "saved-a2"]);
+  expect(replies().map((row) => row.renderKey)).toEqual(keys);
+});

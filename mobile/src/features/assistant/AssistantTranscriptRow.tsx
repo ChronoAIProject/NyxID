@@ -8,6 +8,7 @@ export type TranscriptMessage = GroupedVoiceMessage & {
   renderKey?: string;
   optimisticUser?: true;
   active?: {
+    settled?: boolean;
     turn?: NonNullable<AssistantConversation["active_turn"]>;
     live?: AssistantLiveReply;
     pendingApproval: boolean;

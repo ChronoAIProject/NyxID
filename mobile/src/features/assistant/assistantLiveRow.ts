@@ -15,7 +15,7 @@ export function assistantLiveRow(
       findTurnReply(history, stream.turnId, stream.messageId)) return undefined;
   const turnId = stream?.turnId ?? (!stream?.localReplyKey ? turn?.turn_id : undefined);
   if (!stream?.localReplyKey && (!conversationId || !turnId)) return undefined;
-  const matchingTurn = turn?.turn_id === turnId ? turn : undefined;
+  const matchingTurn = turn && turn.turn_id === turnId ? turn : undefined;
   const checkpoint = matchingTurn?.reply;
   const replyId = stream?.messageId ?? checkpoint?.message_id;
   if (findTurnReply(history, turnId, replyId)) return undefined;
@@ -24,6 +24,7 @@ export function assistantLiveRow(
   const renderKey = stream?.localReplyKey ? `assistant-reply:${stream.localReplyKey}` : turnReplyKey(conversationId!, turnId!);
   return {
     renderKey,
+    settled: !!stream?.terminal,
     turn: matchingTurn,
     message: {
       id: replyId ?? renderKey,

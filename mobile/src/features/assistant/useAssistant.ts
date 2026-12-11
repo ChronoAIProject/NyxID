@@ -455,7 +455,10 @@ export function useAssistant(
             "Connection interrupted. The assistant may still be working. Refresh or open its history before sending again.",
           )
         : undefined;
+  const awaitingReplyHistory = Boolean(live?.terminal && live.conversationId === conversationId &&
+    live.turnId && !findTurnReply(history?.messages ?? [], live.turnId, live.messageId));
   const needsPolling =
+    awaitingReplyHistory ||
     unresolvedInterruption ||
     !!history?.conversation.active_turn ||
     !!history?.acknowledgements.some((row) => row.status === "pending") ||
@@ -548,8 +551,11 @@ export function useAssistant(
       setError(undefined);
       setInputText(text);
       setInputAttachments(uploads?.attachments ?? []);
-      let reply: AssistantLiveReply = { ...emptyLiveReply(), localReplyKey: createIdempotencyKey() };
       let id = selected.current ?? uploads?.conversationId;
+      let reply: AssistantLiveReply = {
+        ...emptyLiveReply(),
+        localReplyKey: createIdempotencyKey("assistant-reply", id ?? agentId ?? "draft"),
+      };
       if (id) reply.conversationId = id;
       setLive(reply);
       let keepDraft = false;

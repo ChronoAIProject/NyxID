@@ -97,7 +97,7 @@ test("private and crew message bodies are memoized and keep parser props stable 
     assert.equal(captured.renderer, renderer);
     assert.equal(captured.parses.length, initialParseCount);
     assert.equal(
-      captured.rules.textgroup({ key: "body" }, [], [], {}),
+      captured.rules.textgroup!({ key: "body" }, [], [], {}),
       "selectable",
     );
     text = "Updated stream";
@@ -166,7 +166,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
     h.mount(() => Body.type({ text }));
     const { rules } = captured;
     for (const checked of [true, false]) {
-      const task = rules.list_item(
+      const task = rules.list_item!(
         node({ "data-task-checked": String(checked) }),
         ["Task text"],
       );
@@ -176,7 +176,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
       assert.equal(checkbox.props.accessibilityState.disabled, true);
       assert.equal(checkbox.props.onPress, undefined);
     }
-    assert.equal(rules.list_item(node(), []), "ordinary list item");
+    assert.equal(rules.list_item!(node(), []), "ordinary list item");
     const body = h.value();
     assert.deepEqual(
       Array.from(body.props.children, (child: any) => child.props.style.marginTop),
@@ -187,7 +187,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
       undefined,
     );
     assert.equal(captured.styles.paragraph.marginBottom, 0);
-    const table = rules.table(
+    const table = rules.table!(
       node({}, [{ type: "thead", children: [{ children: [1, 2, 3] }] }]),
       ["cells"],
     );
@@ -196,7 +196,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
     assert.equal(table.props.contentContainerStyle.paddingRight, 12);
     assert.equal(table.props.style.marginBottom, undefined);
     assert.equal(table.props.children.props.style.minWidth, 420);
-    const cell = rules.textgroup(
+    const cell = rules.textgroup!(
       node(),
       ["right"],
       [{ type: "td", attributes: { style: "text-align:right" } }],
@@ -204,7 +204,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
     );
     assert.equal(cell.props.selectable, true);
     assert.equal(cell.props.style[1].textAlign, "right");
-    const unsafeImage = rules.image(
+    const unsafeImage = rules.image!(
       node({ src: "file:///secret", alt: "Private" }),
     );
     assert.equal(
@@ -214,24 +214,24 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
     );
     assert.equal(unsafeImage.props.children, "Private");
     assert.equal(unsafeImage.props.onPress, undefined);
-    const image = rules.image(
+    const image = rules.image!(
       node({ src: "https://example.test/chart", alt: "Chart" }),
     );
     image.props.onPress();
     assert.equal(opened.at(-1), "https://example.test/chart");
-    const mail = rules.link(node({ href: "mailto:review@example.test" }), [
+    const mail = rules.link!(node({ href: "mailto:review@example.test" }), [
       "Email",
     ]);
     mail.props.onPress();
     assert.equal(emails.at(-1), "mailto:review@example.test");
-    const section = rules.footnote_block(node(), ["definitions"]);
+    const section = rules.footnote_block!(node(), ["definitions"]);
     assert.equal(section.props.children[0].props.children, "Footnotes");
-    const definition = rules.footnote(node({ id: "fn1", "data-number": "1" }), [
+    const definition = rules.footnote!(node({ id: "fn1", "data-number": "1" }), [
       "Note",
     ]);
     const heading = definition.props.children[0];
     heading.props.ref({ handle: 81 });
-    const reference = rules.footnote_ref(
+    const reference = rules.footnote_ref!(
       node({ id: "fnref1", href: "#fn1", "data-number": "1" }),
     );
     reference.props.ref({ handle: 82 });
@@ -239,7 +239,7 @@ test("private and crew GFM render accessible tasks, scrollable aligned tables, s
     await new Promise((resolve) => setTimeout(resolve, 10));
     await h.settle();
     assert.equal(focused.at(-1), 81);
-    const back = rules.footnote_anchor(
+    const back = rules.footnote_anchor!(
       node({ href: "#fnref1", "data-number": "1" }),
     );
     back.props.onPress();
@@ -359,12 +359,12 @@ test("hosted connect links render one button under their block and keep plain wo
     JSON.stringify([{ url: href, trigger: 42 }]),
   );
 
-  const inline = rules.link(
+  const inline = rules.link!(
     { key: "l", attributes: { href }, children: [{ content: href }] },
     [href],
   );
   assert.equal(inline, null, "a bare connect URL would only repeat its button");
-  const named = rules.link(
+  const named = rules.link!(
     { key: "n", attributes: { href }, children: [{ content: "GitHub" }] },
     ["GitHub"],
   );
@@ -376,7 +376,7 @@ test("hosted connect links render one button under their block and keep plain wo
   );
   assert.equal(named.props.onPress, undefined);
   assert.equal(named.props.accessibilityRole, undefined);
-  const ordinary = rules.link(
+  const ordinary = rules.link!(
     {
       key: "o",
       attributes: { href: "https://example.test/docs" },

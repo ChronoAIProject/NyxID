@@ -56,6 +56,7 @@ function savedHistory(id = CHAT): AssistantHistory {
 
 function setup(options: {
   decide?: typeof import("../../lib/api/assistantApi").assistantApi.decide;
+  stream?: typeof streamAssistantTurn;
 } = {}) {
   let focused = true;
   let route: string | undefined = CHAT;
@@ -67,7 +68,7 @@ function setup(options: {
   let invalidate: ((id: string) => Promise<unknown>) | undefined;
   const terminal = deferred<void>();
   const mutations: string[] = [];
-  const stream: typeof streamAssistantTurn = async (
+  const stream: typeof streamAssistantTurn = options.stream ?? (async (
     _input,
     _onEvent,
     _controller,
@@ -76,7 +77,8 @@ function setup(options: {
     mutations.push("send");
     onAdmitted?.();
     await terminal.promise;
-  };
+  });
+  let poll: (() => void) | undefined;
   const requests: {
     id: string;
     before?: number;
@@ -143,7 +145,7 @@ function setup(options: {
       },
     },
     // Model the single Error realm used by the application and its API modules.
-    { Error },
+    { Error, setInterval(callback: () => void) { poll = callback; return 1; }, clearInterval() { poll = undefined; } },
   );
   const hook = h.load(
     fileURLToPath(new URL("./useAssistant.ts", import.meta.url)),
@@ -154,6 +156,7 @@ function setup(options: {
     requests,
     mutations,
     terminal,
+    poll: () => { assert.ok(poll, "history polling is active"); poll(); },
     invalidate() {
       assert.ok(invalidate, "live history invalidation is subscribed");
       return invalidate(CHAT);
@@ -581,4 +584,38 @@ test("a parsed owner-chat approval cannot submit either decision from the mobile
   assert.equal(x.h.value().history?.approvals[0]?.decision_destination, "originating_owner_chat");
   for (const approved of [false,true]) await assert.rejects(x.h.value().decideApproval(bound.id, approved), /original private chat/);
   assert.deepEqual(x.mutations, []);
+});
+
+
+test("a completed reply keeps polling after failed and non-matching history reads", async () => {
+  const turnId = "requires-persistence";
+  const x = setup({ stream: async (_request, emit, _controller, admitted) => {
+    admitted?.();
+    emit({ event: "turn.status", conversation_id: CHAT, turn_id: turnId, status: "running", cursor: 1 });
+    emit({ event: "message.started", role: "assistant", message_id: "live", cursor: 2 });
+    emit({ event: "block.started", message_id: "live", block_id: "b", index: 0, block: { type: "text", block_id: "b", text: "Complete reply" }, cursor: 3 });
+    emit({ event: "turn.completed", turn_id: turnId, status: "completed", error: null, cursor: 4 });
+  } });
+  const page = savedHistory(CHAT);
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const sending = x.h.value().send("Question");
+  await x.h.settle();
+  x.request(1).pending.reject(new Error("Temporary history failure"));
+  await sending;
+  await x.h.settle();
+  assert.equal(x.h.value().sending, false);
+  assert.equal(x.h.value().live?.terminal, "completed");
+
+  x.poll();
+  x.request(2).pending.resolve(page);
+  await x.h.settle();
+  assert.equal(x.h.value().live?.terminal, "completed");
+  x.poll();
+  const reply = { ...page.messages[0]!, id: "durable", turn_id: turnId, role: "assistant" as const, text: "Complete reply" };
+  x.request(3).pending.resolve({ ...page, messages: [reply] });
+  await x.h.settle();
+  assert.equal(x.h.value().history?.messages[0]?.id, reply.id);
+  assert.throws(x.poll, /polling is active/);
+  x.h.unmount();
 });

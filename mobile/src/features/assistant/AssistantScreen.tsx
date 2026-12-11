@@ -500,6 +500,7 @@ export function AssistantScreen({
     ...liveRow.message,
     renderKey: liveRow.renderKey,
     active: {
+      settled: liveRow.settled,
       turn: liveRow.turn,
       live: !liveRow.message.turn_id || live?.turnId === liveRow.message.turn_id ? live : undefined,
       pendingApproval: pendingCount > 0,
@@ -509,13 +510,20 @@ export function AssistantScreen({
   const messages = activeMessage || optimisticUser
     ? [...savedMessages, ...(optimisticUser ? [optimisticUser] : []), ...(activeMessage ? [activeMessage] : [])]
     : savedMessages;
-  const transcriptIdentity = useRef({ conversationId: assistant.conversationId, key: assistant.conversationId });
-  if (transcriptIdentity.current.conversationId !== assistant.conversationId) {
-    const adopting = !transcriptIdentity.current.conversationId && !!assistant.conversationId &&
-      assistant.sending && adoptedId.current === assistant.conversationId;
+  const transcriptIdentity = useRef({ conversationId: assistant.conversationId, key: assistant.conversationId, draftKey, epoch: draftEpoch });
+  const previousTranscript = transcriptIdentity.current;
+  if (previousTranscript.conversationId !== assistant.conversationId ||
+      previousTranscript.draftKey !== draftKey || previousTranscript.epoch !== draftEpoch) {
+    const pending = adoption.current;
+    const adopting = !previousTranscript.conversationId && !!assistant.conversationId &&
+      assistant.sending && pending?.id === assistant.conversationId &&
+      pending.from === previousTranscript.draftKey && pending.epoch === draftEpoch &&
+      previousTranscript.epoch === draftEpoch;
     transcriptIdentity.current = {
       conversationId: assistant.conversationId,
-      key: adopting ? transcriptIdentity.current.key : assistant.conversationId,
+      key: adopting ? previousTranscript.key : assistant.conversationId,
+      draftKey,
+      epoch: draftEpoch,
     };
   }
   const transcriptKey = transcriptIdentity.current.key;
@@ -1357,7 +1365,7 @@ export function AssistantScreen({
                     activities={item.activities}
                     activityTotal={item.activity_total}
                     turnLabel={
-                      item.active ? translateApp("Working…") : item.error_code === "cancelled"
+                      item.active && !item.active.settled ? translateApp("Working…") : item.error_code === "cancelled"
                         ? translateApp("Stopped")
                         : item.status === "failed"
                           ? translateApp("Turn failed")
@@ -1439,7 +1447,7 @@ export function AssistantScreen({
               captionColor={isUser ? bubble.foreground : undefined}
             />
           ))}
-        {item.active ? (
+        {item.active && !item.active.settled ? (
           <AssistantTurnStatus
             turn={item.active.turn}
             live={item.active.live}

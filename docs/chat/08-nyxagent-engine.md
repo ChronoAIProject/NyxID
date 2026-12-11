@@ -1861,7 +1861,11 @@ view and closes its reader on Web. Recovery never resends the initiating request
 Web and mobile show an ordinary assistant reply as one transcript row from
 generation through persistence. The row retains a render key through an API
 message ID change. Reconciliation is scoped to the conversation and turn, with
-the reply ID resolving ambiguity. Durable sequence controls message order and
+the reply ID resolving ambiguity. When a Web turn streams multiple replies,
+each keeps its own row and key. Persisting an earlier reply does not stop the
+reader for a later reply in that turn. Mobile keeps terminal text visible
+without the working indicator while it retries history until the reply is saved.
+Durable sequence controls message order and
 older pages preserve the reading anchor. TanStack Virtual measures Web rows and
 FlatList owns the native reading anchor while follow mode is paused. Loading
 an earlier page also preserves the measured position of the first loaded

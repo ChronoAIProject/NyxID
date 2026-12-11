@@ -1,3 +1,4 @@
+import type { AssistantLiveReply } from "./assistantStream";
 import type { AssistantTurnPerformance, ChatTurnTimings } from "./assistantTurnPerformance";
 import { buildApiError } from "../../lib/api/responseError";
 import {
@@ -155,6 +156,7 @@ function setup(
         message_count: 12,
       } as Record<string, any>,
       messages: [] as AssistantMessage[],
+      before_seq: null as number | null,
       waiting: [],
       acknowledgements: [] as AssistantAcknowledgement[],
       approvals: [] as ReturnType<typeof historySchema.parse>["approvals"],
@@ -177,6 +179,7 @@ function setup(
     inputAttachments: [],
     online: true,
     sending: false,
+    live: undefined as AssistantLiveReply | undefined,
     loading: false,
     loadingOlder: false,
     recoveryRequired: false,
@@ -3263,6 +3266,39 @@ test("home composer sends to NyxBot and adoption leaves a normal chat with its o
   x.assistant.openConversation(A);
   x.harness.render();
   assert.equal(x.input().props.value, "Draft for the adopted thread");
+  x.harness.unmount();
+});
+
+test("the first send carries the same list and reply key through draft adoption", () => {
+  const x = setup(undefined, false);
+  const list = () => x.all().find((node) => node.type === "FlatList")!;
+  x.assistant.sending = true;
+  x.assistant.live = { localReplyKey: "first-send", cursor: 0, blocks: [] };
+  x.harness.render();
+  const listKey = list().key;
+  const replyKey = list().props.keyExtractor(list().props.data.at(-1));
+
+  x.assistant.live = {
+    ...x.assistant.live, conversationId: A, turnId: "first-turn", messageId: "first-message",
+  };
+  x.adopt(A);
+  assert.equal(list().key, listKey);
+  assert.equal(list().props.keyExtractor(list().props.data.at(-1)), replyKey);
+  x.harness.unmount();
+});
+
+test("a terminal reply awaiting history keeps its body without the working status", () => {
+  const x = setup(A, false);
+  x.assistant.live = {
+    conversationId: A, turnId: "terminal-turn", messageId: "reply", terminal: "completed",
+    cursor: 3, localReplyKey: "pending-save", blocks: [{ id: "b", index: 0, text: "Complete reply" }],
+  };
+  x.harness.render();
+  const list = x.all().find((node) => node.type === "FlatList")!;
+  const item = list.props.data.at(-1);
+  const row = elements(expand(list.props.renderItem({ item, index: list.props.data.length - 1 })));
+  assert.equal(row.find((node) => node.type === "ReplyBody")?.props.text, "Complete reply");
+  assert.equal(row.some((node) => node.type === "AssistantTurnStatus"), false);
   x.harness.unmount();
 });
 
