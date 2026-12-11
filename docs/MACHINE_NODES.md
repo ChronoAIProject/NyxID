@@ -839,10 +839,14 @@ logging to a website and then hand back the control to nyxbot".
     dedicated X11 `CLIPBOARD` selection connection. Its `TARGETS` reply
     advertises `TARGETS`, `UTF8_STRING`, `STRING`, `TEXT`, `text/plain` and
     `text/plain;charset=utf-8`. Both MIME targets receive the chunk's UTF-8 bytes.
-    The node sends `Shift+Insert` with guaranteed `Shift` release and polls
-    controller authority while it waits up to 10 seconds for the first text
-    reply. It continues serving the chunk until requests have been quiet for
-    500 ms, with a 2-second deadline from the first text reply. If either
+    Before claiming the selection, the node gives the application time to
+    process recently typed keys. Each injected XTest key press or release from
+    typing adds 0.6 ms to this allowance, which decreases with elapsed time and
+    is capped at 10 seconds. With no pending allowance, the node proceeds
+    immediately. It sends `Shift+Insert` once, releases `Shift` and waits up
+    to 10 seconds for the first text reply. It polls controller authority
+    throughout both waits. It continues serving the chunk until requests have
+    been quiet for 500 ms, with a 2-second deadline from the first text reply. If either
     deadline expires, a supported conversion fails, or the node loses selection
     ownership during the handshake, it logs the failing stage and emits an
     `input_error` with reason `paste_not_accepted`.
