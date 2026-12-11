@@ -5445,12 +5445,42 @@ mod tests {
         }
     }
 
+    const MODEL_FIELD_PATTERN: &str =
+        r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:";
+
+    #[test]
+    fn model_field_scanner_accepts_scoped_visibility() {
+        let source = r"
+            struct Model {
+                private_field: String,
+                pub public_field: String,
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
+            }
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields: Vec<_> = field_regex
+            .captures_iter(source)
+            .map(|capture| capture.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "private_field",
+                "public_field",
+                "crate_field",
+                "parent_field",
+                "module_field",
+            ]
+        );
+    }
+
     #[test]
     fn every_personal_owner_selector_names_a_model_or_document_field() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
         let mut fields = BTreeSet::new();
-        let field_regex =
-            regex::Regex::new(r"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:").unwrap();
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
         fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
             let Ok(entries) = fs::read_dir(path) else {
                 return;
