@@ -19,6 +19,7 @@ struct Provider {
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
     attempts: AtomicUsize,
+    wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
 }
 #[async_trait]
@@ -124,6 +125,17 @@ impl LagoApi for Provider {
     async fn tax_config(&self, _: &str, _: &str) -> AppResult<LagoTaxConfig> {
         Ok(super::super::taxes::zero_config())
     }
+    async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
+        self.wallet_checks.fetch_add(1, Ordering::SeqCst);
+        if self.available.load(Ordering::SeqCst)
+            && customer_id == self.owner
+            && wallet_id == "test-wallet"
+        {
+            Ok(())
+        } else {
+            Err(unavailable("Sandbox wallet proof rejected by fixture"))
+        }
+    }
     async fn sandbox_subscription(
         &self,
         subscription: &str,
@@ -167,6 +179,9 @@ async fn fixture(name: &str) -> Fixture {
         super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
     ));
     crate::db::ensure_indexes(&db).await.unwrap();
+    crate::services::billing::sandbox_usage::schema::migrate(&db)
+        .await
+        .unwrap();
     let owner = Uuid::new_v4().to_string();
     db.collection::<crate::models::user::User>("users")
         .insert_one(crate::test_utils::test_user(&owner, UserType::Person))
@@ -262,6 +277,7 @@ async fn fixture(name: &str) -> Fixture {
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
         attempts: AtomicUsize::new(0),
+        wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),
     });
     super::super::sandbox_rates::ensure_indexes(&db)
@@ -705,6 +721,10 @@ async fn catalog_identity_drift_and_expired_quote_do_not_admit_usage() {
 
 mod admission;
 mod ingestion;
+mod raw_custody;
+mod raw_finance;
+mod raw_golden;
+mod raw_readiness;
 mod routes;
 mod settings;
 

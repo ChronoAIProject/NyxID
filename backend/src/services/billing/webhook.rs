@@ -570,14 +570,18 @@ async fn apply_provider_snapshot(
     session: &mut mongodb::ClientSession,
 ) -> AppResult<Option<WalletRefreshOutcome>> {
     let wallet_id = &snapshot.id;
-    let wallets = db.collection::<BillingWallet>(BILLING_WALLET);
-    let Some(wallet) = wallets
+    let wallets = db.collection::<bson::Document>(BILLING_WALLET);
+    let Some(wallet_document) = wallets
         .find_one(doc! { "_id": wallet_id, "active_settlement": bson::Bson::Null })
         .session(&mut *session)
         .await?
     else {
         return Ok(None);
     };
+    let has_sandbox_application =
+        wallet_document.contains_key(super::sandbox_financial_revision::REVISION_FIELD);
+    let wallet: BillingWallet = bson::from_document(wallet_document)
+        .map_err(|_| AppError::Internal("Unable to decode wallet for refresh".into()))?;
     // Reservation/settlement counters may advance while Lago is read. Use the
     // current pending amount below; only provider-visible acknowledgements and
     // balance changes invalidate the read. Millisecond comparison matches BSON.
@@ -614,6 +618,18 @@ async fn apply_provider_snapshot(
         .session(&mut *session)
         .await?
         == 0;
+    // Provider current usage may already include one delivery while another
+    // is pending. Publishing that snapshot with the full local exposure would
+    // count the acknowledged debit twice. The ack and application transactions
+    // both bump snapshot_generation, so the next read starts after the drain.
+    if has_sandbox_application
+        && !super::sandbox_financial_revision::can_publish_provider_balance(
+            db, session, &wallet, clear,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
     let pending = if clear {
         Credits::ZERO
     } else {

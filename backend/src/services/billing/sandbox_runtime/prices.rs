@@ -212,27 +212,43 @@ pub(super) async fn verify_provider(
     lago: &dyn super::super::lago_client::LagoApi,
     quote: &SandboxBillingQuote,
 ) -> AppResult<()> {
-    let codes = quote
-        .prices
+    verify_provider_prices(
+        lago,
+        &quote.lago_customer_id,
+        &quote.lago_subscription_id,
+        &quote.plan_code,
+        &quote.prices,
+    )
+    .await
+}
+
+pub(in crate::services::billing) async fn verify_provider_prices(
+    lago: &dyn super::super::lago_client::LagoApi,
+    customer_id: &str,
+    subscription_id: &str,
+    plan_code: &str,
+    prices: &[SandboxPriceSnapshot],
+) -> AppResult<()> {
+    let codes = prices
         .iter()
         .map(|p| p.lago_metric_code.clone())
         .collect::<Vec<_>>();
     let snapshot = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        lago.sandbox_subscription(&quote.lago_subscription_id, &codes),
+        lago.sandbox_subscription(subscription_id, &codes),
     )
     .await
     .map_err(|_| unavailable("Sandbox provider verification timed out"))??;
-    if snapshot.subscription.external_id != quote.lago_subscription_id
-        || snapshot.subscription.external_customer_id != quote.lago_customer_id
-        || snapshot.subscription.plan_code != quote.plan_code
+    if snapshot.subscription.external_id != subscription_id
+        || snapshot.subscription.external_customer_id != customer_id
+        || snapshot.subscription.plan_code != plan_code
         || snapshot.subscription.status != "active"
     {
         return Err(unavailable(
             "Sandbox subscription no longer matches its accepted quote",
         ));
     }
-    for price in &quote.prices {
+    for price in prices {
         let matching = snapshot
             .rates
             .iter()

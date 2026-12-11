@@ -147,13 +147,21 @@ fn check_breakdown(value: Option<&Value>, total: i64) -> Result<(), Finding> {
 }
 
 pub(in crate::services::billing) fn units(value: &Value) -> Result<i64, Finding> {
+    let micros = signed_units(value)?;
+    if micros < 0 {
+        return Err(Finding::InvalidUnits);
+    }
+    Ok(micros)
+}
+
+pub(in crate::services::billing) fn signed_units(value: &Value) -> Result<i64, Finding> {
     let text = match value {
         Value::String(text) => text.clone(),
         Value::Number(number) if number.is_i64() || number.is_u64() => number.to_string(),
         _ => return Err(Finding::InvalidUnits),
     };
     let quantity: Credits = text.parse().map_err(|_| Finding::InvalidUnits)?;
-    if quantity < Credits::ZERO || quantity.pico() % 1_000_000 != 0 {
+    if quantity.pico() % 1_000_000 != 0 {
         return Err(Finding::InvalidUnits);
     }
     quantity.legacy_micros().map_err(|_| Finding::InvalidUnits)
@@ -172,6 +180,17 @@ mod tests {
                 "units":"1000000001.250000", "events_count":3, "amount_cents":1000, "amount_currency":"USD",
                 "filters":[], "grouped_usage":[]}]
         }})
+    }
+
+    #[test]
+    fn signed_delivery_preserves_correction_precision() {
+        assert_eq!(signed_units(&json!(-2)), Ok(-2_000_000));
+        assert_eq!(signed_units(&json!("-2.001")), Ok(-2_001_000));
+        assert_eq!(
+            signed_units(&json!("-0.0000001")),
+            Err(Finding::InvalidUnits)
+        );
+        assert_eq!(units(&json!(-2)), Err(Finding::InvalidUnits));
     }
 
     #[test]

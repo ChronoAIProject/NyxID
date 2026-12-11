@@ -118,8 +118,15 @@ fn add(
     {
         projection.unverified_origin = true;
     }
-    let quantity = super::super::lago_client::current_usage::units(&receipt.properties.quantity)
-        .map_err(|_| invalid("Receipt quantity cannot be projected"))?;
+    use super::super::lago_client::current_usage;
+    // Sandbox corrections carry signed provider quantities. Their tariff
+    // code is pinned by the delivery verifier before the receipt is written.
+    let quantity = if super::super::sandbox_rates::is_usage_metric_code(&receipt.code) {
+        current_usage::signed_units(&receipt.properties.quantity)
+    } else {
+        current_usage::units(&receipt.properties.quantity)
+    }
+    .map_err(|_| invalid("Receipt quantity cannot be projected"))?;
     if receipt.code.trim().is_empty() || receipt.code.len() > 256 {
         return Err(invalid("Receipt metric cannot be projected"));
     }

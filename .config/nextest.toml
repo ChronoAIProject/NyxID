@@ -146,7 +146,8 @@ test(=tests::round2_stale_permissive_broker_read_failure_is_retryable) |
 test(=tests::broker_policy_reload_failure_expires_only_the_unhealthy_replica) |
 test(=services::channel_image_delivery::tests::channel_image_claims_fail_closed_on_uncommitted_and_committed_uncertain_writes) |
 test(=services::assistant_upload_retention::tests::cancelling_upload_deletion_during_get_more_preserves_chunks) |
-test(=services::audit_service::durability_tests::rejected_commit_does_not_report_success_or_publish_partial_revocation)
+test(=services::audit_service::durability_tests::rejected_commit_does_not_report_success_or_publish_partial_revocation) |
+test(=services::billing::sandbox_usage::application::mongo_tests::unknown_commit_replay_preserves_one_sandbox_debit)
 """
 threads-required = "num-cpus"
 

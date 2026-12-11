@@ -3099,12 +3099,68 @@ pub static ENTRIES: &[Entry] = &[
         why: "sandbox_billing_windows is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
+        collection: "sandbox_prepaid_policies_v1",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("shared policy configuration"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "sandbox_prepaid_policies_v1 holds versioned Sandbox-wide prepaid policy without owner identifiers.",
+    },
+    Entry {
         collection: "sandbox_rate_cards",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared or coordination record"),
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
         why: "sandbox_rate_cards is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+    },
+    Entry {
+        collection: "sandbox_usage_applications_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_applications_v1 retains deduplication and settlement evidence for applied metrics.",
+    },
+    Entry {
+        collection: "sandbox_usage_completeness_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_completeness_v1 retains immutable producer coverage proofs and their validation receipts.",
+    },
+    Entry {
+        collection: "sandbox_usage_events_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_events_v1 retains exact producer event bytes and their durable custody receipts.",
+    },
+    Entry {
+        collection: "sandbox_usage_fact_heads_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_fact_heads_v1 retains correction lineage and pinned prices for applied facts.",
+    },
+    Entry {
+        collection: "sandbox_usage_policy_epochs_v1",
+        owner: OwnerSelector::Fields(&["account_ref"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_policy_epochs_v1 retains immutable prospective billing cutoffs and evidence fences.",
+    },
+    Entry {
+        collection: "sandbox_usage_streams_v1",
+        owner: OwnerSelector::Fields(&["owner_fingerprint"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_streams_v1 retains opaque stream bindings and the custody and validation positions.",
     },
     Entry {
         collection: "saved_login_create_receipts",
@@ -5389,30 +5445,68 @@ mod tests {
         }
     }
 
+    const MODEL_FIELD_PATTERN: &str =
+        r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:";
+
     #[test]
-    fn every_personal_owner_selector_names_a_model_or_document_field() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
-        let mut fields = BTreeSet::new();
-        let field_regex =
-            regex::Regex::new(r"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:").unwrap();
-        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
-            let Ok(entries) = fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    gather(&path, fields, field_regex);
-                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
-                    && let Ok(source) = fs::read_to_string(path)
-                {
-                    for capture in field_regex.captures_iter(&source) {
-                        fields.insert(capture[1].to_owned());
-                    }
-                }
+    fn model_field_scanner_accepts_scoped_visibility() {
+        let source = r"
+            struct Model {
+                private_field: String,
+                pub public_field: String,
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
             }
-        }
-        gather(&root, &mut fields, &field_regex);
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields: Vec<_> = field_regex
+            .captures_iter(source)
+            .map(|capture| capture.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "private_field",
+                "public_field",
+                "crate_field",
+                "parent_field",
+                "module_field",
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "scoped_owner_fixture uses owner field missing_owner absent from model/document declarations"
+    )]
+    fn model_field_scanner_rejects_absent_owner_fields() {
+        let source = r"
+            struct Model {
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
+            }
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields = field_regex
+            .captures_iter(source)
+            .map(|capture| capture[1].to_owned())
+            .collect();
+        let entry = Entry {
+            collection: "scoped_owner_fixture",
+            owner: OwnerSelector::Fields(&[
+                "crate_field",
+                "parent_field",
+                "module_field",
+                "missing_owner",
+            ]),
+            ..ENTRIES[0]
+        };
+        assert_owner_fields_declared(&[entry], &fields);
+    }
+
+    fn assert_owner_fields_declared(entries: &[Entry], fields: &BTreeSet<String>) {
         let documented = BTreeSet::from([
             "actor".to_owned(),
             "usages".to_owned(),
@@ -5442,7 +5536,7 @@ mod tests {
             // The storage model is in services::openclaw_channel_service.
             "nyxid_user_id".to_owned(),
         ]);
-        for entry in ENTRIES {
+        for entry in entries {
             let OwnerSelector::Fields(owner_fields) = entry.owner else {
                 continue;
             };
@@ -5456,6 +5550,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_personal_owner_selector_names_a_model_or_document_field() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let mut fields = BTreeSet::new();
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    gather(&path, fields, field_regex);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
+                    && let Ok(source) = fs::read_to_string(path)
+                {
+                    for capture in field_regex.captures_iter(&source) {
+                        fields.insert(capture[1].to_owned());
+                    }
+                }
+            }
+        }
+        gather(&root, &mut fields, &field_regex);
+        assert_owner_fields_declared(ENTRIES, &fields);
     }
 
     #[test]

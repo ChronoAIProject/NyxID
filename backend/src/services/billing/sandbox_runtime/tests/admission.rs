@@ -48,6 +48,7 @@ async fn excluded_quotes_and_new_windows_do_not_read_paid_billing_dependencies()
         credential_generation: 0,
         service_id: Uuid::new_v4().to_string(),
         settings_revision: 1,
+        required_scope: WRITE_SCOPE,
     };
     let mut billing = BillingService::new(
         db.clone(),

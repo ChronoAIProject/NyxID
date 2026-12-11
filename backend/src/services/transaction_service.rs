@@ -1,5 +1,66 @@
 //! Bounded same-transaction commit retry with truthful indeterminate outcomes.
 use crate::errors::{AppError, AppResult};
+
+pub(crate) async fn begin_journaled(
+    db: &mongodb::Database,
+) -> mongodb::error::Result<mongodb::ClientSession> {
+    use mongodb::options::{Acknowledgment, ReadConcern, WriteConcern};
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .read_concern(ReadConcern::snapshot())
+        .write_concern(
+            WriteConcern::builder()
+                .w(Acknowledgment::Majority)
+                .journal(true)
+                .build(),
+        )
+        .await?;
+    Ok(session)
+}
+
+pub(crate) async fn finish<T, E: From<AppError>>(
+    session: &mut mongodb::ClientSession,
+    result: Result<T, E>,
+) -> Result<T, E> {
+    match result {
+        Ok(value) => {
+            commit(session).await?;
+            Ok(value)
+        }
+        Err(error) => {
+            if session.abort_transaction().await.is_err() {
+                tracing::debug!("Database transaction abort could not be confirmed");
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(crate) async fn run_journaled<C: Sync, T, E>(
+    db: &mongodb::Database,
+    context: &C,
+    operation: impl for<'a> Fn(
+        &'a mut mongodb::ClientSession,
+        &'a C,
+    ) -> futures::future::BoxFuture<'a, Result<T, E>>,
+    retry_aborted: impl Fn(&E) -> bool,
+) -> Result<T, E>
+where
+    E: From<mongodb::error::Error> + From<AppError>,
+{
+    for delay in [10, 20, 0] {
+        let mut session = begin_journaled(db).await?;
+        let result = operation(&mut session, context).await;
+        let retry = delay > 0 && result.as_ref().err().is_some_and(&retry_aborted);
+        let result = finish(&mut session, result).await;
+        if !retry {
+            return result;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
+    unreachable!("the final attempt returns its outcome")
+}
 /// Scoped lifecycle evidence handle. Readers never accept rollback-prone local
 /// completion markers; all nontransactional effects are majority acknowledged.
 /// Transactions must additionally set their own snapshot/majority concerns.

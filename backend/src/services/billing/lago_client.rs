@@ -364,6 +364,11 @@ pub trait LagoApi: Send + Sync {
             "Lago Sandbox subscription verification is not supported".into(),
         ))
     }
+    async fn verify_sandbox_wallet(&self, _customer_id: &str, _wallet_id: &str) -> AppResult<()> {
+        Err(AppError::BillingProviderUnavailable(
+            "Lago Sandbox wallet verification is not supported".into(),
+        ))
+    }
     /// Per-unit rates for the plan's standard charges, used to refresh the
     /// local rate cache. Defaults to empty so fakes opt in explicitly.
     async fn plan_rates(&self, _plan_code: &str) -> AppResult<PlanRates> {
@@ -503,6 +508,7 @@ pub struct SandboxProviderSnapshot {
 
 pub(crate) mod external_purchases;
 mod sandbox;
+mod sandbox_wallet;
 
 /// A per-unit price from a Lago plan charge, converted to micro-credits
 /// (1 credit = 1 USD, matching the wallet rate_amount NyxID provisions).
@@ -1609,6 +1615,11 @@ impl LagoApi for LagoClient {
             .await
     }
 
+    async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
+        self.verify_sandbox_wallet_impl(customer_id, wallet_id)
+            .await
+    }
+
     async fn wallet_transaction_invoices(
         &self,
         wallet_id: &str,
@@ -2437,6 +2448,9 @@ impl LagoEvent {
             .and_then(|funding| funding.lago_billable_quantity_micros)
         {
             Some(micros) => decimal_quantity_value(micros.max(0)),
+            None if super::sandbox_usage::application::is_raw_origin(row) => {
+                serde_json::Value::from(quantity)
+            }
             None => serde_json::Value::from(quantity.max(0)),
         };
         let properties = LagoEventProperties {
