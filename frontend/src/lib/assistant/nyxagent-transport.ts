@@ -340,6 +340,15 @@ export class NyxAgentTransport {
   /** Per reply: its folded decisions, kept by reference while unchanged. */
   private decisionViews = new Map<string, { key: string; rows: readonly NyxAgentAcknowledgement[] }>();
 
+  private hasSavedCheckpoint(id: string, turn: ActiveTurn, rows: readonly NyxAgentMessage[]) {
+    const replyId = turn.reply?.message_id;
+    if (!replyId) return !!findTurnReply(rows, turn.turn_id);
+    const keys = this.replyKeys.get(id)?.get(turn.turn_id)?.replies;
+    const replyKey = keys?.get(replyId);
+    return rows.some((row) => row.role === "assistant" && !row.voice && row.via !== "voice" &&
+      row.turn_id === turn.turn_id && (row.id === replyId || (replyKey && keys?.get(row.id) === replyKey)));
+  }
+
   private rememberReplyKeys(id: string, turnId: string, live?: LiveTurn, polledReplyId?: string) {
     const turns = this.replyKeys.get(id) ?? new Map<string, TurnReplyKeys>();
     const keys = turns.get(turnId) ?? { pending: live?.replyKey ?? turnReplyKey(id, turnId), replies: new Map<string, string>() };
@@ -594,7 +603,8 @@ export class NyxAgentTransport {
     const live = this.live.get(id);
     const activeTurn = page.conversation.active_turn;
     const possibleReplies = (existing?.messages ?? []).filter((message) => !live?.baseMessageIds.has(message.id));
-    if (activeTurn && (!live || liveReplies(live).length < 2) && findTurnReply(possibleReplies, activeTurn.turn_id, activeTurn.reply?.message_id)) {
+    const streamStillActive = !!live && !!activeTurn && activeTurn.turn_id === live.streamTurnId;
+    if (activeTurn && !streamStillActive && this.hasSavedCheckpoint(id, activeTurn, possibleReplies)) {
       // A reconnect can return an active snapshot of an already saved reply.
       page.conversation.active_turn = existing?.conversation.active_turn ?? null;
     }
@@ -619,7 +629,8 @@ export class NyxAgentTransport {
       const allRepliesSaved = !!keys && [...keys.replies.values()].every((key) => matchedKeys.has(key));
       const interrupted = settledInterruptedTurn(page, turnId);
       // A saved earlier reply cannot end the reader for a later reply in the turn.
-      const candidate = allRepliesSaved && active ? active
+      const candidate = streamStillActive ? undefined
+        : allRepliesSaved && active ? active
         : keys && keys.replies.size > 1 ? undefined
         : findTurnReply(stored, turnId, live.replyId) ?? interrupted;
       const settled = candidate && !live.baseMessageIds.has(candidate.id) ? candidate : undefined;
@@ -656,7 +667,8 @@ export class NyxAgentTransport {
       before_seq,
       messages: [...merged.values()].sort((a, b) => a.seq - b.seq),
     };
-    if (checkpoint && (!live || liveReplies(live).length < 2) && findTurnReply(history.messages.filter((message) => !live?.baseMessageIds.has(message.id)), checkpoint.turn_id, checkpoint.reply?.message_id)) {
+    if (checkpoint && !streamStillActive &&
+        this.hasSavedCheckpoint(id, checkpoint, history.messages.filter((message) => !live?.baseMessageIds.has(message.id)))) {
       history.conversation.active_turn = null;
     }
     this.histories.set(id, history);
@@ -908,7 +920,8 @@ export class NyxAgentTransport {
       }
       for (const [turnId, rows] of candidates) {
         const identity = keys.get(turnId)!;
-        const matches = replyKeysForRows(identity, rows, !live || turnId !== liveTurnId);
+        const matches = replyKeysForRows(identity, rows,
+          turnId !== polledTurn?.turn_id && (!live || turnId !== liveTurnId));
         for (const [messageId, renderKey] of matches) savedRenderKeys.set(messageId, renderKey);
       }
       messages = messages.map((message) => {
