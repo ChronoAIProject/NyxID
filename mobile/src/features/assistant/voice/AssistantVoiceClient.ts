@@ -135,14 +135,15 @@ export interface AssistantVoiceClientOptions {
   clock?: VoiceClientClock;
 }
 
-const defaultClock: VoiceClientClock = {
+const defaultClock = {
+  now: () => performance.now(),
   setInterval: (callback, ms) => setInterval(callback, ms),
   clearInterval: (handle) =>
     clearInterval(handle as ReturnType<typeof setInterval>),
   setTimeout: (callback, ms) => setTimeout(callback, ms),
   clearTimeout: (handle) =>
     clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
+} satisfies VoiceClientClock;
 
 const simulatorMicrophoneMessage =
   "A test microphone is active. Select a real microphone and try again.";
@@ -551,7 +552,7 @@ export class AssistantVoiceClient {
   }
 
   private now() {
-    return this.clock.now?.() ?? Date.now();
+    return this.clock.now?.() ?? defaultClock.now();
   }
 
   private controlDisconnected(socket: VoiceControlSocket) {

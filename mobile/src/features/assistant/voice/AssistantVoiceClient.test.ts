@@ -207,7 +207,7 @@ class Clock implements VoiceClientClock {
   }
 }
 
-function setup() {
+function setup({ useDefaultClock = false } = {}) {
   const media = new Media();
   const socket = new Socket();
   const clock = new Clock();
@@ -282,7 +282,7 @@ function setup() {
     conversationId,
     media,
     api,
-    clock,
+    clock: useDefaultClock ? undefined : clock,
     createSocket: async (path, signal) => {
       paths.push(path);
       return responses.socket(signal);
@@ -1388,6 +1388,44 @@ test("socket loss immediately disables input, ends once and never reconnects", a
 
 function recoverySnapshot(socket: Socket, changes: Partial<VoiceSession> = {}) {
   socket.receive({ type: "snapshot", session: session(changes), captions: [], tasks: [] });
+}
+
+for (const offset of [-60_000, 60_000]) {
+  test(`the native default clock preserves the heartbeat budget after a ${offset} ms wall-clock jump`, async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    let elapsed = 0;
+    let wall = 1_000_000;
+    context.mock.method(performance, "now", () => elapsed);
+    context.mock.method(Date, "now", () => wall);
+    const advance = async (ms: number) => {
+      elapsed += ms;
+      wall += ms;
+      context.mock.timers.tick(ms);
+      await setImmediate();
+    };
+    const e = setup({ useDefaultClock: true });
+    await e.open("openai_live", "automatic");
+    await advance(1_000);
+    assert.deepEqual(e.socket.events().map(({ type }) => type), ["heartbeat"]);
+    await advance(500);
+    wall += offset;
+
+    const replacement = new Socket();
+    e.responses.socket = async () => replacement;
+    e.socket.onclose!();
+    assert.equal(e.client.isClosed, false);
+    assert.equal(e.media.input, false);
+    await advance(1_000);
+    assert.equal(e.paths.length, 2);
+    assert.equal(e.paths[0], e.paths[1]);
+    await advance(28_499);
+    assert.equal(e.client.isClosed, false);
+    await advance(1);
+    assert.equal(e.client.isClosed, true);
+    assert.equal(replacement.closed, 1);
+    assert.equal(e.media.closed, 1);
+    assert.equal(e.media.input, false);
+  });
 }
 
 test("recovery keeps the latest Mute while an earlier Unmute response is outstanding", async () => {

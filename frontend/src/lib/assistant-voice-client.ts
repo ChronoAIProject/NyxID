@@ -32,6 +32,8 @@ export type VoiceConnectionStatus =
   | "ready"
   | "reconnecting";
 
+const heartbeatIntervalMs = 1_000;
+
 /** Media is ephemeral; only the server's sideband can admit work or usage. */
 export class AssistantVoiceClient {
   private grok?: GrokAudio;
@@ -401,6 +403,7 @@ export class AssistantVoiceClient {
     if (this.recoveryExpired()) return;
     if (this.connectionStatus !== "reconnecting") this.setStatus("connecting");
     const openedAt = performance.now();
+    const openedAtWall = Date.now();
     this.controlsReady = false;
     const url = new URL(
       apiUrl(`${this.path()}/${this.session.id}/stream`),
@@ -476,12 +479,22 @@ export class AssistantVoiceClient {
         const previous = this.session;
         if (!previous || !isCurrentVoiceSession(snapshot.session, previous)) return;
         const active = snapshot.session.state === "active" && !snapshot.session.end_requested;
+        const restoring = active && this.reconnectDeadline !== undefined;
+        // A snapshot queued on this replacement socket may predate wake on
+        // browsers whose monotonic clocks stop during sleep.
+        if (
+          restoring &&
+          Date.now() - openedAtWall - (performance.now() - openedAt) >= heartbeatIntervalMs
+        ) {
+          disconnected();
+          return;
+        }
         if (
           snapshot.session.generation !== previous.generation ||
           snapshot.session.muted || snapshot.session.input_muted || !active
         ) this.held = false;
         this.session = snapshot.session;
-        if (this.reconnectDeadline !== undefined && active) {
+        if (restoring) {
           if (!this.sendHeartbeat(socket)) {
             disconnected();
             return;
@@ -547,7 +560,7 @@ export class AssistantVoiceClient {
       if (!this.controlsReady || this.reconnectDeadline !== undefined) return;
       if (socket.readyState !== WebSocket.OPEN && !this.peer) return;
       if (!this.sendHeartbeat(socket)) disconnected();
-    }, 1000);
+    }, heartbeatIntervalMs);
   }
   private sendHeartbeat(socket: WebSocket) {
     if (!this.session || socket.readyState !== WebSocket.OPEN) return false;
@@ -678,12 +691,11 @@ export class AssistantVoiceClient {
   }
   async mute(muted: boolean) {
     if (!this.session || this.closed) return;
-    if (this.controlPending && !this.peer) return;
     // Keep the input gate closed across the in-flight command and any newer intent.
     this.pendingMute = muted;
     if (this.controlPending) return;
     this.controlPending = true;
-    if (muted || this.peer) this.hold(false);
+    this.hold(false);
     this.updateInput();
     try {
       while (this.pendingMute !== undefined && this.session && !this.closed) {
@@ -700,13 +712,13 @@ export class AssistantVoiceClient {
           if (this.closed || !this.session) return;
           if (next.id !== this.session.id) throw new Error("Voice session changed");
           if (isCurrentVoiceSession(next, this.session)) this.session = next;
-          if (this.peer && desiredMute && !this.session.muted)
+          if (desiredMute && !this.session.muted)
             throw new Error("Mute was not confirmed");
         } catch {
           if (this.closed) return;
           if (!desiredMute && this.pendingMute !== undefined) continue;
           this.onError("Voice controls changed. End this call and reconnect.");
-          if (this.peer && desiredMute) {
+          if (desiredMute) {
             void this.end();
             this.dispose();
             return;
