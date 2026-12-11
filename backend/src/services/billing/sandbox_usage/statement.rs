@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Error,
-    contract::{Basis, Interval, MINUTE, Number, Owner, text, uuid, valid_digest},
+    contract::{Basis, Interval, MINUTE, Number, Owner, require, text, uuid, valid_digest},
 };
 
 const MAX_ITEMS: usize = 256;
@@ -15,7 +15,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Statement, Error> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(1) => Statement::from_value(value).map_err(|_| Error::Invalid),
+        Some(1) => Statement::from_value(value),
         Some(_) => Err(Error::Unsupported),
         None => Err(Error::Invalid),
     }
@@ -145,25 +145,17 @@ fn valid_resource(resource: &Resource) -> bool {
     text(&resource.id) && text(&resource.generation)
 }
 
-fn require(condition: bool, reason: &'static str) -> Result<(), &'static str> {
-    condition.then_some(()).ok_or(reason)
-}
-
 impl Statement {
     /// The caller supplies JSON parsed at its strict wire boundary. Re-serialization
     /// checks explicit nullable fields and the exact canonical scalar representation.
-    fn from_value(value: serde_json::Value) -> Result<Self, &'static str> {
-        let statement: Self =
-            serde_json::from_value(value.clone()).map_err(|_| "invalid_statement")?;
-        require(
-            serde_json::to_value(&statement).map_err(|_| "invalid_statement")? == value,
-            "noncanonical_statement_shape",
-        )?;
+    fn from_value(value: serde_json::Value) -> Result<Self, Error> {
+        let statement: Self = serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
+        require(serde_json::to_value(&statement).map_err(|_| Error::Invalid)? == value)?;
         statement.validate()?;
         Ok(statement)
     }
 
-    fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), Error> {
         require(
             self.schema_version == 1
                 && uuid(&self.statement_id)
@@ -172,7 +164,6 @@ impl Statement {
                 && text(&self.producer_namespace)
                 && text(&self.sandbox_id)
                 && self.owner.valid(),
-            "invalid_statement_identity",
         )?;
         require(
             (self.revision.0 == 1) == self.previous_statement_digest.is_none()
@@ -180,13 +171,12 @@ impl Statement {
                     .previous_statement_digest
                     .as_deref()
                     .is_none_or(valid_digest),
-            "invalid_statement_predecessor",
         )?;
         let minute_end = self
             .minute_start_ms
             .0
             .checked_add(MINUTE)
-            .ok_or("invalid_minute")?;
+            .ok_or(Error::Invalid)?;
         require(
             minute_end <= i64::MAX as u64
                 && self.minute_start_ms.0.is_multiple_of(MINUTE)
@@ -194,7 +184,6 @@ impl Statement {
                 && self.scope.start_ms.0 >= self.minute_start_ms.0
                 && self.scope.end_ms.0 <= minute_end
                 && self.scope.start_ms < self.scope.end_ms,
-            "invalid_minute_scope",
         )?;
         require(
             match self.start_boundary {
@@ -206,31 +195,26 @@ impl Statement {
                 Boundary::Retirement | Boundary::EpochEnd => true,
                 _ => false,
             },
-            "invalid_scope_boundary",
         )?;
         require(
             self.capture_revision.0 > 0
                 && self.projected_revision == self.capture_revision
                 && self.capture_through_ms.0.is_multiple_of(1000)
                 && self.capture_through_ms >= self.scope.end_ms,
-            "incomplete_capture_projection",
         )?;
-        require(
-            self.producer_hold.as_deref().is_none_or(|reason| {
-                !reason.is_empty()
-                    && reason.len() <= 128
-                    && reason.bytes().all(|byte| {
-                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
-                    })
-            }),
-            "invalid_producer_hold",
-        )?;
+        require(self.producer_hold.as_deref().is_none_or(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 128
+                && reason
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        }))?;
         self.validate_positions()?;
         let expected = self.expected_contributions()?;
         self.validate_facts_and_contributions(&expected)
     }
 
-    fn validate_positions(&self) -> Result<(), &'static str> {
+    fn validate_positions(&self) -> Result<(), Error> {
         let expected = match self.basis {
             Basis::Allocated => &[Basis::Allocated][..],
             Basis::Measured => &[Basis::Allocated, Basis::Measured][..],
@@ -253,17 +237,11 @@ impl Statement {
                     .len()
                     == self.positions.len()
                 && (self.basis == Basis::Measured) == self.measured_mapping_revision.is_some(),
-            "invalid_stream_positions",
         )
     }
 
-    fn expected_contributions(
-        &self,
-    ) -> Result<BTreeSet<(Dimension, Resource, Interval)>, &'static str> {
-        require(
-            !self.timeline.is_empty() && self.timeline.len() <= MAX_ITEMS,
-            "invalid_timeline_bound",
-        )?;
+    fn expected_contributions(&self) -> Result<BTreeSet<(Dimension, Resource, Interval)>, Error> {
+        require(!self.timeline.is_empty() && self.timeline.len() <= MAX_ITEMS)?;
         let mut cursor = self.scope.start_ms;
         let mut previous = None;
         let mut expected = BTreeSet::new();
@@ -279,7 +257,6 @@ impl Statement {
                     && previous.is_none_or(|revision| revision < slice.source_revision)
                     && slice.compute.as_ref().is_none_or(valid_resource)
                     && slice.home.as_ref().is_none_or(valid_resource),
-                "invalid_lifecycle_timeline",
             )?;
             for (dimension, resource) in [
                 (Dimension::Cpu, &slice.compute),
@@ -293,44 +270,33 @@ impl Statement {
             previous = Some(slice.source_revision);
             cursor = slice.interval.end_ms;
         }
-        require(cursor == self.scope.end_ms, "lifecycle_gap")?;
+        require(cursor == self.scope.end_ms)?;
         Ok(expected)
     }
 
     fn validate_facts_and_contributions(
         &self,
         expected: &BTreeSet<(Dimension, Resource, Interval)>,
-    ) -> Result<(), &'static str> {
-        require(
-            self.facts.len() <= MAX_ITEMS && self.contributions.len() <= 3 * MAX_ITEMS,
-            "statement_item_bound",
-        )?;
+    ) -> Result<(), Error> {
+        require(self.facts.len() <= MAX_ITEMS && self.contributions.len() <= 3 * MAX_ITEMS)?;
         require(
             self.facts
                 .windows(2)
                 .all(|items| items[0].fact_id < items[1].fact_id),
-            "noncanonical_fact_set",
         )?;
-        let target_stream = &self
-            .positions
-            .last()
-            .ok_or("invalid_stream_positions")?
-            .stream_id;
+        let target_stream = &self.positions.last().ok_or(Error::Invalid)?.stream_id;
         let facts = self
             .facts
             .iter()
             .map(|fact| (&fact.fact_id, fact))
             .collect::<BTreeMap<_, _>>();
-        require(
-            self.facts.iter().all(|fact| {
-                &fact.stream_id == target_stream
-                    && uuid(&fact.fact_id)
-                    && uuid(&fact.event_id)
-                    && valid_digest(&fact.event_digest)
-                    && fact.evidence_revision.0 > 0
-            }),
-            "invalid_fact_reference",
-        )?;
+        require(self.facts.iter().all(|fact| {
+            &fact.stream_id == target_stream
+                && uuid(&fact.fact_id)
+                && uuid(&fact.event_id)
+                && valid_digest(&fact.event_digest)
+                && fact.evidence_revision.0 > 0
+        }))?;
         let mut contributors = BTreeSet::new();
         let mut intervals: BTreeMap<_, Vec<&Interval>> = BTreeMap::new();
         for contribution in &self.contributions {
@@ -357,18 +323,15 @@ impl Statement {
                         .binding_revisions
                         .iter()
                         .all(|revision| revision.0 > 0),
-                "invalid_contribution",
             )?;
             match contribution.kind {
-                ContributionKind::Lifecycle => require(
-                    expected.contains(&key) && contributors.insert(key),
-                    "unexpected_or_duplicate_contribution",
-                )?,
+                ContributionKind::Lifecycle => {
+                    require(expected.contains(&key) && contributors.insert(key))?
+                }
                 ContributionKind::Residual => require(
                     self.basis == Basis::Measured
                         && !expected.contains(&key)
                         && !contribution.facts.is_empty(),
-                    "invalid_residual_contribution",
                 )?,
             }
             require(
@@ -379,10 +342,9 @@ impl Statement {
                         | Coverage::Partial
                         | Coverage::Estimated
                 ) || !contribution.facts.is_empty(),
-                "coverage_without_fact",
             )?;
             for id in &contribution.facts {
-                require(facts.contains_key(id), "unknown_fact_reference")?;
+                require(facts.contains_key(id))?;
             }
             intervals
                 .entry((contribution.dimension, &contribution.resource))
@@ -395,9 +357,8 @@ impl Statement {
                 values
                     .windows(2)
                     .all(|items| items[0].end_ms <= items[1].start_ms),
-                "overlapping_contributions",
             )?;
         }
-        require(&contributors == expected, "incomplete_contributor_set")
+        require(&contributors == expected)
     }
 }
