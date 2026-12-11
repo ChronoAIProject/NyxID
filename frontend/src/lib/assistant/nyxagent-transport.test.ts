@@ -1839,6 +1839,104 @@ describe("live reply cursor gaps", () => {
     }
   });
 
+  it("replays newer deltas from a lagging checkpoint before the stream ends", async () => {
+    let page = checkpoint(7, "I found ");
+    const read = vi.fn(() => json(page));
+    const reply = await openReply(read);
+    try {
+      const withheld = Array.from({ length: 12 }, (_, i) => delta(9 + i, ` [${9 + i}]`));
+      reply.emit(...withheld);
+      await vi.waitFor(() => expect(reply.transport.getHistory(id)?.conversation.active_turn?.reply?.cursor).toBe(7));
+      expect(reply.content()).toBe("I found ");
+
+      page = checkpoint(12, "Checkpoint through 12");
+      await reply.transport.history(id);
+      const repaired = "Checkpoint through 12 [13] [14] [15] [16] [17] [18] [19] [20]";
+      expect(reply.content()).toBe(repaired);
+      reply.emit(delta(20, " duplicate"), delta(21, " next"), delta(21, " duplicate"), delta(22, " last"));
+      await vi.waitFor(() => expect(reply.content()).toBe(`${repaired} next last`));
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(reply.posts).toHaveBeenCalledOnce();
+    } finally {
+      await reply.finish(23);
+    }
+  });
+
+  it("requests history again at a second gap and keeps the remaining deltas for replay", async () => {
+    const read = vi.fn(() => json(checkpoint(8, "I found two ")));
+    const reply = await openReply(read);
+    try {
+      reply.emit(delta(9, "issues"), delta(10, "."), delta(12, "Fixed"), delta(13, " both."));
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      expect(reply.content()).toBe("I found two issues.");
+      read.mockImplementation(() => json(checkpoint(11, "I found two issues. ")));
+      await reply.transport.history(id);
+      expect(reply.content()).toBe("I found two issues. Fixed both.");
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      await reply.finish(14);
+    }
+  });
+
+  it("ignores a newer checkpoint for another block of the live turn", async () => {
+    let page = checkpoint(20, "Another block");
+    page.conversation.active_turn!.reply!.block_id = "other-block";
+    const reply = await openReply(() => json(page));
+    try {
+      reply.emit(delta(9, "issues."));
+      await vi.waitFor(() => expect(reply.transport.getHistory(id)).toBeDefined());
+      expect(reply.content()).toBe("I found ");
+      page = checkpoint(8, "I found two ");
+      await reply.transport.history(id);
+      expect(reply.content()).toBe("I found two issues.");
+    } finally {
+      await reply.finish(10);
+    }
+  });
+
+  it.each([
+    ["count", Array.from({ length: 513 }, (_, i) => delta(9 + i, "."))],
+    ["bytes", [delta(9, "界".repeat(128 * 1024)), delta(10, ".")]],
+  ] as const)("waits for a covering checkpoint after exceeding the buffer %s limit", async (_, withheld) => {
+    const lastCursor = withheld[withheld.length - 1]!.cursor;
+    let page = checkpoint(lastCursor - 1, "Lagging checkpoint");
+    const reply = await openReply(() => json(page));
+    try {
+      reply.emit(...withheld);
+      await vi.waitFor(() => expect(reply.transport.getHistory(id)?.conversation.active_turn?.reply?.cursor).toBe(lastCursor - 1));
+      expect(reply.content()).toBe("I found ");
+      page = checkpoint(lastCursor, "Covering checkpoint");
+      await reply.transport.history(id);
+      reply.emit(delta(lastCursor + 1, " plus live text"));
+      await vi.waitFor(() => expect(reply.content()).toBe("Covering checkpoint plus live text"));
+    } finally {
+      await reply.finish(lastCursor + 2);
+    }
+  });
+
+  it("waits for a covering checkpoint after overflow when message.started was also lost", async () => {
+    let page = checkpoint(5, "Lagging checkpoint");
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => endpoint.endsWith("/turns")
+      ? new Response(new ReadableStream({ start(controller) {
+        stream = controller;
+        stream.enqueue(sseBytes(runningStatus, delta(6, "x".repeat(128 * 1024))));
+      } })) : json(page);
+    const transport = new NyxAgentTransport();
+    const sending = transport.send(id, "Question", vi.fn());
+    try {
+      await vi.waitFor(() => expect(transport.getHistory(id)).toBeDefined());
+      expect(transport.session(id).messages.at(-1)?.content).toBe("");
+      page = checkpoint(6, "Covering checkpoint");
+      await transport.history(id);
+      expect(transport.session(id).messages.at(-1)?.content).toBe("Covering checkpoint");
+    } finally {
+      stream.enqueue(sseBytes({ event: "turn.completed", cursor: 7, turn_id: "turn", status: "completed", error: null }));
+      stream.close();
+      await sending;
+    }
+  });
+
   it("holds the intact prefix through stale checkpoints and further gaps until a poll covers the text", async () => {
     let page = checkpoint(7, "I found ");
     const read = vi.fn(() => json(page));
@@ -1851,10 +1949,10 @@ describe("live reply cursor gaps", () => {
     expect(read).toHaveBeenCalledOnce();
     page = checkpoint(9, "I found two issues.");
     await reply.transport.history(id);
-    expect(reply.content()).toBe("I found ");
+    expect(reply.content()).toBe("I found two issues.");
     page = checkpoint(11, "Unrelated reply", "another-turn");
     await reply.transport.history(id);
-    expect(reply.content()).toBe("I found ");
+    expect(reply.content()).toBe("I found two issues.");
     page = checkpoint(11, "I found two issues. Both appeared on Friday.");
     await reply.transport.history(id);
     expect(reply.content()).toBe("I found two issues. Both appeared on Friday.");
