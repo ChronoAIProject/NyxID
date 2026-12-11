@@ -240,8 +240,8 @@ describe("desktop paste chunking and limits", () => {
     expect(planDesktopPaste("\n".repeat(8192), 0, false).kind).toBe("legacy_limit");
   });
 
-  it("caps legacy slow typing at 650 Unicode code points above U+00FF", () => {
-    const text = "ÿ\n\t".repeat(700) + "🌿".repeat(649) + "Ā";
+  it("caps legacy slow typing at 250 Unicode code points above U+00FF", () => {
+    const text = "ÿ\n\t".repeat(700) + "🌿".repeat(249) + "Ā";
     expect(planDesktopPaste(text, 0, false).kind).toBe("ok");
     expect(planDesktopPaste(text + "中", 0, false).kind).toBe("legacy_limit");
   });

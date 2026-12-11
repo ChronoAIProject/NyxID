@@ -169,7 +169,7 @@ export function MachineDesktopPrivacyNotice({
                 {holdsControl ? translateUi("Hand back to resume navigation") : translateUi("Resume navigation")}
               </Button>
             </>
-          ) : <p>{translateUi("Update the machine, then reload this page before resuming desktop input.")}</p>}
+          ) : <p>{translateUi("The machine has reached its limit for hiding typed text from the agent. Restart the NyxID node on this machine to clear the limit. The agent may then see text typed before the restart.")}</p>}
         </>
       )}
     </div>

@@ -27,6 +27,13 @@ pub(super) enum DeliveryOutcome {
     Uncertain,
 }
 
+pub(super) enum ControlPreflight {
+    Ready,
+    FinishField,
+    CancelInFlight,
+    RefuseUncertain,
+}
+
 #[derive(Default)]
 pub(in super::super) struct OwnerField {
     text: Zeroizing<String>,
@@ -122,6 +129,15 @@ impl OwnerField {
             NativeDelivery::InFlight { .. } | NativeDelivery::Uncertain => {
                 Err(DesktopInputFailure::DeliveryUncertain)
             }
+        }
+    }
+
+    pub(super) fn control_preflight(&self) -> ControlPreflight {
+        match self.delivery {
+            NativeDelivery::Confirmed if self.can_expire() => ControlPreflight::Ready,
+            NativeDelivery::Confirmed => ControlPreflight::FinishField,
+            NativeDelivery::InFlight { .. } => ControlPreflight::CancelInFlight,
+            NativeDelivery::Uncertain => ControlPreflight::RefuseUncertain,
         }
     }
 

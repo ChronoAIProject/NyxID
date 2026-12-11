@@ -144,7 +144,11 @@ impl TestDesktopFixture {
         }
         let request =
             Self::signed_request("test-node", Operation::DesktopInput, parameters, secret);
-        let payload = serde_json::to_vec(&request).unwrap();
+        Self::encode_input(session_id, sequence, &request)
+    }
+
+    fn encode_input(session_id: Uuid, sequence: u64, request: &Request) -> Vec<u8> {
+        let payload = serde_json::to_vec(request).unwrap();
         Frame {
             kind: Kind::Input,
             end: false,
@@ -157,6 +161,10 @@ impl TestDesktopFixture {
     }
 
     async fn recv_activity_json(&mut self) -> Value {
+        self.recv_activity().await.1
+    }
+
+    async fn recv_activity(&mut self) -> (u64, Value) {
         let msg = tokio::time::timeout(Duration::from_secs(5), self.outbound.recv())
             .await
             .expect("timed out waiting for desktop frame")
@@ -167,7 +175,7 @@ impl TestDesktopFixture {
         let frame = Frame::decode(&bytes).unwrap();
         assert_eq!(frame.kind, Kind::DesktopActivity);
         assert_eq!(frame.id, self.session_id);
-        serde_json::from_slice(frame.bytes).unwrap()
+        (frame.sequence, serde_json::from_slice(frame.bytes).unwrap())
     }
 }
 

@@ -927,7 +927,7 @@ it.each([undefined, false])("refuses a long paste after reconnecting with chunk 
   const alert = screen.getByRole("alert");
   expect(alert).toHaveTextContent(/older NyxID/i);
   expect(alert).toHaveTextContent(/8,?192/);
-  expect(alert).toHaveTextContent(/650/);
+  expect(alert).toHaveTextContent(/250/);
   expect(alert).toHaveTextContent(/update/i);
 
   const singleFrame = "a".repeat(8192);
@@ -1070,7 +1070,7 @@ it("tracks bytes already typed in the current field across heartbeats and resets
 });
 
 it("surfaces node input refusal frames while in control without disconnecting the panel", async () => {
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="input-refusals-node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
@@ -1146,6 +1146,20 @@ it("surfaces node input refusal frames while in control without disconnecting th
     }),
   );
   expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
+        input_tool: "press_key",
+        reason: "redactor_full",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/limit for hiding typed text from the agent/i);
+  expect(screen.getByRole("alert")).toHaveTextContent(/restart the NyxID node on this machine/i);
+  expect(screen.getByRole("alert")).toHaveTextContent(/agent may then see text typed before the restart/i);
 });
 
 it("warns without sending partial chunks when the WebSocket buffer is full", async () => {

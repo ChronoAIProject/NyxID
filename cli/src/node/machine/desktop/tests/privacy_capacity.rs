@@ -1,10 +1,24 @@
 use super::*;
+use nyxid_machine::text::Redactor;
 
 fn form(index: usize) -> String {
     format!(
         "START---{}T{index:09}-final-approved",
         "reviewed QA 已签收 ✅📦\n".repeat(405),
     )
+}
+
+fn fill_available_owner_budget(registry: &mut Redactor) -> Vec<String> {
+    let mut committed = Vec::new();
+    for index in 0..128 {
+        let field = form(index);
+        match registry.register(&field) {
+            Ok(()) => committed.push(field),
+            Err("scrub registry full") => return committed,
+            Err(error) => panic!("owner budget fixture: {error}"),
+        }
+    }
+    panic!("owner budget fixture did not reach the capacity limit")
 }
 
 #[tokio::test]
@@ -17,13 +31,10 @@ async fn capacity_refuses_before_text_and_pauses_the_queued_keys() {
     }))
     .await;
 
-    let prior_forms = (0..4).map(form).collect::<Vec<_>>();
-    {
+    let prior_forms = {
         let mut registry = fixture.runtime.redactor.lock().await;
-        for field in &prior_forms {
-            registry.register(field).expect("four long fields fit");
-        }
-    }
+        fill_available_owner_budget(&mut registry)
+    };
 
     let field = form(4);
     let split = field.floor_char_boundary(OWNER_TYPE_TEXT_CHUNK_MAX_BYTES);
@@ -79,7 +90,7 @@ async fn admitted_field_commits_before_tab_when_other_writers_fill_capacity() {
         Ok(())
     }))
     .await;
-    let text = form(5);
+    let text = form(128);
     let split = text.floor_char_boundary(OWNER_TYPE_TEXT_CHUNK_MAX_BYTES);
     let frame = fixture.binary_input_frame(
         1,
@@ -95,10 +106,10 @@ async fn admitted_field_commits_before_tab_when_other_writers_fill_capacity() {
         .unwrap();
     {
         let mut registry = fixture.runtime.redactor.lock().await;
-        for index in 0..3 {
-            registry.register_credential(&form(index)).unwrap();
-        }
-        assert!(registry.register_credential(&form(3)).is_err());
+        fill_available_owner_budget(&mut registry);
+        registry
+            .register_credential("independent credential")
+            .unwrap();
     }
     for (sequence, tool, args) in [
         (2, "type_text", json!({"text": &text[split..]})),
@@ -128,30 +139,109 @@ async fn admitted_field_commits_before_tab_when_other_writers_fill_capacity() {
 
 #[tokio::test]
 async fn failed_field_commit_keeps_owner_exclusion_and_pending_text() {
-    use nyxid_machine::text::Redactor;
-
-    let fixture = TestDesktopFixture::new(Arc::new(|_, _| Ok(()))).await;
+    let mut fixture =
+        TestDesktopFixture::new(Arc::new(|_, _| panic!("unexpected native input"))).await;
     let mut foreign = Redactor::default();
     {
         let mut session = fixture.runtime.desktop.session.lock().await;
         let active = session.as_mut().unwrap();
+        active.last_input_sequence = 40;
         active
             .owner_field
             .append(&mut foreign, "test field")
             .unwrap();
     }
-    let reply = fixture.runtime.handle(TestDesktopFixture::signed_request(
-        "test-node", Operation::DesktopControl,
-        json!({"session_id": fixture.session_id, "viewer_id":"owner-1", "owner":false, "revision":2}),
-        &fixture.secret,
-    ), &fixture.secret).await;
-    assert_eq!(reply["error"]["reason"], "redactor_full");
-    assert!(fixture.runtime.owner_in_control());
-    let session = fixture.runtime.desktop.session.lock().await;
-    let active = session.as_ref().unwrap();
-    assert_eq!(active.controller.as_deref(), Some("owner-1"));
-    assert_eq!(active.control_revision, 1);
-    assert!(!active.owner_field.is_empty());
+    let epoch = *fixture.runtime.owner_control.borrow();
+    let frame_revision = fixture
+        .runtime
+        .desktop
+        .session
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .frame_revision;
+    for sequence in [41, 42] {
+        let enter = fixture.binary_input_frame(
+            sequence,
+            1,
+            "press_key",
+            json!({"key": "ENTER"}),
+            &fixture.secret,
+        );
+        fixture.runtime.binary(&enter).await;
+        assert_eq!(
+            fixture.recv_activity_json().await["reason"],
+            "redactor_full"
+        );
+        let reply = fixture.runtime.handle(TestDesktopFixture::signed_request(
+            "test-node", Operation::DesktopControl,
+            json!({"session_id": fixture.session_id, "viewer_id":"owner-1", "owner":false, "revision":2}),
+            &fixture.secret,
+        ), &fixture.secret).await;
+        assert_eq!(reply["error"]["reason"], "redactor_full");
+        assert_eq!(*fixture.runtime.owner_control.borrow(), epoch);
+        assert!(fixture.runtime.owner_in_control());
+        let session = fixture.runtime.desktop.session.lock().await;
+        let active = session.as_ref().unwrap();
+        assert_eq!(active.controller.as_deref(), Some("owner-1"));
+        assert_eq!(active.control_revision, 1);
+        assert_eq!(active.last_input_sequence, sequence);
+        assert_eq!(active.frame_revision, frame_revision);
+        assert!(!active.owner_field.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn refusal_after_controller_change_reaches_new_owner_in_order() {
+    let mut fixture =
+        TestDesktopFixture::new(Arc::new(|_, _| panic!("unexpected native input"))).await;
+    fill_available_owner_budget(&mut *fixture.runtime.redactor.lock().await);
+    for (viewer, owner, revision) in [("owner-1", false, 2), ("owner-2", true, 3)] {
+        let control = json!({
+            "session_id": fixture.session_id, "viewer_id": viewer,
+            "owner": owner, "revision": revision,
+        });
+        fixture.runtime.desktop_control(&control).await.unwrap();
+    }
+    // An old owner's frame cannot consume the new owner's sequence or emit a notice.
+    let stale =
+        fixture.binary_input_frame(1, 1, "type_text", json!({"text": "x"}), &fixture.secret);
+    fixture.runtime.binary(&stale).await;
+    for (sequence, tool, arguments) in [
+        (1, "type_text", json!({"text": "x"})),
+        (2, "press_key", json!({"key": "ENTER"})),
+    ] {
+        let request = TestDesktopFixture::signed_request(
+            "test-node",
+            Operation::DesktopInput,
+            json!({
+                "display": "secure", "session_id": fixture.session_id, "viewer_id": "owner-2",
+                "revision": 3, "tool": tool, "arguments": arguments,
+            }),
+            &fixture.secret,
+        );
+        fixture
+            .runtime
+            .binary(&TestDesktopFixture::encode_input(
+                fixture.session_id,
+                sequence,
+                &request,
+            ))
+            .await;
+    }
+    let (first_seq, first) = fixture.recv_activity().await;
+    let (second_seq, second) = fixture.recv_activity().await;
+    assert_eq!(second_seq, first_seq + 1);
+    assert_eq!(first["input_tool"], "type_text");
+    assert_eq!(first["reason"], "redactor_full");
+    assert_eq!(first["text_not_inserted"], true);
+    assert_eq!(second["input_tool"], "press_key");
+    assert_eq!(second["reason"], "redactor_full");
+    assert_eq!(second["input_paused"], true);
+    assert!(second.get("text_not_inserted").is_none());
+    assert!(fixture.outbound.try_recv().is_err());
+    fixture.runtime.shutdown().await;
 }
 
 #[tokio::test]
@@ -227,13 +317,10 @@ async fn renewed_controller_restores_navigation_without_resetting_capacity() {
         Ok(())
     }))
     .await;
-    let prior = (0..4).map(form).collect::<Vec<_>>();
-    {
+    let prior = {
         let mut registry = fixture.runtime.redactor.lock().await;
-        for field in &prior {
-            registry.register(field).unwrap();
-        }
-    }
+        fill_available_owner_budget(&mut registry)
+    };
     let input = |revision, tool, arguments| {
         json!({
             "session_id":fixture.session_id, "viewer_id":"owner-1", "revision":revision,

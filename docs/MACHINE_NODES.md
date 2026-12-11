@@ -399,13 +399,14 @@ model knows when to use them. Names:
   - Process-wide session redaction covers node-injected credentials across all
     machine outputs — saved-login values of any non-empty length (including
     6-digit TOTP codes) and job-bound service gateway tokens — plus owner
-    desktop input of at least 8 UTF-8 bytes. The registry shares its 1 MiB
-    pattern budget across displays, separated contexts, and credential
-    writers. It counts committed patterns and field reservations together.
-    Patterns remain protected through hand-back, panel reopening, and node
-    reconnect. A daemon restart clears memory while remote browser, job,
-    and file copies can survive. A fresh disposable isolated environment
-    starts with a fresh registry and no retained input.
+    desktop input of at least 8 UTF-8 bytes. The node budgets 1 MiB of stored
+    patterns for credentials and a separate 4 MiB for owner text, including
+    encodings in each budget. Displays and separated contexts share the
+    owner budget. Pending fields reserve capacity in that budget before
+    insertion. Registration refuses new patterns that exceed available space.
+    Registered values stay protected through hand-back, panel reopening, and
+    node reconnect until the node process exits. Restart clears the registry.
+    The agent may then see earlier text retained in the browser, jobs, or files.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -805,11 +806,17 @@ logging to a website and then hand back the control to nyxbot".
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
     up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
     chunk to native input, it reserves the worst-case redaction cost for that
-    field. The node commits the confirmed field before `click`, `drag`,
-    non-`BACKSPACE` `press_key`, `hotkey`, or control change. Hand-back,
-    disconnect, and context disposal cancel in-flight delivery while owner
-    exclusion holds. A refusal proven to occur before native dispatch retains
-    the last confirmed value. An ambiguous delivery holds the field and its
+    field from the owner-text budget. The node commits confirmed text before
+    `click`, `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or a control
+    change. If protection
+    cannot commit, the node keeps the pending field and its reservation.
+    A refused control transition on a confirmed field retains the controller,
+    revision, sequence, frame state, and authority epoch. If an edit is in
+    flight, the control request instead advances the excluded epoch to cancel
+    the old operation while retaining controller and revision. Disconnect and
+    context disposal also cancel in-flight delivery while owner exclusion holds.
+    A refusal proven to occur before native dispatch retains the last confirmed
+    value. An ambiguous delivery holds the field and its
     reservation and refuses further input and controller changes for that
     desktop. Its first refusal reports `input_delivery_uncertain` with
     `input_paused` and leaves text arrival unconfirmed. The web viewer retains
@@ -825,11 +832,14 @@ logging to a website and then hand back the control to nyxbot".
     sending any frame, showing the paste size and remaining allowance.
     If the flag is absent or false, each paste must fit in one frame after
     accounting for JSON escaping, stay within the remaining field budget, and
-    contain at most 650 code points above U+00FF.
+    contain at most 250 code points above U+00FF.
     Older Linux nodes type characters missing from the X11 keymap inline while
-    reading their socket. At an estimated 45 ms per such character, 650 takes
-    about 29 seconds, leaving time for the following key in the 60-second
-    signature window. Actual timing depends on the keymap and machine load.
+    reading their socket, so they do not answer the backend's 10-second desktop
+    heartbeat until typing ends. The viewer closes a desktop after 30 seconds
+    without a heartbeat. At an estimated 45 ms per such character, 250 takes
+    about 11 seconds, which stays inside that window and leaves time for the
+    following key in the 60-second signature window. Actual timing depends on
+    the keymap and machine load.
     The viewer refuses the entire paste when it exceeds a legacy paste limit
     and explains that a machine update enables long pastes. The node
     processes binary `Kind::Input` frames strictly in FIFO sequence order per
@@ -843,8 +853,10 @@ logging to a website and then hand back the control to nyxbot".
     After reviewing the remote form, the owner can hand back and take control
     again to resume navigation on a newer controller revision. The viewer
     retains the warning through reconnect. Each new field still requires a
-    reservation. An older node's refusal carries no insertion receipt, so the
-    viewer asks the owner to verify the field and update the node.
+    reservation. A refusal without pause metadata carries no insertion receipt.
+    The viewer asks the owner to verify the remote form and explains that
+    restarting the node clears protection for earlier text that may still
+    exist in the remote environment.
     On Linux, `type_text` types a chunk directly through
     XTest when every character is producible by levels 0/1 of the active X11
     keyboard map; if any character is unmapped (such as CJK, emoji, or accented
@@ -1124,9 +1136,9 @@ machine's disk. Owner takeover (D15) stays available for everything else.
 - **Transport.** The value travels only inside a signed machine request
   (D5). The node holds it in memory only until it is typed, and does not log
   it.
-- **Output scrubbing.** For a period after typing (at least the desktop
-  session), every output the node returns from that machine has the typed
-  values replaced with `[redacted]`. That covers computer-tool text,
+- **Output scrubbing.** For the lifetime of the node process, including across
+  desktop sessions, the node replaces registered values with `[redacted]`
+  in text output from that machine. That covers computer-tool text,
   accessibility trees, command output, file reads and job output. It is
   defence in depth against a "show password" toggle or a page echoing the
   value.
@@ -1178,7 +1190,8 @@ machine's disk. Owner takeover (D15) stays available for everything else.
     - browsers already refuse to copy or cut from password fields.
   - **Defence in depth.** Output scrubbing covers the exact value and its
     common encodings (base64, base64url, hex, URL-encoding), from all outputs
-    of that machine, for the scrub period.
+    of that machine while the node process holds the value. Desktop hand-back
+    and session closure preserve registered values.
   - **The one stated residual:** a website that deliberately writes the
     password back into its page as ordinary text could make it visible on
     screen, like to a person sitting at the keyboard. The Saved logins page,

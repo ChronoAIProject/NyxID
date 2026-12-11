@@ -1,4 +1,5 @@
 use super::super::MachineError;
+use super::owner_field::ControlPreflight;
 use super::*;
 
 impl Runtime {
@@ -46,11 +47,23 @@ impl Runtime {
         } else {
             None
         };
-        // Flip admission and cancellation before any work that can wait.
+        match session.owner_field.control_preflight() {
+            ControlPreflight::Ready => {}
+            ControlPreflight::FinishField => {
+                // Keep the old controller and epoch until confirmed text is protected.
+                session
+                    .owner_field
+                    .finish(&mut *self.redactor.lock().await)?;
+            }
+            ControlPreflight::CancelInFlight => {
+                control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
+                return Err(DesktopInputFailure::DeliveryUncertain.into());
+            }
+            ControlPreflight::RefuseUncertain => {
+                return Err(DesktopInputFailure::DeliveryUncertain.into());
+            }
+        }
         control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
-        session
-            .owner_field
-            .finish(&mut *self.redactor.lock().await)?;
         if owner {
             session.owner_field.clear_pause();
         }

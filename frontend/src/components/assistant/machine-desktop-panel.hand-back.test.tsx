@@ -347,7 +347,8 @@ it("legacy privacy refusal remains visible across reconnect with honest copy", a
   socket.message({ type: "state", controller: "owner", controls: true });
   reportPrivacyRefusal(socket, false);
   expect(screen.getByRole("alert")).toHaveTextContent("some text or earlier actions may already have arrived");
-  expect(screen.getByRole("alert")).toHaveTextContent("Update the machine");
+  expect(screen.getByRole("alert")).toHaveTextContent(/agent may then see text typed before the restart/i);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(/this text was not entered/i);
   expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
   act(() => socket.onclose?.({ code: 1006 }));
   act(() => vi.advanceTimersByTime(1500));
