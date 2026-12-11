@@ -1948,7 +1948,7 @@ async fn proxy_request_through_pool(
         .ok_or(AppError::ServicePoolDeadlineExceeded { attempts: vec![] })?;
     let body = tokio::time::timeout(
         body_remaining,
-        read_proxy_request_body(request, state.config.proxy_max_body_size),
+        read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user)),
     )
     .await
     .map_err(|_| AppError::ServicePoolDeadlineExceeded { attempts: vec![] })??;
@@ -5030,7 +5030,9 @@ async fn execute_resolved_proxy_inner<'a>(
             crate::services::machine_gateway_service::stream_upload(request, limit)?;
         (bytes::Bytes::new(), None, Some(body), Some(meter))
     } else {
-        let bytes = read_proxy_request_body(request, state.config.proxy_max_body_size).await?;
+        let bytes =
+            read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user))
+                .await?;
         (bytes, None, None, None)
     };
 
@@ -8800,8 +8802,13 @@ fn apply_agent_attribution_headers(
 async fn read_proxy_request_body(
     request: Request<Body>,
     max_body_size: usize,
+    caller: Option<&AuthUser>,
 ) -> AppResult<bytes::Bytes> {
-    super::body_limit::read_request_body(request, max_body_size, "Proxy").await
+    let caller = caller.map(|auth_user| super::body_limit::BodyCaller {
+        user_id: auth_user.user_id,
+        api_key_id: auth_user.api_key_id.as_deref(),
+    });
+    super::body_limit::read_request_body_for(request, max_body_size, "Proxy", caller).await
 }
 
 fn is_codex_transport_path(path: &str) -> bool {
@@ -10773,7 +10780,7 @@ mod tests {
         let body_size = 1024 * 1024 + 1;
         let request = Request::new(Body::from(vec![b'x'; body_size]));
 
-        let body = read_proxy_request_body(request, 2 * 1024 * 1024)
+        let body = read_proxy_request_body(request, 2 * 1024 * 1024, None)
             .await
             .expect("proxy limit, not the app-wide default, controls raw proxy bodies");
 
@@ -10785,7 +10792,7 @@ mod tests {
         let max_body_size = 1024;
         let request = Request::new(Body::from(vec![b'x'; max_body_size + 1]));
 
-        let error = read_proxy_request_body(request, max_body_size)
+        let error = read_proxy_request_body(request, max_body_size, None)
             .await
             .expect_err("oversize proxy body must fail");
 
@@ -10801,7 +10808,7 @@ mod tests {
         ]);
         let request = Request::new(Body::from_stream(chunks));
 
-        let error = read_proxy_request_body(request, max_body_size)
+        let error = read_proxy_request_body(request, max_body_size, None)
             .await
             .expect_err("chunked oversize proxy body must fail");
 
