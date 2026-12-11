@@ -904,12 +904,40 @@ it("preserves exact frame sequence order for Ctrl+L followed immediately by URL 
   );
 });
 
+it("refuses a long paste on a connection without chunk support and accepts a smaller retry", async () => {
+  render(<MachineDesktopPanel nodeId="node" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  const canvas = screen.getByLabelText(/Machine screen/);
+  await grantControl(socket, canvas);
+
+  const handover = "handover" + "reviewed QA 已签收 ✅📦\n".repeat(405) + "qamxgly6np-final-approved";
+  pasteText(canvas, handover);
+  expect(socket.send).not.toHaveBeenCalled();
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/older NyxID/i);
+  expect(alert).toHaveTextContent(/8,?192/);
+  expect(alert).toHaveTextContent(/650/);
+  expect(alert).toHaveTextContent(/update/i);
+
+  pasteText(canvas, "short note");
+  fireEvent.keyDown(canvas, { key: "Tab" });
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(decodeInputFrames(socket).map((frame) => [frame.sequence, frame.arguments])).toEqual([
+    [1n, { text: "short note" }],
+    [2n, { key: "TAB" }],
+    [3n, { key: "ENTER" }],
+  ]);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 it("splits a 9,383-character paste into ordered node-safe frames without truncating", async () => {
   render(<MachineDesktopPanel nodeId="node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
       type: "connected",
+      owner_paste_chunks: true,
       session_id: desktopSession,
       controller: "agent",
     }),
@@ -941,6 +969,7 @@ it("refuses an over-limit paste without sending any frames and shows the size an
   act(() =>
     socket.message({
       type: "connected",
+      owner_paste_chunks: true,
       session_id: desktopSession,
       controller: "agent",
     }),
@@ -962,6 +991,7 @@ it("splits multi-byte and newline-heavy pastes cleanly and ignores empty pastes"
   act(() =>
     socket.message({
       type: "connected",
+      owner_paste_chunks: true,
       session_id: desktopSession,
       controller: "agent",
     }),
@@ -992,6 +1022,7 @@ it("tracks bytes already typed in the current field across heartbeats and resets
   act(() =>
     socket.message({
       type: "connected",
+      owner_paste_chunks: true,
       session_id: desktopSession,
       controller: "agent",
     }),
@@ -1110,6 +1141,7 @@ it("warns without sending partial chunks when the WebSocket buffer is full", asy
   act(() =>
     socket.message({
       type: "connected",
+      owner_paste_chunks: true,
       session_id: desktopSession,
       controller: "agent",
     }),

@@ -1078,6 +1078,7 @@
   "This guidance may not have been applied. It will not be sent again automatically.": "此引導可能未被套用，且不會自動重新傳送。",
   "This key is shown only once. Copy and store it securely now.": "此金鑰僅顯示一次。請立即複製並妥善儲存。",
   "This machine is no longer available for access review. Refresh machine status or choose another machine.": "此機器已無法用於存取權限查看。請重新整理機器狀態或選擇其他機器。",
+  "This machine runs an older NyxID version. Each paste must fit in one input frame (up to {{limit}} UTF-8 bytes and {{count}} characters above U+00FF, such as Chinese characters or emoji). Try a smaller paste or update the machine to allow long pastes.": "這台機器執行的是舊版 NyxID。每次貼上的內容必須能放入一個輸入訊框（最多 {{limit}} 個 UTF-8 位元組，其中 U+00FF 以上的字元最多 {{count}} 個，例如漢字或表情符號）。請減少貼上的內容，或更新機器上的 NyxID 以支援貼上長文字。",
   "This machine's or saved login's confirmation setting asks.": "此機器或已儲存登入資訊的確認設定要求確認。",
   "This model can’t view images. Choose an image-capable model or describe the image in text.": "此模型無法檢視圖片。請選擇支援圖片的模型，或用文字描述圖片。",
   "This model request requires approval that this thread cannot present. Review Approval settings before retrying.": "此模型請求需要審批，但目前對話無法顯示審批。請先檢查審批設定，再重試。",
