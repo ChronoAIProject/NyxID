@@ -1662,6 +1662,30 @@ async fn server_run(cli: Cli) {
         });
     }
 
+    if config.connect_link_expiry_sweep_interval_secs > 0 {
+        let db = state.db.clone();
+        let keys = state.encryption_keys.clone();
+        let interval_secs = config.connect_link_expiry_sweep_interval_secs;
+        let max_body_bytes = config
+            .trigger_payload_max_bytes
+            .saturating_add(services::trigger_service::TRIGGER_ENVELOPE_OVERHEAD_BYTES);
+        services::shutdown::process().spawn_worker(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+                if let Err(error) =
+                    services::trigger_service::sweep_webhook_deliveries(&db, &keys, max_body_bytes)
+                        .await
+                {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Trigger webhook sweep failed"
+                    );
+                }
+            }
+        });
+    }
+
     // Bot links use their own sweep so slow receivers cannot delay connector links.
     if config.connect_link_expiry_sweep_interval_secs > 0 {
         let bot_link_state = state.clone();

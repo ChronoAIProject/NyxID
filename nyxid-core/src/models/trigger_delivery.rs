@@ -28,6 +28,11 @@ pub struct TriggerDeliveryRecord {
     pub status: TriggerDeliveryRecordStatus,
     pub attempts: u32,
     #[serde(default)]
+    pub source: super::trigger_schedule::TriggerSource,
+    /// Automatic cycles reserved. While pending, updated_at dates the current claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_cycles: Option<u32>,
+    #[serde(default)]
     pub last_status_code: Option<u16>,
     #[serde(default)]
     pub failure_reason: Option<String>,
@@ -83,6 +88,8 @@ mod tests {
             event_id: "event-id".to_string(),
             status: TriggerDeliveryRecordStatus::Pending,
             attempts: 0,
+            source: Default::default(),
+            dispatch_cycles: None,
             last_status_code: None,
             failure_reason: None,
             envelope_encrypted: Some(vec![1, 2, 3]),

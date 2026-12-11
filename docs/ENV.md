@@ -625,7 +625,7 @@ A missing global preference means approval is **Off**; owners choose **Writes on
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CONNECT_LINK_EXPIRY_SWEEP_INTERVAL_SECS` | `60` | Interval between sweeps that claim overdue app-bound connect links and dispatch `connect_link.expired`. Effective deadlines include the pinned OAuth/device finalization grace. `0` disables the sweep; query-time expiry remains active. |
+| `CONNECT_LINK_EXPIRY_SWEEP_INTERVAL_SECS` | `60` | Interval between sweeps that claim overdue app-bound connect links and dispatch `connect_link.expired`. Effective deadlines include the pinned OAuth/device finalization grace. This interval also controls recovery of interrupted [inbound trigger webhook deliveries](API.md#public-ingress). A value of `0` disables these sweeps. Query-time expiry remains active. |
 
 The same interval schedules an independent [bot-link recovery and delivery sweep](CHANNEL_BOT_RELAY.md#tracked-bot-connection-links). Setting it to `0` disables background recovery for both link types; request-time reconciliation remains available. Bot links add no environment variable.
 

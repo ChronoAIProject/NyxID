@@ -214,6 +214,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::nyxbot_response_recovery::primary::READINESS,
     super::nyxbot_dispatch_identity::READINESS,
     super::telegram_media_notice::READINESS,
+    super::trigger_service::RECOVERY_CAPABILITY,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
     super::feature_flag_service::CRASH_REPORTS_FLAG_KEY,
