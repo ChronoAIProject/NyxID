@@ -86,16 +86,17 @@ class Socket {
   readyState = 1;
   onmessage?: (e: { data: string | ArrayBuffer }) => void;
   onclose?: () => void;
+  onerror?: () => void;
   send = vi.fn();
   close = vi.fn();
-  constructor() {
+  constructor(readonly url: URL) {
     Socket.current = this;
   }
-  snapshot() {
+  snapshot(changes: Partial<typeof session> = {}) {
     this.onmessage?.({
       data: JSON.stringify({
         type: "snapshot",
-        session,
+        session: { ...session, ...changes },
         captions: [],
         tasks: [],
       }),
@@ -293,16 +294,24 @@ describe("voice media boundaries", () => {
       data: JSON.stringify({ type: "session.started" }),
     });
     const first = Socket.current;
-    first.snapshot();
+    first.snapshot({ control_revision: 2 });
     expect(track.enabled).toBe(true);
-    first.onclose?.();
+    const close = first.onclose;
+    first.onerror?.();
+    close?.();
     expect(track.enabled).toBe(false);
     expect(status).toHaveBeenLastCalledWith("reconnecting");
     expect(client.isClosed).toBe(false);
     await vi.advanceTimersByTimeAsync(1000);
     expect(Socket.current).not.toBe(first);
+    expect(Socket.current.url.href).toBe(first.url.href);
     first.snapshot();
+    Socket.current.snapshot({ id: crypto.randomUUID() });
+    Socket.current.snapshot({ generation: 0 });
+    Socket.current.snapshot({ control_revision: 1 });
     expect(track.enabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(28_999);
+    expect(Socket.current.send).not.toHaveBeenCalled();
     const recovered = { ...session, generation: 2 };
     Socket.current.onmessage?.({
       data: JSON.stringify({
@@ -319,9 +328,101 @@ describe("voice media boundaries", () => {
     );
     expect(client.isClosed).toBe(false);
     expect(track.enabled).toBe(true);
+    expect(JSON.parse(Socket.current.send.mock.calls[0][0])).toMatchObject({
+      type: "heartbeat",
+      generation: 2,
+    });
     expect(status).toHaveBeenLastCalledWith("ready");
+    expect(mocks.create).toHaveBeenCalledTimes(1);
     await client.end();
   });
+
+  it.each(["muted", "hold", "pending mute"])(
+    "keeps the input gate shut after reconnecting with %s",
+    async (mode) => {
+      const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+      await client.start({ ...preferences, input_mode: mode === "hold" ? "push_to_talk" : "automatic" });
+      const peer = Peer.current;
+      peer.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+      Socket.current.snapshot({ muted: mode === "muted" });
+      if (mode === "hold") client.hold(true);
+      expect(track.enabled).toBe(mode !== "muted");
+      let finishMute: (value: unknown) => void = () => {};
+      const mute = mode === "pending mute"
+        ? (mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishMute = resolve; })), client.mute(true))
+        : undefined;
+      Socket.current.onclose?.();
+      expect(track.enabled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      Socket.current.snapshot({ muted: mode === "muted" });
+      expect(track.enabled).toBe(false);
+      if (mute) {
+        finishMute({ ...session, control_revision: 1, muted: true });
+        await mute;
+        expect(track.enabled).toBe(false);
+      }
+      if (mode === "hold") {
+        client.hold(false);
+        expect(track.enabled).toBe(false);
+        client.hold(true);
+        expect(track.enabled).toBe(true);
+      }
+      expect(peer.close).not.toHaveBeenCalled();
+      await client.end();
+    },
+  );
+
+  it.each(["deadline", "retries", "media failure", "hang-up", "heartbeat send"])(
+    "ends recovery on %s and fences all late events",
+    async (reason) => {
+      const onSnapshot = vi.fn();
+      const onError = vi.fn();
+      const onClosed = vi.fn();
+      const client = new AssistantVoiceClient("thread", onSnapshot, onError, onClosed);
+      await client.start(preferences);
+      const peer = Peer.current;
+      peer.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+      Socket.current.snapshot();
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(Socket.current.send).toHaveBeenCalledTimes(1);
+      Socket.current.onclose?.();
+      await vi.advanceTimersByTimeAsync(1000);
+      const retry = Socket.current;
+      if (reason === "deadline" || reason === "heartbeat send") {
+        await vi.advanceTimersByTimeAsync(28_099);
+        expect(client.isClosed).toBe(false);
+        expect(retry.send).not.toHaveBeenCalled();
+        if (reason === "heartbeat send") {
+          retry.send.mockImplementation(() => { throw new Error("socket gone"); });
+          retry.snapshot();
+          expect(track.enabled).toBe(false);
+        }
+        await vi.advanceTimersByTimeAsync(1);
+      } else if (reason === "retries") {
+        for (const delay of [2000, 3000, 4000, 5000, 6000]) {
+          Socket.current.onclose?.();
+          await vi.advanceTimersByTimeAsync(delay);
+        }
+        Socket.current.onclose?.();
+      } else if (reason === "media failure") {
+        peer.connectionState = "failed";
+        peer.onconnectionstatechange?.();
+      } else await client.end();
+      expect(client.isClosed).toBe(true);
+      expect(track.stop).toHaveBeenCalledOnce();
+      expect(peer.close).toHaveBeenCalledOnce();
+      retry.snapshot();
+      Socket.current.onclose?.();
+      peer.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(track.enabled).toBe(false);
+      expect(onSnapshot).toHaveBeenCalledOnce();
+      expect(onClosed).toHaveBeenCalledOnce();
+      expect(mocks.create).toHaveBeenCalledOnce();
+      if (reason !== "hang-up")
+        expect(onError).toHaveBeenCalledWith(expect.stringContaining("Start a new call"));
+    },
+  );
 
   it("keeps media live when a newer server sends incompatible presentation rows", async () => {
     const error = vi.fn();

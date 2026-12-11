@@ -223,6 +223,8 @@ function setup(
     mediaAttempt: 1,
     starting: false,
     connected: input.active ?? false,
+    reconnecting: false,
+    recoverControlConnection: () => false,
     connectedAt: input.active ? Date.now() : undefined,
     disconnectedAt: undefined as number | undefined,
     inputEnabled: input.inputEnabled ?? input.active ?? false,
@@ -2310,6 +2312,28 @@ test("offline and focus loss finish local cleanup and return to text without cla
     assert.equal(f.voice.confirmedEnded, false);
     f.harness.unmount();
   }
+});
+
+test("the open call view shows Reconnecting after OpenAI loses network and keeps End available", async () => {
+  const f = setup({ active: true });
+  const original = f.media().key;
+  f.voice.recoverControlConnection = () => {
+    f.voice.reconnecting = true;
+    f.voice.inputEnabled = false;
+    return true;
+  };
+  f.setOnline(false);
+  f.harness.render();
+  assert.match(f.text(), /Reconnecting/);
+  assert.equal(f.media().key, original);
+  assert.deepEqual(f.events, []);
+  f.setOnline(true);
+  assert.match(f.text(), /Reconnecting/);
+  assert.deepEqual(f.starts(), []);
+  f.button("End voice").props.onPress();
+  await f.harness.settle();
+  assert.deepEqual(f.events, [["end"], ["close"]]);
+  f.harness.unmount();
 });
 
 test("reduced motion keeps the shared level line while retaining live status", () => {

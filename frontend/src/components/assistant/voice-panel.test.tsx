@@ -26,6 +26,7 @@ const mock = vi.hoisted(() => ({
   connectionStatus: "ready",
   error: null as string | null,
   connected: true,
+  hasConnected: false,
   options: [] as unknown[],
   end: vi.fn(),
   start: vi.fn(),
@@ -58,6 +59,7 @@ vi.mock("@tanstack/react-query", async (original) => ({
 vi.mock("@/hooks/use-assistant-voice", () => ({
   useAssistantVoice: () => ({
     connected: mock.connected,
+    hasConnected: mock.hasConnected,
     inputAccepting: mock.connected,
     activity: { input: 0, output: 0 },
     restoredEvent: null,
@@ -106,6 +108,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mock.queryClient = new QueryClient();
   mock.connected = true;
+  mock.hasConnected = false;
   mock.options = [];
   mock.optionsError = false;
   mock.starting = false;
@@ -907,6 +910,26 @@ it.each([
     expect(mock.hold).toHaveBeenLastCalledWith(true);
   },
 );
+
+it("shows Reconnecting and keeps End call available in the composer", () => {
+  mock.starting = true;
+  mock.connected = false;
+  mock.connectionStatus = "reconnecting";
+  render(<VoicePanel threadId="thread" onClose={vi.fn()} onViewChange={vi.fn()} />);
+  expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "End call", exact: true }));
+  expect(mock.end).toHaveBeenCalledOnce();
+});
+
+it("offers an explicit new call after an established call loses its connection", () => {
+  mock.connected = false;
+  mock.hasConnected = true;
+  mock.error = "Voice connection lost. Start a new call to reconnect.";
+  mock.options = [voiceOption];
+  render(<VoicePanel threadId="thread" onClose={vi.fn()} onViewChange={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "Start a new call" })).toBeEnabled();
+  expect(mock.start).not.toHaveBeenCalled();
+});
 
 it("2142 distinguishes a failed task from a user cancellation", () => {
   mock.tasks = [

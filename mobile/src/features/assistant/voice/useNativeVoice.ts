@@ -66,6 +66,7 @@ export function useNativeVoice(
   const [starting, setStarting] = useState(false);
   const [connected, setConnected] = useState(false);
   const [connectedAt, setConnectedAt] = useState<number>();
+  const [reconnecting, setReconnecting] = useState(false);
   const [disconnectedAt, setDisconnectedAt] = useState<number>();
   const [inputEnabled, setInputEnabled] = useState(false);
   const [holding, setHolding] = useState(false);
@@ -227,6 +228,7 @@ export function useNativeVoice(
     if (mounted.current) {
       setStarting(false);
       setConnected(false);
+      setReconnecting(false);
       setDisconnectedAt((previous) => previous ?? Date.now());
       setInputEnabled(false);
       setHolding(false);
@@ -274,6 +276,7 @@ export function useNativeVoice(
     conflictChecks.current = 0;
     reportError();
     setConnected(false);
+    setReconnecting(false);
     setInputEnabled(false);
     setStarting(false);
     setHolding(false);
@@ -650,6 +653,11 @@ export function useNativeVoice(
           setStarting(false);
           setConnected(true);
         },
+        onReconnecting: (value) => {
+          if (!valid() || current.current !== next) return;
+          setReconnecting(value);
+          if (value) setHolding(false);
+        },
         onInputChanged: (enabled) => {
           if (valid() && current.current === next) setInputEnabled(enabled);
         },
@@ -704,6 +712,7 @@ export function useNativeVoice(
           }
           setStarting(false);
           setConnected(false);
+          setReconnecting(false);
           setDisconnectedAt((previous) => previous ?? Date.now());
           setInputEnabled(false);
           setHolding(false);
@@ -1157,6 +1166,8 @@ export function useNativeVoice(
     mediaAttempt,
     starting,
     connected,
+    reconnecting,
+    recoverControlConnection: () => current.current?.recoverControlConnection() ?? false,
     connectedAt,
     disconnectedAt,
     inputEnabled,

@@ -9,6 +9,11 @@ import {
 import { GrokAudio } from "./grok-audio";
 import { api, apiClient, apiUrl, ApiError } from "./api-client";
 import {
+  isCurrentVoiceSession,
+  openAIControlRetryDelaysMs,
+  voiceHeartbeatWindowMs,
+} from "../../../shared/openaiVoiceRecovery";
+import {
   voiceStartedSchema,
   voiceStartFailureSchema,
   voiceSessionSchema,
@@ -41,11 +46,17 @@ export class AssistantVoiceClient {
   private abort = new AbortController();
   private heartbeat?: ReturnType<typeof setInterval>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private reconnectTimeout?: ReturnType<typeof setTimeout>;
+  private reconnectDeadline?: number;
+  private lastHeartbeatAt?: number;
   private reconnectAttempt = 0;
   private started = false;
   private controlsReady = false;
   private closed = false;
+  private disposed = false;
   private held = false;
+  private controlPending = false;
+  private connectedOnce = false;
   private speakerMuted = false;
   private connectionStatus?: VoiceConnectionStatus;
   private phaseStartedAt = 0;
@@ -258,13 +269,18 @@ export class AssistantVoiceClient {
         void this.resumeAudio();
       };
       peer.onconnectionstatechange = () => {
-        if (peer.connectionState === "failed") {
+        if (this.closed || this.peer !== peer) return;
+        if (
+          peer.connectionState === "failed" ||
+          (peer.connectionState === "closed" && this.reconnectDeadline !== undefined)
+        ) {
           this.onError(
-            this.started && this.controlsReady
+            this.connectedOnce
               ? "Voice connection lost. Start a new call to reconnect."
               : "WebRTC negotiation failed",
           );
           void this.end();
+          this.dispose();
         }
       };
       const events = peer.createDataChannel("oai-events");
@@ -381,9 +397,9 @@ export class AssistantVoiceClient {
   }
   private openControls() {
     if (!this.session || this.closed) return;
+    if (this.recoveryExpired()) return;
     if (this.connectionStatus !== "reconnecting") this.setStatus("connecting");
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    this.reconnectTimer = undefined;
+    const openedAt = Date.now();
     this.controlsReady = false;
     const url = new URL(
       apiUrl(`${this.path()}/${this.session.id}/stream`),
@@ -394,7 +410,7 @@ export class AssistantVoiceClient {
     this.controlSocket = socket;
     socket.binaryType = "arraybuffer";
     socket.onmessage = ({ data }) => {
-      if (this.closed || socket !== this.controlSocket) return;
+      if (this.closed || socket !== this.controlSocket || this.recoveryExpired()) return;
       let event: unknown;
       try {
         if (this.grok && data instanceof ArrayBuffer) {
@@ -410,7 +426,7 @@ export class AssistantVoiceClient {
         }
         event = JSON.parse(String(data));
       } catch {
-        this.recoverControlProtocol(socket);
+        this.recoverControlProtocol(socket, disconnected);
         return;
       }
       try {
@@ -452,14 +468,27 @@ export class AssistantVoiceClient {
         if (control.type !== "snapshot") return;
         const result = voiceSnapshotSchema.safeParse(event);
         if (!result.success) {
-          this.recoverControlProtocol(socket);
+          this.recoverControlProtocol(socket, disconnected);
           return;
         }
         const snapshot = result.data;
-        if (this.closed || snapshot.session.id !== this.session?.id) return;
-        this.controlsReady = true;
-        this.reconnectAttempt = 0;
+        const previous = this.session;
+        if (!previous || !isCurrentVoiceSession(snapshot.session, previous)) return;
+        const active = snapshot.session.state === "active" && !snapshot.session.end_requested;
+        if (
+          snapshot.session.generation !== previous.generation ||
+          snapshot.session.muted || snapshot.session.input_muted || !active
+        ) this.held = false;
         this.session = snapshot.session;
+        if (this.reconnectDeadline !== undefined && active) {
+          if (!this.sendHeartbeat(socket)) {
+            disconnected();
+            return;
+          }
+          this.clearReconnect();
+        }
+        this.controlsReady = true;
+        if (active || !this.peer) this.reconnectAttempt = 0;
         this.onSnapshot(snapshot);
         this.updateInput();
         if (
@@ -470,64 +499,111 @@ export class AssistantVoiceClient {
             this.onError(
               "The call ended during a server update; start a new call",
             );
+          else if (this.peer && snapshot.session.end_reason === "client_lost")
+            this.onError("Voice connection lost. Start a new call to reconnect.");
           this.dispose();
         }
       } catch {
-        this.recoverControlProtocol(socket);
+        this.recoverControlProtocol(socket, disconnected);
       }
     };
-    socket.onclose = () => {
+    const disconnected = () => {
       if (this.closed || socket !== this.controlSocket) return;
-      if (this.heartbeat) clearInterval(this.heartbeat);
+      this.closeControls();
       this.audioEnd = undefined;
       this.grok?.flush();
       this.controlsReady = false;
       this.held = false;
       this.updateInput();
       this.setStatus("reconnecting");
-      if (this.reconnectAttempt >= 6) {
-        this.onError("Voice control connection could not reconnect.");
-        // Losing transport is not a user End command. Heartbeat expiry owns
-        // server cleanup, and accepted work keeps its independent lifetime.
-        this.dispose();
+      if (this.peer && this.reconnectDeadline === undefined) {
+        this.reconnectDeadline = (this.lastHeartbeatAt ?? openedAt) + voiceHeartbeatWindowMs;
+        if (this.recoveryExpired()) return;
+        this.reconnectTimeout = setTimeout(
+          () => this.failControlRecovery(), this.reconnectDeadline - Date.now(),
+        );
+      }
+      const delays = this.peer ? openAIControlRetryDelaysMs : [1000, 2000, 4000, 8000, 15000, 30000];
+      const delay = delays[this.reconnectAttempt++];
+      if (delay === undefined) {
+        this.failControlRecovery();
         return;
       }
-      const delays = [1000, 2000, 4000, 8000, 15000, 30000];
-      const delay = delays[this.reconnectAttempt++];
       this.reconnectTimer = setTimeout(() => {
-        if (!this.closed) this.openControls();
+        this.reconnectTimer = undefined;
+        if (this.closed || this.recoveryExpired()) return;
+        try {
+          this.openControls();
+        } catch {
+          this.failControlRecovery();
+        }
       }, delay);
     };
+    socket.onclose = disconnected;
+    if (this.peer) socket.onerror = disconnected;
     this.heartbeat = setInterval(() => {
-      if (
-        socket.readyState === WebSocket.OPEN &&
-        this.session &&
-        this.controlsReady
-      )
-        socket.send(
-          JSON.stringify({
-            type: "heartbeat",
-            generation: this.session.generation,
-            revision: ++this.revision,
-            playback_ms:
-              this.grok?.watermark() ??
-              Math.max(0, Math.floor((this.audio?.currentTime ?? 0) * 1000)),
-            playback_audible:
-              !!this.audio &&
-              !this.audio.paused &&
-              !this.audio.muted &&
-              this.audio.volume > 0,
-          }),
-        );
+      if (this.closed || socket !== this.controlSocket) return;
+      if (!this.controlsReady || this.reconnectDeadline !== undefined) return;
+      if (socket.readyState !== WebSocket.OPEN && !this.peer) return;
+      if (!this.sendHeartbeat(socket)) disconnected();
     }, 1000);
+  }
+  private sendHeartbeat(socket: WebSocket) {
+    if (!this.session || socket.readyState !== WebSocket.OPEN) return false;
+    try {
+      socket.send(JSON.stringify({
+        type: "heartbeat",
+        generation: this.session.generation,
+        revision: ++this.revision,
+        playback_ms:
+          this.grok?.watermark() ??
+          Math.max(0, Math.floor((this.audio?.currentTime ?? 0) * 1000)),
+        playback_audible:
+          !!this.audio && !this.audio.paused && !this.audio.muted && this.audio.volume > 0,
+      }));
+    } catch {
+      return false;
+    }
+    this.lastHeartbeatAt = Date.now();
+    return true;
+  }
+  private recoveryExpired() {
+    if (this.reconnectDeadline === undefined || Date.now() < this.reconnectDeadline) return false;
+    this.failControlRecovery();
+    return true;
+  }
+  private failControlRecovery() {
+    if (this.closed) return;
+    this.onError(this.peer
+      ? "Voice connection lost. Start a new call to reconnect."
+      : "Voice control connection could not reconnect.");
+    // Server heartbeat expiry owns remote cleanup after transport loss.
+    this.dispose();
+  }
+  private closeControls() {
+    clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    const socket = this.controlSocket;
+    this.controlSocket = undefined;
+    socket?.close();
+  }
+  private clearReconnect() {
+    clearTimeout(this.reconnectTimer);
+    clearTimeout(this.reconnectTimeout);
+    this.reconnectTimer = this.reconnectTimeout = undefined;
+    this.reconnectDeadline = undefined;
   }
   /**
    * A forward-compatible server event must not turn into an implicit hang-up.
    * Drop this control socket and let the existing bounded reconnect path obtain
    * a fresh snapshot while the durable call keeps running on the server.
    */
-  private recoverControlProtocol(socket: WebSocket) {
+  private recoverControlProtocol(socket: WebSocket, disconnected: () => void) {
     if (this.closed || socket !== this.controlSocket) return;
+    if (this.peer) {
+      disconnected();
+      return;
+    }
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = undefined;
     this.audioEnd = undefined;
@@ -543,12 +619,18 @@ export class AssistantVoiceClient {
       !this.closed &&
       this.started &&
       this.controlsReady &&
-      this.session?.state === "active";
-    if (ready) this.setStatus("ready");
+      this.reconnectDeadline === undefined &&
+      this.session?.state === "active" &&
+      !this.session.end_requested;
+    if (ready) {
+      this.connectedOnce = true;
+      this.setStatus("ready");
+    }
     const enabled =
       ready &&
       !this.session?.muted &&
       !this.session?.input_muted &&
+      !this.controlPending &&
       (this.preferences?.input_mode === "automatic" || this.held);
     this.media?.getAudioTracks().forEach((t) => {
       t.enabled = enabled;
@@ -562,7 +644,10 @@ export class AssistantVoiceClient {
       pressed &&
       (!this.started ||
         !this.controlsReady ||
+        this.reconnectDeadline !== undefined ||
         this.session?.state !== "active" ||
+        this.session.end_requested ||
+        this.controlPending ||
         this.session.muted ||
         this.session.input_muted)
     )
@@ -591,23 +676,30 @@ export class AssistantVoiceClient {
     }
   }
   async mute(muted: boolean) {
-    if (!this.session || this.closed) return;
+    if (!this.session || this.closed || this.controlPending) return;
     if (muted) this.hold(false);
-    if (muted)
-      this.media?.getAudioTracks().forEach((t) => {
-        t.enabled = false;
-      });
+    this.controlPending = true;
+    this.updateInput();
     try {
-      this.session = voiceSessionSchema.parse(
+      const next = voiceSessionSchema.parse(
         await api.post(`${this.path()}/${this.session.id}/control`, {
           command_id: crypto.randomUUID(),
           expected_revision: this.session.control_revision,
           action: muted ? "mute" : "unmute",
         }),
       );
-      this.updateInput();
+      if (this.closed || !this.session) return;
+      if (isCurrentVoiceSession(next, this.session)) this.session = next;
     } catch {
+      if (this.closed) return;
       this.onError("Voice controls changed. End this call and reconnect.");
+      if (this.peer && muted) {
+        void this.end();
+        this.dispose();
+      }
+    } finally {
+      this.controlPending = false;
+      if (!this.closed) this.updateInput();
     }
   }
   async stopTask(id: string) {
@@ -621,7 +713,10 @@ export class AssistantVoiceClient {
     }
   }
   async end() {
+    const wasClosed = this.closed;
+    const recovering = this.connectionStatus === "reconnecting";
     this.closed = true;
+    this.clearReconnect();
     this.onInputGate(false);
     this.abort.abort();
     this.preparation?.close();
@@ -629,7 +724,7 @@ export class AssistantVoiceClient {
       this.capture?.close();
       this.meter?.close();
     }
-    this.onClosed();
+    if (!wasClosed) this.onClosed();
     this.media?.getTracks().forEach((t) => {
       t.enabled = false;
     });
@@ -641,6 +736,7 @@ export class AssistantVoiceClient {
       this.dispose();
       return;
     }
+    if (recovering) this.dispose();
     try {
       await api.post(`${this.path()}/${session.id}/control`, {
         command_id: crypto.randomUUID(),
@@ -650,11 +746,13 @@ export class AssistantVoiceClient {
     } catch {
       /* Server heartbeat expiry still closes the call. Never retry session creation. */
     } finally {
-      setTimeout(() => this.dispose(), 5000);
+      if (!this.disposed) setTimeout(() => this.dispose(), 5000);
     }
   }
   private dispose() {
-    this.onClosed();
+    if (this.disposed) return;
+    this.disposed = true;
+    const wasClosed = this.closed;
     this.closed = true;
     this.onInputGate(false);
     this.abort.abort();
@@ -663,13 +761,12 @@ export class AssistantVoiceClient {
       this.capture?.close();
       this.meter?.close();
     }
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
-    if (this.heartbeat) clearInterval(this.heartbeat);
+    this.clearReconnect();
     this.peer?.close();
     this.grok?.close();
-    this.controlSocket?.close();
+    this.closeControls();
     this.audio?.pause();
     if (this.audio) this.audio.srcObject = null;
+    if (!wasClosed) this.onClosed();
   }
 }
