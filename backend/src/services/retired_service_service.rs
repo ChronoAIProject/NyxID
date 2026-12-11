@@ -8,8 +8,11 @@ use crate::models::downstream_service::{COLLECTION_NAME, DownstreamService};
 pub const RETIRED_CATEGORY: &str = "retired_platform_vendor";
 
 pub fn is_retired(service: &DownstreamService) -> bool {
-    service.service_category == RETIRED_CATEGORY
-        || (service.service_category == "internal" && service.slug.starts_with("platform-"))
+    is_retired_category(&service.service_category, &service.slug)
+}
+
+pub(super) fn is_retired_category(category: &str, slug: &str) -> bool {
+    category == RETIRED_CATEGORY || (category == "internal" && slug.starts_with("platform-"))
 }
 
 pub fn require_available(service: &DownstreamService) -> AppResult<()> {

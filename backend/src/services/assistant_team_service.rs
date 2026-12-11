@@ -639,6 +639,29 @@ async fn agent_roster(
     include_destroyed: bool,
 ) -> AppResult<(Vec<AssistantAgent>, bool)> {
     let owners = super::org_agent_service::visible_owners(db, owner).await?;
+    roster_for_owners(db, owner, include_destroyed, owners).await
+}
+
+pub(crate) async fn conversation_agents(
+    db: &Database,
+    owner: &str,
+    memberships: &[crate::models::org_membership::OrgMembership],
+) -> AppResult<Vec<AssistantAgent>> {
+    let owners =
+        super::org_agent_service::visible_membership_owners(db, owner, memberships).await?;
+    let (mut agents, _) = roster_for_owners(db, owner, true, owners).await?;
+    if !agents.iter().any(|a| a.user_id == owner && a.is_nyxbot()) {
+        agents.insert(0, ensure_nyxbot(db, owner).await?);
+    }
+    Ok(agents)
+}
+
+async fn roster_for_owners(
+    db: &Database,
+    owner: &str,
+    include_destroyed: bool,
+    owners: Vec<String>,
+) -> AppResult<(Vec<AssistantAgent>, bool)> {
     let scope =
         doc! {"user_id": {"$in": owners}, "$or": [{"user_id": owner}, {"kind": "specialist"}]};
     let collection = db.collection::<AssistantAgent>(AGENTS);

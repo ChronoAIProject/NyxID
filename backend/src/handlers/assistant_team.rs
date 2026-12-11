@@ -4983,11 +4983,14 @@ pub async fn get_settings(
 ) -> AppResult<Json<SettingsResponse>> {
     super::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &owner).await?;
-    Ok(Json(
-        SettingsResponse::for_person(&state.db, &owner, settings::get(&state.db, &owner).await?)
-            .await?,
-    ))
+    let features = engine::require_enabled_features(&state.db, &owner).await?;
+    let eligible = features
+        .iter()
+        .any(|key| key == crate::services::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY);
+    Ok(Json(SettingsResponse::new(
+        settings::get(&state.db, &owner).await?,
+        eligible,
+    )))
 }
 
 #[derive(Deserialize)]

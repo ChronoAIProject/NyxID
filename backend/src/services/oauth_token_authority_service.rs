@@ -247,8 +247,8 @@ async fn source_session(
     reads: &mut AuthorityReads<'_>,
     user_id: &str,
     session_id: &str,
-) -> AppResult<()> {
-    let _: Session = reads
+) -> AppResult<Session> {
+    reads
         .required(
             crate::models::session::COLLECTION_NAME,
             super::session_authority::authenticated(
@@ -256,8 +256,7 @@ async fn source_session(
                 "expires_at":{"$gt":bson::DateTime::now()}},
             ),
         )
-        .await?;
-    Ok(())
+        .await
 }
 
 async fn bindings_live(
@@ -351,10 +350,13 @@ async fn validate_lineage(
 /// Called only after signature/type validation. Service-issued delegation has
 /// its own signed origin and retains the existing service-policy contract.
 /// Returns the client needing designation only for a direct, verified app token.
+#[cfg(test)]
 pub async fn validate_claims(db: &Database, claims: &Claims) -> AppResult<Option<String>> {
-    validate_claims_with_reads(&mut AuthorityReads::new(db), claims)
-        .await
-        .map(|access| access.unflagged_client_id)
+    Ok(validate_access(db, claims).await?.unflagged_client_id)
+}
+
+pub async fn validate_access(db: &Database, claims: &Claims) -> AppResult<ValidatedAccess> {
+    validate_claims_with_reads(&mut AuthorityReads::new(db), claims).await
 }
 
 pub async fn validate_claims_for_route(
@@ -370,10 +372,11 @@ pub async fn validate_claims_for_route(
 /// Retain the active user loaded during authority validation so callers can
 /// apply account checks without another read. Service accounts and relay tokens
 /// keep their separate authority checks and return no human user.
-struct ValidatedAccess {
-    user: Option<User>,
+pub struct ValidatedAccess {
+    pub user: Option<User>,
+    pub session: Option<Session>,
     /// Present only for a direct user access token from an undesignated active client.
-    unflagged_client_id: Option<String>,
+    pub unflagged_client_id: Option<String>,
 }
 
 pub async fn validate_claims_with_user_for_route(
@@ -393,15 +396,28 @@ async fn validate_claims_with_reads(
     if claims.sa == Some(true) || claims.relay == Some(true) {
         return Ok(ValidatedAccess {
             user: None,
+            session: None,
             unflagged_client_id: None,
         });
     }
-    let user: User = reads
-        .required(
-            crate::models::user::COLLECTION_NAME,
-            doc! {"_id":&claims.sub,"is_active":true,"platform_personal_deleting":{"$ne":true}},
-        )
-        .await?;
+    let mut session_reads = AuthorityReads::for_route(reads.db, reads.route_class);
+    let user = reads.required::<User>(
+        crate::models::user::COLLECTION_NAME,
+        doc! {"_id":&claims.sub,"is_active":true,"platform_personal_deleting":{"$ne":true}},
+    );
+    if claims.act.is_none()
+        && claims.client_id.is_none()
+        && let Some(sid) = &claims.sid
+    {
+        let (user, session) =
+            tokio::join!(user, source_session(&mut session_reads, &claims.sub, sid));
+        return Ok(ValidatedAccess {
+            user: Some(user?),
+            session: Some(session?),
+            unflagged_client_id: None,
+        });
+    }
+    let user = user.await?;
     let mut unflagged_client_id = None;
     if let Some(actor) = &claims.act {
         match claims.delegation_origin {
@@ -410,6 +426,7 @@ async fn validate_claims_with_reads(
                     validate_lineage(reads, &claims.sub, lineage).await?;
                 }
                 return Ok(ValidatedAccess {
+                    session: None,
                     user: Some(user),
                     unflagged_client_id,
                 });
@@ -442,10 +459,9 @@ async fn validate_claims_with_reads(
         )
         .await
         .map_err(authority_error)?;
-    } else if let Some(session) = claims.sid.as_deref() {
-        source_session(reads, &claims.sub, session).await?;
     }
     Ok(ValidatedAccess {
+        session: None,
         user: Some(user),
         unflagged_client_id,
     })

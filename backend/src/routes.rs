@@ -4531,3 +4531,6 @@ mod refusal_throttle_tests;
 
 #[cfg(test)]
 mod quick_access_tests;
+
+#[cfg(test)]
+mod authenticated_get_tests;

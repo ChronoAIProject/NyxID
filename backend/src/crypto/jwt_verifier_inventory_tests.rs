@@ -481,13 +481,13 @@ const ALLOWLIST: &[Verifier] = &[
     // REST extractor (also userinfo, proxy and relay access tokens).
     v(
         "mw/auth.rs",
-        "from_request_parts",
+        "authenticate",
         "verify_token",
         1,
         "Bearer/DPoP access tokens on every AuthUser route, including /oauth/userinfo, \
          /proxy and relay (X-NyxID-User-Token) access tokens",
         "delegated claim consistency; token_type access; DPoP/mTLS cnf binding; service \
-         account active + token record; oauth_token_authority_service::validate_claims \
+         account active + token record; oauth_token_authority_service::validate_access \
          (consent revision, delegation row, source session; outage -> 503); active user; \
          catalog delegation live grant; relay agent key active; live sid session",
     ),
