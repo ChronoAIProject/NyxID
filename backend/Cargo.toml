@@ -83,7 +83,7 @@ serde-saphyr = { version = "1.3", default-features = false, features = ["deseria
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 dashmap = "6"
-hmac = "0.12"
+hmac = "0.13"
 async-stream = "0.3"
 ed25519-dalek = { version = "2", features = ["alloc"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "getrandom"] }
