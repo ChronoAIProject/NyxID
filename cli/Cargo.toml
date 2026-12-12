@@ -60,7 +60,7 @@ russh = "0.65.1"
 
 # Node agent dependencies
 toml = "1.0"
-base64 = "0.22"
+base64 = "0.23"
 sha2 = "0.10"
 hmac = "0.12"
 hkdf = "0.12"
