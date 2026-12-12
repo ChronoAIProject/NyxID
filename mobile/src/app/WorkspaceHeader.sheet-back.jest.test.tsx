@@ -203,7 +203,7 @@ describe.each([
     );
   }
   async function mountEditor(inSheet: boolean) {
-    const navigation = createNavigationContainerRef();
+    const navigation = createNavigationContainerRef<ParamListBase>();
     await render(
       <NavigationContainer
         ref={navigation}

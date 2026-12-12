@@ -62,7 +62,7 @@ export function useNotificationNavigation(
     )
       return;
     const root = navigation.getRootState();
-    if (!root.routes.some((route) => route.name === "Workspace")) return;
+    if (!root?.routes.some((route) => route.name === "Workspace")) return;
     const destinationAction = () => {
       try {
         const parsed = new URL(pending.current!.url);
