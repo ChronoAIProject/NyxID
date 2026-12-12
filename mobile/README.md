@@ -205,6 +205,64 @@ pnpm build:ios
    4. xcodebuild -exportArchive          # produces ios/build/*.ipa
 ```
 
+#### Expo module registration
+
+The lockfile pins `expo-modules-core` to `55.0.27` and applies
+[`patches/expo-modules-core@55.0.27.patch`](patches/expo-modules-core@55.0.27.patch).
+The patch backports the Swift definition classifier that avoids repeated
+protocol conformance lookups during iOS Expo module registration.
+[Upstream Expo implementation](https://github.com/expo/expo/pull/51456)
+
+`expo.autolinking.apple.buildFromSource` in `package.json` matches all Apple
+Expo pods so the core and its consumers compile against the same patched Swift
+definitions, even when `EXPO_USE_PRECOMPILED_MODULES=1`. This adds compilation
+work to a clean iOS build. Keep the patch and source-build override together
+until the locked Expo SDK release includes the upstream classifier and its
+matching precompiled Apple pods. Then remove both, regenerate the dependency
+locks and repeat the native verification with the intended build configuration.
+
+To verify the classifier, use Xcode and an iOS simulator in a disposable
+checkout of the revision under test. Install JS dependencies with
+`pnpm install --frozen-lockfile` from `mobile/`, then run
+`pod install --deployment` from `mobile/ios/`. These steps apply the patch and
+resolve native dependencies. The `Mobile iOS dependency compatibility` CI job
+checks Pod installation. Use the following steps to compile and execute the test.
+
+1. In `ios/NyxIDMobile.xcworkspace`, add a Swift unit-test target named
+   `NyxIDRegistrationTests` with `NyxIDMobile` as its host app. Add
+   `node_modules/expo-modules-core/ios/Tests/DefinitionClassificationTests.swift`
+   to that target only. Add the test target to the `NyxIDMobile` scheme's Test
+   action and use the Debug configuration. In the disposable Podfile, nest the
+   test target inside `target 'NyxIDMobile' do`, then run `pod install` again
+   so the hosted test can import the app's `ExpoModulesCore` module. The
+   shipped app excludes the Pod's test sources.
+
+   ```ruby
+   target 'NyxIDRegistrationTests' do
+     inherit! :search_paths
+   end
+   ```
+2. From `mobile/`, run the following with an installed simulator UUID, using
+   the dev environment from [Environment](#environment). Keep the same
+   simulator and derived data path for both commands.
+
+   ```sh
+   xcodebuild -workspace ios/NyxIDMobile.xcworkspace -scheme NyxIDMobile \
+     -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+     -derivedDataPath .expo/registration-build ENABLE_TESTABILITY=YES \
+     DEAD_CODE_STRIPPING=NO build-for-testing
+   xcodebuild -workspace ios/NyxIDMobile.xcworkspace -scheme NyxIDMobile \
+     -configuration Debug -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+     -derivedDataPath .expo/registration-build -only-testing:NyxIDRegistrationTests \
+     -resultBundlePath .expo/registration-tests.xcresult test-without-building
+   ```
+3. Read the result with `xcrun xcresulttool get test-results tests --path
+   .expo/registration-tests.xcresult` and confirm that `DefinitionClassification`
+   executed and passed. It verifies the kinds of 19 built-in definitions, including static
+   and instance functions, views, and events. The app's startup latency has a
+   separate measurement protocol.
+   [Cold-start protocol](docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md#返回用户的冷启动到首字符)
+
 ### Build flow (Android)
 
 ```
