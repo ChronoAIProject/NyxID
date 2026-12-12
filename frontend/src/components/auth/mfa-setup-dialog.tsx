@@ -3,7 +3,6 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { useState, useEffect, useCallback } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import QRCode from "qrcode";
 import { mfaVerifySchema, type MfaVerifyFormData } from "@/schemas/auth";
 import { useMfaSetup } from "@/hooks/use-auth";
 import { api } from "@/lib/api-client";
@@ -68,6 +67,7 @@ export function MfaSetupDialog({ open, onOpenChange }: MfaSetupDialogProps) {
     setSetupPending(true);
     setSetupError(null);
     try {
+      const { default: QRCode } = await import("qrcode");
       const data = await setupMutation.mutateAsync();
       setSetupData(data);
       const dataUrl = await QRCode.toDataURL(data.qr_code_url, {

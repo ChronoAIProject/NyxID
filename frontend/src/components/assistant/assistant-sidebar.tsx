@@ -93,6 +93,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { useAssistantWorkspaceCounts } from "@/hooks/use-assistant-workspace";
+import { workspaceLinkEvents } from "@/lib/assistant/workspace-views";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { cn } from "@/lib/utils";
@@ -1338,6 +1339,7 @@ export function AssistantSidebar({
           <Link
             key={item.view}
             to={item.to}
+            {...workspaceLinkEvents(item.view)}
             data-tour={item.view}
             aria-current={activeView === item.view ? "page" : undefined}
             className={cn(NAV_ROW, activeView === item.view ? NAV_ROW_ON : NAV_ROW_OFF)}
@@ -1348,6 +1350,7 @@ export function AssistantSidebar({
         ))}
         <Link
           to="/assistant/plugins"
+          {...workspaceLinkEvents("plugins")}
           aria-current={pluginsActive ? "page" : undefined}
           className={cn(NAV_ROW, pluginsActive ? NAV_ROW_ON : NAV_ROW_OFF)}
         >
@@ -1367,6 +1370,7 @@ export function AssistantSidebar({
         ) : null}
         <Link
           to="/assistant/approvals"
+          {...workspaceLinkEvents("approvals")}
           data-tour="approvals"
           aria-current={approvalsActive ? "page" : undefined}
           className={cn(NAV_ROW, approvalsActive ? NAV_ROW_ON : NAV_ROW_OFF)}
@@ -1607,6 +1611,7 @@ function SidebarRail({
             <RailItem key={item.view} label={item.label}>
               <Link
                 to={item.to}
+                {...workspaceLinkEvents(item.view)}
                 data-tour={item.view}
                 aria-label={item.label}
                 aria-current={activeView === item.view ? "page" : undefined}
@@ -1619,6 +1624,7 @@ function SidebarRail({
           <RailItem label={pendingApprovals ? translateUi("Approvals ({{value1}} waiting)", { value1: String(pendingApprovals) }) : translateUi("Approvals")}>
             <Link
               to="/assistant/approvals"
+              {...workspaceLinkEvents("approvals")}
               data-tour="approvals"
               aria-label={pendingApprovals ? translateUi("Approvals, {{value1}} waiting", { value1: String(pendingApprovals) }) : translateUi("Approvals")}
               aria-current={activeView === "approvals" ? "page" : undefined}
