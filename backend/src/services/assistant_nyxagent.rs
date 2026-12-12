@@ -2074,6 +2074,41 @@ pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::R
 fn not_found() -> AppError {
     AppError::NotFound("Conversation not found".into())
 }
+
+async fn conversation_for_admission(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    user_id: &str,
+    id: &str,
+) -> AppResult<AssistantConversation> {
+    // Read the owner row and cleanup state in the same transaction snapshot.
+    // A cleanup marker alone is sufficient for a conflict, even on a partial row.
+    let mut filter = owner_filter(user_id, id)?;
+    filter.insert("platform_cleanup_pending", doc! {"$ne":true});
+    if let Some(row) = db
+        .collection::<AssistantConversation>(CONVERSATIONS)
+        .find_one(filter.clone())
+        .session(&mut *session)
+        .await?
+    {
+        return Ok(row);
+    }
+    filter.insert("platform_cleanup_pending", true);
+    if db
+        .collection::<bson::Document>(CONVERSATIONS)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .session(session)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Platform conversion cleanup is pending".into(),
+        ));
+    }
+    Err(not_found())
+}
+
 fn owner_filter(user_id: &str, id: &str) -> AppResult<bson::Document> {
     if !valid_id(id) {
         return Err(not_found());
@@ -2942,24 +2977,8 @@ pub(crate) async fn begin_owner_turn_in_session(
     let voice_request_id = voice_request_id.map(str::to_owned);
     let now = Utc::now();
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
-    if start.conversation_id.is_some()
-        && db
-            .collection::<bson::Document>(CONVERSATIONS)
-            .find_one(doc! {"_id": &id, "user_id": user_id, "platform_cleanup_pending": true})
-            .session(&mut *session)
-            .await?
-            .is_some()
-    {
-        return Err(AppError::Conflict(
-            "Platform conversion cleanup is pending".into(),
-        ));
-    }
     let mut row = if start.conversation_id.is_some() {
-        collection
-            .find_one(owner_filter(user_id, &id)?)
-            .session(&mut *session)
-            .await?
-            .ok_or_else(not_found)?
+        conversation_for_admission(db, session, user_id, &id).await?
     } else {
         AssistantConversation {
             policy_reason: None,
@@ -3512,9 +3531,15 @@ pub(crate) async fn begin_owner_turn_in_session(
         events,
         start.origin,
     );
+    #[derive(serde::Deserialize)]
+    struct MessageCount {
+        message_count: i64,
+    }
     if had_queued_media
-        && let Some(fresh) = collection
+        && let Some(fresh) = db
+            .collection::<MessageCount>(CONVERSATIONS)
             .find_one(owner_filter(user_id, &id)?)
+            .projection(doc! {"_id":0,"message_count":1})
             .session(&mut *session)
             .await?
     {

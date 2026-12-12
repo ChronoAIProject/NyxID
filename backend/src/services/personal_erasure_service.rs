@@ -56,7 +56,27 @@ async fn ensure_erasure_indexes_without_owner_gaps(db: &Database) -> AppResult<(
                         .build(),
                 )
                 .build(),
+            IndexModel::builder()
+                .keys(doc! {"domains.domain":1,"domains.status":1,"_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .name("erasure_vendor_evidence".to_owned())
+                        .build(),
+                )
+                .build(),
         ])
+        .await?;
+    db.collection::<Document>(super::personal_erasure_orphan_sweep::jobs::JOBS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"status":1,"updated_at":1,"_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .name("orphan_sweep_status_updated".to_owned())
+                        .build(),
+                )
+                .build(),
+        )
         .await?;
     super::personal_erasure_registry::ensure_indexes(db).await?;
     preparation::ensure_indexes(db).await?;

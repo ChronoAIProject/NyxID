@@ -2325,10 +2325,7 @@ async fn resolve_provider_slug_with_fallback(
     primary_slug: &str,
 ) -> AppResult<String> {
     use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
-    use crate::models::user_provider_token::{
-        COLLECTION_NAME as USER_PROVIDER_TOKENS, UserProviderToken,
-    };
-
+    use crate::models::user_provider_token::COLLECTION_NAME as USER_PROVIDER_TOKENS;
     use futures::TryStreamExt;
 
     // Both candidates share one provider batch and one owner-grant snapshot.
@@ -2371,38 +2368,35 @@ async fn resolve_provider_slug_with_fallback(
         }
     }
 
-    if let Some(provider) = primary_provider {
-        // Check if user has an active token
-        let token = db
-            .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
-            .find_one(doc! {
+    // Only presence matters for routing. Credential resolution reads the
+    // selected provider's token independently at dispatch.
+    #[derive(serde::Deserialize)]
+    struct ConnectedProvider {
+        provider_config_id: String,
+    }
+    let fallback = providers
+        .iter()
+        .find(|p| primary_slug == "openai" && p.slug == "openai-codex");
+    let candidates = [primary_provider, fallback];
+    let ids: Vec<_> = candidates.iter().flatten().map(|p| &p.id).collect();
+    if !ids.is_empty() {
+        let connected: Vec<ConnectedProvider> = db
+            .collection::<ConnectedProvider>(USER_PROVIDER_TOKENS)
+            .find(doc! {
                 "user_id": user_id,
-                "provider_config_id": &provider.id,
+                "provider_config_id": {"$in":ids},
                 "status": { "$in": ["active", "expired"] },
             })
+            .projection(doc! {"_id":0,"provider_config_id":1})
+            .await?
+            .try_collect()
             .await?;
-
-        if token.is_some() {
-            return Ok(primary_slug.to_string());
-        }
-    }
-
-    // Fall back to openai-codex for OpenAI models
-    if primary_slug == "openai" {
-        let codex_provider = providers.iter().find(|p| p.slug == "openai-codex");
-
-        if let Some(provider) = codex_provider {
-            let token = db
-                .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
-                .find_one(doc! {
-                    "user_id": user_id,
-                    "provider_config_id": &provider.id,
-                    "status": { "$in": ["active", "expired"] },
-                })
-                .await?;
-
-            if token.is_some() {
-                return Ok("openai-codex".to_string());
+        for provider in candidates.into_iter().flatten() {
+            if connected
+                .iter()
+                .any(|token| token.provider_config_id == provider.id)
+            {
+                return Ok(provider.slug.clone());
             }
         }
     }
@@ -3606,10 +3600,28 @@ mod tests {
             })
             .await
             .unwrap();
-        for expected in ["openai", "openai-codex"] {
+        for (expected, token_reads) in [("openai", 0), ("openai-codex", 1), ("openai", 1)] {
             commands.lock().unwrap().clear();
             let selected = super::resolve_provider_slug_with_fallback(&db, &actor, "openai").await;
             assert_eq!(selected.unwrap(), expected);
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(database, found)| database == db.name()
+                        && found == user_provider_token::COLLECTION_NAME)
+                    .count(),
+                token_reads
+            );
+            if expected == "openai-codex" {
+                db.collection::<bson::Document>(user_provider_token::COLLECTION_NAME)
+                    .insert_one(doc! {
+                        "_id": uuid::Uuid::new_v4().to_string(), "user_id": &actor,
+                        "provider_config_id": &providers[0].id, "token_type": "oauth2", "status": "expired",
+                        "created_at": now, "updated_at": now,
+                    }).await.unwrap();
+            }
             for collection in [
                 org_membership::COLLECTION_NAME,
                 provider_config::COLLECTION_NAME,

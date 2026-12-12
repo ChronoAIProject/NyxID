@@ -806,6 +806,10 @@ async fn apply_candidates_in_session(
     Ok(())
 }
 
+fn expired_jobs(cutoff: bson::DateTime) -> Document {
+    doc! {"status":{"$in":["complete","failed"]},"updated_at":{"$lt":cutoff}}
+}
+
 /// Finished reports/pages remain reviewable for at least seven days. Delete at
 /// most 128 pages per pass, and never purge a dry-run referenced by pending apply.
 async fn purge_finished(db: &mongodb::Database) -> AppResult<()> {
@@ -813,7 +817,7 @@ async fn purge_finished(db: &mongodb::Database) -> AppResult<()> {
         bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS));
     let mut jobs = db
         .collection::<Job>(JOBS)
-        .find(doc! {"status":{"$in":["complete","failed"]},"updated_at":{"$lt":cutoff}})
+        .find(expired_jobs(cutoff))
         .limit(16)
         .batch_size(16)
         .max_time(AGGREGATE_TIMEOUT)
@@ -886,6 +890,19 @@ async fn purge_finished(db: &mongodb::Database) -> AppResult<()> {
 }
 
 pub async fn run_once(db: &mongodb::Database) -> AppResult<bool> {
+    // Include leased jobs so only claim() decides eligibility using server time.
+    let cutoff =
+        bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::days(RETENTION_DAYS));
+    if db
+        .collection::<Document>(JOBS)
+        .find_one(doc! {"$or":[{"status":"pending"},expired_jobs(cutoff)]})
+        .projection(doc! {"_id":1})
+        .max_time(AGGREGATE_TIMEOUT)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
     purge_finished(db).await?;
     let Some(mut job) = claim(db).await? else {
         return Ok(false);
