@@ -68,7 +68,7 @@ anyhow = "1.0.101"
 thiserror = "2.0.18"
 dotenvy = "0.15.7"
 clap = { version = "4.6", features = ["derive"] }
-dirs = "6"
+dirs = "7"
 open = "5"
 rpassword = "7.5.1"
 subtle = "2"
