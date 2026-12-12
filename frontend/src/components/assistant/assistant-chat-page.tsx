@@ -657,7 +657,9 @@ function NyxAgentThreadPage() {
     };
   }, []);
   const voicePanelRef = useRef<HTMLDivElement>(null);
-  function setVoiceThread(id?: string, preparation?: PreparedMicrophone) {
+  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  const user = useAuthStore((state) => state.user);
+  const setVoiceThread = useCallback((id?: string, preparation?: PreparedMicrophone) => {
     const existing = voiceBindingRef.current;
     if (id && existing?.threadId === id && existing.actorId === user?.id) {
       if (preparation) {
@@ -707,10 +709,8 @@ function NyxAgentThreadPage() {
             }
           : null,
       );
-  }
-  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  }, [user?.id, voiceView?.active]);
   const navigate = useNavigate();
-  const user = useAuthStore((state) => state.user);
   const search = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
   });
@@ -930,18 +930,18 @@ function NyxAgentThreadPage() {
     search.proposal,
   ]);
 
-  function navigateTo(next: { c?: string; draft?: true; agent?: string; g?: string }) {
+  const navigateTo = useCallback((next: { c?: string; draft?: true; agent?: string; g?: string }) => {
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
     }));
-  }
+  }, [navigate, search.mock]);
 
   /**
    * Open a thread. Without one, a specialist starts a new thread and NyxBot
    * returns to its home (where the composer starts a new NyxBot thread).
    */
-  function go(id?: string) {
+  const go = useCallback((id?: string) => {
     setVoiceSettingsOpen(false);
     setVoiceThread(undefined);
     setFocusRequest((value) => value + 1);
@@ -949,7 +949,23 @@ function NyxAgentThreadPage() {
     else if (selectedAgent?.kind === "specialist") {
       navigateTo({ draft: true, agent: selectedAgent.id });
     } else navigateTo({});
-  }
+  }, [navigateTo, selectedAgent?.kind, selectedAgent?.id, setVoiceThread]);
+
+  // Keep the frame's controls stable while only the transcript changes.
+  const { deleteConversation, renameConversation } = chat;
+  const sidebar = useMemo(() => (
+    <AssistantEngineSidebar
+      engine="nyxagent"
+      conversations={[]}
+      activeConversationId={restricted ? undefined : selectedId}
+      onNewChat={restricted ? () => navigateTo({}) : () => go()}
+      onSelect={go}
+      onDelete={deleteConversation}
+    />
+  ), [deleteConversation, go, navigateTo, restricted, selectedId]);
+  const renameTitle = useMemo(() => selectedId && !destroyed
+    ? (title: string) => renameConversation(selectedId, title)
+    : undefined, [selectedId, destroyed, renameConversation]);
 
   async function sendMessage(text: string, uploads?: Parameters<typeof chat.send>[1], model?: string) {
     const sending = { scope: errorScope };
@@ -1289,8 +1305,7 @@ function NyxAgentThreadPage() {
   ) : null;
 
   if (restricted) return (
-    <AssistantShell title={agentName} sidebar={<AssistantEngineSidebar engine="nyxagent" conversations={[]} activeConversationId={undefined}
-      onNewChat={() => navigateTo({})} onSelect={go} onDelete={chat.deleteConversation} />}>
+    <AssistantShell title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
         <p role="status">{translateUi("Chat access is restricted.")}</p>
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
@@ -1320,21 +1335,8 @@ function NyxAgentThreadPage() {
       displayTitle={showHome ? undefined : displayTitle}
       contentTitle={desktop}
       titleKey={selectedId}
-      onRenameTitle={
-        selectedId && !destroyed
-          ? (title) => chat.renameConversation(selectedId, title)
-          : undefined
-      }
-      sidebar={
-        <AssistantEngineSidebar
-          engine="nyxagent"
-          conversations={[]}
-          activeConversationId={selectedId}
-          onNewChat={() => go()}
-          onSelect={go}
-          onDelete={chat.deleteConversation}
-        />
-      }
+      onRenameTitle={renameTitle}
+      sidebar={sidebar}
     >
       <ReviewCardNavigation selectionKey={`${user?.id}:${selectedId ?? "draft"}:${search.card ?? ""}`}>
       <NyxBotHandoffContext value={{

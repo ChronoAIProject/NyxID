@@ -1404,7 +1404,7 @@ export function AssistantSidebar({
           <>
             <AgentsSection
               createMenu={<CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} />}
-              key={`${user?.id}:${activeView}`}
+              key={user?.id}
               resetVersion={threadPreviewVersion}
               model={agents}
               activeThreadId={activeConversationId}

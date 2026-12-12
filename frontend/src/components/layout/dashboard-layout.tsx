@@ -134,7 +134,7 @@ export function DashboardLayout() {
             className="relative flex-1 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain shell-page-content"
             style={{ paddingBottom: "max(2rem, var(--sab))" }}
           >
-            <div className="w-full">
+            <div className="w-full has-[>[data-page-viewport]]:h-full">
               <Suspense>
                 <Outlet />
               </Suspense>

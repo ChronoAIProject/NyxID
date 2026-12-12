@@ -88,6 +88,9 @@ export function useNyxAgentThreads({
   return { conversations, threadsLoaded: threads.isSuccess, threadsError: threads.error, agents };
 }
 
+const deleteConversation = (id: string) => nyxAgentTransport.delete(id);
+const renameConversation = (id: string, title: string) => nyxAgentTransport.rename(id, title);
+
 export function useNyxAgentAssistantChat({
   selectedConversationId,
   onConversationAdopted,
@@ -385,8 +388,8 @@ export function useNyxAgentAssistantChat({
       source: nyxAgentDecisions.capture(selectedConversationId, userId, identityRevision),
     }),
     decidingAcknowledgement: decision.isPending ? decision.variables?.id : undefined,
-    deleteConversation: (id: string) => nyxAgentTransport.delete(id),
-    renameConversation: (id: string, title: string) => nyxAgentTransport.rename(id, title),
+    deleteConversation,
+    renameConversation,
     beforeSeq: nyxAgentTransport.getHistory(selectedConversationId)?.before_seq,
     loadOlder: async () => {
       const before = nyxAgentTransport.getHistory(selectedConversationId)?.before_seq;

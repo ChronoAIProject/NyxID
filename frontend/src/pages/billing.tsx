@@ -115,9 +115,10 @@ export function BillingPage({
     }
   }
   return (
-    <div className="billing-page flex min-h-0 flex-1 flex-col gap-6">
+    <div data-page-viewport={presentation === "page" ? "" : undefined} className="billing-page flex min-h-0 flex-1 flex-col gap-6 data-page-viewport:h-full">
       {presentation === "page" && (
         <PageHeader
+          className="shrink-0"
           title={translateUi("Billing & Usage")}
           description={translateUi("Your balance, benefits, and usage in one place.")}
         />
@@ -371,10 +372,10 @@ function BillingContent({
         view={value === "usage/charts" ? "charts" : "explorer"} fallback={fallback} />
     </>;
   }
-  return <AvailableBenefitsProvider key={ownerId ?? "personal"} ownerId={ownerId}><GroupedFormScope viewport><div className="billing-page flex min-h-0 flex-1 flex-col gap-6">
-    <Tabs value={tab} onValueChange={value => updateSearch({ tab: value === "usage" ? "usage" : "billing", section: undefined })} className="tabbed-billing flex min-h-0 flex-1 flex-col">
+  return <AvailableBenefitsProvider key={ownerId ?? "personal"} ownerId={ownerId}><GroupedFormScope viewport><div className={`billing-page flex flex-1 flex-col gap-6 ${presentation === "page" ? "min-h-min" : "min-h-0"}`}>
+    <Tabs value={tab} onValueChange={value => updateSearch({ tab: value === "usage" ? "usage" : "billing", section: undefined })} className={`tabbed-billing flex flex-1 flex-col ${presentation === "page" ? "min-h-min" : "min-h-0"}`}>
       <TabsList aria-label={translateUi("Billing and usage")}><TabsTrigger value="billing">{translateUi("Billing")}</TabsTrigger><TabsTrigger value="usage">{translateUi("Usage")}</TabsTrigger></TabsList>
-      <div ref={setPageContainer} className={`relative flex min-h-0 flex-1 flex-col${presentation === "page" ? " h-[min(48rem,80dvh)] min-h-96" : ""}`}>
+      <div ref={setPageContainer} className={`relative flex flex-1 flex-col ${presentation === "page" ? "min-h-120" : "min-h-0"}`}>
         <GroupedDetailContext.Provider value={{ container: pageContainer, visible: true }}>
           <CompactScroll active={!section} hidden={Boolean(section)} style={section ? { display: "none" } : undefined} className="assistant-scrollbar flex-1 space-y-6 pb-6">
             {filters}

@@ -4,7 +4,11 @@ import { AssistantAccountPanel } from "./assistant-account-panel";
 import { useAssistantViewport } from "@/hooks/use-assistant-viewport";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { ThreadTitle } from "@/components/assistant/thread-title";
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect,
+  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode,
+} from "react";
+import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
 import { ASSISTANT_OVERLAY_BASE } from "@/lib/overlay-layer";
 import { Link, useRouter } from "@tanstack/react-router";
@@ -80,20 +84,115 @@ function AssistantShellLayout({
   cmaCards,
 }: AssistantShellProps & { readonly cmaCards: ReactNode }) {
   useUiTranslation();
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
-  const threadsId = useId();
   const desktop = useMediaQuery("(min-width: 768px)");
   const wideScreen = useMediaQuery("(min-width: 1024px)");
-  // The threads panel stays beside the chat down to 960 px (mockup); below
-  // that an agent's threads fold into the sidebar instead.
-  const threadsScreen = useMediaQuery("(min-width: 960px)");
   const savedPreviewPercent = useMachinePaneStore((state) => state.percent);
   const setPreviewPercent = useMachinePaneStore((state) => state.setPercent);
   const hasPreview = Boolean(aside || (wideScreen && cmaCards));
-  const shellTitle = contentTitle ? null : onRenameTitle ? (
+  const shellTitle = useMemo(() => contentTitle ? null : onRenameTitle ? (
     <ThreadTitle key={titleKey} title={title} displayTitle={displayTitle} onRename={onRenameTitle} heading />
-  ) : <h1 className="truncate type-card-title text-foreground" title={title}>{displayTitle ?? title}</h1>;
+  ) : <h1 className="truncate type-card-title text-foreground" title={title}>{displayTitle ?? title}</h1>,
+  [contentTitle, onRenameTitle, titleKey, title, displayTitle]);
+  const [gripSlot, setGripSlot] = useState<HTMLDivElement | null>(null);
+  const [asidePreview, setAsidePreview] = useState<number | null>(null);
+  const shownAsidePercent = asidePreview ?? asidePercent ?? savedPreviewPercent;
+  const asideWidth = `${shownAsidePercent}%`;
+  useDocumentTitle(`nyxid - ${title}`);
+  const setChrome = useContext(AssistantChromeContext);
+  useLayoutEffect(() => {
+    // A lazy route can suspend between pages. Keep the previous controls
+    // mounted until their replacements commit in this account's frame.
+    setChrome?.({ sidebar, headerActions, shellTitle });
+  }, [setChrome, sidebar, headerActions, shellTitle]);
+
+  const slab = (
+    <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
+      <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab md:backdrop-blur-[2px]">
+        <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
+          {!wideScreen && cmaCards ? (
+            <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
+          ) : null}
+          <div className="min-h-0 flex-1">
+            {resizableContent ? (
+              <ChatGripSlotContext value={gripSlot}>
+                <ChatContentLayout>{children}</ChatContentLayout>
+              </ChatGripSlotContext>
+            ) : children}
+          </div>
+        </div>
+        {hasPreview ? (
+          // One shared stack for machine, CMA, and other preview cards.
+          <aside
+            aria-label={translateUi("Preview")}
+            className="hidden h-full shrink-0 lg:block"
+            style={{ width: asideWidth }}
+          >
+            <div className="assistant-scrollbar h-full space-y-3 overflow-y-auto overscroll-contain py-3 pl-3">
+              {aside}
+              {wideScreen ? cmaCards : null}
+            </div>
+          </aside>
+        ) : null}
+      </main>
+      {hasPreview ? (
+        <AsideDivider
+          percent={shownAsidePercent}
+          onPreview={setAsidePreview}
+          onChange={onAsidePercentChange ?? setPreviewPercent}
+        />
+      ) : null}
+      {/* Unclipped layer over the chat column for the chat width grips,
+          whose tabs stand in the gap above the slab. */}
+      <div
+        ref={setGripSlot}
+        className="pointer-events-none absolute inset-y-0 left-0 right-0 lg:right-[var(--assistant-aside-width,0px)]"
+        style={{ "--assistant-aside-width": hasPreview ? asideWidth : "0px" } as CSSProperties}
+      />
+    </div>
+  );
+  return setChrome ? slab : (
+    <AssistantFrame sidebar={sidebar} headerActions={headerActions} shellTitle={shellTitle}>
+      {slab}
+    </AssistantFrame>
+  );
+}
+
+interface AssistantChrome {
+  sidebar: ReactNode;
+  headerActions?: ReactNode;
+  shellTitle: ReactNode;
+}
+
+const AssistantChromeContext = createContext<((chrome: AssistantChrome) => void) | null>(null);
+
+// Route-specific controls change in place. The frame keeps its theme and
+// navigation mounted while the outlet switches between workspace and chat.
+export function AssistantRouteLayout({ children }: { readonly children: ReactNode }) {
+  const account = useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision);
+  return <AccountFrame key={account}>{children}</AccountFrame>;
+}
+
+function AccountFrame({ children }: { readonly children: ReactNode }) {
+  const [chrome, setChrome] = useState<AssistantChrome | null>(null);
+  return (
+    <AssistantChromeContext value={setChrome}>
+      <AssistantFrame sidebar={chrome?.sidebar} headerActions={chrome?.headerActions} shellTitle={chrome?.shellTitle}>
+        {children}
+      </AssistantFrame>
+    </AssistantChromeContext>
+  );
+}
+
+function AssistantFrame({ sidebar, headerActions, shellTitle, children }: AssistantChrome & { children: ReactNode }) {
+  useUiTranslation();
+  const desktop = useMediaQuery("(min-width: 768px)");
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
+  const threadsId = useId();
+  // The threads panel stays beside the chat down to 960 px (mockup); below
+  // that an agent's threads fold into the sidebar instead.
+  const threadsScreen = useMediaQuery("(min-width: 960px)");
   const viewportRef = useAssistantViewport();
   useScrollFades(viewportRef);
   const savedSidebarWidth = useThemeStore((s) => s.sidebarWidths.assistant);
@@ -101,12 +200,8 @@ function AssistantShellLayout({
   const sidebarWidth = previewWidth ?? savedSidebarWidth;
   const dismissDrawer = useCallback(() => setMobileSidebarOpen(false), []);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [gripSlot, setGripSlot] = useState<HTMLDivElement | null>(null);
   const sidebarHidden = useAssistantLayoutStore((state) => state.sidebarHidden);
   const setSidebarHidden = useAssistantLayoutStore((state) => state.setSidebarHidden);
-  const [asidePreview, setAsidePreview] = useState<number | null>(null);
-  const shownAsidePercent = asidePreview ?? asidePercent ?? savedPreviewPercent;
-  const asideWidth = `${shownAsidePercent}%`;
   const openSearch = useCallback(() => setSearchOpen(true), []);
   useAssistantSearchShortcut(openSearch);
   const router = useRouter();
@@ -123,8 +218,6 @@ function AssistantShellLayout({
     [router, dismissDrawer],
   );
   useApplyTheme("assistant");
-
-  useDocumentTitle(`nyxid - ${title}`);
 
   useEffect(() => {
     if (!mobileSidebarOpen) return;
@@ -246,52 +339,7 @@ function AssistantShellLayout({
               </aside>
             )}
             <aside id={threadsId} ref={setThreadsSlot} aria-label={translateUi("Threads")} className="assistant-threads-column" />
-            {/* The slab is glued to the window's right edge: no gap, and only
-                its sidebar-facing corners are rounded. */}
-            <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
-              <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab md:backdrop-blur-[2px]">
-                <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-                  {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
-                  {!wideScreen && cmaCards ? (
-                    <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
-                  ) : null}
-                  <div className="min-h-0 flex-1">
-                    {resizableContent ? (
-                      <ChatGripSlotContext value={gripSlot}>
-                        <ChatContentLayout>{children}</ChatContentLayout>
-                      </ChatGripSlotContext>
-                    ) : children}
-                  </div>
-                </div>
-                {hasPreview ? (
-                  // One shared stack for machine, CMA, and other preview cards.
-                  <aside
-                    aria-label={translateUi("Preview")}
-                    className="hidden h-full shrink-0 lg:block"
-                    style={{ width: asideWidth }}
-                  >
-                    <div className="assistant-scrollbar h-full space-y-3 overflow-y-auto overscroll-contain py-3 pl-3">
-                      {aside}
-                      {wideScreen ? cmaCards : null}
-                    </div>
-                  </aside>
-                ) : null}
-              </main>
-              {hasPreview ? (
-                <AsideDivider
-                  percent={shownAsidePercent}
-                  onPreview={setAsidePreview}
-                  onChange={onAsidePercentChange ?? setPreviewPercent}
-                />
-              ) : null}
-              {/* Unclipped layer over the chat column for the chat width grips,
-                  whose tabs stand in the gap above the slab. */}
-              <div
-                ref={setGripSlot}
-                className="pointer-events-none absolute inset-y-0 left-0 right-0 lg:right-[var(--assistant-aside-width,0px)]"
-                style={{ "--assistant-aside-width": hasPreview ? asideWidth : "0px" } as CSSProperties}
-              />
-            </div>
+            {children}
           </div>
 
           {mobileSidebarOpen && (
