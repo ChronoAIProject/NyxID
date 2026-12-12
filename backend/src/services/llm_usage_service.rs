@@ -417,6 +417,24 @@ pub fn service_supports_stream_options_include_usage(service_slug: &str) -> bool
     )
 }
 
+pub(crate) fn force_stream_usage_bytes(body: bytes::Bytes) -> bytes::Bytes {
+    let Ok(mut json) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    if !force_stream_options_include_usage(&mut json) {
+        return body;
+    }
+
+    // Keep the same JSON encoding for billing and forwarding. Reuse the
+    // input allocation when no other request step shares it.
+    let capacity = body.len() + br#","stream_options":{"include_usage":true}"#.len();
+    let mut output = body.try_into_mut().map(Vec::from).unwrap_or_default();
+    output.clear();
+    output.reserve_exact(capacity);
+    serde_json::to_writer(&mut output, &json).expect("JSON values serialize into a Vec");
+    output.into()
+}
+
 pub fn force_stream_options_include_usage(body: &mut serde_json::Value) -> bool {
     let Some(object) = body.as_object_mut() else {
         return false;
@@ -1662,6 +1680,44 @@ mod tests {
         };
 
         assert_eq!(token_quantity_or_estimate(Some(&usage), 17), 5);
+    }
+
+    #[test]
+    fn stream_usage_bytes_preserve_wire_encoding_and_shared_input() {
+        for input in [
+            r#" {"stream":false} "#,
+            r#" {"stream":true,"stream_options":{"include_usage":true}} "#,
+            r#"{"stream":true,"stream_options":null}"#,
+            r#"{"stream":false,"stream":true,"stream_options":{"other":1}}"#,
+            r#"{"messages":[{"content":"\u00e9"}],"stream":true}"#,
+            r#"{"stream":true} trailing"#,
+        ] {
+            let bytes = bytes::Bytes::from_static(input.as_bytes());
+            let output = super::force_stream_usage_bytes(bytes.clone());
+            assert_eq!(bytes, input);
+            let expected = serde_json::from_str::<serde_json::Value>(input)
+                .ok()
+                .and_then(|mut value| {
+                    force_stream_options_include_usage(&mut value)
+                        .then(|| serde_json::to_vec(&value).unwrap())
+                });
+            assert_eq!(
+                output.as_ref(),
+                expected.as_deref().unwrap_or(input.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn stream_usage_bytes_reuse_owned_buffer() {
+        let mut input = Vec::with_capacity(4096);
+        input.extend_from_slice(br#"{"stream":true}"#);
+        let bytes = bytes::Bytes::from(input);
+        let start = bytes.as_ptr();
+        let output = super::force_stream_usage_bytes(bytes);
+        assert_eq!(output.as_ptr(), start);
+        let value: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["stream_options"]["include_usage"], true);
     }
 
     #[test]

@@ -89,22 +89,13 @@ fn force_stream_usage_bytes_for_provider(
     path: &str,
     body_bytes: bytes::Bytes,
 ) -> bytes::Bytes {
-    if body_bytes.is_empty() || !supports_stream_options_include_usage(provider_slug) {
+    if body_bytes.is_empty()
+        || !supports_stream_options_include_usage(provider_slug)
+        || !path.contains("chat/completions")
+    {
         return body_bytes;
     }
-
-    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
-        return body_bytes;
-    };
-    if !should_force_stream_usage(provider_slug, path, &body) {
-        return body_bytes;
-    }
-    if !llm_usage_service::force_stream_options_include_usage(&mut body) {
-        return body_bytes;
-    }
-    serde_json::to_vec(&body)
-        .map(bytes::Bytes::from)
-        .unwrap_or(body_bytes)
+    llm_usage_service::force_stream_usage_bytes(body_bytes)
 }
 
 fn chatgpt_usage_callback(
@@ -1493,6 +1484,7 @@ async fn gateway_provider_request(
         // M-2: body_bytes guaranteed non-empty (validated above), use directly
         (path.clone(), Some(body_bytes.clone()), vec![])
     };
+    drop(body_json);
 
     Box::pin(preflight_llm_deny_before_resolution(
         &state,
@@ -1891,6 +1883,7 @@ async fn gateway_provider_request(
             state.config.llm_max_body_size,
         );
     billing_ctx.capture_requested_model(&body_bytes);
+    drop(body_bytes);
     let concurrency = crate::services::service_concurrency_service::acquire(
         &state.db,
         &target.service,

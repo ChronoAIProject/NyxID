@@ -6089,7 +6089,6 @@ async fn execute_resolved_proxy_inner<'a>(
         Some(body_bytes)
     };
     let body = force_stream_usage_for_service(&target.service.slug, path, body);
-    let durable_authorization_body = body.clone().unwrap_or_default();
     let request_body_len = body.as_ref().map(|b| b.len() as i64).unwrap_or(0);
 
     // Explicit connections carry their own credential in the resolved target.
@@ -6535,7 +6534,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 path,
                 query.as_deref(),
                 &effective_headers,
-                durable_authorization_body.as_ref(),
+                body.as_deref().unwrap_or_default(),
                 grant_id,
                 operation_id,
                 is_ws,
@@ -6786,7 +6785,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     caller_bearer.as_deref(),
                     &extra_outbound_headers,
                 )?;
-                // Build base node request (will be cloned for failover retries)
+                // Keep replay bytes in the shared body and attach them per attempt.
                 let mut node_request = NodeProxyRequest {
                     target_id: target.target_id.clone(),
                     request_id: uuid::Uuid::new_v4().to_string(),
@@ -6797,7 +6796,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     path: prepared.path,
                     query: prepared.query,
                     headers: (prepared.headers),
-                    body: body.as_ref().map(|b| b.to_vec()),
+                    body: None,
                 };
                 if let Some(transfer) = &exact_transfer {
                     transfer.pin_node_request(&mut node_request)?;
@@ -6819,6 +6818,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 while let Some(node_id) = retry.take().or_else(|| nodes.next()) {
                     // Generate a new request_id for each attempt to avoid correlation conflicts
                     let mut attempt_request = node_request.clone();
+                    attempt_request.body = body.as_ref().map(|bytes| bytes.to_vec());
                     attempt_request.request_id = uuid::Uuid::new_v4().to_string();
 
                     // Resolve signing secret for this specific node. When HMAC signing is
@@ -8968,20 +8968,7 @@ fn force_stream_usage_for_service(
         return Some(body_bytes);
     }
 
-    let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
-        return Some(body_bytes);
-    };
-    if body_json.get("stream").and_then(|value| value.as_bool()) != Some(true)
-        || !llm_usage_service::force_stream_options_include_usage(&mut body_json)
-    {
-        return Some(body_bytes);
-    }
-
-    Some(
-        serde_json::to_vec(&body_json)
-            .map(bytes::Bytes::from)
-            .unwrap_or(body_bytes),
-    )
+    Some(llm_usage_service::force_stream_usage_bytes(body_bytes))
 }
 
 fn chatgpt_usage_callback(
