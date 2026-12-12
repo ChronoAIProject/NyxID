@@ -3465,16 +3465,15 @@ async fn finish_resolution(
     }
     let catalog_billing = catalog_proxy_authorization.billing.clone();
     let catalog_service_slug = catalog_proxy_authorization.catalog_slug.clone();
-    let catalog_ws_frame_injections =
-        box_resolution_future(|| load_catalog_ws_frame_injections_for_user_service(db, &user_service)).await?;
+    let apex_catalog =
+        box_resolution_future(|| load_linked_catalog(db, &user_service)).await?;
     let effective_ws_frame_injections = if user_service.ws_frame_injections.is_empty() {
-        catalog_ws_frame_injections
+        apex_catalog.as_ref().map(|catalog| catalog.ws_frame_injections.clone()).unwrap_or_default()
     } else {
         user_service.ws_frame_injections.clone()
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
-    let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
     if let Some(catalog)=&apex_catalog
         && let Some(provider_id)=&catalog.provider_config_id
         && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
@@ -4046,19 +4045,19 @@ async fn load_catalog_default_headers_for_user_service(
     CatalogHeaders::load(encryption_keys, &service).await
 }
 
-async fn load_catalog_ws_frame_injections_for_user_service(
+async fn load_linked_catalog(
     db: &mongodb::Database,
     user_service: &crate::models::user_service::UserService,
-) -> AppResult<Vec<WsFrameInjection>> {
+) -> AppResult<Option<DownstreamService>> {
     let Some(catalog_id) = user_service.catalog_service_id.as_deref() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let service = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
         .find_one(doc! {"_id":catalog_id})
         .await?
         .ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    Ok(service.ws_frame_injections)
+    Ok(Some(service))
 }
 
 /// Resolve a per-agent credential override for the given API key + service.
@@ -5857,11 +5856,7 @@ mod tests {
             .await
             .unwrap();
         let keys = test_encryption_keys();
-        assert!(
-            load_catalog_ws_frame_injections_for_user_service(&db, &instance)
-                .await
-                .is_err()
-        );
+        assert!(load_linked_catalog(&db, &instance).await.is_err());
         assert!(
             resolve_proxy_target_by_user_service_id(
                 &db,
@@ -5884,7 +5879,7 @@ mod tests {
         .unwrap()
         .database(db.name());
         assert!(matches!(
-            load_catalog_ws_frame_injections_for_user_service(&unreachable, &instance).await,
+            load_linked_catalog(&unreachable, &instance).await,
             Err(AppError::DatabaseError(_))
         ));
         let mut catalog = dummy_service();
@@ -5895,19 +5890,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            load_catalog_ws_frame_injections_for_user_service(&db, &instance)
+            load_linked_catalog(&db, &instance)
                 .await
                 .unwrap()
+                .unwrap()
+                .ws_frame_injections
                 .len(),
             1
         );
         let mut custom = instance;
         custom.catalog_service_id = None;
         assert!(
-            load_catalog_ws_frame_injections_for_user_service(&unreachable, &custom)
+            load_linked_catalog(&unreachable, &custom)
                 .await
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
         db.drop().await.unwrap();

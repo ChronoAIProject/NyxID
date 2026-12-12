@@ -4802,6 +4802,24 @@ impl PreparedProxyCall {
     }
 
     fn carries_override(&self, exact: bool) -> bool {
+        Self::request_carries_override(
+            &self.method,
+            self.parameter_headers.iter().map(|(name, _)| name.as_str()),
+            self.query.as_deref(),
+            self.body.as_deref(),
+            self.body_content_type.as_deref().unwrap_or_default(),
+            exact,
+        )
+    }
+
+    fn request_carries_override<'a>(
+        method: &reqwest::Method,
+        mut header_names: impl Iterator<Item = &'a str>,
+        query: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: &str,
+        exact: bool,
+    ) -> bool {
         fn normalized(key: &str) -> String {
             key.split(|c: char| c.is_control() || c == '[')
                 .next()
@@ -4814,7 +4832,7 @@ impl PreparedProxyCall {
                 })
                 .collect()
         }
-        let sent = self.method.as_str();
+        let sent = method.as_str();
         let override_field = |key: &str, value: Option<&str>| {
             let key = normalized(key);
             if key.starts_with("_method") || key == "_httpmethod" {
@@ -4852,19 +4870,13 @@ impl PreparedProxyCall {
                 })
             })
         };
-        let content_type = self.body_content_type.as_deref().unwrap_or_default();
         let sent_as_json = super::content_type::is_json_content_type(content_type);
         let sent_as_form = content_type
             .to_ascii_lowercase()
             .contains("application/x-www-form-urlencoded");
-        self.parameter_headers
-            .iter()
-            .any(|(name, _)| override_header(name))
-            || self
-                .query
-                .as_deref()
-                .is_some_and(|query| form(query.as_bytes()))
-            || self.body.as_deref().is_some_and(|body| {
+        header_names.any(override_header)
+            || query.is_some_and(|query| form(query.as_bytes()))
+            || body.is_some_and(|body| {
                 // An empty body carries nothing.
                 if body.iter().all(u8::is_ascii_whitespace) {
                     false
@@ -4890,43 +4902,17 @@ pub(crate) fn http_carries_method_override(
     let Ok(method) = reqwest::Method::from_bytes(method.as_bytes()) else {
         return true;
     };
-    PreparedProxyCall {
-        lark_message: None,
-        managed_base: None,
-        base_attachment_read: None,
-        image_publication: None,
-        attachment_binding: None,
-        resource_source: None,
-        service_approval: None,
-        channel_guest_approval: None,
-        automatic_receipt: None,
-        async_submission: None,
-        async_continuation: None,
-        acknowledgement_id: None,
-        endpoint_target: None,
-        method,
-        path: String::new(),
-        literal_path: None,
-        query: query.map(str::to_owned),
-        parameter_headers: headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    value.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect(),
-        server_owned_headers: Vec::new(),
-        body: Some(bytes::Bytes::copy_from_slice(body)),
-        body_content_type: headers
+    PreparedProxyCall::request_carries_override(
+        &method,
+        headers.keys().map(|name| name.as_str()),
+        query,
+        Some(body),
+        headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-        is_generic_proxy_endpoint: true,
-        approval_metadata: Default::default(),
-    }
-    .carries_override(true)
+            .unwrap_or_default(),
+        true,
+    )
 }
 
 /// Build and authorize the exact request before any approval, billing, node,
