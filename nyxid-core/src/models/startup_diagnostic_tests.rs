@@ -117,13 +117,14 @@ fn integrity_every_diagnostic_producer_requires_explicit_severity() {
         ("services/billing/hold_conservation/backlog.rs", 1),
         ("services/billing/invoice_fx.rs", 1),
         ("services/billing/mod.rs", 8),
+        ("services/billing/model_resolution.rs", 1),
         ("services/billing/purchases.rs", 3),
         ("services/billing/reconcile_status.rs", 1),
         ("services/billing/stuck_requests/inventory.rs", 1),
         ("services/billing/topup_expiry.rs", 1),
         ("services/billing/usage_comparison/diagnostics.rs", 1),
         ("services/org_service/diagnostics.rs", 1),
-        ("services/platform_model_execution.rs", 1),
+        ("services/platform_model_execution/review.rs", 1),
     ]
     .into_iter()
     .map(|(path, count)| (path.to_owned(), count))
