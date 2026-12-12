@@ -1,11 +1,9 @@
 import "./lib/zod-csp";
 import "./lib/platform-personal-handoff";
 import "./lib/platform-onboarding-handoff";
-import { recoverFromAssetError } from "./lib/chunk-recovery";
+import { handlePreloadError } from "./lib/chunk-recovery";
 import { isContentPath } from "./features/public-site/routes";
-window.addEventListener("vite:preloadError", (event) => {
-  if (recoverFromAssetError() === "reloading") event.preventDefault();
-});
+window.addEventListener("vite:preloadError", handlePreloadError);
 function bootFailed(error: unknown) {
   console.error(
     "[public-boot] Entry unavailable",

@@ -18,6 +18,9 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
  * even when it is not in the owner's agent list.
  */
 const state = vi.hoisted(() => ({
+  composer: vi.fn(),
+  send: vi.fn(),
+  stop: vi.fn(),
   search: {} as Record<string, unknown>,
   onboarding: undefined as AssistantOnboarding | undefined,
   saveOnboarding: vi.fn(),
@@ -91,8 +94,8 @@ vi.mock("@/hooks/use-assistant-nyxagent", () => ({
     approvals: [],
     conversations: state.threads,
     threadsLoaded: state.threadsLoaded,
-    send: vi.fn(),
-    stop: vi.fn(),
+    send: state.send,
+    stop: state.stop,
     refreshHistory: vi.fn(),
     deleteConversation: vi.fn(),
   }),
@@ -155,7 +158,12 @@ vi.mock("./chat-message", async () => ({ ReplyAvatarContext: (await import("reac
   <p data-testid="empty-description">{emptyDescription}</p>
 ) }));
 vi.mock("./assistant-link-modals", () => ({ AssistantLinkModalHost: ({ children }: { children: ReactNode }) => children }));
-vi.mock("./nyxagent-composer", () => ({ NyxAgentComposer: () => <form aria-label="Composer" /> }));
+vi.mock("./nyxagent-composer", () => ({
+  NyxAgentComposer: ({ draftKey }: { draftKey: string }) => {
+    state.composer(draftKey);
+    return <form aria-label="Composer" />;
+  },
+}));
 
 beforeEach(() => {
   specialist.can_use = true; state.threadAgent = undefined;
@@ -182,6 +190,18 @@ function mount() {
 function lastSheet() {
   return state.sheet[state.sheet.length - 1];
 }
+
+it("keeps the composer stable across transcript updates and switches its draft with the thread", () => {
+  state.search = { c: "one" };
+  const rerender = mount();
+  expect(state.composer).toHaveBeenLastCalledWith("conv:one");
+  state.composer.mockClear();
+  rerender();
+  expect(state.composer).not.toHaveBeenCalled();
+  state.search = { c: "two" };
+  rerender();
+  expect(state.composer).toHaveBeenLastCalledWith("conv:two");
+});
 
 it("defers first-run Welcome until the requested account panel is closed", () => {
   state.onboarding = firstRun;

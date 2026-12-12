@@ -1,8 +1,6 @@
 import { solutionStartHref } from "./features/website-a/auth-links";
 import { validateCliAuthUrl } from "@/pages/cli-auth.helpers";
 import { ChannelMetaCallbackPage } from "@/pages/channel-meta-callback";
-import { PlatformModelsPage } from "@/pages/platform-models";
-import { AdminPlatformModelsPage, AdminPlatformModelDetailPage } from "@/pages/admin-platform-models";
 import { AssistantRouteLayout } from "@/components/assistant/assistant-shell";
 import { CmaSessionProvider } from "@/components/assistant/cma-session-provider";
 import { FloatingCmaSessions } from "@/components/assistant/cma-session-card";
@@ -10,11 +8,6 @@ import { captureGroupInvite } from "./lib/collaboration-invite";
 import "@/lib/platform-personal-handoff";
 import { PersonalLinkPage } from "@/pages/platform-personal-link";
 import { onboardingSearch } from "@/schemas/platform-onboarding";
-import { ToolsPage } from "@/pages/tools";
-import { AdminToolsPage } from "@/pages/admin-tools";
-import { AdminSkillTemplatesPage } from "@/pages/admin-skill-templates";
-import { ModelPolicyEditor } from "@/components/assistant/model-policy-editor";
-import { AdminAssistantSystemSkillsPage } from "@/pages/admin-assistant-system-skills";
 import { parseAutomationSearch } from "@/lib/automation-search";
 import {
   parseMachinesSearch,
@@ -24,7 +17,6 @@ import {
 } from "@/lib/machine-search";
 import { ChannelConnectLinkPage } from "@/pages/channel-connect-link";
 import { ConnectorContinuationPage } from "@/pages/connector-continuation";
-import { AdminOwnershipPage } from "@/pages/admin-ownership";
 import { normalizeAdminUsageSearch } from "@/schemas/admin-usage";
 import { preserveTelegramClaimForLogin } from "@/lib/telegram-claim-handoff";
 import { Suspense } from "react";
@@ -79,6 +71,15 @@ import {
 } from "@/lib/url-tabs";
 
 import {
+  PlatformModelsPage,
+  AdminPlatformModelsPage,
+  AdminPlatformModelDetailPage,
+  ToolsPage,
+  AdminToolsPage,
+  AdminSkillTemplatesPage,
+  ModelPolicyEditor,
+  AdminAssistantSystemSkillsPage,
+  AdminOwnershipPage,
   PlatformOnboardingPage,
   PlatformBindingReviewPage,
   PlatformSetupsPage,

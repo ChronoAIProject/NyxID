@@ -1,5 +1,33 @@
 import { lazy } from "react";
 
+export const PlatformModelsPage = lazy(() =>
+  import("@/pages/platform-models").then((m) => ({ default: m.PlatformModelsPage })),
+);
+export const AdminPlatformModelsPage = lazy(() =>
+  import("@/pages/admin-platform-models").then((m) => ({ default: m.AdminPlatformModelsPage })),
+);
+export const AdminPlatformModelDetailPage = lazy(() =>
+  import("@/pages/admin-platform-models").then((m) => ({ default: m.AdminPlatformModelDetailPage })),
+);
+export const ToolsPage = lazy(() =>
+  import("@/pages/tools").then((m) => ({ default: m.ToolsPage })),
+);
+export const AdminToolsPage = lazy(() =>
+  import("@/pages/admin-tools").then((m) => ({ default: m.AdminToolsPage })),
+);
+export const AdminSkillTemplatesPage = lazy(() =>
+  import("@/pages/admin-skill-templates").then((m) => ({ default: m.AdminSkillTemplatesPage })),
+);
+export const ModelPolicyEditor = lazy(() =>
+  import("@/components/assistant/model-policy-editor").then((m) => ({ default: m.ModelPolicyEditor })),
+);
+export const AdminAssistantSystemSkillsPage = lazy(() =>
+  import("@/pages/admin-assistant-system-skills").then((m) => ({ default: m.AdminAssistantSystemSkillsPage })),
+);
+export const AdminOwnershipPage = lazy(() =>
+  import("@/pages/admin-ownership").then((m) => ({ default: m.AdminOwnershipPage })),
+);
+
 export const NyxbotOnboardingPage = lazy(() =>
   import("@/pages/nyxbot-onboarding").then((m) => ({
     default: m.NyxbotOnboardingPage,
