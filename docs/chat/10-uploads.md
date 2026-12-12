@@ -351,6 +351,12 @@ Lark/Feishu, Discord, Slack, WhatsApp, X and Telegram, including relay-through-C
 Native Discord/WhatsApp retrieval remains deferred to CMA#1402. Org-specialist
 guest media and org public transcript attachments are not enabled by this flag.
 
+The [guest file handoff](../MACHINE_NODES.md#guest-file-handoff) uses the
+exact admitted message's verified originals from this same ingestion. Missing
+or rejected selectors fail the whole item. It never fetches separately, adds
+retention or grants a guest attachment tools. Guest media must be enabled
+even for text-only delivery.
+
 Guest files bind after admission to the guest's private channel conversation or
 the existing shared group/topic conversation. They never bind to the owner's
 home. The human owner can view them through the ordinary authorized upload GETs,

@@ -3362,6 +3362,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             axum::routing::put(handlers::assistant_team::set_agent_operations_http),
         )
         .route(
+            "/nyxagent/agents/{id}/guest-handoff",
+            get(handlers::guest_handoff::get)
+                .put(handlers::guest_handoff::save)
+                .delete(handlers::guest_handoff::clear),
+        )
+        .route(
             "/nyxagent/agents/{id}/grants",
             axum::routing::put(handlers::assistant_team::set_agent_grants),
         )

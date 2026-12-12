@@ -736,7 +736,7 @@ pub async fn owner_read(
     payload(db, keys, &row).await
 }
 
-async fn payload(
+pub(super) async fn payload(
     db: &Database,
     keys: &EncryptionKeys,
     row: &AssistantUpload,

@@ -21,6 +21,7 @@ pub const MAX_FRAME_BYTES: usize = 5 * 1024 * 1024;
 /// Encrypted user uploads and their signed transfer to a machine share this cap.
 /// Owner tool images and clipboard transfers retain their separate 5 MiB limit.
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub mod handoff;
 /// Git receive-pack sends the pack before receiving response headers. The
 /// command's own lifetime and stream idle limits still bound this allowance.
 pub const GIT_UPLOAD_TIMEOUT_SECS: u64 = 3600;
@@ -88,6 +89,8 @@ pub struct MachineProfile {
     /// Queued owner desktop input with fast insertion of unmapped text.
     #[serde(default)]
     pub owner_paste_chunks: bool,
+    #[serde(default)]
+    pub guest_handoff_v1: bool,
     /// Absent on old nodes; never inferred from protocol v2 alone.
     pub separated: Option<context::Support>,
     /// Live mechanism evidence for new setup selection; absent on older nodes.
@@ -150,6 +153,7 @@ pub enum Operation {
     WriteFile,
     EditFile,
     SaveAttachment,
+    GuestHandoff,
     ShareFile,
     Computer,
     Browser,
@@ -173,6 +177,7 @@ impl Operation {
         }
         match self {
             Self::ProxyUpload => false,
+            Self::GuestHandoff => profile.files && profile.guest_handoff_v1,
             Self::AuthorityRenew | Self::AuthorityRevoke => profile.authority_v2(),
             Self::CancelExact => profile.enabled() && profile.exact_cancel,
             Self::Cancel | Self::Upgrade | Self::UpgradeStatus => profile.enabled(),

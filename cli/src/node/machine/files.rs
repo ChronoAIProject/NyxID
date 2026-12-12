@@ -21,6 +21,7 @@ pub struct Roots {
     roots: Vec<PathBuf>,
     excluded: Vec<PathBuf>,
 }
+mod handoff;
 
 fn cstring(value: &std::ffi::OsStr) -> Result<CString> {
     CString::new(value.as_bytes()).context("invalid path")
