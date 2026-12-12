@@ -1,4 +1,4 @@
-use super::*;
+use super::{redactor::INDEX_PREFIX_BYTES, *};
 use std::time::Instant;
 
 fn handover(field: usize) -> String {

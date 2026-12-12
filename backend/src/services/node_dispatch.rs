@@ -1,4 +1,5 @@
 mod desktop;
+mod duplex_handshake;
 pub(crate) use desktop::DesktopStream;
 
 use crate::crypto::secret_json::to_secret_string;
@@ -33,8 +34,6 @@ use crate::services::node_ws_manager::{
     sign_web_terminal_request, sign_ws_proxy_request,
 };
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const INTERNAL_PROXY_KIND: &str = "x-nyxid-proxy-kind";
 const INTERNAL_PROXY_STATUS: &str = "x-nyxid-proxy-status";
@@ -1073,75 +1072,13 @@ impl NodeDispatch {
         ),
         NodeProxyFailure,
     > {
-        let machine_desktop = matches!(&operation, DuplexOpen::MachineDesktop { .. });
-        let path = internal_path(node_id, "duplex");
-        let body = to_secret_string(&DuplexEnvelope { fence, operation }).map_err(|error| {
-            AppError::Internal(format!("Failed to encode node duplex request: {error}"))
-        })?;
-        let body = Bytes::from_owner(body);
-        let mut url = join_internal_url(&base_url, &path)?;
-        url.set_scheme(if base_url.scheme() == "https" {
-            "wss"
-        } else {
-            "ws"
-        })
-        .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        let mut request = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        request
-            .headers_mut()
-            .extend(self.auth.signed_headers("GET", &path, &body));
-        let websocket_config = WebSocketConfig::default()
-            .max_message_size(Some(self.internal_message_limit))
-            .max_frame_size(Some(self.internal_message_limit));
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(websocket_config), false)
-                .await
-                .map_err(|_| {
-                    NodeProxyFailure::before_dispatch(AppError::NodeOffline(
-                        "Node owner replica is unavailable".into(),
-                    ))
-                })?;
-        socket
-            .send(TungsteniteMessage::Text(
-                body.try_into().expect("serialized JSON is UTF-8"),
-            ))
-            .await
-            .map_err(|_| AppError::NodeOffline("Node owner replica is unavailable".to_string()))?;
-        let first = tokio::time::timeout(self.duplex_handshake_timeout, socket.next())
-            .await
-            .ok()
-            .flatten()
-            .and_then(Result::ok)
-            .and_then(tungstenite_json)
-            .ok_or_else(|| {
-                AppError::NodeOffline("Node owner replica rejected session".to_string())
-            })?;
-        let selected_protocol = match first {
-            DuplexServerFrame::Opened { selected_protocol } => selected_protocol,
-            DuplexServerFrame::Failed { failure } if !failure.dispatched => {
-                return Err(NodeProxyFailure::before_dispatch(decode_wire_failure(
-                    failure,
-                )));
-            }
-            DuplexServerFrame::Failed { failure } => {
-                return Err(NodeProxyFailure::after_dispatch(decode_wire_failure(
-                    failure,
-                )));
-            }
-            _ => {
-                return Err(AppError::NodeOffline(
-                    "Invalid response from node owner replica".to_string(),
-                )
-                .into());
-            }
-        };
-        let (outgoing_tx, mut outgoing_rx) =
-            mpsc::channel::<DuplexClientFrame>(if machine_desktop { 8 } else { 256 });
-        let (incoming_tx, incoming_rx) =
-            mpsc::channel::<DuplexServerFrame>(if machine_desktop { 2 } else { 512 });
+        let connection = self
+            .connect_duplex_owner(base_url, node_id, operation, fence)
+            .await?;
+        let selected_protocol = connection.selected_protocol;
+        let socket = connection.socket;
+        let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<DuplexClientFrame>(256);
+        let (incoming_tx, incoming_rx) = mpsc::channel::<DuplexServerFrame>(512);
         let (mut sink, mut stream) = socket.split();
         crate::services::shutdown::process().spawn(async move {
             loop {
@@ -1149,10 +1086,6 @@ impl NodeDispatch {
                     _ = incoming_tx.closed() => break,
                     frame = outgoing_rx.recv() => match frame {
                         Some(frame) => {
-                            if machine_desktop && let DuplexClientFrame::Data { data } = frame {
-                                if sink.send(TungsteniteMessage::Binary(data.into())).await.is_err() { break; }
-                                continue;
-                            }
                             let Ok(json) = serde_json::to_string(&frame) else { break; };
                             if sink.send(TungsteniteMessage::Text(json.into())).await.is_err() { break; }
                         }
@@ -1160,10 +1093,6 @@ impl NodeDispatch {
                     },
                     frame = stream.next() => match frame {
                         Some(Ok(message)) => {
-                            if machine_desktop && let TungsteniteMessage::Binary(data) = message {
-                                let _ = incoming_tx.try_send(DuplexServerFrame::Data { data:data.to_vec() });
-                                continue;
-                            }
                             let Some(frame) = tungstenite_json(message) else { break; };
                             if incoming_tx.send(frame).await.is_err() { break; }
                         }
@@ -2799,6 +2728,8 @@ pub fn route_for_owner(
 
 #[cfg(test)]
 mod tests {
+    mod desktop_relay;
+
     use super::*;
     use crate::models::node::NodeConnectionOwner;
     use chrono::{Duration, Utc};

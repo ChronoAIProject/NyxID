@@ -904,10 +904,20 @@ it("preserves exact frame sequence order for Ctrl+L followed immediately by URL 
   );
 });
 
-it("refuses a long paste on a connection without chunk support and accepts a smaller retry", async () => {
+it.each([undefined, false])("refuses a long paste after reconnecting with chunk support %s", async (ownerPasteChunks) => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
   render(<MachineDesktopPanel nodeId="node" />);
-  const socket = Socket.instances[0]!;
-  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  const first = Socket.instances[0]!;
+  act(() => first.message({
+    type: "connected", session_id: desktopSession, controller: "agent", owner_paste_chunks: true,
+  }));
+  act(() => first.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1000));
+  const socket = Socket.instances[1]!;
+  act(() => socket.message({
+    type: "connected", session_id: desktopSession, controller: "agent", owner_paste_chunks: ownerPasteChunks,
+  }));
   const canvas = screen.getByLabelText(/Machine screen/);
   await grantControl(socket, canvas);
 
@@ -920,13 +930,16 @@ it("refuses a long paste on a connection without chunk support and accepts a sma
   expect(alert).toHaveTextContent(/250/);
   expect(alert).toHaveTextContent(/update/i);
 
-  pasteText(canvas, "short note");
+  const singleFrame = "a".repeat(8192);
+  pasteText(canvas, singleFrame);
+  pasteText(canvas, singleFrame);
   fireEvent.keyDown(canvas, { key: "Tab" });
   fireEvent.keyDown(canvas, { key: "Enter" });
   expect(decodeInputFrames(socket).map((frame) => [frame.sequence, frame.arguments])).toEqual([
-    [1n, { text: "short note" }],
-    [2n, { key: "TAB" }],
-    [3n, { key: "ENTER" }],
+    [1n, { text: singleFrame }],
+    [2n, { text: singleFrame }],
+    [3n, { key: "TAB" }],
+    [4n, { key: "ENTER" }],
   ]);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
@@ -1057,7 +1070,7 @@ it("tracks bytes already typed in the current field across heartbeats and resets
 });
 
 it("surfaces node input refusal frames while in control without disconnecting the panel", async () => {
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="input-refusals-node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
@@ -1127,6 +1140,18 @@ it("surfaces node input refusal frames while in control without disconnecting th
       data: makeRefusal({
         tool: "",
         event: "input_error",
+        input_tool: "type_text",
+        reason: "input_refused",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
         input_tool: "press_key",
         reason: "redactor_full",
       }),
@@ -1135,18 +1160,6 @@ it("surfaces node input refusal frames while in control without disconnecting th
   expect(screen.getByRole("alert")).toHaveTextContent(/limit for hiding typed text from the agent/i);
   expect(screen.getByRole("alert")).toHaveTextContent(/restart the NyxID node on this machine/i);
   expect(screen.getByRole("alert")).toHaveTextContent(/agent may then see text typed before the restart/i);
-
-  act(() =>
-    socket.onmessage?.({
-      data: makeRefusal({
-        tool: "",
-        event: "input_error",
-        input_tool: "type_text",
-        reason: "input_refused",
-      }),
-    }),
-  );
-  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
 });
 
 it("warns without sending partial chunks when the WebSocket buffer is full", async () => {

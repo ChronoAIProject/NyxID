@@ -401,9 +401,12 @@ model knows when to use them. Names:
     6-digit TOTP codes) and job-bound service gateway tokens — plus owner
     desktop input of at least 8 UTF-8 bytes. The node budgets 1 MiB of stored
     patterns for credentials and a separate 4 MiB for owner text, including
-    encodings in each budget. Registration refuses a value if its new patterns
-    exceed the available space.
-    Registered values stay protected until the NyxID node process exits.
+    encodings in each budget. Displays and separated contexts share the
+    owner budget. Pending fields reserve capacity in that budget before
+    insertion. Registration refuses new patterns that exceed available space.
+    Registered values stay protected through hand-back, panel reopening, and
+    node reconnect until the node process exits. Restart clears the registry.
+    The agent may then see earlier text retained in the browser, jobs, or files.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -801,22 +804,35 @@ logging to a website and then hand back the control to nyxbot".
   - Owner text input is bounded explicitly on both web and node: each
     `type_text` frame carries at most 8,192 raw UTF-8 bytes and at most 16,384
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
-    up to 16,384 UTF-8 bytes of `owner_text` per field (matching the redactor's
-    16,384-byte secret cap) before flushing to the session redactor on `click`,
-    `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or control change. If the
-    field does not fit in the owner-text budget, the node keeps the pending
-    field and refuses the committing input (`redactor_full`) or control change.
-    The node keeps the current controller and revision. Restarting the NyxID
-    node on that machine clears the registry. The agent may then see text typed
-    before the restart. The web viewer uses `owner_paste_chunks` from the
-    desktop WebSocket's `connected` message. The backend copies this flag from
-    the admitted machine profile.
+    up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
+    chunk to native input, it reserves the worst-case redaction cost for that
+    field from the owner-text budget. The node commits confirmed text before
+    `click`, `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or a control
+    change. If protection
+    cannot commit, the node keeps the pending field and its reservation.
+    A refused control transition on a confirmed field retains the controller,
+    revision, sequence, frame state, and authority epoch. If an edit is in
+    flight, the control request instead advances the excluded epoch to cancel
+    the old operation while retaining controller and revision. Disconnect and
+    context disposal also cancel in-flight delivery while owner exclusion holds.
+    A refusal proven to occur before native dispatch retains the last confirmed
+    value. An ambiguous delivery holds the field and its
+    reservation and refuses further input and controller changes for that
+    desktop. Its first refusal reports `input_delivery_uncertain` with
+    `input_paused` and leaves text arrival unconfirmed. The web viewer retains
+    the pause across panel remounts and reconnects for the same account, node,
+    display, and context. It blocks local input and hand-back. A replacement
+    desktop requires a fresh disposable environment.
+    The web viewer uses `owner_paste_chunks` from the desktop WebSocket's
+    `connected` message. The backend copies the flag from the admitted profile.
     Nodes with queued owner input and fast text insertion advertise `true`.
     On these nodes the viewer splits pastes up to the remaining field budget
-    into ordered code-point-aligned frames and refuses larger pastes before
+    into ordered code-point-aligned frames without splitting a UTF-8 scalar
+    value or UTF-16 surrogate pair. It refuses larger pastes before
     sending any frame, showing the paste size and remaining allowance.
-    If the flag is absent or false, each paste must fit in one frame, stay within
-    the remaining field budget and contain at most 250 code points above U+00FF.
+    If the flag is absent or false, each paste must fit in one frame after
+    accounting for JSON escaping, stay within the remaining field budget, and
+    contain at most 250 code points above U+00FF.
     Older Linux nodes type characters missing from the X11 keymap inline while
     reading their socket, so they do not answer the backend's 10-second desktop
     heartbeat until typing ends. The viewer closes a desktop after 30 seconds
@@ -830,9 +846,18 @@ logging to a website and then hand back the control to nyxbot".
     desktop on a bounded queue without blocking the node WebSocket reader, and
     surfaces authorized owner input refusals back over `Kind::DesktopActivity`
     as metadata-only `input_error` events (`tool: ""`, `event: "input_error"`,
-    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text)
-    so older web/mobile clients ignore them while current web viewers show a
-    non-blocking alert. On Linux, `type_text` types a chunk directly through
+    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text).
+    When capacity is unavailable, the node refuses the first chunk before
+    insertion and reports `redactor_full` with `input_paused: true` and
+    `text_not_inserted: true`. Queued input for that controller stays paused.
+    After reviewing the remote form, the owner can hand back and take control
+    again to resume navigation on a newer controller revision. The viewer
+    retains the warning through reconnect. Each new field still requires a
+    reservation. A refusal without pause metadata carries no insertion receipt.
+    The viewer asks the owner to verify the remote form and explains that
+    restarting the node clears protection for earlier text that may still
+    exist in the remote environment.
+    On Linux, `type_text` types a chunk directly through
     XTest when every character is producible by levels 0/1 of the active X11
     keyboard map; if any character is unmapped (such as CJK, emoji, or accented
     characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
@@ -874,6 +899,20 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - If the node cannot enqueue desktop activity or a refusal, it interrupts
+    its shared WebSocket and reconnects. Viewers see the transport
+    interruption through the existing recovery flow.
+  - Each viewer's relay keeps the newest pending screen image, including its
+    original sequence and rectangle base. The viewer requests a full image
+    when a rectangle's base differs from the last drawn image. Desktop
+    activity and refusals use a separate 32-event FIFO per viewer at each
+    backend hop. The relay delivers desktop notices in order or interrupts
+    the affected viewing connection.
+    If that FIFO fills, the backend ends the affected viewing connection with
+    `desktop_relay_overflow` and WebSocket close 1008 when the socket can still
+    be written. The same policy applies to local and cross-replica viewing
+    when both backend replicas support it. The backend bounds browser and
+    internal desktop writes to three seconds.
   - The web viewer composites JPEG updates in sequence on an offscreen canvas.
     At most once per browser animation frame, it copies the latest composite
     to the visible canvas and draws the current agent cursor. It resizes the
@@ -938,6 +977,12 @@ logging to a website and then hand back the control to nyxbot".
     offers manual retry. An explicit authority or policy refusal ends automatic
     recovery and shows the available reason. Closing the viewer or changing its
     desktop target cancels pending recovery.
+  - The overflow policy close ends automatic recovery and asks the owner to
+    review the remote state before manually reconnecting. If the socket cannot
+    carry the close, the viewer follows its transport interruption flow.
+    Viewing reconnects run normal admission and request a full image. They do
+    not replay input, reconstruct missed receipts, restore control, or clear
+    node-side privacy protection.
   - The standalone Web route binds its viewer to the signed-in assistant
     identity. An account switch clears the old canvas and input state, closes
     the old connection, and cancels its timers even when the URL stays the
@@ -1383,6 +1428,11 @@ This document describes what shipped. Also update:
   the web, takes control for a login (the agent requests it with
   `nyx__machine_request_control`), and hands back; the agent continues without
   ever seeing what the owner typed.
+  - With `owner_paste_chunks` absent or false, a paste that needs multiple
+    frames or exceeds the legacy character limit is refused with a warning
+    and sends zero input frames. A smaller valid paste can follow. With the
+    capability true, the same paste splits into ordered frames if it fits
+    the remaining field budget. An active privacy pause blocks both paths.
 - **Saved logins (D16).** With a saved GitHub login (password plus TOTP),
   NyxBot signs in to github.com in the machine container's managed browser by
   itself. No secret value appears anywhere the model, transcript, logs or audit

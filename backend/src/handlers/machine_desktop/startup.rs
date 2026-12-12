@@ -3,6 +3,7 @@ use crate::services::{
     machine_desktop_admission::{
         self as admission, DesktopAdmission, DesktopSelection, ReadyDesktop, STARTUP_BUDGET,
     },
+    machine_desktop_relay::DesktopRelayEnd,
     node_dispatch::DesktopStream,
 };
 use tokio::time::{Instant, timeout, timeout_at};
@@ -17,6 +18,7 @@ pub(super) enum Failure {
     Policy,
     Unavailable,
     Disconnected,
+    Relay(DesktopRelayEnd),
 }
 
 impl Failure {
@@ -37,7 +39,7 @@ impl Failure {
             Self::Offline => Some((1013, "node_offline")),
             Self::Policy => Some((1008, "Desktop session ended")),
             Self::Unavailable => Some((1011, "desktop_unavailable")),
-            Self::Disconnected => None,
+            Self::Disconnected | Self::Relay(_) => None,
         }
     }
 }
@@ -123,19 +125,28 @@ pub(super) async fn open(
         }
         other => require_ready(other)?,
     };
-    let setup =
-        async {
-            let stream = authority
-                .state
-                .node_dispatch
-                .open_machine_desktop_on(&ready, &row.session_id)
-                .await?;
-            authority.command(&ready, Operation::DesktopOpen, json!({
-            "display":row.display, "session_id":row.session_id, "context_id":row.context_id,
-            "refresh_frame":true
-        }), secret).await?;
-            Ok::<_, AppError>(stream)
+    let setup = async {
+        let stream = authority
+            .state
+            .node_dispatch
+            .open_machine_desktop_on(&ready, &row.session_id)
+            .await
+            .map_err(|_| None)?;
+        let terminal = stream.terminal();
+        let opened = tokio::select! {
+            biased;
+            end = terminal.clone().wait() => return Err(Some(end)),
+            result = authority.command(&ready, Operation::DesktopOpen, json!({
+                "display":row.display, "session_id":row.session_id, "context_id":row.context_id,
+                "refresh_frame":true
+            }), secret) => result,
         };
+        if let Some(end) = terminal.ended() {
+            return Err(Some(end));
+        }
+        opened.map_err(|_| None)?;
+        Ok(stream)
+    };
     let stream = tokio::select! {
         biased;
         () = browser_left(socket) => return Err(Failure::Disconnected),
@@ -147,6 +158,7 @@ pub(super) async fn open(
                 phase = "open_ack", elapsed_ms = at.elapsed().as_millis(), "desktop opened");
             Ok((ready, stream))
         }
+        Err(Some(end)) if end != DesktopRelayEnd::UpstreamClosed => Err(Failure::Relay(end)),
         Err(_) => {
             let failure = exchange_failure(authority, &ready).await;
             tracing::debug!(node_id = %row.node_id, connection_id = %ready.fence().connection_id,
@@ -188,6 +200,10 @@ pub(super) async fn close_exchange(
 }
 
 pub(super) async fn close(socket: &mut WebSocket, failure: Failure) {
+    if let Failure::Relay(end) = failure {
+        super::relay::close_relay(socket, end).await;
+        return;
+    }
     let Some((code, reason)) = failure.wire() else {
         return;
     };
