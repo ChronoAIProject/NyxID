@@ -15,7 +15,7 @@ use mongodb::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-const MARKER: &str = "skill-template-catalog-v1";
+const MARKER: &str = "skill-template-catalog-v2";
 // This file is migration input only; runtime listing never reads it.
 const BOOTSTRAP: &str = include_str!("seed.json");
 
@@ -93,9 +93,9 @@ mod tests {
     use crate::models::skill_template_catalog::{EditorialState, MechanicalState};
 
     #[test]
-    fn seed_has_only_real_first_four_pins_and_unreviewed_drafts() {
+    fn seed_has_real_bindings_and_unreviewed_drafts() {
         let entries = entries();
-        assert_eq!(entries.len(), 7);
+        assert_eq!(entries.len(), 15);
         for (index, entry) in entries.iter().enumerate() {
             assert!(entry.status == PublicationStatus::Draft);
             assert!(entry.projection.is_none() && entry.review.is_none() && entry.staged.is_none());
@@ -105,7 +105,7 @@ mod tests {
             for locale in entry.curated.locales.values() {
                 assert!(locale.review.is_none() && locale.text_hash.is_empty());
             }
-            if index < 4 {
+            if index < 4 || index >= 7 {
                 assert!(matches!(entry.source, Some(SourceBinding::Skill { .. })));
                 assert!(entry.unbound_reason.is_none());
             } else {
@@ -153,6 +153,11 @@ mod tests {
             .await
             .unwrap();
         super::super::ensure_indexes(&db).await.unwrap();
+        // Existing deployments with the first migration still receive new slugs.
+        db.collection::<bson::Document>(MIGRATIONS_COLLECTION_NAME)
+            .insert_one(doc! {"_id":"skill-template-catalog-v1"})
+            .await
+            .unwrap();
         let rows = db.collection::<bson::Document>(COLLECTION_NAME);
         let indexes = rows.list_index_names().await.unwrap();
         for name in [
@@ -178,7 +183,7 @@ mod tests {
         let before = rows.find(doc! {}).sort(doc! {"slug":1}).await.unwrap();
         use futures::TryStreamExt;
         let before: Vec<bson::Document> = before.try_collect().await.unwrap();
-        assert_eq!(before.len(), 7);
+        assert_eq!(before.len(), 15);
         assert_eq!(
             before
                 .iter()
@@ -228,7 +233,7 @@ mod tests {
                 .count_documents(doc! {})
                 .await
                 .unwrap(),
-            7
+            15
         );
         assert_eq!(
             db.collection::<bson::Document>(MIGRATIONS_COLLECTION_NAME)
