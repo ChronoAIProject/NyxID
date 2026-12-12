@@ -1286,6 +1286,12 @@ as group admins, and NyxBot says so when a chat is set to `all`.
 turn (`guest_turn` on the thread, `guest` on its chat authority; kept after the
 turn so late tool calls stay restricted):
 
+For an eligible personal specialist the platform performs the owner-configured
+[guest file handoff](../MACHINE_NODES.md#guest-file-handoff) during admitted
+turn preparation, independently of model output. A server-authored fact gives
+the file count or a bounded failure code to this turn. The ordinary specialist
+reply remains the only reply. Guests have no handoff tool or machine access.
+
 Connected-service search/list discovery for guests includes only the specialist's
 granted UserManaged and Platform connections, dropping Internal catalog entries
 before dense preference ranking. Native `nyxid` virtual tools follow their separate

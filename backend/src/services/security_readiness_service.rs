@@ -174,6 +174,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_model_policy::FLAG,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
+    super::feature_flag_service::GUEST_HANDOFF,
     super::platform_model_service::REGISTRY_READINESS,
     super::platform_model_service::EXECUTION_READINESS,
     super::platform_model_execution::images::READINESS,

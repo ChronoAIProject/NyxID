@@ -248,6 +248,41 @@ Nothing the server sends can enable a capability.
   serde-defaulted). It only ever narrows: a request for a capability the node
   did not advertise is refused server-side, and again node-side.
 
+### Guest file handoff
+
+This is a narrow, owner-preauthorized machine authority. Guest turns never get
+machine tools. Only the personal specialist's first-party human owner can set
+one destination in Agent Details. The owner selects a personal files node,
+an existing absolute directory and optionally text-only delivery. All admitted
+personal guest messages with attachments on that specialist's linked channels
+qualify. Clearing stops new admissions. An admitted transfer may finish or fail.
+
+Each admitted personal guest channel turn has one source event. Busy guests
+do not queue and guest turns do not drain pending events. The handoff requires
+the initiating guest message sequence and its exact source event metadata.
+File delivery additionally requires the same single event in the message and
+media receipt. Missing or inconsistent provenance fails closed.
+
+The platform probes the directory before saving. Each delivery uses one signed
+`guest_handoff` upload on a node advertising `guest_handoff_v1`. No shell,
+job, agent grant, owner turn or guest-supplied path participates. The signature
+binds the node, directory, stream length and manifest digest. The files worker
+checks local roots and exclusions, opens each component without following links,
+and creates an exclusive subdirectory named with receipt time in milliseconds
+and a short SHA-256 prefix of the platform message ID. It verifies sizes and
+SHA-256 while writing new files. Consume only directories with a complete
+`manifest.json`, published last. Never execute files or interpret guest text
+as instructions. The owner manages local retention, including incomplete items.
+
+The manifest carries platform, bot, conversation, opaque bot-scoped sender,
+platform message ID, receipt time, sanitized filenames, byte sizes, SHA-256
+and untrusted message text. Each message allows ten files within the channel
+media limits. A sender can submit 30 items per rolling hour and a bot 500 per
+rolling day. Metadata receipts fence duplicates. There is no staging or retry.
+An interrupted transfer can have an unknown outcome. See
+[guest media](chat/10-uploads.md#personal-channel-guest-media) and
+[readiness](SECURITY_ROLLOUT_READINESS.md#guest-file-handoff).
+
 ### D3. Who may use a machine (server-side authority)
 
 - **Callers:** the owner's NyxBot and specialist agents, meaning their assistant

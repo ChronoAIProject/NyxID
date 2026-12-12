@@ -1,5 +1,12 @@
 # Personal-account erasure inventory and acceptance contract
 
+Personal specialist guest handoff settings and transition health live on
+`assistant_agents.guest_handoff`. Item metadata lives on
+`nyxbot_events.guest_handoff`. Both follow their parent `user_id` for
+assistant export and local erasure. The quota serialization counter
+`channel_bots.guest_handoff_serial` follows its bot's channels export and
+owner erasure. No extra copy of guest content is kept.
+
 This runbook describes personal-account erasure acceptance, durable cleanup and
 provider revocation. Acceptance fences account authority; completion waits for
 the recorded local and remote obligations. Queuing vendor erasure does not

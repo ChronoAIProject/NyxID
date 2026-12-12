@@ -756,6 +756,14 @@ serde-defaulted profile: `version: 1`, `runtime_id` (new each daemon start),
 server checks the advertised profile; the node separately checks its local
 configuration. Root paths are display metadata, not a shell sandbox.
 
+The optional `guest_handoff_v1` profile bit defaults false. The server-only
+`guest_handoff` operation uses a signed version 1 `proxy_upload` with no turn
+authority. A directory probe signs `path`, `probe: true` and a one-byte limit.
+Delivery signs `path`, `max_bytes` (exact total), `manifest_len` (up to 256 KiB)
+and `manifest_sha256`. The stream starts with that JSON manifest followed by
+raw file bodies in manifest order. Success requires the complete response
+`accepted` and stream end. See [machine authority](MACHINE_NODES.md#guest-file-handoff).
+
 A `machine_request` includes `request_id`, `node_id`, `operation`, `parameters`,
 `timestamp` (Unix seconds), `nonce` (UUID) and `signature`. Operations are
 `exec`, `job`, `job_cancel`, `list_files`, `read_file`, `write_file`, `edit_file`,

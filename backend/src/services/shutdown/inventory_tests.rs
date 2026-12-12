@@ -787,6 +787,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
     ),
     (
+        "services/assistant_channel_media/handoff/admission.rs",
+        "deliver",
+        "body_stream",
+        1,
+        "Work (a): the admitted channel turn awaits the bounded signed upload. The tracked node upload owns the body until EOF or cancellation through ProxyUploadTask on receiver close.",
+    ),
+    (
         "services/assistant_nyxagent_runtime.rs",
         "execute_nyxagent_turn",
         "super::assistant_title_service::spawn",

@@ -1,6 +1,7 @@
 //! Late source-authorized media ingestion. Admission and queueing never fetch provider bytes.
 mod binding;
 pub mod guest;
+pub mod handoff;
 pub mod queue;
 #[cfg(test)]
 pub(crate) mod test_hooks;
@@ -57,6 +58,7 @@ fn adapter(
 }
 
 pub async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    handoff::ensure_indexes(db).await?;
     use mongodb::{IndexModel, options::IndexOptions};
     db.collection::<bson::Document>(crate::models::assistant_upload::COLLECTION_NAME)
         .create_index(
@@ -108,12 +110,30 @@ async fn message(
     row: &AssistantConversation,
     turn: &str,
 ) -> AppResult<Option<AssistantMessage>> {
+    let mut filter = doc! {
+        "user_id":&row.user_id,"conversation_id":&row.id,"turn_id":turn,
+        "role":{"$ne":"assistant"},"media_event_ids.0":{"$exists":true}
+    };
+    if row.guest_turn {
+        let Some(active) = row
+            .active_turn
+            .as_ref()
+            .filter(|active| active.turn_id == turn)
+        else {
+            return Ok(None);
+        };
+        let (Some(seq), Some(event)) = (
+            active.initiating_message_seq,
+            active.channel_event_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        filter.insert("seq", seq);
+        filter.insert("media_event_ids", bson::Bson::Array(vec![event.into()]));
+    }
     Ok(db
         .collection::<AssistantMessage>(MESSAGES)
-        .find_one(doc! {
-            "user_id":&row.user_id,"conversation_id":&row.id,"turn_id":turn,
-            "role":{"$ne":"assistant"},"media_event_ids.0":{"$exists":true}
-        })
+        .find_one(filter)
         .await?)
 }
 

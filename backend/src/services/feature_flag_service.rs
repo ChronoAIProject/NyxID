@@ -331,6 +331,12 @@ const ASSISTANT_CHANNEL_MEDIA_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 pub const ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY: &str = "assistant:channel-guest-media";
+pub const GUEST_HANDOFF: &str = "assistant:guest-handoff";
+const GUEST_HANDOFF_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: GUEST_HANDOFF,
+    description: "Allow a personal specialist owner to deliver guest files to a fixed directory on a personal machine.",
+    default_enabled: false,
+};
 const ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     description: "Allow personal channel guests' current-message media after all replicas support exact-turn guest media authority.",
@@ -606,6 +612,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CHANNEL_MEDIA_FLAG,
     ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
+    GUEST_HANDOFF_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
@@ -693,6 +700,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CHANNEL_MEDIA_FLAG,
     ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
+    GUEST_HANDOFF_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
@@ -3913,6 +3921,7 @@ mod tests {
                 "assistant:channel-media",
                 "assistant:pdf-vision",
                 "assistant:channel-guest-media",
+                "assistant:guest-handoff",
                 "assistant:attachment-writes",
                 "assistant:live-turn-gate",
                 "assistant:owner-invocations",
@@ -4642,6 +4651,7 @@ mod tests {
             ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY,
             ASSISTANT_CHANNEL_MEDIA_FLAG_KEY,
             ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
+            GUEST_HANDOFF,
             ASSISTANT_ATTACHMENT_WRITES_FLAG_KEY,
         ] {
             let flag = FEATURE_FLAGS.iter().find(|flag| flag.key == key).unwrap();

@@ -513,7 +513,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "Local cleanup deletes assistant_agents owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
+        why: "Local cleanup deletes assistant_agents including guest_handoff settings and health owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
     },
     Entry {
         collection: "assistant_analytics_settings",
@@ -1380,7 +1380,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("channels"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "channel_bots stores the person-owned channel bots record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "channel_bots stores the person-owned channel bot and guest_handoff_serial quota fence keyed by user_id. Local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "channel_connect_links",
@@ -2246,7 +2246,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "nyxbot_events stores the person-owned nyxbot events record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "nyxbot_events includes guest_handoff metadata receipts keyed by user_id. Local cleanup removes the event and receipt together after the erasure admission fence.",
     },
     Entry {
         collection: "nyxbot_gateway_releases",

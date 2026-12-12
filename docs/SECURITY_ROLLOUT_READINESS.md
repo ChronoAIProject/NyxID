@@ -462,6 +462,14 @@ person opts in; no roster/drain declaration is required. Flag-off denies new gue
 fetch/model reads, including model-setup waits, without deleting retained
 human-owner uploads. Retention and erasure continue normally.
 
+### Guest file handoff
+
+`assistant:guest-handoff` is a default-off per-person flag and an independent
+fleet readiness capability. Require both for the specialist owner on save and
+admission. Delivery additionally requires [channel guest media](#channel-guest-media).
+Clearing stays available during rollback. Disable and drain before downgrading.
+See [machine authority](MACHINE_NODES.md#guest-file-handoff).
+
 ### Platform model family contracts
 
 `inference:platform-model-contracts-v1` gates authoring and executing the new v2

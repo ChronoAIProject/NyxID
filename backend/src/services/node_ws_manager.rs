@@ -2363,7 +2363,7 @@ impl NodeWsManager {
         }
         if matches!(
             request.operation,
-            nyxid_machine::Operation::SaveAttachment | nyxid_machine::Operation::ShareFile
+            nyxid_machine::Operation::SaveAttachment | nyxid_machine::Operation::ShareFile | nyxid_machine::Operation::GuestHandoff
         ) && !conn.machine_profile.lock().is_ok_and(|p| {
             p.as_ref().is_some_and(|p| {
                 request.operation.allowed(p) && (request.version == 1 || p.authority_v2())

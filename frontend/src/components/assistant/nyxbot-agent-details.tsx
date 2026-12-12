@@ -25,6 +25,7 @@ import { GroupedDetailContext } from "@/lib/grouped-detail";
 import { GroupedDraftBoundary, GroupedDraftDialog, GroupedDraftNavigation } from "@/components/ui/grouped-drafts";
 import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { CollaborationGuestControls } from "./collaboration-guest-controls";
+import { GuestHandoff } from "./guest-handoff";
 import { GuestReadiness } from "./guest-readiness";
 import { ShareAgentDialog, SharedAgentMemory, SharedAgentProfile, SharedConsentCards } from "./shared-agent-controls";
 import { AgentSkills } from "./agent-skills";
@@ -671,6 +672,9 @@ function AgentDetailsContent({
                                       disabled={readOnly}
                                     />
                                   ) : null}
+                                  {agent.owner_kind !== "org" && !agent.share_role && selected === "grants" && (
+                                    <GuestHandoff agentId={agent.id} disabled={readOnly} />
+                                  )}
                                   {canManageGuests ? (
                                     <AgentOperationScopes
                                       agentId={agent.id}
