@@ -191,6 +191,53 @@ expired or invalid JWT that failed authentication. Raw bearers are not stored
 in MCP sessions, logs or audits; their request-local wrapper redacts Debug and
 zeroizes its storage on drop.
 
+#### Shared organization applications
+
+An organization connection keeps its existing ID and caller scopes when used by
+an entitled member's CLI session or ordinary Agent Key. Identity assertions and
+raw bearer forwarding are separate choices:
+
+- An application that validates `X-NyxID-Identity-Token` uses `jwt` or `both`
+  identity propagation with its expected audience. If it does not need the
+  caller's raw bearer, an organization administrator sets `forward_access_token`
+  to false on the existing connection. The signed assertion retains the same
+  `nyx_service_id`: the catalog ID for a catalog-backed connection, or the
+  connection ID for a custom connection. No per-member connection or application
+  service-ID allowlist change is needed.
+- When the application requires the original bearer as well, a platform
+  administrator reviews and approves the exact catalog destination using
+  [caller-token destination approval](CATALOG_MANAGER.md#approving-a-destination-for-caller-token-forwarding).
+  Organization membership, app OAuth consent and an organization administrator's
+  connection settings do not grant that platform approval. A changed URL or
+  selected target requires its own matching approval. An organization-owned
+  custom connection without a catalog destination cannot use this approval path.
+
+For an identity-only application, the organization administrator updates the
+existing connection through `PUT /api/v1/user-services/{connection_id}`:
+
+```json
+{
+  "identity_propagation_mode": "jwt",
+  "identity_jwt_audience": "urn:example-org-app:api",
+  "forward_access_token": false
+}
+```
+
+The application verifies the assertion's signature, issuer, audience, expiry and
+`nyx_service_id`. Ordinary key service scopes, membership, operation policies and
+approval checks continue to apply. A personal replacement connection has a new
+ID and is outside keys scoped to the original connection; creating one is not
+required to use the shared application. Repeating OAuth consent does not repair
+a missing destination approval. A specialist succeeding is not evidence that a
+CLI or Agent Key bearer is approved: those paths can carry different credentials
+and generated server headers.
+
+The local acceptance driver `scripts/test-org-app-identity-live.py` exercises an
+already-running development server with a disposable database and a loopback
+application that verifies the actual RS256 identity assertions. It checks a
+member's CLI-style access token and two scoped keys before destination approval,
+after exact approval, after revocation and with identity-only forwarding.
+
 Node-routed MCP and REST calls share the preparation of delegated provider
 credentials: path prefixes, encoded query parameters, and header/bearer
 injection. They share header precedence as well, preserving server-owned

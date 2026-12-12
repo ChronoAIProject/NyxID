@@ -358,6 +358,11 @@ curl https://auth.example.com/.well-known/jwks.json
 
 The JWT `aud` claim is set to the service's `identity_jwt_audience` (or `base_url` if not configured).
 
+For an organization-deployed application used through a shared connection, see
+[shared organization applications](MCP_DELEGATION_FLOW.md#shared-organization-applications)
+for identity-only configuration and the separate exact-destination approval
+required when the application needs the caller's raw bearer.
+
 ---
 
 ## Configuring Credential Delegation
