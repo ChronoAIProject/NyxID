@@ -9,7 +9,7 @@
 //! 2. Conversation lookup (404 on miss).
 //! 3. Auth binding check — `auth_user.api_key_id` must match
 //!    `conversation.agent_api_key_id` (401 on mismatch).
-//! 4. Atomic MongoDB dedup claim — duplicates short-circuit and are logged as `deduped`.
+//! 4. Atomic MongoDB dedup claim — only committed events count as duplicates.
 //! 5. Load the `ApiKey` record for `callback_url` + `key_hash`.
 //! 6. Build a `CallbackPayload` with `platform = "device"`.
 //! 7. Measure latency around `channel_relay_service::forward_to_agent`.
@@ -74,6 +74,10 @@ struct PreparedDeviceEvent {
     stored_message: ChannelMessage,
     payload: CallbackPayload,
 }
+
+const PREPARATION_LEASE: Duration = Duration::from_secs(30);
+const CALLBACK_LEASE: Duration = Duration::from_secs(45);
+const RENEW_INTERVAL: Duration = Duration::from_secs(15);
 
 #[allow(clippy::too_many_arguments)]
 pub async fn forward_event(
@@ -186,21 +190,29 @@ pub async fn forward_event(
     //    cluster-wide first-writer-wins decision. Failed forwards release
     //    their exact claim so a provider retry is not suppressed.
     let dedup_ttl = Duration::from_secs(config.channel_event_dedup_ttl_secs);
+    // Reject an invalid commit TTL before making an irreversible callback.
+    if dedup_ttl.is_zero() || dedup_ttl.as_millis() > i64::MAX as u128 {
+        return Err(AppError::Internal("Invalid event dedup TTL".into()));
+    }
     let dedup_claim = match EventDedupStore::claim(
         db,
         CHANNEL_EVENT_NAMESPACE,
         conversation_id,
         &envelope.event_id,
-        dedup_ttl,
+        PREPARATION_LEASE,
     )
     .await?
     {
         EventDedupClaimResult::Claimed(claim) => claim,
         EventDedupClaimResult::Duplicate => {
-            // Dedup hits never reach the upstream agent — record `None` so
-            // `upstream_status_code` is the 0 sentinel rather than a misleading
-            // 200. The `outcome = "deduped"` field disambiguates from genuine
-            // transport failures (which also use 0).
+            // A concurrent upsert, release or expiry is not proof of delivery.
+            let committed = EventDedupStore::is_committed(
+                db,
+                CHANNEL_EVENT_NAMESPACE,
+                conversation_id,
+                &envelope.event_id,
+            )
+            .await?;
             write_log(
                 db,
                 conversation_id,
@@ -208,9 +220,16 @@ pub async fn forward_event(
                 envelope,
                 None,
                 0,
-                OUTCOME_DEDUPED,
+                if committed {
+                    OUTCOME_DEDUPED
+                } else {
+                    OUTCOME_RATE_LIMITED
+                },
             )
             .await;
+            if !committed {
+                return Err(AppError::RateLimited);
+            }
             // Telemetry: device channel event received (deduplicated path).
             // Distinct id is the conversation owner's user_id. This endpoint
             // is API-key-authenticated, so thread `api_key_id` through: that
@@ -256,7 +275,7 @@ pub async fn forward_event(
 
     // 8. Forward and measure latency.
     let started = std::time::Instant::now();
-    let delivery = channel_relay_service::forward_to_agent(
+    let forward = channel_relay_service::forward_to_agent(
         channel_relay_service::callback_request(
             db,
             config,
@@ -271,8 +290,29 @@ pub async fn forward_event(
         &api_key.id,
         &api_key.key_hash,
         None,
-    )
-    .await;
+    );
+    // Recheck the fence after preparation, before polling the request. Keep
+    // polling this same future across renewals, even for long callback timeouts.
+    tokio::pin!(forward);
+    let delivery = loop {
+        match EventDedupStore::renew(db, &dedup_claim, CALLBACK_LEASE).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AppError::Internal(
+                    "Event dedup claim was lost during forwarding".into(),
+                ));
+            }
+            // A write error leaves ownership unknown. The commit still checks the fence.
+            Err(_) => tracing::warn!(
+                conversation_id,
+                event_id = %envelope.event_id,
+                "Channel event claim renewal failed during forwarding"
+            ),
+        }
+        if let Ok(delivery) = tokio::time::timeout(RENEW_INTERVAL, &mut forward).await {
+            break delivery;
+        }
+    };
     let latency_ms = started.elapsed().as_millis() as i64;
     let upstream_status = delivery.http_status;
 
@@ -842,6 +882,198 @@ mod tests {
     }
 
     const TEST_NYXID_MSG_ID: &str = "nyxid-msg-uuid-1";
+
+    async fn device_fixture() -> (crate::AppState, ChannelConversation, wiremock::MockServer) {
+        let db = crate::test_utils::connect_transaction_test_database("device_dedup").await;
+        let server = wiremock::MockServer::start().await;
+        let mut conv = conversation();
+        conv.user_id = uuid::Uuid::new_v4().to_string();
+        let mut key = api_key();
+        key.user_id = conv.user_id.clone();
+        key.callback_url = Some(format!("{}/callback", server.uri()));
+        db.collection::<ChannelConversation>(CHANNEL_CONVERSATIONS)
+            .insert_one(&conv)
+            .await
+            .unwrap();
+        db.collection::<ApiKey>(API_KEYS)
+            .insert_one(key)
+            .await
+            .unwrap();
+        (crate::test_utils::test_app_state(db), conv, server)
+    }
+
+    async fn send_event(
+        state: &crate::AppState,
+        conv: &ChannelConversation,
+    ) -> AppResult<ForwardOutcome> {
+        forward_trigger_event(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            &state.per_channel_event_limiter,
+            &conv.user_id,
+            &conv.id,
+            &envelope(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn device_in_flight_duplicate_is_retryable_then_committed_duplicate_dedups() {
+        let (state, conv, server) = device_fixture().await;
+        let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+        wiremock::Mock::given(wiremock::matchers::path("/callback"))
+            .respond_with(wiremock::ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let ttl = Duration::from_secs(state.config.channel_event_dedup_ttl_secs);
+        let EventDedupClaimResult::Claimed(first) = EventDedupStore::claim(
+            &state.db,
+            CHANNEL_EVENT_NAMESPACE,
+            &conv.id,
+            &envelope().event_id,
+            ttl,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected initial claim")
+        };
+        let err = send_event(&state, &conv).await.unwrap_err();
+        assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.retry_after_seconds(), Some(1));
+        assert!(EventDedupStore::release(&state.db, &first).await.unwrap());
+        assert_eq!(
+            send_event(&state, &conv).await.unwrap(),
+            ForwardOutcome::Delivered
+        );
+        assert_eq!(
+            send_event(&state, &conv).await.unwrap(),
+            ForwardOutcome::Deduped
+        );
+        let record = state
+            .db
+            .collection::<crate::models::coordination::EventDedupRecord>(
+                crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id": first.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (record.expires_at - record.updated_at).to_std().unwrap(),
+            ttl
+        );
+    }
+
+    async fn delayed_callback(
+        server: &wiremock::MockServer,
+        delay: Duration,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        let (started, received) = tokio::sync::mpsc::unbounded_channel();
+        wiremock::Mock::given(wiremock::matchers::path("/callback"))
+            .respond_with(move |_: &wiremock::Request| {
+                started.send(()).unwrap();
+                wiremock::ResponseTemplate::new(202).set_delay(delay)
+            })
+            .expect(1)
+            .mount(server)
+            .await;
+        received
+    }
+
+    #[tokio::test]
+    async fn device_renew_error_keeps_one_callback_alive_until_commit() {
+        let (state, conv, server) = device_fixture().await;
+        let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+        let mut received = delayed_callback(&server, Duration::from_secs(3)).await;
+        let forward = send_event(&state, &conv);
+        tokio::pin!(forward);
+        tokio::select! {
+            Some(()) = received.recv() => {}
+            _ = &mut forward => panic!("expected a pending callback"),
+        }
+        // Reject renewal writes in this test database while allowing the commit.
+        state
+            .db
+            .run_command(doc! {
+                "collMod": crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME,
+                "validator": {"state": "committed"},
+            })
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(RENEW_INTERVAL + Duration::from_millis(1)).await;
+        tokio::time::resume();
+
+        assert_eq!(forward.await.unwrap(), ForwardOutcome::Delivered);
+        assert_eq!(
+            send_event(&state, &conv).await.unwrap(),
+            ForwardOutcome::Deduped
+        );
+    }
+
+    #[tokio::test]
+    async fn device_crashed_forward_expires_before_dedup_ttl_and_fences_late_commit() {
+        use crate::models::coordination::{EVENT_DEDUP_COLLECTION_NAME, EventDedupRecord};
+
+        let (state, conv, server) = device_fixture().await;
+        let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+        let mut received = delayed_callback(&server, Duration::from_secs(60)).await;
+        // Drop the forwarding future while the agent has the request.
+        tokio::select! {
+            _ = received.recv() => {}
+            _ = send_event(&state, &conv) => panic!("expected a pending callback"),
+        }
+        let records = state
+            .db
+            .collection::<EventDedupRecord>(EVENT_DEDUP_COLLECTION_NAME);
+        let record = records
+            .find_one(doc! {"namespace": CHANNEL_EVENT_NAMESPACE})
+            .await
+            .unwrap()
+            .unwrap();
+        let ttl = Duration::from_secs(state.config.channel_event_dedup_ttl_secs);
+        let lease = (record.expires_at - record.updated_at).to_std().unwrap();
+        assert!(lease < ttl);
+        assert!(
+            lease > Duration::from_secs(state.config.channel_relay_callback_timeout_secs.into())
+        );
+        let stale = EventDedupClaim {
+            id: record.id,
+            claim_id: record.claim_id,
+        };
+        // Simulate expiry without waiting for MongoDB's TTL monitor.
+        records
+            .update_one(
+                doc! {"_id": &stale.id},
+                doc! {"$set": {"expires_at": bson::DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+        let EventDedupClaimResult::Claimed(new) = EventDedupStore::claim(
+            &state.db,
+            CHANNEL_EVENT_NAMESPACE,
+            &conv.id,
+            &envelope().event_id,
+            lease,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected replacement claim")
+        };
+        assert!(
+            !EventDedupStore::commit(&state.db, &stale, ttl)
+                .await
+                .unwrap()
+        );
+        assert!(!EventDedupStore::release(&state.db, &stale).await.unwrap());
+        assert!(EventDedupStore::commit(&state.db, &new, ttl).await.unwrap());
+        assert_eq!(
+            send_event(&state, &conv).await.unwrap(),
+            ForwardOutcome::Deduped
+        );
+    }
 
     #[test]
     fn build_payload_uses_device_platform() {

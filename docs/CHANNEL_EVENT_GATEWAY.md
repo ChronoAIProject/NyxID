@@ -75,9 +75,12 @@ sequenceDiagram
         ChanRL-->>Analyzer: 429 Too Many Requests
     end
     NyxID->>Dedup: atomically claim(conversation_id, event_id)
-    alt duplicate within TTL
+    alt committed duplicate within TTL
         Dedup->>DB: write ChannelEventLog (outcome=deduped)
         Dedup-->>Analyzer: 200 OK (idempotent no-op)
+    else claim still pending
+        NyxID->>DB: write ChannelEventLog (outcome=rate_limited)
+        NyxID-->>Analyzer: 429 Too Many Requests (Retry-After 1)
     end
     NyxID->>DB: fetch ApiKey (callback_url, key_hash)
     NyxID->>NyxID: lookup recent non-device inbound thread_id<br/>(normally none on a device conversation)
@@ -193,7 +196,7 @@ Execution order matters — each step is ordered to minimize wasted work on the 
 2. **Scoped conversation lookup** — `find_one({_id, is_active, agent_api_key_id, platform: "device"})`. Unknown / inactive / foreign / bot-backed → single 401. The rate-limit bucket is only consumable by legitimate owners.
 3. **Wildcard reject** — `platform_conversation_id == "*"` rows are default-agent catch-all routes; async replies cannot round-trip through them. Rejected with 400 `wildcard_conversation_not_supported`. Only surfaces to owners (not a leak).
 4. **Per-channel rate limit** — token bucket keyed by `conversation_id`, default 100/s burst 200.
-5. **Dedup claim** - `claim(namespace, conversation, event)` uses an atomic MongoDB upsert. Exactly one replica receives the fenced claim; concurrent callers return `outcome=deduped`. Failed preparation or forwarding releases the exact claim so a retry can proceed.
+5. **Dedup claim** - Exactly one replica acquires the lease by atomic MongoDB upsert. Only a live committed record produces `outcome=deduped`. If a competing claim has no confirmed commit, the gateway logs `rate_limited` and returns 429. Failed preparation or forwarding releases the exact claim so a retry can proceed.
 6. **API key load** — fetch the agent key for `callback_url` + `key_hash`. Reject if `callback_url` is unset.
 7. **Thread lookup** — `lookup_recent_inbound_thread_id()` looks for the most recent non-device inbound row in the selected conversation with a non-null `thread_id` (interaction tokens older than 2 minutes are skipped). A device conversation receives only device events, so the lookup normally finds nothing.
 8. **Persist metadata** — `store_device_event_message()` writes a `ChannelMessage` row (with any thread_id the lookup returned). The stored message's UUID becomes the callback's `message_id`, correlating the callback with this row; it does not enable a reply.
@@ -204,6 +207,10 @@ Execution order matters — each step is ordered to minimize wasted work on the 
 ### event_dedup_cache (`backend/src/services/event_dedup_cache.rs`)
 
 Thin namespace wrapper around `coordination_service::EventDedupStore`. Records are keyed by a hash of `(namespace, scope, event_id)` in `event_dedup_records`. `claim()` is an atomic first-writer-wins upsert, `commit()` requires the exact unexpired claim fence, and `release()` deletes only the caller's claim. A TTL index removes expired claims and committed dedup records. Channel events and trigger events use separate namespaces.
+
+Device preparation holds a 30-second lease. Immediately before dispatch the gateway attempts to renew that claim for 45 seconds and repeats every 15 seconds during a long callback. A renewal error logs only the conversation and event IDs. The same callback continues until completion or definite loss of the claim. The commit fence still requires a live claim.
+
+After a crash, a producer retry can replace the expired claim using MongoDB time without waiting for TTL cleanup. The old holder cannot renew, release or commit the replacement. `CHANNEL_EVENT_DEDUP_TTL_SECS` runs from successful commit. A crash after the agent accepts but before commit can result in another delivery on producer retry. Agents can use the envelope's stable `event_id` to suppress repeated work.
 
 ### channel_relay_service (`backend/src/services/channel_relay_service.rs`)
 
@@ -376,7 +383,7 @@ Content-Type: application/json
 | 200 | Accepted (`status: "accepted"`) or deduplicated (`status: "duplicate"`) |
 | 400 | Invalid envelope shape, or wildcard `platform_conversation_id` |
 | 401 | Missing/invalid bearer, `AuthMethod != ApiKey`, or conversation not an active device conversation assigned to this key |
-| 429 | Per-channel rate limit exceeded |
+| 429 | Per-channel rate limit exceeded or another forward has no confirmed commit. Respect `Retry-After` (one second) and reuse the same `event_id`. |
 | 502 | Downstream agent unreachable or returned non-2xx |
 
 ## Security Considerations
