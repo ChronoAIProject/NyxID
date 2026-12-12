@@ -9,6 +9,17 @@ use crate::models::telegram_bot_request::{COLLECTION_NAME, TelegramBotRequest};
 
 impl TelegramNewService<'_> {
     pub async fn complete_pending_creations(&self) -> AppResult<()> {
+        // Both expiration and connection claims require an active request.
+        if self
+            .db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .find_one(doc! {"active": true})
+            .projection(doc! {"active":1,"_id":0})
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         self.expire().await?;
         let requests = self.db.collection::<TelegramBotRequest>(COLLECTION_NAME);
         let mut claimed = Vec::new();

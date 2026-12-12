@@ -1,6 +1,7 @@
 mod pool_monitor;
 mod schema;
 mod session_cursor;
+mod worker_indexes;
 
 pub(crate) use session_cursor::{next_document, read_documents};
 
@@ -307,6 +308,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
     }
 
     Box::pin(ensure_service_indexes(db)).await?;
+    worker_indexes::ensure_indexes(db).await?;
     backfill_downstream_service_types(db).await?;
     migrate_legacy_ssh_auth_mode(db).await?;
     backfill_org_scope_sources(db).await?;

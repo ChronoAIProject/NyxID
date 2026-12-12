@@ -224,9 +224,15 @@ async fn resolve_policy(
     // service accounts, both are the org id, but the request still
     // needs to fan out to the org's admins instead of being treated as
     // a self-decided personal request.
+    #[derive(serde::Deserialize)]
+    struct ServiceOwner {
+        #[serde(default)]
+        user_type: crate::models::user::UserType,
+    }
     let service_owner_is_org = db
-        .collection::<User>(USERS)
+        .collection::<ServiceOwner>(USERS)
         .find_one(doc! { "_id": service_owner_user_id })
+        .projection(doc! {"_id":0,"user_type":1})
         .await?
         .is_some_and(|u| u.user_type.is_org());
     if service_owner_is_org
@@ -734,13 +740,22 @@ async fn user_global_approval_setting(
     db: &Database,
     user_id: &str,
 ) -> AppResult<approval_policy::GlobalApprovalMode> {
+    #[derive(serde::Deserialize)]
+    struct Preference {
+        approval_required: Option<bool>,
+        approval_writes_only: Option<bool>,
+    }
     let channel = db
-        .collection::<NotificationChannel>(CHANNELS)
+        .collection::<Preference>(CHANNELS)
         .find_one(doc! { "user_id": user_id })
+        .projection(doc! {"_id":0,"approval_required":1,"approval_writes_only":1})
         .await?;
     Ok(
         channel.map_or(approval_policy::GlobalApprovalMode::Off, |c| {
-            approval_policy::GlobalApprovalMode::of_channel(&c)
+            approval_policy::GlobalApprovalMode::from_stored(
+                c.approval_required,
+                c.approval_writes_only,
+            )
         }),
     )
 }
