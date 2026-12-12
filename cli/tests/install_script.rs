@@ -64,7 +64,7 @@ chmod 755 "$dir/nyxid"
 "#,
             )
             .unwrap();
-            fs::write(root.path().join("fake-nyxid"), "#!/bin/sh\ncase \"${TEST_MODE:-}\" in bad_version) echo unknown;; bad_binary) exit 1;; *) echo 'nyxid 0.37.1';; esac\n").unwrap();
+            fs::write(root.path().join("fake-nyxid"), "#!/bin/sh\ncase \"${TEST_MODE:-}\" in bad_version) echo unknown;; bad_binary) echo 'loader: libdbus-1.so.3 missing' >&2; exit 127;; *) echo 'nyxid 0.37.1';; esac\n").unwrap();
             executable(
                 &bin.join("cargo"),
                 r#"#!/bin/sh
@@ -238,7 +238,7 @@ chmod 755 "$dir/bin/nyxid"
             ("missing", "missing or not executable"),
             ("not_executable", "missing or not executable"),
             ("bad_version", "could not determine"),
-            ("bad_binary", "failed to run"),
+            ("bad_binary", "loader: libdbus-1.so.3 missing"),
         ] {
             let h = Harness::new("home");
             let output = h.run(&[("TEST_MODE", mode)]);
