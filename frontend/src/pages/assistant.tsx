@@ -41,6 +41,7 @@ import type { Conversation } from "@/types/assistant";
 
 import {
   ApprovalsView,
+  AssistantLearnPage,
   AutomationsPage,
   MachinePairPage,
   MachineSetupPage,
@@ -49,7 +50,6 @@ import {
   scheduleWorkspacePrefetch,
 } from "@/lib/assistant/workspace-views";
 
-const AssistantLearnPage = lazy(() => import("./assistant-learn").then((module) => ({ default: module.AssistantLearnPage })));
 const AssistantCmaSandboxesPage = lazy(() => import("./assistant-cma-sandboxes").then((module) => ({ default: module.AssistantCmaSandboxesPage })));
 const AssistantCmaSandboxDetailPage = lazy(() => import("./assistant-cma-sandbox-detail").then((module) => ({ default: module.AssistantCmaSandboxDetailPage })));
 const AssistantCmaAgentPage = lazy(() => import("./assistant-cma-agent").then((module) => ({ default: module.AssistantCmaAgentPage })));
