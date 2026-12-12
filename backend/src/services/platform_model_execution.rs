@@ -278,6 +278,8 @@ pub(crate) struct Context<'a> {
     pub runtime: &'a Runtime,
 }
 pub(crate) struct Accepted {
+    drain: bool,
+    lease_lost: CancellationToken,
     response: reqwest::Response,
     native: adapters::Native,
     metered: billing::MeteredProxyContext,
@@ -299,6 +301,8 @@ pub(crate) async fn dispatch(
         .await?;
     }
     let deadline = Instant::now() + DEADLINE;
+    let lease_lost = CancellationToken::new();
+    let drain = request.streaming && billing::model_resolution::ready(ctx.db).await;
     if request.has_images() {
         crate::services::security_readiness_service::require_serving(ctx.db, images::READINESS)
             .await?;
@@ -367,7 +371,7 @@ pub(crate) async fn dispatch(
                 )
                 .await?
                 {
-                    lease.cancel_on_loss(ctx.cancel.clone());
+                    lease.cancel_on_loss(lease_lost.clone());
                     leases.push(lease);
                 }
             }
@@ -378,7 +382,7 @@ pub(crate) async fn dispatch(
             )
             .await?
             {
-                lease.cancel_on_loss(ctx.cancel.clone());
+                lease.cancel_on_loss(lease_lost.clone());
                 leases.push(lease);
             }
             let slot = ctx.runtime.slot(&resource).await?;
@@ -444,6 +448,12 @@ pub(crate) async fn dispatch(
                 // Durably mark EVERY component before a byte can leave. A crash
                 // after this barrier retains holds, never pool unknown-release.
                 let mut metadata = review::dispatch_metadata(&plan.model, route, request.streaming);
+                metadata.insert("output_possible", false);
+                if let Some(generation) =
+                    crate::services::security_readiness_service::local_generation()
+                {
+                    metadata.insert("executor_generation", generation);
+                }
                 metadata.insert(
                     "private_route",
                     doc! {
@@ -574,6 +584,8 @@ pub(crate) async fn dispatch(
                     })
                     .await;
                     return Ok(Accepted {
+                        drain,
+                        lease_lost: lease_lost.clone(),
                         response,
                         native: prepared.native,
                         metered,
@@ -589,6 +601,7 @@ pub(crate) async fn dispatch(
     tokio::select! {
         biased;
         _=ctx.cancel.cancelled()=>Err(AppError::ClientDisconnected),
+        _=lease_lost.cancelled()=>Err(AppError::ClientDisconnected),
         result=tokio::time::timeout_at(deadline,Box::pin(work))=>result.map_err(|_|adapters::invalid_response())?,
     }
 }
@@ -640,12 +653,16 @@ async fn mark_dispatched(
 }
 
 async fn complete_attempt(db: &mongodb::Database, id: &str, state: &str) -> AppResult<()> {
-    db.collection::<Document>(ATTEMPTS)
+    let result = db
+        .collection::<Document>(ATTEMPTS)
         .update_one(
-            doc! {"_id":id},
+            doc! {"_id":id,"state":{"$ne":"written_off"}},
             doc! {"$set":{"state":state,"updated_at":bson::DateTime::now()}},
         )
         .await?;
+    if result.matched_count != 1 {
+        return Err(adapters::invalid_response());
+    }
     Ok(())
 }
 async fn pending(
@@ -693,6 +710,8 @@ pub(crate) async fn consume(
     sender: Option<&tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>>,
 ) -> AppResult<Value> {
     let Accepted {
+        drain,
+        lease_lost,
         response,
         native,
         metered,
@@ -715,6 +734,8 @@ pub(crate) async fn consume(
     let mut buffer = Zeroizing::new(Vec::new());
     let mut size = 0usize;
     let mut clean = false;
+    let mut delivery = sender;
+    let mut marked = false;
     let status = response.status().as_u16();
     let mut upstream = response.bytes_stream();
     let read = async {
@@ -724,7 +745,7 @@ pub(crate) async fn consume(
                 .checked_add(chunk.len())
                 .filter(|n| *n <= maximum)
                 .ok_or_else(adapters::invalid_response)?;
-            if let Some(sender) = sender {
+            if sender.is_some() {
                 let texts = match decoder.push(&chunk) {
                     Ok(texts) => texts,
                     Err(error) => {
@@ -750,16 +771,45 @@ pub(crate) async fn consume(
                         .await;
                 }
                 for text in texts {
-                    if !text.is_empty() {
-                        sender
-                            .send(Ok(adapters::chunk(
-                                json!({"content":text}),
-                                None,
-                                &plan.model.public_id,
-                                &ctx.request_id,
-                            )))
-                            .await
-                            .map_err(|_| AppError::ClientDisconnected)?;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if let Some(tx) = delivery {
+                        if drain && (tx.is_closed() || ctx.cancel.is_cancelled()) {
+                            delivery = None;
+                            continue;
+                        }
+                        // A failed marker suppresses delivery but leaves the decoder running.
+                        if !marked {
+                            marked = ctx
+                                .db
+                                .collection::<Document>(ATTEMPTS)
+                                .update_one(
+                                    doc! {"_id": &id,"state":"dispatched","output_possible":false},
+                                    doc! {"$set":{"output_possible":true}},
+                                )
+                                .write_concern(mongodb::options::WriteConcern::majority())
+                                .await
+                                .is_ok_and(|r| r.modified_count == 1);
+                            if !marked {
+                                delivery = None;
+                                continue;
+                            }
+                        }
+                        let chunk = adapters::chunk(
+                            json!({"content":text}),
+                            None,
+                            &plan.model.public_id,
+                            &ctx.request_id,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = ctx.cancel.cancelled(), if drain => delivery = None,
+                            result = tx.send(Ok(chunk)) => if result.is_err() {
+                                if !drain {return Err(AppError::ClientDisconnected)}
+                                delivery = None;
+                            },
+                        }
                     }
                 }
             } else {
@@ -781,7 +831,8 @@ pub(crate) async fn consume(
     let result = tokio::select! {
         biased;
         () = shutdown.stopped() => Err(AppError::ClientDisconnected),
-        _ = ctx.cancel.cancelled() => Err(AppError::ClientDisconnected),
+        _ = lease_lost.cancelled() => Err(AppError::ClientDisconnected),
+        _ = ctx.cancel.cancelled(), if !drain => Err(AppError::ClientDisconnected),
         r = Box::pin(authority) => r,
         r = tokio::time::timeout_at(deadline, Box::pin(read)) => {
             r.map_err(|_| adapters::invalid_response()).and_then(|r| r)
@@ -866,6 +917,13 @@ pub(crate) async fn consume(
         .settle_deferred(&metered, usage, None, Some(plan.model.public_id.clone()))
         .await?;
     complete_attempt(ctx.db, &id, "evidence_saved").await?;
+    if sender.is_some()
+        && (delivery.is_none()
+            || ctx.cancel.is_cancelled()
+            || sender.is_some_and(|tx| tx.is_closed()))
+    {
+        return Err(AppError::ClientDisconnected);
+    }
     let public = public_usage(&evidence, native)?;
     result?;
     let unavailable = |_| AppError::BillingProviderUnavailable("model_response_unavailable".into());

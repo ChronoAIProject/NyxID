@@ -1304,6 +1304,20 @@ async fn release_wallet_in_session(
         crate::billing_integration_tests::hold_release::Phase::AfterMeter,
     )
     .await;
+    return_wallet_reservation(db, session, &claimed).await?;
+    #[cfg(test)]
+    crate::billing_integration_tests::hold_release::point(
+        crate::billing_integration_tests::hold_release::Phase::AfterWallet,
+    )
+    .await;
+    Ok(Some(claimed))
+}
+
+pub(super) async fn return_wallet_reservation(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    claimed: &UsageMeterRow,
+) -> AppResult<()> {
     if claimed.reserved_credits > Credits::ZERO {
         let released = db
             .collection::<BillingWallet>(BILLING_WALLET)
@@ -1325,12 +1339,7 @@ async fn release_wallet_in_session(
             ));
         }
     }
-    #[cfg(test)]
-    crate::billing_integration_tests::hold_release::point(
-        crate::billing_integration_tests::hold_release::Phase::AfterWallet,
-    )
-    .await;
-    Ok(Some(claimed))
+    Ok(())
 }
 
 pub(super) async fn suspend_wallet(db: &mongodb::Database, owner_id: &str) -> AppResult<()> {

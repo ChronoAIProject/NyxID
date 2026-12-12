@@ -136,6 +136,7 @@ pub(super) async fn transition(
 
 #[derive(Deserialize)]
 struct Summary {
+    observed_at: bson::DateTime,
     counts: Vec<ReasonCount>,
     sample: Vec<Review>,
 }
@@ -145,6 +146,7 @@ struct ReasonCount {
     #[serde(rename = "_id")]
     reason: String,
     count: i64,
+    manual_review: i64,
     oldest: Option<bson::DateTime>,
     newest: Option<bson::DateTime>,
 }
@@ -158,31 +160,52 @@ pub(crate) async fn diagnostics(
         .collection::<Document>(ATTEMPTS)
         .aggregate([
             doc! {"$match":{"state":"pending_review"}},
-            doc! {"$project":{"public_model":1,"provider_status":1,"created_at":1,
+            doc! {"$project":{"public_model":1,"provider_status":1,"created_at":1,"manual_review":1,
             "reason":{"$cond":[{"$in":["$reason",REASONS.to_vec()]},"$reason",UNKNOWN]}}},
             doc! {"$facet":{
                 "counts":[{"$group":{"_id":"$reason","count":{"$sum":1},
+                    "manual_review":{"$sum":{"$cond":[{"$eq":["$manual_review",true]},1,0]}},
                     "oldest":{"$min":"$created_at"},"newest":{"$max":"$created_at"}}}],
                 "sample":[{"$sort":{"created_at":1,"_id":1}},{"$limit":SAMPLE}],
             }},
+            doc! {"$set":{"observed_at":"$$NOW"}},
         ])
         .await?;
     let Some(summary) = cursor.try_next().await? else {
         return Ok(vec![]);
     };
-    let Summary { mut counts, sample } = bson::from_document(summary)
+    let Summary {
+        observed_at,
+        mut counts,
+        sample,
+    } = bson::from_document(summary)
         .map_err(|_| AppError::Internal("Invalid model review summary".into()))?;
-    if counts.is_empty() {
+    let paused = billing::model_resolution::paused_count(db, observed_at).await?;
+    if counts.is_empty() && paused.is_none() {
         return Ok(vec![]);
     }
     counts.sort_by(|a, b| a.reason.cmp(&b.reason));
     let total: i64 = counts.iter().map(|c| c.count).sum();
+    let manual: i64 = counts.iter().map(|c| c.manual_review).sum();
+    let waiting = total - manual;
+    let mut detail = format!(
+        "Pending attempts: {total}. Held for manual review due to the owner's daily cap: {manual}. Still waiting: {waiting}."
+    );
+    if let Some(count) = paused {
+        detail.push_str(&format!(
+            " Automatic resolution is paused after {count} uncapped write-offs in the last hour."
+        ));
+    }
     let oldest = counts.iter().filter_map(|c| c.oldest).min();
     let newest = counts.iter().filter_map(|c| c.newest).max();
     let ids: Vec<_> = sample.iter().map(Review::id).collect();
-    let holds = billing::stuck_requests::sample_holds(db, &ids)
-        .await
-        .unwrap_or_default();
+    let holds = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        billing::stuck_requests::sample_holds(db, &ids)
+            .await
+            .unwrap_or_default()
+    };
     let now = Utc::now();
     let timestamp = |at: Option<bson::DateTime>| {
         at.map_or_else(|| UNKNOWN.into(), |t| t.to_chrono().to_rfc3339())
@@ -230,9 +253,7 @@ pub(crate) async fn diagnostics(
         technical_details: Some(lines.join("\n")),
         code: "platform_model_usage_pending".into(),
         summary: "Platform model consumption needs review".into(),
-        detail: format!(
-            "{total} attempt(s) retain prepaid holds without authoritative final evidence"
-        ),
+        detail,
         remediation: "Recover authoritative evidence or make an explicitly reviewed write-off. Never release unknown consumption or charge reservation estimates.".into(),
         detected_at: now,
     }])

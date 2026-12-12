@@ -1141,7 +1141,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::NotPersonal("singleton billing recovery coordination"),
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "billing_stuck_request_recovery stores the fixed ordinary singleton id, cursor_0/cursor_1/cursor_2 as opaque usage-meter row ids, next_source as a rotating source index, aggregate ended_requests/ended_rows counters, and last_ended_at; it has no person, owner, wallet, or request identifiers and no financial amounts.",
+        why: "billing_stuck_request_recovery stores ordinary recovery cursors and totals plus the platform model write-off serialization clock and aggregate counts and credits. Neither singleton contains person, owner, wallet, or request identifiers.",
     },
     Entry {
         collection: "billing_tax_profiles",

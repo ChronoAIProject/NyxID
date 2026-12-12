@@ -346,6 +346,13 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
+        report.record(
+            "model_resolution",
+            Box::pin(super::model_resolution::sweep(&self.db)).await,
+        );
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
         let pool = super::pool_attempt::recover_expired(&self.db, Utc::now()).await;
         if let Err(error) = &pool {
             super::pool_attempt::record_recovery_error(&self.db, None, error).await;

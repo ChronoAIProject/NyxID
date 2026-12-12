@@ -291,9 +291,17 @@ credit the source. The asset accounts are debit-normal.
 | `writeoff:grant_expired` | Expired grant credits                              |
 | `writeoff:grant_revoked` | Revoked grant credits                              |
 | `writeoff:topup_expired` | Expired purchased credits                          |
+| `writeoff:model_usage` | [Platform model review](PLATFORM_MODELS.md#pr-3-execution-contract) releases, offset by `platform:model_reservations` |
 | `opening_balance`        | Cutover balances and absorbed legacy deltas only   |
 
-Reservations do not move account balances. Nonzero cutover balances get opening
+Reservations do not move account balances. Model write-offs transfer the exact
+released credit amount between the two platform reporting accounts. A release
+with zero held credits has a memo entry without postings. No wallet or grant
+balance moves and no Lago usage quantity arises from a write-off.
+For authoritative evidence after release, the positive pre-tax retail value
+at the frozen tariff transfers once from `platform:model_usage` to the usage
+account. The coordinator digest and this posting commit together.
+Nonzero cutover balances get opening
 postings; zero balances get no entry. New wallets and any initial provider
 funding against `external:lago` commit atomically. Checkout/invoice notifications
 are memo-only, best-effort entries; provider refresh journals the actual money.
