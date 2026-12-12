@@ -8,10 +8,7 @@ use crate::models::channel_message::ChannelMessage;
 use crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME;
 use bson::{Document, doc};
 
-pub(crate) async fn claim(
-    db: &mongodb::Database,
-    message: &ChannelMessage,
-) -> AppResult<EventDedupClaimResult> {
+fn admission_key(message: &ChannelMessage) -> AppResult<(&'static str, String, &str)> {
     let event = message.platform_message_id.as_deref().unwrap_or_default();
     let namespace = match message.platform.as_str() {
         "messenger" | "instagram" if super::channel_delivery_service::valid_message_id(event) => {
@@ -48,6 +45,14 @@ pub(crate) async fn claim(
     };
     let scope = serde_json::to_string(&(&message.channel_bot_id, &message.user_id))
         .map_err(|_| AppError::Internal("Unable to encode message admission".into()))?;
+    Ok((namespace, scope, event))
+}
+
+pub(crate) async fn claim(
+    db: &mongodb::Database,
+    message: &ChannelMessage,
+) -> AppResult<EventDedupClaimResult> {
+    let (namespace, scope, event) = admission_key(message)?;
     EventDedupStore::claim(
         db,
         namespace,
@@ -163,6 +168,28 @@ pub(crate) async fn store(
         EventDedupClaimResult::Claimed(claim) => {
             Ok(admit(db, &claim, &message).await?.then_some(message))
         }
+    }
+}
+
+/// A poll can skip a routed item only after durable admission. A competing
+/// claim and a failed transaction fence can both leave no committed marker.
+pub(crate) async fn store_polled(
+    db: &mongodb::Database,
+    message: ChannelMessage,
+) -> AppResult<Option<ChannelMessage>> {
+    if let EventDedupClaimResult::Claimed(claim) = claim(db, &message).await? {
+        if admit(db, &claim, &message).await? {
+            return Ok(Some(message));
+        }
+        let _ = EventDedupStore::release(db, &claim).await;
+    }
+    let (namespace, scope, event) = admission_key(&message)?;
+    if EventDedupStore::is_committed(db, namespace, &scope, event).await? {
+        Ok(None)
+    } else {
+        Err(AppError::ChannelPlatformError(
+            "Channel poll admission pending".into(),
+        ))
     }
 }
 

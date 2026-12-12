@@ -372,6 +372,8 @@ async fn process_messages(
         }
         let stored = if let Some((fence, _)) = gateway {
             super::channel_admission_service::store_discord(state.db, metadata, fence).await
+        } else if source == InboundSource::Poll && adapter.atomic_inbound_admission() {
+            super::channel_admission_service::store_polled(state.db, metadata).await
         } else if adapter.atomic_inbound_admission() {
             super::channel_admission_service::store(state.db, metadata).await
         } else {
