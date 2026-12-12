@@ -103,14 +103,14 @@ jobs:
           --profile ci --message-format json > test-inventory.json
       - name: Record build runner OS identity
         run: python3 .github/scripts/coverage_identity.py --record build-identity.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-archive
           path: backend-tests.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-inventory
           path: |
@@ -121,7 +121,7 @@ jobs:
       - name: Upload build resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'resources-coverage-backend-build' || 'resources-backend-test-build' }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -166,7 +166,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-backend-billing-smoke
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -256,7 +256,7 @@ jobs:
           fi
       - name: Upload shard evidence
         if: always() && hashFiles('shard-evidence/junit.xml') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-${{ matrix.shard }}
           path: shard-evidence/
@@ -265,7 +265,7 @@ jobs:
       - name: Upload test resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-${{ inputs.coverage && 'coverage-backend' || 'backend-test' }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -337,7 +337,7 @@ jobs:
           --count "$SHARD_COUNT" --output backend-test-summary.json
       - name: Upload diagnostic evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-diagnostics
           path: |
@@ -370,7 +370,7 @@ jobs:
           show: fail
       - name: Upload backend test results
         if: always() && !inputs.coverage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-backend
           path: target/nextest/ci/junit.xml
@@ -411,7 +411,7 @@ jobs:
         run: cp coverage-backend.raw.json coverage-backend.base.json
       - name: Publish exact-commit coverage baseline
         if: inputs.coverage && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-coverage-baseline
           path: |
@@ -431,7 +431,7 @@ jobs:
         run: cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --package nyxid-core --fail-under-lines 73
       - name: Upload coverage artifact
         if: always() && inputs.coverage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'pull_request' && 'backend-coverage-head' || 'coverage-backend' }}
           path: |
