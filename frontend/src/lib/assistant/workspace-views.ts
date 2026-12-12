@@ -32,6 +32,7 @@ function workspaceModule<T>(load: () => Promise<T>) {
 
 const modules = {
   approvals: workspaceModule(() => import("@/components/assistant/approvals-view")),
+  learn: workspaceModule(() => import("@/pages/assistant-learn")),
   plugins: workspaceModule(() => import("@/components/assistant/plugins-view")),
   automations: workspaceModule(() => import("@/pages/automations")),
   machines: workspaceModule(() => import("@/pages/machines")),
@@ -39,14 +40,14 @@ const modules = {
 };
 
 export const ApprovalsView = modules.approvals.view((m) => m.ApprovalsView);
+export const AssistantLearnPage = modules.learn.view((m) => m.AssistantLearnPage);
 export const PluginsView = modules.plugins.view((m) => m.PluginsView);
 export const AutomationsPage = modules.automations.view((m) => m.AutomationsPage);
 export const MachinesPage = modules.machines.view((m) => m.MachinesPage);
 export const MachineSetupPage = modules.setup.view((m) => m.MachineSetupPage);
 export const MachinePairPage = modules.setup.view((m) => m.MachinePairPage);
 
-export function workspaceLinkEvents(view: keyof typeof modules | "learn") {
-  if (view === "learn") return;
+export function workspaceLinkEvents(view: keyof typeof modules) {
   const { prefetch } = modules[view];
   return { onPointerEnter: prefetch, onFocus: prefetch };
 }

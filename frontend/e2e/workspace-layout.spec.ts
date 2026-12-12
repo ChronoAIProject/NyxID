@@ -18,7 +18,7 @@ test("workspace navigation stays mounted and themed across chats and pages", asy
     return changes;
   });
 
-  for (const name of ["Plugins", "Approvals"]) {
+  for (const name of ["Plugins", "Approvals", "Learn"]) {
     const link = sidebar.getByRole("link", { name });
     await link.click();
     await expect(link).toHaveAttribute("aria-current", "page");

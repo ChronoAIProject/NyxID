@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 vi.mock("@/components/assistant/approvals-view", () => ({ ApprovalsView: () => "Approvals" }));
 vi.mock("@/components/assistant/plugins-view", () => ({ PluginsView: () => "Plugins" }));
+vi.mock("@/pages/assistant-learn", () => ({ AssistantLearnPage: () => "Learn" }));
 vi.mock("@/pages/automations", () => ({ AutomationsPage: () => "Automations" }));
 vi.mock("@/pages/machines", () => ({ MachinesPage: () => "Machines" }));
 vi.mock("@/pages/machine-setup", () => ({
@@ -33,37 +34,53 @@ it("warms each workspace module once across intent, idle and remounts", async ()
   frame.mock.calls[0]![0]();
   expect(idle).toHaveBeenCalledOnce();
   expect(prefetch).not.toHaveBeenCalled();
-  const link = views.workspaceLinkEvents("plugins")!;
+  const link = views.workspaceLinkEvents("plugins");
   link.onPointerEnter();
   link.onFocus();
   expect(prefetch).toHaveBeenCalledOnce();
   idle.mock.calls[0]![0]();
-  expect(prefetch).toHaveBeenCalledTimes(5);
+  expect(prefetch).toHaveBeenCalledTimes(6);
   await Promise.all(prefetch.mock.results.map((call) => call.value));
   views.scheduleWorkspacePrefetch();
   link.onFocus();
   expect(frame).toHaveBeenCalledOnce();
-  expect(prefetch).toHaveBeenCalledTimes(5);
+  expect(prefetch).toHaveBeenCalledTimes(6);
 
-  render(<Suspense fallback="Loading"><views.PluginsView /><views.MachinePairPage /></Suspense>);
+  render(
+    <Suspense fallback="Loading">
+      <views.PluginsView />
+      <views.MachinePairPage />
+      <views.AssistantLearnPage />
+    </Suspense>,
+  );
+  expect(screen.queryByText("Loading")).not.toBeInTheDocument();
   expect(screen.getByText("Plugins", { exact: false })).toBeVisible();
   expect(screen.getByText("Pair", { exact: false })).toBeVisible();
+  expect(screen.getByText("Learn", { exact: false })).toBeVisible();
 });
 
-it("keeps child state across a parent rerender after mounting during prefetch", async () => {
-  function ApprovalsView() {
+it.each([
+  ["approvals", "ApprovalsView"],
+  ["learn", "AssistantLearnPage"],
+] as const)("keeps %s state across a parent rerender after mounting during prefetch", async (view, name) => {
+  function Counter() {
     const [count, setCount] = useState(0);
     return <button onClick={() => setCount(count + 1)}>{count}</button>;
   }
-  const select = vi.fn(() => ApprovalsView);
-  const module = { get ApprovalsView() { return select(); } };
+  const select = vi.fn(() => Counter);
+  const module = { get [name]() { return select(); } };
   let resolve!: (value: typeof module) => void;
   const pending = new Promise<typeof module>((done) => { resolve = done; });
-  vi.spyOn(await import("@/lib/chunk-recovery"), "prefetchChunk").mockReturnValueOnce(pending);
+  const prefetch = vi.spyOn(await import("@/lib/chunk-recovery"), "prefetchChunk").mockReturnValueOnce(pending);
   const views = await import("./workspace-views");
-  views.workspaceLinkEvents("approvals")!.onFocus();
+  const link = views.workspaceLinkEvents(view);
+  link.onFocus();
+  expect(prefetch).toHaveBeenCalledOnce();
+  link.onPointerEnter();
+  expect(prefetch).toHaveBeenCalledOnce();
+  const View = views[name];
   function Parent() {
-    return <Suspense fallback="Loading"><views.ApprovalsView /></Suspense>;
+    return <Suspense fallback="Loading"><View /></Suspense>;
   }
   const { rerender } = render(<Parent />);
   expect(screen.getByText("Loading")).toBeVisible();
@@ -83,7 +100,9 @@ it("skips idle and intent prefetch when Data Saver is active", async () => {
   const prefetch = vi.spyOn(await import("@/lib/chunk-recovery"), "prefetchChunk");
   const views = await import("./workspace-views");
   views.scheduleWorkspacePrefetch();
-  views.workspaceLinkEvents("approvals")!.onFocus();
+  views.workspaceLinkEvents("approvals").onFocus();
+  views.workspaceLinkEvents("learn").onFocus();
+  views.workspaceLinkEvents("learn").onPointerEnter();
   expect(frame).not.toHaveBeenCalled();
   expect(prefetch).not.toHaveBeenCalled();
 });
@@ -94,15 +113,23 @@ it("falls back to a timer and retries a rejected prefetch on navigation", async 
   vi.stubGlobal("requestIdleCallback", undefined);
   const prefetch = vi.spyOn(await import("@/lib/chunk-recovery"), "prefetchChunk");
   vi.doMock("@/pages/machines", () => { throw new Error("offline"); });
+  vi.doMock("@/pages/assistant-learn", () => { throw new Error("offline"); });
   const views = await import("./workspace-views");
   views.scheduleWorkspacePrefetch();
   expect(prefetch).not.toHaveBeenCalled();
   vi.runOnlyPendingTimers();
-  expect(prefetch).toHaveBeenCalledTimes(5);
+  expect(prefetch).toHaveBeenCalledTimes(6);
   const results = await Promise.all(prefetch.mock.results.map((call) => call.value));
-  expect(results.filter((value) => value === undefined)).toHaveLength(1);
+  expect(results.filter((value) => value === undefined)).toHaveLength(2);
   vi.useRealTimers();
   vi.doMock("@/pages/machines", () => ({ MachinesPage: () => "Machines" }));
-  render(<Suspense fallback="Loading"><views.MachinesPage /></Suspense>);
+  vi.doMock("@/pages/assistant-learn", () => ({ AssistantLearnPage: () => "Learn" }));
+  render(
+    <Suspense fallback="Loading">
+      <div><views.MachinesPage /></div>
+      <div><views.AssistantLearnPage /></div>
+    </Suspense>,
+  );
   expect(await screen.findByText("Machines")).toBeVisible();
+  expect(screen.getByText("Learn")).toBeVisible();
 });
