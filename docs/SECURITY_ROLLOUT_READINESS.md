@@ -435,6 +435,12 @@ remains v1 with a Channel audience; it never becomes a private permission.
 
 ## Platform model foundation
 
+`billing:model-resolution-v1` requires recorded activation and live serving
+support for [post-disconnect streaming and automatic review](PLATFORM_MODELS.md#pr-3-execution-contract).
+Upgrade all executors, reconcilers and ledger readers before activation.
+Unsupported live replicas pause new automatic releases. Existing intent and
+terminal reservation recovery continue. Retain compatible ledger readers on rollback.
+
 PRs 1–3 advertise `inference:platform-model-registry-v1` for registry/entitlements,
 `billing:model-prices-v1` for exact tariffs and `inference:platform-models-v1` for
 the bounded stateless Chat executor. They do not advertise the paired NyxAgent

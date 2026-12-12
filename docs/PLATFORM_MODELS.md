@@ -316,7 +316,8 @@ consumption. An HTTP status alone does not prove zero consumption. Never retry
 after stream commitment, ambiguous dispatch, caller cancellation, lost authority
 or lost funding lease. Known consumption settles its attempt and normally ends
 the request. Missing final usage remains a recoverable hold, never a zero-cost
-success or guessed final charge. Provider and Lago failures retry through the
+success or guessed final charge. The [review policy](#pr-3-execution-contract)
+governs release of these holds. Provider and Lago failures retry through the
 existing recovery machinery without releasing an unsettled debit.
 
 ### Public/private boundary
@@ -812,20 +813,58 @@ sequence duplicate checks where the protocol provides them, and final-usage
 validation. Text may be delivered incrementally; function arguments are released
 only when complete. Gemini v2 commits signed function-call state before sending
 the tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
-state, signatures and error bodies. Cancel/disconnect drops transport. Authoritative final
-usage already received still settles; absent, malformed, truncated or
+state, signatures and error bodies. With serving readiness for
+`billing:model-resolution-v1`, caller cancellation or disconnection after stream
+acceptance stops delivery. The executor continues decoding and checkpointing
+within the original dispatch deadline, byte and lease limits. It discards output
+and settles final evidence normally. Authority loss, lease loss and shutdown
+still stop transport. Without readiness, cancellation drops transport.
+Authoritative final usage already received still settles. Absent, malformed, truncated or
 out-of-contract evidence leaves a hold with `model_usage_pending`.
 
-`platform_model_attempts` is private recovery metadata, not another billing
-system. It retains the immutable routing revision/route reference and a
-credential-version digest for reviewed investigation; these never enter public
-usage or response DTOs. The existing reconcile tick CAS-claims at most 100 expired attempts,
-recognizes persisted component intents and otherwise flags `pending_review` in
-Integrity. These stateless providers do not guarantee a recoverable usage lookup:
-there is no inference redispatch, guessed charge, automatic zero or timed hold
-release. Operators must obtain authoritative evidence or authorize a reviewed
-write-off; PR 3 does not expose an automated write-off endpoint. Prompts,
-completions and raw provider errors are never retained in recovery rows.
+`platform_model_attempts` retains the immutable routing revision, route reference
+and credential-version digest privately. Dispatch also records the public model
+ID, target kind, provider or publisher, and streaming flag. The provider HTTP
+status is recorded when available. These optional fields support older attempts
+and mixed-version workers. A successful transition to `pending_review` emits one
+`platform_model_usage_pending` warning with the attempt UUID, reason and those
+optional fields. It excludes private route references, credential metadata,
+account, project, location, native identifiers and payloads.
+
+The reconcile tick CAS-claims at most 100 expired attempts, recognizes persisted
+component intents and otherwise flags `pending_review` with reason `executor_lost`.
+Integrity shows counts by reason and the oldest and newest creation times across
+pending attempts. Details list up to 20 oldest attempts by creation time and UUID
+with reason, public model ID, HTTP status, age in seconds and outstanding holds.
+Wallet and grant credits are summed exactly and allowance units stay separate by
+metric. Unavailable fields and unrecognized reasons appear as `unknown`.
+The billing reconciler requires the same serving readiness before automatic
+resolution. It gives durable final evidence priority and never repeats inference
+or invents a usage quantity. It checks the complete forwarded component set
+and serializes resolution with the evidence writer. A write-off releases the
+reservation, records the exact wallet and grant credits in a platform write-off
+ledger movement, and appends one metadata-only chained system audit. Allowance
+units return separately. Integrity reports counts and credits by category.
+Final usage persisted first follows ordinary funded settlement. If a validated
+final report arrives after a committed write-off, the coordinator retains the
+exact usage vector and digest at platform expense. The release stays final,
+the executor withholds delivery and a conflicting report cannot replace it.
+
+* A provider refusal outside 2xx or an executor lost during a verified process
+  shutdown qualifies for uncapped release only with a durable no-output marker.
+  Dispatch initializes the marker. Streaming delivery sets it before exposing
+  output. A missing marker or an expired lease alone cannot establish this case.
+* All other uncertainty, including missing final evidence after disconnect,
+  uses the paying owner's shared cap of three releases and five held credits per
+  UTC day. Either limit can be reached exactly. Excess attempts stay in review.
+* After more than 50 uncapped releases in a rolling hour, both categories pause
+  until the window contains at most 50. The `platform_model_usage_pending`
+  Action diagnostic reports the pause and the uncapped count in that hour,
+  even when the queue is empty. It counts attempts held for manual review
+  under the daily cap separately from those still waiting, without identifying
+  owners. No elapsed time by itself releases a reservation.
+
+Prompts, completions and raw provider errors are never retained in recovery rows.
 
 The MaaS model ID, output parameter and aggregate usage shape were rechecked on
 2026-11-07 against [the gpt-oss model card](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/maas/openai/gpt-oss-120b)
@@ -1117,7 +1156,8 @@ including intermediate stream snapshots and zero-consumption refusal envelopes. 
 class is rejected even when zero. Missing final evidence, missing priced
 counters, fractional/negative/overflowing values or inconsistent totals retain
 the forwarded obligation as `model_usage_pending`; recovery never redispatches,
-releases an uncertain hold or invents a free class. Existing component admission,
+invents a free class or releases a hold outside the
+[review policy](#pr-3-execution-contract). Existing component admission,
 allowance/grant/wallet funding, tax, ledger, Lago residue and reconciliation stay
 in use. There is no legacy/base rate fallback. A zero aggregate cache-write
 counter can prove zero for its nonnegative TTL partitions; nonzero writes need
