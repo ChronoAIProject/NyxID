@@ -3,6 +3,8 @@
 pub(crate) mod adapters;
 pub(crate) mod certification;
 mod contract_usage;
+mod review;
+pub(crate) use review::diagnostics;
 pub(crate) mod images;
 pub(crate) mod signatures;
 mod stream;
@@ -441,18 +443,17 @@ pub(crate) async fn dispatch(
                 ctx.authority.before_send().await?;
                 // Durably mark EVERY component before a byte can leave. A crash
                 // after this barrier retains holds, never pool unknown-release.
-                mark_dispatched(
-                    ctx.db,
-                    &metered,
-                    &id,
+                let mut metadata = review::dispatch_metadata(&plan.model, route, request.streaming);
+                metadata.insert(
+                    "private_route",
                     doc! {
                         "routing_revision_id": &plan.model.routing_revision_id,
                         "route_id": &route.id,
                         "model_revision": plan.model.revision,
                         "credential_version": &version,
                     },
-                )
-                .await
+                );
+                mark_dispatched(ctx.db, &metered, &id, metadata).await
             }
             .await;
             if let Err(error) = preflight {
@@ -503,7 +504,7 @@ pub(crate) async fn dispatch(
                     ctx.runtime.cool(health, Duration::from_secs(1)).await;
                 }
                 Err(_) => {
-                    pending(ctx.db, &id, "transport_ambiguous").await?;
+                    pending(ctx.db, &id, "transport_ambiguous", None).await?;
                     return Err(adapters::invalid_response());
                 }
                 Ok(response) if matches!(response.status().as_u16(), 401 | 403 | 429) => {
@@ -519,7 +520,7 @@ pub(crate) async fn dispatch(
                             && adapters::zero_consumption(prepared.native, status, &body)
                     });
                     if !zero {
-                        pending(ctx.db, &id, "uncertified_provider_refusal").await?;
+                        pending(ctx.db, &id, "uncertified_provider_refusal", Some(status)).await?;
                         return Err(adapters::invalid_response());
                     }
                     ctx.billing
@@ -534,7 +535,13 @@ pub(crate) async fn dispatch(
                         .await;
                 }
                 Ok(response) if !response.status().is_success() => {
-                    pending(ctx.db, &id, "provider_refusal_ambiguous").await?;
+                    pending(
+                        ctx.db,
+                        &id,
+                        "provider_refusal_ambiguous",
+                        Some(response.status().as_u16()),
+                    )
+                    .await?;
                     return Err(adapters::invalid_response());
                 }
                 Ok(response) => {
@@ -548,9 +555,24 @@ pub(crate) async fn dispatch(
                     } else {
                         mime.starts_with("application/json")
                     }) {
-                        pending(ctx.db, &id, "invalid_content_type").await?;
+                        pending(
+                            ctx.db,
+                            &id,
+                            "invalid_content_type",
+                            Some(response.status().as_u16()),
+                        )
+                        .await?;
                         return Err(adapters::invalid_response());
                     }
+                    // Preserve accepted headers for recovery if the executor exits during the read.
+                    // This best-effort observation never determines billing or fallback.
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        ctx.db.collection::<Document>(ATTEMPTS).update_one(
+                            doc!{"_id":&id,"state":"dispatched"},
+                            doc!{"$set":{"provider_status": i32::from(response.status().as_u16())}}
+                        ).await
+                    })
+                    .await;
                     return Ok(Accepted {
                         response,
                         native: prepared.native,
@@ -574,7 +596,7 @@ async fn mark_dispatched(
     db: &mongodb::Database,
     metered: &billing::MeteredProxyContext,
     id: &str,
-    private_route: Document,
+    metadata: Document,
 ) -> AppResult<()> {
     let route = metered
         .route
@@ -590,8 +612,8 @@ async fn mark_dispatched(
     let tariff_id = &route.model_tariff.as_ref().unwrap().tariff().id;
     crate::services::transaction_service::run_db_only(
         db,
-        &(db, id, count, tariff_id, private_route),
-        |session, (db, id, count, tariff_id, private_route)| Box::pin(async move {
+        &(db, id, count, tariff_id, metadata),
+        |session, (db, id, count, tariff_id, metadata)| Box::pin(async move {
             let updated = db.collection::<Document>("usage_meter").update_many(
                 doc! {
                     "billing_request_id": *id, "status": "reserved",
@@ -605,12 +627,13 @@ async fn mark_dispatched(
             if updated.matched_count != *count {
                 return Err(adapters::invalid_response());
             }
-            db.collection::<Document>(ATTEMPTS).insert_one(doc! {
+            let mut attempt = metadata.clone();
+            attempt.extend(doc! {
                 "_id": *id, "state": "dispatched",
-                "private_route": private_route,
                 "lease_until": bson::DateTime::from_chrono(Utc::now()+chrono::Duration::seconds(135)),
                 "created_at": bson::DateTime::now(),
-            }).session(&mut *session).await?;
+            });
+            db.collection::<Document>(ATTEMPTS).insert_one(attempt).session(&mut *session).await?;
             Ok(())
         }),
     ).await
@@ -625,17 +648,13 @@ async fn complete_attempt(db: &mongodb::Database, id: &str, state: &str) -> AppR
         .await?;
     Ok(())
 }
-async fn pending(db: &mongodb::Database, id: &str, reason: &str) -> AppResult<()> {
-    db.collection::<Document>(ATTEMPTS)
-        .update_one(
-            doc! {"_id": id, "state": "dispatched"},
-            doc! {"$set": {
-                "state": "pending_review",
-                "reason": reason,
-                "updated_at": bson::DateTime::now(),
-            }},
-        )
-        .await?;
+async fn pending(
+    db: &mongodb::Database,
+    id: &str,
+    reason: &'static str,
+    status: Option<u16>,
+) -> AppResult<()> {
+    review::transition(db, doc! {"_id":id,"state":"dispatched"}, reason, status).await?;
     db.collection::<Document>("usage_meter")
         .update_many(
             doc! {"billing_request_id":id,"quantity":bson::Bson::Null,"released":false},
@@ -696,6 +715,7 @@ pub(crate) async fn consume(
     let mut buffer = Zeroizing::new(Vec::new());
     let mut size = 0usize;
     let mut clean = false;
+    let status = response.status().as_u16();
     let mut upstream = response.bytes_stream();
     let read = async {
         while let Some(chunk) = upstream.next().await {
@@ -814,7 +834,13 @@ pub(crate) async fn consume(
                     )
                     .await?;
             }
-            pending(ctx.db, &id, "missing_or_invalid_final_evidence").await?;
+            pending(
+                ctx.db,
+                &id,
+                "missing_or_invalid_final_evidence",
+                Some(status),
+            )
+            .await?;
             return Err(error);
         }
     };
@@ -826,7 +852,7 @@ pub(crate) async fn consume(
     let usage = match plan.tariff.usage(&evidence) {
         Ok(v) => v,
         Err(error) => {
-            pending(ctx.db, &id, "invalid_usage_contract").await?;
+            pending(ctx.db, &id, "invalid_usage_contract", Some(status)).await?;
             return Err(
                 if certification::family_contract(&plan.tariff.tariff().contract) {
                     adapters::invalid_response()
@@ -971,6 +997,7 @@ pub(crate) async fn recover(db: &mongodb::Database) -> AppResult<u64> {
                 )
                 .await?
                 .is_some();
+            let fence = doc! {"_id":id,"state":"recovering","recovery_token":&token};
             if !known {
                 db.collection::<Document>("usage_meter")
                     .update_many(
@@ -978,16 +1005,13 @@ pub(crate) async fn recover(db: &mongodb::Database) -> AppResult<u64> {
                         doc! {"$set":{"last_error":"model_usage_pending"}},
                     )
                     .await?;
-            }
-            let mut update = doc! {"state":if known {"evidence_saved"} else {"pending_review"},"updated_at":bson::DateTime::now()};
-            if !known {
-                update.insert("reason", "executor_lost");
+                return review::transition(db,fence,"executor_lost",None).await;
             }
             let result = db
                 .collection::<Document>(ATTEMPTS)
                 .update_one(
-                    doc! {"_id":id,"state":"recovering","recovery_token":&token},
-                    doc! {"$set":update,"$unset":{"recovery_token":""}},
+                    fence,
+                    doc! {"$set":{"state":"evidence_saved","updated_at":bson::DateTime::now()},"$unset":{"recovery_token":""}},
                 )
                 .await?;
             Ok(result.modified_count)
@@ -1002,32 +1026,5 @@ pub(crate) async fn recover(db: &mongodb::Database) -> AppResult<u64> {
     }
     failures.finish(n)
 }
-pub(crate) async fn diagnostics(
-    db: &mongodb::Database,
-) -> AppResult<Vec<billing::BillingStartupDiagnostic>> {
-    let rows: Vec<Document> = db
-        .collection(ATTEMPTS)
-        .find(doc! {"state":"pending_review"})
-        .limit(100)
-        .await?
-        .try_collect()
-        .await?;
-    if rows.is_empty() {
-        return Ok(vec![]);
-    }
-    Ok(vec![billing::BillingStartupDiagnostic {
-        severity: billing::DiagnosticSeverity::Action,
-        technical_details: None,
-        code: "platform_model_usage_pending".into(),
-        summary: "Platform model consumption needs review".into(),
-        detail: format!(
-            "At least {} attempts retain prepaid holds without authoritative final evidence",
-            rows.len(),
-        ),
-        remediation: "Recover authoritative evidence or make an explicitly reviewed write-off. Never release unknown consumption or charge reservation estimates.".into(),
-        detected_at: Utc::now(),
-    }])
-}
-
 #[cfg(test)]
 pub(crate) mod tests;

@@ -23,6 +23,15 @@ pub(crate) fn index() -> mongodb::IndexModel {
 pub(super) const PAGE_ROWS: usize = 128;
 const COUNT_KEYS: i64 = 100_001;
 pub(super) fn pipeline(source: Source, after: &str, limit: usize) -> Vec<Document> {
+    let mut stages = hold_pipeline(source.page_filter(after), limit);
+    stages.push(doc!{"$lookup":{"from":METERS,"localField":"billing_request_id","foreignField":"billing_request_id",
+        "pipeline":[{"$limit":129},{"$project":{"_id":0,"billing_request_id":1,"metric":1,"actor_user_id":1,
+            "pool_attempt":1,"realtime_session.closed":1,"managed_execution_id":1,"model_tariff.tariff_id":1,
+            "pending_platform_usage.requests":1,"pending_resale_quantity":1,"usage_checkpoint.final_report":1,"usage_checkpoint.recovered":1}}],"as":"request_rows"}});
+    stages
+}
+
+fn hold_pipeline(filter: Document, limit: usize) -> Vec<Document> {
     let mut projection = doc! {"_id":1,"billing_request_id":1,"billing_owner_id":1,"wallet_id":1,"actor_user_id":1,
     "status":1,"forwarded":1,"released":1,"metric":1,"created_at":1,"forwarded_owner":1,
     "quantity":1,"pending_platform_usage":1,"pending_resale_quantity":1,
@@ -42,7 +51,7 @@ pub(super) fn pipeline(source: Source, after: &str, limit: usize) -> Vec<Documen
         );
     }
     let mut stages = vec![
-        doc! {"$match":source.page_filter(after)},
+        doc! {"$match":filter},
         doc! {"$sort":{"_id":1}},
         doc! {"$limit":limit as i64},
         doc! {"$project":projection},
@@ -70,11 +79,46 @@ pub(super) fn pipeline(source: Source, after: &str, limit: usize) -> Vec<Documen
         stages.push(doc!{"$lookup":{"from":collection,"localField":path,"foreignField":"_id",
             "pipeline":[{"$project":{"_id":1,"owner":format!("${owner}"),"active_settlement":1}}],"as":alias}});
     }
-    stages.push(doc!{"$lookup":{"from":METERS,"localField":"billing_request_id","foreignField":"billing_request_id",
-        "pipeline":[{"$limit":129},{"$project":{"_id":0,"billing_request_id":1,"metric":1,"actor_user_id":1,
-            "pool_attempt":1,"realtime_session.closed":1,"managed_execution_id":1,"model_tariff.tariff_id":1,
-            "pending_platform_usage.requests":1,"pending_resale_quantity":1,"usage_checkpoint.final_report":1,"usage_checkpoint.recovered":1}}],"as":"request_rows"}});
     stages
+}
+
+/// Read the sampled requests together, applying the same receipts and locks
+/// as the forwarded inventory. Never report a partial sum as a full amount.
+pub(crate) async fn sample_holds(
+    db: &mongodb::Database,
+    ids: &[&str],
+) -> AppResult<BTreeMap<String, BTreeMap<String, Credits>>> {
+    let limit = ids.len() * 128;
+    let filter = doc! {"billing_request_id":{"$in":ids.to_vec()},"forwarded":true,"released":false};
+    let mut rows = db
+        .collection::<Document>(METERS)
+        .aggregate(hold_pipeline(filter, limit + 1))
+        .read_concern(ReadConcern::snapshot())
+        .max_time(std::time::Duration::from_secs(2))
+        .await?;
+    let mut result = BTreeMap::new();
+    let mut remaining = limit;
+    while let Some(row) = rows.try_next().await? {
+        remaining = remaining.checked_sub(1).ok_or_else(unavailable)?;
+        let id = row
+            .get_str("billing_request_id")
+            .map_err(|_| unavailable())?;
+        let totals = result
+            .entry(id.to_owned())
+            .or_insert_with(|| BTreeMap::from([("credits".to_owned(), Credits::ZERO)]));
+        for (kind, amounts) in super::super::hold_conservation::backlog::request_holds(&row)? {
+            let unit = if kind == "allowance" {
+                row.get_str("metric").map_err(|_| unavailable())?
+            } else {
+                "credits"
+            };
+            for amount in amounts.values() {
+                let sum = totals.entry(unit.to_owned()).or_insert(Credits::ZERO);
+                *sum = sum.checked_add(*amount)?;
+            }
+        }
+    }
+    Ok(result)
 }
 #[derive(Default)]
 struct Group {

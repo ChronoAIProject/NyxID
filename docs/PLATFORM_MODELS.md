@@ -816,12 +816,23 @@ state, signatures and error bodies. Cancel/disconnect drops transport. Authorita
 usage already received still settles; absent, malformed, truncated or
 out-of-contract evidence leaves a hold with `model_usage_pending`.
 
-`platform_model_attempts` is private recovery metadata, not another billing
-system. It retains the immutable routing revision/route reference and a
-credential-version digest for reviewed investigation; these never enter public
-usage or response DTOs. The existing reconcile tick CAS-claims at most 100 expired attempts,
-recognizes persisted component intents and otherwise flags `pending_review` in
-Integrity. These stateless providers do not guarantee a recoverable usage lookup:
+`platform_model_attempts` retains the immutable routing revision, route reference
+and credential-version digest privately. Dispatch also records the public model
+ID, target kind, provider or publisher, and streaming flag. The provider HTTP
+status is recorded when available. These optional fields support older attempts
+and mixed-version workers. A successful transition to `pending_review` emits one
+`platform_model_usage_pending` warning with the attempt UUID, reason and those
+optional fields. It excludes private route references, credential metadata,
+account, project, location, native identifiers and payloads.
+
+The reconcile tick CAS-claims at most 100 expired attempts, recognizes persisted
+component intents and otherwise flags `pending_review` with reason `executor_lost`.
+Integrity shows counts by reason and the oldest and newest creation times across
+pending attempts. Details list up to 20 oldest attempts by creation time and UUID
+with reason, public model ID, HTTP status, age in seconds and outstanding holds.
+Wallet and grant credits are summed exactly and allowance units stay separate by
+metric. Unavailable fields and unrecognized reasons appear as `unknown`.
+These stateless providers do not guarantee a recoverable usage lookup:
 there is no inference redispatch, guessed charge, automatic zero or timed hold
 release. Operators must obtain authoritative evidence or authorize a reviewed
 write-off; PR 3 does not expose an automated write-off endpoint. Prompts,
