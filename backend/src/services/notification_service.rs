@@ -345,6 +345,35 @@ pub async fn send_mfa_recovery_notification(
     .await
 }
 
+pub(crate) async fn send_bot_replacement_notice(
+    state: &crate::AppState,
+    user_id: &str,
+    bot: &crate::models::channel_bot::ChannelBot,
+) -> AppResult<NotificationResult> {
+    let rendered = RenderedConnectionExpiredNotification {
+        title: "Channel bot registered by another account".into(),
+        body: format!(
+            "Your {} bot {} was disconnected after another account verified its credentials. If unexpected, rotate the credentials at the provider.",
+            bot.platform, bot.label
+        ),
+        data: HashMap::from([
+            ("type".into(), "channel_bot_replaced".into()),
+            ("bot_id".into(), bot.id.clone()),
+        ]),
+    };
+    deliver_best_effort(
+        &state.db,
+        &state.config,
+        &state.http_client,
+        state.fcm_auth.as_deref(),
+        state.apns_auth.as_deref(),
+        user_id,
+        &rendered,
+        "channel bot replacement",
+    )
+    .await
+}
+
 pub async fn send_mfa_disabled_notification(
     state: &crate::AppState,
     user_id: &str,

@@ -2445,6 +2445,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
         .route(
+            "/{org_id}/members/{member_id}/removal-impact",
+            get(handlers::orgs::removal_impact),
+        )
+        .route(
             "/{org_id}/email-invites",
             post(handlers::orgs::invite_by_email),
         )

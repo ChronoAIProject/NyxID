@@ -1870,6 +1870,28 @@ flowchart TD
 
 ## API Endpoints
 
+### Re-registering a bot
+
+A first-party human registering a bot directly through `POST /channel-bots`
+can replace another owner's active user-supplied registration by proving live
+control. The shared limit is 20 attempts per actor per minute, including failed
+proofs. Lark and Feishu require a fresh tenant token from the submitted app ID
+and secret, Telegram requires getMe, Discord requires Bot-authenticated
+users/@me and Slack requires auth.test with a bot identity. The verified
+platform and remote ID identify the registration. Verification precedes lookup.
+A rejected credential reveals no registration state. Same-owner duplicates,
+tracked setup requests, managed installations, manager identities, OAuth
+connections and adapters without this proof retain their existing authority.
+
+The registration transaction rechecks the observed registration and capacity,
+retires its routes and NyxBot links, records [gateway release obligations](CHANNEL_EVENT_GATEWAY.md#nyxbot-gateway-retirement-and-recovery),
+and creates a new bot with fresh secrets and no inherited conversations,
+access or links. It records chained audit events for both owners. Previous
+owners receive a security notice through configured notification channels
+(organization administrators for organization ownership). Telegram webhook
+setup replaces the old webhook. A late delete must never remove its successor.
+Normal verification and recovery apply to a failed new webhook setup.
+
 ### Platform Discovery (authenticated)
 
 | Method | Path | Auth | Description |

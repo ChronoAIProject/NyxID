@@ -1281,6 +1281,9 @@ pub(crate) async fn create_bot_with_link(
     let owner_id = resolve_create_owner(state, &actor, body.target_org_id.as_deref()).await?;
 
     // Create bot: verify token, encrypt, insert in pending status
+    let proof_state = (link_claim.is_none()
+        && crate::mw::auth::require_first_party_human(&auth_user).is_ok())
+    .then_some(state);
     let create_result = channel_bot_service::create_bot_linked(
         &state.db,
         &state.config,
@@ -1292,6 +1295,7 @@ pub(crate) async fn create_bot_with_link(
         label,
         &fields,
         link_claim,
+        proof_state,
     )
     .await?;
 

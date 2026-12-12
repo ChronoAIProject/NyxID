@@ -1377,6 +1377,31 @@ pub async fn set_primary_org(
     ))
 }
 
+#[derive(Serialize)]
+pub struct RemovalImpact {
+    bots: Vec<String>,
+    connections: Vec<String>,
+}
+
+pub async fn removal_impact(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((org, member)): Path<(String, String)>,
+) -> AppResult<Json<RemovalImpact>> {
+    crate::mw::auth::require_first_party_human(&auth)?;
+    let actor = auth.user_id.to_string();
+    if actor != member {
+        require_org_admin(&state.db, &actor, &org).await?;
+    } else {
+        require_org_member(&state.db, &actor, &org).await?;
+    }
+    let impact = org_service::removal_impact::preview(&state.db, &org, &member).await?;
+    Ok(Json(RemovalImpact {
+        bots: impact.bots,
+        connections: impact.connections,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1405,6 +1430,100 @@ mod tests {
     // serde's default `Option<Option<T>>` deserialization, `null` and
     // "field absent" both collapsed to outer `None`, so the service layer
     // skipped the update entirely. The nullable_field helper disambiguates.
+
+    #[tokio::test]
+    async fn removal_impact_limits_admin_and_self_to_live_org_names() {
+        let db = connect_test_database("org_removal_impact").await.unwrap();
+        let [org, admin, member, peer] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+        db.collection::<User>(USERS)
+            .insert_many([
+                test_user(&org, UserType::Org),
+                test_user(&admin, UserType::Person),
+                test_user(&member, UserType::Person),
+                test_user(&peer, UserType::Person),
+            ])
+            .await
+            .unwrap();
+        db.collection::<OrgMembership>(ORG_MEMBERSHIPS)
+            .insert_many([
+                test_membership(&org, &admin, OrgRole::Admin, None),
+                test_membership(&org, &member, OrgRole::Admin, None),
+                test_membership(&org, &peer, OrgRole::Member, None),
+            ])
+            .await
+            .unwrap();
+        db.collection("assistant_agents")
+            .insert_one(
+                doc! {"_id":"personal","user_id":&member,"name":"private","kind":"specialist",
+                "grants":{"service_ids":["org-key","foreign","disabled"]}},
+            )
+            .await
+            .unwrap();
+        db.collection("user_services")
+            .insert_many([
+                doc! {"_id":"org-key","user_id":&org,"slug":"calendar","is_active":true},
+                doc! {"_id":"foreign","user_id":&peer,"slug":"private","is_active":true},
+                doc! {"_id":"disabled","user_id":&org,"slug":"disabled","is_active":false},
+                doc! {"_id":"unused","user_id":&org,"slug":"unused","is_active":true},
+                doc! {"_id":"hook","user_id":&org,"slug":"webhook","is_active":true},
+            ])
+            .await
+            .unwrap();
+        db.collection("triggers").insert_many([
+            doc!{"user_id":&member,"status":"active","user_service_id":"hook","label":"private"},
+            doc!{"user_id":&member,"status":"active","user_service_id":"org-key"},
+        ]).await.unwrap();
+        db.collection("channel_bots")
+            .insert_many([
+                doc! {"_id":"bot","user_id":&org,"is_active":true,"label":"Support"},
+                doc! {"_id":"other","user_id":&peer,"is_active":true,"label":"private"},
+            ])
+            .await
+            .unwrap();
+        for id in ["bot", "other"] {
+            db.collection("nyxbot_channels")
+                .insert_one(doc! {"user_id":&member,"channel_bot_id":id,
+                "bot_owner_id":&org,"bot_label":"private","agent_id":"personal","status":"active"})
+                .await
+                .unwrap();
+        }
+        let state = test_app_state(db.clone());
+        let path = || Path((org.clone(), member.clone()));
+        for actor in [&admin, &member] {
+            let Json(data) =
+                super::removal_impact(State(state.clone()), test_auth_user(actor), path())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(data).unwrap(),
+                serde_json::json!({"bots":["Support"],"connections":["calendar","webhook"]})
+            );
+        }
+        assert!(
+            super::removal_impact(State(state.clone()), test_auth_user(&peer), path())
+                .await
+                .is_err()
+        );
+        let mut key = test_auth_user(&member);
+        key.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+        assert!(
+            super::removal_impact(State(state.clone()), key, path())
+                .await
+                .is_err()
+        );
+        db.collection::<bson::Document>(ORG_MEMBERSHIPS)
+            .update_one(
+                doc! {"member_user_id":&member},
+                doc! {"$set":{"revoked_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::removal_impact(State(state), test_auth_user(&admin), path())
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn self_leave_uses_the_revocation_fence_and_requires_a_human() {
