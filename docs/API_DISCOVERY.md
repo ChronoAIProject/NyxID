@@ -1285,7 +1285,10 @@ connection does not suppress healthy peers.
 
 These adapters use the existing authenticated async-watch executor, two-hour
 deadline, quotas, billing and live authority checks. They add no user-controlled
-polling URL or new cancellation API. Guest calls retain their ordinary tool
+polling URL or new cancellation API. CMA Response history is observed through
+the bounded lifecycle projection described in the [async-watch limits](chat/09-nyxbot-orchestrator.md#asynchronous-service-results);
+large task output is retrieved separately under the resumed turn's authority.
+Guest calls retain their ordinary tool
 response without registering a CMA watch. Card metadata allows only bounded
 identifiers, validated browser links, and known status/phase values; history
 excludes encrypted results. CMA watch metadata has a 30-day TTL; result encryption

@@ -11,6 +11,9 @@ pub const APPROVAL_EVENT_KIND: &str = "cma_approval_requested";
 #[path = "cma_response_submission.rs"]
 pub(crate) mod submission;
 
+#[path = "cma_watch_result.rs"]
+pub(crate) mod watch_result;
+
 #[cfg(test)]
 #[path = "cma_operation_approval_tests.rs"]
 mod approval_tests;

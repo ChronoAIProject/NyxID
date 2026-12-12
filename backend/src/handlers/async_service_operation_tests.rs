@@ -248,7 +248,7 @@ impl AsyncFixture {
                             "content":{"cpu_millis":2000,"memory_mib":4096}
                         }),
                         ("POST", "/api/v2/agents/agt_coffee/responses") => json!({"id":"resp_command","status":"queued","conversation":{"id":"agt_coffee"},"callback_url":callback}),
-                        ("GET", "/api/v2/responses/resp_command") => json!({"id":"resp_command","status":status_phase,"conversation":{"id":"agt_coffee"},"callback_url":callback}),
+                        ("GET", "/api/v2/responses/resp_command") => json!({"id":"resp_command","status":status_phase,"conversation":{"id":"agt_coffee"},"callback_url":callback,"output":result_body["output"]}),
                         ("GET", "/api/v2/agents/agt_coffee/responses/resp_command/controls") => json!({
                             "response":{"receipt":{"agent_id":"agt_coffee","response_id":"resp_command"}},
                             "target_active":status_phase == "in_progress","agent_revision":1,
@@ -3501,6 +3501,60 @@ async fn cma_v2_response_tracks_its_receipt_and_nested_agent_after_the_turn_ends
             .iter()
             .any(|path| path == "/api/v2/responses/resp_command")
     );
+}
+
+#[tokio::test]
+async fn cma_large_response_history_keeps_tracking_then_delivers_bounded_completion() {
+    let a = cma_existing_agent_fixture().await;
+    *a.phase.lock().unwrap() = "in_progress".into();
+    *a.output.lock().unwrap() = json!({"output":[{
+        "type":"mcp_call","output":"private tool history ".repeat(8000)
+    }]});
+    let auth = authenticate(&a.f).await;
+    let response = direct_call(
+        &a.f, &auth, "sandbox__post_v2_agent_response",
+        json!({"agent_id":"agt_coffee","input":"private task","stream":true,"Idempotency-Key":"large-history"}),
+    ).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    a.due().await;
+    async_operations::sweep(&a.f.state).await.unwrap();
+    let pending = a.watch().await;
+    assert_eq!(pending.state, "waiting");
+    assert!(pending.reason.is_none());
+    assert_eq!(
+        pending.cma.as_ref().unwrap().status.as_deref(),
+        Some("in_progress")
+    );
+
+    *a.phase.lock().unwrap() = "completed".into();
+    a.due().await;
+    async_operations::sweep(&a.f.state).await.unwrap();
+    let done = a.watch().await;
+    assert_eq!(done.reason.as_deref(), Some("completed"));
+    assert!(done.result_encrypted.is_some());
+    assert_eq!(
+        done.cma.as_ref().unwrap().status.as_deref(),
+        Some("completed")
+    );
+    let plaintext = crate::crypto::record_field::decrypt(
+        &a.f.state.encryption_keys,
+        WATCHES,
+        &done.id,
+        &done.user_id,
+        "result_encrypted",
+        done.secret_context_versions
+            .get("result_encrypted")
+            .copied(),
+        done.result_encrypted.as_deref().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(plaintext.len() <= watches::RESULT_BYTES);
+    let result: Value = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(result["id"], "resp_command");
+    assert_eq!(result["output_omitted"], true);
+    assert_eq!(result["full_result_requires_read"], true);
+    assert!(result.get("output").is_none());
 }
 
 #[tokio::test]

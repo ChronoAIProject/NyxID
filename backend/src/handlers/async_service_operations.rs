@@ -174,6 +174,7 @@ pub(super) async fn call(
             )?;
         let mut exec = mcp_exec_context(&auth);
         exec.attachment_owner_key = false;
+        let cma_response = crate::services::cma_operation::watch_result::applies(watch, endpoint);
         exec.response_body_limit = Some(
             if crate::services::generated_artifacts::admitted(watch)
                 && name == watch.contract.result_operation
@@ -183,11 +184,13 @@ pub(super) async fn call(
                 }
                 exec.strict_response_utf8 = true;
                 crate::services::generated_artifacts::sandbox::RESPONSE_BYTES
+            } else if cma_response {
+                crate::services::cma_operation::watch_result::RESPONSE_BYTES
             } else {
                 watches::RESULT_BYTES
             },
         );
-        mcp_service::execute_tool_response(
+        let mut response = mcp_service::execute_tool_response(
             &state.http_client,
             &state.db,
             &state.encryption_keys,
@@ -206,7 +209,16 @@ pub(super) async fn call(
             &exec,
             permit,
         )
-        .await
+        .await?;
+        if cma_response && (200..300).contains(&response.status) && response.media.is_none() {
+            let cma = watch.cma.as_ref().ok_or_else(denied)?;
+            response.text = crate::services::cma_operation::watch_result::project(
+                &response.text,
+                watch.operation_id.as_deref().ok_or_else(denied)?,
+                cma.agent_id.as_deref().ok_or_else(denied)?,
+            )?;
+        }
+        Ok(response)
     }
     .await;
     crate::services::execution_permission_dispatch::proposals::v2::watch::complete(
