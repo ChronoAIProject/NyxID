@@ -423,7 +423,11 @@ it("keeps desktop standalone and all assistant workspace routes under the shared
       routes["/assistant/approvals"].options.beforeLoad,
     );
     expect(routes[path].options.validateSearch).toBeTypeOf("function");
-    expect(routes[path].parentRoute.id).toBe("__root__");
+    if (path === "/assistant/machines/$nodeId/desktop") {
+      expect(routes[path].parentRoute.id).toBe("__root__");
+    } else {
+      expect(routes[path].parentRoute).toBe(routes["/assistant"].parentRoute);
+    }
   }
 });
 
@@ -482,8 +486,10 @@ it("retains DEV authentication and composes shared validators", async () => {
   expect(useAuthStore.getState().isAuthenticated).toBe(true);
   expect(router.state.location.search).toMatchObject({ mock: 1, panel: "billing", panelTab: "usage", panelPeriod: "7d", panelServices: ["example-llm"] });
   expect(appRouter.routesByPath["/settings"].options.validateSearch).toBe(validateSettingsSearch);
+  const layout = appRouter.routesByPath["/assistant"].parentRoute;
+  expect(layout.parentRoute.id).toBe("__root__");
   for (const path of ASSISTANT_SHELL_ROUTES) {
-    expect(appRouter.routesByPath[path].parentRoute.id).toBe("__root__");
+    expect(appRouter.routesByPath[path].parentRoute).toBe(layout);
     expect(appRouter.routesByPath[path].options.beforeLoad).toBe(appRouter.routesByPath["/assistant/approvals"].options.beforeLoad);
     expect(appRouter.routesByPath[path].options.validateSearch).toBeTypeOf("function");
   }

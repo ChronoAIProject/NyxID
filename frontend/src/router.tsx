@@ -3,6 +3,7 @@ import { validateCliAuthUrl } from "@/pages/cli-auth.helpers";
 import { ChannelMetaCallbackPage } from "@/pages/channel-meta-callback";
 import { PlatformModelsPage } from "@/pages/platform-models";
 import { AdminPlatformModelsPage, AdminPlatformModelDetailPage } from "@/pages/admin-platform-models";
+import { AssistantRouteLayout } from "@/components/assistant/assistant-shell";
 import { CmaSessionProvider } from "@/components/assistant/cma-session-provider";
 import { FloatingCmaSessions } from "@/components/assistant/cma-session-card";
 import { captureGroupInvite } from "./lib/collaboration-invite";
@@ -64,6 +65,7 @@ import { normalizeAdminAuditLogSearch } from "@/lib/admin-audit-log";
 import { normalizeAdminOAuthClientSearch } from "@/lib/admin-oauth-clients";
 import { validateSettingsSearch, withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { ASSISTANT_LAYOUT_ID } from "@/lib/assistant/shell-routes";
 import { parseSkillGallerySearch } from "@/lib/assistant/skill-templates";
 import { discardUnrelatedSkillSetup } from "@/lib/assistant/skill-template-handoff";
 import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
@@ -557,11 +559,17 @@ const standaloneAuthBeforeLoad = async ({
   }
 };
 
+const assistantLayout = createRoute({
+  id: ASSISTANT_LAYOUT_ID,
+  getParentRoute: () => rootRoute,
+  component: () => <AssistantRouteLayout><Outlet /></AssistantRouteLayout>,
+});
+
 const assistantRoute = createRoute({
   path: "/assistant",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   // Shared with AssistantPage so the router and the page agree on what
   // `?draft` means; a param dropped here makes the optimistic "New chat"
   // navigation a silent no-op.
@@ -574,7 +582,7 @@ const assistantLearnRoute = createRoute({
   path: "/assistant/learn",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/learn"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/learn"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   validateSearch: withAccountPanelSearch(() => ({})),
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="learn" />,
@@ -584,7 +592,7 @@ const assistantPluginsRoute = createRoute({
   path: "/assistant/plugins",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/plugins"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/plugins"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   validateSearch: withAccountPanelSearch(() => ({})),
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="plugins" />,
@@ -594,7 +602,7 @@ const assistantApprovalsRoute = createRoute({
   path: "/assistant/approvals",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/approvals"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/approvals"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   validateSearch: withAccountPanelSearch(() => ({})),
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="approvals" />,
@@ -873,7 +881,7 @@ const assistantAutomationsRoute = createRoute({
   path: "/assistant/automations",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/automations"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/automations"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: withAccountPanelSearch(parseAutomationSearch),
   component: () => <AssistantPage view="automations" />,
@@ -883,7 +891,7 @@ const assistantMachinesRoute = createRoute({
   path: "/assistant/machines",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: withAccountPanelSearch(parseMachinesSearch),
   component: () => <AssistantPage view="machines" />,
@@ -891,19 +899,19 @@ const assistantMachinesRoute = createRoute({
 
 const assistantSandboxesRoute = createRoute({
   path: "/assistant/sandboxes",
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="sandboxes" />,
 });
 const assistantSandboxDetailRoute = createRoute({
   path: "/assistant/sandboxes/$sandboxId",
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="sandbox-detail" />,
 });
 const assistantCmaAgentRoute = createRoute({
   path: "/assistant/cma-agents/$agentId",
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: (search: Record<string, unknown>): { response?: string; tab?: "desktop" } => ({
     ...(typeof search.response === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(search.response) ? { response: search.response } : {}),
@@ -985,7 +993,7 @@ const machineSetupRoute = createRoute({
   path: "/assistant/machines/new",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines/new"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines/new"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="machine-setup" />,
   validateSearch: withAccountPanelSearch(parseMachineSetupSearch),
@@ -994,7 +1002,7 @@ const machinePairRoute = createRoute({
   path: "/assistant/machines/pair",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines/pair"),
   onCatch: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines/pair"),
-  getParentRoute: () => rootRoute,
+  getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="machine-pair" />,
   validateSearch: withAccountPanelSearch(parseMachinePairSearch),
@@ -1507,18 +1515,20 @@ const routeTree = rootRoute.addChildren([
   connectLinkReturnRoute,
   sshTerminalRoute,
   machineDesktopRoute,
-  assistantRoute,
-  assistantLearnRoute,
-  assistantPluginsRoute,
-  assistantApprovalsRoute,
-  assistantAutomationsRoute,
-  assistantMachinesRoute,
-  assistantSandboxesRoute,
-  assistantSandboxDetailRoute,
-  assistantCmaAgentRoute,
+  assistantLayout.addChildren([
+    assistantRoute,
+    assistantLearnRoute,
+    assistantPluginsRoute,
+    assistantApprovalsRoute,
+    assistantAutomationsRoute,
+    assistantMachinesRoute,
+    assistantSandboxesRoute,
+    assistantSandboxDetailRoute,
+    assistantCmaAgentRoute,
+    machineSetupRoute,
+    machinePairRoute,
+  ]),
   automationsRoute,
-  machineSetupRoute,
-  machinePairRoute,
   designSystemRoute,
   dashboardLayout.addChildren([
     dashboardIndexRoute,
