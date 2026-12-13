@@ -885,13 +885,22 @@ logging to a website and then hand back the control to nyxbot".
     is capped at 10 seconds. With no pending allowance, the node proceeds
     immediately. It sends `Shift+Insert` once, releases `Shift` and waits up
     to 10 seconds for the first text reply. It polls controller authority
-    throughout both waits. After the first text reply, the node keeps the
-    selection for at least one second and until requests have been quiet
-    for 500 ms. Later requests restart only the quiet period. The hard
-    deadline is two seconds after the first text reply. Chromium can read
-    the text once and still need the selection while a paste handler runs.
-    X11 reports the transfer but provides no acknowledgement of insertion.
-    If either deadline expires, a supported conversion fails, or the node
+    throughout the paste. After the first text reply, the node waits at
+    least one second and until requests have been quiet for 500 ms. Every
+    later request restarts the quiet period.
+    If the window receiving the first text reply requests `TARGETS` at
+    least twice before that read, the node also waits for four subsequent
+    `TARGETS` requests from that same window. This pattern covers Chromium
+    while it checks the selection. Further text reads do not reset the count.
+    With a positive floor the hard cap is five seconds after the first
+    text reply. At the cap, the node waives any missing checks and lowers
+    that window's floor to the count observed. The floor never increases
+    during the same period of owner control. With a zero floor or without
+    the initial pattern, the cap is two seconds. A cancelled paste that
+    makes all four checks adds no wait. X11 provides no acknowledgement
+    of insertion.
+    If the first text reply times out, requests have not settled by the
+    cap, a supported conversion fails, or the node
     loses selection ownership during the handshake, it logs the failing
     stage and emits an `input_error` with reason `paste_not_accepted`.
     The node destroys the selection window on completion, refusal or control
@@ -899,7 +908,8 @@ logging to a website and then hand back the control to nyxbot".
     A refused paste has no keystroke fallback. Each clipboard paste produces
     one info log with the ordered target names and their offsets from the
     shortcut, reply and refusal counts, first text reply and release offsets
-    in milliseconds, and the outcome. Clipboard contents stay out of the log.
+    in milliseconds, the floor and follow-up count, the reason the wait
+    ends and the outcome. Clipboard contents stay out of the log.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
