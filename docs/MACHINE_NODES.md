@@ -885,11 +885,15 @@ logging to a website and then hand back the control to nyxbot".
     is capped at 10 seconds. With no pending allowance, the node proceeds
     immediately. It sends `Shift+Insert` once, releases `Shift` and waits up
     to 10 seconds for the first text reply. It polls controller authority
-    throughout both waits. It continues serving the chunk until requests have
-    been quiet for 500 ms, with a 2-second deadline from the first text reply. If either
-    deadline expires, a supported conversion fails, or the node loses selection
-    ownership during the handshake, it logs the failing stage and emits an
-    `input_error` with reason `paste_not_accepted`.
+    throughout both waits. After the first text reply, the node keeps the
+    selection for at least one second and until requests have been quiet
+    for 500 ms. Later requests restart only the quiet period. The hard
+    deadline is two seconds after the first text reply. Chromium can read
+    the text once and still need the selection while a paste handler runs.
+    X11 reports the transfer but provides no acknowledgement of insertion.
+    If either deadline expires, a supported conversion fails, or the node
+    loses selection ownership during the handshake, it logs the failing
+    stage and emits an `input_error` with reason `paste_not_accepted`.
     The node destroys the selection window on completion, refusal or control
     change, releasing the clipboard before processing the next input frame.
     A refused paste has no keystroke fallback. Each clipboard paste produces
