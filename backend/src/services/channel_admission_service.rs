@@ -268,10 +268,59 @@ pub(crate) async fn store_current_owner(
     db: &mongodb::Database,
     message: ChannelMessage,
 ) -> AppResult<Option<ChannelMessage>> {
+    store_owner_message(db, message, None).await
+}
+
+pub(super) async fn store_owner_message(
+    db: &mongodb::Database,
+    message: ChannelMessage,
+    manager_claim: Option<EventDedupClaim>,
+) -> AppResult<Option<ChannelMessage>> {
     // Concurrent deliveries contend on the same live-owner fence. Retry only
     // definitely aborted DB work; callback I/O stays outside this transaction.
-    super::transaction_service::run_db_only(db, &(db.clone(), message), |tx, (db, message)| {
+    let context = OwnerAdmission {
+        db: db.clone(),
+        message,
+        manager_claim,
+        inserted: std::sync::atomic::AtomicBool::new(false),
+    };
+    run_owner_admission(&context).await
+}
+
+struct OwnerAdmission {
+    db: mongodb::Database,
+    message: ChannelMessage,
+    manager_claim: Option<EventDedupClaim>,
+    // Local to this one invocation. Never recover a different request's send.
+    inserted: std::sync::atomic::AtomicBool,
+}
+
+async fn run_owner_admission(context: &OwnerAdmission) -> AppResult<Option<ChannelMessage>> {
+    super::transaction_service::run_db_only(&context.db, context, |tx, context| {
         Box::pin(async move {
+            let OwnerAdmission {
+                db,
+                message,
+                manager_claim,
+                inserted,
+            } = context;
+            if let Some(claim) = manager_claim {
+                match commit_manager_update(
+                    db,
+                    tx,
+                    claim,
+                    message,
+                    inserted.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .await?
+                {
+                    ManagerUpdate::New => {}
+                    ManagerUpdate::Duplicate => return Ok(None),
+                    ManagerUpdate::Recovered(stored) => return Ok(Some(*stored)),
+                }
+            }
+            // A closed owner is a terminal refusal. Keep the manager receipt
+            // in the transaction, without binding a guest or storing a message.
             if !fence_owner(db, tx, &message.user_id).await? {
                 return Ok(None);
             }
@@ -285,10 +334,107 @@ pub(crate) async fn store_current_owner(
                 .insert_one(message)
                 .session(&mut *tx)
                 .await?;
+            inserted.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(Some(message.clone()))
         })
     })
     .await
+}
+
+pub(super) const MANAGER_RECEIPT_DAYS: i64 = 30;
+
+enum ManagerUpdate {
+    New,
+    Duplicate,
+    Recovered(Box<ChannelMessage>),
+}
+
+async fn commit_manager_update(
+    db: &mongodb::Database,
+    tx: &mut mongodb::ClientSession,
+    claim: &EventDedupClaim,
+    message: &ChannelMessage,
+    inserted: bool,
+) -> AppResult<ManagerUpdate> {
+    let collection = super::channel_activity_service::collection(message);
+    let result = db.collection::<Document>(EVENT_DEDUP_COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &claim.id, "claim_id": &claim.claim_id, "state": "claimed",
+                "$expr": {"$gt": ["$expires_at", "$$NOW"]}},
+            vec![doc! {"$set": {"state":"committed", "updated_at":"$$NOW",
+                "expires_at":{"$dateAdd":{"startDate":"$$NOW","unit":"day","amount":MANAGER_RECEIPT_DAYS}}}}],
+        ).session(&mut *tx).await?;
+    if result.matched_count != 1 {
+        // A repeated closure can observe its own successful commit. Only the
+        // original pre-dispatch invocation has both this claim and insert proof.
+        if inserted
+            && db
+                .collection::<Document>(EVENT_DEDUP_COLLECTION_NAME)
+                .find_one(
+                    doc! {"_id": &claim.id, "claim_id": &claim.claim_id, "state": "committed",
+                    "$expr": {"$gt": ["$expires_at", "$$NOW"]}},
+                )
+                .projection(doc! {"_id":1})
+                .session(&mut *tx)
+                .await?
+                .is_some()
+            && let Some(stored) = db
+                .collection::<ChannelMessage>(collection)
+                .find_one(
+                    doc! {"_id":&message.id, "channel_bot_id":&message.channel_bot_id,
+                    "user_id":&message.user_id, "native_event_id":&message.native_event_id,
+                    "direction":"inbound", "callback_status":"pending"},
+                )
+                .session(&mut *tx)
+                .await?
+        {
+            return Ok(ManagerUpdate::Recovered(Box::new(stored)));
+        }
+        return Err(AppError::Conflict("Manager admission claim lost".into()));
+    }
+    #[cfg(test)]
+    {
+        use super::channel_inbound_service::{MANAGER_TEST, ManagerTest};
+        match MANAGER_TEST.try_with(Clone::clone) {
+            Ok(ManagerTest::Interrupt) => {
+                return Err(mongodb::error::Error::from(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))
+                .into());
+            }
+            Ok(ManagerTest::Hold(entered, release)) => {
+                entered.notify_one();
+                release.notified().await;
+            }
+            _ => {}
+        }
+    }
+    // An older replica may already have attempted this update without a receipt.
+    // Telegram edits reuse the message ID, so also require the exact update ID.
+    let mut filter = doc! {
+        "channel_bot_id": &message.channel_bot_id, "user_id": &message.user_id,
+        "platform": &message.platform, "direction": "inbound",
+        "platform_conversation_id": &message.platform_conversation_id,
+        "platform_message_id": &message.platform_message_id, "native_event_id": &message.native_event_id,
+    };
+    if collection == crate::models::channel_activity::NOTIFICATIONS_COLLECTION {
+        let since = message.created_at - chrono::Duration::hours(48);
+        filter.insert(
+            "created_at",
+            doc! {"$gte": bson::DateTime::from_chrono(since)},
+        );
+    }
+    let prior = db
+        .collection::<Document>(collection)
+        .find_one(filter)
+        .projection(doc! {"_id":1})
+        .session(tx)
+        .await?;
+    Ok(if prior.is_none() {
+        ManagerUpdate::New
+    } else {
+        ManagerUpdate::Duplicate
+    })
 }
 
 #[cfg(test)]
@@ -336,6 +482,48 @@ mod tests {
             .upsert(true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manager_admission_repeated_transaction_recovers_only_its_own_insert() {
+        let db = crate::test_utils::connect_transaction_test_database("manager_commit").await;
+        let mut incoming = message("10");
+        incoming.platform = "telegram".into();
+        incoming.native_event_id = Some("9".into());
+        seed_owner(&db, &incoming.user_id).await;
+        let EventDedupClaimResult::Claimed(claim) = EventDedupStore::claim(
+            &db,
+            "telegram-manager-update",
+            "100",
+            "9",
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected claim")
+        };
+        let mut context = OwnerAdmission {
+            db: db.clone(),
+            message: incoming,
+            manager_claim: Some(claim),
+            inserted: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Model a successful commit whose response never reached the caller.
+        let original = run_owner_admission(&context).await.unwrap().unwrap();
+        let recovered = run_owner_admission(&context).await.unwrap().unwrap();
+        assert_eq!(original.id, recovered.id);
+        assert_eq!(
+            db.collection::<Document>(COLLECTION_NAME)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            1
+        );
+        context.message.id = uuid::Uuid::new_v4().to_string();
+        assert!(run_owner_admission(&context).await.is_err());
+        context.message.id = original.id;
+        context.manager_claim.as_mut().unwrap().claim_id = uuid::Uuid::new_v4().to_string();
+        assert!(run_owner_admission(&context).await.is_err());
     }
 
     #[tokio::test]
