@@ -814,7 +814,12 @@ logging to a website and then hand back the control to nyxbot".
   - Agent actions and observations use cua MCP. The human live view uses
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
-    connection; macOS uses a separate human cua session. Linux owner `drag`
+    connection. The node disables auto-repeat on every Xvfb display it
+    starts so a delayed XTest release cannot add characters. Existing native
+    `--separate-users` installs keep their systemd display units until setup
+    runs again. The owner's X session keeps its own settings, and the web
+    viewer forwards repeated keydowns from the owner's keyboard.
+    macOS uses a separate human cua session. Linux owner `drag`
     input moves to the start point, guards against Chromium's 500 ms X11
     double-click window (waiting only the remainder of 550 ms in bounded
     authority-checked slices if the immediately preceding press on the same

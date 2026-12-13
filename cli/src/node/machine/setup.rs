@@ -878,6 +878,13 @@ fn provision_users(
     Ok((agent, browser))
 }
 
+fn xvfb_unit(kind: &str, user: &str, number: u16, authority: &Path) -> String {
+    format!(
+        "[Unit]\nDescription=NyxID {kind} display\n[Service]\nUser={user}\nExecStart=/usr/bin/Xvfb :{number} -r -screen 0 1280x800x24 -nolisten tcp -auth {}\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n",
+        authority.display()
+    )
+}
+
 fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -> Result<()> {
     let binary = crate::commands::machine_native_update::prepare(directory, profile, true)?;
     let suffix = profile.unwrap_or("default");
@@ -921,13 +928,9 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
             super::browser::create_xauthority(&authority, &browser, number)?;
         }
         let display_unit = format!("nyxid-display-{suffix}.service");
-        let contents = format!(
-            "[Unit]\nDescription=NyxID isolated display\n[Service]\nUser={browser}\nExecStart=/usr/bin/Xvfb :{number} -screen 0 1280x800x24 -nolisten tcp -auth {}\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n",
-            authority.display()
-        );
         std::fs::write(
             Path::new("/etc/systemd/system").join(&display_unit),
-            contents,
+            xvfb_unit("isolated", &browser, number, &authority),
         )?;
         display = format!(
             "Environment=DISPLAY=:{number}\nEnvironment=XAUTHORITY={}\n",
@@ -965,10 +968,7 @@ fn install_supervisor(directory: &Path, profile: Option<&str>, computer: bool) -
         let dev_session_unit = format!("nyxid-dev-desktop-{suffix}.service");
         std::fs::write(
             Path::new("/etc/systemd/system").join(&dev_display_unit),
-            format!(
-                "[Unit]\nDescription=NyxID developer display\n[Service]\nUser={dev}\nExecStart=/usr/bin/Xvfb :{dev_number} -screen 0 1280x800x24 -nolisten tcp -auth {}\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n",
-                dev_authority.display()
-            ),
+            xvfb_unit("developer", dev, dev_number, &dev_authority),
         )?;
         std::fs::write(
             Path::new("/etc/systemd/system").join(&dev_session_unit),
@@ -1039,6 +1039,35 @@ fn systemd_quote(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_user_xvfb_units_disable_auto_repeat() {
+        for (kind, user, number, authority) in [
+            ("isolated", "browser", 100, "/desktop/Xauthority"),
+            ("developer", "dev", 1100, "/home/dev/.Xauthority"),
+        ] {
+            let unit = xvfb_unit(kind, user, number, Path::new(authority));
+            assert!(unit.contains(&format!("User={user}\n")));
+            let command = unit
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart="));
+            assert_eq!(
+                command.unwrap(),
+                format!(
+                    "/usr/bin/Xvfb :{number} -r -screen 0 1280x800x24 -nolisten tcp -auth {authority}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn container_xvfb_disables_auto_repeat() {
+        let entrypoint = include_str!("../../../container/entrypoint.sh");
+        assert!(entrypoint.lines().any(|line| {
+            line.trim_start()
+                .starts_with("Xvfb \"$MACHINE_DISPLAY\" -r ")
+        }));
+    }
 
     #[test]
     fn privileged_browser_installer_receives_the_selected_package_only() {
