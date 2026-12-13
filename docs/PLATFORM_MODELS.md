@@ -838,6 +838,10 @@ pending attempts. Details list up to 20 oldest attempts by creation time and UUI
 with reason, public model ID, HTTP status, age in seconds and outstanding holds.
 Wallet and grant credits are summed exactly and allowance units stay separate by
 metric. Unavailable fields and unrecognized reasons appear as `unknown`.
+The hold sample retries only `SnapshotTooOld` (239) and `SnapshotUnavailable`
+(246), starting from fresh totals each time. Up to eight attempts share one
+two-second deadline. If the read fails, a warning records the failure category
+and database code when available. Details show `held_credits=unknown`.
 The billing reconciler requires the same serving readiness before automatic
 resolution. It gives durable final evidence priority and never repeats inference
 or invents a usage quantity. It checks the complete forwarded component set
