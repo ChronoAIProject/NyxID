@@ -100,6 +100,8 @@ pub struct DiscordConnectionObservation {
 /// (`"direct"`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NyxbotChannel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_only: Option<bool>,
     /// Notification generation; changes with retirement, relinking or provider rebinding.
     #[serde(default)]
     pub notification_epoch: i64,
@@ -323,6 +325,8 @@ pub enum NoticeLanguage {
 /// `kind`, so the gateway's conversation registry keeps working.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NyxbotThread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_language: Option<NoticeLanguage>,
     #[serde(default)]

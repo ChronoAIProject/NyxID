@@ -606,6 +606,7 @@ pub struct ChannelAgentResponse {
     /// Who may talk to the agent in private chats: `owner` or `everyone`.
     private_chats: String,
     private_chat_posts: bool,
+    listen_only: bool,
     /// `ok` or `failing` once a message has been judged; `None` before.
     delivery_status: Option<String>,
     /// Stable code of the newest lost message (see `delivery_reason`).
@@ -665,6 +666,7 @@ impl From<&NyxbotChannel> for ChannelAgentResponse {
             org_id: row.bot_owner_id.clone(),
             private_chats: row.private_chats.clone().unwrap_or_else(|| "owner".into()),
             private_chat_posts: row.private_chat_posts.unwrap_or(false),
+            listen_only: row.listen_only.unwrap_or(false),
             delivery_status: row.delivery_status.clone(),
             delivery_error: row.delivery_error.clone(),
             delivery_reason: row
@@ -2970,6 +2972,7 @@ pub struct LinkRequest {
     /// `owner` or `everyone`: who may talk to the agent in private chats.
     private_chats: Option<String>,
     private_chat_posts: Option<bool>,
+    listen_only: Option<bool>,
     #[serde(default)]
     apply_to_existing: bool,
 }
@@ -2983,7 +2986,10 @@ pub async fn link_channel(
     crate::handlers::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    if body.agent_id.is_none() && body.private_chats.is_none() && body.private_chat_posts.is_none()
+    if body.agent_id.is_none()
+        && body.private_chats.is_none()
+        && body.private_chat_posts.is_none()
+        && body.listen_only.is_none()
     {
         return Err(AppError::ValidationError(
             "Nothing to change: pass agent_id, private_chats or private_chat_posts".into(),
@@ -2993,10 +2999,12 @@ pub async fn link_channel(
     let settings = crate::services::nyxbot_chat_settings_service::AccessSettings {
         private_chats: body.private_chats,
         private_chat_posts: body.private_chat_posts,
+        listen_only: body.listen_only,
         apply_to_existing: body.apply_to_existing,
     };
     let has_settings = settings.private_chats.is_some()
         || settings.private_chat_posts.is_some()
+        || settings.listen_only.is_some()
         || settings.apply_to_existing;
     let combined = has_settings && body.agent_id.is_some();
     let mut committed_meta_audience = false;
@@ -3161,6 +3169,31 @@ impl Sender<'_> {
 const PRIVATE_REFUSAL: &str = "This bot answers only its owner. If this is your bot, ask NyxBot \
     in NyxID for a link and open it here.";
 
+async fn listen(
+    state: &AppState,
+    row: &NyxbotChannel,
+    chat: &NyxbotThread,
+    sender: &Sender<'_>,
+    text: &str,
+    event: &str,
+    attachments: &Value,
+) -> AppResult<Inbound> {
+    let guest = !(sender.owner_eligible
+        && sender.kind == crate::models::channel_thread::ThreadSenderKind::Human
+        && row.owner_sender_ids.iter().any(|id| id == sender.id));
+    let fallback = chats::unnamed_sender(&row.platform, sender.id);
+    let mut line = chats::attributed(Some(sender.display_name.unwrap_or(&fallback)), text, guest);
+    line.push_str(&crate::services::channel_listening::attachment_note(
+        attachments,
+    ));
+    let (thread, _) = thread_conversation(state, row, &chat.partition).await?;
+    Box::pin(crate::services::channel_listening::append(
+        &state.db, row, &thread, event, guest, &line,
+    ))
+    .await?;
+    Ok(Inbound::Silent("listen_only"))
+}
+
 /// Decide what an inbound chat message leads to: the owner verifying their
 /// account, a turn (as the owner or a guest), a short reply, or nothing.
 /// `addressed`: whether the message mentions or replies to the bot, `None`
@@ -3180,6 +3213,18 @@ async fn inbound_message(
         &row.channel_bot_id,
     )
     .await?;
+    if crate::services::channel_listening::enabled(row, chat) {
+        return Box::pin(listen(
+            state,
+            row,
+            chat,
+            sender,
+            text,
+            event_key,
+            &Value::Null,
+        ))
+        .await;
+    }
     if row.org_specialist.is_some() {
         return Box::pin(org_channels::inbound(
             state, row, chat, sender, text, addressed, event_key,
@@ -6919,6 +6964,21 @@ async fn gateway_inbound_inner(
         ))
         .await?
     };
+    if crate::services::channel_listening::enabled(row, &chat) {
+        let attachments = activity
+            .pointer("/kind/attachments")
+            .unwrap_or(&activity["attachments"]);
+        return Box::pin(listen(
+            state,
+            row,
+            &chat,
+            sender,
+            text,
+            event_key,
+            attachments,
+        ))
+        .await;
+    }
     if human {
         chats::spawn_title_lookup(state, row, &chat);
     }
@@ -7324,6 +7384,15 @@ async fn deliver_from_source(
     source: Option<crate::services::channel_supplemental_delivery::ResultSource>,
 ) -> AppResult<()> {
     if crate::services::channel_guest_access::is_hosted_conversation(&row.id) {
+        return Ok(());
+    }
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &origin.nyxbot_channel_id,
+        &origin.partition,
+    )
+    .await?
+    {
         return Ok(());
     }
     let purpose = decision.purpose;
@@ -8181,16 +8250,29 @@ pub async fn relay_callback(
                 id: &sender_id,
                 display_name: display.as_deref(),
             };
-            let outcome = Box::pin(inbound_message(
-                &state,
-                &row,
-                &chat,
-                &sender,
-                &text,
-                addressed,
-                &admitted.id,
-            ))
-            .await;
+            let outcome = if crate::services::channel_listening::enabled(&row, &chat) {
+                Box::pin(listen(
+                    &state,
+                    &row,
+                    &chat,
+                    &sender,
+                    &text,
+                    &admitted.id,
+                    &payload["content"]["attachments"],
+                ))
+                .await
+            } else {
+                Box::pin(inbound_message(
+                    &state,
+                    &row,
+                    &chat,
+                    &sender,
+                    &text,
+                    addressed,
+                    &admitted.id,
+                ))
+                .await
+            };
             if track_admission {
                 admission_diagnostics::outcome(
                     &state,

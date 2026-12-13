@@ -54,6 +54,8 @@ pub struct CreateChannelBotRequest {
 #[derive(Deserialize)]
 pub struct UpdateChannelBotRequest {
     #[serde(default)]
+    pub forward_url: Option<Zeroizing<String>>,
+    #[serde(default)]
     pub x_events: Option<Vec<crate::models::channel_bot::XChannelEvent>>,
     #[serde(default)]
     pub bot_token: Option<String>,
@@ -215,6 +217,8 @@ pub struct ChannelBotListResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ChannelBotDetailResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward_url: Option<String>,
     pub last_verification: Option<BotVerificationResponse>,
     #[serde(flatten)]
     pub connection: ChannelConnectionState,
@@ -376,6 +380,9 @@ pub struct ChannelInboundCounterResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ChannelBotDiagnosticsResponse {
+    pub forward_last_success_at: Option<String>,
+    pub forward_last_failure: Option<String>,
+    pub forward_consecutive_failures: i64,
     pub last_inbound_outcome: Option<ChannelInboundOutcomeResponse>,
     pub inbound_outcomes: std::collections::BTreeMap<String, ChannelInboundCounterResponse>,
     pub last_callback_challenge_at: Option<String>,
@@ -562,6 +569,9 @@ fn diagnostics_response(
         at: e.at.to_rfc3339(),
     };
     ChannelBotDiagnosticsResponse {
+        forward_last_success_at: d.forward_last_success_at.map(|v| v.to_rfc3339()),
+        forward_last_failure: d.forward_last_failure.clone(),
+        forward_consecutive_failures: d.forward_consecutive_failures,
         last_inbound_outcome: d.last_inbound_outcome.as_ref().map(|o| {
             ChannelInboundOutcomeResponse {
                 code: o.code.clone(),
@@ -1505,39 +1515,84 @@ pub async fn update_bot(
         None => None,
     };
 
-    let mut updated = channel_bot_service::update_bot_as_actor(
-        &state.db,
-        &state.encryption_keys,
-        &state.http_client,
-        adapter.as_ref(),
-        &bot_id,
-        channel_bot_service::UpdateBotAuthority {
-            actor_id: &actor,
-            owner_id: &owner_id,
-        },
-        crate::services::channel_bot_service::UpdateBotParams {
-            x_events: body.x_events.as_deref(),
-            bot_token: body.bot_token.as_deref().map(str::trim),
-            label,
-            verification_token,
-            encrypt_key,
-            app_id,
-            app_secret,
-        },
-    )
-    .await?;
+    let mut updated = if let Some(url) = body.forward_url.as_ref() {
+        super::login_client_context::require_first_party_human(&auth_user)?;
+        if !adapter.supports_verified_forwarding() {
+            return Err(AppError::ValidationError(
+                "Only Lark and Feishu relay bots support forwarding".into(),
+            ));
+        }
+        if body.x_events.is_some()
+            || body.bot_token.is_some()
+            || label.is_some()
+            || verification_token.is_some()
+            || body.encrypt_key.is_some()
+            || app_id.is_some()
+            || app_secret.is_some()
+        {
+            return Err(AppError::ValidationError(
+                "Change the forward URL separately".into(),
+            ));
+        }
+        let saved = crate::services::channel_forwarding::configure(
+            &state.db,
+            &state.encryption_keys,
+            &actor,
+            &bot,
+            url,
+        )
+        .await?;
+        audit_service::log_for_user(
+            state.db.clone(),
+            &auth_user,
+            "channel_bot_forwarding_updated",
+            Some(crate::services::channel_forwarding::audit_metadata(
+                &bot.id,
+                &actor,
+                saved
+                    .forward_origin
+                    .as_deref()
+                    .or(bot.forward_origin.as_deref()),
+            )),
+        );
+        saved
+    } else {
+        channel_bot_service::update_bot_as_actor(
+            &state.db,
+            &state.encryption_keys,
+            &state.http_client,
+            adapter.as_ref(),
+            &bot_id,
+            channel_bot_service::UpdateBotAuthority {
+                actor_id: &actor,
+                owner_id: &owner_id,
+            },
+            crate::services::channel_bot_service::UpdateBotParams {
+                x_events: body.x_events.as_deref(),
+                bot_token: body.bot_token.as_deref().map(str::trim),
+                label,
+                verification_token,
+                encrypt_key,
+                app_id,
+                app_secret,
+            },
+        )
+        .await?
+    };
 
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "channel_bot_updated",
-        Some(serde_json::json!({
-            "bot_id": &updated.id,
-            "platform": &updated.platform,
-            "owner_user_id": &owner_id,
-            "x_events": &updated.x_events,
-        })),
-    );
+    if body.forward_url.is_none() {
+        audit_service::log_for_user(
+            state.db.clone(),
+            &auth_user,
+            "channel_bot_updated",
+            Some(serde_json::json!({
+                "bot_id": &updated.id,
+                "platform": &updated.platform,
+                "owner_user_id": &owner_id,
+                "x_events": &updated.x_events,
+            })),
+        );
+    }
 
     if body.x_events.is_some() {
         crate::services::channel_connection_webhook_service::configure(
@@ -1570,6 +1625,7 @@ pub async fn update_bot(
     .await?;
 
     Ok(Json(ChannelBotDetailResponse {
+        forward_url: crate::services::channel_forwarding::display(&updated),
         gateway_state: discord_gateway_state(&updated),
         last_verification: crate::services::channel_verification_service::current(
             &state.db,
@@ -1729,6 +1785,7 @@ pub async fn get_bot(
 
     Ok(Json(ChannelBotReadResponse::Management(Box::new(
         ChannelBotDetailResponse {
+            forward_url: crate::services::channel_forwarding::display(&bot),
             gateway_state: discord_gateway_state(&bot),
             last_verification: crate::services::channel_verification_service::current(
                 &state.db,
@@ -2722,6 +2779,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: has_verification_token.then(|| vec![1, 2, 3]),
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "pending_webhook".to_string(),
             is_active: true,
@@ -2805,6 +2864,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "pending".to_string(),
             is_active: true,

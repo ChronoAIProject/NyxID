@@ -685,6 +685,7 @@ async fn personal_meta_enable_refuses_assignment_changed_after_readiness_before_
             &crate::services::nyxbot_chat_settings_service::AccessSettings {
                 private_chats: Some("owner".into()),
                 private_chat_posts: None,
+                listen_only: None,
                 apply_to_existing: false,
             },
             None,

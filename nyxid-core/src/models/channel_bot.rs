@@ -45,6 +45,12 @@ pub struct ChannelBotSubscriptionState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ChannelBotDiagnostics {
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub forward_last_success_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub forward_last_failure: Option<String>,
+    #[serde(default)]
+    pub forward_consecutive_failures: i64,
     /// Sticky source-deduplication hint, committed with the first guest relay.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest_relay_work_present: bool,
@@ -111,6 +117,14 @@ pub enum XChannelEvent {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChannelBot {
+    #[serde(
+        default,
+        with = "crate::models::bson_bytes::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_url_encrypted: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_origin: Option<String>,
     #[serde(default)]
     pub meta_binding: Option<MetaCredentialBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,6 +483,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "pending".to_string(),
             is_active: true,

@@ -427,6 +427,20 @@ async fn inbound_impl_inner(
         )
         .await?
     };
+    let listening_chat = exact.as_ref().unwrap_or(&parent);
+    if crate::services::channel_listening::enabled(row, listening_chat) {
+        return Box::pin(super::listen(
+            state,
+            row,
+            listening_chat,
+            &sender,
+            text,
+            event_key,
+            &payload["content"]["attachments"],
+        ))
+        .await
+        .map(Some);
+    }
     // Email remains subject to the existing private-chat sender gate. Check
     // it before inspecting legacy sender partitions so an unauthorized guest
     // cannot learn that another sender has conflicting policy.
@@ -836,6 +850,15 @@ async fn send_impl(
     images: Option<super::images::ImageTurn<'_>>,
     mut decision: Option<&mut super::supplemental::Decision>,
 ) -> AppResult<()> {
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &origin.nyxbot_channel_id,
+        &origin.partition,
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let channel = if origin.org_execution.is_some() {
         // Execution belongs to the admitted actor; channel management belongs
         // to the transport admin returned by the live delivery validator.
@@ -1035,6 +1058,15 @@ pub(super) async fn send_bound_reply(
     conversation: &str,
     outbound: &OutboundReply,
 ) -> AppResult<threads::delivery::ThreadDelivery> {
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &origin.nyxbot_channel_id,
+        &origin.partition,
+    )
+    .await?
+    {
+        return Err(AppError::ChannelPlatformSendUnsupported);
+    }
     // Keep this multi-stage delivery future on the heap. Its callers include
     // Tokio workers and nested image/automation delivery on normal stacks.
     Box::pin(async move {

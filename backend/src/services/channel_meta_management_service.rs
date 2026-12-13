@@ -256,6 +256,7 @@ async fn customer_readiness(
                 &AccessSettings {
                     private_chats: Some("everyone".into()),
                     private_chat_posts: Some(false),
+                    listen_only: None,
                     apply_to_existing: false,
                 },
             )

@@ -102,12 +102,12 @@ afterEach(() => {
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.getState().setUser(null);
 });
-function mount() {
+function mount(bot = channel) {
   render(
     <QueryClientProvider client={client}>
       <GroupedList title="Connected bot">
         <ChannelChats
-          channel={channel}
+          channel={bot}
           agents={[agent]}
           botAgentName="Researcher"
         />
@@ -115,6 +115,26 @@ function mount() {
     </QueryClientProvider>,
   );
 }
+
+it("saves listening for the bot and lets a chat allow replies", async () => {
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Chats and posting" }));
+  await user.click(await screen.findByRole("switch", { name: "Listen only" }));
+  await user.click(await screen.findByRole("combobox", { name: "Listen only in Research room" }));
+  await user.click(screen.getByRole("option", { name: "Allow normal replies" }));
+  await waitFor(() => expect(writes.map(({ body }) => body)).toEqual([
+    { listen_only: true }, { listen_only: false },
+  ]));
+});
+
+it("explains forwarding on native Lark without offering a URL", async () => {
+  const user = userEvent.setup();
+  mount({ ...channel, platform: "lark", gateway_source: { type: "lark" } });
+  await user.click(screen.getByRole("button", { name: "Chats and posting" }));
+  expect(await screen.findByText(/Only relay bots/)).toBeVisible();
+  expect(screen.queryByLabelText("Forward URL")).toBeNull();
+});
 
 it("loads chats in a pushed page, groups readiness in footers and restores the disclosure focus", async () => {
   const user = userEvent.setup();

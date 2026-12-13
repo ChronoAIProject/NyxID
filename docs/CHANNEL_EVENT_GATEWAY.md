@@ -1859,6 +1859,9 @@ as with ordinary stored no-turn replies. An atomic no-turn/status fence prevents
 storing a reply on a bound turn, and turn reads never decrypt this field. The
 existing gateway delivery journal owns deduplication; reads are replayable.
 Silent no-turn outcomes remain completed with empty output.
+This includes [listen-only chats](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
+on relay and native sources. Admission records the message before returning
+the empty result. Replays have no output or local delivery.
 
 The mapping and encrypted reply expire at admission + 24 hours, including for
 seven-day media events; conversation deletion removes both. Indexed maintenance
