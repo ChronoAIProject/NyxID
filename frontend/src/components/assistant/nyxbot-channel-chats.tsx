@@ -2,6 +2,9 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { useAppForm } from "@/components/ui/form";
 import { useDrawerSearchEntries, useDrawerSearchEnabled } from "@/lib/drawer-search";
 import {
   GroupedList,
@@ -27,6 +30,8 @@ import {
   useGuestReadiness,
   useNyxBotChannelChats,
   useSetNyxBotPrivateChatPosts,
+  useSetChannelListening,
+  useChannelForwarding,
   useUpdateNyxBotChannelChat,
 } from "@/hooks/use-nyxbot-agents";
 import { agentTitle, channelChatTitle } from "@/lib/assistant/nyxbot-labels";
@@ -155,7 +160,9 @@ function ChatRow({
       : chat.kind === "channel"
         ? "Channel"
         : "Group";
-  const summary = orgSpecialist
+  const summary = (chat.listen_only ?? channel.listen_only)
+    ? translateUi("Listen only")
+    : orgSpecialist
     ? group
       ? `${chat.reply_mode === "all" ? "Answers every message" : "Answers when mentioned or replied to"} · verified organization members${chat.members === "everyone" ? " and enabled guests" : " only"}`
       : "Private conversation with the organization specialist"
@@ -190,6 +197,22 @@ function ChatRow({
           </>
         }
       >
+        <GroupedRow
+          title={translateUi("Listen only")}
+          accessory={
+            <SettingSelect<"inherit" | "on" | "off">
+              label={translateUi("Listen only in {{value1}}", { value1: title })}
+              value={chat.listen_only == null ? "inherit" : chat.listen_only ? "on" : "off"}
+              disabled={readOnly || chat.can_manage === false || update.isPending}
+              options={[
+                { value: "inherit", label: translateUi("Use bot setting") },
+                { value: "on", label: translateUi("Listen only") },
+                { value: "off", label: translateUi("Allow normal replies") },
+              ]}
+              onChange={(value) => void change({ listen_only: value === "inherit" ? null : value === "on" })}
+            />
+          }
+        />
         {chat.guest_conversation_id ? (
           <GroupedRow asChild interactive>
             <Link to="/assistant" search={{ c: chat.guest_conversation_id }}>{translateUi("Guest conversation")}</Link>
@@ -323,6 +346,7 @@ export function ChannelChats({
   const agentId = channel.agent_id ?? agents.find((a) => a.kind === "nyxbot")?.id;
   const readiness = useGuestReadiness(agentId, open && !channel.org_specialist);
   const posts = useSetNyxBotPrivateChatPosts();
+  const listening = useSetChannelListening();
   const [applyToExisting, setApplyToExisting] = useState(false);
   const rows = chats.data ?? [];
   const roots = rows.filter(
@@ -366,6 +390,24 @@ export function ChannelChats({
         backLabel={translateUi("Back to Channels")}
         onBack={() => setOpen(false)}
       >
+        <GroupedList footer={translateUi("Record messages without replying, downloading attachments or sending posts. Individual chat settings take priority.")}>
+          <GroupedRow title={translateUi("Listen only")} accessory={
+            <Switch
+              aria-label={translateUi("Listen only")}
+              checked={channel.listen_only ?? false}
+              disabled={readOnly || listening.isPending}
+              onCheckedChange={(enabled) => {
+                setError(undefined);
+                listening.mutate({ id: channel.id, enabled }, {
+                  onError: (cause) => setError(errorMessage(cause, translateUi("Could not change listening settings."))),
+                });
+              }}
+            />
+          } />
+        </GroupedList>
+        {open && !readOnly && ["lark", "feishu"].includes(channel.platform) ? (
+          <EventForwarding key={channel.channel_bot_id} channel={channel} />
+        ) : null}
         <GroupedList
           title={translateUi("Private chats")}
           data-drawer-search-target={searchId}
@@ -485,5 +527,40 @@ export function ChannelChats({
         ) : null}
       </GroupedDetail>
     </>
+  );
+}
+
+function EventForwarding({ channel }: { readonly channel: NyxAgentChannelAgent }) {
+  useUiTranslation();
+  const native = Boolean(channel.gateway_source);
+  const { current, save } = useChannelForwarding(channel.channel_bot_id, !native);
+  const form = useAppForm({ defaultValues: { url: "" } });
+  const pending = save.isPending || current.isPending;
+  const update = (clear: boolean) => save.mutate(
+    () => clear ? "" : form.getValues("url").trim(),
+    { onSuccess: () => form.reset() },
+  );
+  return (
+    <GroupedList
+      title={translateUi("Event forwarding")}
+      footer={<>
+        <p>{translateUi("Only relay bots can forward verified events. Native bots receive events at the gateway.")}</p>
+        {current.isError || save.isError ? <p role="alert">{translateUi("Could not access forwarding settings. Check the HTTPS address and try again.")}</p> : null}
+      </>}
+    >
+      {!native ? <>
+        {current.data ? <GroupedRow title={current.data} accessory={
+          <Button variant="ghost" disabled={pending} onClick={() => update(true)}>{translateUi("Stop forwarding")}</Button>
+        } /> : null}
+        <GroupedRow accessory={
+          <Button disabled={pending || !form.watch("url").trim()} onClick={() => update(false)}>
+            {translateUi("Save address")}
+          </Button>
+        }>
+          <Input type="password" autoComplete="off" aria-label={translateUi("Forward URL")}
+            placeholder="https://" disabled={pending} {...form.register("url")} />
+        </GroupedRow>
+      </> : null}
+    </GroupedList>
   );
 }

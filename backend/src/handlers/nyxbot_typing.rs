@@ -162,6 +162,12 @@ async fn live(
     event_id: &str,
     channel: &NyxbotChannel,
 ) -> AppResult<bool> {
+    if let Some(origin) = row.channel.as_ref().or(row.reply_channel.as_ref())
+        && crate::services::channel_listening::suppressed(&state.db, &channel.id, &origin.partition)
+            .await?
+    {
+        return Ok(false);
+    }
     let turn = row.active_turn.as_ref().expect("claimed turn");
     if engine::stop_requested(&state.db, &row.user_id, &row.id, &turn.turn_id).await? {
         return Ok(false);

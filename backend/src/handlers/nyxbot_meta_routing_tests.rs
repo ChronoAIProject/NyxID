@@ -570,6 +570,7 @@ async fn meta_org_preview_uses_the_same_live_callback_proof_for_both_lookup_mode
             agent_id: Some(second.id),
             private_chats: Some("everyone".into()),
             private_chat_posts: None,
+            listen_only: None,
             apply_to_existing: false,
         }),
     )
@@ -652,6 +653,7 @@ async fn meta_reused_connect_and_owner_link_refuse_callback_drift_before_committ
                             agent_id: Some(second.id.clone()),
                             private_chats: None,
                             private_chat_posts: None,
+                            listen_only: None,
                             apply_to_existing: false,
                         }),
                     )

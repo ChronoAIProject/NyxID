@@ -537,6 +537,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         agent_id: None,
         private_chats: None,
         private_chat_posts: None,
+        listen_only: None,
         delivery_status: None,
         delivery_error: None,
         delivery_failed_at: None,
@@ -924,6 +925,176 @@ async fn channel_service_selection_failure_returns_actionable_reply_without_mode
     assert!(body.contains("Reconnect it or restore access"), "{body}");
     assert!(body.contains("response.completed"), "{body}");
     assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn listen_only_private_relay_and_gateway_record_once_without_reply_or_post() {
+    let (state, calls, server) = setup("listen_only_private").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (gateway, key) = channel(&state, "gateway").await;
+    let (relay, _) = channel(&state, "direct").await;
+    for row in [&gateway, &relay] {
+        state
+            .db
+            .collection::<bson::Document>(CHANNELS)
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$set":{"listen_only":true,"private_chat_posts":true}},
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        put_binding(
+            State(state.clone()),
+            Path("listen-binding".into()),
+            bearer(&key),
+            Json(binding_body(&key, OWNER))
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_conversation(
+            State(state.clone()),
+            Path(("listen-binding".into(), PARTITION.into())),
+            bearer(&key)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    for _ in 0..2 {
+        let body = body_text(
+            respond(
+                &state,
+                &key,
+                &event("invoice 17", "42", "listen-id"),
+                "listen-id",
+            )
+            .await,
+        )
+        .await;
+        assert!(body.contains("response.completed"));
+        for forbidden in [
+            "response.output_item",
+            "answers only its owner",
+            "Working on",
+            "busy",
+            "queued for",
+            "card_code",
+        ] {
+            assert!(!body.contains(forbidden));
+        }
+    }
+    let message = Uuid::new_v4().to_string();
+    assert!(
+        direct_private(&state, &relay, &message, "ou_alice", "invoice 17")
+            .await
+            .is_success()
+    );
+    for row in [&relay, &gateway] {
+        let threads = state.db.collection::<NyxbotThread>(THREADS);
+        let (thread, lines) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(chat) = threads
+                    .find_one(doc! {"channel_id":&row.id,"kind":"private"})
+                    .await
+                    .unwrap()
+                {
+                    let lines =
+                        crate::services::channel_listening::recent(&state.db, &chat, None, None)
+                            .await
+                            .unwrap()
+                            .messages;
+                    if !lines.is_empty() {
+                        break (chat, lines);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let transcript = state
+            .db
+            .collection::<crate::models::assistant_conversation::AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":thread.conversation_id.as_deref().unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transcript.message_count, 1);
+        assert!(transcript.active_turn.is_none());
+        assert_eq!(transcript.channel.unwrap().nyxbot_channel_id, row.id);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["author"], "guest");
+        assert!(lines[0]["text"].as_str().unwrap().contains("invoice 17"));
+        assert!(thread.allow_posts);
+        assert!(
+            chats::validate_post(&state, OWNER, &thread.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .db
+                .collection::<bson::Document>(EVENTS)
+                .count_documents(doc! {"channel_id":&row.id,"turn_id":{"$type":"string"}})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn listen_only_requires_every_replica_for_writes_but_never_for_enforcement() {
+    use crate::services::{
+        channel_listening as listening, security_readiness_service as readiness,
+    };
+    let (state, _, server) = setup("listen_only_gate").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (mut row, _) = channel(&state, "direct").await;
+    readiness::ready_test_replica(&state.db).await;
+    let settings = crate::services::nyxbot_chat_settings_service::AccessSettings {
+        listen_only: Some(true),
+        ..Default::default()
+    };
+    chats::update_access(&state, OWNER, &row.id, &settings)
+        .await
+        .unwrap();
+    row.listen_only = Some(true);
+    let mut chat = thread_conversation(&state, &row, "listen-party")
+        .await
+        .unwrap()
+        .0;
+    let old = readiness::overlapping_test_replica(&state.db).await;
+    readiness::remove_test_replica_capability(&state.db, &old, listening::READINESS).await;
+    assert!(
+        chats::update_access(&state, OWNER, &row.id, &settings)
+            .await
+            .is_err()
+    );
+    assert!(
+        chats::update_chat(
+            &state,
+            OWNER,
+            &chat.id,
+            &chats::ChatSettings {
+                listen_only: Some(Some(false)),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(listening::enabled(&row, &chat));
+    chat.listen_only = Some(false);
+    assert!(!listening::enabled(&row, &chat));
 }
 
 #[tokio::test]
@@ -3748,6 +3919,7 @@ fn telegram_mentions_and_replies_to_the_bot_are_recognised() {
             agent_id: None,
             private_chats: None,
             private_chat_posts: None,
+            listen_only: None,
             delivery_status: None,
             delivery_error: None,
             delivery_failed_at: None,
@@ -8014,6 +8186,7 @@ async fn onboarding_2318_human_patch_reports_the_final_linked_agent() {
             agent_id: Some(specialist.id.clone()),
             private_chats: Some("everyone".into()),
             private_chat_posts: None,
+            listen_only: None,
             apply_to_existing: false,
         }),
     )

@@ -14,6 +14,7 @@ fn admission_key(message: &ChannelMessage) -> AppResult<(&'static str, String, &
         "messenger" | "instagram" if super::channel_delivery_service::valid_message_id(event) => {
             "meta-inbox-inbound"
         }
+        "lark" | "feishu" if !event.is_empty() && event.len() <= 512 => "lark-inbound",
         "discord" if super::discord_gateway::valid_message_id(event) => "discord-inbound",
         "whatsapp" if super::channel_delivery_service::valid_message_id(event) => {
             "whatsapp-inbound"

@@ -140,6 +140,7 @@ pub struct MissingGatewayEvent {
 /// Facts the recommendation depends on. Build with [`HealthFacts::for_bot`].
 #[derive(Clone, Debug)]
 pub struct HealthFacts<'a> {
+    pub forward_failing: bool,
     pub answer_delivery: Option<answer::Delivery>,
     pub org_guest_billing: Option<&'a str>,
     pub platform: &'a str,
@@ -160,6 +161,7 @@ pub struct HealthFacts<'a> {
 impl<'a> HealthFacts<'a> {
     pub fn for_bot(bot: &'a ChannelBot, now: DateTime<Utc>, gateway: bool) -> Self {
         Self {
+            forward_failing: bot.diagnostics.forward_consecutive_failures > 0,
             answer_delivery: None,
             org_guest_billing: None,
             platform: &bot.platform,
@@ -475,6 +477,9 @@ pub(crate) fn recommend_with_gateway_failure(
     facts: &HealthFacts<'_>,
     failure: Option<&str>,
 ) -> Recommendation {
+    if facts.forward_failing {
+        return advice("check_forward_url","Check the forwarding address and receiver. It must accept verified events within 2.5 seconds.".into());
+    }
     let failure_reason = effective_failure_reason(facts);
     // A current failed setup prevents every new message. Old delivery errors
     // cannot explain that failure. Retain genuine bot credential faults first.

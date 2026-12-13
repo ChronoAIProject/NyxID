@@ -579,6 +579,8 @@ pub(crate) async fn persist_verified_bot(
         app_secret_encrypted: None,
         lark_verification_token_encrypted: None,
         lark_encrypt_key_encrypted: None,
+        forward_url_encrypted: None,
+        forward_origin: None,
         public_key: None,
         status: if !descriptor.webhook_ingestion || connection.is_some() {
             "active"
@@ -3635,6 +3637,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "pending_webhook".to_string(),
             is_active: true,

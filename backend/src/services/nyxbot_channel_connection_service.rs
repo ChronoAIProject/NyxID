@@ -642,6 +642,7 @@ pub(crate) async fn connect(
             .to_owned()
         }),
         private_chat_posts: None,
+        listen_only: None,
         delivery_status: None,
         delivery_error: None,
         delivery_failed_at: None,

@@ -986,6 +986,10 @@ impl PlatformAdapter for LarkFamilyAdapter {
         }
     }
 
+    fn supports_verified_forwarding(&self) -> bool {
+        true
+    }
+
     fn platform_id(&self) -> &str {
         &self.platform
     }
@@ -1661,6 +1665,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "active".to_string(),
             is_active: true,

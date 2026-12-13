@@ -1026,6 +1026,10 @@ pub trait PlatformAdapter: Send + Sync {
     }
 
     /// Opt in only when repeated message IDs identify retries, not edits.
+    fn supports_verified_forwarding(&self) -> bool {
+        false
+    }
+
     fn dedup_inbound_by_platform_message_id(&self) -> bool {
         false
     }

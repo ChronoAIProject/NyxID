@@ -3242,7 +3242,17 @@ async fn channel_transfer_rebinds_all_fields_and_aborts_route_retirement_on_a_da
                 .await
                 .is_err()
             );
-            if let Some(previous) = &source.credential_continuity {
+            if field == "forward_url_encrypted" {
+                // A destination is re-encrypted on transfer but never authenticates the bot.
+                assert!(
+                    !restored
+                        .credential_continuity
+                        .as_ref()
+                        .unwrap()
+                        .generations
+                        .contains_key(field)
+                );
+            } else if let Some(previous) = &source.credential_continuity {
                 assert_ne!(
                     restored.credential_continuity.as_ref().unwrap().generations[field],
                     previous.generations[field]

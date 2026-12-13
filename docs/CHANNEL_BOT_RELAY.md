@@ -1103,6 +1103,29 @@ Webhook URLs are untrusted input even after parsing. Adapter allowlists, HTTPS/4
 
 ### Lark/Feishu posts and NyxBot ingestion
 
+The owner or a current organization admin can use a first-party human session
+to PATCH `/channel-bots/{id}` with one `forward_url` (default off, empty
+string clears it). Only relay sources accept forwarding. Native gateway
+sources receive events at the gateway. The URL requires public HTTPS, checked
+DNS at connection time and no redirects. The bot stores it encrypted and
+shows only its origin plus `/…`. The audit records actor, bot and host.
+Writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
+Pulling `GET /open-apis/im/v1/messages` cannot enumerate private bot chats
+and would double API usage.
+
+After token and configured signature and encryption checks, NyxID answers
+`url_verification` locally. All other verified callbacks on this same route,
+including card actions if configured there, pass through unchanged. Separate
+callback routes are outside this contract. The POST copies the original
+bounded bytes (including encryption), content type and the three Lark
+timestamp, nonce and signature headers. No NyxID credentials are included.
+Within Lark's three-second response window the forward has a 2.5-second
+deadline. Only a 2xx acknowledges it. Lark retries failures and timeouts,
+so receivers deduplicate each event. Relay admission independently deduplicates
+the platform message and continues on forward failure. There is no forwarding
+queue or stored copy. [Listen-only](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
+is independent of forwarding.
+
 The adapter parses rich `post` title and content in document order: text, links,
 mentions, emotion, code and horizontal rules become bounded text; image and
 media elements become image/file selectors. Pinned own-bot mentions are removed.
@@ -2662,7 +2685,13 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 - X rate limits are honoured: a poll backs off until the reset; a refused reply is not retried.
 - `402` means the shared X app has run out of its own X API credits. Only an administrator can restore them. This is separate from NyxID credits; NyxID billing suspension is `billing_suspended`.
 
-**Health endpoints.** All reads are metadata only:
+**Health endpoints.** All reads are metadata only.
+
+Management diagnostics include `forward_last_success_at`,
+`forward_last_failure` (a fixed failure code) and
+`forward_consecutive_failures`. A successful forward resets the count.
+While the count is positive Health recommends `check_forward_url`.
+Replacing or clearing the address resets these diagnostics.
 
 | Method | Route | Access |
 | --- | --- | --- |

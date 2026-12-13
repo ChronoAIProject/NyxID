@@ -458,6 +458,14 @@ text tariffs do not acquire an image dependency. The assistant guard remains;
 this capability does not advertise `assistant:platform-models-v1`. No new
 environment setting or automatic model/rate activation is introduced.
 
+### Channel listening and forwarding
+
+`channel:listen-forward-v1` requires observed support on every live executor
+and durable activation for writes to channel or chat `listen_only` and bot
+`forward_url`, including resets. Saved settings apply independently of
+readiness. Older readers ignore the optional fields and retain their existing
+reply modes. Keep supported executors in service while any settings are saved.
+
 ### Channel guest media
 
 `assistant:channel-guest-media` is a separate default-off flag and replica

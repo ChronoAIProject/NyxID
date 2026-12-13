@@ -613,6 +613,9 @@ async fn process_inner(state: &AppState, event_id: &str, gateway_only: bool) -> 
     let Some(mut d) = event.delivery.clone() else {
         return Ok(());
     };
+    if crate::services::channel_listening::suppressed(&state.db,&event.channel_id,&d.origin.partition).await? {
+        return refuse(state,event_id).await;
+    }
     if d.state == "sending" {
         if d.transport == "gateway"
             && let Some(recovered) = preparation::gateway::recover(&state.db,event_id).await?
@@ -880,6 +883,15 @@ pub(super) async fn eligible_with(
     conversation: &AssistantConversation,
     checked: Option<&crate::services::platform_bot_authority::PersonalRouteCheck>,
 ) -> AppResult<Option<(NyxbotChannel, NyxbotThread)>> {
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &event.channel_id,
+        &d.origin.partition,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     let (channel, thread) = if d.origin.thread.is_some() {
         // Each admitted native-thread turn has its own source binding. A newer
         // turn can update conversation.channel; never compare that full binding

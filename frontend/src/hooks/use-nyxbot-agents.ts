@@ -347,6 +347,32 @@ export function useSetNyxBotPrivateChats() {
   );
 }
 
+export function useSetChannelListening() {
+  return useAgentsMutation(
+    ({ id, enabled }: { id: string; enabled: boolean }) => nyxBotApi.setListenOnly(id, enabled),
+    true,
+  );
+}
+
+export function useChannelForwarding(id: string, enabled: boolean) {
+  const userId = useAuthStore((state) => state.user?.id);
+  const client = useQueryClient();
+  const queryKey = ["channel-forwarding", userId, id];
+  const current = useQuery({
+    queryKey,
+    enabled: enabled && Boolean(userId),
+    queryFn: () => nyxBotApi.channelForwarding(id),
+    retry: false,
+  });
+  const save = useMutation({
+    mutationFn: (read: () => string) => nyxBotApi.channelForwarding(id, read()),
+    onSuccess: (origin) => client.setQueryData(queryKey, origin),
+    gcTime: 0,
+    retry: false,
+  });
+  return { current, save };
+}
+
 export function useSetNyxBotPrivateChatPosts() {
   return useAgentsMutation(
     ({ channelAgentId, enabled, applyToExisting }: {

@@ -99,7 +99,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "804fae8a9107b7d2eaf7b37cbe34768ad53775c2cfba23874cfee39aff817fcb"
+        "3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.

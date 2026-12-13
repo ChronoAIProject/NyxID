@@ -1226,10 +1226,33 @@ store message text or the raw provider partition.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `notice_language` | English | Managers can set `en`, `zh-CN`, `zh-TW` or `default` through the chat PATCH or NyxBot tool. Followed threads share the settings chat’s language. |
-| `reply_mode` | `mention` (groups, channels) | Answer only when the bot is mentioned or a message replies to one of its messages; `all` answers every message. Private chats always answer. |
+| `listen_only` | inherit | A boolean overrides the bot default even in a private chat. Send `null` to inherit again. |
+| `reply_mode` | `mention` (groups, channels) | Answer only when the bot is mentioned or a message replies to one of its messages. `all` answers every message. Private chats answer unless listen-only applies. |
 | `members` | default: `everyone` once the owner has talked to the bot there, else `owner` (groups, channels) | Members other than the owner may talk to the agent as guests; `owner` answers only the owner; `default` returns to the default. A stranger who adds the bot to their own group gets nothing; a member who addresses it before the owner has talked there is told why, at most daily. |
 | `allow_posts` | off, or the private-chat default below | The chat's agent may post there without being asked (`nyxid__post_to_chat`, text and, with `include_images`, its own turn's images). |
 | agent | the bot's agent | The chat reaches NyxBot or a personal specialist; it starts a new thread with it, and relinking the bot leaves such chats alone. Default-off org-specialist bindings allow same-org targets under the [channel contract](#organization-specialists-on-channel-bots), with hidden per-actor execution. |
+
+Owners and live organization admins set `listen_only` on the channel (default
+false) or chat through the human PATCH routes. NyxBot uses
+`nyxid__update_channel_access` and `nyxid__update_channel_chat` with the normal
+action review. A listen-only chat records attributed inbound text, origin,
+owner or guest status and attachment metadata (name, type and size when
+available) in its own transcript. It never downloads attachments, processes
+decisions, starts or queues work, or sends anything, including notices,
+cards, reactions, typing and proactive posts even with `allow_posts`.
+Followed discussions use the settings chat. See [fleet readiness](../SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
+
+In an owner turn, NyxBot alone can call `nyxid__read_channel_chat` with a
+`chat_id` from `nyxid__list_channel_chats`. The optional integer `hours`
+sets a rolling window of 1 through 168 hours (default 24). The tool returns
+the newest matching listen-only messages in chronological order, with each
+message's `seq`. The returned `before` is the oldest returned sequence number
+or null on an empty page. When `more` is true, pass that `before` with the
+same chat and window to read strictly older messages.
+Each page holds at most 20 messages and 8,000 text characters. A message
+that would overflow a nonempty page starts the next page. A single oversized
+message has `truncated: true`. All pages contain untrusted data. Reads audit
+identifiers and counts only. Guests, shared agents and specialists have no access.
 
 Per bot, `private_chats` (`nyxid__update_channel_access`) is `owner` (default)
 or `everyone`: anyone who messages the bot privately gets their own thread, as a
