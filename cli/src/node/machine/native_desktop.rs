@@ -230,6 +230,7 @@ pub(super) mod input {
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod clipboard {
     use super::super::desktop::{DesktopInputFailure, OWNER_TYPE_TEXT_CHUNK_MAX_BYTES};
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     /// Maximum single-chunk payload accepted for X11 CLIPBOARD selection insertion.
@@ -241,6 +242,8 @@ pub(super) mod clipboard {
     const CLIPBOARD_POST_DELIVERY_MIN: Duration = Duration::from_secs(1);
     pub const CLIPBOARD_POST_DELIVERY_QUIET: Duration = Duration::from_millis(500);
     pub const CLIPBOARD_POST_DELIVERY_MAX: Duration = Duration::from_secs(2);
+    const FOLLOWUP_MAX: Duration = Duration::from_secs(5);
+    const CHROMIUM_FLOOR: u32 = 4;
     #[cfg(target_os = "linux")]
     pub const CLIPBOARD_POLL_SLICE: Duration = Duration::from_millis(5);
 
@@ -416,11 +419,15 @@ pub(super) mod clipboard {
 
     /// X11 acknowledges individual conversions. Chromium can request the same
     /// selection again before committing the paste, including after a text reply.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug)]
     pub struct ClipboardWaitState {
         deadline: Instant,
         first_text_at: Option<Instant>,
         last_request_at: Instant,
+        probes: HashMap<u32, u32>,
+        text_requestor: Option<u32>,
+        pub floor: u32,
+        pub followups: u32,
     }
 
     impl ClipboardWaitState {
@@ -429,6 +436,10 @@ pub(super) mod clipboard {
                 deadline: started_at + CLIPBOARD_DELIVERY_TIMEOUT,
                 first_text_at: None,
                 last_request_at: started_at,
+                probes: HashMap::new(),
+                text_requestor: None,
+                floor: 0,
+                followups: 0,
             }
         }
 
@@ -440,19 +451,66 @@ pub(super) mod clipboard {
             self.last_request_at = at;
         }
 
-        pub fn note_text_delivered(&mut self, at: Instant) {
-            if self.first_text_at.is_none() {
-                self.first_text_at = Some(at);
-                self.deadline = at + CLIPBOARD_POST_DELIVERY_MAX;
+        pub fn note_targets(&mut self, at: Instant, requestor: u32) {
+            match self.text_requestor {
+                None => *self.probes.entry(requestor).or_default() += 1,
+                Some(id) if id == requestor => self.followups += 1,
+                Some(_) => {}
             }
             self.note_request(at);
+        }
+
+        pub fn note_text_delivered(
+            &mut self,
+            at: Instant,
+            requestor: u32,
+            floors: &HashMap<u32, u32>,
+        ) {
+            if self.first_text_at.is_none() {
+                self.first_text_at = Some(at);
+                self.text_requestor = Some(requestor);
+                // Plain fields make four checks. Rich editors can read text
+                // again and make more checks through the same window.
+                if self.probes.get(&requestor).copied().unwrap_or(0) >= 2 {
+                    self.floor = floors.get(&requestor).copied().unwrap_or(CHROMIUM_FLOOR);
+                }
+                self.deadline = at
+                    + if self.floor > 0 {
+                        FOLLOWUP_MAX
+                    } else {
+                        CLIPBOARD_POST_DELIVERY_MAX
+                    };
+            }
+            self.note_request(at);
+        }
+
+        pub fn learn_at_cap(&self, now: Instant, floors: &mut HashMap<u32, u32>) {
+            if now >= self.deadline
+                && self.followups < self.floor
+                && let Some(requestor) = self.text_requestor
+            {
+                floors.insert(requestor, self.followups);
+            }
+        }
+
+        pub fn poll_authorized(
+            &self,
+            now: Instant,
+            queue_empty: bool,
+            check_authority: impl FnOnce() -> anyhow::Result<()>,
+        ) -> anyhow::Result<WaitDecision> {
+            check_authority()?;
+            Ok(self.poll(now, queue_empty))
         }
 
         pub fn poll(&self, now: Instant, queue_empty: bool) -> WaitDecision {
             if let Some(first_text_at) = self.first_text_at {
                 let release_at = (first_text_at + CLIPBOARD_POST_DELIVERY_MIN)
                     .max(self.last_request_at + CLIPBOARD_POST_DELIVERY_QUIET);
-                if queue_empty && release_at <= now.min(self.deadline) {
+                if queue_empty
+                    && release_at <= now.min(self.deadline)
+                    && (self.followups >= self.floor || now >= self.deadline)
+                {
                     return WaitDecision::Delivered;
                 }
             }
@@ -1454,7 +1512,7 @@ mod tests {
             WaitDecision::TimedOut
         );
 
-        wait.note_text_delivered(last_chance);
+        wait.note_text_delivered(last_chance, 1, &Default::default());
         assert_eq!(
             wait.poll(last_chance + Duration::from_millis(999), true),
             WaitDecision::Continue
@@ -1492,13 +1550,110 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_floor_is_scoped_to_first_text_requestor() {
+        use super::clipboard::{ClipboardWaitState, WaitDecision};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for probes in 0..=2 {
+            let mut wait = ClipboardWaitState::new(start);
+            wait.note_targets(start, 9);
+            wait.note_targets(start, 9);
+            for _ in 0..probes {
+                wait.note_targets(start, 7);
+            }
+            wait.note_text_delivered(start, 7, &Default::default());
+            wait.note_targets(at(10), 9);
+            wait.note_text_delivered(at(20), 9, &Default::default());
+            wait.note_targets(at(30), 9);
+            assert_eq!(wait.followups, 0);
+            if probes < 2 {
+                assert_eq!(wait.floor, 0);
+                assert_eq!(wait.poll(at(1000), true), WaitDecision::Delivered);
+                continue;
+            }
+            assert_eq!(wait.floor, 4);
+            for n in 0..4 {
+                assert_eq!(wait.poll(at(1000 + n * 500), true), WaitDecision::Continue);
+                wait.note_targets(at(1000 + n * 500), 7);
+            }
+            assert_eq!(wait.poll(at(2999), true), WaitDecision::Continue);
+            assert_eq!(wait.poll(at(3000), false), WaitDecision::Continue);
+            assert_eq!(wait.poll(at(3000), true), WaitDecision::Delivered);
+        }
+    }
+
+    #[test]
+    fn clipboard_cap_only_lowers_the_matching_windows_floor() {
+        use super::clipboard::{ClipboardWaitState, WaitDecision};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut floors = std::collections::HashMap::new();
+        for (window, expected, replies) in [
+            (7, 4, 3),
+            (7, 3, 10),
+            (7, 3, 0),
+            (7, 0, 4),
+            (7, 0, 0),
+            (9, 4, 4),
+        ] {
+            let mut wait = ClipboardWaitState::new(start);
+            wait.note_targets(start, window);
+            wait.note_targets(start, window);
+            wait.note_text_delivered(start, window, &floors);
+            assert_eq!(wait.floor, expected);
+            for _ in 0..replies {
+                wait.note_targets(at(50), window);
+            }
+            if replies < expected {
+                assert_eq!(wait.poll(at(4999), true), WaitDecision::Continue);
+                wait.learn_at_cap(at(4999), &mut floors);
+                assert_eq!(floors.get(&window).copied().unwrap_or(4), expected);
+                assert_eq!(wait.poll(at(5000), true), WaitDecision::Delivered);
+                wait.learn_at_cap(at(5000), &mut floors);
+                assert_eq!(floors[&window], replies);
+            } else {
+                assert_eq!(wait.poll(at(999), true), WaitDecision::Continue);
+                assert_eq!(wait.poll(at(1000), true), WaitDecision::Delivered);
+                wait.learn_at_cap(at(5000), &mut floors);
+                if expected == 0 {
+                    wait.note_request(at(1900));
+                    assert_eq!(wait.poll(at(2000), true), WaitDecision::TimedOut);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_control_change_interrupts_missing_followups() {
+        use super::clipboard::{ClipboardWaitState, WaitDecision};
+        let start = Instant::now();
+        let mut wait = ClipboardWaitState::new(start);
+        wait.note_targets(start, 7);
+        wait.note_targets(start, 7);
+        wait.note_text_delivered(start, 7, &Default::default());
+        let (tx, rx) = tokio::sync::watch::channel(1u64);
+        let check = || {
+            anyhow::ensure!(*rx.borrow() == 1, "desktop controller changed");
+            Ok(())
+        };
+        let now = start + Duration::from_secs(2);
+        assert_eq!(
+            wait.poll_authorized(now, true, check).unwrap(),
+            WaitDecision::Continue
+        );
+        tx.send_replace(2);
+        assert!(wait.poll_authorized(now, true, check).is_err());
+        assert!(wait.poll_authorized(now, false, check).is_err());
+    }
+
+    #[test]
     fn clipboard_stays_owned_while_chromium_inserts_after_a_single_text_read() {
         use super::clipboard::{ClipboardWaitState, WaitDecision};
 
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut wait = ClipboardWaitState::new(start);
-        wait.note_text_delivered(at(208));
+        wait.note_text_delivered(at(208), 1, &Default::default());
         for ms in [213, 218, 223] {
             wait.note_request(at(ms));
         }
@@ -1514,8 +1669,8 @@ mod tests {
 
         let start = Instant::now();
         let mut wait = ClipboardWaitState::new(start);
-        wait.note_text_delivered(start);
-        wait.note_text_delivered(start + Duration::from_millis(800));
+        wait.note_text_delivered(start, 1, &Default::default());
+        wait.note_text_delivered(start + Duration::from_millis(800), 1, &Default::default());
         assert_eq!(
             wait.poll(start + Duration::from_millis(1299), true),
             WaitDecision::Continue
@@ -1557,7 +1712,7 @@ mod tests {
         // complete once CLIPBOARD_POST_DELIVERY_QUIET elapses with no new request.
         let mut delivered = ClipboardWaitState::new(t0);
         let t_text = t0 + Duration::from_millis(1_800);
-        delivered.note_text_delivered(t_text);
+        delivered.note_text_delivered(t_text, 1, &Default::default());
         assert!(delivered.has_delivered());
         assert_eq!(delivered.poll(t_text, true), WaitDecision::Continue);
         let t_trailing = t_text + Duration::from_millis(885);
@@ -1581,9 +1736,9 @@ mod tests {
 
         // Continuous trailing requests cannot extend post-delivery settle past the cap.
         let mut capped = ClipboardWaitState::new(t0);
-        capped.note_text_delivered(t_text);
+        capped.note_text_delivered(t_text, 1, &Default::default());
         let t_near_cap = t_text + CLIPBOARD_POST_DELIVERY_MAX - Duration::from_millis(10);
-        capped.note_text_delivered(t_near_cap);
+        capped.note_text_delivered(t_near_cap, 1, &Default::default());
         assert_eq!(capped.poll(t_near_cap, false), WaitDecision::Continue);
         assert_eq!(
             capped.poll(t_text + CLIPBOARD_POST_DELIVERY_MAX, true),
