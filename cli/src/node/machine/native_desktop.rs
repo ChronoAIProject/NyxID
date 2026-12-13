@@ -236,6 +236,9 @@ pub(super) mod clipboard {
     /// Matches `OWNER_TYPE_TEXT_CHUNK_MAX_BYTES` so no INCR transfer is needed.
     pub const MAX_CLIPBOARD_BYTES: usize = OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
     pub const CLIPBOARD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
+    // Chromium can read text once and still need the selection after a slow
+    // paste or beforeinput handler. No X11 request signals insertion.
+    const CLIPBOARD_POST_DELIVERY_MIN: Duration = Duration::from_secs(1);
     pub const CLIPBOARD_POST_DELIVERY_QUIET: Duration = Duration::from_millis(500);
     pub const CLIPBOARD_POST_DELIVERY_MAX: Duration = Duration::from_secs(2);
     #[cfg(target_os = "linux")]
@@ -416,7 +419,7 @@ pub(super) mod clipboard {
     #[derive(Debug, Clone, Copy)]
     pub struct ClipboardWaitState {
         deadline: Instant,
-        delivered: bool,
+        first_text_at: Option<Instant>,
         last_request_at: Instant,
     }
 
@@ -424,13 +427,13 @@ pub(super) mod clipboard {
         pub fn new(started_at: Instant) -> Self {
             Self {
                 deadline: started_at + CLIPBOARD_DELIVERY_TIMEOUT,
-                delivered: false,
+                first_text_at: None,
                 last_request_at: started_at,
             }
         }
 
         pub fn has_delivered(&self) -> bool {
-            self.delivered
+            self.first_text_at.is_some()
         }
 
         pub fn note_request(&mut self, at: Instant) {
@@ -438,17 +441,20 @@ pub(super) mod clipboard {
         }
 
         pub fn note_text_delivered(&mut self, at: Instant) {
-            if !self.delivered {
+            if self.first_text_at.is_none() {
+                self.first_text_at = Some(at);
                 self.deadline = at + CLIPBOARD_POST_DELIVERY_MAX;
-                self.delivered = true;
             }
             self.note_request(at);
         }
 
         pub fn poll(&self, now: Instant, queue_empty: bool) -> WaitDecision {
-            let quiet_at = self.last_request_at + CLIPBOARD_POST_DELIVERY_QUIET;
-            if self.delivered && queue_empty && quiet_at <= now.min(self.deadline) {
-                return WaitDecision::Delivered;
+            if let Some(first_text_at) = self.first_text_at {
+                let release_at = (first_text_at + CLIPBOARD_POST_DELIVERY_MIN)
+                    .max(self.last_request_at + CLIPBOARD_POST_DELIVERY_QUIET);
+                if queue_empty && release_at <= now.min(self.deadline) {
+                    return WaitDecision::Delivered;
+                }
             }
             if now >= self.deadline {
                 WaitDecision::TimedOut
@@ -1450,11 +1456,11 @@ mod tests {
 
         wait.note_text_delivered(last_chance);
         assert_eq!(
-            wait.poll(last_chance + Duration::from_millis(499), true),
+            wait.poll(last_chance + Duration::from_millis(999), true),
             WaitDecision::Continue
         );
         assert_eq!(
-            wait.poll(last_chance + Duration::from_millis(500), true),
+            wait.poll(last_chance + Duration::from_secs(1), true),
             WaitDecision::Delivered
         );
     }
@@ -1482,6 +1488,41 @@ mod tests {
             later + Duration::from_millis(600),
             &typing,
             Duration::from_secs(10),
+        );
+    }
+
+    #[test]
+    fn clipboard_stays_owned_while_chromium_inserts_after_a_single_text_read() {
+        use super::clipboard::{ClipboardWaitState, WaitDecision};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut wait = ClipboardWaitState::new(start);
+        wait.note_text_delivered(at(208));
+        for ms in [213, 218, 223] {
+            wait.note_request(at(ms));
+        }
+        // The renderer can still be inside the paste handler after 500 ms of silence.
+        assert_eq!(wait.poll(at(725), true), WaitDecision::Continue);
+        assert_eq!(wait.poll(at(1207), true), WaitDecision::Continue);
+        assert_eq!(wait.poll(at(1208), true), WaitDecision::Delivered);
+    }
+
+    #[test]
+    fn clipboard_follow_up_text_restarts_only_the_quiet_period() {
+        use super::clipboard::{ClipboardWaitState, WaitDecision};
+
+        let start = Instant::now();
+        let mut wait = ClipboardWaitState::new(start);
+        wait.note_text_delivered(start);
+        wait.note_text_delivered(start + Duration::from_millis(800));
+        assert_eq!(
+            wait.poll(start + Duration::from_millis(1299), true),
+            WaitDecision::Continue
+        );
+        assert_eq!(
+            wait.poll(start + Duration::from_millis(1300), true),
+            WaitDecision::Delivered
         );
     }
 
@@ -1519,7 +1560,7 @@ mod tests {
         delivered.note_text_delivered(t_text);
         assert!(delivered.has_delivered());
         assert_eq!(delivered.poll(t_text, true), WaitDecision::Continue);
-        let t_trailing = t_text + Duration::from_millis(300);
+        let t_trailing = t_text + Duration::from_millis(885);
         assert_eq!(delivered.poll(t_trailing, true), WaitDecision::Continue);
         delivered.note_request(t_trailing);
         assert_eq!(
