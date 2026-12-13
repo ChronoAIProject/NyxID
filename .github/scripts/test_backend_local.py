@@ -108,8 +108,21 @@ class BackendLocalEvidenceTests(unittest.TestCase):
         output = ('ordinary log\nNYXID_FIXTURE_METRIC {"schema_ms":2}\n'
                   'prefix NYXID_FIXTURE_METRIC {"schema_ms":3}\n')
         self.assertEqual(local.fixture_records(output), [{"schema_ms": 2}, {"schema_ms": 3}])
-        with self.assertRaises(ValueError):
-            local.fixture_records("NYXID_FIXTURE_METRIC broken")
+        for payload in ("broken", '{"schema_ms":2} trailing',
+                        '{"schema_ms":2} {"schema_ms":3}',
+                        '\x1b[33m{"schema_ms":2}\x1b[0m trailing',
+                        '\x1b[33m{"schema_ms":\x1b[0m'):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                local.fixture_records("NYXID_FIXTURE_METRIC " + payload)
+
+    def test_fixture_records_accept_nextest_color_resets_without_losing_measurements(self):
+        output = ('ordinary log\n'
+                  'NYXID_FIXTURE_METRIC {"mode":"full","schema_ms":2}\x1b[0m\n'
+                  '\x1b[1;32mprefix NYXID_FIXTURE_METRIC '
+                  '{"mode":"full","schema_ms":3}\x1b[0m\n')
+        self.assertEqual(local.fixture_records(output), [
+            {"mode": "full", "schema_ms": 2}, {"mode": "full", "schema_ms": 3},
+        ])
 
     def test_database_events_count_only_matching_test_namespace_and_messages(self):
         def event(message, namespace):

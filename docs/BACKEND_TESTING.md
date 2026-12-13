@@ -94,6 +94,8 @@ Evidence includes:
   duplicate, skipped or failing result. Existing default-ignored tests remain
   visible in the raw inventory. Every retry is counted, including flaky errors.
 - `full.xml` / `scoped.xml`, untruncated nextest logs and `results.json`. Fixture
+  records are parsed after removing ANSI color codes from nextest output;
+  malformed JSON and non-color trailing data still fail the measurement. These
   records separate connection, schema initialization, combined database setup and diagnostic
   inventory time; diagnostic listIndexes calls are outside measured setup.
   The residual test time includes the rest of fixture seeding/application-state
