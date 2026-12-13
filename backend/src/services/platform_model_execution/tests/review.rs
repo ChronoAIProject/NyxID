@@ -206,7 +206,11 @@ async fn review_details_count_all_reasons_and_bound_the_oldest_sample() {
         assert!(line.contains(id) && line.contains("age_seconds="));
     }
     assert!(sample[0].contains("public_model=unknown provider_status=unknown"));
-    assert!(sample[0].contains("held_credits=2.000000000002 held_tokens=6"));
+    assert!(
+        sample[0].contains("held_credits=2.000000000002 held_tokens=6"),
+        "unexpected holds in first sample line: {}\nfull technical details:\n{details}",
+        sample[0]
+    );
     assert!(sample[1].contains("public_model=nyxid/gpt-5 provider_status=200"));
     assert!(!details.contains("private-"));
     db.drop().await.unwrap();

@@ -6,6 +6,7 @@ use mongodb::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
+use std::time::Duration;
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 pub(crate) const INDEX: &str = "usage_meter_forwarded_unreleased";
 
@@ -82,19 +83,46 @@ fn hold_pipeline(filter: Document, limit: usize) -> Vec<Document> {
     stages
 }
 
-/// Read the sampled requests together, applying the same receipts and locks
-/// as the forwarded inventory. Never report a partial sum as a full amount.
-pub(crate) async fn sample_holds(
+type SampleHolds = BTreeMap<String, BTreeMap<String, Credits>>;
+
+/// Retry the entire cursor so a failed snapshot never contributes partial totals.
+pub(crate) async fn sample_holds(db: &mongodb::Database, ids: &[&str]) -> SampleHolds {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let read = super::super::hold_conservation::backlog::retry_snapshot_read(|| {
+        // MongoDB treats maxTimeMS of zero as unlimited.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        sample_holds_once(db, ids, remaining.max(Duration::from_millis(1)))
+    });
+    let failure = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(holds)) => return holds,
+        Ok(Err(error)) => ReadFailure::from_error(&error, "sample_holds"),
+        Err(_) => ReadFailure {
+            reason: "deadline_exceeded",
+            stage: "sample_holds",
+            database_code: None,
+        },
+    };
+    tracing::warn!(
+        reason = failure.reason,
+        database_code = failure.database_code,
+        "platform_model_review_sample_holds_failed"
+    );
+    BTreeMap::new()
+}
+
+/// Apply the same receipts and locks as the forwarded inventory.
+async fn sample_holds_once(
     db: &mongodb::Database,
     ids: &[&str],
-) -> AppResult<BTreeMap<String, BTreeMap<String, Credits>>> {
+    max_time: Duration,
+) -> AppResult<SampleHolds> {
     let limit = ids.len() * 128;
     let filter = doc! {"billing_request_id":{"$in":ids.to_vec()},"forwarded":true,"released":false};
     let mut rows = db
         .collection::<Document>(METERS)
         .aggregate(hold_pipeline(filter, limit + 1))
         .read_concern(ReadConcern::snapshot())
-        .max_time(std::time::Duration::from_secs(2))
+        .max_time(max_time)
         .await?;
     let mut result = BTreeMap::new();
     let mut remaining = limit;

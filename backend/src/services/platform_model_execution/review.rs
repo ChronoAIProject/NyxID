@@ -202,9 +202,7 @@ pub(crate) async fn diagnostics(
     let holds = if ids.is_empty() {
         BTreeMap::new()
     } else {
-        billing::stuck_requests::sample_holds(db, &ids)
-            .await
-            .unwrap_or_default()
+        billing::stuck_requests::sample_holds(db, &ids).await
     };
     let now = Utc::now();
     let timestamp = |at: Option<bson::DateTime>| {
