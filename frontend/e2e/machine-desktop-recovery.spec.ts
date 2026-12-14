@@ -156,3 +156,189 @@ for (const recovery of ["retry note", "take over returning"] as const) {
     await expect(page.getByRole("button", { name: "Reconnect" })).toBeVisible();
   });
 }
+
+const desktopPage = "/assistant/machines/node/desktop?context_id=context";
+const ownerState = { type: "state", controller: "owner", controls: true };
+const restartCopy = /Text may already have arrived/;
+
+async function recoveryViewer(page: Page, readState: () => Record<string, unknown>) {
+  await mockDashboard(page);
+  await page.route("**/api/v1/assistant/nyxagent/machines/*/contexts", (route) =>
+    route.fulfill({ json: [] }));
+  const sockets: WebSocketRoute[] = [];
+  const commands: string[] = [];
+  let inputCount = 0;
+  await page.routeWebSocket("**/api/v1/assistant/nyxagent/machines/*/desktop**", (socket) => {
+    sockets.push(socket);
+    socket.onMessage((data) => {
+      if (typeof data === "string") commands.push(JSON.parse(data).type);
+      else inputCount++;
+    });
+    socket.send(JSON.stringify({
+      type: "connected",
+      session_id: desktopSession,
+      owner_paste_chunks: true,
+      ...readState(),
+    }));
+  });
+  await page.goto(desktopPage);
+  const canvas = page.getByLabel(/Machine screen/);
+  const take = page.getByRole("button", { name: "Take control", exact: true });
+  const handBack = page.getByRole("button", { name: "Hand back", exact: true });
+  const currentSocket = () => sockets.at(-1)!;
+  const send = (message: Record<string, unknown>) => currentSocket().send(JSON.stringify(message));
+  const frame = await fullFrame(page, "white");
+  async function draw() {
+    await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeEnabled();
+    currentSocket().send(frame);
+    await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) =>
+      element.getContext("2d")!.getImageData(0, 0, 1, 1).data[0],
+    )).toBe(255);
+  }
+  return { canvas, take, handBack, sockets, commands, inputCount: () => inputCount, send, draw, currentSocket };
+}
+
+function delivery(runtime_id: string, delivery_state: "uncertain" | "confirmed" | "in_flight") {
+  return { version: 1, runtime_id, session_id: desktopSession, delivery_state };
+}
+
+for (const genericFirst of [false, true]) {
+  test(`hand-back uncertainty restores after a real reload (generic first: ${genericFirst})`, async ({ page }) => {
+    let recovery = delivery("runtime-1", "confirmed");
+    const view = await recoveryViewer(page, () => ({
+      controller: "owner",
+      input_recovery: recovery,
+      control_wait: { kind: "none" },
+    }));
+    await view.draw();
+    await view.take.click();
+    await expect.poll(() => view.commands).toEqual(["take_control"]);
+    view.send(ownerState);
+    await expect(view.canvas).toHaveAttribute("tabindex", "0");
+    await view.canvas.focus();
+    await view.canvas.evaluate((element) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "a".repeat(9_000));
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true }));
+    });
+    await expect.poll(view.inputCount).toBeGreaterThan(0);
+    const admittedInputs = view.inputCount();
+    await view.handBack.click();
+    await expect.poll(() => view.commands.at(-1)).toBe("hand_back");
+    recovery = delivery("runtime-1", "uncertain");
+    const refusal = { type: "error", code: "input_delivery_uncertain", error_code: 12426, input_recovery: recovery };
+    const generic = { type: "error", message: "The control change could not finish. Refresh the panel and try again." };
+    const messages = genericFirst ? [generic, refusal] : [refusal, generic];
+    messages.forEach(view.send);
+
+    const checkRecovery = async () => {
+      await expect(page.getByRole("alert")).toHaveCount(1);
+      await expect(page.getByRole("alert")).toHaveText(restartCopy);
+      await expect(page.getByText(/Refresh the panel/)).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+      await expect(view.take).toBeDisabled();
+      await expect(view.handBack).toBeDisabled();
+      await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+      expect(await view.canvas.evaluate((element) => {
+        const bounds = element.getBoundingClientRect();
+        return document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2) !== element;
+      })).toBe(true);
+    };
+    await checkRecovery();
+    await page.reload();
+    await view.draw();
+    await checkRecovery();
+    await page.keyboard.press("Enter");
+    expect(view.commands).toEqual(["take_control", "hand_back"]);
+    expect(view.inputCount()).toBe(admittedInputs);
+  });
+}
+
+test("reopened viewers wait for the lease and request fresh control after restart", async ({ page, context }) => {
+  let recovery = delivery("runtime-1", "uncertain");
+  const readState = () => ({
+    controller: "returning",
+    input_recovery: recovery,
+    control_wait: { kind: "lease_active", retry_after_ms: 2_500 },
+  });
+  const first = await recoveryViewer(page, readState);
+  await first.draw();
+  await expect(page.getByRole("alert")).toHaveText(restartCopy);
+  await page.close();
+
+  const next = await context.newPage();
+  await next.clock.install();
+  const view = await recoveryViewer(next, readState);
+  await view.draw();
+  await expect(view.take).toBeDisabled();
+  recovery = delivery("runtime-2", "confirmed");
+  await next.reload();
+  await view.draw();
+  await expect(next.getByText(restartCopy)).toHaveCount(0);
+  await expect(next.getByText(/Try Take control again in [1-3] seconds/)).toBeVisible();
+  await expect(view.take).toBeDisabled();
+  await next.clock.fastForward(3_000);
+  await expect(next.getByText(/Control has not changed automatically/)).toBeVisible();
+  await expect(view.take).toBeEnabled();
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  expect(view.commands).toEqual([]);
+  await view.take.focus();
+  await next.keyboard.press("Enter");
+  await expect.poll(() => view.commands).toEqual(["take_control"]);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "0");
+  expect(view.inputCount()).toBe(0);
+});
+
+test("after transport retries end, restart guidance offers an explicit reload", async ({ page }) => {
+  await page.clock.install();
+  const view = await recoveryViewer(page, () => ({
+    controller: "returning",
+    input_recovery: delivery("runtime-1", "uncertain"),
+  }));
+  await view.draw();
+  for (let retry = 0; retry < 5; retry++) {
+    const connections = view.sockets.length;
+    await view.currentSocket().close({ code: 1011 });
+    if (retry < 4) {
+      await expect(page.getByText(/Reconnecting to the desktop/)).toBeVisible();
+      await page.clock.fastForward(11_000);
+      await expect.poll(() => view.sockets.length).toBe(connections + 1);
+      await view.draw();
+    }
+  }
+  await expect(page.getByRole("alert")).toHaveText(restartCopy);
+  await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+  await Promise.all([
+    page.waitForEvent("load"),
+    page.getByRole("button", { name: "Reload page after restarting the node" }).click(),
+  ]);
+  await view.draw();
+  await expect(page.getByRole("alert")).toHaveText(restartCopy);
+  expect(view.commands).toEqual([]);
+  expect(view.inputCount()).toBe(0);
+});
+
+for (const [locale, restart, take, handBack] of [
+  ["zh-CN", /请重启此机器上的 NyxID 节点/, "接管控制", "交还控制"],
+  ["zh-TW", /請重新啟動此機器上的 NyxID 節點/, "接手控制", "交還控制"],
+] as const) {
+  test(`restart guidance fits a phone in ${locale}`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.addInitScript(language => localStorage.setItem("nyxid.language", language), locale);
+    await recoveryViewer(page, () => ({
+      controller: "returning",
+      input_recovery: delivery("runtime-1", "uncertain"),
+    }));
+    const notice = page.getByRole("alert");
+    await expect(notice).toHaveText(restart);
+    await expect(page.getByRole("button", { name: take, exact: true })).toBeDisabled();
+    await expect(page.getByRole("button", { name: handBack, exact: true })).toBeDisabled();
+    expect(await notice.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= innerWidth && element.scrollWidth <= element.clientWidth;
+    })).toBe(true);
+  });
+}
