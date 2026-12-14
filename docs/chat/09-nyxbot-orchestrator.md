@@ -142,7 +142,7 @@ settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
 NyxBot only: `spawn_subagent` (name, description, services, account_read,
-specialty, optional task), `message_subagent` (runs in the specialist's home
+specialty, optional model and task), `message_subagent` (runs in the specialist's home
 thread; returns started, busy or pool_full), `wait_for_subagents` (≤ 120 s),
 `list_subagents`, `read_subagent`, `grant_subagent`, `revoke_subagent`,
 `set_guest_access` (what guests may do with a specialist's services: `read`,
@@ -172,6 +172,17 @@ discovery and assignment require the existing `assistant:org-agents` flag for
 the acting person. Read/wait accept the same ID and qualified-name selectors;
 they expose only that person's private thread. Existing organization execution
 enforcement is independent of the flag.
+
+When [personal model keys](../PLATFORM_MODELS.md#personal-model-keys) are
+available, NyxBot asks once before creating a personal specialist whether
+to use NyxID's model or the owner's key. It uses an answer already given
+in the conversation. The owner's NyxBot can request `list_subagents` with
+`include_models: true` to get `personal_models` with connection IDs,
+labels and selectable model IDs and names. The optional `spawn_subagent.model` is a sensitive
+action. It uses the agent model setting's live checks with the requested
+grants before creation and the first task. Include the exact connection
+or platform offering in `services`. An unavailable choice fails with
+`model_unavailable`. Omitting the model preserves inheritance.
 
 `spawn_subagent` and `update_subagent` also take `display_name` and `persona`
 (`update_subagent` with `nyxbot` sets NyxBot's own). Every agent: `remember`

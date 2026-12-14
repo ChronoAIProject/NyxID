@@ -690,6 +690,9 @@ fn error_result_inner(
         AppError::Conflict(_) => {
             "The resource changed. Inspect it and request a new acknowledgement."
         }
+        AppError::AssistantModelUnavailable => {
+            "Model unavailable. Choose an available model and grant the specialist its exact connection or platform offering."
+        }
         AppError::AssistantAttachmentExpired
         | AppError::ApprovalUnsupported
         | AppError::MachineFileNotFound

@@ -116,10 +116,11 @@ remembers**. If memory is full (50 notes), the write is skipped.
 ## Recommendations
 
 On web the first-run and home lists reserve one recommendation within the
-requested limit for **Use your own model key**, naming the providers from
-the live picker and the custom endpoint option, when
+requested limit for **Use your own model key** when
 [personal models](PLATFORM_MODELS.md#personal-model-keys)
-are available and the person has no eligible connected key. The action goes
+are available and the person has no eligible connected key. The chip uses
+a key icon. Its tooltip and the card description list the live providers
+and the custom endpoint option. The action goes
 directly to model setup without sending a message. Completion refreshes the
 list. No new interest, memory entry or stored completion mark is required.
 

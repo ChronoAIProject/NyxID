@@ -62,6 +62,126 @@ async fn custom(state: &AppState, server: &MockServer, token: &str) -> (String, 
 }
 
 #[tokio::test]
+async fn spawn_subagent_checks_live_models_and_grants_before_creating_the_home() {
+    use crate::{
+        handlers::assistant_team::execute_tool,
+        models::assistant_settings::{AccessMode, AssistantSettings},
+        services::{assistant_acknowledgement_service as acks, feature_flag_service as flags},
+    };
+    let (state, plan, row, _) = setup().await;
+    let db = &state.db;
+    enable(&state).await;
+    flags::set_platform_override(
+        db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        true,
+        PERSON,
+    )
+    .await
+    .unwrap();
+    db.collection(crate::models::assistant_settings::COLLECTION_NAME)
+        .replace_one(
+            doc! {"_id": PERSON},
+            AssistantSettings {
+                access_mode: AccessMode::Autopilot,
+                ..AssistantSettings::defaults(PERSON)
+            },
+        )
+        .upsert(true)
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(capabilities()))
+        .mount(&server)
+        .await;
+    db.collection::<Document>("downstream_services")
+        .update_one(
+            doc! {"slug":engine::SERVICE_SLUG},
+            doc! {"$set":{"base_url":server.uri()}},
+        )
+        .await
+        .unwrap();
+    let (connection, personal) = custom(&state, &server, &uuid::Uuid::new_v4().to_string()).await;
+    let chat = acks::for_key(db, PERSON, Some(&row.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let spawn = async |name: &str, model: &str, services: &[&str]| {
+        let args = json!({"name":name,"description":"Research","model":model,"services":services});
+        execute_tool(&state, &chat, "nyxid__spawn_subagent", &args).await
+    };
+    let choices = async || {
+        let (result, error) = execute_tool(
+            &state,
+            &chat,
+            "nyxid__list_subagents",
+            &json!({"include_models":true}),
+        )
+        .await;
+        assert!(!error, "{result}");
+        result["personal_models"].clone()
+    };
+    let available = choices().await;
+    assert_eq!(available[0]["connection_id"], connection);
+    assert_eq!(available[0]["models"][0]["id"], personal);
+    assert!(available[0].get("declaration").is_none());
+    let platform = plan.model.public_id.as_str();
+    for (name, model, grant) in [
+        ("platform", platform, platform),
+        ("personal", personal.as_str(), connection.as_str()),
+    ] {
+        let (result, error) = spawn(name, model, &[grant]).await;
+        assert!(!error, "{result}");
+        let agent = team::specialist(db, PERSON, name).await.unwrap();
+        assert_eq!(agent.model, model);
+        let home = db
+            .collection::<AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":agent.home_conversation_id.unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.model, model);
+        if name == "personal" {
+            assert_eq!(
+                agent.grants.service_ids.as_slice(),
+                std::slice::from_ref(&connection)
+            );
+        }
+    }
+    for (name, model) in [
+        ("missing", "nyxid/nonexistent"),
+        ("no-offering", platform),
+        ("no-connection", personal.as_str()),
+    ] {
+        let (result, error) = spawn(name, model, &[]).await;
+        assert!(error, "{result}");
+        assert_eq!(result["error"], "model_unavailable", "{result}");
+        assert_eq!(result["error_code"], 12103);
+    }
+    db.collection::<Document>("feature_flag_overrides")
+        .delete_one(doc! {"flag_key":own::FLAG})
+        .await
+        .unwrap();
+    assert!(choices().await.is_null());
+    let (result, error) = spawn("disabled", &personal, &[&connection]).await;
+    assert!(error, "{result}");
+    assert_eq!(result["error"], "model_unavailable", "{result}");
+    assert_eq!(
+        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .count_documents(team::live_specialists_filter(PERSON))
+            .await
+            .unwrap(),
+        2
+    );
+    cleanup(&state).await;
+}
+
+#[tokio::test]
 async fn own_models_flag_off_catalog_protocol_and_excluded_lanes() {
     let (state, _, _, _) = setup().await;
     let mut agent = team::ensure_nyxbot(&state.db, PERSON).await.unwrap();

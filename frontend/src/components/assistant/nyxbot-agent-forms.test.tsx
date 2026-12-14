@@ -115,6 +115,87 @@ function renderDialog(owner: "personal" | "org" = "personal") {
   return { onCreated, onClose, user: userEvent.setup() };
 }
 
+const personalModel = "nyxid/own-example";
+
+function offerModels(model: string) {
+  orgEnabled = true;
+  listedAgents = [{ id: "parent", kind: "nyxbot", name: "NyxBot", status: "idle",
+    created_at: "2026-09-28T00:00:00Z", last_active_at: "2026-09-28T00:00:00Z", model }];
+  vi.spyOn(nyxBotApi, "models").mockResolvedValue([
+    { id: "nyxagent/chat", label: "Default model", available: true },
+    { id: "nyxid/example", label: "Platform example", available: true },
+  ]);
+  vi.spyOn(nyxBotApi, "platformModels").mockResolvedValue({
+    models: [], next_after: null, own_key_providers: [{
+      slug: null, name: "", protocol: null, connections: [{
+        id: "exact-id", label: "My endpoint", granted: true, declaration: null,
+        models: [{ id: personalModel, name: "Personal example" }],
+      }],
+    }],
+  });
+  vi.spyOn(nyxBotApi, "updateAgent").mockResolvedValue(undefined);
+  vi.spyOn(nyxBotApi, "changeModel").mockResolvedValue({} as Awaited<ReturnType<typeof nyxBotApi.changeModel>>);
+}
+
+it("preselects NyxBot's personal model and grants exactly its connection", async () => {
+  offerModels(personalModel);
+  const { user, onCreated } = renderDialog();
+  const picker = await screen.findByRole("combobox", { name: "Model" });
+  await waitFor(() => expect(picker).toHaveTextContent("Personal example"));
+  const grant = screen.getByRole("checkbox", { name: "My endpoint" });
+  expect(grant).toBeChecked();
+  expect(grant).toBeDisabled();
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["exact-id"] })]);
+});
+
+it("offers setup, saves the platform pick for the agent and home, and retries without another create", async () => {
+  offerModels("nyxagent/chat");
+  vi.mocked(nyxBotApi.updateAgent).mockRejectedValueOnce(new Error("Unavailable"));
+  const { user, onCreated } = renderDialog();
+  const picker = await screen.findByRole("combobox", { name: "Model" });
+  expect(picker).toHaveTextContent("Default model");
+  await user.click(screen.getByRole("button", { name: "Connect your key" }));
+  expect(await screen.findByText("Add endpoint")).toBeVisible();
+  await user.keyboard("{Escape}");
+  await user.click(picker);
+  expect(await screen.findByRole("option", { name: /Personal example/ })).toBeVisible();
+  await user.click(screen.getByRole("option", { name: /Platform example/ }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["nyxid/example"] })]);
+  expect(nyxBotApi.updateAgent).toHaveBeenCalledWith("agent-new", { model: "nyxid/example" }, expect.any(Function));
+  expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxid/example");
+});
+
+it("hides personal model selection for an organization", async () => {
+  offerModels(personalModel);
+  const { user } = renderDialog();
+  await screen.findByRole("combobox", { name: "Model" });
+  await user.click(screen.getByText("My organization"));
+  expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
+});
+
+it("drops only the model grant when switching back to NyxID", async () => {
+  offerModels(personalModel);
+  const { user, onCreated } = renderDialog();
+  await user.click(await screen.findByRole("checkbox", { name: "GitHub" }));
+  await user.click(await screen.findByRole("combobox", { name: "Model" }));
+  await user.click(await screen.findByRole("option", { name: /Default model/ }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["github"] })]);
+  expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxagent/chat");
+});
+
 it("describes a specialist as handling direct work itself, never as handing it to NyxBot", async () => {
   render(
     <QueryClientProvider client={client}>
@@ -122,6 +203,7 @@ it("describes a specialist as handling direct work itself, never as handing it t
     </QueryClientProvider>,
   );
   const dialog = await screen.findByRole("dialog", { name: "New agent" });
+  expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
   expect(dialog).toHaveTextContent(
     "A helper with its own job. It only uses the apps you pick here.",
   );

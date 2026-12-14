@@ -29,6 +29,19 @@ function mount(node: React.ReactNode) {
   return userEvent.setup();
 }
 
+it("reserves a Home chip with a key icon and keeps providers in its tooltip", () => {
+  mount(<NextStepCards variant="chips" steps={[
+    { id: "one", title: "First", icon: "mail", description: "Test", prompt: "Hello" },
+    { id: "two", title: "Last", icon: "mail", description: "Test", prompt: "Hello" },
+  ]} onStart={vi.fn()} />);
+  const chip = screen.getByRole("button", { name: "Use your own model key" });
+  expect(chip.querySelector(".lucide-key-round")).toBeTruthy();
+  expect(chip.title).toContain("Example AI");
+  expect(chip.title).toContain("Custom endpoint");
+  expect(screen.getByText("First")).toBeVisible();
+  expect(screen.queryByText("Last")).toBeNull();
+});
+
 it("opens personal hosted setup from the intro without starting a chat",async()=>{
   const start=vi.fn();
   const user=mount(<NextStepCards steps={[{id:"one",title:"First",icon:"mail",description:"Test",prompt:"Hello"}]} onStart={start}/>);

@@ -1094,6 +1094,17 @@ existing connection editor. Setup never changes the model automatically.
 NyxBot can link to its own agent overview. It never asks for a secret in chat.
 The same availability gate applies to [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
 
+In an empty web chat with a non-personal model, **Use your own key** opens
+the same picker. A visible credit notice takes precedence. Dismissal of
+the hint is local to the person on that browser. Home uses the
+[reserved recommendation](NYXBOT_FIRST_RUN.md#recommendations).
+
+When personal keys are available, the web New agent form shows the model
+for a personal specialist. It starts with NyxBot's preference, including
+a personal key, and offers NyxID models and **Connect your key**.
+The form includes the selected connection or offering in the specialist's
+visible grants and saves an explicit choice through the agent model setting.
+
 The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
 picks. The digest binds destination, protocol, limits and native model.
 Active public catalog services qualify by `inference.wire_protocol`. Server
