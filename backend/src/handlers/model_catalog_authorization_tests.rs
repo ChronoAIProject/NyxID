@@ -426,6 +426,34 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
             .1["status"],
         "allow"
     );
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let scoped_live = client
+        .get(&proxy_url)
+        .bearer_auth(&key.full_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        scoped_live.status(),
+        503,
+        "{}",
+        scoped_live.text().await.unwrap()
+    );
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&upstream)
+        .await;
     for (collection, record, owner) in [
         ("user_services", connection.as_str(), actor.as_str()),
         (
