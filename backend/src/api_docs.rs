@@ -173,6 +173,7 @@
         crate::handlers::billing::get_wallet,
         crate::handlers::billing::view_wallet,
         crate::handlers::billing::wallet_readiness,
+        crate::handlers::model_catalog_authorization::observe,
         crate::handlers::billing::provision_wallet,
         crate::handlers::billing::create_topup,
         crate::handlers::billing_transfers::create,

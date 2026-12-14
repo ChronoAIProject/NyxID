@@ -49,6 +49,14 @@ macro_rules! llm_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
             (
+                "/catalog-authorization", "/api/v1/llm/catalog-authorization",
+                "handlers::model_catalog_authorization::observe",
+                post(handlers::model_catalog_authorization::observe)
+                    .route_layer(DefaultBodyLimit::max(2 * 1024))
+                    .layer(middleware::from_fn(handlers::model_catalog_authorization::no_store)),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Read-only model catalogue authorization; no downstream request")
+            ),
+            (
                 "/credit-eligibility", "/api/v1/llm/credit-eligibility",
                 "handlers::model_credit_eligibility::observe",
                 post(handlers::model_credit_eligibility::observe).route_layer(
