@@ -3144,6 +3144,7 @@ Update a provider configuration. Only the provided fields are updated (partial u
 | `clear_client_credentials` | boolean | No | Explicitly clear the stored platform client ID and secret. Public clients and clearing another creator’s provider require Admin authority; cannot be combined with `client_id` or `client_secret`. |
 | `supports_pkce`     | boolean  | No       | PKCE support flag                                    |
 | `authorization_nonce_required` | boolean | No | Set or clear the hosted OAuth2 authorization nonce capability. Omission preserves the stored setting. |
+| `token_scope_required` | boolean | No | Admin-only opt-in [token-body scope contract](MANAGED_OAUTH_CONNECTORS.md#opt-in-token-body-scopes); omission preserves the setting. |
 | `token_endpoint_auth_method` | string | No | `client_secret_post`, `client_secret_basic`, public PKCE `none`, or managed APEX `private_key_jwt` |
 | `client_assertion` | object | No | Platform Admin only; reusable ES256 settings: optional HTTPS `audience`, `lifetime_secs` 1–300 (default 120). Only `audience` and `lifetime_secs` are accepted; unknown fields, including server-owned `signing_kid`, `public_jwks` and `revision`, are rejected. Currently requires managed APEX. |
 | `client_signing_key_pem` | string | No | Write-only platform Admin single unencrypted PKCS#8 P-256 PEM, at most 8 KiB. Requires `expected_signing_kid`; never returned/logged/audited. |

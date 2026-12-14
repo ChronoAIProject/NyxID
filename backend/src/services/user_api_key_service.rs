@@ -3101,6 +3101,7 @@ mod tests {
             apex_revision: None,
             launch_proof_hash: None,
             pending_callback: None,
+            selected_token_scope: None,
             history_context: crate::services::service_history::context::current(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: actor_id.to_string(),

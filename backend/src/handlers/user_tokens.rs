@@ -2285,6 +2285,8 @@ mod tests {
     use mongodb::bson::doc;
     use uuid::Uuid;
 
+    mod token_scope;
+
     fn test_auth_user() -> AuthUser {
         AuthUser {
             execution_enrolled: false,
@@ -2361,6 +2363,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -2425,6 +2428,7 @@ mod tests {
             apex_revision: None,
             launch_proof_hash: Some(crate::crypto::token::hash_token("test-launch-proof")),
             pending_callback: None,
+            selected_token_scope: None,
             history_context: crate::services::service_history::context::current(),
             id: state_id.to_string(),
             user_id: user_id.to_string(),

@@ -1003,6 +1003,8 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
     if let Some(product) = google_product {
         product.validate_scopes(scope_param.as_deref())?;
     }
+    let selected_token_scope =
+        super::oauth_token_scope::snapshot(&provider, scope_param.as_deref())?;
     if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG
         && scope_param.as_deref() != Some("mcp")
     {
@@ -1103,6 +1105,7 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
         apex_revision: provider.client_assertion.as_ref().map(|c| c.revision),
         launch_proof_hash: Some(crate::crypto::token::hash_token(&launch_proof)),
         pending_callback: None,
+        selected_token_scope,
         history_context: crate::services::service_history::context::current(),
         id: state_id.clone(),
         user_id: user_id.to_string(),
@@ -1338,7 +1341,8 @@ pub(crate) async fn request_device_code_with_audit(
         .await?
         .ok_or_else(|| AppError::NotFound("Provider not found or inactive".to_string()))?;
 
-    if provider.provider_type != "device_code"
+    if provider.token_scope_required
+        || provider.provider_type != "device_code"
         || provider.token_endpoint_auth_method == "private_key_jwt"
         || provider.apex_profile.is_some()
     {
@@ -1491,6 +1495,7 @@ pub(crate) async fn request_device_code_with_audit(
         apex_revision: None,
         launch_proof_hash: None,
         pending_callback: None,
+        selected_token_scope: None,
         history_context: crate::services::service_history::context::current(),
         id: state_id.clone(),
         user_id: user_id.to_string(),
@@ -2451,11 +2456,19 @@ pub(crate) async fn complete_claimed_oauth_callback(
     );
 
     // Exchange code for tokens
-    let params = zeroize::Zeroizing::new(vec![
+    let mut params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "authorization_code".to_string()),
         ("code".to_string(), code.to_string()),
         ("redirect_uri".to_string(), callback_url),
     ]);
+
+    let selected_scope = super::oauth_token_scope::callback_scope(
+        &provider,
+        oauth_state.selected_token_scope.as_deref(),
+    )?;
+    if let Some(scope) = selected_scope {
+        params.push(("scope".into(), scope.into()));
+    }
 
     let mut trailing = zeroize::Zeroizing::new(Vec::new());
     if let Some(encrypted_verifier) = oauth_state.code_verifier.as_deref() {
@@ -2539,6 +2552,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
     )
     .await?;
     let result: AppResult<OAuthCallbackOutcome> = async {
+        super::oauth_token_scope::validate_returned(&provider, selected_scope, token_payload)?;
         let access_token = match token_payload["access_token"].as_str() {
             Some(token) => token,
             None => {
@@ -3095,10 +3109,15 @@ async fn refresh_user_api_key_under_lease(
             .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
             .await?;
 
-    let params = zeroize::Zeroizing::new(vec![
+    let mut params = zeroize::Zeroizing::new(vec![
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
+    let selected_scope =
+        super::oauth_token_scope::refresh_scope(&provider, api_key.token_scopes.as_deref())?;
+    if let Some(scope) = selected_scope {
+        params.push(("scope".into(), scope.into()));
+    }
     let request =
         super::oauth_client_auth::token_request(&provider, &credentials, token_url, &params)?;
 
@@ -3253,6 +3272,7 @@ async fn refresh_user_api_key_under_lease(
         },
     )
     .await?;
+    super::oauth_token_scope::validate_refreshed(&provider, selected_scope, payload)?;
     let new_access_token = payload["access_token"].as_str().ok_or_else(|| {
         AppError::Internal("Missing access_token in refresh response".to_string())
     })?;
@@ -3985,6 +4005,7 @@ mod tests {
                 apex_revision: None,
                 launch_proof_hash: None,
                 pending_callback: None,
+                selected_token_scope: None,
                 id: state_id.clone(),
                 user_id: user_id.clone(),
                 history_context: None,
@@ -4087,6 +4108,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: Some("NyxIdBot".to_string()),
             authorization_nonce_required: false,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,
@@ -6178,6 +6200,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "system".to_string(),
             revocation_seed_version: 0,

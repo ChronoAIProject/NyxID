@@ -59,6 +59,47 @@ NyxID's managed-app scope allowlist covers selected providers. Add
 reviewed entries for these providers before exposing a shared app, and keep
 the scope picker aligned with the scopes registered upstream.
 
+## Opt-in token-body scopes
+
+Administrators may enable `token_scope_required` on an existing OAuth2 provider
+with `PUT /api/v1/providers/{id}` after verifying its token endpoint accepts an
+explicit space-delimited scope. The stored default is false, including newly
+created and seeded providers. This API-only protocol option is Admin-only.
+Deploy all backend replicas before enabling it; older replicas ignore the field.
+Providers whose permissions are configured outside OAuth scopes cannot enable it.
+Device-code flows do not support this option and refuse initiation while enabled.
+
+For an enabled hosted authorization-code attempt, NyxID stores the exact resolved
+scope string in `OAuthState.selected_token_scope`. It is nonempty, contains no
+control characters and is at most 8 KiB. Code exchange sends that saved value in
+the token request body; changes to provider defaults cannot change it. Old states
+without this provenance, or attempts whose opt-in configuration changes before
+callback, require reconnecting instead of guessing the selected scope.
+
+For opted-in providers, explicitly returned scope names must be a subset of the
+request's exact whitespace-separated names. A broader or non-string scope result
+is rejected before credential installation. Equivalent or implied scope names
+need a reviewed adapter; this option does not infer equivalence. An omitted initial scope
+is refused with a distinct missing-evidence error; it cannot inherit scope metadata
+from an older credential. Refresh omission preserves its known prior grant.
+The existing issuance-custody path retains received material for cleanup when
+installation is refused. Errors and logs do not include raw credentials or scope
+values.
+
+Connection and legacy refresh send the currently recorded grant scopes, never
+mutable provider defaults. Refresh with missing or empty grant metadata requires
+reconnection before any provider request. Explicit scope expansion on refresh is
+refused; omitted refreshed scope preserves the existing recorded grant. These
+rules apply only while `token_scope_required` is enabled. Disabled providers keep
+their existing token and refresh bodies.
+
+SignNow remains unseeded and this option is not enabled automatically. Its
+documented optional `scope` parameter does not establish omission behavior.
+Production enablement requires separate fresh-code exchanges with and without
+`GET/user`, a returned-grant comparison, a successful current-user read and a
+refresh check using a disposable development application. A controlled provider
+fixture establishes NyxID's wire behavior only.
+
 ## Hosted authorization nonce
 
 Providers that require an authorization-request nonce can explicitly enable

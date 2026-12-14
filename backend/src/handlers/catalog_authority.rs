@@ -408,6 +408,7 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         client_secret: _,
         supports_pkce,
         authorization_nonce_required,
+        token_scope_required,
         device_code_url,
         device_token_url,
         device_verification_url,
@@ -427,6 +428,7 @@ fn provider_update_fields(body: &UpdateProviderRequest) -> ProviderUpdateFields 
         clear_client_credentials,
     } = body;
     let admin_only = [
+        token_scope_required.map(|_| "token_scope_required"),
         client_assertion.as_ref().map(|_| "client_assertion"),
         client_signing_key_pem
             .as_ref()
