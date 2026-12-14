@@ -148,7 +148,7 @@ async fn account_status_running_http_observes_money_and_allowances_without_write
         crate::models::org_membership::OrgRole::Admin,
         None,
     );
-    db.collection("org_memberships")
+    db.collection::<crate::models::org_membership::OrgMembership>("org_memberships")
         .insert_one(&membership)
         .await
         .unwrap();
