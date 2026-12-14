@@ -57,23 +57,20 @@ for HTTP response shapes.
   or arbitrary return URL is included. CLI-originated links still omit the code:
   the human copies the separately displayed `user_code` into the approval page.
   See the [app-link runbook](../mobile/docs/APP_LINKS.md) for association setup.
-- Step 1 shows the actual preview/code. Signed-in approvers acknowledge “This is my request — continue”; signed-out approvers verify inline after choosing browser persistence.
-  Step 2 offers full account or restricted access only when `supports_grant_choice`
-  permits it. Step 3 shows requested filters, matching keys and the actual grant,
-  and requires a final explicit approval or “Create & continue”. Denial is terminal.
-  The approving account is visible and can be signed out.
-  Existing and new keys share one authorization card with the key, owner and
-  login expiry above service rows. Each row shows its selected accounts and
-  extra-access count. Service rows start expanded so permissions and connection
-  choices are immediately available, and each row can still be collapsed.
-  Connection choices and selected-account summaries show Personal or the owning
-  organization, including shared services available to ordinary organization
-  members. New Key names can be edited directly in the main review card.
-  Missing accounts are labelled “Choose account” in that row.
-  “Customize” contains requested filters and secondary key settings. Selection
-  and review use the same rows; there is no separate review appended below the
-  editor. Current/future resource authority remains visible when details are
-  closed. Expanding, collapsing and selecting do not approve the request.
+- Step 1 shows the preview and code. Signed-in approvers acknowledge the
+  request. Signed-out approvers choose browser persistence and verify inline.
+  Step 2 offers full account or restricted access only when the server permits
+  it. Step 3 shows the selected key's effective access. For a new key it also
+  distinguishes original requester hints, matching filters, and the editable
+  grant. The shared card shows the owner and expiry above service rows and lets
+  the approver edit a new key's name. Missing requirements identify the scope,
+  node or connection to review. Lists of up to five rows open in full.
+  Longer lists initially open rows that need a choice and preserve manual
+  disclosure changes. Current and future resource grants remain visible when
+  details close. Customize holds filters and secondary settings. The final
+  approval button authorizes the request. A new key uses “Create key & approve
+  device”. Denial is terminal. The approving identity remains visible and
+  changeable.
 - Human authorization and resource/organization eligibility remain server-owned.
   Existing-key approval issues an independent child credential, without revealing
   or rotating the parent's secret. New-key creation and approval are transactional.
@@ -123,9 +120,9 @@ The phone sends a staging scan to the production API using its ordinary session.
 
 `expiry_days` prefills the date picker with the UTC date that many days ahead;
 date-only choices expire at 23:59:59 UTC on that date, following backend parsing.
-The actual-grant summary and approval payload use that same instant. `none` selects
-explicit `never_expires: true` for the new parent; clearing a date without that
-choice uses the finite 90-day server default. These remain editable draft suggestions.
+The grant summary and approval payload use that same instant. A `none` hint
+starts the new parent at 90 days. The approver can explicitly choose No expiry
+for this owner. Clearing a date uses the finite 90-day server default.
 A new child credential defaults to 90 days, clamped to the parent expiry. An
 existing parent is never modified when issuing a child. Stored legacy child
 nonexpiry remains unchanged during authentication and delivery. See
@@ -134,9 +131,14 @@ nonexpiry remains unchanged during authentication and delivery. See
 Raw query length is bounded to 49,152 characters. Unknown names, malformed percent
 encoding, control characters, empty list entries, invalid enum values and duplicate
 single-value parameters fail visibly. `key_name`/`key_source` require agent mode.
-Unknown provider permissions/services are displayed as unresolved and block a match
-until the user edits/removes them. URLs supply suggestions only: no automatic
-approval, grant, provider reconnection or silent broadening follows from a hint.
+Unknown provider permissions and services remain unresolved until the approver
+corrects or removes the matching filters. The original hints remain visible.
+New drafts start with requested scopes and disclose proxy as a dependency for
+service requirements, including bare provider filters. With no scope or service
+hints, the main review offers “Use built-in read only” and “Use your connected
+services”. The second choice selects proxy and includes built-in read.
+Creation waits for a scope choice. Only the approver's final confirmation
+authorizes the grant.
 
 Never trust URL-supplied owner/org IDs, actual service/node UUIDs, key IDs, allow-all
 flags, capability flags, provider grants, consent snapshots, authentication kinds,
@@ -405,32 +407,31 @@ substitute full account access. Normal `/login` retains its existing behavior.
 
 ## What choosing an account grants
 
-For a **new Agent Key**, the account choices in a service row are existing
-connections (`UserService` IDs), not NyxID sign-in identities. Selecting multiple
-connections grants the key access to each one. Two Gmail rows may represent two
-mailboxes or two connections to the same mailbox; a label or slug alone does not
-prove the upstream identity. Only show an email address when authoritative
-connection data supplies it.
+For a **new Agent Key**, each selected service connection (`UserService` ID)
+grants its complete provider permissions. The review shows Personal or the
+owning organization. Labels alone cannot establish the upstream identity.
+An email address requires authoritative connection data. Selecting a connection
+keeps the current NyxID sign-in. The final create-and-approve action binds the
+reviewed connections and permission snapshots. Missing connections direct the
+approver to AI Services or to matching filters in Customize.
 
-Each selected connection retains its actual provider permissions. A request for
-Gmail read access does not remove sending access from a selected read-and-send
-connection. The user must review the disclosed extras and choose a narrower
-connection when appropriate. The final create/approve action binds the reviewed
-connections and permission snapshots; selecting a row does not connect a new
-provider account or create a key. NyxID account-only scopes need no provider
-connection.
+Account-only scopes require no service connection. Every key includes read
+subject to its resource restrictions and authorization rules. Read is shown as
+text. The review shows write included by admin as a dependency. To narrow
+provider access, choose a connection with narrower provider permissions.
 
-For an **existing Agent Key**, the card reviews its effective service bindings,
-including per-key credential overrides. It does not edit the parent key or narrow
-its permissions. Changing which connections are granted requires choosing another
-key or creating a new one.
+For an **existing Agent Key**, the card reviews effective bindings including
+per-key credential overrides. To change the grant, the approver chooses another
+key or creates a new one. Approval issues an independent child credential.
 
 ## Matching and consent freshness
 
-The standalone search edits requested filters. Selected permissions remain in a
-separate service-grouped panel with counts and removable pills. Group selection
-uses the full group even while searching. Enter without a highlighted item makes
-no selection; Escape returns focus to search; pill removal keeps focus in the panel.
+Search edits matching filters. The selected-filter panel groups filters by
+service with counts and removable pills. Group selection uses the full group
+during search. Enter selects the highlighted item when present. Escape returns
+focus to search, and pill removal keeps focus in the panel. Filter edits retain
+the prior draft, and the review identifies retained access and any differences
+from the original request. The form's submitted draft drives the final grant.
 
 Options return live `connections`. Each eligible key returns `effective_services`
 and `permission_snapshot`; effective provider credentials resolve that key's
@@ -462,12 +463,20 @@ all current implied platform connections as well as explicit connections; provid
 filters cannot narrow those grants. The durable flag itself is part of existing-key
 consent. New platform rows added later remain covered by the disclosed future grant.
 
-A new draft prefills a connection only when exactly one eligible exact connection
-exists for that requested service. Broader/ambiguous connections require explicit
-choice inside that service's expandable row. Selected connections, actual
-permissions and extras share those rows with the final review. Requested filters
-and secondary key settings live under Customize; no separate service-selection
-page or appended review is required.
+A new draft prefills a connection only when exactly one eligible personal,
+non-node-backed exact connection exists for the requested service. Broader,
+ambiguous, unknown and node-backed connections require an explicit choice.
+The rows show selected connections, their effective provider permissions,
+missing requirements and optional access. Ready to approve means the draft
+passes validation and meets current filters. Customize holds filters and
+secondary settings. “Remove optional extras” is available in new drafts with
+removable access. It keeps chosen connections for requested services and
+covering bare provider filters, removes wildcards and unrelated grants, and
+preserves eligible node access already granted for retained connections.
+It uses built-in read as the baseline when no scope remains. The review
+recalculates missing choices and continues to show retained provider
+permissions and unknown access. Changes take effect only upon explicit final
+approval.
 
 New web clients send `selection.permission_snapshot` for existing keys or
 `selection.connection_snapshots: [{service_id, permission_snapshot}]` for new keys.
