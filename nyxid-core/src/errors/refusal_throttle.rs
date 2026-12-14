@@ -73,6 +73,7 @@ impl AppError {
             }
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
+            | Self::RecipientEligibilityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::Conflict(_)

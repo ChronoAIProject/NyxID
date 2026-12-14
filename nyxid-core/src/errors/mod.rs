@@ -2226,6 +2226,7 @@ mod tests {
 
     #[tokio::test]
     async fn recipient_eligibility_unavailability_has_its_own_retryable_contract() {
+        assert!(!AppError::RecipientEligibilityUnavailable.counts_for_refusal_throttle());
         let response = AppError::RecipientEligibilityUnavailable.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["retry-after"], "1");
