@@ -174,7 +174,7 @@ async fn controller_races_recover_without_releasing_agent_authority() {
 
 #[tokio::test]
 async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
-    use DesktopControlWait::*;
+    use DesktopControlWait::{LeaseActive, None as NoWait, Unavailable};
     use chrono::TimeZone;
     let db =
         crate::test_utils::connect_transaction_test_database("machine_desktop_lease_wait").await;
@@ -195,18 +195,18 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
                 retry_after_ms: 40_000
             }
         );
-        assert_eq!(control_wait(&row, "other", expiry), None);
+        assert_eq!(control_wait(&row, "other", expiry), NoWait);
         assert_eq!(
             control_wait(&row, "controller", expiry - Duration::seconds(1)),
             if status == "owner" {
-                None
+                NoWait
             } else {
                 LeaseActive {
                     retry_after_ms: 1_000,
                 }
             }
         );
-        row.controller_expires_at = Option::None;
+        row.controller_expires_at = None;
         assert_eq!(control_wait(&row, "other", expiry), Unavailable);
     }
     for status in ["agent", "requested"] {
@@ -214,7 +214,7 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
         row.controller_expires_at = Some(expiry);
         assert_eq!(
             control_wait(&row, "other", expiry - Duration::seconds(1)),
-            None
+            NoWait
         );
     }
 
