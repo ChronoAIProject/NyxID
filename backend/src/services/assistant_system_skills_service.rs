@@ -59,9 +59,13 @@ pub async fn enabled(db: &Database, person: &str) -> AppResult<bool> {
     .any(|key| key == super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY))
 }
 
-pub async fn guidance_flags(db: &Database, person: &str, guest: bool) -> AppResult<(bool, bool)> {
+pub async fn guidance_flags(
+    db: &Database,
+    person: &str,
+    guest: bool,
+) -> AppResult<(bool, bool, bool)> {
     if guest {
-        return Ok((false, false));
+        return Ok((false, false, false));
     }
     let keys = super::feature_flag_service::personal_flags_enabled(
         db,
@@ -69,6 +73,7 @@ pub async fn guidance_flags(db: &Database, person: &str, guest: bool) -> AppResu
         &[
             super::assistant_agent_learning::FLAG_KEY,
             super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY,
+            super::assistant_platform_model::own::FLAG,
         ],
     )
     .await?;
@@ -77,6 +82,8 @@ pub async fn guidance_flags(db: &Database, person: &str, guest: bool) -> AppResu
             .any(|key| key == super::assistant_agent_learning::FLAG_KEY),
         keys.iter()
             .any(|key| key == super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY),
+        keys.iter()
+            .any(|key| key == super::assistant_platform_model::own::FLAG),
     ))
 }
 

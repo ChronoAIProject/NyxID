@@ -11,7 +11,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAppForm } from "@/components/ui/form";
-import { useMachineContexts } from "@/hooks/use-machine-access";
+import { useMachineAccess, useMachineContexts } from "@/hooks/use-machine-access";
 import { conversationDesktopKey, type MachineDesktopMetadata } from "@/hooks/use-machines";
 import { useNodes } from "@/hooks/use-nodes";
 import { useAuthStore } from "@/stores/auth-store";
@@ -312,6 +312,7 @@ export function MachineDesktopPanel({
     setControlState(allowed ? "granted" : "watching");
   }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
+  const [requestReason, setRequestReason] = useState(reason);
   const [action, setAction] = useState("");
   const [connectionError, setConnectionError] = useState<string>();
   const [controlError, setControlError] = useState<string>();
@@ -340,7 +341,7 @@ export function MachineDesktopPanel({
     ? error
       ? "offline"
       : "attention"
-    : error || reason || controller === "requested" || controller === "owner"
+    : error || controller === "requested" || controller === "owner"
       ? "attention"
       : "live";
   const statusText = !connected || !drawn
@@ -351,13 +352,17 @@ export function MachineDesktopPanel({
       ? "You are in control"
       : controller === "owner"
         ? "Owner in control in another tab"
-        : reason || controller === "requested"
+        : controller === "requested"
           ? "Needs you"
           : "Watching the agent";
   useEffect(() => {
     onStatus?.(status);
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
+  const agentId = contexts.data?.find(context => context.context_id === contextId)?.agent_id;
+  const access = useMachineAccess(agentId ?? "", Boolean(agentId));
+  const showDev = !contextId || display === "dev" ||
+    access.data?.some(machine => machine.node_id === nodeId && machine.capabilities.developer_browser);
   const control = useCallback((type: string, note?: string) => {
     if (!session.current || socket.current?.readyState !== WebSocket.OPEN) return;
     if (type === "take_control") {
@@ -437,6 +442,7 @@ export function MachineDesktopPanel({
         setStalled(false);
         setAction("");
         setController("agent");
+        setRequestReason(null);
         retryConnection(label, terminal, retryEarly);
       };
       lostConnection = disconnect;
@@ -612,6 +618,7 @@ export function MachineDesktopPanel({
                 );
               }, FIRST_FRAME_MS);
               if (typeof message.controller === "string") setController(message.controller);
+              setRequestReason(message.controller === "requested" && typeof message.reason === "string" ? message.reason : null);
             }
             if (
               session.current && message.type === "state" &&
@@ -639,6 +646,7 @@ export function MachineDesktopPanel({
                 // Owner heartbeats and control replies have the same wire shape.
                 returningControl.current ? "returning" : message.controller,
               );
+              setRequestReason(message.controller === "requested" && typeof message.reason === "string" ? message.reason : null);
             }
             if (message.type === "error") {
               if (message.code === "node_offline") {
@@ -905,7 +913,7 @@ export function MachineDesktopPanel({
           title={controls ? translateUi("Hand back to switch displays") : undefined}
           className="flex shrink-0 rounded-lg border border-hairline p-0.5"
         >
-          {(["secure", "dev"] as const).map((value) => (
+          {(["secure", "dev"] as const).filter(value => value === "secure" || showDev).map((value) => (
             <Button
               key={value}
               size="sm"
@@ -1145,11 +1153,11 @@ export function MachineDesktopPanel({
             {error || (!waitingNetwork && !recovery && !connected && stalled) ? (
               <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
             ) : null}
-            {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
+            {requestReason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{requestReason}</p> : null}
           </div>
         ) : null}
-        {drawn && !error && (reason || controller === "requested") && !controls ? (
-          <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{reason ?? translateUi("Please take control.")}
+        {drawn && !error && controller === "requested" && !controls ? (
+          <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{requestReason ?? translateUi("Please take control.")}
           </p>
         ) : null}
       </div>
@@ -1307,7 +1315,7 @@ function MachineDesktopSwitcher({
             <span className="truncate">{label(desktop)}</span>
             {active ? (
               <StatusDot status={shownStatus} label={STATUS_LABEL[shownStatus]} pulse={shownStatus === "live" && live} />
-            ) : desktop.reason ? (
+            ) : desktop.status === "requested" ? (
               <StatusDot status="attention" label={translateUi("Needs you")} />
             ) : live ? (
               <StatusDot status="live" label={translateUi("Agent working")} pulse />
@@ -1327,7 +1335,7 @@ function MachineDesktopSwitcher({
           nodeId={shown.node_id}
           name={nodeName(shown.node_id)}
           conversationId={conversationId}
-          reason={shown.reason}
+          reason={shown.status === "requested" ? shown.reason : null}
           initialDisplay={shown.display}
           initialContextId={shown.context_id}
           turnActive={turnActive}

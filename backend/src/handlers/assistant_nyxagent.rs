@@ -645,9 +645,17 @@ struct ChannelBotNoticeResponse {
 }
 
 #[derive(Serialize)]
+pub struct MachineHandoffResponse {
+    machine: String,
+    requested: bool,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop_handoff_turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_handoff: Option<MachineHandoffResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_policy_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -891,6 +899,10 @@ impl From<AssistantMessage> for MessageResponse {
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
                 desktop_handoff_turn_id: data.desktop_handoff_turn_id,
+                machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
+                    machine: handoff.machine,
+                    requested: handoff.requested,
+                }),
                 model_policy_reason: data.model_policy_reason,
                 model_policy_notice: data.model_policy_notice.map(|model| {
                     if model.starts_with("nyxid/") {
@@ -1170,7 +1182,9 @@ pub async fn list(
     )
     .await?;
     for dto in &mut conversations {
-        if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
+        if crate::services::assistant_platform_model::own::is_own(&dto.model) {
+            dto.project_model(&state.db, &user_id).await?;
+        } else if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
             dto.model.clear();
             dto.model_unavailable = true;
         }
@@ -2584,7 +2598,7 @@ pub(crate) async fn require_available_model(
             false,
         )
         .await?;
-        crate::services::assistant_platform_model::selection_plan(
+        crate::services::assistant_platform_model::selected_manifest(
             state,
             &auth.user_id.to_string(),
             model,

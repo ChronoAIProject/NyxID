@@ -21,6 +21,8 @@ use wiremock::{
     matchers::{method, path},
 };
 
+mod own_models;
+
 const PERSON: &str = "00000000-0000-4000-8000-000000000001";
 
 async fn cleanup(state: &AppState) {

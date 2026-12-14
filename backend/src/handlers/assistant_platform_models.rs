@@ -41,8 +41,7 @@ pub(crate) async fn context(
     }
     let handle = header(request.headers(), adapter::CONTEXT_HEADER)?;
     let (admitted, _) = adapter::live(state, auth, handle).await?;
-    let plan = adapter::selection_plan(state, &admitted.user_id, &admitted.model).await?;
-    let manifest = adapter::manifest(&plan, state.config.llm_max_body_size)?;
+    let manifest = adapter::selected_manifest(state, &admitted.user_id, &admitted.model).await?;
     Ok(Json(manifest).into_response())
 }
 use axum::response::IntoResponse;
@@ -136,6 +135,19 @@ pub(crate) async fn execute(
     let request = execution::Request::parse_async(method, path, value, &person)
         .await?
         .with_ingress_limit(state.config.llm_max_body_size);
+    if adapter::own::is_own(&admitted.model) {
+        return Box::pin(personal::execute(
+            &state,
+            &live,
+            &admitted,
+            &occurrence,
+            request,
+            body,
+            headers,
+            cancel,
+        ))
+        .await;
+    }
     let plan = execution::Plan::load(
         &state.db,
         &person,
@@ -296,6 +308,7 @@ pub async fn list(
     let empty = || {
         Json(super::platform_models::PublicList {
             models: vec![],
+            own_key_providers: None,
             next_after: None,
         })
     };
@@ -419,10 +432,31 @@ pub async fn list(
             model
         })
         .collect();
+    let own_key_providers = if paired && query.after.is_none() {
+        adapter::own::list(&state.db, &person, &agent, allowed_ids.as_deref()).await?
+    } else {
+        None
+    };
     Ok(Json(super::platform_models::PublicList {
+        own_key_providers,
         models,
         next_after,
     }))
+}
+
+pub(super) mod personal;
+
+pub async fn save_own_model(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(declaration): Json<adapter::own::Declaration>,
+) -> AppResult<http::StatusCode> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let person = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &person).await?;
+    adapter::own::save(&state.db, &person, &id, declaration).await?;
+    Ok(http::StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

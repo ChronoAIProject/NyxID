@@ -239,7 +239,12 @@ impl Continuation {
                 && row.context_reset_at.is_none_or(|at| {
                     at < message.created_at
                         || (at == message.created_at
-                            && row.context_reset_reason.as_deref() == Some("stopped"))
+                            && (row.context_reset_reason.as_deref() == Some("stopped")
+                                || (row.context_reset_reason.as_deref() == Some("session_lost")
+                                    && message.status == "completed"
+                                    && message.turn_metadata.as_ref().is_some_and(|metadata| {
+                                        metadata.machine_handoff.is_some()
+                                    }))))
                 })
         }) {
             return Err(refused());
@@ -267,7 +272,12 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_note_claims_exact_wait_and_replays_receipt_without_queueing() {
-        for replacement in [false, true] {
+        for (handoff, interrupted, replacement) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let f = orchestrator_fixture("exact_desktop_note").await;
             let db = &f.state.db;
             let turn_id = f.row.active_turn.as_ref().unwrap().turn_id.clone();
@@ -330,11 +340,70 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(
-                engine::force_stop(db, &f.owner, &f.row.id, &turn_id)
+            if handoff {
+                engine::machine_handoff(db, &f.row, "Lab", true)
                     .await
-                    .unwrap()
-            );
+                    .unwrap();
+                let current = engine::get(db, &f.owner, &f.row.id).await.unwrap();
+                assert!(!current.active_turn.as_ref().unwrap().stop_requested);
+                if interrupted {
+                    db.collection::<bson::Document>(
+                        crate::models::assistant_conversation::COLLECTION_NAME,
+                    )
+                    .update_one(
+                        doc! {"_id": &f.row.id},
+                        doc! {"$set": {"active_turn.engine_attempts": 1_i64}},
+                    )
+                    .await
+                    .unwrap();
+                    engine::finish_turn(
+                        db,
+                        &current,
+                        &current.credential_api_key_id,
+                        &Uuid::new_v4().to_string(),
+                        &engine::TurnResult {
+                            text: String::new(),
+                            session_id: None,
+                            response_id: None,
+                            error: Some(engine::TurnError::internal(
+                                "turn_timeout",
+                                "machine_handoff",
+                            )),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let settled = engine::get(db, &f.owner, &f.row.id).await.unwrap();
+                    assert_eq!(
+                        settled.context_reset_reason.as_deref(),
+                        Some("session_lost")
+                    );
+                } else {
+                    f.finish_turn(&current).await;
+                }
+                let reply = engine::messages(db, &f.owner, &f.row.id, 10, None)
+                    .await
+                    .unwrap();
+                let reply = reply.last().unwrap();
+                assert_eq!(reply.status, "completed");
+                assert!(reply.error_code.is_none());
+                assert!(
+                    reply
+                        .turn_metadata
+                        .as_ref()
+                        .unwrap()
+                        .machine_handoff
+                        .as_ref()
+                        .unwrap()
+                        .requested
+                );
+            } else {
+                assert!(
+                    engine::force_stop(db, &f.owner, &f.row.id, &turn_id)
+                        .await
+                        .unwrap()
+                );
+            }
             if replacement {
                 let later = f
                     .begin_turn(TurnOrigin::User, "Work on a different task")

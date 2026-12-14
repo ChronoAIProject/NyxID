@@ -211,6 +211,7 @@
   "If anything looks unfamiliar, reject it.": "If anything looks unfamiliar, reject it.",
   "If this account needs verification, a new link will be sent. Check your inbox.": "If this account needs verification, a new link will be sent. Check your inbox.",
   "If this issue persists, contact the application developer.": "If this issue persists, contact the application developer.",
+  "In AI Services, connect any available services you want to use. Then sign in again from the app to review them.": "In AI Services, connect any available services you want to use. Then sign in again from the app to review them.",
   "Included permissions": "Included permissions",
   "Includes future platform services. ": "Includes future platform services. ",
   "Invalid CLI Auth Request": "Invalid CLI Auth Request",
@@ -401,6 +402,7 @@
   "The upstream provider controls what this API key can do. Its permissions are unavailable here.": "The upstream provider controls what this API key can do. Its permissions are unavailable here.",
   "These counts do not limit access.": "These counts do not limit access.",
   "These services are required to continue. Cancel if you do not want to grant access.": "These services are required to continue. Cancel if you do not want to grant access.",
+  "These services requested by the app are not connected or unavailable for your account.": "These services requested by the app are not connected or unavailable for your account.",
   "These services stay authorized from an earlier approval. {{services}}": "These services stay authorized from an earlier approval. {{services}}",
   "This app may receive the account information above and use the services you approve. Continue only if you trust it.": "This app may receive the account information above and use the services you approve. Continue only if you trust it.",
   "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.": "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.",
@@ -493,6 +495,5 @@
   "{{service}}: {{label}}": "{{service}}: {{label}}",
   "{{value1}} (deleted)": "{{value1}} (deleted)",
   "{{value1}} is required by this app but is not connected to your NyxID account. Connect it, then retry authorization.": "{{value1}} is required by this app but is not connected to your NyxID account. Connect it, then retry authorization.",
-  "{{value}} permissions": "{{value}} permissions",
-  "— requested by this app, but you have no matching service in your account.": "— requested by this app, but you have no matching service in your account."
+  "{{value}} permissions": "{{value}} permissions"
 }

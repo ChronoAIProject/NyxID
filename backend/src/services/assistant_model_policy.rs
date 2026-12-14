@@ -300,7 +300,10 @@ pub fn resolve<'a>(
         }
     });
     for model in specialties.chain(routes).chain(chat_defaults) {
-        if allowed(rows, model) && !unusable.contains(model) {
+        if !super::assistant_platform_model::own::is_own(model)
+            && allowed(rows, model)
+            && !unusable.contains(model)
+        {
             return Resolution {
                 model,
                 reason,
@@ -666,6 +669,9 @@ pub(crate) async fn bind_turn(
         .unwrap_or_default();
     let resolution = loop {
         let result = resolve(rows, &choice, work, builtin, &unusable);
+        if platform::own::is_own(&choice) && result.model != choice {
+            return Err(platform::unavailable());
+        }
         if !result.model.starts_with("nyxid/") {
             break result;
         }
@@ -692,7 +698,9 @@ pub(crate) async fn bind_turn(
                 | AppError::SecurityReadinessUnavailable
                 | AppError::Forbidden(_)
                 | AppError::NotFound(_),
-            ) if routed || (!rows.is_empty() && start.conversation_id.is_some()) => {
+            ) if !platform::own::is_own(&choice)
+                && (routed || (!rows.is_empty() && start.conversation_id.is_some())) =>
+            {
                 unusable.insert(result.model.into());
             }
             Err(e) => return Err(e),

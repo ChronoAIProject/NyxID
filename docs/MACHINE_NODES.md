@@ -799,19 +799,29 @@ logging to a website and then hand back the control to nyxbot".
   - in chat apps, a message with a link that opens the live panel (owner web
     session required);
   - a push notification where configured.
-- **While waiting.** The agent's turn ends, and it does not burn a turn polling.
-  When the owner hands back, the waiting thread is woken with an event turn
-  carrying the owner's note, as in the existing watch/wake patterns. If the
-  owner takes control on their own initiative, the agent is paused the same
-  way and woken on hand-back.
+- **While waiting.** The request banner appears only in the `requested` state.
+  Taking control clears the reason. In a separated workspace the web viewer
+  offers the Dev switch only when the agent has developer browser access.
+  The active turn completes with a system line, “Waiting for you on <machine>”
+  for a request or “Paused while you control <machine>” for an unsolicited
+  takeover. Neither path requests Stop or cancels asynchronous service work.
+  Hand-back wakes the same thread with an event carrying the owner's note.
+  A normally completed response keeps its upstream session and credential.
+- **Bounded completion.** The worker allows 20 seconds for a final response
+  while desktop access stays blocked. On expiry it interrupts the stream and
+  requests cancellation of any enrolled background response. The chat turn
+  still completes. An interrupted upstream session requires a recap on wake.
+  An unconfirmed background cancellation retains the credential replacement
+  safeguard. An explicit Stop still wins before settlement.
 - **Task notes on mobile.** The relay advertises `task_handoff_note` on
   `connected`. An opted-in `hand_back` carries
   `task_note: {request_id, turn_id, desktop_session_id, text}` with UUID
   identifiers and nonblank text up to 1,000 UTF-8 bytes. The server associates
   the wait with the originating conversation, turn, desktop session and
-  controller revision. A running turn uses its exact steering target. A
-  stopped or completed turn can continue only while it is the latest
-  original task and still has the matching machine-control wait. Its
+  controller revision. A running turn uses its exact steering target. A turn
+  finishing its machine hand-off can settle before the note is delivered.
+  Once settled, the turn can continue only while it is the latest original
+  task and still has the matching machine-control wait. Its
   continuation, consumed wait and chat receipt commit in the same transaction.
   An ordinary approval, a legacy unbound wait or a replacement turn cannot
   receive the note. The existing approval and event-admission rules apply.

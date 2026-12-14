@@ -115,6 +115,14 @@ remembers**. If memory is full (50 notes), the write is skipped.
 
 ## Recommendations
 
+On web the first-run and home lists reserve one recommendation within the
+requested limit for **Use your own model key**, naming the providers from
+the live picker and the custom endpoint option, when
+[personal models](PLATFORM_MODELS.md#personal-model-keys)
+are available and the person has no eligible connected key. The action goes
+directly to model setup without sending a message. Completion refreshes the
+list. No new interest, memory entry or stored completion mark is required.
+
 Recommendations come from a fixed catalog in
 `services/assistant_onboarding_service.rs`. Each entry has a base priority.
 It gains 40 points for each matching topic and 20 for a matching work style.

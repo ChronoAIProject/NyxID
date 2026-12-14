@@ -4,6 +4,7 @@ import { MachineDesktopPanel } from "./machine-desktop-panel";
 
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineContexts: () => ({ data: [], isError: false }),
+  useMachineAccess: () => ({ data: [] }),
 }));
 
 class Socket {

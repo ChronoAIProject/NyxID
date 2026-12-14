@@ -153,8 +153,8 @@ async fn deliver(
         Err(_) => return Outcome::Unconfirmed,
     }
     let turn_id = continuation.note.turn_id.to_string();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(engine::STOP_SETTLEMENT_GRACE_SECS + 1);
+    let stop_grace = Duration::from_secs(engine::STOP_SETTLEMENT_GRACE_SECS + 1);
+    let stop_deadline = tokio::time::Instant::now() + stop_grace;
     let access = loop {
         if authority.check().await.is_err() {
             return Outcome::Unavailable;
@@ -169,13 +169,22 @@ async fn deliver(
         match row.active_turn.as_ref() {
             None => break access,
             Some(turn) if turn.turn_id != turn_id => return Outcome::Unavailable,
-            Some(turn) if turn.stop_requested && tokio::time::Instant::now() < deadline => {
+            Some(turn) if turn.stop_requested || turn.machine_handoff.is_some() => {
+                let settling = if turn.stop_requested {
+                    tokio::time::Instant::now() < stop_deadline
+                } else if let Some(handoff) = &turn.machine_handoff {
+                    let grace = crate::services::assistant_nyxagent_runtime::MACHINE_HANDOFF_GRACE;
+                    chrono::Utc::now() - handoff.requested_at
+                        < grace + chrono::Duration::seconds(stop_grace.as_secs() as i64)
+                } else {
+                    false
+                };
+                if !settling {
+                    return Outcome::Unavailable;
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            Some(turn)
-                if !turn.stop_requested
-                    && handoff::source_turn(&row, desktop).as_deref() == Some(turn_id.as_str()) =>
-            {
+            Some(_) if handoff::source_turn(&row, desktop).as_deref() == Some(turn_id.as_str()) => {
                 use super::super::assistant_nyxagent::steering;
                 return match steering::steer_desktop(
                     state,

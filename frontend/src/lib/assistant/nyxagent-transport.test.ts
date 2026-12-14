@@ -5,6 +5,9 @@ import { fireEvent } from "@testing-library/react";
 import { HISTORY_UNAVAILABLE } from "@/schemas/assistant-history-compat";
 import { createElement } from "react";
 import { capture } from "@/lib/telemetry";
+import { appI18n } from "@/i18n/instance";
+import cn from "@/i18n/locales/app/zh-CN";
+import tw from "@/i18n/locales/app/zh-TW";
 
 vi.mock("@/lib/telemetry", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/telemetry")>(),
@@ -192,6 +195,36 @@ afterEach(() => {
 });
 
 describe("NyxAgent server-backed transport", () => {
+  it.each([
+    ["en", "Waiting for you on Lab", "Paused while you control Lab"],
+    ["zh-CN", "正在等待你操作 Lab", "你正在控制 Lab，任务已暂停"],
+    ["zh-TW", "正在等待你操作 Lab", "你正在控制 Lab，工作已暫停"],
+  ])("shows neutral machine hand-offs in %s after reload", async (locale, waiting, paused) => {
+    if (locale !== "en") appI18n.addResourceBundle(locale, "app", locale === "zh-CN" ? cn : tw, true, true);
+    await appI18n.changeLanguage(locale);
+    try {
+      for (const requested of [true, false]) {
+        const page = history();
+        const turn_metadata = { machine_handoff: { machine: "Lab", requested } };
+        globalThis.__nyxidAssistantHttpMock = () => json({
+          ...page, messages: [page.messages[0], { ...page.messages[1], turn_metadata }],
+        });
+        const transport = new NyxAgentTransport();
+        await transport.history(id);
+        const messages = transport.session(id).messages;
+        expect(messages.filter(m => m.role === "system")).toMatchObject([
+          { content: requested ? waiting : paused, status: "complete" },
+        ]);
+        expect(messages.at(-2)).toMatchObject({ role: "assistant", status: "complete" });
+        const view = render(createElement(ChatMessageList, { session: transport.session(id), bottomInset: 0 }));
+        expect(screen.getByRole("note")).toHaveTextContent(requested ? waiting : paused);
+        view.unmount();
+      }
+    } finally {
+      await appI18n.changeLanguage("en");
+    }
+  });
+
   it("shows one restart notice after reconnecting to a running or settled reply", async () => {
     const page = history();
     const answer = page.messages.pop()!;

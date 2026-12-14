@@ -137,7 +137,7 @@ impl ToolImages {
         }
         let platform = if row.model.starts_with("nyxid/") {
             Some(
-                crate::services::assistant_platform_model::selection_plan(
+                crate::services::assistant_platform_model::selected_manifest(
                     state,
                     &row.user_id,
                     &row.model,
@@ -186,7 +186,7 @@ impl ToolImages {
         let capabilities = match platform.as_ref() {
             Some(plan) => crate::services::assistant_platform_model::image_capabilities(
                 capabilities,
-                plan.image_limits().as_ref(),
+                plan.image_limits(),
             ),
             None => capabilities,
         };
