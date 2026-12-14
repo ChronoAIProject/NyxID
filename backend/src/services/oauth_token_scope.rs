@@ -17,7 +17,9 @@ pub fn validate_config(
     client_id_param: Option<&str>,
 ) -> AppResult<()> {
     if enabled
-        && (provider_type != "oauth2" || !supports_scopes || client_id_param.is_some_and(|name| name.trim() == "scope"))
+        && (provider_type != "oauth2"
+            || !supports_scopes
+            || client_id_param.is_some_and(|name| name.trim() == "scope"))
     {
         return Err(AppError::ValidationError(
             "Explicit token scopes require an OAuth2 provider with OAuth scopes and a client-ID parameter distinct from scope".into(),
