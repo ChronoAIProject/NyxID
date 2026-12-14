@@ -285,7 +285,7 @@ it("uncertain delivery blocks input and hand-back across reconnect and remount w
   reportPrivacyRefusal(socket, true, "input_delivery_uncertain");
   const notice = screen.getByRole("alert");
   expect(notice).toHaveTextContent("Text may already have arrived.");
-  expect(notice).toHaveTextContent("Restart the NyxID node on this machine and reload this page to recover.");
+  expect(notice).toHaveTextContent("Restart the NyxID node on this machine, then reload this page.");
   expect(notice).toHaveTextContent("The agent may then see text typed before the restart.");
   expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
@@ -360,4 +360,120 @@ it("legacy privacy refusal remains visible across reconnect with honest copy", a
   expect(screen.getByRole("alert")).toHaveTextContent("some text or earlier actions may already have arrived");
   fireEvent.click(screen.getByRole("button", { name: "Take control" }));
   expect(commands(next)).toEqual([]);
+});
+
+it("restores a single restart notice from the connected snapshot with empty tab state", async () => {
+  render(<MachineDesktopPanel nodeId="fresh-recovery-viewer" conversationId="fresh-recovery-conversation" />);
+  const socket = Socket.instances[0]!;
+  socket.message({
+    type: "connected",
+    controller: "returning",
+    session_id: desktopSession,
+    input_recovery: {
+      version: 1,
+      runtime_id: "runtime-1",
+      session_id: desktopSession,
+      delivery_state: "uncertain",
+    },
+    control_wait: { kind: "lease_active", retry_after_ms: 20_000 },
+  });
+  await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
+  expect(screen.getByRole("alert")).toHaveTextContent("Text may already have arrived.");
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Minimise desktop" }));
+  expect(screen.getByRole("alert")).toBeVisible();
+});
+
+function deliverySnapshot(delivery_state: "confirmed" | "in_flight" | "uncertain", runtime_id = "first-runtime") {
+  return { version: 1, runtime_id, session_id: desktopSession, delivery_state };
+}
+
+it("settles a checking refusal without restoring control, and honors late uncertainty", async () => {
+  const socket = await setup("checking-delivery-node");
+  await handBack();
+  socket.message({
+    type: "error", code: "input_delivery_uncertain", error_code: 12426,
+    input_recovery: deliverySnapshot("in_flight"),
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("The control change is paused while the node checks text delivery.");
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
+
+  const owner = { type: "state", controller: "owner", controls: true };
+  socket.message({ ...owner, input_recovery: deliverySnapshot("confirmed", "stray-runtime") });
+  expect(screen.getByRole("alert")).toHaveTextContent("checks text delivery");
+  socket.message({ ...owner, input_recovery: deliverySnapshot("confirmed") });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  const canvas = screen.getByLabelText(/Machine screen/);
+  expect(canvas).toHaveAttribute("tabindex", "-1");
+  expect(canvas).not.toHaveFocus();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
+  expect(inputs(socket)).toEqual([]);
+  expect(commands(socket)).toEqual([{ type: "hand_back", note: "" }]);
+
+  socket.message({ ...owner, input_recovery: deliverySnapshot("uncertain") });
+  socket.message({ ...owner, input_recovery: deliverySnapshot("confirmed") });
+  expect(screen.getByRole("alert")).toHaveTextContent("Text may already have arrived.");
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+
+  const lateMessage = socket.onmessage!;
+  act(() => socket.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1500));
+  const next = Socket.instances[1]!;
+  next.message({
+    type: "connected", session_id: desktopSession, controller: "returning",
+    input_recovery: deliverySnapshot("confirmed", "new-runtime"),
+    control_wait: { kind: "lease_active", retry_after_ms: 5_000 },
+  });
+  await drawFullFrame(next, canvas);
+  act(() => lateMessage({ data: JSON.stringify({ ...owner, input_recovery: deliverySnapshot("uncertain") }) }));
+  expect(screen.queryByText(/Text may already have arrived/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Try Take control again in 5 seconds/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(inputs(next)).toEqual([]);
+  expect(commands(next)).toEqual([]);
+});
+
+it("updates a typed lease wait with a monotonic clock and requires an explicit retry", async () => {
+  render(<MachineDesktopPanel nodeId="lease-countdown-node" />);
+  const socket = Socket.instances[0]!;
+  await connect(socket, "owner");
+  const take = screen.getByRole("button", { name: "Take control" });
+  fireEvent.click(take);
+  socket.message({
+    type: "error", code: "desktop_control_lease_active", error_code: 12425,
+    control_wait: { kind: "lease_active", retry_after_ms: 1_500 },
+  });
+  expect(screen.getByText(/Try Take control again in 2 seconds/)).toBeVisible();
+  expect(screen.getByText(/This node cannot report recovery status/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  expect(take).toBeDisabled();
+  fireEvent.click(take);
+
+  act(() => vi.setSystemTime(Date.now() + 86_400_000));
+  expect(take).toBeDisabled();
+  act(() => vi.advanceTimersByTime(700));
+  expect(screen.getByText(/Try Take control again in 1 seconds/)).toBeVisible();
+  socket.message({
+    type: "state", controller: "owner", controls: false,
+    control_wait: { kind: "lease_active", retry_after_ms: 2_100 },
+  });
+  expect(screen.getByText(/Try Take control again in 3 seconds/)).toBeVisible();
+  act(() => vi.advanceTimersByTime(2_100));
+  expect(screen.getByText(/Control has not changed automatically/)).toBeVisible();
+  expect(take).toBeEnabled();
+  expect(commands(socket)).toEqual([{ type: "take_control" }]);
+  expect(inputs(socket)).toEqual([]);
+  fireEvent.click(take);
+  expect(commands(socket)).toEqual([{ type: "take_control" }, { type: "take_control" }]);
+  expect(screen.getByLabelText(/Machine screen/)).toHaveAttribute("tabindex", "-1");
+
+  socket.message({
+    type: "state", controller: "owner", controls: false,
+    control_wait: { kind: "lease_active", retry_after_ms: 8_000 },
+  });
+  act(() => socket.onclose?.({ code: 1006 }));
+  expect(screen.queryByText(/Try Take control again in/)).not.toBeInTheDocument();
+  expect(take).toBeDisabled();
 });

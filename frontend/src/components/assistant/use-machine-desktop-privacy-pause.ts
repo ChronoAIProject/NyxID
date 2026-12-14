@@ -1,16 +1,14 @@
-import { useCallback, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { DesktopInputError } from "@/lib/machine-desktop";
+import { readControlWait, reduceDelivery, remainingControlSeconds, type ControlWait, type DeliveryHold } from "./machine-desktop-recovery-state";
 
-export type DesktopPrivacyPause =
-  | { readonly kind: "uncertain" }
-  | {
-      readonly kind: "capacity";
-      readonly nodePaused: boolean;
-      readonly textNotInserted: boolean;
-    };
+export type DesktopPrivacyPause = {
+  readonly nodePaused: boolean;
+  readonly textNotInserted: boolean;
+};
 
-// Keep metadata across panel remounts in this tab, scoped to the viewer and desktop.
-const pauses = new Map<string, DesktopPrivacyPause>();
+const capacities = new Map<string, DesktopPrivacyPause>();
+const deliveryHolds = new Map<string, DeliveryHold>();
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -24,24 +22,26 @@ function subscribe(listener: () => void) {
 
 export function useMachineDesktopPrivacyPause(scope: string) {
   const resuming = useRef<string | null>(null);
-  const pause = useSyncExternalStore(subscribe, () => pauses.get(scope), () => undefined);
-  const blocked = useCallback(() => pauses.has(scope), [scope]);
-  const canHandBack = useCallback(() => pauses.get(scope)?.kind !== "uncertain", [scope]);
-  const record = useCallback((refusal: DesktopInputError, holdsControl: boolean) => {
-    const prior = pauses.get(scope);
-    if (refusal.reason === "input_delivery_uncertain") {
-      // A failed hand-back may cancel the local grant before its refusal arrives.
-      if (prior?.kind !== "uncertain") {
-        pauses.set(scope, { kind: "uncertain" });
-        notify();
-      }
-      return true;
-    }
-    if (!holdsControl || refusal.reason !== "redactor_full") return false;
-    if (prior?.kind === "uncertain") return true;
+  const pause = useSyncExternalStore(subscribe, () => capacities.get(scope), () => undefined);
+  const delivery = useSyncExternalStore(subscribe, () => deliveryHolds.get(scope), () => undefined);
+  const blocked = useCallback(() => capacities.has(scope) || deliveryHolds.has(scope), [scope]);
+  const canChangeControl = useCallback(() => !deliveryHolds.has(scope), [scope]);
+  const observeDelivery = useCallback((event: Parameters<typeof reduceDelivery>[1]) => {
+    const prior = deliveryHolds.get(scope);
+    const next = reduceDelivery(prior, event);
+    if (next === prior) return next;
     resuming.current = null;
-    pauses.set(scope, {
-      kind: "capacity",
+    if (next) deliveryHolds.set(scope, next);
+    else deliveryHolds.delete(scope);
+    notify();
+    return next;
+  }, [scope]);
+
+  const record = useCallback((refusal: DesktopInputError, holdsControl: boolean) => {
+    if (!holdsControl || refusal.reason !== "redactor_full") return false;
+    const prior = capacities.get(scope);
+    resuming.current = null;
+    capacities.set(scope, {
       nodePaused: prior?.nodePaused === true || refusal.inputPaused === true,
       textNotInserted: prior?.textNotInserted === true || refusal.textNotInserted === true,
     });
@@ -50,9 +50,10 @@ export function useMachineDesktopPrivacyPause(scope: string) {
   }, [scope]);
 
   const request = useCallback((explicitResume: boolean) => {
-    const current = pauses.get(scope);
+    if (deliveryHolds.has(scope)) return false;
+    const current = capacities.get(scope);
     if (!current) return true;
-    if (current.kind !== "capacity" || !explicitResume || !current.nodePaused) return false;
+    if (!explicitResume || !current.nodePaused) return false;
     resuming.current = scope;
     return true;
   }, [scope]);
@@ -60,11 +61,52 @@ export function useMachineDesktopPrivacyPause(scope: string) {
   const confirm = useCallback(() => {
     if (resuming.current !== scope) return;
     resuming.current = null;
-    if (pauses.get(scope)?.kind !== "capacity") return;
-    pauses.delete(scope);
-    notify();
+    if (!deliveryHolds.has(scope) && capacities.delete(scope)) notify();
   }, [scope]);
 
   const cancel = useCallback(() => { resuming.current = null; }, []);
-  return { pause, blocked, canHandBack, record, request, confirm, cancel, controlBlocked: pause?.kind === "uncertain" };
+  return { pause, delivery, blocked, canChangeControl, observeDelivery, record, request, confirm, cancel };
+}
+
+export function useDesktopControlWait() {
+  const current = useRef<ControlWait | undefined>(undefined);
+  const [wait, setWait] = useState<ControlWait>();
+  const [seconds, setSeconds] = useState(0);
+  const clearWait = useCallback(() => {
+    current.current = undefined;
+    setWait(undefined);
+    setSeconds(0);
+  }, []);
+  const updateWait = useCallback((value: unknown, leaseRefusal = false) => {
+    const now = performance.now();
+    const observed = readControlWait(value, now);
+    const next: ControlWait | undefined = leaseRefusal && observed?.kind !== "lease_active"
+      ? { kind: "unavailable" }
+      : observed;
+    if (!next) return;
+    current.current = next;
+    setWait(next);
+    setSeconds(next.kind === "lease_active" ? remainingControlSeconds(next.until, now) : 0);
+    return next;
+  }, []);
+  const waitingForLease = useCallback(() =>
+    current.current?.kind === "lease_active" && current.current.until > performance.now(), []);
+  useEffect(() => {
+    if (wait?.kind !== "lease_active") return;
+    const deadline = wait.until;
+    const delayUntilNextSecond = (now: number, remaining: number) =>
+      Math.max(1, deadline - now - (remaining - 1) * 1_000);
+    const tick = () => {
+      if (current.current !== wait) return;
+      const now = performance.now();
+      const remaining = remainingControlSeconds(deadline, now);
+      setSeconds(remaining);
+      if (remaining > 0) timer = window.setTimeout(tick, delayUntilNextSecond(now, remaining));
+    };
+    const now = performance.now();
+    const remaining = remainingControlSeconds(deadline, now);
+    let timer = window.setTimeout(tick, remaining ? delayUntilNextSecond(now, remaining) : 0);
+    return () => window.clearTimeout(timer);
+  }, [wait]);
+  return { wait, seconds, updateWait, clearWait, waitingForLease };
 }
