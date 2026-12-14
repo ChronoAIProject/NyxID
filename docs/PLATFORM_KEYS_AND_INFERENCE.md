@@ -116,12 +116,18 @@ uses the existing effect-free API-key validator, preserving parent and child
 `last_used_at` fields as well as their execution authority. The check reuses
 the proxy's metadata-only connection resolver, service allowlist, catalog operation
 policy, shared service-layer LLM operation-scope validator and read-only
-approval-policy resolver. Owner, canonical catalog identity and operation policy
+approval-policy resolver. Operation-scoped callers use the execution guard for
+injected method overrides, including query authentication, base-URL queries and
+default-header names. Non-secret header names come from the admitted connection
+and catalog snapshot; header values are not decoded. Destination selection uses
+the existing metadata-only selector for the fixed operation. Owner, canonical catalog identity and operation policy
 come from the same resolver result; a concurrent connection retarget cannot mix a
 new catalog binding with an older policy. A separate projected read checks catalog
 withdrawal without replacing that binding.
-Explicit Deny remains deny. A required approval is unknown; this check neither
-creates nor consumes approval records or treats an old card as fresh permission.
+Explicit Deny remains deny. Cookie sessions retain execution's approval-prompt
+bypass after that Deny check. A required approval for other supported credentials
+is unknown; this check neither creates nor consumes approval records or treats
+an old card as fresh permission.
 
 The supported route is a direct, catalog-linked AI service with `model_list`
 enabled in inference metadata. Node/pool/target/APEX exchange routes, special

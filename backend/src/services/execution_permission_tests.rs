@@ -765,6 +765,7 @@ fn oauth_refresh_preserves_coverage_but_account_replacement_invalidates() {
         node_id: None,
         user_service_id: "connection".into(),
         has_server_credential: true,
+        default_header_names: Vec::new(),
         api_key_id: Some("credential".into()),
         credential_epoch: 1,
         master_credential_revision: None,

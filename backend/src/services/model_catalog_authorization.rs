@@ -185,12 +185,25 @@ async fn evaluate(
         false,
     )
     .await?;
+    if operation.identity.is_some() {
+        crate::services::agent_operation_scope_service::validate_target_metadata(
+            &resolved.target.auth_method,
+            &resolved.target.auth_key_name,
+            &resolved.target.base_url,
+            resolved.default_header_names.iter().map(String::as_str),
+            "GET",
+        )?;
+    }
     operation.check_outbound(auth, "GET", "models", None, &[], None)?;
-    proxy_authorization::authorize_proxy_operation(
+    let (_, destination) = crate::services::destination_routing::select_target(
         &resolved.target.service,
         "GET",
         &proxy_authorization::CanonicalPath::from_mcp_built("models")?,
     )?;
+    if destination.is_some() {
+        response.reason = "route_unsupported";
+        return Ok(());
+    }
     if let Some(key) = &auth.api_key_id
         && crate::services::proxy_service::read_agent_credential_override_identity(
             &db,
@@ -225,7 +238,7 @@ async fn evaluate(
     response.service_credential_id = authority.credential_id;
     response.service_credential_epoch = authority.credential_epoch;
     response.service_credential_expires_at = authority.credential_expires_at;
-    if policy.required {
+    if policy.required && auth.auth_method != AuthMethod::Session {
         response.reason = "approval_required";
     } else if authority.needs_refresh {
         response.reason = "credential_refresh_required";

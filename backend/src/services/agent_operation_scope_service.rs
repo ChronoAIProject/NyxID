@@ -1736,29 +1736,47 @@ pub(crate) fn limit_changes(current: &ServiceOptions, selection: &OperationSelec
 /// Defaults and credential injection must not change the authorized verb.
 /// Inspect names with a fixed sentinel, never copy credential material.
 pub fn validate_target(target: &super::proxy_service::ProxyTarget, method: &str) -> AppResult<()> {
+    validate_target_metadata(
+        &target.auth_method,
+        &target.auth_key_name,
+        &target.base_url,
+        target
+            .catalog_default_headers
+            .configured()
+            .iter()
+            .chain(&target.user_service_default_headers)
+            .map(|header| header.name.as_str()),
+        method,
+    )
+}
+
+/// Apply the same injected method-override guard without decoding any header values.
+pub(crate) fn validate_target_metadata<'a>(
+    auth_method: &str,
+    auth_key_name: &'a str,
+    base_url: &str,
+    header_names: impl IntoIterator<Item = &'a str>,
+    method: &str,
+) -> AppResult<()> {
     let mut headers = axum::http::HeaderMap::new();
-    for name in target
-        .catalog_default_headers
-        .configured()
-        .iter()
-        .chain(&target.user_service_default_headers)
-        .map(|header| header.name.as_str())
-        .chain(std::iter::once(target.auth_key_name.as_str()))
+    for name in header_names
+        .into_iter()
+        .chain(std::iter::once(auth_key_name))
     {
         if let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
             headers.insert(name, axum::http::HeaderValue::from_static("DELETE"));
         }
     }
-    let base = url::Url::parse(&target.base_url)
+    let base = url::Url::parse(base_url)
         .map_err(|_| AppError::BadRequest("Invalid service URL".into()))?;
     if mcp_service::http_carries_method_override(method, &headers, base.query(), &[])
-        || (target.auth_method == "query"
+        || (auth_method == "query"
             && mcp_service::http_carries_method_override(
                 method,
                 &axum::http::HeaderMap::new(),
                 Some(&format!(
                     "{}={}",
-                    target.auth_key_name,
+                    auth_key_name,
                     if method == "DELETE" { "GET" } else { "DELETE" }
                 )),
                 &[],

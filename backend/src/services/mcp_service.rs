@@ -17294,6 +17294,7 @@ mod tests {
             node_id: None,
             user_service_id: "user-service".to_string(),
             has_server_credential: false,
+            default_header_names: Vec::new(),
             api_key_id: None,
             credential_epoch: 1,
             master_credential_revision: None,

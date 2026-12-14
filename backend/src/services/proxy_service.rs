@@ -2092,6 +2092,8 @@ pub struct UserServiceResolution {
     pub node_id: Option<String>,
     pub user_service_id: String,
     pub has_server_credential: bool,
+    /// Non-secret default-header names from the same admitted connection/catalog snapshot.
+    pub(crate) default_header_names: Vec<String>,
     /// Identity of the UserApiKey injected after resolution. `None` for
     /// no-auth and catalog master-credential paths.
     pub api_key_id: Option<String>,
@@ -3463,6 +3465,11 @@ async fn finish_resolution(
     if let Some((catalog_id, url, spec)) = &catalog_proxy_authorization.managed_target {
         super::catalog_endpoint_service::apply_live_target(&user_service, &mut endpoint, catalog_id, url, spec);
     }
+    let mut default_header_names = catalog_proxy_authorization.default_header_names.clone();
+    default_header_names.extend(
+        user_service.default_request_headers.as_deref().unwrap_or_default()
+            .iter().map(|header| header.name.clone()),
+    );
     let catalog_billing = catalog_proxy_authorization.billing.clone();
     let catalog_service_slug = catalog_proxy_authorization.catalog_slug.clone();
     let apex_catalog =
@@ -3589,6 +3596,7 @@ async fn finish_resolution(
             node_id: None,
             user_service_id: user_service.id.clone(),
             has_server_credential: uses_master_credential,
+            default_header_names,
             api_key_id: None,
             credential_epoch: 1,
             master_credential_revision,
@@ -3642,6 +3650,7 @@ async fn finish_resolution(
             node_id: user_service.node_id.clone(),
             user_service_id: user_service.id.clone(),
             has_server_credential: true,
+            default_header_names,
             api_key_id: None,
             credential_epoch: 1,
             master_credential_revision: None,
@@ -3761,6 +3770,7 @@ async fn finish_resolution(
             node_id: user_service.node_id.clone(),
             user_service_id: user_service.id.clone(),
             has_server_credential,
+            default_header_names,
             api_key_id: Some(api_key.id.clone()),
             credential_epoch: api_key.credential_epoch,
             master_credential_revision: None,
@@ -3834,6 +3844,7 @@ async fn finish_resolution(
         node_id: user_service.node_id.clone(),
         user_service_id: user_service.id.clone(),
         has_server_credential: true,
+        default_header_names,
         api_key_id: Some(api_key.id.clone()),
         credential_epoch: api_key.credential_epoch,
         master_credential_revision: None,
@@ -3907,6 +3918,7 @@ struct CatalogProxyAuthorization {
     concurrency_policy: Option<crate::models::service_concurrency::ServiceConcurrencyPolicy>,
     inference: Option<crate::models::downstream_service::ServiceInference>,
     workspace_destinations_pending: bool,
+    default_header_names: Vec<String>,
     destination_targets: std::collections::BTreeMap<String, String>,
     policy: Option<ProxyOperationPolicy>,
     service_category: Option<String>,
@@ -3991,6 +4003,13 @@ async fn load_catalog_proxy_authorization_for_user_service(
         offering_kind: service.offering_kind,
         concurrency_policy: service.concurrency_policy.clone(),
         inference: service.inference.clone(),
+        default_header_names: service
+            .default_request_headers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|header| header.name.clone())
+            .collect(),
         workspace_destinations_pending: super::destination_routing::workspace_destinations_pending(
             &service,
         ),
@@ -5699,7 +5718,8 @@ fn inject_credential_into_json_body(
 }
 
 /// Reuse the exact execution resolver's live ACL, destination and credential
-/// identity checks without keys or refresh. This metadata-only result omits
+/// identity checks without keys or refresh. It preserves non-secret default-header
+/// names from the admitted snapshots. This metadata-only result omits
 /// default-header values and must never be used to compute approval digests.
 pub(crate) async fn read_connection_authority(
     db: &mongodb::Database,
