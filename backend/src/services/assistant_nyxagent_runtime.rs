@@ -1646,7 +1646,11 @@ async fn drive_owner_turn(
         } else { None };
         if result.error.as_ref().is_some_and(|error| !super::assistant_model_observer::is_policy_failure(error.code)) && !executor_lost(&result) && let Some(mut terminal) = confirmation.and_then(|confirmed| confirmed.terminal) {
             if let Some(prepared) = &instruction_context { terminal.text = prepared.redact(&terminal.text); }
-            if terminal.error.is_none() || result.text.is_empty() { result = terminal; }
+            // A terminal success won the race and carries a reusable binding.
+            // An acknowledgement of our own cancellation is still a hand-off.
+            let handoff_cancel = result.error.as_ref().is_some_and(engine::TurnError::is_machine_handoff)
+                && terminal.error.as_ref().is_some_and(|error| error.code == "cancelled");
+            if terminal.error.is_none() || (result.text.is_empty() && !handoff_cancel) { result = terminal; }
         }
     }
     if result
@@ -1731,6 +1735,10 @@ async fn drive_owner_turn(
 
 /// Bound on the queue's own writes: a stalled write must not hold capacity.
 const QUEUE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a turn has to write its final reply after a machine hand-off before the
+/// worker interrupts it. Long enough for a slower model's short reply, so the
+/// usual path keeps the upstream session.
+pub(crate) const MACHINE_HANDOFF_GRACE: chrono::Duration = chrono::Duration::seconds(20);
 
 pub(crate) fn turn_remaining(row: &AssistantConversation) -> Duration {
     let cap = stream_bounds().turn_cap;
@@ -1953,6 +1961,15 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                         )
                         .into();
                         return error;
+                    }
+                    // Give the tool result (or owner_in_control refusal) time
+                    // to elicit a terminal response and commit the session.
+                    // The same deadline follows the turn across replicas.
+                    if let Some(handoff) = &turn.machine_handoff
+                        && (turn.queued_at.is_some()
+                            || Utc::now() - handoff.requested_at >= MACHINE_HANDOFF_GRACE)
+                    {
+                        return TurnError::internal("turn_timeout", "machine_handoff");
                     }
                     Ok(false)
                 }

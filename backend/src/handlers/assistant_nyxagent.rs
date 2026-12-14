@@ -645,7 +645,15 @@ struct ChannelBotNoticeResponse {
 }
 
 #[derive(Serialize)]
+pub struct MachineHandoffResponse {
+    machine: String,
+    requested: bool,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_handoff: Option<MachineHandoffResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_policy_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -888,6 +896,10 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
+                    machine: handoff.machine,
+                    requested: handoff.requested,
+                }),
                 model_policy_reason: data.model_policy_reason,
                 model_policy_notice: data.model_policy_notice.map(|model| {
                     if model.starts_with("nyxid/") {

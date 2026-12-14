@@ -4281,6 +4281,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         origin: start.origin,
         started_at: now,
         stop_requested: false,
+        machine_handoff: None,
         activities: Vec::new(),
         activity_total: 0,
         attachments: Vec::new(),
@@ -5457,6 +5458,33 @@ pub async fn request_stop(db: &Database, user_id: &str, id: &str) -> AppResult<(
     request_stop_row(db, &existing).await
 }
 
+/// The first hand-off owns the line and deadline. A later takeover cannot
+/// extend the grace period or change an agent request into an unsolicited pause.
+pub(crate) async fn machine_handoff(
+    db: &Database,
+    row: &AssistantConversation,
+    machine: &str,
+    requested: bool,
+) -> AppResult<()> {
+    let Some(turn) = live_turn(row, Utc::now()) else {
+        return Ok(());
+    };
+    db.collection::<AssistantConversation>(CONVERSATIONS)
+        .update_one(
+            doc! {
+                "_id": &row.id, "user_id": &row.user_id,
+                "active_turn.turn_id": &turn.turn_id,
+                "active_turn.stop_requested": false,
+                "active_turn.machine_handoff": bson::Bson::Null,
+            },
+            doc! {"$set": {"active_turn.machine_handoff": {
+                "machine": machine, "requested": requested, "requested_at": bson::DateTime::now(),
+            }}},
+        )
+        .await?;
+    Ok(())
+}
+
 pub enum StopTarget {
     Legacy,
     Scoped(Option<Box<AssistantConversation>>),
@@ -6184,6 +6212,7 @@ pub(crate) async fn finish_turn_inner(
                                 error.response_id = detail.response_id.clone().map(String::into_boxed_str);
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                machine_handoff: None,
                                 model_policy_reason: saved.turn_metadata.as_ref().and_then(|m| m.model_policy_reason.clone()),
                                 model_policy_notice: None,
                                 eligibility_revision: saved.turn_metadata.as_ref().map_or(0, |m| m.eligibility_revision),
@@ -6247,6 +6276,8 @@ artifact_recovery_target: None,
                         &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.member_use
                     )).await?;
                 }
+                let handoff_deadline = current.active_turn.as_ref().is_some_and(|turn| turn.machine_handoff.is_some())
+                    && result.error.as_ref().is_some_and(TurnError::is_machine_handoff);
                 let error = if use_revoked {
                     Some(TurnError::internal("credential_revoked","specialist_access"))
                 } else if current
@@ -6255,6 +6286,8 @@ artifact_recovery_target: None,
                     .is_some_and(|t| t.stop_requested)
                 {
                     Some(TurnError::internal("cancelled", "stop"))
+                } else if handoff_deadline {
+                    None
                 } else {
                     result.error.clone().map(|mut error| {
                         if error.code == "credential_revoked" && current.active_turn.as_ref()
@@ -6284,6 +6317,9 @@ artifact_recovery_target: None,
                     Utc::now().max(reset_at + chrono::Duration::milliseconds(1))
                 });
                 let mut turn_metadata = super::assistant_turn_observability::metadata(turn, settled_at);
+                if error.is_none() {
+                    turn_metadata.machine_handoff.clone_from(&turn.machine_handoff);
+                }
                 turn_metadata.artifact_delivery = artifact_outcome;
                 turn_metadata.work = Some(super::assistant_real_work::evidence(&current, turn, Some(settled_at)));
                 turn_metadata.failure_reason = error.as_ref().and_then(|error|
@@ -6407,7 +6443,10 @@ artifact_recovery_target: None,
                 // A disposable upstream session may retain fetched pixels or
                 // injected document text. Never carry it into another guest's
                 // turn; only the ordinary transcript survives settlement.
-                if channel_guest_media || error.as_ref().is_some_and(|e| !e.preserves_session()) || !credential_alive {
+                // Forced interruption can leave NyxAgent's session recovery_required.
+                // A successful final response instead keeps the normal binding below.
+                let interrupted = handoff_deadline && settled_turn.as_ref().is_some_and(|turn| turn.engine_attempts > 0);
+                if channel_guest_media || interrupted || error.as_ref().is_some_and(|e| !e.preserves_session()) || !credential_alive {
                     current.nyxagent_session_id = None;
                     current.nyxagent_instruction_binding = None;
                     current.nyxagent_last_response_id = None;
@@ -6417,6 +6456,7 @@ artifact_recovery_target: None,
                             Some("cancelled") => "stopped",
                             Some(_) => "turn_failed",
                             None if channel_guest_media => "guest_media_turn",
+                            None if interrupted && credential_alive => "session_lost",
                             None => "credential_replaced",
                         }
                         .into(),
@@ -9848,6 +9888,10 @@ pub(crate) fn diagnostic_code(code: &str) -> Option<&str> {
 }
 
 impl TurnError {
+    pub(super) fn is_machine_handoff(&self) -> bool {
+        self.origin == TurnErrorOrigin::NyxId && self.stage == "machine_handoff"
+    }
+
     /// Reconstruct only fixed visitor copy from a recorded, attributed diagnostic.
     /// Unknown or absent reasons never claim that an owner notice was queued.
     pub fn with_model_route_reason(mut self, reason: Option<&str>) -> Self {
