@@ -3,7 +3,9 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
+import { CreditNotice } from "./credit-notice";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Link2 } from "lucide-react";
@@ -29,6 +31,7 @@ type UploadProps = ComponentProps<typeof UploadComposer>;
 type Props = Omit<UploadProps, "onSend"> & {
   readonly conversation?: NyxAgentConversation;
   readonly agentModel?: string;
+  readonly creditAgent?: string;
   readonly agentId?: string;
   readonly agentOverride?: NyxAgentAccessMode | null;
   readonly onVoiceSettings?: () => void;
@@ -36,12 +39,14 @@ type Props = Omit<UploadProps, "onSend"> & {
 };
 
 /** Key by person + thread: pending guidance must never move with navigation. */
-export function NyxAgentComposer({ conversation, agentModel, agentId, agentOverride, onVoiceSettings, ...props }: Props) {
+export function NyxAgentComposer({ conversation, agentModel, agentId, creditAgent, agentOverride, onVoiceSettings, ...props }: Props) {
   useUiTranslation();
   const [draftModel, setDraftModel] = useState<string>();
   const models = useNyxAgentModels(true, { conversationId: conversation?.id, agentId });
   const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const selectedModel = conversation?.model ?? draftModel ?? agentModel ?? (policy ? "auto" : "nyxagent/chat");
+  const threadCredit = useContext(CreditContext);
+  const draft = useCreditNotice(creditAgent, undefined, selectedModel, props.active);
   const cannotViewImages = modelCannotViewImages(models.data?.find((model) => model.id === selectedModel));
   const [connectionId, setConnectionId] = useState<string>();
   const [connectionPickerOpen, setConnectionPickerOpen] = useState(false);
@@ -175,7 +180,9 @@ export function NyxAgentComposer({ conversation, agentModel, agentId, agentOverr
     }
   }
 
-  return <UploadComposer {...props}
+  return <>
+    <CreditNotice person={draft.person} status={conversation ? threadCredit : draft.status} />
+    <UploadComposer {...props}
     attachmentTriggerRef={attachmentTrigger}
     focusRequest={(props.focusRequest ?? 0) + connectionFocusRequest}
     beforeSend={() => {
@@ -289,5 +296,6 @@ export function NyxAgentComposer({ conversation, agentModel, agentId, agentOverr
         if (code !== "starting") request.current = undefined;
         throw error; // Definite refusal: retain the editable draft.
       } finally { busy.current = false; setSubmitting(false); }
-    }} />;
+    }} />
+  </>;
 }

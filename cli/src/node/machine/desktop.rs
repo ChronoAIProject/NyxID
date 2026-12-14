@@ -23,6 +23,8 @@ mod owner_input;
 use owner_field::OwnerField;
 
 use input_queue::QueuedInput;
+#[cfg(target_os = "linux")]
+pub(super) use native_input::NativeInputError;
 pub(super) use owner_input::DesktopInputFailure;
 #[cfg(any(target_os = "linux", test))]
 pub(super) use owner_input::OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;

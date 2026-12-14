@@ -1,6 +1,7 @@
 import { longMarkdownPrefix, longMarkdownTail, longTranscriptSize, transcriptFixtureText } from "../../../../shared/assistantStreamingFixtures";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
+import { CreditContext } from "@/hooks/use-credit-notice";
 import { CAPACITY_ACKNOWLEDGEMENT } from "@/lib/assistant/capacity-wait";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1673,6 +1674,27 @@ it.each([
   expect(router.state.location.pathname).toBe(path);
 });
 
+
+it.each([true, false])("offers only enabled credit remedies on failed replies (own key %s)", async (own) => {
+  const root = createRootRoute();
+  const route = createRoute({ getParentRoute: () => root, path: "/assistant",
+    validateSearch: withAccountPanelSearch((search) => ({ c: String(search.c ?? "") })),
+    component: () => <CreditContext value={{ level: "low", available: "1", own_key: own, valid_for_ms: 1000 }}>
+      <ChatMessageBubble message={{ ...BASE, status: "error", errorCode: "insufficient_credits" }} />
+    </CreditContext>,
+  });
+  const router = createRouter({ routeTree: root.addChildren([route]),
+    history: createMemoryHistory({ initialEntries: ["/assistant?c=current-chat"] }),
+  });
+  await router.load();
+  render(<RouterProvider router={router} />);
+  const add = await screen.findByRole("button", { name: "Add credits" });
+  expect(Boolean(screen.queryByRole("link", { name: "Use your own model key" }))).toBe(own);
+  fireEvent.click(add);
+  await waitFor(() => expect(router.state.location.search).toMatchObject({
+    c: "current-chat", panel: "billing", panelSection: "billing/topup",
+  }));
+});
 
 describe("message body copy integration", () => {
   it("copies readable assistant text without thinking, activities or controls", async () => {

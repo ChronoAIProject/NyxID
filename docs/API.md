@@ -9685,6 +9685,16 @@ again. With the authoring flag off or fleet readiness blocked, PUT returns
 HTTP 403 `org_agent_access_authoring_unavailable`. The Admin can still read
 the saved lists. See [organization specialist agents](ORG_AGENTS.md).
 
+## Assistant credit notice
+
+`GET /api/v1/assistant/nyxagent/credit-notice` requires a first-party human.
+Supply `agent_id` and either the existing `conversation_id` or a draft
+`model`. The private, non-cacheable response contains `level` (low,
+exhausted, sufficient or null), `available` (exact decimal string when low),
+`valid_for_ms` and `own_key`. A null level supplies no balance evidence.
+An ineligible route returns null. The read creates no financial state.
+See [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
+
 ## Assistant setup handoff presentation
 
 The assistant conversation DTO and client-capability header are defined in the

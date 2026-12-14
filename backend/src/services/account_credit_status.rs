@@ -47,6 +47,18 @@ pub struct Observation {
 }
 
 pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
+    observe_for_service(db, owner, None)
+        .await
+        .map(|(obs, _)| obs)
+}
+
+/// Read model-eligible grants in the wallet snapshot. The public account
+/// observation remains wallet-only and never scans grants.
+pub(crate) async fn observe_for_service(
+    db: &Database,
+    owner: &str,
+    service: Option<(&str, &str)>,
+) -> AppResult<(Observation, Credits)> {
     // Determine audience membership before opening the read-only snapshot.
     let targets = billing::allowances::account_status_target_clauses(db, owner).await?;
     let mut session = db.client().start_session().await?;
@@ -54,7 +66,7 @@ pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
         .start_transaction()
         .read_concern(ReadConcern::snapshot())
         .await?;
-    let result: AppResult<Observation> = async {
+    let result: AppResult<(Observation, Credits)> = async {
         let wallet = db
             .collection::<BillingWallet>(WALLETS)
             .find_one(doc! {"owner_id": owner})
@@ -151,7 +163,23 @@ pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
                 )
             }
         };
-        Ok(Observation {
+        let mut grants = Credits::ZERO;
+        if let Some((id, slug)) = service
+            && freshness == "current" && matches!(wallet_status, "available" | "exhausted")
+        {
+            use crate::models::credit_grant::{CreditGrant, COLLECTION_NAME};
+            let mut active = db.collection::<CreditGrant>(COLLECTION_NAME)
+                .find(billing::grants::active_for_user_filter(owner, now))
+                .session(&mut session).await?;
+            while let Some(grant) = active.next(&mut session).await.transpose()? {
+                if billing::grants::service_scope_applies(&grant.scope, Some(id), Some(slug)) {
+                    grants = grants.checked_add(billing::service_limits::available_for_service(
+                        &grant, Some(id), Some(slug),
+                    )?)?;
+                }
+            }
+        }
+        Ok((Observation {
             version: 1,
             owner_id: owner.into(),
             wallet_status,
@@ -163,7 +191,7 @@ pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
             unit: "credits",
             fractional_digits: 12,
             allowances,
-        })
+        }, grants))
     }
     .await;
     // No transaction has writes. Abort releases the snapshot without committing state.

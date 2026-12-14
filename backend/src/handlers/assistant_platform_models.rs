@@ -20,6 +20,44 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreditQuery {
+    agent_id: String,
+    conversation_id: Option<String>,
+    model: Option<String>,
+}
+
+pub(crate) async fn credit_notice(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<CreditQuery>,
+) -> AppResult<impl IntoResponse> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    if query.conversation_id.is_some() == query.model.is_some()
+        || query.model.as_deref().is_some_and(|m| {
+            !crate::services::assistant_nyxagent::valid_model(m)
+                && !crate::services::assistant_model_policy::automatic(m)
+        })
+    {
+        return Err(AppError::ValidationError(
+            "Expected a conversation or draft model".into(),
+        ));
+    }
+    let status = Box::pin(crate::services::assistant_credit_notice::web(
+        &state,
+        &auth.user_id.to_string(),
+        &query.agent_id,
+        query.conversation_id.as_deref(),
+        query.model.as_deref(),
+    ))
+    .await;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(status),
+    ))
+}
+
 fn header<'a>(headers: &'a HeaderMap, name: &str) -> AppResult<&'a str> {
     headers
         .get(name)
