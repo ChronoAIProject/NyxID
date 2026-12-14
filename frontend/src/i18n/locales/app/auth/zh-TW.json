@@ -211,6 +211,7 @@
   "If anything looks unfamiliar, reject it.": "如有任何不熟悉的內容，請拒絕。",
   "If this account needs verification, a new link will be sent. Check your inbox.": "如果此帳號需要驗證，我們會傳送新連結。請查看收件匣。",
   "If this issue persists, contact the application developer.": "如果此問題仍然存在，請聯絡應用程式開發人員。",
+  "In AI Services, connect any available services you want to use. Then sign in again from the app to review them.": "在「AI 服務」中連接你想使用的可用服務，然後從應用程式重新登入，即可查看這些服務。",
   "Included permissions": "包含的權限",
   "Includes future platform services. ": "包括未來的平台服務。 ",
   "Invalid CLI Auth Request": "無效的 CLI 驗證請求",
@@ -401,6 +402,7 @@
   "The upstream provider controls what this API key can do. Its permissions are unavailable here.": "此 API key 的權限由上游服務供應商控制，無法在此檢視。",
   "These counts do not limit access.": "這些數量不限制存取權限。",
   "These services are required to continue. Cancel if you do not want to grant access.": "需要這些服務才能繼續。如果你不想授予存取權限，請取消。",
+  "These services requested by the app are not connected or unavailable for your account.": "應用程式要求的下列服務尚未連接，或你的帳號無法使用。",
   "These services stay authorized from an earlier approval. {{services}}": "以下服務保留先前的授權。{{services}}",
   "This app may receive the account information above and use the services you approve. Continue only if you trust it.": "此應用程式可能會接收上述帳戶資訊，並使用你核准的服務。請只在信任此應用程式時繼續。",
   "This app may receive the account information above and use the services you approve. You can revoke access later from Authorized Applications.": "此應用程式可能會接收上述帳號資訊並使用你核准的服務。你之後可以在「已授權的應用程式」中撤銷存取權限。",
@@ -493,6 +495,5 @@
   "{{service}}: {{label}}": "{{service}}：{{label}}",
   "{{value1}} (deleted)": "{{value1}}（已刪除）",
   "{{value1}} is required by this app but is not connected to your NyxID account. Connect it, then retry authorization.": "此應用程式需要 {{value1}}，但它尚未連結到你的 NyxID 帳號。請先連結，然後重試授權。",
-  "{{value}} permissions": "{{value}} 項權限",
-  "— requested by this app, but you have no matching service in your account.": "— 此應用程式請求，但你的帳號中沒有符合的服務。"
+  "{{value}} permissions": "{{value}} 項權限"
 }
