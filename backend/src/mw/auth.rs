@@ -2019,14 +2019,6 @@ pub fn relay_scope_from_claims(
     )
 }
 
-/// Verify the agent API key a relay token was minted from is still active.
-///
-/// Relay tokens (`X-NyxID-User-Token`) are stateless JWTs delivered to a
-/// client-controlled callback URL and accepted as ordinary bearer auth on the
-/// proxy/LLM surfaces. Without this check the token stayed valid for its full
-/// TTL even after the agent key was deleted/deactivated (API keys are
-/// soft-deleted via `is_active = false`). Requiring a live agent key gives
-/// operators a real revocation lever and fails closed if the id is absent.
 async fn validate_request_api_key(
     db: &mongodb::Database,
     raw: &str,
@@ -2053,6 +2045,14 @@ async fn validate_request_api_key(
     }
 }
 
+/// Verify the agent API key a relay token was minted from is still active.
+///
+/// Relay tokens (`X-NyxID-User-Token`) are stateless JWTs delivered to a
+/// client-controlled callback URL and accepted as ordinary bearer auth on the
+/// proxy/LLM surfaces. Without this check the token stayed valid for its full
+/// TTL even after the agent key was deleted/deactivated (API keys are
+/// soft-deleted via `is_active = false`). Requiring a live agent key gives
+/// operators a real revocation lever and fails closed if the id is absent.
 pub async fn ensure_relay_agent_key_active(
     db: &mongodb::Database,
     claims: &crate::crypto::jwt::Claims,
