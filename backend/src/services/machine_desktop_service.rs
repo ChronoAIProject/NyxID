@@ -11,6 +11,9 @@ use mongodb::{
 };
 use nyxid_machine::desktop::Display;
 
+mod lease;
+pub(crate) use lease::{control_wait, refresh, take};
+
 pub fn supports_context_desktop(node: &crate::models::node::Node) -> bool {
     node.machine.as_ref().is_some_and(|profile| {
         profile.authority_v2() && profile.separated.as_ref().is_some_and(|s| s.available)
@@ -65,6 +68,19 @@ pub async fn get(db: &Database, node: &str) -> AppResult<Option<MachineDesktop>>
         row.node_id = row.id.clone();
     }
     Ok(row)
+}
+
+pub(crate) async fn current_row(
+    db: &Database,
+    identity: &MachineDesktop,
+) -> AppResult<Option<MachineDesktop>> {
+    Ok(get(db, &identity.id).await?.filter(|row| {
+        row.session_id == identity.session_id
+            && row.user_id == identity.user_id
+            && row.node_id == identity.node_id
+            && row.context_id == identity.context_id
+            && row.display == identity.display
+    }))
 }
 
 pub async fn agent_display_allowed(db: &Database, node: &str, display: Display) -> AppResult<()> {
@@ -341,35 +357,6 @@ pub async fn request(
     .await
 }
 
-pub async fn take(db: &Database, row: &MachineDesktop, viewer: &str) -> AppResult<MachineDesktop> {
-    transition(
-        db,
-        row,
-        doc! {
-            "$or":[{
-                "status":{
-                    "$in":["agent","requested"]
-                }
-            },{
-                "status":{
-                    "$in":["owner","taking","returning"]
-                },"controller_expires_at":{
-                    "$lte":bson::DateTime::now()
-                }
-            },{
-                "status":"owner","controller":viewer
-            }]
-        },
-        doc! {
-            "status":"taking",
-            "reason":bson::Bson::Null,
-            "controller":viewer,
-            "controller_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(40))
-        },
-    )
-    .await
-}
-
 pub async fn controlled(
     db: &Database,
     row: &MachineDesktop,
@@ -433,21 +420,6 @@ pub async fn touch(db: &Database, row: &MachineDesktop) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn refresh(db: &Database, row: &MachineDesktop, viewer: &str) -> AppResult<()> {
-    db.collection::<MachineDesktop>(COLLECTION_NAME).update_one(doc!{
-        "_id":&row.id,
-        "session_id":&row.session_id,
-        "controller":viewer,
-        "status":"owner"
-    },doc!{
-        "$set":{
-            "updated_at":bson::DateTime::now(),
-            "controller_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(40))
-        }
-    }).await?;
-    Ok(())
-}
-
 async fn transition(
     db: &Database,
     row: &MachineDesktop,
@@ -487,217 +459,4 @@ async fn acknowledge(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn display_control_is_independent_and_legacy_rows_keep_node_identity() {
-        let db =
-            crate::test_utils::connect_transaction_test_database("machine_display_control").await;
-        // Node registration fences the live issuing account.
-        db.collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
-            .insert_one(crate::test_utils::test_user(
-                "owner",
-                crate::models::user::UserType::Person,
-            ))
-            .await
-            .unwrap();
-        let secure = open(&db, "owner", "machine", Some("thread")).await.unwrap();
-        let dev = open_display(&db, "owner", "machine", Some("thread"), Display::Dev)
-            .await
-            .unwrap();
-        let (_, token, _) = super::super::node_service::create_registration_token(
-            &db,
-            "owner",
-            "context-machine",
-            100,
-            300,
-        )
-        .await
-        .unwrap();
-        let keys = crate::test_utils::test_encryption_keys();
-        let (mut node, _, _) = super::super::node_service::register_node(&db, &keys, &token, None)
-            .await
-            .unwrap();
-        node.id = "machine".into();
-        node.machine = Some(nyxid_machine::MachineProfile {
-            authority_versions: vec![2],
-            separated: Some(nyxid_machine::context::Support {
-                available: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        db.collection::<crate::models::node::Node>(crate::models::node::COLLECTION_NAME)
-            .insert_one(node)
-            .await
-            .unwrap();
-        for context in ["context-a", "context-b"] {
-            db.collection::<bson::Document>(crate::models::machine_access::CONTEXTS)
-                .insert_one(
-                    doc! {"_id": context, "node_id": "machine", "owner_id": "owner",
-                    "actor_id": "owner", "mode": "separated"},
-                )
-                .await
-                .unwrap();
-        }
-        let context_secure = open_display_for_context(
-            &db,
-            "owner",
-            "machine",
-            Some("thread"),
-            Some("context-a"),
-            Display::Secure,
-        )
-        .await
-        .unwrap();
-        let context_dev = open_display_for_context(
-            &db,
-            "owner",
-            "machine",
-            Some("thread"),
-            Some("context-b"),
-            Display::Secure,
-        )
-        .await
-        .unwrap();
-        assert_ne!(secure.session_id, dev.session_id);
-        assert_ne!(context_secure.id, context_dev.id);
-        assert!(context_secure.id.contains("context-a"));
-        assert_eq!(secure.id, Display::Secure.key("machine"));
-        let context_a_owner = take(&db, &context_secure, "context-a-owner").await.unwrap();
-        controlled(&db, &context_a_owner, "context-a-owner")
-            .await
-            .unwrap();
-        assert!(
-            agent_display_allowed_for_context(&db, "machine", Display::Secure, Some("context-a"))
-                .await
-                .is_err()
-        );
-        agent_display_allowed_for_context(&db, "machine", Display::Secure, Some("context-b"))
-            .await
-            .unwrap();
-        assert_eq!(dev.node_id, "machine");
-        let taken = take(&db, &dev, "viewer").await.unwrap();
-        controlled(&db, &taken, "viewer").await.unwrap();
-        agent_display_allowed(&db, "machine", Display::Secure)
-            .await
-            .unwrap();
-        assert!(
-            agent_display_allowed(&db, "machine", Display::Dev)
-                .await
-                .is_err()
-        );
-        assert!(
-            agent_allowed(&db, "machine").await.is_err(),
-            "shell/files must protect both desktops"
-        );
-        db.collection::<MachineDesktop>(COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":"machine"},
-                doc! {"$unset":{"node_id":"","display":""}},
-            )
-            .await
-            .unwrap();
-        let rows = list(&db, "owner", Some("thread")).await.unwrap();
-        assert_eq!(rows.len(), 4);
-        assert!(rows.iter().all(|row| row.node_id == "machine"));
-        assert_eq!(
-            rows.iter().filter(|row| row.context_id.is_none()).count(),
-            2
-        );
-        db.drop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn controller_races_recover_without_releasing_agent_authority() {
-        let db =
-            crate::test_utils::connect_transaction_test_database("machine_desktop_control").await;
-        let row = open(&db, "owner", "machine", Some("thread")).await.unwrap();
-        agent_allowed(&db, "machine").await.unwrap();
-        let requested = request(&db, &row, "Please sign in").await.unwrap();
-        assert!(matches!(
-            agent_allowed(&db, "machine").await,
-            Err(AppError::MachineOwnerInControl)
-        ));
-        assert!(open(&db, "other", "machine", None).await.is_err());
-        let (a, b) = tokio::join!(
-            take(&db, &requested, "tab-a"),
-            take(&db, &requested, "tab-b")
-        );
-        assert_ne!(a.is_ok(), b.is_ok(), "one controller wins atomically");
-        let taken = a.or(b).unwrap();
-        assert!(taken.reason.is_none());
-        let viewer = taken.controller.as_deref().unwrap();
-        assert!(controlled(&db, &taken, "wrong-tab").await.is_err());
-        let owner = controlled(&db, &taken, viewer).await.unwrap();
-        assert_eq!(
-            owner.revision, taken.revision,
-            "input uses the node's acknowledged revision"
-        );
-        assert!(release(&db, &owner, "wrong-tab", "done").await.is_err());
-        let releasing = release(&db, &owner, viewer, "logged in").await.unwrap();
-        assert!(agent_allowed(&db, "machine").await.is_err());
-        let returned = returned(&db, &releasing).await.unwrap();
-        assert_eq!(returned.revision, releasing.revision);
-        assert_eq!(returned.handback_note.as_deref(), Some("logged in"));
-        assert!(returned.reason.is_none());
-        assert!(returned.revision > taken.revision);
-        agent_allowed(&db, "machine").await.unwrap();
-        // A replica dying between the durable claim and the node ack must be
-        // recoverable by the human, while the agent remains locked out.
-        let stalled = take(&db, &returned, "dead-tab").await.unwrap();
-        db.collection::<MachineDesktop>(COLLECTION_NAME).update_one(doc!{"_id":"machine"},doc!{
-            "$set":{
-                "controller_expires_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(1))
-            }
-        }).await.unwrap();
-        assert!(agent_allowed(&db, "machine").await.is_err());
-        let recovered = take(&db, &stalled, "new-tab").await.unwrap();
-        assert_eq!(recovered.controller.as_deref(), Some("new-tab"));
-        assert!(recovered.revision > stalled.revision);
-        assert!(controlled(&db, &stalled, "dead-tab").await.is_err());
-        db.drop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn idle_viewers_do_not_reserve_an_org_machine_forever() {
-        let db = crate::test_utils::connect_transaction_test_database("machine_desktop_idle").await;
-        let row = open(&db, "admin-one", "machine", Some("thread-one"))
-            .await
-            .unwrap();
-        db.collection::<MachineDesktop>(COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":"machine"},
-                doc! {
-                    "$set":{
-                        "updated_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(41))
-                    }
-                },
-            )
-            .await
-            .unwrap();
-        assert!(list(&db, "admin-one", None).await.unwrap().is_empty());
-        let next = open(&db, "admin-two", "machine", Some("thread-two"))
-            .await
-            .unwrap();
-        assert_ne!(row.session_id, next.session_id);
-        let taking = take(&db, &next, "tab").await.unwrap();
-        controlled(&db, &taking, "tab").await.unwrap();
-        db.collection::<MachineDesktop>(COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":"machine"},
-                doc! {
-                    "$set":{
-                        "updated_at":bson::DateTime::from_chrono(Utc::now()-Duration::hours(1))
-                    }
-                },
-            )
-            .await
-            .unwrap();
-        assert!(
-            open(&db, "admin-one", "machine", None).await.is_err(),
-            "idle owner sessions never silently return to the agent"
-        );
-        db.drop().await.unwrap();
-    }
-}
+mod tests;

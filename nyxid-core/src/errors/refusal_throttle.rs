@@ -140,6 +140,8 @@ impl AppError {
             | Self::MachineComputerUnavailable
             | Self::MachineOwnerInControl
             | Self::MachineBrowserUnavailable
+            | Self::MachineDesktopLeaseActive { .. }
+            | Self::MachineDesktopInputUncertain(_)
             | Self::MachineDriverRestarting
             | Self::MachineDisplayUnavailable
             | Self::MachineTurnStopped
