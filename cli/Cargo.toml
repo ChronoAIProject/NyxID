@@ -124,4 +124,4 @@ wiremock = "0.6"
 x11rb = { version = "0.14", features = ["xtest", "xfixes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-screencapturekit = "11"
+screencapturekit = "12"
