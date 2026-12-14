@@ -341,6 +341,72 @@ async fn proven_pre_dispatch_refusal_protects_only_the_confirmed_field() {
 }
 
 #[tokio::test]
+async fn queued_chunk_requires_a_fresh_grant_after_canceled_delivery() {
+    use super::super::native_input::NativeInputError;
+
+    let field = Arc::new(SyncMutex::new(String::new()));
+    let native = field.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let entered = started.clone();
+    let (resume, delayed) = std::sync::mpsc::channel();
+    let delayed = SyncMutex::new(delayed);
+    let fixture = TestDesktopFixture::new(Arc::new(move |_, args| {
+        let value = args["text"].as_str().unwrap();
+        if value == A {
+            entered.notify_one();
+            delayed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            return Err(NativeInputError::not_started(DesktopInputFailure::InputRefused).into());
+        }
+        native.lock().unwrap().push_str(value);
+        Ok(())
+    }))
+    .await;
+
+    let runtime = fixture.runtime.clone();
+    let first = text(&fixture, A);
+    let task = tokio::spawn(async move { runtime.desktop_input(&first).await });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let second = text(&fixture, B);
+    let queued = fixture.runtime.desktop_input(&second);
+    tokio::pin!(queued);
+    assert!(futures::poll!(&mut queued).is_pending());
+
+    assert_control_refused(&fixture, 2, false, "in_flight").await;
+    resume.send(()).unwrap();
+    let canceled = task.await.unwrap().unwrap_err();
+    assert_eq!(
+        canceled.downcast_ref::<DesktopInputFailure>(),
+        Some(&DesktopInputFailure::ControllerChanged),
+    );
+    assert_open_recovery(&fixture, "confirmed").await;
+    let refused = queued
+        .await
+        .expect_err("the old grant must reject queued input");
+    assert_eq!(
+        refused.downcast_ref::<DesktopInputFailure>(),
+        Some(&DesktopInputFailure::ControllerChanged),
+    );
+    assert!(field.lock().unwrap().is_empty());
+    assert!(fixture.runtime.owner_in_control());
+
+    fixture
+        .runtime
+        .desktop_control(&control(&fixture, 2, true))
+        .await
+        .unwrap();
+    let mut fresh = text(&fixture, B);
+    fresh["revision"] = json!(2);
+    fixture.runtime.desktop_input(&fresh).await.unwrap();
+    assert_eq!(*field.lock().unwrap(), B);
+}
+
+#[tokio::test]
 async fn undelivered_paste_reports_refusal_without_pausing_input() {
     let field = Arc::new(SyncMutex::new(String::new()));
     let native = field.clone();
