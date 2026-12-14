@@ -44,6 +44,7 @@ async fn failed_chunk(partial: bool) {
         if value == B {
             if partial {
                 native.lock().unwrap().push_str(&B[..7]);
+                return Err(DesktopInputFailure::PasteNotAccepted.into());
             }
             bail!("synthetic native delivery failure");
         }
@@ -369,8 +370,10 @@ async fn undelivered_paste_reports_refusal_without_pausing_input() {
         json!({
             "tool": "", "event": "input_error", "input_tool": "type_text",
             "reason": "paste_not_accepted", "code": 12407,
+            "input_recovery": recovery(&fixture, "confirmed"),
         }),
     );
+    assert_open_recovery(&fixture, "confirmed").await;
     assert_eq!(*field.lock().unwrap(), A);
 
     fixture
