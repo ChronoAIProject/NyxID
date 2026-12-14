@@ -733,8 +733,9 @@ Each allowance contains `id`, `service_id`, `metric`, `available_quantity`,
 wallet credits and are never summed across metrics or services.
 
 Financial rows share one read-only MongoDB snapshot on the primary. Allowance
-audiences are resolved immediately before that snapshot. Missing current periods
-are projected from the definition without creating rows. The response contains
+audiences are resolved immediately before that snapshot. Current allowance periods
+are fetched together in one bounded batch. Missing periods are projected from the
+definition without creating rows. The response contains
 at most 128 applicable allowances; overflow returns unavailable rather than a
 partial observation. A wallet whose provider synchronization is older than 300
 seconds, or dated in the future, is stale. This is an observation of locally

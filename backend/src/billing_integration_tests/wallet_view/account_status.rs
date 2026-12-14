@@ -76,6 +76,69 @@ async fn account_status_running_http_observes_money_and_allowances_without_write
             .unwrap(),
         0
     );
+    // The supported maximum mixes existing and absent periods without materializing rows.
+    let mut definitions = vec![allowance.clone()];
+    for _ in 1..128 {
+        let mut definition = allowance.clone();
+        definition.id = Uuid::new_v4().to_string();
+        definitions.push(definition);
+    }
+    db.collection::<UsageAllowance>("usage_allowances")
+        .insert_many(&definitions[1..])
+        .await
+        .unwrap();
+    let window = crate::services::billing::allowances::allowance_window(
+        allowance.recurrence,
+        allowance.created_at,
+        now,
+    );
+    for (definition, consumed, reserved) in [
+        (&definitions[0], 25_i64, 15_i64),
+        (&definitions[127], 120, 5),
+    ] {
+        db.collection::<Document>("usage_allowance_periods").insert_one(doc! {
+            "_id": crate::services::billing::allowances::period_id(&definition.id, &owner, window.start),
+            "allowance_id": &definition.id, "owner_user_id": &owner,
+            // An older total must not override the current definition's floor.
+            "total_quantity":500_i64, "consumed_quantity":consumed, "reserved_quantity":reserved,
+            "period_start": bson::DateTime::from_chrono(window.start),
+            "period_end": window.end.map(bson::DateTime::from_chrono),
+            "created_at": bson::DateTime::from_chrono(now), "updated_at": bson::DateTime::from_chrono(now),
+        }).await.unwrap();
+    }
+    let periods = || async {
+        db.collection::<Document>("usage_allowance_periods")
+            .find(doc! {})
+            .sort(doc! {"_id":1})
+            .await
+            .unwrap()
+            .try_collect::<Vec<Document>>()
+            .await
+            .unwrap()
+    };
+    let periods_before = periods().await;
+    let money_before = financial_state(&db).await;
+    let response = client.get(&url).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    let projected = body["allowances"].as_array().unwrap();
+    assert_eq!(projected.len(), 128);
+    for definition in &definitions {
+        let item = projected
+            .iter()
+            .find(|item| item["id"] == definition.id)
+            .unwrap();
+        let expected = if definition.id == definitions[0].id {
+            60
+        } else if definition.id == definitions[127].id {
+            0
+        } else {
+            100
+        };
+        assert_eq!(item["available_quantity"], expected);
+    }
+    assert_eq!(financial_state(&db).await, money_before);
+    assert_eq!(periods().await, periods_before);
     let response = client
         .get(format!("{url}?owner_id={stranger}"))
         .bearer_auth(&token)

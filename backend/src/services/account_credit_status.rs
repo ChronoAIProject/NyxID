@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{Database, bson::doc, options::ReadConcern};
 use serde::Serialize;
+use std::collections::HashMap;
 
 pub const READ_SCOPE: &str = "billing:credits:read";
 pub const MAX_AGE_SECONDS: i64 = 300;
@@ -75,28 +76,46 @@ pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
             ));
         }
         let now = Utc::now();
-        let mut allowances = Vec::with_capacity(definitions.len());
-        for definition in definitions {
-            let window = billing::allowances::allowance_window(
-                definition.recurrence,
-                definition.created_at,
-                now,
-            );
-            let id = billing::allowances::period_id(&definition.id, owner, window.start);
-            let period = db
-                .collection::<UsageAllowancePeriod>(PERIODS)
-                .find_one(doc! {"_id": id, "owner_user_id": owner})
+        let windows: Vec<_> = definitions
+            .into_iter()
+            .map(|definition| {
+                let window = billing::allowances::allowance_window(
+                    definition.recurrence,
+                    definition.created_at,
+                    now,
+                );
+                let id = billing::allowances::period_id(&definition.id, owner, window.start);
+                (definition, window, id)
+            })
+            .collect();
+        let mut periods: HashMap<String, UsageAllowancePeriod> = if windows.is_empty() {
+            HashMap::new()
+        } else {
+            db.collection::<UsageAllowancePeriod>(PERIODS)
+                .find(doc! {
+                    "_id": {"$in": windows.iter().map(|(_, _, id)| id.as_str()).collect::<Vec<_>>()},
+                    "owner_user_id": owner,
+                })
                 .session(&mut session)
-                .await?;
-            // Match admission's current-definition floor without creating or updating a period.
-            let available = period.map_or(definition.quantity, |p| {
-                definition
-                    .quantity
-                    .max(p.consumed_quantity.saturating_add(p.reserved_quantity))
-                    .saturating_sub(p.consumed_quantity)
-                    .saturating_sub(p.reserved_quantity)
-                    .max(0)
-            });
+                .await?
+                .stream(&mut session)
+                .map_ok(|period| (period.id.clone(), period))
+                .try_collect()
+                .await?
+        };
+        let mut allowances = Vec::with_capacity(windows.len());
+        for (definition, window, id) in windows {
+            // Match admission's current-definition floor in memory, without writing a period.
+            let available = periods
+                .remove(&id)
+                .map_or(definition.quantity, |mut period| {
+                    period.total_quantity = definition.quantity.max(
+                        period
+                            .consumed_quantity
+                            .saturating_add(period.reserved_quantity),
+                    );
+                    billing::allowances::available_period_quantity(&period)
+                });
             allowances.push(Allowance {
                 id: definition.id,
                 service_id: definition.service_id,
