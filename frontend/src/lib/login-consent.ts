@@ -342,6 +342,14 @@ export function removeOptionalExtras(
       filters.permissions.includes(scope) ||
       (scope === "proxy" && allowedServices.size > 0),
   );
+  if (
+    draft.scopes.includes("admin") &&
+    !scopes.includes("admin") &&
+    filters.permissions.includes("write") &&
+    !scopes.includes("write")
+  ) {
+    scopes.push("write");
+  }
   return {
     ...draft,
     scopes: scopes.length ? scopes : ["read"],
