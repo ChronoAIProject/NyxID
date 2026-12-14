@@ -239,7 +239,7 @@ describe("remove optional extras", () => {
     );
   });
 
-  it("reports write missing after removing unrequested admin", () => {
+  it("keeps requested write when removing admin that supplied it", () => {
     const filters = { ...emptyRequested(), permissions: ["write"] };
     const context = {
       original: filters,
@@ -251,10 +251,27 @@ describe("remove optional extras", () => {
       { ...newApiKeyDefaults(), scopes: ["admin"] },
       context,
     );
-    expect(reduced.scopes).toEqual(["read"]);
-    expect(reviewDraft(reduced, context).missing).toContainEqual({
-      kind: "scope",
-      scope: "write",
-    });
+    expect(reduced.scopes).toEqual(["write"]);
+    expect(reviewDraft(reduced, context).missing).toEqual([]);
+    expect(removeOptionalExtras(reduced, context)).toEqual(reduced);
   });
+
+  it.each([
+    { requested: ["admin"], selected: ["admin"], reduced: ["admin"] },
+    { requested: ["admin", "write"], selected: ["admin"], reduced: ["admin"] },
+    { requested: [], selected: ["admin"], reduced: ["read"] },
+    { requested: ["write"], selected: ["read"], reduced: ["read"] },
+    { requested: ["write"], selected: ["admin", "write"], reduced: ["write"] },
+  ] as const)(
+    "reduces selected scopes $selected to $reduced for matching filters $requested",
+    ({ requested, selected, reduced }) => {
+      const original = emptyRequested();
+      const filters = { ...original, permissions: [...requested] };
+      const result = removeOptionalExtras(
+        { ...newApiKeyDefaults(), scopes: [...selected] },
+        { original, filters, inventory: loginInventory(), actor: "user" },
+      );
+      expect(result.scopes).toEqual(reduced);
+    },
+  );
 });
