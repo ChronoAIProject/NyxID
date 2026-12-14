@@ -134,9 +134,11 @@ single-value parameters fail visibly. `key_name`/`key_source` require agent mode
 Unknown provider permissions and services remain unresolved until the approver
 corrects or removes the matching filters. The original hints remain visible.
 New drafts start with requested scopes and disclose proxy as a dependency for
-service requirements, including bare provider filters. With no requirements,
-creation waits for an explicit scope choice such as “Use built-in read only”.
-Only the approver's final confirmation authorizes the grant.
+service requirements, including bare provider filters. With no scope or service
+hints, the main review offers “Use built-in read only” and “Use your connected
+services”. The second choice selects proxy and includes built-in read.
+Creation waits for a scope choice. Only the approver's final confirmation
+authorizes the grant.
 
 Never trust URL-supplied owner/org IDs, actual service/node UUIDs, key IDs, allow-all
 flags, capability flags, provider grants, consent snapshots, authentication kinds,

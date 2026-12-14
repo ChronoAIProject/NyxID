@@ -239,6 +239,7 @@
   "Known published operations include {{read}} read, {{write}} write, {{remove}} delete, and {{unclassified}} unclassified.": "已知的已發佈操作包含 {{read}} 項讀取、{{write}} 項寫入、{{remove}} 項刪除與 {{unclassified}} 項未分類操作。",
   "Last used:": "上次使用：",
   "Legacy grant": "舊版授權",
+  "Let the agent use service connections you grant through NyxID. Built-in read is included.": "允許代理程式透過 NyxID 使用你授權的服務連線，並包含內建讀取權限。",
   "Loading authorization request...": "正在載入授權請求...",
   "Loading sign-in methods...": "正在載入登入方法...",
   "Loading your approved account...": "正在載入你已核准的帳號...",

@@ -231,12 +231,13 @@ for (const colorScheme of ["light", "dark"] as const) {
 
 for (const flow of ["device", "agent-key"] as const) {
   for (const scenario of [
-    { query: "", scopes: "read", ids: [] },
+    { query: "", choice: "Use built-in read only", scopes: "read", ids: [] },
+    { query: "", choice: "Use your connected services", scopes: "proxy", ids: [] },
     { query: "&permissions=proxy", scopes: "proxy", ids: [] },
     { query: "&service_permissions=github::repo:read", scopes: "proxy", ids: ["svc"] },
     { query: "&permissions=proxy,write", scopes: "write proxy", ids: [], narrow: true },
   ]) {
-    test(`${flow} submits the reviewed new grant for ${scenario.query || "no hints"}`, async ({ page }) => {
+    test(`${flow} submits the reviewed new grant for ${scenario.choice ?? scenario.query}`, async ({ page }) => {
       const requests = await fixture(page, true, false, true, loginInventory(), flow);
       await page.goto(`/login/${flow}?user_code=ABCDEFGH&login_type=agent&key_source=new&key_name=Review+key&expiry_days=30${scenario.query}`);
       await restricted(page);
@@ -244,9 +245,25 @@ for (const flow of ["device", "agent-key"] as const) {
       const submit = page.getByRole("button", { name: "Create key & approve device" });
       const nyxid = page.getByLabel("NyxID access", { exact: true });
       await expect(nyxid.getByRole("checkbox", { name: "read", exact: true })).toHaveCount(0);
-      if (!scenario.query) {
+      if (scenario.choice) {
+        const customize = page.getByText("Customize", { exact: true }).locator("..");
+        const read = page.getByRole("button", { name: "Use built-in read only", exact: true });
+        const proxy = page.getByRole("button", { name: "Use your connected services", exact: true });
+        await expect(customize).not.toHaveAttribute("open");
         await expect(submit).toBeDisabled();
-        await page.getByRole("button", { name: "Use built-in read only" }).click();
+        await expect(read).toBeVisible();
+        await expect(proxy).toBeVisible();
+        await expect(proxy).toHaveAccessibleDescription(/through NyxID.*Built-in read/);
+        const readBox = (await read.boundingBox())!;
+        const proxyBox = (await proxy.boundingBox())!;
+        expect(readBox.width).toBeCloseTo(proxyBox.width, 0);
+        expect(readBox.y).toBe(proxyBox.y);
+        expect(proxyBox.x).toBeGreaterThan(readBox.x + readBox.width);
+        await page.getByRole("button", { name: scenario.choice, exact: true }).click();
+        await expect(customize).not.toHaveAttribute("open");
+        await expect(nyxid.locator("summary")).toBeFocused();
+      } else {
+        await expect(page.getByRole("button", { name: "Use your connected services", exact: true })).toHaveCount(0);
       }
       if (scenario.ids.length) {
         await expect(nyxid).toContainText("Proxy access is required to use this service.");
@@ -340,8 +357,8 @@ for (const flow of ["device", "agent-key"] as const) {
 }
 
 for (const locale of [
-  { language: "zh-CN", next: "继续", review: "继续前往审批", create: "创建新的智能体密钥", baseline: "仅使用内置读取权限", finish: "创建密钥并批准设备", scheme: "light" },
-  { language: "zh-TW", next: "繼續", review: "繼續前往核准", create: "建立新的代理程式金鑰", baseline: "僅使用內建讀取權限", finish: "建立金鑰並核准裝置", scheme: "dark" },
+  { language: "zh-CN", next: "继续", review: "继续前往审批", create: "创建新的智能体密钥", baseline: "仅使用内置读取权限", proxy: "使用你已连接的服务", finish: "创建密钥并批准设备", scheme: "light" },
+  { language: "zh-TW", next: "繼續", review: "繼續前往核准", create: "建立新的代理程式金鑰", baseline: "僅使用內建讀取權限", proxy: "使用你已連線的服務", finish: "建立金鑰並核准裝置", scheme: "dark" },
 ] as const) {
   test(`new consent is keyboard accessible at phone width with enlarged text in ${locale.language}`, async ({ page }) => {
     await fixture(page, true);
@@ -354,8 +371,16 @@ for (const locale of [
     await page.getByRole("button", { name: locale.create, exact: true }).click();
     await page.evaluate(() => { document.documentElement.style.fontSize = "125%"; });
     const baseline = page.getByRole("button", { name: locale.baseline, exact: true });
+    const proxy = page.getByRole("button", { name: locale.proxy, exact: true });
     const submit = page.getByRole("button", { name: locale.finish, exact: true });
     await expect(submit).toBeDisabled();
+    await expect(baseline).toBeVisible();
+    await expect(proxy).toBeVisible();
+    const readBox = (await baseline.boundingBox())!;
+    const proxyBox = (await proxy.boundingBox())!;
+    expect(readBox.width).toBe(proxyBox.width);
+    expect(proxyBox.y).toBeGreaterThan(readBox.y + readBox.height);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await baseline.focus();
     await page.keyboard.press("Enter");
     await expect(submit).toBeEnabled();

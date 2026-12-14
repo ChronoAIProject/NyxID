@@ -36,7 +36,9 @@ describe("explicit Agent Key baseline", () => {
     });
     expect(submit).toBeDisabled();
     expect(screen.queryByRole("checkbox", { name: /^read$/ })).toBeNull();
-    await user.click(screen.getByRole("checkbox", { name: "proxy" }));
+    await user.click(screen.getByRole("button", { name: "Use your connected services" }));
+    expect(screen.getByRole("checkbox", { name: "proxy" })).toBeChecked();
+    expect(onApprove).not.toHaveBeenCalled();
     expect(submit).toBeEnabled();
     await user.click(screen.getByRole("checkbox", { name: "proxy" }));
     expect(submit).toBeDisabled();

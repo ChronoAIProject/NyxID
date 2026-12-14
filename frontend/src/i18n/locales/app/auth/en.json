@@ -239,6 +239,7 @@
   "Known published operations include {{read}} read, {{write}} write, {{remove}} delete, and {{unclassified}} unclassified.": "Known published operations include {{read}} read, {{write}} write, {{remove}} delete, and {{unclassified}} unclassified.",
   "Last used:": "Last used:",
   "Legacy grant": "Legacy grant",
+  "Let the agent use service connections you grant through NyxID. Built-in read is included.": "Let the agent use service connections you grant through NyxID. Built-in read is included.",
   "Loading authorization request...": "Loading authorization request...",
   "Loading sign-in methods...": "Loading sign-in methods...",
   "Loading your approved account...": "Loading your approved account...",

@@ -33,7 +33,7 @@ import {
 import { LoginPermissionPicker } from "./login-permission-picker";
 import { LoginAccessRows } from "./login-access-rows";
 import { hasServiceRequirements, removeOptionalExtras, reviewDraft } from "@/lib/login-consent";
-import { LoginConsentScopes } from "./login-consent-scopes";
+import { LoginConsentBaseline, LoginConsentScopes } from "./login-consent-scopes";
 import { LoginConsentNotices } from "./login-consent-review";
 import { LoginGrantReview } from "./login-grant-review";
 
@@ -63,6 +63,7 @@ export function LoginKeyDraft({
   const { t } = useUiTranslation();
   const [removed, setRemoved] = useState(false);
   const removalStatus = useRef<HTMLParagraphElement>(null);
+  const scopeSummary = useRef<HTMLElement>(null);
   const form = useAppForm<CreateApiKeyFormData>({
     resolver: zodResolver(createApiKeySchema),
     defaultValues: initial,
@@ -72,6 +73,10 @@ export function LoginKeyDraft({
     return () => subscription.unsubscribe();
   }, [form, onDraft]);
   const data = form.watch();
+  const showBaselineChoices =
+    !data.scopes.length &&
+    !initialRequested.permissions.length &&
+    !hasServiceRequirements(initialRequested);
   const context = { original: initialRequested, filters: requested, inventory, actor };
   const review = reviewDraft(data, context);
   const { grant: summary, comparison } = review;
@@ -321,10 +326,13 @@ export function LoginKeyDraft({
             >
               {removed && t("Optional access removed. Review the updated grant.")}
             </p>
-            {!initialRequested.permissions.length && !hasServiceRequirements(initialRequested) && !data.scopes.length && (
-              <p className="text-12 text-muted-foreground">
-                {t("This request does not specify permissions. Choose the access you want to grant.")}
-              </p>
+            {showBaselineChoices && (
+              <LoginConsentBaseline
+                onChoose={(scope) => {
+                  scopeSummary.current?.focus();
+                  form.setValue("scopes", [scope]);
+                }}
+              />
             )}
             <LoginAccessRows
               apiKey={summary}
@@ -334,6 +342,7 @@ export function LoginKeyDraft({
               disabled={disabled}
               consent={review}
               ready={canApprove}
+              scopeSummaryRef={scopeSummary}
               onGrantNode={(id) => {
                 if (inventory.options.nodes.some((node) =>
                   node.id === id && (!data.target_org_id || node.owner_id === data.target_org_id)
@@ -346,6 +355,7 @@ export function LoginKeyDraft({
               scopes={<LoginConsentScopes
                 scopes={data.scopes}
                 requested={requested}
+                showReadOnlyChoice={!showBaselineChoices}
                 onChange={(scopes) => form.setValue("scopes", scopes)}
               />}
               selection={{

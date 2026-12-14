@@ -1,5 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode, type Ref } from "react";
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,6 +35,7 @@ export function LoginAccessRows({
   inventory,
   selection,
   scopes,
+  scopeSummaryRef,
   consent,
   ready,
   onGrantNode,
@@ -46,6 +47,7 @@ export function LoginAccessRows({
   inventory: LoginInventory;
   selection?: ConnectionSelection;
   scopes?: ReactNode;
+  scopeSummaryRef?: Ref<HTMLElement>;
   consent?: ConsentView;
   ready?: boolean;
   onGrantNode?: (id: string) => void;
@@ -187,7 +189,10 @@ export function LoginAccessRows({
             className="group/row"
             aria-label={t("{{name}} access", { name: name })}
           >
-            <summary className="flex cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+            <summary
+              ref={group === "nyxid" ? scopeSummaryRef : undefined}
+              className="flex cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden"
+            >
               <PermissionIcon group={group} />
               <span className="min-w-0 flex-1">
                 <strong className="block break-words text-12">
