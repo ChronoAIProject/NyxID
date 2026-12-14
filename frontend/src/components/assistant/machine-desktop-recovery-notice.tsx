@@ -44,7 +44,7 @@ export function MachineDesktopRecoveryNotice({
         {wait?.kind === "unavailable" && <> {t("The remaining wait is unavailable.")}</>}
       </p>
       {counting && <p aria-hidden="true">
-        {t("A previous desktop control session is still active. Try Take control again in {{seconds}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended.", { seconds })}
+        {t("A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended.", { count: seconds })}
       </p>}
       {legacyGuidance && <p>{t("This node cannot report recovery status after a reload. If control stopped during a paste, restart the NyxID node, then reload. The agent may then see text typed before the restart. Updating the node enables recovery status after reload.")}</p>}
     </div>

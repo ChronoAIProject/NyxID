@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
 import { Socket, connect, desktopSession, drawFullFrame, installDesktopSocketFixtures } from "./machine-desktop-panel.test-fixtures";
 import { MAX_DESKTOP_RETRIES } from "@/lib/machine-desktop-startup";
+import "@/i18n";
 
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineContexts: () => ({ data: [], isError: false }),
@@ -381,7 +382,7 @@ it("updates a typed lease wait with a monotonic clock and requires an explicit r
   act(() => vi.setSystemTime(Date.now() + 86_400_000));
   expect(take).toBeDisabled();
   act(() => vi.advanceTimersByTime(700));
-  expect(screen.getByText(/Try Take control again in 1 seconds/)).toBeVisible();
+  expect(screen.getByText(/Try Take control again in 1 second\./)).toBeVisible();
   socket.message({
     type: "state", controller: "owner", controls: false,
     control_wait: { kind: "lease_active", retry_after_ms: 2_100 },

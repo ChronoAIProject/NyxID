@@ -769,8 +769,10 @@ logging to a website and then hand back the control to nyxbot".
     stored expiry. The lease lasts 40 seconds from grant or last refresh.
     Only the acknowledged owner viewer refreshes it, every 10 seconds. An
     open owner viewer can therefore extend the wait. At zero the owner can
-    click **Take control** again. The countdown uses a monotonic browser
-    clock and grants no input or control.
+    click **Take control** again, even if the server still reports `taking`.
+    A reopened viewer also allows an explicit retry when the server reports
+    no lease wait. The countdown uses a monotonic browser clock and grants no
+    input or control.
   - The web viewer sends the first eligible cursor move immediately and sends
     at most one move every 40 ms. It keeps the latest valid position during each
     interval and sends it when the interval ends, subject to the current control

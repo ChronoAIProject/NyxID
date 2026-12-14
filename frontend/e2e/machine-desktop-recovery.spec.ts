@@ -91,7 +91,7 @@ for (const recovery of ["retry note", "take over returning"] as const) {
       await expect(page.getByRole("alert")).toHaveText(error);
     }
     await take.click();
-    await take.click();
+    await expect(take).toBeDisabled();
     await expect.poll(() => commands.filter(({ type }) => type === "take_control").length).toBe(2);
     await expect(canvas).toHaveAttribute("tabindex", "-1");
     expect(inputs).toEqual([]);
@@ -277,7 +277,7 @@ test("reopened viewers wait for the lease and request fresh control after restar
   await next.reload();
   await view.draw();
   await expect(next.getByText(restartCopy)).toHaveCount(0);
-  await expect(next.getByText(/Try Take control again in [1-3] seconds/)).toBeVisible();
+  await expect(next.getByText(/Try Take control again in (?:1 second|[23] seconds)\./)).toBeVisible();
   await expect(view.take).toBeDisabled();
   await next.clock.fastForward(3_000);
   await expect(next.getByText(/Control has not changed automatically/)).toBeVisible();
