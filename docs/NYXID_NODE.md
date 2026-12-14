@@ -1010,6 +1010,8 @@ note to wake the waiting thread. Owner frames and input are never persisted or
 returned to the model. Human capture uses X11 on Linux and ScreenCaptureKit on
 macOS; Linux owner input uses XTest, independently of capture and agent cua
 calls. macOS owner input uses a separate cua session. Idle sessions close.
+For a paused input or a previous viewer's control lease, see the
+[live desktop recovery guidance](MACHINE_NODES.md#d15-live-desktop-watch-the-agent-take-over-hand-back).
 
 ### Recovering machine authority
 
