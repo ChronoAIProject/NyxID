@@ -20,6 +20,7 @@ use wiremock::{
 
 #[tokio::test]
 async fn model_catalog_authorization_running_http_uses_live_grants_without_upstream_requests() {
+    crate::services::audit_service::init_audit_chain_hmac_key(zeroize::Zeroizing::new([77; 32]));
     let db = connect_test_database("model_catalog_auth_http")
         .await
         .unwrap();
@@ -39,6 +40,7 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
     catalog.id = Uuid::new_v4().to_string();
     catalog.slug = "model-auth-fixture".into();
     catalog.base_url = upstream.uri();
+    catalog.approved_private_base_url = Some(upstream.uri());
     catalog.inference = Some(ServiceInference {
         wire_protocol: InferenceWireProtocol::OpenaiCompletions,
         model_list: true,
@@ -157,6 +159,106 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
             .unwrap(),
         credential_before
     );
+    // A fresh observation sees live grant removal and expiry on the same key.
+    db.collection::<Document>("api_keys")
+        .update_one(
+            doc! {"_id":&key.id},
+            doc! {"$set":{"allowed_service_ids":[]}},
+        )
+        .await
+        .unwrap();
+    let revoked_grant = client
+        .post(&url)
+        .bearer_auth(&key.full_key)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked_grant.json::<Value>().await.unwrap()["status"],
+        "deny"
+    );
+    db.collection::<Document>("api_keys").update_one(doc! {"_id":&key.id},
+        doc! {"$set":{"allowed_service_ids":[&connection],"expires_at":mongodb::bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(2))}}).await.unwrap();
+    let expired = client
+        .post(&url)
+        .bearer_auth(&key.full_key)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert!(expired.status().is_client_error());
+    assert_eq!(expired.headers()["cache-control"], "private, no-store");
+    db.collection::<Document>("api_keys")
+        .update_one(doc! {"_id":&key.id}, doc! {"$unset":{"expires_at":""}})
+        .await
+        .unwrap();
+
+    // Signed credentials still have to match this authority's issuer/audience and lifetime.
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(&actor).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let claims = crate::crypto::jwt::verify_token(&state.jwt_keys, &state.config, &token).unwrap();
+    for field in ["iss", "aud", "exp"] {
+        let mut claims = serde_json::to_value(&claims).unwrap();
+        claims[field] = if field == "exp" {
+            json!(chrono::Utc::now().timestamp() - 120)
+        } else {
+            json!("https://other-authority.example")
+        };
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+        header.kid = Some(state.jwt_keys.kid.clone());
+        let invalid = jsonwebtoken::encode(&header, &claims, &state.jwt_keys.encoding).unwrap();
+        let rejected = client
+            .post(&url)
+            .bearer_auth(invalid)
+            .json(&query)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            rejected.status().is_client_error(),
+            "wrong {field} accepted"
+        );
+        assert_eq!(rejected.headers()["cache-control"], "private, no-store");
+    }
+    let stranger = Uuid::new_v4();
+    db.collection::<User>("users")
+        .insert_one(test_user(&stranger.to_string(), UserType::Person))
+        .await
+        .unwrap();
+    let stranger_token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &stranger,
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let foreign = client
+        .post(&url)
+        .bearer_auth(stranger_token)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    let foreign: Value = foreign.json().await.unwrap();
+    assert_eq!(foreign["status"], "deny");
+    assert!(foreign["service_id"].is_null());
+
     let response = client
         .post(&url)
         .bearer_auth(&denied.full_key)
@@ -193,6 +295,55 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         .unwrap();
     assert_eq!(response.status(), 503);
     assert_eq!(response.json::<Value>().await.unwrap()["status"], "unknown");
+    // Isolate a real proxy comparison from all zero-egress observations above.
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+    upstream.reset().await;
+    db.collection::<DownstreamService>("downstream_services")
+        .replace_one(doc! {"_id":&catalog.id}, &catalog)
+        .await
+        .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let proxy_url = format!("http://{address}/api/v1/proxy/s/models/models");
+    let proxied = client
+        .get(&proxy_url)
+        .bearer_auth(&key.full_key)
+        .send()
+        .await
+        .unwrap();
+    let proxy_status = proxied.status();
+    assert_eq!(proxy_status, 503, "{}", proxied.text().await.unwrap());
+    let denied_proxy = client
+        .get(&proxy_url)
+        .bearer_auth(&denied.full_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_proxy.status(), 403);
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let independent = client
+        .post(&url)
+        .bearer_auth(&key.full_key)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        independent.json::<Value>().await.unwrap()["status"],
+        "allow"
+    );
+
     db.collection::<Document>("api_keys")
         .update_one(doc! {"_id":&key.id}, doc! {"$set":{"is_active":false}})
         .await
