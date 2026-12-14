@@ -4561,14 +4561,11 @@ async fn execute_resolved_proxy_inner<'a>(
 
     // Dedicated skill reads must retain the person's signed Ornn identity and
     // must never dispatch with a shared catalog credential, even after fallback.
-    if (request
+    let ornn_identity_read = request
         .extensions()
-        .get::<super::agent_skills::OrnnSkillRead>()
-        .is_some()
-        || request
-            .extensions()
-            .get::<super::agent_skills::OrnnIdentityRead>()
-            .is_some())
+        .get::<super::agent_skills::OrnnIdentityRead>()
+        .is_some();
+    if (assistant_projection.skill_read.is_some() || ornn_identity_read)
         && (master_credential
             || proxy_service::uses_server_held_master(&target)
             || catalog_service_slug.as_deref() != Some("ornn-api")
@@ -5507,6 +5504,13 @@ async fn execute_resolved_proxy_inner<'a>(
             target.record(None);
         }
         request_audit.denied(axum::http::StatusCode::CONFLICT.as_u16());
+        // A native reader must distinguish this decision from an Ornn 409.
+        if ornn_identity_read
+            && method == axum::http::Method::GET
+            && auth_user.assistant_chat.is_some()
+        {
+            return Err(AppError::AssistantActionRefusal(Box::new(refusal.clone())));
+        }
         return Ok(ProxyExecutionPhase::Complete(
             (
                 axum::http::StatusCode::CONFLICT,

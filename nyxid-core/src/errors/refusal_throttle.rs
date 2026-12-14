@@ -75,6 +75,7 @@ impl AppError {
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
+            | Self::AssistantActionRefusal(_)
             | Self::Conflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
