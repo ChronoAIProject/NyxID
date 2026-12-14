@@ -48,6 +48,16 @@ pub struct Session {
     last_hotkey_at: Option<Instant>,
 }
 
+impl Session {
+    fn input_recovery(&self, runtime: &Runtime) -> DesktopInputRecoveryV1 {
+        DesktopInputRecoveryV1::new(
+            runtime.runtime_id.clone(),
+            self.id,
+            self.owner_field.delivery_state(),
+        )
+    }
+}
+
 #[cfg(test)]
 pub(super) fn custody_test_session() -> Session {
     Session {
@@ -126,6 +136,16 @@ impl Runtime {
         } else {
             self.ensure_dev_browser().await?;
         }
+        self.open_display_session(id, display, parameters["refresh_frame"] == true)
+            .await
+    }
+
+    async fn open_display_session(
+        &self,
+        id: Uuid,
+        display: Display,
+        refresh_frame: bool,
+    ) -> Result<Value> {
         let desktop = self.desktop_for(display);
         let mut session = desktop.session.lock().await;
         if session.as_ref().is_some_and(|s| {
@@ -135,17 +155,19 @@ impl Runtime {
         }) {
             *session = None;
         }
-        if let Some(active) = session.as_mut() {
-            if active.id != id {
-                bail!("desktop session already open");
+        let active = match session.as_mut() {
+            Some(active) => {
+                if active.id != id {
+                    bail!("desktop session already open");
+                }
+                active.refreshed = Instant::now();
+                if refresh_frame {
+                    active.frame_revision += 1;
+                    active.budget.reset();
+                }
+                active
             }
-            active.refreshed = Instant::now();
-            if parameters["refresh_frame"] == true {
-                active.frame_revision += 1;
-                active.budget.reset();
-            }
-        } else {
-            *session = Some(Session {
+            None => session.insert(Session {
                 id,
                 refreshed: Instant::now(),
                 controller: None,
@@ -159,9 +181,11 @@ impl Runtime {
                 frame_sequence: 0,
                 #[cfg(target_os = "macos")]
                 last_hotkey_at: None,
-            });
-        }
-        Ok(json!({"session_id":id,"streaming":true}))
+            }),
+        };
+        Ok(json!({
+            "session_id": id, "streaming": true, "input_recovery": active.input_recovery(self),
+        }))
     }
 
     pub(super) fn start_capture(self: &Arc<Self>, display: Display) {

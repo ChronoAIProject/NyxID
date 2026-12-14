@@ -64,6 +64,7 @@ async fn failed_chunk(partial: bool) {
         json!({
             "tool": "", "event": "input_error", "input_tool": "type_text",
             "reason": "input_delivery_uncertain", "code": 12407, "input_paused": true,
+            "input_recovery": recovery(&fixture, "uncertain"),
         }),
     );
     let expected = if partial {
@@ -75,12 +76,34 @@ async fn failed_chunk(partial: bool) {
         *field.lock().unwrap() == expected,
         "verify the native test field"
     );
-    let hand_back = fixture
-        .runtime
-        .desktop_control(&control(&fixture, 2, false))
-        .await;
-    assert_delivery_refused(hand_back);
+    assert_control_refused(&fixture, 2, false, "uncertain").await;
     assert_excluded(&fixture).await;
+    for _ in 0..2 {
+        assert_open_recovery(&fixture, "uncertain").await;
+        fixture.runtime.disconnect().await;
+    }
+    let dev_id = Uuid::new_v4();
+    let dev_open = fixture
+        .runtime
+        .open_display_session(dev_id, Display::Dev, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        dev_open["input_recovery"],
+        json!(DesktopInputRecoveryV1::new(
+            fixture.runtime.runtime_id.clone(),
+            dev_id,
+            DesktopDeliveryState::Confirmed,
+        ))
+    );
+    assert!(
+        fixture
+            .runtime
+            .open_display_session(dev_id, Display::Secure, false)
+            .await
+            .is_err()
+    );
+    assert_open_recovery(&fixture, "uncertain").await;
     assert!(
         fixture
             .runtime
@@ -89,6 +112,80 @@ async fn failed_chunk(partial: bool) {
             .is_err()
     );
     assert_excluded(&fixture).await;
+}
+
+#[tokio::test]
+async fn restarted_runtime_reports_confirmed_under_its_new_identity() {
+    let previous = TestDesktopFixture::new(Arc::new(|_, _| Ok(()))).await;
+    let config_dir = previous._root.path().join("restarted-node");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let restarted = Runtime::new(
+        &Config {
+            computer: true,
+            allow_root: true,
+            roots: vec![previous._root.path().join("workspace")],
+            ..Default::default()
+        },
+        "test-node",
+        &config_dir,
+    )
+    .unwrap();
+    assert_ne!(restarted.runtime_id, previous.runtime.runtime_id);
+    let opened = restarted
+        .desktop_open(&json!({"session_id": previous.session_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        opened["input_recovery"],
+        json!(DesktopInputRecoveryV1::new(
+            restarted.runtime_id.clone(),
+            previous.session_id,
+            DesktopDeliveryState::Confirmed,
+        ))
+    );
+    assert!(!restarted.owner_in_control());
+}
+
+fn recovery(fixture: &TestDesktopFixture, state: &str) -> Value {
+    json!({
+        "version": 1,
+        "runtime_id": fixture.runtime.runtime_id,
+        "session_id": fixture.session_id,
+        "delivery_state": state,
+    })
+}
+
+async fn assert_open_recovery(fixture: &TestDesktopFixture, state: &str) {
+    let opened = fixture
+        .runtime
+        .desktop_open(&json!({"session_id": fixture.session_id, "refresh_frame": true}))
+        .await
+        .unwrap();
+    assert_eq!(opened["input_recovery"], recovery(fixture, state));
+}
+
+async fn assert_control_refused(
+    fixture: &TestDesktopFixture,
+    revision: u64,
+    owner: bool,
+    state: &str,
+) {
+    let result = fixture
+        .runtime
+        .handle(
+            TestDesktopFixture::signed_request(
+                "test-node",
+                Operation::DesktopControl,
+                control(fixture, revision, owner),
+                &fixture.secret,
+            ),
+            &fixture.secret,
+        )
+        .await;
+    assert_eq!(result["error"]["reason"], "input_delivery_uncertain");
+    assert_eq!(result["error"]["code"], 12407);
+    assert_eq!(result["error"]["input_paused"], true);
+    assert_eq!(result["error"]["input_recovery"], recovery(fixture, state));
 }
 
 #[tokio::test]
@@ -137,24 +234,19 @@ async fn canceled_chunk(disconnect: bool) {
         .unwrap();
     let display = Display::Secure;
     let prior = *fixture.runtime.control_for(display).borrow();
+    assert_open_recovery(&fixture, "in_flight").await;
     let transition = tokio::time::timeout(Duration::from_secs(1), async {
         if disconnect {
             fixture.runtime.disconnect().await;
-            None
         } else {
-            Some(
-                fixture
-                    .runtime
-                    .desktop_control(&control(&fixture, 2, false))
-                    .await,
-            )
+            assert_control_refused(&fixture, 2, false, "in_flight").await;
         }
     })
     .await;
     let renewed_epoch = *fixture.runtime.control_for(display).borrow();
     resume.send(()).unwrap();
     assert_delivery_refused(task.await.unwrap());
-    let transition = transition.expect("control transition must not wait for native I/O");
+    transition.expect("control transition must not wait for native I/O");
     assert_ne!(
         renewed_epoch, prior,
         "the native input epoch must be canceled"
@@ -163,16 +255,11 @@ async fn canceled_chunk(disconnect: bool) {
         *field.lock().unwrap() == A,
         "the second chunk never reached the native field"
     );
-    if let Some(result) = transition {
-        assert_delivery_refused(result);
-    } else {
-        let takeover = fixture
-            .runtime
-            .desktop_control(&control(&fixture, 2, true))
-            .await;
-        assert_delivery_refused(takeover);
+    if disconnect {
+        assert_control_refused(&fixture, 2, true, "uncertain").await;
     }
     assert_excluded(&fixture).await;
+    assert_open_recovery(&fixture, "uncertain").await;
     assert!(
         fixture
             .runtime
@@ -198,9 +285,19 @@ async fn proven_pre_dispatch_refusal_protects_only_the_confirmed_field() {
 
     let field = Arc::new(SyncMutex::new(String::new()));
     let native = field.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let entered = started.clone();
+    let (resume, delayed) = std::sync::mpsc::channel();
+    let delayed = SyncMutex::new(delayed);
     let fixture = TestDesktopFixture::new(Arc::new(move |_, args| {
         let value = args["text"].as_str().unwrap();
         if value == B {
+            entered.notify_one();
+            delayed
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             return Err(NativeInputError::not_started(DesktopInputFailure::InputRefused).into());
         }
         native.lock().unwrap().push_str(value);
@@ -213,15 +310,20 @@ async fn proven_pre_dispatch_refusal_protects_only_the_confirmed_field() {
         .desktop_input(&text(&fixture, A))
         .await
         .unwrap();
-    let error = fixture
-        .runtime
-        .desktop_input(&text(&fixture, B))
+    let runtime = fixture.runtime.clone();
+    let next = text(&fixture, B);
+    let task = tokio::spawn(async move { runtime.desktop_input(&next).await });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
-        .unwrap_err();
+        .unwrap();
+    assert_control_refused(&fixture, 2, false, "in_flight").await;
+    resume.send(()).unwrap();
+    let error = task.await.unwrap().unwrap_err();
     assert_eq!(
         error.downcast_ref::<DesktopInputFailure>(),
-        Some(&DesktopInputFailure::InputRefused),
+        Some(&DesktopInputFailure::ControllerChanged),
     );
+    assert_open_recovery(&fixture, "confirmed").await;
     assert!(*field.lock().unwrap() == A, "verify the native test field");
     fixture
         .runtime
