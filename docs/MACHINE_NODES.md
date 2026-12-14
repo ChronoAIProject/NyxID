@@ -997,18 +997,25 @@ acknowledgement after the node confirms delivery.
     an input refusal within 200 ms, it interrupts its shared WebSocket and
     reconnects. Viewers see the transport interruption through the existing
     recovery flow.
-  - The signed `DesktopOpen` reply carries an optional `input_recovery`
-    snapshot. The relay validates version 1 and the admitted runtime and desktop
-    session IDs, and forwards it in `connected` before frames and in heartbeat
-    `state` messages. Typed control refusals and binary `input_error` events
+  - The backend signs the `DesktopOpen` request and accepts its reply on the
+    authenticated node connection when the request ID matches a pending
+    request. The reply can carry an `input_recovery` snapshot. The relay
+    validates version 1 and the admitted runtime and desktop session IDs, and
+    forwards the snapshot in `connected` before frames and in heartbeat `state`
+    messages. Runtime IDs contain 1–128 ASCII letters, digits, underscores or
+    hyphens. Typed control refusals and binary `input_error` events
     carry the same metadata when available. An uncertain observation remains
     terminal for that desktop until a fenced open admits a new runtime with an
     explicit non-uncertain snapshot. Missing, unsupported or mismatched metadata
     cannot clear the pause. No input or hand-back note is included.
   - Viewer snapshots include `control_wait` derived from the persisted
     controller lease. An active wait carries a remaining duration rounded up
-    to milliseconds and bounded to 40 seconds. A protected state with unknown
-    expiry carries `unavailable`. A takeover blocked by the lease returns
+    to milliseconds and bounded to 40 seconds. The backend uses each replica's
+    UTC clock to write and compare expiries. A replica ahead of the writer can
+    allow takeover earlier by the clock difference, and a replica behind can
+    allow it later. Missing or non-date expiry in a protected state carries
+    `unavailable`. An out-of-range BSON date is treated as expired and carries
+    `none`. A takeover blocked by the lease returns
     `desktop_control_lease_active` (12425). A node refusal with typed uncertainty
     returns `input_delivery_uncertain` (12426). Both WebSocket errors keep safe
     fallback text. An older node can still report its typed refusal after a
