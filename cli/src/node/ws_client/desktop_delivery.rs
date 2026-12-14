@@ -26,8 +26,11 @@ impl DesktopDelivery {
     }
 
     pub(crate) fn try_activity(&self, frame: Vec<u8>) {
+        // Informational notices share the writer with in-flight node traffic.
         if self.sender.try_send(NodeWsMessage::Binary(frame)).is_err() {
-            self.interrupt();
+            tracing::trace!(
+                "Dropped desktop activity notice because the node writer is unavailable"
+            );
         }
     }
 
@@ -45,7 +48,9 @@ impl DesktopDelivery {
 
     fn interrupt(&self) {
         if !self.interrupted.send_replace(true) {
-            tracing::warn!("Desktop activity could not be sent. Reconnecting the node WebSocket.");
+            tracing::warn!(
+                "Desktop input refusal could not be sent. Reconnecting the node WebSocket."
+            );
         }
     }
 }
@@ -109,28 +114,20 @@ mod tests {
     use std::future::pending;
 
     #[tokio::test]
-    async fn activity_overflow_interrupts_a_stalled_writer() {
-        for refusal in [false, true] {
-            let (sender, mut receiver) = mpsc::channel(1);
-            sender.try_send(NodeWsMessage::Binary(vec![1])).unwrap();
-            let (desktop, interrupted) = DesktopDelivery::new(sender);
+    async fn refusal_timeout_interrupts_a_stalled_writer() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.try_send(NodeWsMessage::Binary(vec![1])).unwrap();
+        let (desktop, interrupted) = DesktopDelivery::new(sender);
 
-            let writer = tokio::spawn(until_interrupted(interrupted, pending()));
-            if refusal {
-                desktop.send_refusal(vec![2]).await;
-            } else {
-                desktop.try_activity(vec![2]);
-            }
+        let writer = tokio::spawn(until_interrupted(interrupted, pending()));
+        desktop.send_refusal(vec![2]).await;
 
-            tokio::time::timeout(Duration::from_secs(1), writer)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(receiver.len(), 1);
-            assert!(
-                matches!(receiver.try_recv(), Ok(NodeWsMessage::Binary(bytes)) if bytes == [1])
-            );
-        }
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receiver.len(), 1);
+        assert!(matches!(receiver.try_recv(), Ok(NodeWsMessage::Binary(bytes)) if bytes == [1]));
     }
 
     #[tokio::test]

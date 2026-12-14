@@ -50,7 +50,7 @@ fn desktop_input() -> Vec<u8> {
     .unwrap()
 }
 
-async fn closes_while_handling_desktop_input(disconnect: Disconnect) {
+async fn supervise_while_handling_desktop_input(disconnect: Disconnect) {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(&Default::default(), "test-node", root.path()).unwrap();
     let input_guard = runtime.hold_desktop_input_for_test().await;
@@ -68,9 +68,13 @@ async fn closes_while_handling_desktop_input(disconnect: Disconnect) {
     .await
     .unwrap();
     let (sink, mut stream) = socket.split();
-    let (sender, receiver) = mpsc::channel(1);
-    sender.try_send(NodeWsMessage::Binary(vec![1])).unwrap();
+    const WRITER_CAPACITY: usize = 256;
+    let (sender, mut receiver) = mpsc::channel(WRITER_CAPACITY);
+    for _ in 0..WRITER_CAPACITY {
+        sender.try_send(NodeWsMessage::Binary(vec![1])).unwrap();
+    }
     let (delivery, interrupted) = DesktopDelivery::new(sender);
+    let interruption = interrupted.clone();
     let (finish_writer, writer_finished) = oneshot::channel();
     let (handler_started, in_handler) = oneshot::channel();
     let reader_runtime = runtime.clone();
@@ -98,7 +102,27 @@ async fn closes_while_handling_desktop_input(disconnect: Disconnect) {
     timeout(TEST_BUDGET, in_handler).await.unwrap().unwrap();
 
     match disconnect {
-        Disconnect::ActivityOverflow => delivery.try_activity(vec![2]),
+        Disconnect::ActivityOverflow => {
+            delivery.try_activity(vec![2]);
+            assert!(!*interruption.borrow());
+            assert!(!connection.is_finished());
+            assert_eq!(receiver.len(), WRITER_CAPACITY);
+            for _ in 0..WRITER_CAPACITY {
+                assert!(
+                    matches!(receiver.try_recv(), Ok(NodeWsMessage::Binary(bytes)) if bytes == [1])
+                );
+            }
+            drop(input_guard);
+            // The reader can complete normally after the lock is released.
+            assert!(
+                timeout(TEST_BUDGET, connection)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_some()
+            );
+            return;
+        }
         Disconnect::RefusalTimeout => delivery.send_refusal(vec![2]).await,
         Disconnect::WriterExit => finish_writer.send(()).unwrap(),
     }
@@ -119,21 +143,21 @@ async fn closes_while_handling_desktop_input(disconnect: Disconnect) {
             .unwrap()
             .is_none()
     );
-    assert_eq!(receiver.len(), 1);
+    assert_eq!(receiver.len(), WRITER_CAPACITY);
     drop(input_guard);
 }
 
 #[tokio::test]
-async fn activity_overflow_closes_socket_with_pending_desktop_input() {
-    closes_while_handling_desktop_input(Disconnect::ActivityOverflow).await;
+async fn activity_overflow_drops_notice_without_interrupting_node_socket() {
+    supervise_while_handling_desktop_input(Disconnect::ActivityOverflow).await;
 }
 
 #[tokio::test]
 async fn refusal_timeout_closes_socket_with_pending_desktop_input() {
-    closes_while_handling_desktop_input(Disconnect::RefusalTimeout).await;
+    supervise_while_handling_desktop_input(Disconnect::RefusalTimeout).await;
 }
 
 #[tokio::test]
 async fn writer_exit_closes_socket_with_pending_desktop_input() {
-    closes_while_handling_desktop_input(Disconnect::WriterExit).await;
+    supervise_while_handling_desktop_input(Disconnect::WriterExit).await;
 }

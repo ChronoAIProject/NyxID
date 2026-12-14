@@ -889,9 +889,11 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
-  - If the node cannot enqueue desktop activity or a refusal, it interrupts
-    its shared WebSocket and reconnects. Viewers see the transport
-    interruption through the existing recovery flow.
+  - The node sends informational desktop activity on a best-effort basis and
+    drops the notice if the shared writer queue is full. If it cannot enqueue
+    an input refusal within 200 ms, it interrupts its shared WebSocket and
+    reconnects. Viewers see the transport interruption through the existing
+    recovery flow.
   - Each viewer's relay keeps the newest pending screen image, including its
     original sequence and rectangle base. The viewer requests a full image
     when a rectangle's base differs from the last drawn image. Desktop
