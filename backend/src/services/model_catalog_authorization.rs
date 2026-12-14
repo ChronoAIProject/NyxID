@@ -2,22 +2,257 @@
 use crate::{
     errors::{AppError, AppResult},
     models::{downstream_service::OfferingKind, user_api_key::UserApiKey},
-    services::proxy_service,
+    mw::auth::{AuthMethod, AuthUser},
+    services::{
+        approval_service, key_service, operation_descriptor, proxy_authorization, proxy_service,
+    },
 };
 use chrono::{DateTime, Utc};
-use mongodb::{Database, bson::doc};
+use mongodb::{
+    Database,
+    bson::doc,
+    options::{CollectionOptions, ReadConcern, ReadPreference, SelectionCriteria},
+};
 
-pub struct ReadAuthority {
-    pub resolution: proxy_service::UserServiceResolution,
-    pub owner: String,
-    pub catalog_id: String,
-    pub credential_id: Option<String>,
-    pub credential_epoch: Option<i64>,
-    pub credential_expires_at: Option<DateTime<Utc>>,
-    pub needs_refresh: bool,
+#[derive(Clone, Copy, serde::Serialize, utoipa::ToSchema, PartialEq)]
+#[schema(as=ModelCatalogAuthorizationStatus)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStatus {
+    Allow,
+    Deny,
+    Unknown,
 }
 
-pub async fn read(db: &Database, actor: &str, connection: &str) -> AppResult<ReadAuthority> {
+pub struct Decision {
+    pub status: DecisionStatus,
+    pub reason: &'static str,
+    pub credential_expires_at: Option<DateTime<Utc>>,
+    pub service_id: Option<String>,
+    pub service_credential_id: Option<String>,
+    pub service_credential_epoch: Option<i64>,
+    pub service_credential_expires_at: Option<DateTime<Utc>>,
+}
+
+pub async fn observe(
+    db: &Database,
+    auth: &AuthUser,
+    connection: &str,
+    jwt_expiration: Option<DateTime<Utc>>,
+) -> AppResult<Decision> {
+    let mut decision = Decision {
+        status: DecisionStatus::Unknown,
+        reason: "authority_unavailable",
+        credential_expires_at: None,
+        service_id: None,
+        service_credential_id: None,
+        service_credential_epoch: None,
+        service_credential_expires_at: None,
+    };
+    evaluate(db, auth, connection, jwt_expiration, &mut decision).await?;
+    Ok(decision)
+}
+
+#[derive(serde::Deserialize)]
+struct Expiration {
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+async fn expiration(
+    db: &Database,
+    collection: &str,
+    filter: mongodb::bson::Document,
+) -> AppResult<Option<DateTime<Utc>>> {
+    db.collection_with_options::<Expiration>(
+        collection,
+        CollectionOptions::builder()
+            .read_concern(ReadConcern::linearizable())
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .build(),
+    )
+    .find_one(filter)
+    .max_time(std::time::Duration::from_secs(1))
+    .await?
+    .map(|r| r.expires_at)
+    .ok_or_else(|| AppError::CredentialUnavailable("Caller authority unavailable".into()))
+}
+
+async fn caller_expiration(
+    db: &Database,
+    auth: &AuthUser,
+    jwt_expiration: Option<DateTime<Utc>>,
+) -> AppResult<Option<DateTime<Utc>>> {
+    match auth.auth_method {
+        AuthMethod::ApiKey => {
+            let id = auth
+                .api_key_id
+                .as_deref()
+                .ok_or_else(|| AppError::Forbidden("Credential binding unavailable".into()))?;
+            let parent = expiration(
+                db,
+                crate::models::api_key::COLLECTION_NAME,
+                doc! {"_id":id,"user_id":auth.user_id.to_string(),"is_active":true},
+            )
+            .await?;
+            if let Some(child) = &auth.api_key_credential_id {
+                let child = expiration(
+                    db,
+                    crate::models::api_key_credential::COLLECTION_NAME,
+                    doc! {"_id":child,"api_key_id":id,"is_active":true,"revoked_at":null},
+                )
+                .await?;
+                Ok(parent.into_iter().chain(child).min())
+            } else {
+                Ok(parent)
+            }
+        }
+        AuthMethod::Session => {
+            let id = auth
+                .session_id
+                .ok_or_else(|| AppError::Forbidden("Session binding unavailable".into()))?;
+            expiration(
+                db,
+                crate::models::session::COLLECTION_NAME,
+                doc! {"_id":id.to_string(),"user_id":auth.user_id.to_string(),"revoked":false},
+            )
+            .await
+        }
+        _ => Ok(jwt_expiration),
+    }
+}
+
+async fn evaluate(
+    db: &Database,
+    auth: &AuthUser,
+    connection: &str,
+    jwt_expiration: Option<DateTime<Utc>>,
+    response: &mut Decision,
+) -> AppResult<()> {
+    if matches!(
+        auth.auth_method,
+        AuthMethod::Relay | AuthMethod::ServiceAccount
+    ) || auth.assistant_chat.is_some()
+        || auth.org_agent_access.is_some()
+        || auth.execution_permission.is_some()
+    {
+        response.reason = "credential_route_unsupported";
+        return Ok(());
+    }
+    let actor = auth.user_id.to_string();
+    key_service::require_ordinary_purpose(auth.api_key_purpose)?;
+    let db = db.client().database_with_options(
+        db.name(),
+        mongodb::options::DatabaseOptions::builder()
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .build(),
+    );
+    if auth.ensure_llm_proxy_access().is_err() {
+        response.status = DecisionStatus::Deny;
+        response.reason = "insufficient_scope";
+        return Ok(());
+    }
+    response.credential_expires_at = caller_expiration(&db, auth, jwt_expiration).await?;
+    if !crate::services::coordination_service::RateWindowStore::admit(
+        &db,
+        "model_catalog_authorization",
+        &actor,
+        60,
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .allowed
+    {
+        response.reason = "observation_rate_limited";
+        return Ok(());
+    }
+    let authority = read(&db, &actor, connection).await?;
+    let resolved = &authority.resolution;
+    key_service::ensure_api_key_service_scope(
+        (!auth.allow_all_services).then_some(auth.allowed_service_ids.as_slice()),
+        &[
+            resolved.user_service_id.clone(),
+            authority.catalog_id.clone(),
+        ],
+    )?;
+    let operation = crate::services::agent_operation_scope_service::resolve_llm_operation_scope(
+        &db,
+        auth,
+        Some(&resolved.user_service_id),
+        &authority.catalog_id,
+        "GET",
+        "models",
+        crate::services::agent_operation_scope_service::GuestHttpContext::default(),
+        false,
+    )
+    .await?;
+    operation.check_outbound(auth, "GET", "models", None, &[], None)?;
+    proxy_authorization::authorize_proxy_operation(
+        &resolved.target.service,
+        "GET",
+        &proxy_authorization::CanonicalPath::from_mcp_built("models")?,
+    )?;
+    if let Some(key) = &auth.api_key_id
+        && crate::services::proxy_service::read_agent_credential_override_identity(
+            &db,
+            &actor,
+            key,
+            &resolved.user_service_id,
+            &resolved.target,
+        )
+        .await?
+        .is_some()
+    {
+        response.reason = "credential_route_unsupported";
+        return Ok(());
+    }
+    let descriptor = operation_descriptor::build_llm_descriptor("GET", "models", None);
+    let policy = approval_service::resolve_org_aware_approval(
+        &db,
+        &actor,
+        &authority.owner,
+        &authority.catalog_id,
+        &descriptor,
+        resolved.is_auto_connected,
+        auth.api_key_id.as_deref(),
+    )
+    .await?;
+    if policy.effect == crate::models::service_approval_config::ApprovalEffect::Deny {
+        response.status = DecisionStatus::Deny;
+        response.reason = "operation_denied";
+        return Ok(());
+    }
+    response.service_id = Some(authority.catalog_id);
+    response.service_credential_id = authority.credential_id;
+    response.service_credential_epoch = authority.credential_epoch;
+    response.service_credential_expires_at = authority.credential_expires_at;
+    if policy.required {
+        response.reason = "approval_required";
+    } else if authority.needs_refresh {
+        response.reason = "credential_refresh_required";
+    } else if response
+        .service_credential_expires_at
+        .is_some_and(|e| e <= Utc::now())
+    {
+        response.status = DecisionStatus::Deny;
+        response.reason = "credential_expired";
+    } else {
+        response.status = DecisionStatus::Allow;
+        response.reason = "authorized";
+    }
+    Ok(())
+}
+
+struct ReadAuthority {
+    resolution: proxy_service::UserServiceResolution,
+    owner: String,
+    catalog_id: String,
+    credential_id: Option<String>,
+    credential_epoch: Option<i64>,
+    credential_expires_at: Option<DateTime<Utc>>,
+    needs_refresh: bool,
+}
+
+async fn read(db: &Database, actor: &str, connection: &str) -> AppResult<ReadAuthority> {
     let resolution = proxy_service::read_connection_authority(db, actor, connection)
         .await?
         .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
