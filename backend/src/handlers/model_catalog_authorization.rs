@@ -273,20 +273,18 @@ async fn evaluate(
             authority.catalog_id.clone(),
         ],
     )?;
-    let empty_headers = HeaderMap::new();
-    let operation = super::llm_gateway::enforce_agent_llm_operations(
+    let operation = crate::services::agent_operation_scope_service::resolve_llm_operation_scope(
         &db,
         auth,
         Some(&resolved.user_service_id),
         &authority.catalog_id,
         "GET",
         "models",
-        &empty_headers,
-        None,
-        &[],
+        crate::services::agent_operation_scope_service::GuestHttpContext::default(),
+        false,
     )
     .await?;
-    operation.check_outbound(auth, "GET", "models", None, &[], &empty_headers)?;
+    operation.check_outbound(auth, "GET", "models", None, &[], None)?;
     proxy_authorization::authorize_proxy_operation(
         &resolved.target.service,
         "GET",

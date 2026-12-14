@@ -115,7 +115,11 @@ lifetime use the same verified extractor as proxy execution. This exact endpoint
 uses the existing effect-free API-key validator, preserving parent and child
 `last_used_at` fields as well as their execution authority. The check reuses
 the proxy's metadata-only connection resolver, service allowlist, catalog operation
-policy, LLM operation-scope validator and read-only approval-policy resolver.
+policy, shared service-layer LLM operation-scope validator and read-only
+approval-policy resolver. Owner, canonical catalog identity and operation policy
+come from the same resolver result; a concurrent connection retarget cannot mix a
+new catalog binding with an older policy. A separate projected read checks catalog
+withdrawal without replacing that binding.
 Explicit Deny remains deny. A required approval is unknown; this check neither
 creates nor consumes approval records or treats an old card as fresh permission.
 

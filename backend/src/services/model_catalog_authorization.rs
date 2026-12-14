@@ -1,11 +1,7 @@
 //! The proxy's live metadata resolver, without provider effects or credential recovery.
 use crate::{
     errors::{AppError, AppResult},
-    models::{
-        downstream_service::{DownstreamService, OfferingKind},
-        user_api_key::UserApiKey,
-        user_service::UserService,
-    },
+    models::{downstream_service::OfferingKind, user_api_key::UserApiKey},
     services::proxy_service,
 };
 use chrono::{DateTime, Utc};
@@ -25,19 +21,36 @@ pub async fn read(db: &Database, actor: &str, connection: &str) -> AppResult<Rea
     let resolution = proxy_service::read_connection_authority(db, actor, connection)
         .await?
         .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
-    let row = db
-        .collection::<UserService>(crate::models::user_service::COLLECTION_NAME)
-        .find_one(doc! {"_id":&resolution.user_service_id,"is_active":true,"deleted_at":null})
-        .await?
-        .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
-    let Some(catalog_id) = row.catalog_service_id else {
+    read_resolved(db, actor, resolution).await
+}
+
+async fn read_resolved(
+    db: &Database,
+    actor: &str,
+    resolution: proxy_service::UserServiceResolution,
+) -> AppResult<ReadAuthority> {
+    // The resolver already binds the canonical catalog, policy and owner. A
+    // second connection lookup could mix a concurrent retarget with old policy.
+    if resolution.target.catalog_slug.is_none() {
         return Err(AppError::BadRequest("Unsupported catalogue route".into()));
-    };
-    let catalog = db
-        .collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+    }
+    let catalog = &resolution.target.service;
+    let catalog_id = catalog.id.clone();
+    let owner = resolution
+        .org_routing
+        .as_ref()
+        .map_or_else(|| actor.to_owned(), |route| route.org_user_id.clone());
+    // The proxy projection synthesizes is_active; check actual catalog withdrawal
+    // without replacing the resolver's already-authorized identity and policy.
+    if db
+        .collection::<mongodb::bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
         .find_one(doc! {"_id":&catalog_id,"is_active":true})
+        .projection(doc! {"_id":1})
         .await?
-        .ok_or_else(|| AppError::NotFound("Service unavailable".into()))?;
+        .is_none()
+    {
+        return Err(AppError::NotFound("Service unavailable".into()));
+    }
     if catalog.offering_kind != OfferingKind::AiService
         || catalog.inference.as_ref().is_none_or(|i| !i.model_list)
         || resolution.node_id.is_some()
@@ -49,7 +62,7 @@ pub async fn read(db: &Database, actor: &str, connection: &str) -> AppResult<Rea
         return Err(AppError::BadRequest("Unsupported catalogue route".into()));
     }
     let mut result = ReadAuthority {
-        owner: row.user_id,
+        owner,
         catalog_id,
         credential_id: None,
         credential_epoch: None,
@@ -83,4 +96,100 @@ pub async fn read(db: &Database, actor: &str, connection: &str) -> AppResult<Rea
         result.credential_id = Some(result.catalog_id.clone());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{
+        downstream_service::{DownstreamService, InferenceWireProtocol, ServiceInference},
+        user::{User, UserType},
+        user_endpoint::UserEndpoint,
+        user_service::UserService,
+    };
+    use crate::test_utils::{
+        connect_test_database, test_user, test_user_endpoint, test_user_service,
+    };
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn concurrent_retarget_keeps_the_admitted_catalog_binding() {
+        let db = connect_test_database("catalog_authority_retarget")
+            .await
+            .unwrap();
+        let actor = Uuid::new_v4().to_string();
+        db.collection::<User>("users")
+            .insert_one(test_user(&actor, UserType::Person))
+            .await
+            .unwrap();
+        let mut original = crate::models::downstream_service::test_helpers::dummy_service();
+        original.id = Uuid::new_v4().to_string();
+        original.slug = "original-models".into();
+        original.inference = Some(ServiceInference {
+            wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+            model_list: true,
+            realtime: false,
+            voice: None,
+        });
+        let mut replacement = original.clone();
+        replacement.id = Uuid::new_v4().to_string();
+        replacement.slug = "replacement-models".into();
+        db.collection::<DownstreamService>("downstream_services")
+            .insert_many([&original, &replacement])
+            .await
+            .unwrap();
+        let endpoint = Uuid::new_v4().to_string();
+        let connection = Uuid::new_v4().to_string();
+        db.collection::<UserEndpoint>("user_endpoints")
+            .insert_one(test_user_endpoint(
+                &endpoint,
+                &actor,
+                "Models",
+                &original.base_url,
+                None,
+                Some(&original.id),
+            ))
+            .await
+            .unwrap();
+        db.collection::<UserService>("user_services")
+            .insert_one(test_user_service(
+                &connection,
+                &actor,
+                "models",
+                &endpoint,
+                Some(&original.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        let admitted = proxy_service::read_connection_authority(&db, &actor, &connection)
+            .await
+            .unwrap()
+            .unwrap();
+        // Retarget after admission and before observation metadata is assembled.
+        db.collection::<mongodb::bson::Document>("user_services")
+            .update_one(
+                doc! {"_id":&connection},
+                doc! {"$set":{"catalog_service_id":&replacement.id}},
+            )
+            .await
+            .unwrap();
+        db.collection::<mongodb::bson::Document>("user_endpoints")
+            .update_one(
+                doc! {"_id":&endpoint},
+                doc! {"$set":{"catalog_service_id":&replacement.id}},
+            )
+            .await
+            .unwrap();
+        let observation = read_resolved(&db, &actor, admitted).await.unwrap();
+        assert_eq!(observation.owner, actor);
+        assert_eq!(observation.catalog_id, original.id);
+        assert_eq!(
+            observation.resolution.target.service.id,
+            observation.catalog_id
+        );
+        let fresh = read(&db, &actor, &connection).await.unwrap();
+        assert_eq!(fresh.catalog_id, replacement.id);
+        db.drop().await.unwrap();
+    }
 }
