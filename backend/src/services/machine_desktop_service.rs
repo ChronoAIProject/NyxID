@@ -11,6 +11,8 @@ use mongodb::{
 };
 use nyxid_machine::desktop::Display;
 
+pub(crate) mod handoff;
+
 pub fn supports_context_desktop(node: &crate::models::node::Node) -> bool {
     node.machine.as_ref().is_some_and(|profile| {
         profile.authority_v2() && profile.separated.as_ref().is_some_and(|s| s.available)
@@ -172,6 +174,7 @@ pub async fn open_display_for_context(
         controller: None,
         reason: None,
         handback_note: None,
+        task_note_until: None,
         updated_at: Utc::now(),
         controller_expires_at: None,
     };
@@ -389,6 +392,16 @@ pub async fn release(
     viewer: &str,
     note: &str,
 ) -> AppResult<MachineDesktop> {
+    release_with_note_window(db, row, viewer, note, None).await
+}
+
+pub(crate) async fn release_with_note_window(
+    db: &Database,
+    row: &MachineDesktop,
+    viewer: &str,
+    note: &str,
+    task_note_until: Option<chrono::DateTime<Utc>>,
+) -> AppResult<MachineDesktop> {
     if note.len() > 2000 {
         return Err(AppError::ValidationError(
             "Hand-back note is too long".into(),
@@ -398,9 +411,23 @@ pub async fn release(
         db,
         row,
         doc! {"status":"owner","controller":viewer},
-        doc! {"status":"returning","handback_note":note},
+        doc! {
+            "status":"returning",
+            "handback_note":note,
+            "task_note_until":task_note_until.map(bson::DateTime::from_chrono)
+        },
     )
     .await
+}
+
+pub(crate) async fn clear_note_window(db: &Database, row: &MachineDesktop) -> AppResult<()> {
+    db.collection::<MachineDesktop>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&row.id,"session_id":&row.session_id,"revision":row.revision},
+            doc! {"$unset":{"task_note_until":""}},
+        )
+        .await?;
+    Ok(())
 }
 
 pub async fn returned(db: &Database, row: &MachineDesktop) -> AppResult<MachineDesktop> {

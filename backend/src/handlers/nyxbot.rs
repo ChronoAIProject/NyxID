@@ -8598,6 +8598,7 @@ async fn machine_control_watch(state: &AppState, watch: &NyxbotWatch) -> AppResu
     if row.user_id != watch.user_id
         || row.conversation_id.as_deref() != Some(watch.conversation_id.as_str())
         || row.status != "agent"
+        || row.task_note_until.is_some_and(|until| until > Utc::now())
     {
         return Ok(());
     }

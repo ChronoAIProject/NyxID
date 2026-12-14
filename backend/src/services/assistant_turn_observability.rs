@@ -41,6 +41,7 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
             (accepted - started).num_milliseconds().max(0) as u64
         });
     TurnMetadata {
+        desktop_handoff_turn_id: None,
         model_policy_reason: None,
         model_policy_notice: None,
         eligibility_revision: 0,

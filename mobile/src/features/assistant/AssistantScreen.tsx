@@ -1400,8 +1400,13 @@ export function AssistantScreen({
                           decision={activity.decision}
                           attachments={item.attachments}
                           conversationId={conversationId}
-                          onOpenDesktop={(params) =>
-                            navigation.navigate("MachineDesktop", params)
+                          onOpenDesktop={(params, sessionId) =>
+                            navigation.navigate("MachineDesktop", {
+                              ...params,
+                              task: sessionId && item.turn_id && params.conversationId === conversationId
+                                ? { turnId: item.turn_id, desktopSessionId: sessionId }
+                                : undefined,
+                            })
                           }
                         />
                       ))}

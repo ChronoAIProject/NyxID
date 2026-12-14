@@ -2332,6 +2332,7 @@ test("chat machine receipts forward every desktop selector to the full-screen ro
     render({
       item: {
         id: "message",
+        turn_id: "27028950-450b-44eb-9e01-a6a345676409",
         seq: 1,
         role: "assistant",
         text: "Done",
@@ -2360,8 +2361,14 @@ test("chat machine receipts forward every desktop selector to the full-screen ro
     contextId: "context",
     display: "dev",
   };
-  card.props.onOpenDesktop(params);
-  assert.deepEqual(x.events.at(-1), ["navigate", "MachineDesktop", params]);
+  const desktopSessionId = "c763fd03-1254-4aeb-bf1d-94ca037ef151";
+  card.props.onOpenDesktop(params, desktopSessionId);
+  assert.deepEqual(JSON.parse(JSON.stringify(x.events.at(-1))), ["navigate", "MachineDesktop", {
+    ...params,
+    task: { turnId: "27028950-450b-44eb-9e01-a6a345676409", desktopSessionId },
+  }]);
+  card.props.onOpenDesktop({ ...params, conversationId: B }, desktopSessionId);
+  assert.equal((x.events.at(-1)?.[2] as { task?: unknown }).task, undefined);
   x.harness.unmount();
 });
 

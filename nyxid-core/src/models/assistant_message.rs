@@ -171,6 +171,9 @@ pub struct Steering {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    /// Exact settled source of this desktop hand-back event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_handoff_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

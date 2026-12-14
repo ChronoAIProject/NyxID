@@ -780,6 +780,14 @@ logging to a website and then hand back the control to nyxbot".
     clears the control error notice and its overlay. Clearing that notice does
     not grant input permission. Connection and frame failures keep their
     **Reconnect** overlay.
+  - On mobile, a machine action card that identifies a conversation, its exact
+    turn and the live desktop session offers **Add task note** when the owner
+    has control. **Hand back** immediately releases control without a note.
+    **Hand back and send note** also releases control, then attempts to deliver
+    the note. The viewer shows delivery separately and offers **Back to
+    original chat**. A reconnect can check the same request's receipt.
+    Management and deep-link entry points without an exact task keep the
+    regular hand-back action.
   - **Stop** stops the agent's turn (existing Stop).
 
 **Agent asks for the owner (handoff)**
@@ -796,6 +804,22 @@ logging to a website and then hand back the control to nyxbot".
   carrying the owner's note, as in the existing watch/wake patterns. If the
   owner takes control on their own initiative, the agent is paused the same
   way and woken on hand-back.
+- **Task notes on mobile.** The relay advertises `task_handoff_note` on
+  `connected`. An opted-in `hand_back` carries
+  `task_note: {request_id, turn_id, desktop_session_id, text}` with UUID
+  identifiers and nonblank text up to 1,000 UTF-8 bytes. The server associates
+  the wait with the originating conversation, turn, desktop session and
+  controller revision. A running turn uses its exact steering target. A
+  stopped or completed turn can continue only while it is the latest
+  original task and still has the matching machine-control wait. Its
+  continuation, consumed wait and chat receipt commit in the same transaction.
+  An ordinary approval, a legacy unbound wait or a replacement turn cannot
+  receive the note. The existing approval and event-admission rules apply.
+  The separate `hand_back_note` result identifies the request and reports
+  whether guidance applied, continuation was accepted, delivery was refused,
+  or delivery could not be confirmed. `hand_back_note_status` reads the
+  result without resending. The scoped note is never added to the
+  conversation's general event queue.
 
 **While the owner is in control**
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any

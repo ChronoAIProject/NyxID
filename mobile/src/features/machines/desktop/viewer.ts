@@ -4,6 +4,14 @@ import { desktopActivity, desktopFrame, desktopInput, desktopInputValue, type De
 export type ViewerState = { controls?: boolean; taking?: boolean; phase:
     | 'connecting' | 'watching' | 'attention' | 'reconnecting' | 'waiting-network' | 'unavailable'; label: string;
 };
+const noteOutcomes = ['applied', 'accepted', 'unavailable', 'failed', 'unconfirmed', 'conflict'] as const;
+export type NoteOutcome = typeof noteOutcomes[number];
+export type TaskNote = {
+  request_id: string;
+  turn_id: string;
+  desktop_session_id: string;
+  text: string;
+};
 export type ViewSocket = {
   readyState: number;
   binaryType: string;
@@ -75,6 +83,8 @@ export function createDesktopViewer(deps: {
   frame(value: DesktopFrame): void;
   clear(): void;
   invalidated?(): void;
+  noteSupport?(sessionId?: string): void;
+  noteResult?(requestId: string, outcome: NoteOutcome): void;
   clock?: Clock;
 }) {
   stopActiveViewer?.();
@@ -101,6 +111,7 @@ export function createDesktopViewer(deps: {
   let errorTimer: unknown;
   let pendingConnect: AbortController | undefined;
   let generation = 0;
+  let supportsNote = false;
   const active = () => !stopped && deps.current();
   const returnControl = () => {
     if (intent && (controls || taking) && socket?.readyState === 1) {
@@ -114,6 +125,8 @@ export function createDesktopViewer(deps: {
     // Returning an explicitly acquired control lease never stops the task.
     returnControl();
     socket = undefined; session = ''; sequence = 0n; inputCount = 0;
+    supportsNote = false;
+    deps.noteSupport?.();
     controller = 'agent'; hasReason = false;
     firstFrameDeadline = 0; requestedFirstFrame = false; drawnAt = undefined; refreshAt = -Infinity;
     clock.cancel(retryTimer); clock.cancel(watchTimer); clock.cancel(errorTimer);
@@ -246,6 +259,8 @@ export function createDesktopViewer(deps: {
               ); return;
             }
             session = value.session_id;
+            supportsNote = value.task_handoff_note === true;
+            deps.noteSupport?.(supportsNote ? session : undefined);
             recovering = true;
             lastLive = clock.now();
             firstFrameDeadline = lastLive + FIRST_FRAME_MS;
@@ -253,6 +268,10 @@ export function createDesktopViewer(deps: {
             hasReason = !!value.reason;
             deps.state({ phase: attempt > 0 ? 'reconnecting' : 'connecting',
               label: translateApp('Waiting for the desktop image…') });
+          }
+          if (session && value.type === 'hand_back_note' && typeof value.request_id === 'string') {
+            const outcome = noteOutcomes.find(entry => entry === value.outcome);
+            if (outcome) deps.noteResult?.(value.request_id, outcome);
           }
           if (session && value.type === 'state' && typeof value.controls === 'boolean' &&
               typeof value.controller === 'string' && CONTROLLERS.includes(value.controller)) {
@@ -311,6 +330,30 @@ export function createDesktopViewer(deps: {
     deps.state({ phase: 'watching', controls: false, label: translateApp('Returning control…'),
     });
   };
+  const taskNoteAvailable = (note: TaskNote) =>
+    requireActive() && supportsNote && note.desktop_session_id === session && socket?.readyState === 1;
+  const handBackWithNote = (note: TaskNote) => {
+    if (!taskNoteAvailable(note) || !intent || !controls || !socket) return false;
+    controls = false; taking = false; intent = false;
+    try {
+      socket.send(JSON.stringify({ type: 'hand_back', task_note: note }));
+      deps.state({ phase: 'watching', controls: false, label: translateApp('Returning control…') });
+      return true;
+    } catch {
+      reconnect();
+      return false;
+    }
+  };
+  const checkNote = (note: TaskNote) => {
+    if (!taskNoteAvailable(note) || controls || taking || !socket) return false;
+    try {
+      socket.send(JSON.stringify({ type: 'hand_back_note_status', task_note: note }));
+      return true;
+    } catch {
+      reconnect();
+      return false;
+    }
+  };
   // True means queued on this socket, not acknowledged or executed remotely.
   const input = (value: unknown): boolean => {
     if (!requireActive()) return false;
@@ -360,5 +403,5 @@ export function createDesktopViewer(deps: {
     started = true;
     void connect();
   };
-  return { start, stop, setOnline, frameDrawn, refresh, takeControl, handBack, input, stopTask, fail: unavailable };
+  return { start, stop, setOnline, frameDrawn, refresh, takeControl, handBack, handBackWithNote, checkNote, input, stopTask, fail: unavailable };
 }

@@ -23,6 +23,9 @@ pub struct MachineDesktop {
     pub controller: Option<String>,
     pub reason: Option<String>,
     pub handback_note: Option<String>,
+    /// Let the task-bound continuation attempt finish before the legacy wake.
+    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    pub task_note_until: Option<DateTime<Utc>>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,
     #[serde(default, with = "crate::models::bson_datetime::optional")]

@@ -36,6 +36,8 @@ mod startup_tests;
 #[cfg(test)]
 use authority::live_session;
 use authority::{AUTHORITY_INTERVAL, DesktopAuthority};
+use desktop::handoff::{self, Note, Outcome};
+mod task_note;
 
 #[derive(Deserialize)]
 pub struct DesktopQuery {
@@ -353,6 +355,7 @@ pub async fn upgrade(
     DesktopAuthority::new(&state, &owner, auth.session_id, &row)
         .check()
         .await?;
+    let conversation = query.conversation_id;
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
@@ -361,8 +364,8 @@ pub async fn upgrade(
                 state,
                 node,
                 row,
-                owner,
-                auth.session_id,
+                auth,
+                conversation,
                 zeroize::Zeroizing::new(secret.to_vec()),
                 socket,
             )
@@ -414,17 +417,19 @@ async fn relay(
     state: AppState,
     node: Node,
     mut row: MachineDesktop,
-    requester: String,
-    session_id: Option<uuid::Uuid>,
+    auth: AuthUser,
+    conversation: Option<String>,
     secret: zeroize::Zeroizing<Vec<u8>>,
     mut socket: WebSocket,
 ) {
+    let requester = auth.user_id.to_string();
     let viewer = uuid::Uuid::new_v4().to_string();
     let mut started = false;
     let mut node_exchange_ended = false;
     let mut setup_failure = None;
     let mut admitted = None;
-    let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
+    let authority = DesktopAuthority::new(&state, &requester, auth.session_id, &row);
+    let mut note_result: Option<(Note, Outcome)> = None;
     // Resource/session checks stay independent of every setup and I/O await.
     let authority_ended = async {
         let mut interval = tokio::time::interval_at(
@@ -457,6 +462,7 @@ async fn relay(
         &mut socket,
         json!({
             "type":"connected",
+            "task_handoff_note":true,
             "owner_paste_chunks":ready.owner_paste_chunks,
             "name":node.name,
             "viewer_id":viewer,
@@ -475,8 +481,18 @@ async fn relay(
     let mut last_input = 0u64;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut quota = (Instant::now(), 0usize);
+    let (note_ready, mut note_replies) = tokio::sync::mpsc::channel::<(Note, Outcome)>(1);
     loop {
         tokio::select! {
+            Some((note, outcome)) = note_replies.recv() => {
+                let request_id = note.request_id;
+                note_result = Some((note, outcome));
+                if !send_json(&mut socket, json!({
+                    "type":"hand_back_note", "request_id":request_id, "outcome":outcome,
+                })).await {
+                    break;
+                }
+            },
             _ = heartbeat.tick() => {
                 if authority.check().await.is_err() {
                     break;
@@ -604,6 +620,9 @@ async fn relay(
                         let Ok(input) = serde_json::from_str::<Value>(&text) else {
                             break;
                         };
+                        let incoming_note = input.get("task_note")
+                            .and_then(|note| serde_json::from_value::<Note>(note.clone()).ok());
+                        let mut reply_note = None;
                         let result: AppResult<()> = async {
                             authorized_message(
                                 &state,
@@ -633,9 +652,12 @@ async fn relay(
                                 }
                                 Some("take_control") => {
                                     row = desktop::take(&state.db, &row, &viewer).await?;
-                                    if let Some(id) = &row.conversation_id {
-                                        engine::request_stop(&state.db, &row.user_id, id).await?;
-                                    }
+                                    let source_turn = if let Some(id) = &row.conversation_id {
+                                        let current = engine::get(&state.db, &row.user_id, id).await?;
+                                        let source = handoff::source_turn(&current, &row);
+                                        engine::request_stop_row_target(&state.db, &current)
+                                            .await?.and(source)
+                                    } else { None };
                                     authority.command(
                                         ready, Operation::DesktopControl,
                                         json!({
@@ -649,24 +671,37 @@ async fn relay(
                                     )
                                     .await?;
                                     row = desktop::controlled(&state.db, &row, &viewer).await?;
-                                    // The owner took control: no causing agent turn.
-                                    watch(
+                                    watch_source(
                                         &state,
                                         &row,
                                         &crate::services::nyxbot_watch_service::ReportProvenance::LEGACY,
+                                        source_turn.as_deref(),
                                     )
                                     .await?;
+                                    // Match the immediately preceding request even if it
+                                    // arrived between the viewer's last heartbeat and takeover.
+                                    let _ = bind_requested_watch(&state, &row).await;
                                     controls = true;
                                     audit(&state, &row, "owner_control");
                                 }
                                 Some("hand_back") if controls => {
-                                    row = desktop::release(
-                                        &state.db,
-                                        &row,
-                                        &viewer,
-                                        input["note"].as_str().unwrap_or_default(),
-                                    )
-                                    .await?;
+                                    let task_note = input.get("task_note");
+                                    let note = incoming_note.as_ref();
+                                    let valid = note.is_some_and(|note| note.valid() && note.desktop_session_id.to_string() == row.session_id)
+                                        && conversation.is_some()
+                                        && conversation == row.conversation_id
+                                        && requester == row.user_id;
+                                    row = if task_note.is_some() {
+                                        desktop::release_with_note_window(
+                                            &state.db, &row, &viewer, "",
+                                            valid.then(|| Utc::now() + chrono::Duration::seconds(45)),
+                                        ).await?
+                                    } else {
+                                        desktop::release(
+                                            &state.db, &row, &viewer,
+                                            input["note"].as_str().unwrap_or_default(),
+                                        ).await?
+                                    };
                                     authority.command(
                                         ready, Operation::DesktopControl,
                                         json!({
@@ -682,7 +717,39 @@ async fn relay(
                                     row = desktop::returned(&state.db, &row).await?;
                                     controls = false;
                                     audit(&state, &row, "agent_control");
-                                    super::nyxbot::process_watches(&state).await?;
+                                    if let Some(note) = note {
+                                        // Delivery survives a closed socket or a failed state reply.
+                                        task_note::start(&state, &auth, &row, note.clone(), valid, note_ready.clone());
+                                    } else {
+                                        super::nyxbot::process_watches(&state).await?;
+                                    }
+                                }
+                                Some("hand_back_note_status") | Some("hand_back") if input.get("task_note").is_some() => {
+                                    let Some(note) = incoming_note.as_ref() else {
+                                        return Err(AppError::MachineNotAllowed);
+                                    };
+                                    if requester != row.user_id || conversation.is_none()
+                                        || conversation != row.conversation_id
+                                        || note.desktop_session_id.to_string() != row.session_id
+                                    {
+                                        return Err(AppError::MachineNotAllowed);
+                                    }
+                                    engine::get_public(&state.db, &requester, conversation.as_deref()
+                                        .ok_or(AppError::MachineNotAllowed)?).await?;
+                                    let outcome = if let Some((previous, outcome)) = note_result.as_ref()
+                                        .filter(|(previous, _)| previous.request_id == note.request_id)
+                                    {
+                                        if previous != note {
+                                            Outcome::Conflict
+                                        } else if matches!(outcome, Outcome::Unconfirmed) {
+                                            task_note::recorded(&state, &row, note.clone()).await
+                                        } else {
+                                            *outcome
+                                        }
+                                    } else {
+                                        task_note::recorded(&state, &row, note.clone()).await
+                                    };
+                                    reply_note = Some((note.request_id, outcome));
                                 }
                                 Some("stop") => {
                                     stop(&state, &row).await?;
@@ -692,6 +759,11 @@ async fn relay(
                             Ok(())
                         }
                         .await;
+                        if result.is_err() && input["type"].as_str() == Some("hand_back")
+                            && let Some(note) = incoming_note
+                        {
+                            reply_note = Some((note.request_id, Outcome::Failed));
+                        }
                         let value = match result {
                             Ok(()) => json!({
                                 "type":"state",
@@ -712,6 +784,15 @@ async fn relay(
                             }),
                         };
                         if !send_json(&mut socket, value).await {
+                            break;
+                        }
+                        if let Some((request_id, outcome)) = reply_note
+                            && !send_json(&mut socket, json!({
+                                "type":"hand_back_note",
+                                "request_id":request_id,
+                                "outcome":outcome
+                            })).await
+                        {
                             break;
                         }
                     }
@@ -760,10 +841,20 @@ fn audit(state: &AppState, row: &MachineDesktop, outcome: &str) {
     );
 }
 
+#[cfg(test)]
 pub async fn watch(
     state: &AppState,
     row: &MachineDesktop,
     provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+) -> AppResult<()> {
+    watch_source(state, row, provenance, None).await
+}
+
+async fn watch_source(
+    state: &AppState,
+    row: &MachineDesktop,
+    provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+    source_turn_id: Option<&str>,
 ) -> AppResult<()> {
     use mongodb::bson::{self, doc};
     if let Some(conversation) = &row.conversation_id {
@@ -772,6 +863,9 @@ pub async fn watch(
             "user_id":&row.user_id,
             "kind":"machine_control",
             "connect_link_id":&row.id,
+            "desktop_session_id":&row.session_id,
+            "desktop_control_revision":row.revision,
+            "source_turn_id":source_turn_id,
             "conversation_id":conversation,
             "status":"pending",
             "created_at":bson::DateTime::now(),
@@ -781,6 +875,23 @@ pub async fn watch(
         crate::services::nyxbot_watch_service::upsert(&state.db,&row.user_id,provenance.invocation_id.as_deref(),
             doc!{"user_id":&row.user_id,"kind":"machine_control","connect_link_id":&row.id,"conversation_id":conversation,"status":"pending"},doc!{"$setOnInsert":insert}).await?;
     }
+    Ok(())
+}
+
+async fn bind_requested_watch(state: &AppState, row: &MachineDesktop) -> AppResult<()> {
+    use mongodb::bson::{Document, doc};
+    state
+        .db
+        .collection::<Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+        .update_one(
+            doc! {
+                "user_id":&row.user_id, "kind":"machine_control", "connect_link_id":&row.id,
+                "conversation_id":&row.conversation_id, "status":"pending",
+                "desktop_session_id":&row.session_id, "desktop_control_revision":row.revision - 1,
+            },
+            doc! {"$set":{"desktop_control_revision":row.revision}},
+        )
+        .await?;
     Ok(())
 }
 
@@ -829,10 +940,13 @@ pub async fn request_control(
         &secret,
     )
     .await?;
-    watch(
+    watch_source(
         state,
         &row,
         &crate::services::nyxbot_watch_service::ReportProvenance::from_chat(chat),
+        chat.turn_id
+            .as_deref()
+            .filter(|_| chat.turn_live && !chat.turn_stopped),
     )
     .await?;
     let link = AssistantPage::MachineDesktop {
