@@ -237,6 +237,13 @@ async fn evaluate(
         response.reason = "credential_route_unsupported";
         return Ok(());
     }
+    crate::services::key_service::require_ordinary_purpose(auth.api_key_purpose)?;
+    let db = state.db.client().database_with_options(
+        state.db.name(),
+        mongodb::options::DatabaseOptions::builder()
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .build(),
+    );
     if auth.ensure_llm_proxy_access().is_err() {
         response.status = Status::Deny;
         response.reason = "insufficient_scope";
@@ -244,7 +251,7 @@ async fn evaluate(
     }
     response.credential_expires_at = caller_expiration(state, auth, headers).await?;
     if !crate::services::coordination_service::RateWindowStore::admit(
-        &state.db,
+        &db,
         "model_catalog_authorization",
         &response.subject,
         60,
@@ -257,8 +264,7 @@ async fn evaluate(
         return Ok(());
     }
     let authority =
-        model_catalog_authorization::read(&state.db, &response.subject, &response.connection_id)
-            .await?;
+        model_catalog_authorization::read(&db, &response.subject, &response.connection_id).await?;
     let resolved = &authority.resolution;
     key_service::ensure_api_key_service_scope(
         (!auth.allow_all_services).then_some(auth.allowed_service_ids.as_slice()),
@@ -269,7 +275,7 @@ async fn evaluate(
     )?;
     let empty_headers = HeaderMap::new();
     let operation = super::llm_gateway::enforce_agent_llm_operations(
-        &state.db,
+        &db,
         auth,
         Some(&resolved.user_service_id),
         &authority.catalog_id,
@@ -288,7 +294,7 @@ async fn evaluate(
     )?;
     if let Some(key) = &auth.api_key_id
         && crate::services::proxy_service::read_agent_credential_override_identity(
-            &state.db,
+            &db,
             &response.subject,
             key,
             &resolved.user_service_id,
@@ -302,7 +308,7 @@ async fn evaluate(
     }
     let descriptor = operation_descriptor::build_llm_descriptor("GET", "models", None);
     let policy = approval_service::resolve_org_aware_approval(
-        &state.db,
+        &db,
         &response.subject,
         &authority.owner,
         &authority.catalog_id,

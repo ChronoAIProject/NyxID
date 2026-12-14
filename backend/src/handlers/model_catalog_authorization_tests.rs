@@ -125,6 +125,11 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         .find_one(doc! {"_id":&connection})
         .await
         .unwrap();
+    let credential_before = db
+        .collection::<Document>("api_keys")
+        .find_one(doc! {"_id":&key.id})
+        .await
+        .unwrap();
     for _ in 0..2 {
         let response = client
             .post(&url)
@@ -145,6 +150,13 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         assert_eq!(body["operation"], "models:read");
         assert!(!body.to_string().contains(&key.full_key));
     }
+    assert_eq!(
+        db.collection::<Document>("api_keys")
+            .find_one(doc! {"_id":&key.id})
+            .await
+            .unwrap(),
+        credential_before
+    );
     let response = client
         .post(&url)
         .bearer_auth(&denied.full_key)

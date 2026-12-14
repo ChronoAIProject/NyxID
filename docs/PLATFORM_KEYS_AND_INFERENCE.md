@@ -111,7 +111,9 @@ retain the ordinary 401/403 response and never imply allow.
 Supported callers are ordinary first-party, OAuth-client, service-delegated and
 API-key credentials that pass the existing LLM scope and resource restrictions.
 Parent and child key authority, OAuth consent, issuer/audience and credential
-lifetime use the same verified extractor as proxy execution. The check reuses
+lifetime use the same verified extractor as proxy execution. This exact endpoint
+uses the existing effect-free API-key validator, preserving parent and child
+`last_used_at` fields as well as their execution authority. The check reuses
 the proxy's metadata-only connection resolver, service allowlist, catalog operation
 policy, LLM operation-scope validator and read-only approval-policy resolver.
 Explicit Deny remains deny. A required approval is unknown; this check neither
