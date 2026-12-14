@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::{machine_integration_tests as machines, node_owner_service, token_service};
+use futures::SinkExt;
 use tokio::time::timeout;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
@@ -66,6 +67,97 @@ async fn assert_close(socket: &mut Client, reason: &str) {
     };
     assert_eq!(u16::from(frame.code), 1013);
     assert_eq!(frame.reason, reason);
+}
+
+#[tokio::test]
+async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
+    let mut f = Box::pin(
+        crate::services::assistant_authority_tests::orchestrator_fixture(
+            "machine_desktop_refusal_after_control",
+        )
+        .await,
+    );
+    let node = machines::node(&f, &f.owner).await;
+    let (peer, mut requests) = machines::peer(&f, &node, json!({"streaming":true})).await;
+    let (mut socket, server, _) = upgrade_client(&mut f, &node).await;
+    let connected: Value =
+        serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    let id = Uuid::parse_str(connected["session_id"].as_str().unwrap()).unwrap();
+    socket
+        .send(ClientMessage::Text(
+            json!({"type":"take_control"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let request = requests.recv().await.unwrap();
+            if request.operation == Operation::DesktopControl {
+                assert_eq!(request.parameters["viewer_id"], connected["viewer_id"]);
+                assert_eq!(request.parameters["session_id"], connected["session_id"]);
+                assert_eq!(request.parameters["owner"], true);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let message = next(&mut socket).await;
+            if let Ok(text) = message.to_text() {
+                let state: Value = serde_json::from_str(text).unwrap();
+                if state["type"] == "error" {
+                    panic!("controller grant failed");
+                }
+                if state["type"] == "state" && state["controls"] == true {
+                    assert_eq!(state["controller"], "owner");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    for (sequence, tool) in [(1, "type_text"), (2, "press_key")] {
+        let payload = serde_json::to_vec(&json!({
+            "tool": "", "event": "input_error", "input_tool": tool,
+            "reason": "redactor_full", "code": 12407, "input_paused": true,
+        }))
+        .unwrap();
+        let frame = Frame {
+            kind: Kind::DesktopActivity,
+            end: false,
+            id,
+            sequence,
+            bytes: &payload,
+        };
+        f.state
+            .node_ws_manager
+            .deliver_desktop_frame(&node.id, &frame, &frame.encode().unwrap());
+    }
+    timeout(Duration::from_secs(5), async {
+        for (sequence, tool) in [(1, "type_text"), (2, "press_key")] {
+            loop {
+                if let ClientMessage::Binary(bytes) = next(&mut socket).await {
+                    let frame = Frame::decode(&bytes).unwrap();
+                    assert_eq!(frame.kind, Kind::DesktopActivity);
+                    assert_eq!(frame.id, id);
+                    assert_eq!(frame.sequence, sequence);
+                    let notice: Value = serde_json::from_slice(frame.bytes).unwrap();
+                    assert_eq!(notice["input_tool"], tool);
+                    assert_eq!(notice["reason"], "redactor_full");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    peer.abort();
+    f.state.db.drop().await.unwrap();
 }
 
 #[derive(Clone, Copy)]
@@ -203,4 +295,60 @@ async fn machine_desktop_startup_expires_with_a_typed_close() {
 #[tokio::test]
 async fn machine_desktop_startup_rechecks_session_before_open() {
     reconnect(Resolution::Revoke).await;
+}
+
+#[tokio::test]
+async fn machine_desktop_startup_overflow_closes_without_declaring_connected() {
+    use crate::services::{
+        machine_desktop_relay::{OVERFLOW_CODE, OVERFLOW_MESSAGE},
+        node_ws_manager::NodeOutboundMessage,
+    };
+    let mut f = Box::pin(
+        crate::services::assistant_authority_tests::orchestrator_fixture(
+            "machine_desktop_setup_overflow",
+        ),
+    )
+    .await;
+    let node = machines::node(&f, &f.owner).await;
+    let (sender, mut requests) = tokio::sync::mpsc::channel(4);
+    machines::register_ready_peer(&f.state, &node, sender).await;
+    let (mut socket, server, _) = upgrade_client(&mut f, &node).await;
+    let NodeOutboundMessage::Text(request) = timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected the initial desktop open");
+    };
+    let request: Request = serde_json::from_str(&request).unwrap();
+    assert_eq!(request.operation, Operation::DesktopOpen);
+    let id = Uuid::parse_str(request.parameters["session_id"].as_str().unwrap()).unwrap();
+
+    // The unanswered Open holds startup while the existing subscription fills.
+    for sequence in 1..=33 {
+        let frame = Frame {
+            kind: Kind::DesktopActivity,
+            end: false,
+            id,
+            sequence,
+            bytes: br#"{"tool":"move_cursor"}"#,
+        };
+        f.state
+            .node_ws_manager
+            .deliver_desktop_frame(&node.id, &frame, &frame.encode().unwrap());
+    }
+
+    let error: Value = serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(
+        error,
+        json!({"type":"error", "code":OVERFLOW_CODE, "message":OVERFLOW_MESSAGE})
+    );
+    let ClientMessage::Close(Some(close)) = next(&mut socket).await else {
+        panic!("expected explicit overflow close");
+    };
+    assert_eq!(u16::from(close.code), 1008);
+    assert_eq!(close.reason, OVERFLOW_MESSAGE);
+    assert!(requests.try_recv().is_err());
+    server.abort();
+    f.state.db.drop().await.unwrap();
 }

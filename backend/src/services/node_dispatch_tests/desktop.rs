@@ -263,7 +263,7 @@ async fn machine_desktop_cross_replica_open_and_input_stay_on_the_admitted_conne
         tokio::time::timeout(Duration::from_secs(3), stream.recv())
             .await
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert!(
         stream
