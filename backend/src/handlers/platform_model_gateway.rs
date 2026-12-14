@@ -264,7 +264,9 @@ impl execution::Authority for Access {
             &self.path,
             None,
             &self.body,
-            &self.headers,
+            self.headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
         )?;
         super::llm_gateway::preflight_llm_deny_before_resolution(
             &self.state,

@@ -3218,7 +3218,7 @@ fn should_bypass_approval_flow(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enforce_agent_llm_operations(
+pub(super) async fn enforce_agent_llm_operations(
     db: &mongodb::Database,
     auth: &AuthUser,
     user_service: Option<&str>,
