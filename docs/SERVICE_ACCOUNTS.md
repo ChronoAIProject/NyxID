@@ -529,7 +529,7 @@ The general route table below does not widen CatalogEditor or Curation access. C
 exact strings `issuer`, `subject`, and `purpose: grant_recipient`. The issuer
 must equal `JWT_ISSUER` byte-for-byte. The subject is an opaque, case-sensitive
 identifier of 1–256 UTF-8 bytes, without control characters; it is never
-normalized, searched, or used as an email address. Unknown fields, versions,
+normalized, searched, or used as an email address. Unsupported versions,
 issuers and purposes are rejected with HTTP 400; malformed JSON and unknown
 fields use HTTP 422. The body limit is 2 KiB (HTTP 413 when exceeded).
 
