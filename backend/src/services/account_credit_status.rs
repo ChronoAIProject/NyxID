@@ -1,0 +1,153 @@
+//! Account observations only: never provision, reconcile, reserve, or call a provider.
+use crate::{
+    errors::{AppError, AppResult},
+    models::{
+        billing_wallet::{BillingWallet, COLLECTION_NAME as WALLETS},
+        credits::Credits,
+        service_billing::BillingMetric,
+        usage_allowance::{COLLECTION_NAME as ALLOWANCES, UsageAllowance},
+        usage_allowance_period::{COLLECTION_NAME as PERIODS, UsageAllowancePeriod},
+    },
+    services::billing,
+};
+use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
+use mongodb::{Database, bson::doc, options::ReadConcern};
+use serde::Serialize;
+
+pub const READ_SCOPE: &str = "billing:credits:read";
+pub const MAX_AGE_SECONDS: i64 = 300;
+const MAX_ALLOWANCES: usize = 128;
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct Allowance {
+    pub id: String,
+    pub service_id: String,
+    pub metric: BillingMetric,
+    pub available_quantity: i64,
+    pub period_start: DateTime<Utc>,
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct Observation {
+    pub version: u32,
+    pub owner_id: String,
+    /// Wallet state only; service-specific benefits do not imply global funding.
+    pub wallet_status: &'static str,
+    pub freshness: &'static str,
+    pub observed_at: DateTime<Utc>,
+    pub balance_synced_at: Option<DateTime<Utc>>,
+    pub maximum_age_seconds: i64,
+    pub available: Option<Credits>,
+    pub unit: &'static str,
+    pub fractional_digits: u8,
+    pub allowances: Vec<Allowance>,
+}
+
+pub async fn observe(db: &Database, owner: &str) -> AppResult<Observation> {
+    // Determine audience membership before opening the read-only snapshot.
+    let targets = billing::allowances::account_status_target_clauses(db, owner).await?;
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .read_concern(ReadConcern::snapshot())
+        .await?;
+    let result: AppResult<Observation> = async {
+        let wallet = db
+            .collection::<BillingWallet>(WALLETS)
+            .find_one(doc! {"owner_id": owner})
+            .session(&mut session)
+            .await?;
+        let definitions: Vec<UsageAllowance> = db
+            .collection::<UsageAllowance>(ALLOWANCES)
+            .find(doc! {"is_active": true, "$or": targets})
+            .sort(doc! {"_id": 1})
+            .limit((MAX_ALLOWANCES + 1) as i64)
+            .session(&mut session)
+            .await?
+            .stream(&mut session)
+            .try_collect()
+            .await?;
+        if definitions.len() > MAX_ALLOWANCES {
+            return Err(AppError::Internal(
+                "Account benefit observation exceeds its bound".into(),
+            ));
+        }
+        let now = Utc::now();
+        let mut allowances = Vec::with_capacity(definitions.len());
+        for definition in definitions {
+            let window = billing::allowances::allowance_window(
+                definition.recurrence,
+                definition.created_at,
+                now,
+            );
+            let id = billing::allowances::period_id(&definition.id, owner, window.start);
+            let period = db
+                .collection::<UsageAllowancePeriod>(PERIODS)
+                .find_one(doc! {"_id": id, "owner_user_id": owner})
+                .session(&mut session)
+                .await?;
+            // Match admission's current-definition floor without creating or updating a period.
+            let available = period.map_or(definition.quantity, |p| {
+                definition
+                    .quantity
+                    .max(p.consumed_quantity.saturating_add(p.reserved_quantity))
+                    .saturating_sub(p.consumed_quantity)
+                    .saturating_sub(p.reserved_quantity)
+                    .max(0)
+            });
+            allowances.push(Allowance {
+                id: definition.id,
+                service_id: definition.service_id,
+                metric: definition.metric,
+                available_quantity: available,
+                period_start: window.start,
+                resets_at: window.end,
+            });
+        }
+        let (wallet_status, available, balance_synced_at, freshness) = match wallet {
+            None => ("unconfigured", None, None, "current"),
+            Some(wallet) => {
+                let available = wallet.available_credits()?.max(Credits::ZERO);
+                let freshness = if wallet.balance_synced_at > now
+                    || (now - wallet.balance_synced_at).num_seconds() > MAX_AGE_SECONDS
+                {
+                    "stale"
+                } else {
+                    "current"
+                };
+                let status = if wallet.is_suspended() {
+                    "suspended"
+                } else if available > Credits::ZERO {
+                    "available"
+                } else {
+                    "exhausted"
+                };
+                (
+                    status,
+                    Some(available),
+                    Some(wallet.balance_synced_at),
+                    freshness,
+                )
+            }
+        };
+        Ok(Observation {
+            version: 1,
+            owner_id: owner.into(),
+            wallet_status,
+            freshness,
+            observed_at: now,
+            balance_synced_at,
+            maximum_age_seconds: MAX_AGE_SECONDS,
+            available,
+            unit: "credits",
+            fractional_digits: 12,
+            allowances,
+        })
+    }
+    .await;
+    // No transaction has writes. Abort releases the snapshot without committing state.
+    let _ = session.abort_transaction().await;
+    result
+}
