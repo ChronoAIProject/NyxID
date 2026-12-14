@@ -821,8 +821,10 @@ logging to a website and then hand back the control to nyxbot".
     desktop. Its first refusal reports `input_delivery_uncertain` with
     `input_paused` and leaves text arrival unconfirmed. The web viewer retains
     the pause across panel remounts and reconnects for the same account, node,
-    display, and context. It blocks local input and hand-back. A replacement
-    desktop requires a fresh disposable environment.
+    display, and context. It blocks local input and hand-back. The viewer
+    directs the owner to restart the NyxID node and reload the page to recover.
+    Restart clears in-memory redaction protection, and the agent may then see
+    text typed before the restart.
     The web viewer uses `owner_paste_chunks` from the desktop WebSocket's
     `connected` message. The backend copies the flag from the admitted profile.
     Nodes with queued owner input and fast text insertion advertise `true`.

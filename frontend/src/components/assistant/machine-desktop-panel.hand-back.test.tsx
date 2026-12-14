@@ -282,8 +282,10 @@ it("uncertain delivery blocks input and hand-back across reconnect and remount w
   expect(inputs(socket)).toHaveLength(1);
 
   reportPrivacyRefusal(socket, true, "input_delivery_uncertain");
-  expect(screen.getByRole("alert")).toHaveTextContent("Text may already have arrived.");
-  expect(screen.getByRole("alert")).toHaveTextContent("fresh disposable environment");
+  const notice = screen.getByRole("alert");
+  expect(notice).toHaveTextContent("Text may already have arrived.");
+  expect(notice).toHaveTextContent("Restart the NyxID node on this machine and reload this page to recover.");
+  expect(notice).toHaveTextContent("The agent may then see text typed before the restart.");
   expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
   fireEvent.keyDown(canvas, { key: "Enter" });
@@ -308,7 +310,7 @@ it("uncertain delivery blocks input and hand-back across reconnect and remount w
   render(<MachineDesktopPanel nodeId={nodeId} initialContextId="context" />);
   const remounted = Socket.instances[2]!;
   await connect(remounted);
-  expect(screen.getByText(/Text may already have arrived/)).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("The agent may then see text typed before the restart.");
   expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
   expect(screen.queryByRole("button", { name: /resume navigation/i })).not.toBeInTheDocument();
   expect(inputs(remounted)).toEqual([]);
