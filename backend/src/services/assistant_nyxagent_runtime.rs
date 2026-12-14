@@ -1691,6 +1691,7 @@ async fn drive_owner_turn(
             .and_then(|source| source.window.as_ref()).map(|window| window.key.clone())
     });
     let retained_settlement = super::execution_permission_dispatch::proposals::retained_turn(&row);
+    let credit_notice = super::assistant_credit_notice::channel(&state, &row, &result).await;
     let settled = complete_turn(
         &state.db,
         &row,
@@ -1712,6 +1713,7 @@ async fn drive_owner_turn(
                 if retained_settlement { engine::SettlementCondition::WorkerWindow(settlement_window.clone()) }
                     else { engine::SettlementCondition::Worker },
                 Some(&state.jobs.capacity),
+                credit_notice.clone(),
             )
         },
     )
@@ -2721,13 +2723,22 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if !row.is_subagent()
+        && !row.guest_turn
+        && !row.guest_model_setup
+        && !row.shared_agent_thread
+        && state.billing.billing_enabled()
+        && state.billing.lago_configured()
+    {
+        guidance.push_str("\nWhen the owner asks about credits or how to add them, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
+    }
     if own_models
         && !row.is_subagent()
         && super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
             .await
             .unwrap_or(false)
     {
-        guidance.push_str("\nFor questions about using a personal model key, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+        guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
     }
 
     let system_guidance = crate::services::assistant_system_skills_service::guidance(

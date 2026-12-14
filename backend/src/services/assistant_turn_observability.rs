@@ -41,6 +41,7 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
             (accepted - started).num_milliseconds().max(0) as u64
         });
     TurnMetadata {
+        channel_credit_notice: None,
         machine_handoff: None,
         model_policy_reason: None,
         model_policy_notice: None,

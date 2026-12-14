@@ -6092,6 +6092,7 @@ pub async fn finish_turn(
         None,
         SettlementCondition::Worker,
         None,
+        None,
     )
     .await
 }
@@ -6112,6 +6113,7 @@ pub async fn finish_turn_with_instructions(
         result,
         instruction_binding,
         SettlementCondition::Worker,
+        None,
         None,
     )
     .await
@@ -6139,6 +6141,7 @@ pub(crate) async fn finish_turn_inner(
     instruction_binding: Option<&crate::models::assistant_conversation::InstructionBinding>,
     condition: SettlementCondition,
     capacity: Option<&super::job_health::capacity::Capacity>,
+    notice: Option<super::assistant_credit_notice::ChannelNotice>,
 ) -> AppResult<Option<TurnError>> {
     let instruction_binding = instruction_binding.cloned();
     let completion_key = match &condition {
@@ -6212,6 +6215,7 @@ pub(crate) async fn finish_turn_inner(
                                 error.response_id = detail.response_id.clone().map(String::into_boxed_str);
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                channel_credit_notice: saved.turn_metadata.as_ref().and_then(|m| m.channel_credit_notice.clone()),
                                 machine_handoff: None,
                                 model_policy_reason: saved.turn_metadata.as_ref().and_then(|m| m.model_policy_reason.clone()),
                                 model_policy_notice: None,
@@ -6317,6 +6321,10 @@ artifact_recovery_target: None,
                     Utc::now().max(reset_at + chrono::Duration::milliseconds(1))
                 });
                 let mut turn_metadata = super::assistant_turn_observability::metadata(turn, settled_at);
+                turn_metadata.channel_credit_notice = notice.as_ref().filter(|n| match error.as_ref() {
+                    None => !n.failure,
+                    Some(e) => n.failure && e.code == "insufficient_credits",
+                }).map(|n| n.text.clone());
                 if error.is_none() {
                     turn_metadata.machine_handoff.clone_from(&turn.machine_handoff);
                 }
@@ -6790,6 +6798,7 @@ pub async fn force_stop(db: &Database, user_id: &str, id: &str, turn_id: &str) -
         None,
         SettlementCondition::Worker,
         None,
+        None,
     )
     .await
     .map(|_| true)
@@ -6836,6 +6845,7 @@ pub async fn settle_shutdown_turn(
         },
         None,
         SettlementCondition::Worker,
+        None,
         None,
     )
     .await
@@ -6940,6 +6950,7 @@ where
             },
             None,
             SettlementCondition::Orphaned(stale_before),
+            None,
             None,
         )
         .await;
