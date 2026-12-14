@@ -420,14 +420,20 @@ pub(crate) async fn release_with_note_window(
     .await
 }
 
-pub(crate) async fn clear_note_window(db: &Database, row: &MachineDesktop) -> AppResult<()> {
-    db.collection::<MachineDesktop>(COLLECTION_NAME)
+pub(crate) async fn clear_note_window(db: &Database, row: &MachineDesktop) -> AppResult<bool> {
+    let result = db
+        .collection::<MachineDesktop>(COLLECTION_NAME)
         .update_one(
-            doc! {"_id":&row.id,"session_id":&row.session_id,"revision":row.revision},
+            returned_control_filter(row),
             doc! {"$unset":{"task_note_until":""}},
         )
         .await?;
-    Ok(())
+    Ok(result.modified_count == 1)
+}
+
+pub(crate) fn returned_control_filter(row: &MachineDesktop) -> bson::Document {
+    doc! {"_id": &row.id, "user_id": &row.user_id, "conversation_id": &row.conversation_id,
+    "session_id": &row.session_id, "revision": row.revision, "status": "agent"}
 }
 
 pub async fn returned(db: &Database, row: &MachineDesktop) -> AppResult<MachineDesktop> {

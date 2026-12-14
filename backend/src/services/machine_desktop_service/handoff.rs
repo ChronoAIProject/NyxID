@@ -97,13 +97,9 @@ impl Continuation {
     }
 
     fn release_filter(&self) -> bson::Document {
-        let desktop = &self.desktop;
-        doc! {
-            "_id": &desktop.id, "user_id": &desktop.user_id,
-            "session_id": &desktop.session_id, "conversation_id": &desktop.conversation_id,
-            "revision": desktop.revision, "status": "agent",
-            "task_note_until": {"$gt": bson::DateTime::now()},
-        }
+        let mut filter = super::returned_control_filter(&self.desktop);
+        filter.insert("task_note_until", doc! {"$gt": bson::DateTime::now()});
+        filter
     }
 
     pub async fn waiting(&self, db: &Database) -> AppResult<bool> {
@@ -370,6 +366,12 @@ mod tests {
                 assert_eq!(input.matches(&continuation.note.text).count(), 1);
                 assert!(claim.conversation.pending_events.is_empty());
                 assert!(!continuation.waiting(db).await.unwrap());
+                assert!(
+                    !super::super::clear_note_window(db, &continuation.desktop)
+                        .await
+                        .unwrap(),
+                    "a committed note has consumed the window and its ordinary wake",
+                );
                 assert!(matches!(
                     continuation.recorded(db).await.unwrap(),
                     Some(Outcome::Accepted)
@@ -495,6 +497,15 @@ mod tests {
         let Admission::Dispatch(message) = reserve(handoff.clone()).await.unwrap() else {
             panic!("the bound active turn must reserve guidance");
         };
+        assert!(
+            !super::super::clear_note_window(db, &handoff.desktop)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            handoff.recorded(db).await.unwrap(),
+            Some(Outcome::Unconfirmed)
+        ));
         assert_eq!(message.turn_id, *turn_id);
         let steering = message.steering.as_ref().unwrap();
         assert_eq!(steering.response_id, running.response_id);

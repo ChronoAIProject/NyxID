@@ -8602,12 +8602,58 @@ async fn machine_control_watch(state: &AppState, watch: &NyxbotWatch) -> AppResu
     {
         return Ok(());
     }
+    let message = machine_control_return_text(&row);
+    machine_wake(state, watch, "machine_control_returned", message, None).await
+}
+
+pub(crate) async fn wake_returned_desktop(
+    state: &AppState,
+    desktop: &crate::models::machine_desktop::MachineDesktop,
+) -> AppResult<()> {
+    let Some(conversation) = desktop.conversation_id.as_deref() else {
+        return Ok(());
+    };
+    let mut watches = state
+        .db
+        .collection::<NyxbotWatch>(WATCHES)
+        .find(doc! {
+            "user_id": &desktop.user_id, "conversation_id": conversation,
+            "kind": "machine_control", "status": "pending", "connect_link_id": &desktop.id,
+            "desktop_session_id": {"$in": [&desktop.session_id, bson::Bson::Null]},
+            "desktop_control_revision": {"$in": [desktop.revision - 1, bson::Bson::Null]},
+            "expires_at": {"$gt": bson::DateTime::now()},
+        })
+        .await?;
+    while let Some(watch) = watches.try_next().await? {
+        if crate::services::machine_service::settle_returned_desktop_watch(
+            &state.db,
+            &watch,
+            desktop,
+            machine_control_return_text(desktop),
+        )
+        .await?
+        {
+            Box::pin(super::assistant_team::wake(
+                state,
+                &watch.user_id,
+                &watch.conversation_id,
+            ))
+            .await;
+        }
+    }
+    Ok(())
+}
+
+fn machine_control_return_text(row: &crate::models::machine_desktop::MachineDesktop) -> String {
     let display = match row.display {
         nyxid_machine::desktop::Display::Secure => "secure browser",
         nyxid_machine::desktop::Display::Dev => "dev browser",
     };
-    machine_wake(state,watch,"machine_control_returned",format!("The owner handed machine {} ({display}) back. Observe its state fresh, then continue. Owner note: {}",row.node_id,row.handback_note.unwrap_or_default()),None).await?;
-    Ok(())
+    format!(
+        "The owner handed machine {} ({display}) back. Observe its state fresh, then continue. Owner note: {}",
+        row.node_id,
+        row.handback_note.as_deref().unwrap_or_default()
+    )
 }
 
 async fn machine_wake(

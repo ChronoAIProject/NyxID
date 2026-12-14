@@ -819,7 +819,9 @@ logging to a website and then hand back the control to nyxbot".
   whether guidance applied, continuation was accepted, delivery was refused,
   or delivery could not be confirmed. `hand_back_note_status` reads the
   result without resending. The scoped note is never added to the
-  conversation's general event queue.
+  conversation's general event queue. Clearing an unclaimed note window
+  immediately attempts the matching desktop's ordinary wake. The release
+  revision and pending watch are checked in its settlement transaction.
 
 **While the owner is in control**
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any
