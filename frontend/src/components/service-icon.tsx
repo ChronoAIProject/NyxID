@@ -185,6 +185,8 @@ function ServiceIconImage({
       />
       )}
     <img
+      loading="lazy"
+      decoding="async"
       src={iconUrl}
       alt=""
       aria-hidden="true"

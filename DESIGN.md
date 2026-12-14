@@ -589,6 +589,8 @@ these controls keep their fixed sizes. Every one stays at or above the 24px targ
   Disabled buttons drop to 35% opacity. `isLoading` shows a spinner and sets `aria-busy`.
 - **Boxes** (`ui/surfaces.ts`, class strings so lists, links and buttons take the same surface):
   - `ASSISTANT_BOX`: `rounded-[14px]`, `bg-box`, `shadow-box`, frosted at night.
+  - `ASSISTANT_SOLID_BOX`: the same box tone over an opaque page fill for repeated Plugin cards.
+    These cards and their buttons omit backdrop filters. Single surfaces keep their usual treatment.
   - `ASSISTANT_LIST`: a box whose rows are separated by `line` hairlines.
   - `ASSISTANT_QUIET_BOX`: a dashed `line-strong` hint box for empty states.
   - `ASSISTANT_ROW_PRESS`: the press and inside focus ring for rows in a box.
@@ -1380,7 +1382,9 @@ Automations, Machines, Plugins and Approvals share one shape inside the
 - **Saved logins.** One list (the "Keychain"): initials, name and address, an "Asks you first" tag and
   when it was last used. A row opens its details in a side panel with the actions in its footer.
 - **Plugins, Connectors tab.** Connected apps are pills with a status dot; AI models always show; "Find
-  an app" has its own "Search apps" box over the app catalogue, shown as a card grid. An app's details
+  an app" searches the [catalogue](docs/API_DISCOVERY.md#catalog-endpoint-discovery) independently
+  of connected apps and model providers. App and skill grids load one page at a time as the last row
+  approaches, with a "Show more" button for keyboard access and a short end message. An app's details
   open in a side panel. On Plugins, in the New agent app picker and in the Approvals list,
   well-known services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
   Drive and Sheets, Slack, Discord, Notion, Stripe, n8n, Telegram, Twilio, WhatsApp, X, ElevenLabs) show
