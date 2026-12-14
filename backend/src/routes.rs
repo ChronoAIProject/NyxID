@@ -4183,6 +4183,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let api_v1 = api_v1_public
+        .route(
+            "/billing/credit-status",
+            get(handlers::account_credit_status::get)
+                .layer(middleware::from_fn(reject_api_key_tokens))
+                .layer(middleware::from_fn(reject_service_account_tokens))
+                .layer(middleware::from_fn(reject_relay_tokens))
+                .layer(middleware::from_fn(
+                    handlers::account_credit_status::no_store,
+                )),
+        )
         .nest("/billing/sandboxes", handlers::sandbox_billing::router())
         .nest("/catalog-curation", handlers::catalog_curation::router())
         .merge(api_v1_delegated)
