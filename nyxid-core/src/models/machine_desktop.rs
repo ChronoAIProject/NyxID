@@ -39,8 +39,10 @@ fn controller_expiry<'de, D: serde::Deserializer<'de>>(
     let bson::Bson::DateTime(expiry) = bson::Bson::deserialize(deserializer)? else {
         return Ok(None);
     };
-    let date = expiry.to_chrono();
-    Ok((date.timestamp_millis() == expiry.timestamp_millis()).then_some(date))
+    Ok(Some(
+        DateTime::from_timestamp_millis(expiry.timestamp_millis())
+            .unwrap_or(DateTime::<Utc>::MIN_UTC),
+    ))
 }
 
 impl std::fmt::Debug for MachineDesktop {

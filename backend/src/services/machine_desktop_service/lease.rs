@@ -40,7 +40,11 @@ pub(crate) async fn take(
             "$or":[
                 {"status":{"$in":["agent","requested"]}},
                 {"status":{"$in":PROTECTED.to_vec()},
-                 "controller_expires_at":{"$lte":bson::DateTime::from_chrono(now)}},
+                 "controller_expires_at":{"$not":{"$type":"array"}},
+                 "$or":[
+                     {"controller_expires_at":{"$lte":bson::DateTime::from_chrono(now)}},
+                     {"controller_expires_at":{"$gt":bson::DateTime::from_chrono(DateTime::<Utc>::MAX_UTC)}}
+                 ]},
                 {"status":"owner","controller":viewer}
             ]
         },

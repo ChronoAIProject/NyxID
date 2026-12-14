@@ -158,17 +158,40 @@ async fn controller_races_recover_without_releasing_agent_authority() {
     agent_allowed(&db, "machine").await.unwrap();
     // A replica dying between the durable claim and the node ack must be
     // recoverable by the human, while the agent remains locked out.
-    let stalled = take(&db, &returned, "dead-tab").await.unwrap();
-    db.collection::<MachineDesktop>(COLLECTION_NAME).update_one(doc!{"_id":"machine"},doc!{
-        "$set":{
-            "controller_expires_at":bson::DateTime::from_chrono(Utc::now()-Duration::seconds(1))
-        }
-    }).await.unwrap();
-    assert!(agent_allowed(&db, "machine").await.is_err());
-    let recovered = take(&db, &stalled, "new-tab").await.unwrap();
-    assert_eq!(recovered.controller.as_deref(), Some("new-tab"));
-    assert!(recovered.revision > stalled.revision);
-    assert!(controlled(&db, &stalled, "dead-tab").await.is_err());
+    let mut stalled = take(&db, &returned, "dead-tab").await.unwrap();
+    let rows = db.collection::<MachineDesktop>(COLLECTION_NAME);
+    for expiry in [
+        bson::DateTime::from_chrono(Utc::now() - Duration::seconds(1)),
+        bson::DateTime::from_millis(i64::MIN),
+        bson::DateTime::from_millis(i64::MAX),
+    ] {
+        rows.update_one(
+            doc! {"_id": &stalled.id},
+            doc! {"$set": {"controller_expires_at": expiry}},
+        )
+        .await
+        .unwrap();
+        let current = get(&db, &stalled.id).await.unwrap().unwrap();
+        assert_eq!(
+            control_wait(&current, "new-tab", Utc::now()),
+            DesktopControlWait::None
+        );
+        assert!(agent_allowed(&db, "machine").await.is_err());
+        let (a, b) = tokio::join!(
+            take(&db, &current, "new-tab"),
+            take(&db, &current, "other-tab")
+        );
+        assert_ne!(a.is_ok(), b.is_ok(), "one viewer claims the expired lease");
+        let recovered = a.or(b).unwrap();
+        assert_eq!(recovered.revision, stalled.revision + 1);
+        assert!(
+            controlled(&db, &stalled, stalled.controller.as_deref().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(agent_allowed(&db, "machine").await.is_err());
+        stalled = recovered;
+    }
     db.drop().await.unwrap();
 }
 
@@ -252,7 +275,7 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
     ));
     for invalid in [
         bson::Bson::String("invalid expiry".into()),
-        bson::Bson::DateTime(bson::DateTime::from_millis(i64::MAX)),
+        bson::Bson::Array(vec![bson::DateTime::from_millis(i64::MIN).into()]),
     ] {
         rows.update_one(
             doc! {"_id": &owner.id},
@@ -275,8 +298,7 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
     .await
     .unwrap();
     let current = get(&db, &owner.id).await.unwrap().unwrap();
-    assert_eq!(current.controller_expires_at, None);
-    assert_eq!(control_wait(&current, "other", Utc::now()), Unavailable);
+    assert_eq!(control_wait(&current, "other", Utc::now()), NoWait);
     db.drop().await.unwrap();
 }
 
