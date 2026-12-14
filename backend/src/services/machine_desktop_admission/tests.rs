@@ -83,6 +83,27 @@ fn machine_desktop_admits_browser_only_secure_display() {
 }
 
 #[test]
+fn machine_desktop_runtime_change_invalidates_the_admitted_connection() {
+    let mut node = resolved_node(MachineProfile {
+        runtime_id: "original-runtime".into(),
+        ..browser_profile()
+    });
+    let secure = DesktopSelection {
+        display: Display::Secure,
+        separated: false,
+    };
+    let DesktopAdmission::Ready(ready) = classify(Some(&node), secure, None) else {
+        panic!("browser node must admit the secure desktop");
+    };
+    assert_eq!(ready.runtime_id, "original-runtime");
+    node.machine.as_mut().unwrap().runtime_id = "next-runtime".into();
+    assert!(matches!(
+        ready.revalidate(Some(&node)),
+        DesktopAdmission::Replaced
+    ));
+}
+
+#[test]
 fn machine_desktop_dev_requires_browser_tools() {
     let dev = DesktopSelection {
         display: Display::Dev,

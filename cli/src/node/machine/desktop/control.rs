@@ -56,11 +56,12 @@ impl Runtime {
                     .finish(&mut *self.redactor.lock().await)?;
             }
             ControlPreflight::CancelInFlight => {
+                session.owner_field.suspend();
                 control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
-                return Err(DesktopInputFailure::DeliveryUncertain.into());
+                return Err(MachineError::DesktopDelivery(session.input_recovery(self)).into());
             }
             ControlPreflight::RefuseUncertain => {
-                return Err(DesktopInputFailure::DeliveryUncertain.into());
+                return Err(MachineError::DesktopDelivery(session.input_recovery(self)).into());
             }
         }
         control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);

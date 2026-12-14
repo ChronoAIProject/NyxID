@@ -158,7 +158,8 @@ The [backend error registry](../nyxid-core/src/errors/mod.rs) owns numeric
 assignments, HTTP statuses and stable error keys. Use the response `error`
 key to distinguish assigned numeric collisions. In particular, billing and
 connect links share 11300–11304, and OAuth authority and security readiness
-share 12900.
+share 12900. See [Machine error codes](MACHINE_NODES.md#d10-errors) for machine
+operations and live desktop control refusals.
 
 | Code | Key                        | HTTP Status | Description                              |
 |------|----------------------------|-------------|------------------------------------------|

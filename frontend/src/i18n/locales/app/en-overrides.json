@@ -5,6 +5,8 @@
   " · {{count}} sunset flags hidden_other": " · {{count}} sunset flags hidden",
   "+ {{count}} extra permissions_one": "+ {{count}} extra permission",
   "+ {{count}} extra permissions_other": "+ {{count}} extra permissions",
+  "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended._one": "A previous desktop control session is still active. Try Take control again in {{count}} second. If its viewer is still open, hand back there first; otherwise the wait may be extended.",
+  "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended._other": "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended.",
   "Agent memory": "Memory",
   "Allow {{count}} additional services_one": "Allow {{count}} additional service",
   "Allow {{count}} additional services_other": "Allow {{count}} additional services",

@@ -32,6 +32,7 @@ pub(crate) enum DesktopAdmission {
 
 pub(crate) struct ReadyDesktop {
     pub(crate) owner_paste_chunks: bool,
+    pub(crate) runtime_id: String,
     fence: NodeOwnerFence,
     selection: DesktopSelection,
 }
@@ -42,7 +43,12 @@ impl ReadyDesktop {
     }
 
     pub(crate) fn revalidate(&self, node: Option<&Node>) -> DesktopAdmission {
-        classify(node, self.selection, Some(&self.fence))
+        match classify(node, self.selection, Some(&self.fence)) {
+            DesktopAdmission::Ready(current) if current.runtime_id != self.runtime_id => {
+                DesktopAdmission::Replaced
+            }
+            outcome => outcome,
+        }
     }
 }
 
@@ -91,6 +97,7 @@ pub(crate) fn classify(
         fence,
         selection,
         owner_paste_chunks: profile.owner_paste_chunks,
+        runtime_id: profile.runtime_id.clone(),
     })
 }
 

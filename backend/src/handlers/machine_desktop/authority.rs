@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::machine_desktop_admission::ReadyDesktop;
+use nyxid_machine::desktop::DesktopInputRecoveryV1;
 use std::time::Instant;
 
 pub(super) async fn live_session(state: &AppState, actor: &str, id: uuid::Uuid) -> AppResult<bool> {
@@ -101,14 +102,9 @@ impl<'a> DesktopAuthority<'a> {
                     return Err(AppError::MachineNotAllowed);
                 }
             }
-            let current = desktop::get(&self.state.db, &self.identity.id)
+            if desktop::current_row(&self.state.db, &self.identity)
                 .await?
-                .ok_or(AppError::MachineNotAllowed)?;
-            if current.session_id != self.identity.session_id
-                || current.user_id != self.identity.user_id
-                || current.node_id != self.identity.node_id
-                || current.context_id != self.identity.context_id
-                || current.display != self.identity.display
+                .is_none()
             {
                 return Err(AppError::MachineNotAllowed);
             }
@@ -142,7 +138,7 @@ impl<'a> DesktopAuthority<'a> {
         operation: Operation,
         parameters: Value,
         secret: &[u8],
-    ) -> AppResult<()> {
+    ) -> AppResult<Option<DesktopInputRecoveryV1>> {
         self.fresh().await?;
         let request = signed(&self.identity.node_id, operation, parameters, secret);
         let result = self
@@ -150,9 +146,11 @@ impl<'a> DesktopAuthority<'a> {
             .node_dispatch
             .desktop_command_on(ready, request)
             .await?;
-        if result.result.get("error").is_some() {
-            return Err(AppError::MachineBrowserUnavailable);
-        }
-        Ok(())
+        super::recovery::command_result(
+            operation,
+            result.result,
+            &ready.runtime_id,
+            &self.identity.session_id,
+        )
     }
 }

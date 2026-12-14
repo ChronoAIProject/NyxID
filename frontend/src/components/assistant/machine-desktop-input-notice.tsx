@@ -153,9 +153,7 @@ export function MachineDesktopPrivacyNotice({
 
   return (
     <div role="alert" className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-destructive">
-      {pause.kind === "uncertain" ? (
-        <p>{translateUi("Text may already have arrived. Desktop input and hand-back are blocked. Reopening or retrying leaves this protection active. Restart the NyxID node on this machine and reload this page to recover. The agent may then see text typed before the restart.")}</p>
-      ) : collapsed ? (
+      {collapsed ? (
         <p>{translateUi("Desktop input paused. Open the panel to review.")}</p>
       ) : (
         <>

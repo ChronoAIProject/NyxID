@@ -765,6 +765,14 @@ logging to a website and then hand back the control to nyxbot".
     an error clears local takeover intent even when it belongs to another
     command, and an owner-control state does not identify which takeover it
     answers.
+    A previous viewer's active lease shows a countdown from the server's
+    stored expiry. The lease lasts 40 seconds from grant or last refresh.
+    Only the acknowledged owner viewer refreshes it, every 10 seconds. An
+    open owner viewer can therefore extend the wait. At zero the owner can
+    click **Take control** again, even if the server still reports `taking`.
+    A reopened viewer also allows an explicit retry when the server reports
+    no lease wait. The countdown uses a monotonic browser clock and grants no
+    input or control.
   - The web viewer sends the first eligible cursor move immediately and sends
     at most one move every 40 ms. It keeps the latest valid position during each
     interval and sends it when the interval ends, subject to the current control
@@ -773,17 +781,28 @@ logging to a website and then hand back the control to nyxbot".
   - **Hand back** returns control to the agent, with an optional note (e.g.
     "logged in"). Submitting it immediately withdraws local input permission;
     delayed owner-status updates alone cannot restore it. An error during the
-    local hand-back wait reopens the form with the note preserved, so the owner
-    can edit and retry without reconnecting; input stays revoked. A state with
-    controls disabled clears the local wait. A server `returning` state leaves
-    **Take control** available after that wait clears, so an incomplete
-    hand-back can be recovered after its lease expires.
+    local hand-back wait that supports retry reopens the form with the note
+    preserved. The owner can edit and retry while input stays revoked. A state
+    with controls disabled clears the local wait. If the server remains in
+    `returning`, the owner can request control again once the lease and any
+    delivery hold clear.
     Input resumes only after an explicit takeover request and an owner-control
     state. An agent state with controls disabled or a newly accepted takeover
     clears the control error notice and its overlay. Clearing that notice does
-    not grant input permission. Connection and frame failures keep their
-    **Reconnect** overlay.
+    not grant input permission. An uncertain-delivery refusal takes priority
+    over other control guidance. The panel keeps the desktop covered and
+    shows one restart-and-reload notice even when collapsed. It disables
+    input, **Take control** and **Hand back**. Connection and frame failures
+    remain visible. If reconnect attempts are exhausted while a restart is
+    required, the manual recovery action is **Reload page after restarting the
+    node**.
   - **Stop** stops the agent's turn (existing Stop).
+
+When a control change is paused while the node checks text delivery, the
+viewer keeps the desktop covered and input disabled. If automatic connection
+retries stop, **Reconnect** opens a new connection to obtain fresh desktop
+status. Input requires a new **Take control** request and owner-control
+acknowledgement after the node confirms delivery.
 
 **Agent asks for the owner (handoff)**
 - **The request.** A new tool, `nyx__machine_request_control {machine, reason}`,
@@ -813,6 +832,9 @@ logging to a website and then hand back the control to nyxbot".
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any
   other machine call on that machine that would observe or act on the desktop,
   returns `owner_in_control` with instructions to wait.
+  Viewer disconnect, lease expiry and node restart do not hand control back
+  to the agent. Lease expiry permits a new explicit takeover. The database
+  lease is independent of the node's input delivery state.
 - **Privacy.** Nothing the owner types, and no frame captured while the owner
   is in control, is ever stored, attached, logged or given to the agent.
   Passwords typed during a login never reach the model. After hand-back, the
@@ -871,12 +893,17 @@ logging to a website and then hand back the control to nyxbot".
     value. An ambiguous delivery holds the field and its
     reservation and refuses further input and controller changes for that
     desktop. Its first refusal reports `input_delivery_uncertain` with
-    `input_paused` and leaves text arrival unconfirmed. The web viewer retains
-    the pause across panel remounts and reconnects for the same account, node,
-    display, and context. It blocks local input and hand-back. The viewer
-    directs the owner to restart the NyxID node and reload the page to recover.
-    Restart clears in-memory redaction protection, and the agent may then see
-    text typed before the restart.
+    `input_paused` and leaves text arrival unconfirmed. The node reports
+    confirmed, in-flight or uncertain delivery from the active display and
+    context session on every desktop open. A control refusal while delivery is
+    in flight temporarily revokes input and asks the owner to wait for the
+    outcome. A confirmed observation can resolve that check. Redaction-capacity
+    pauses have their own recovery rules.
+    After reconnect or reload, the viewer restores uncertain-delivery guidance
+    from the admitted node. Recovery requires restarting the NyxID node and
+    reloading the page. The restart clears in-memory redaction protection, so
+    the agent may then see text typed before the restart. The viewer requires
+    fresh explicit control and an accepted owner state before resuming input.
     The web viewer uses `owner_paste_chunks` from the desktop WebSocket's
     `connected` message. The backend copies the flag from the admitted profile.
     Nodes with queued owner input and fast text insertion advertise `true`.
@@ -972,6 +999,31 @@ logging to a website and then hand back the control to nyxbot".
     an input refusal within 200 ms, it interrupts its shared WebSocket and
     reconnects. Viewers see the transport interruption through the existing
     recovery flow.
+  - The backend signs the `DesktopOpen` request and accepts its reply on the
+    authenticated node connection when the request ID matches a pending
+    request. The reply can carry an `input_recovery` snapshot. The relay
+    validates version 1 and the admitted runtime and desktop session IDs, and
+    forwards the snapshot in `connected` before frames and in heartbeat `state`
+    messages. Runtime IDs contain 1–128 ASCII letters, digits, underscores or
+    hyphens. Typed control refusals and binary `input_error` events
+    carry the same metadata when available. An uncertain observation remains
+    terminal for that desktop until a fenced open admits a new runtime with an
+    explicit non-uncertain snapshot. Missing, unsupported or mismatched metadata
+    cannot clear the pause. No input or hand-back note is included.
+  - Viewer snapshots include `control_wait` derived from the persisted
+    controller lease. An active wait carries a remaining duration rounded up
+    to milliseconds and bounded to 40 seconds. The backend uses each replica's
+    UTC clock to write and compare expiries. A replica ahead of the writer can
+    allow takeover earlier by the clock difference, and a replica behind can
+    allow it later. Missing or non-date expiry in a protected state carries
+    `unavailable`. An out-of-range BSON date is treated as expired and carries
+    `none`. A takeover blocked by the lease returns
+    `desktop_control_lease_active` (12425). A node refusal with typed uncertainty
+    returns `input_delivery_uncertain` (12426). Both WebSocket errors keep safe
+    fallback text. An older node can still report its typed refusal after a
+    command reaches it. Proactive restoration after reload requires a node
+    that supplies the snapshot. Legacy nodes without it remain usable and
+    show conditional recovery guidance where applicable.
   - Each viewer's relay keeps the newest pending screen image, including its
     original sequence and rectangle base. The viewer requests a full image
     when a rectangle's base differs from the last drawn image. Desktop
@@ -1377,7 +1429,7 @@ Measurements and reproduction commands are under
 ### D10. Errors
 
 - **Machine codes.** The registry in `nyxid-core/src/errors/mod.rs` reserves
-  12400–12424 for machine operations. The original 12400–12413 codes cover:
+  12400–12426 for machine operations. Codes 12400–12413 cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;
   - a path outside roots;
@@ -1391,6 +1443,12 @@ Measurements and reproduction commands are under
   offline and timeout.
 - **File sharing.** Code 12423 (`machine_file_not_found`, HTTP 404) identifies a missing share source in the authorized workspace.
 - **Secure browser screenshots.** Code 12424 (`secure_browser_screenshot_refused`, HTTP 403) identifies a screenshot attachment request in the secure browser, including when the browser selector is omitted. The tool result gives the developer-browser retry steps and the Computer alternative.
+- **Desktop control.** `MachineDesktopLeaseActive` (12425,
+  `desktop_control_lease_active`) indicates that a live lease blocks takeover.
+  `MachineDesktopInputUncertain` (12426, `input_delivery_uncertain`) identifies a
+  control refusal while the node checks text delivery or cannot confirm it.
+  Both map to HTTP 409. See [D15 transport](#d15-live-desktop-watch-the-agent-take-over-hand-back)
+  for the WebSocket messages and recovery behavior.
 - **Tool results.** Tool results carry the stable code and a short
   instruction.
 

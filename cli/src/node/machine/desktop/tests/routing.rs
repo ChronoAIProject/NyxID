@@ -68,6 +68,14 @@ async fn separated_context_binary_input_routes_to_context_desktop_and_never_pare
         )
         .await;
     assert_eq!(open["streaming"], true, "child open: {open}");
+    assert_eq!(
+        open["input_recovery"],
+        json!(DesktopInputRecoveryV1::new(
+            child.runtime_id.clone(),
+            child_session_id,
+            DesktopDeliveryState::Confirmed,
+        ))
+    );
     let control = fixture
         .runtime
         .handle(
@@ -183,6 +191,7 @@ async fn separated_context_binary_input_routes_to_context_desktop_and_never_pare
     assert_eq!(err["event"], "input_error");
     assert_eq!(err["reason"], "text_limit_exceeded");
     assert_eq!(err["limit_bytes"], OWNER_TYPE_TEXT_CHUNK_MAX_BYTES);
+    assert_eq!(err["input_recovery"], open["input_recovery"]);
     assert!(fixture.outbound.try_recv().is_err());
 
     // Stopping the separated context must refuse further input without falling back to parent.

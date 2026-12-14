@@ -1,4 +1,7 @@
-use nyxid_machine::text::{RedactionReservation, Redactor};
+use nyxid_machine::{
+    desktop::DesktopDeliveryState,
+    text::{RedactionReservation, Redactor},
+};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,6 +47,14 @@ pub(in super::super) struct OwnerField {
 }
 
 impl OwnerField {
+    pub(super) fn delivery_state(&self) -> DesktopDeliveryState {
+        match self.delivery {
+            NativeDelivery::Confirmed => DesktopDeliveryState::Confirmed,
+            NativeDelivery::InFlight { .. } => DesktopDeliveryState::InFlight,
+            NativeDelivery::Uncertain => DesktopDeliveryState::Uncertain,
+        }
+    }
+
     pub(super) fn admit(&self) -> Result<(), DesktopInputFailure> {
         self.require_confirmed()?;
         if self.paused {

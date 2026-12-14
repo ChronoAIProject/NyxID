@@ -541,6 +541,8 @@ enum MachineError {
     SecureBrowserRequired,
     #[error(transparent)]
     DesktopInput(#[from] desktop::DesktopInputFailure),
+    #[error("desktop text delivery is uncertain; owner control remains active")]
+    DesktopDelivery(nyxid_machine::desktop::DesktopInputRecoveryV1),
     #[error("machine operation refused")]
     File(FileFailure),
     #[error("machine operation refused")]
@@ -652,6 +654,10 @@ impl MachineError {
                 Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
             Self::DesktopInput(failure) => (12407, Cow::Borrowed(failure.public_message())),
+            Self::DesktopDelivery(_) => (
+                12407,
+                Cow::Borrowed(desktop::DesktopInputFailure::DeliveryUncertain.public_message()),
+            ),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
                 Cow::Borrowed(
@@ -2043,7 +2049,9 @@ impl Runtime {
         }
         match result {
             Ok(mut value) => {
-                scrub_value(&mut value, &*self.redactor.lock().await);
+                if request.operation != Operation::DesktopOpen {
+                    scrub_value(&mut value, &*self.redactor.lock().await);
+                }
                 if agent_operation && (*first.borrow(), *second.borrow()) != revision {
                     let (code, message) = MachineError::OwnerInControl.public();
                     return json!({"error":{"code":code,"message":message}});
@@ -2060,8 +2068,14 @@ impl Runtime {
                     result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
                     result["error"]["setup_command"] = json!(setup_command);
                 }
-                if let MachineError::DesktopInput(failure) = &error {
-                    failure.annotate(&mut result["error"]);
+                match &error {
+                    MachineError::DesktopInput(failure) => failure.annotate(&mut result["error"]),
+                    MachineError::DesktopDelivery(snapshot) => {
+                        desktop::DesktopInputFailure::DeliveryUncertain
+                            .annotate(&mut result["error"]);
+                        result["error"]["input_recovery"] = json!(snapshot);
+                    }
+                    _ => {}
                 }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);

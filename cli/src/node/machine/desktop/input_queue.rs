@@ -73,6 +73,7 @@ impl Runtime {
                 "event": "input_error",
                 "input_tool": refusal.tool,
                 "reason": refusal.reason,
+                "input_recovery": active.input_recovery(&target),
             });
             if let Some(code) = refusal.code {
                 payload["code"] = json!(code);
