@@ -1174,7 +1174,7 @@ export function MachineDesktopPanel({
         connected={connected}
         drawn={drawn && !connectionError}
         controls={controls}
-        controller={controller}
+        controlRequested={controlState === "requesting"}
         handBack={handBack}
         controlBlocked={privacyControlBlocked}
         leaseActive={seconds > 0}
@@ -1190,7 +1190,7 @@ function DesktopControls({
   connected,
   drawn,
   controls,
-  controller,
+  controlRequested,
   handBack,
   controlBlocked,
   leaseActive,
@@ -1199,7 +1199,7 @@ function DesktopControls({
   readonly connected: boolean;
   readonly drawn: boolean;
   readonly controls: boolean;
-  readonly controller: string;
+  readonly controlRequested: boolean;
   readonly handBack: "idle" | "pending" | "failed";
   readonly controlBlocked: boolean;
   readonly leaseActive: boolean;
@@ -1218,7 +1218,7 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={controlBlocked || leaseActive || !drawn || controller === "taking" || handBack !== "idle"}
+          disabled={controlBlocked || leaseActive || !drawn || controlRequested || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : null}

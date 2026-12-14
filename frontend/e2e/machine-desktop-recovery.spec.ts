@@ -91,7 +91,7 @@ for (const recovery of ["retry note", "take over returning"] as const) {
       await expect(page.getByRole("alert")).toHaveText(error);
     }
     await take.click();
-    await take.click();
+    await expect(take).toBeDisabled();
     await expect.poll(() => commands.filter(({ type }) => type === "take_control").length).toBe(2);
     await expect(canvas).toHaveAttribute("tabindex", "-1");
     expect(inputs).toEqual([]);
