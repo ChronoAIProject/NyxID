@@ -1848,11 +1848,12 @@ The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
 Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
-the browser requests that conversation's history and holds the intact reply
-text while it continues reading the stream. A checkpoint for the same turn
-and block replaces the text once its cursor reaches the first missing event.
-The browser appends newer withheld deltas in cursor order until the next gap,
-where it requests history again. Earlier checkpoints leave the visible text
+Web and React Native request that conversation's history and hold the intact
+reply text while they continue reading the stream. A checkpoint for the same
+turn, reply and block replaces the text once its cursor reaches the first
+missing event, including when it equals the last received cursor. Both clients
+append newer withheld deltas in cursor order until the next gap,
+where they request history again. Earlier checkpoints leave the visible text
 intact. Each recovering turn buffers up to 512 deltas and 256 KiB of UTF-16
 text and block IDs. Exceeding either limit discards the buffer and requires
 a checkpoint covering all missing events and withheld deltas. A full block
