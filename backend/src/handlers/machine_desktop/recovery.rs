@@ -10,6 +10,10 @@ fn validate_snapshot(
 ) -> Option<DesktopInputRecoveryV1> {
     let snapshot = serde_json::from_value::<DesktopInputRecoveryV1>(value).ok()?;
     (!runtime_id.is_empty()
+        && runtime_id.len() <= 128
+        && runtime_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         && snapshot.runtime_id == runtime_id
         && snapshot.session_id == session_id)
         .then_some(snapshot)
@@ -88,9 +92,10 @@ pub(super) fn typed_error(error: &AppError) -> Option<Value> {
     let (message, metadata) = match error {
         AppError::MachineDesktopLeaseActive { retry_after_ms } => {
             let seconds = retry_after_ms.div_ceil(1_000);
+            let unit = if seconds == 1 { "second" } else { "seconds" };
             (
                 format!(
-                    "A previous desktop control session is still active. Try Take control again in {seconds} seconds. If the previous viewer is open, hand back there first."
+                    "A previous desktop control session is still active. Try Take control again in {seconds} {unit}. If the previous viewer is open, hand back there first."
                 ),
                 json!({"control_wait": DesktopControlWait::LeaseActive { retry_after_ms: *retry_after_ms }}),
             )
@@ -122,6 +127,49 @@ pub(super) fn typed_error(error: &AppError) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_desktop_recovery_uses_viewer_runtime_id_bounds() {
+        let session = Uuid::new_v4();
+        for (runtime, accepted) in [
+            ("A".into(), true),
+            ("Az0_-".repeat(25) + "Ab9", true),
+            ("A".repeat(129), false),
+            (String::new(), false),
+            ("runtime.id".into(), false),
+            ("runtime\né".into(), false),
+        ] {
+            let snapshot = DesktopInputRecoveryV1::new(
+                runtime.clone(),
+                session,
+                DesktopDeliveryState::Uncertain,
+            );
+            let result = command_result(
+                Operation::DesktopOpen,
+                json!({"input_recovery": snapshot}),
+                &runtime,
+                &session.to_string(),
+            )
+            .unwrap();
+            assert_eq!(result, accepted.then_some(snapshot.clone()));
+
+            let notice = json!({"event": "input_error", "input_recovery": snapshot});
+            let encoded = Frame {
+                kind: Kind::DesktopActivity,
+                end: false,
+                id: session,
+                sequence: 1,
+                bytes: &serde_json::to_vec(&notice).unwrap(),
+            }
+            .encode()
+            .unwrap();
+            let outgoing = viewer_frame(&encoded, &runtime).unwrap();
+            let frame = Frame::decode(&outgoing).unwrap();
+            let outgoing_notice: Value = serde_json::from_slice(frame.bytes).unwrap();
+            assert_eq!(outgoing_notice["event"], "input_error");
+            assert_eq!(outgoing_notice.get("input_recovery").is_some(), accepted);
+        }
+    }
 
     #[test]
     fn machine_desktop_recovery_accepts_only_matching_admitted_metadata() {
@@ -262,15 +310,20 @@ mod tests {
                 AppError::MachineBrowserUnavailable
             ));
         }
-        let wait = typed_error(&AppError::MachineDesktopLeaseActive {
-            retry_after_ms: 1_001,
-        })
-        .unwrap();
-        assert_eq!(wait["error_code"], 12425);
-        assert_eq!(
-            wait["control_wait"],
-            json!({"kind":"lease_active","retry_after_ms":1001})
-        );
-        assert!(wait["message"].as_str().unwrap().contains("2 seconds"));
+        for (retry_after_ms, time) in [(1_000, "1 second"), (1_001, "2 seconds")] {
+            let wait =
+                typed_error(&AppError::MachineDesktopLeaseActive { retry_after_ms }).unwrap();
+            assert_eq!(wait["error_code"], 12425);
+            assert_eq!(
+                wait["control_wait"],
+                json!({"kind":"lease_active","retry_after_ms":retry_after_ms})
+            );
+            assert!(
+                wait["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("in {time}."))
+            );
+        }
     }
 }
