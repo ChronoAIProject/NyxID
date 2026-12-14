@@ -1083,6 +1083,63 @@ platform execution; retained legacy histories and legacy model selections remain
 readable. Drain platform turns and replace saved platform selections before
 returning old workers: old replicas cannot execute the new `nyxid/` contract.
 
+### Personal model keys
+
+The web picker and agent defaults use the assistant list's optional
+`own_key_providers` on the first page. Each provider has a catalog slug, a
+name and choices for eligible personal connections. An empty provider offers
+**Connect your key** through hosted personal setup. On completion the picker
+refreshes and labels each choice **Your key**. Management and removal use the
+existing connection editor. Setup never changes the model automatically.
+NyxBot can link to its own agent overview. It never asks for a secret in chat.
+
+The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
+picks. The digest binds destination, protocol, limits and native model.
+Active public catalog services qualify by `inference.wire_protocol`. Server
+presets supply known model IDs. People can declare IDs for any qualifying
+connection. Custom HTTP services use `POST /keys` with a base URL, bearer
+or x-api-key credential or no authentication, then save the model declaration
+through the first-party `PUT /assistant/nyxagent/own-models/{connection_id}`.
+This writes optional `own_model` metadata on the caller's user service.
+The three supported protocols are OpenAI Chat Completions,
+OpenAI Responses and Anthropic Messages. The ordinary exact-connection proxy
+owns DNS pinning, public HTTPS, node routing, credential injection, approval
+and billing. No model request uses a provider listing to infer limits.
+
+Declarations allow 1 to 32 distinct IDs, a context window of 4,096 to
+128,000 tokens and 16 to 8,192 output tokens below the context window.
+Defaults are 16,384 and 2,048, text only. Requests requiring undeclared
+tools or image input are refused. Image declarations retain the bridge's
+decode and provenance bounds. NyxAgent uses the same v1 context protocol,
+including compaction. The generic LLM registry does not offer personal models.
+
+The actor, agent owner, conversation owner, connection owner, key owner and
+personal payer must agree. Specialists require the exact connection grant.
+Guest, guest setup, delegated, shared-recipient, organization and different-payer
+work cannot use a personal model. The turn pins the connection state and
+credential generation. Callbacks and dispatch recheck these, live scopes,
+approvals, policy and the original turn. Only enabled personal connections
+qualify. Missing, replaced during a turn, disabled or refused
+credentials fail with `model_unavailable` (12103). The web client uses the
+saved provider to offer repair, without displaying provider errors. There
+is no alternate key, Auto route or platform retry.
+
+Each occurrence uses ordinary catalog UserOwned metering and the provider's
+BYOK pricing if configured. Otherwise usage is metering-only. No platform
+model tariff applies. Outer orchestration follows the bridge rules above.
+Existing conversation and agent exports include the saved ID. Admission
+metadata shares the execution TTL and erasure path. Connection credentials,
+usage retention and account deletion follow their existing owners. There is
+no additional credential store or export of key material.
+
+Deploy compatible API and worker readers and web first. Require the paired
+bridge, platform-model flag and serving gates, v2 contracts and hosted intent,
+then enable `assistant:own-model-keys` (default off) by cohort. Disabling
+stops discovery and execution. Stored IDs remain readable and fail closed.
+Old workers cannot resolve these IDs in the platform registry. Drain active
+work and keep compatible admission readers while any personal picks remain,
+since older policy workers can displace unknown models to Auto.
+
 ## Current models through versioned API contracts (#2274 follow-up)
 
 Certification is an API/accounting contract, not a release calendar. New

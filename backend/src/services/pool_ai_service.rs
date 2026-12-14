@@ -120,6 +120,22 @@ pub fn plan(
         .as_ref()
         .ok_or_else(|| invalid("AI chat member has no authoritative inference protocol"))?
         .wire_protocol;
+    plan_protocol(
+        protocol,
+        &service.base_url,
+        catalog_service_slug,
+        model,
+        request,
+    )
+}
+
+pub(crate) fn plan_protocol(
+    protocol: InferenceWireProtocol,
+    base_url: &str,
+    catalog_service_slug: Option<&str>,
+    model: &str,
+    request: &ChatRequest,
+) -> AppResult<ChatPlan> {
     let codex = catalog_service_slug == Some("llm-openai-codex");
     let (operation, headers) = match protocol {
         InferenceWireProtocol::OpenaiCompletions => ("chat/completions", vec![]),
@@ -151,8 +167,7 @@ pub fn plan(
             )
         }
     };
-    let base =
-        url::Url::parse(&service.base_url).map_err(|_| invalid("Invalid member destination"))?;
+    let base = url::Url::parse(base_url).map_err(|_| invalid("Invalid member destination"))?;
     let path = if base.path().trim_matches('/').is_empty() {
         format!("v1/{operation}")
     } else {

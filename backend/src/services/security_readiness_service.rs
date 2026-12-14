@@ -172,6 +172,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::mcp_session_storage::READINESS,
     super::billing::transfers::READINESS,
     super::assistant_model_policy::FLAG,
+    super::assistant_platform_model::own::FLAG,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     super::feature_flag_service::GUEST_HANDOFF,
@@ -1027,7 +1028,9 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         models::EXECUTION_READINESS,
         models::BILLING_READINESS,
     ];
-    let required = if key == super::billing::transfers::FLAG {
+    let required = if key == super::assistant_platform_model::own::FLAG {
+        return super::assistant_platform_model::own::require_ready(db).await;
+    } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
     } else if key == super::saved_login_service::receipt_create::FLAG {
         &[super::saved_login_service::receipt_create::READINESS][..]

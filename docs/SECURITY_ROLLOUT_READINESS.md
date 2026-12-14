@@ -435,6 +435,11 @@ remains v1 with a Channel audience; it never becomes a private permission.
 
 ## Platform model foundation
 
+The default-off `assistant:own-model-keys` capability gates
+[personal model keys](PLATFORM_MODELS.md#personal-model-keys).
+Enablement and serving require this capability and the assistant bridge,
+registry, pricing, execution, image, family contract and hosted intent gates.
+
 `billing:model-resolution-v1` requires recorded activation and live serving
 support for [post-disconnect streaming and automatic review](PLATFORM_MODELS.md#pr-3-execution-contract).
 Upgrade all executors, reconcilers and ledger readers before activation.

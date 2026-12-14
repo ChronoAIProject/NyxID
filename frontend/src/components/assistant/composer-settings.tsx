@@ -1,3 +1,4 @@
+import { OwnModels } from "./own-models";
 import { NyxBotPricing } from "./nyxbot-pricing";
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -63,7 +64,9 @@ export function ComposerSettings({
   const [pricingOpen, setPricingOpen] = useState(false);
   const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const modelControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const advancedControls = modelPolicy || modelControls;
+  const ownKeys = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const advancedControls = modelPolicy || modelControls || ownKeys;
   const thinking = model === (modelPolicy ? "auto-thinking" : "nyxagent/research");
   const nextThinkingModel = modelPolicy ? (thinking ? "auto" : "auto-thinking") : (thinking ? "nyxagent/chat" : "nyxagent/research");
   const menuLabel = advancedControls
@@ -73,10 +76,13 @@ export function ComposerSettings({
   const settings = useNyxBotSettings();
   const changeModel = useChangeNyxAgentModel();
   const changePermissions = useUpdateNyxBotSettings();
+  const personal = models.ownProviders && model.startsWith("nyxid/own-");
+  const slug = model.split(".").at(-1);
+  const provider = models.ownProviders?.find(p => p.slug === slug)?.name ?? (slug === "custom" ? translateUi("Custom endpoint") : slug);
   const pickerModel = modelPolicy && thinking ? "auto" : model;
   const options = modelOptions(models.data, pickerModel);
   const selected = options.find((row) => row.id === model);
-  const name = model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
+  const name = model.startsWith("nyxid/own-") && !models.data?.some(m=>m.id===model) ? translateUi("Check your model key") : model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
   const mode = agentOverride ?? settings.data?.access_mode;
   const accessLabel = mode ? ACCESS_MODE_LABEL[mode] : "Permissions";
   const triggerLabel = advancedControls
@@ -203,6 +209,7 @@ export function ComposerSettings({
                   )}
                 </DropdownMenuItem>
               ))}
+              {models.ownProviders && <DropdownMenuItem disabled={modelLocked} onSelect={() => setOwnOpen(true)}>{translateUi("Use your own key")}</DropdownMenuItem>}
               {models.isError && (
                 <DropdownMenuItem onSelect={() => void models.refetch()}>{translateUi("Retry loading models")}</DropdownMenuItem>
               )}
@@ -250,6 +257,13 @@ export function ComposerSettings({
         </>}
       </DropdownMenuContent>
     </DropdownMenu>
+    {personal && <button type="button" disabled={modelLocked} onClick={() => setOwnOpen(true)}
+      className="max-w-44 truncate text-left type-secondary text-violet-deep">
+      {models.data?.some(m => m.id === model)
+        ? translateUi("Check {{provider}} key", { provider })
+        : translateUi("{{provider}} needs attention. Check your key or choose another model.", {provider})}
+    </button>}
+    {models.ownProviders && <OwnModels providers={models.ownProviders} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={selectModel} />}
     <Dialog open={pricingOpen} onOpenChange={setPricingOpen}>
       <DialogContent scrollMode="body">
         <DialogHeader><DialogTitle>{translateUi("NyxBot pricing")}</DialogTitle><DialogDescription>{translateUi("Retail prices")}</DialogDescription></DialogHeader>

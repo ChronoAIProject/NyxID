@@ -175,6 +175,9 @@ pub struct ListQuery {
 #[derive(Serialize)]
 pub struct PublicList {
     pub models: Vec<PublicModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) own_key_providers:
+        Option<Vec<crate::services::assistant_platform_model::own::Provider>>,
     pub next_after: Option<String>,
 }
 #[derive(Serialize)]
@@ -406,6 +409,7 @@ pub async fn public_list(
     .await?
     {
         return Ok(Json(PublicList {
+            own_key_providers: None,
             models: vec![],
             next_after: None,
         }));
@@ -445,6 +449,7 @@ pub async fn public_list(
         Err(error) => return Err(error),
     };
     Ok(Json(PublicList {
+        own_key_providers: None,
         models: rows
             .iter()
             .map(|row| {

@@ -32,6 +32,7 @@ export const FEATURE_FLAG = {
   ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
   CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
   CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
+  OWN_MODEL_KEYS: "assistant:own-model-keys",
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
   SERVICE_MONITORING: "services:monitoring",
   AEVATAR_CHAT_WIRE_LOG: "experimental:aevatar-chat-wire-log",

@@ -3605,6 +3605,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/direct/skills", get(handlers::assistant_direct::skills))
         .route("/direct/models", get(handlers::assistant_direct::models))
         .route(
+            "/nyxagent/own-models/{id}",
+            axum::routing::put(handlers::assistant_platform_models::save_own_model),
+        )
+        .route(
             "/nyxagent/platform-models",
             get(handlers::assistant_platform_models::list),
         )
