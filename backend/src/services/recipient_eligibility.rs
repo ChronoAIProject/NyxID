@@ -52,7 +52,11 @@ pub fn parse_enrollment(raw: &str) -> Result<Vec<String>, &'static str> {
     for value in raw.split(',').map(str::trim) {
         let id =
             uuid::Uuid::parse_str(value).map_err(|_| "Expected canonical UUID v4 account IDs")?;
-        if id.get_version_num() != 4 || id.to_string() != value || ids.iter().any(|v| v == value) {
+        if id.get_version_num() != 4
+            || id.get_variant() != uuid::Variant::RFC4122
+            || id.to_string() != value
+            || ids.iter().any(|v| v == value)
+        {
             return Err("Expected distinct canonical UUID v4 account IDs");
         }
         ids.push(value.to_owned());
@@ -156,6 +160,7 @@ mod tests {
             id.to_uppercase(),
             "00000000-0000-0000-0000-000000000000".into(),
             "not-an-id".into(),
+            "aaaaaaaa-aaaa-4aaa-0aaa-aaaaaaaaaaaa".into(),
             (0..65)
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect::<Vec<_>>()

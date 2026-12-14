@@ -2,6 +2,7 @@
 #[openapi(
     modifiers(&SecurityAddon),
     paths(
+        crate::handlers::recipient_eligibility::check,
         crate::handlers::oracle_pools::transfer_pool,
         crate::handlers::oracle_pools::delete_pool,
         crate::handlers::llm_gateway::pool_aliases,
@@ -173,7 +174,6 @@
         crate::handlers::billing::get_wallet,
         crate::handlers::billing::view_wallet,
         crate::handlers::billing::wallet_readiness,
-        crate::handlers::recipient_eligibility::check,
         crate::handlers::billing::provision_wallet,
         crate::handlers::billing::create_topup,
         crate::handlers::billing_transfers::create,
