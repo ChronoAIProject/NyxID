@@ -295,6 +295,44 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         .unwrap();
     assert_eq!(response.status(), 503);
     assert_eq!(response.json::<Value>().await.unwrap()["status"], "unknown");
+    db.collection::<Document>("api_keys")
+        .update_one(doc! {"_id":&key.id}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    let response = client
+        .post(&url)
+        .bearer_auth(&key.full_key)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error());
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
+    assert_eq!(
+        db.collection::<Document>("user_services")
+            .find_one(doc! {"_id":&connection})
+            .await
+            .unwrap(),
+        before
+    );
+    for name in [
+        "usage_meter",
+        "billing_wallet",
+        "billing_ledger",
+        "user_api_keys",
+    ] {
+        assert_eq!(
+            db.collection::<Document>(name)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    db.collection::<Document>("api_keys")
+        .update_one(doc! {"_id":&key.id}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
     // Isolate a real proxy comparison from all zero-egress observations above.
     assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
     upstream.reset().await;
@@ -344,40 +382,7 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         "allow"
     );
 
-    db.collection::<Document>("api_keys")
-        .update_one(doc! {"_id":&key.id}, doc! {"$set":{"is_active":false}})
-        .await
-        .unwrap();
-    let response = client
-        .post(&url)
-        .bearer_auth(&key.full_key)
-        .json(&query)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_client_error());
     assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
-    assert_eq!(
-        db.collection::<Document>("user_services")
-            .find_one(doc! {"_id":&connection})
-            .await
-            .unwrap(),
-        before
-    );
-    for name in [
-        "usage_meter",
-        "billing_wallet",
-        "billing_ledger",
-        "user_api_keys",
-    ] {
-        assert_eq!(
-            db.collection::<Document>(name)
-                .count_documents(doc! {})
-                .await
-                .unwrap(),
-            0
-        );
-    }
     server.abort();
     db.drop().await.unwrap();
 }
