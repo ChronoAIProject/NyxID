@@ -1152,12 +1152,12 @@ export function ChatMessageEntry({
   useUiTranslation();
   if (
     message.role === "system" &&
-    message.id.startsWith("nyxagent-context-reset:")
+    (message.id.startsWith("nyxagent-context-reset:") || message.id.startsWith("machine-handoff:"))
   ) {
     return (
       <p
         role="note"
-        aria-label={translateUi("Conversation context reset")}
+        aria-label={message.id.startsWith("nyxagent-context-reset:") ? translateUi("Conversation context reset") : undefined}
         className="text-13 text-text-tertiary"
       >
         {message.content}

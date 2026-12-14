@@ -634,7 +634,8 @@ async fn relay(
                                 Some("take_control") => {
                                     row = desktop::take(&state.db, &row, &viewer).await?;
                                     if let Some(id) = &row.conversation_id {
-                                        engine::request_stop(&state.db, &row.user_id, id).await?;
+                                        let conversation = engine::get(&state.db, &row.user_id, id).await?;
+                                        engine::machine_handoff(&state.db, &conversation, &node.name, false).await?;
                                     }
                                     authority.command(
                                         ready, Operation::DesktopControl,
@@ -862,7 +863,13 @@ pub async fn request_control(
         &link,
     )
     .await;
-    engine::request_stop(&state.db, &chat.user_id, &chat.conversation_id).await?;
+    if conversation
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| chat.turn_id.as_deref() == Some(turn.turn_id.as_str()))
+    {
+        engine::machine_handoff(&state.db, &conversation, &node.name, true).await?;
+    }
     audit(state, &row, "control_requested");
     Ok(json!({
         "waiting_for_owner":true,

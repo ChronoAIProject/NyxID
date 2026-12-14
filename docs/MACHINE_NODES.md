@@ -791,11 +791,20 @@ logging to a website and then hand back the control to nyxbot".
   - in chat apps, a message with a link that opens the live panel (owner web
     session required);
   - a push notification where configured.
-- **While waiting.** The agent's turn ends, and it does not burn a turn polling.
-  When the owner hands back, the waiting thread is woken with an event turn
-  carrying the owner's note, as in the existing watch/wake patterns. If the
-  owner takes control on their own initiative, the agent is paused the same
-  way and woken on hand-back.
+- **While waiting.** The request banner appears only in the `requested` state.
+  Taking control clears the reason. In a separated workspace the web viewer
+  offers the Dev switch only when the agent has developer browser access.
+  The active turn completes with a system line, “Waiting for you on <machine>”
+  for a request or “Paused while you control <machine>” for an unsolicited
+  takeover. Neither path requests Stop or cancels asynchronous service work.
+  Hand-back wakes the same thread with an event carrying the owner's note.
+  A normally completed response keeps its upstream session and credential.
+- **Bounded completion.** The worker allows 20 seconds for a final response
+  while desktop access stays blocked. On expiry it interrupts the stream and
+  requests cancellation of any enrolled background response. The chat turn
+  still completes. An interrupted upstream session requires a recap on wake.
+  An unconfirmed background cancellation retains the credential replacement
+  safeguard. An explicit Stop still wins before settlement.
 
 **While the owner is in control**
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any

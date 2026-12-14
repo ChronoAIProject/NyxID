@@ -1818,6 +1818,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             origin: Default::default(),
             started_at: now - chrono::Duration::seconds(ACTIVE_TURN_TTL_SECS),
             stop_requested: false,
+            machine_handoff: None,
             events: Vec::new(),
             note: None,
             question_key: None,

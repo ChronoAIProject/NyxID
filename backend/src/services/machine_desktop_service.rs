@@ -362,6 +362,7 @@ pub async fn take(db: &Database, row: &MachineDesktop, viewer: &str) -> AppResul
         },
         doc! {
             "status":"taking",
+            "reason":bson::Bson::Null,
             "controller":viewer,
             "controller_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(40))
         },
@@ -398,7 +399,7 @@ pub async fn release(
         db,
         row,
         doc! {"status":"owner","controller":viewer},
-        doc! {"status":"returning","handback_note":note},
+        doc! {"status":"returning","handback_note":note,"reason":bson::Bson::Null},
     )
     .await
 }
@@ -411,6 +412,7 @@ pub async fn returned(db: &Database, row: &MachineDesktop) -> AppResult<MachineD
         doc! {
             "status":"agent",
             "controller":bson::Bson::Null,
+            "reason":bson::Bson::Null,
             "controller_expires_at":bson::Bson::Null
         },
     )
@@ -624,6 +626,7 @@ mod tests {
         );
         assert_ne!(a.is_ok(), b.is_ok(), "one controller wins atomically");
         let taken = a.or(b).unwrap();
+        assert!(taken.reason.is_none());
         let viewer = taken.controller.as_deref().unwrap();
         assert!(controlled(&db, &taken, "wrong-tab").await.is_err());
         let owner = controlled(&db, &taken, viewer).await.unwrap();
@@ -637,6 +640,7 @@ mod tests {
         let returned = returned(&db, &releasing).await.unwrap();
         assert_eq!(returned.revision, releasing.revision);
         assert_eq!(returned.handback_note.as_deref(), Some("logged in"));
+        assert!(returned.reason.is_none());
         assert!(returned.revision > taken.revision);
         agent_allowed(&db, "machine").await.unwrap();
         // A replica dying between the durable claim and the node ack must be
