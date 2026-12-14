@@ -158,6 +158,15 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         Some(provider.clone()),
         Arc::new(billing_enabled_config()),
     );
+    assert!(!flags::cma_sandbox_rate_sync_enabled(&db).await.unwrap());
+    // The default-off rate sync omits its rate-card lease claim.
+    let assert_command_budget = |reason| {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 53, "{reason}");
+        assert!(!seen.iter().any(|(kind, command)| {
+            kind == "findAndModify" && command.get_str(kind).ok() == Some(CARDS)
+        }));
+    };
     db.collection::<Document>(USAGE)
         .insert_one(doc! {
             "_id": "metering-counted", "status": "finalized", "quantity": 1_i64,
@@ -214,10 +223,8 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         "BILLING_PASS_CLEAN commands={} names={commands:?}",
         commands.len()
     );
-    assert_eq!(
-        commands.len(),
-        54,
-        "comparison and organization funding retain bounded discovery reads while unactivated"
+    assert_command_budget(
+        "comparison and organization funding retain bounded discovery reads while unactivated",
     );
     assert_eq!(
         commands.iter().filter(|c| c.as_str() == "delete").count(),
@@ -235,11 +242,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     seen.lock().unwrap().clear();
     let error = r.run_once().await.unwrap_err().to_string();
     assert!(error.contains("schedules:") && error.contains("grant_expiry:"));
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        54,
-        "failure publication adds no extra command beyond the holdless reads"
-    );
+    assert_command_budget("failure publication adds no extra command beyond the holdless reads");
     let count = |command: &str| {
         seen.lock()
             .unwrap()
@@ -263,19 +266,12 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         .unwrap();
     seen.lock().unwrap().clear();
     r.run_once().await.unwrap();
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        54,
-        "clearing status adds no command"
-    );
+    assert_command_budget("clearing status adds no command");
     assert_eq!(count("update"), 1);
     assert_eq!(
         count("delete"),
         0,
         "clearing failures retains the informational warming timestamp"
-    );
-    println!(
-        "BILLING_PASS_STATUS failure_commands=54 clear_commands=54 failed_updates=1 clear_updates=1 added_commands=0"
     );
     db.drop().await.unwrap();
 }
