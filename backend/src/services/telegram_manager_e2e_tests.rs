@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::channel_inbound_service::{MANAGER_TEST, ManagerTest};
 use crate::services::channel_platform::PlatformAdapter;
 use axum::{
     Extension, Json, Router,
@@ -384,6 +385,433 @@ async fn wait_for_callbacks(state: &crate::AppState, bot: &ChannelBot, expected:
     })
     .await
     .expect("All agent callbacks must finish");
+}
+
+async fn ordinary_fixture() -> (crate::AppState, MockServer, ChannelBot) {
+    let (state, actor, server) = fixture().await;
+    let bot = register_manager_channel(&state, &actor, &server).await;
+    let agent = add_agent(&state, &actor, &server, "/ordinary").await;
+    crate::services::channel_routing_service::create_conversation(
+        &state.db,
+        &actor,
+        Some(&bot.id),
+        "telegram",
+        "700",
+        "private",
+        None,
+        &agent,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    (state, server, bot)
+}
+
+async fn ordinary_post(state: &crate::AppState, update: &Value) -> StatusCode {
+    crate::handlers::telegram_new::webhook(
+        State(state.clone()),
+        headers(state).await,
+        None,
+        Bytes::from(serde_json::to_vec(update).unwrap()),
+    )
+    .await
+    .unwrap()
+}
+
+async fn ordinary_count(state: &crate::AppState, bot: &ChannelBot) -> u64 {
+    state
+        .db
+        .collection::<bson::Document>(crate::models::channel_message::COLLECTION_NAME)
+        .count_documents(doc! {"channel_bot_id": &bot.id})
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn manager_admission_saturation_requests_redelivery_without_dropping() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"hello"}));
+    let full = crate::handlers::telegram_new::MANAGER_CHANNEL_DELIVERIES
+        .try_acquire_many(32)
+        .unwrap();
+    assert_eq!(
+        ordinary_post(&state, &update).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    drop(full);
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 1);
+    wait_for_callbacks(&state, &bot, 1).await;
+}
+
+#[tokio::test]
+async fn manager_admission_deduplicates_update_id_but_admits_edits() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"first"}));
+    let (a, b) = tokio::join!(
+        ordinary_post(&state, &update),
+        ordinary_post(&state, &update)
+    );
+    assert!(a == StatusCode::OK || b == StatusCode::OK);
+    assert!(matches!(
+        a,
+        StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+    ));
+    assert!(matches!(
+        b,
+        StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+    ));
+    assert_eq!(ordinary_count(&state, &bot).await, 1);
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    let edited =
+        json!({"update_id":2, "edited_message":message(json!({"text":"edit"}))["message"]});
+    assert_eq!(ordinary_post(&state, &edited).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 2);
+    wait_for_callbacks(&state, &bot, 2).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/ordinary")
+            .count(),
+        2
+    );
+}
+
+async fn assert_terminal_update(
+    state: &crate::AppState,
+    server: &MockServer,
+    bot: &ChannelBot,
+    update: &Value,
+) {
+    let receipts = state
+        .db
+        .collection::<bson::Document>(crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME);
+    assert_eq!(
+        receipts
+            .count_documents(doc! {"namespace":"telegram-manager-update","state":"committed"})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(ordinary_post(state, update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(state, bot).await, 0);
+    assert!(
+        !server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/ordinary")
+    );
+}
+
+#[tokio::test]
+async fn manager_admission_malformed_update_is_terminal() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let mut update = message(json!({"text":"hello"}));
+    update.as_object_mut().unwrap().remove("update_id");
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    let malformed = json!({"update_id":1, "message":{"text":"incomplete"}});
+    assert_eq!(ordinary_post(&state, &malformed).await, StatusCode::OK);
+    assert_terminal_update(&state, &server, &bot, &message(json!({"text":"hello"}))).await;
+}
+
+#[tokio::test]
+async fn manager_admission_refused_authorization_commits_receipt() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let update = message(json!({"text":"hello"}));
+    let status = MANAGER_TEST
+        .scope(ManagerTest::Refused, ordinary_post(&state, &update))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_terminal_update(&state, &server, &bot, &update).await;
+}
+
+#[tokio::test]
+async fn manager_admission_invalid_owner_id_is_terminal() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let update = message(json!({"text":"hello"}));
+    let bots = state.db.collection::<bson::Document>(BOTS);
+    bots.update_one(doc! {"_id":&bot.id}, doc! {"$set":{"user_id":"invalid"}})
+        .await
+        .unwrap();
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    bots.update_one(doc! {"_id":&bot.id}, doc! {"$set":{"user_id":&bot.user_id}})
+        .await
+        .unwrap();
+    assert_terminal_update(&state, &server, &bot, &update).await;
+}
+
+#[tokio::test]
+async fn manager_admission_owner_unavailable_commits_receipt_and_diagnostic() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let update = message(json!({"text":"hello"}));
+    let users = state
+        .db
+        .collection::<bson::Document>(crate::models::user::COLLECTION_NAME);
+    users
+        .update_one(doc! {"_id":&bot.user_id}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    users
+        .update_one(doc! {"_id":&bot.user_id}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    assert_terminal_update(&state, &server, &bot, &update).await;
+    assert!(state.db.collection::<bson::Document>(BOTS).find_one(doc!{
+        "_id": &bot.id, "diagnostics.last_inbound_outcome.code":"telegram_group_owner_unavailable"
+    }).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn manager_admission_readiness_releases_claim_and_retries() {
+    retry_after_transient_failure(ManagerTest::Readiness).await;
+}
+
+#[tokio::test]
+async fn manager_admission_transient_insert_releases_claim_and_retries() {
+    retry_after_transient_failure(ManagerTest::Interrupt).await;
+}
+
+async fn retry_after_transient_failure(fault: ManagerTest) {
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"hello"}));
+    let status = MANAGER_TEST
+        .scope(fault, ordinary_post(&state, &update))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    assert_eq!(
+        state
+            .db
+            .collection::<bson::Document>(crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME)
+            .count_documents(doc! {"namespace":"telegram-manager-update"})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    wait_for_callbacks(&state, &bot, 1).await;
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/ordinary")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manager_admission_timeout_does_not_cancel_dispatch() {
+    finish_after_http_exit(false).await;
+}
+
+#[tokio::test]
+async fn manager_admission_disconnect_does_not_cancel_dispatch() {
+    finish_after_http_exit(true).await;
+}
+
+async fn finish_after_http_exit(disconnect: bool) {
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"hello"}));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let post = MANAGER_TEST.scope(
+            ManagerTest::Hold(entered.clone(), release.clone()),
+            ordinary_post(&state, &update),
+        );
+        tokio::pin!(post);
+        tokio::select! {
+            _ = entered.notified() => {}
+            _ = &mut post => panic!("handler returned before reaching the transaction"),
+        }
+        if !disconnect {
+            assert_eq!(post.await, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    release.notify_one();
+    wait_for_callbacks(&state, &bot, 1).await;
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 1);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/ordinary")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manager_admission_invalid_insert_commits_terminal_receipt() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let messages = crate::models::channel_message::COLLECTION_NAME;
+    let update = message(json!({"text":"hello"}));
+    state
+        .db
+        .collection::<bson::Document>(messages)
+        .insert_one(doc! {"_id":"setup"})
+        .await
+        .unwrap();
+    state
+        .db
+        .run_command(doc! {"collMod":messages, "validator":{"direction":"outbound"}})
+        .await
+        .unwrap();
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    state
+        .db
+        .run_command(doc! {"collMod":messages, "validator":{}})
+        .await
+        .unwrap();
+    assert_terminal_update(&state, &server, &bot, &update).await;
+}
+
+#[tokio::test]
+async fn manager_admission_pending_claim_requires_redelivery() {
+    use crate::services::coordination_service::{EventDedupClaimResult, EventDedupStore};
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"hello"}));
+    let EventDedupClaimResult::Claimed(claim) = EventDedupStore::claim(
+        &state.db,
+        "telegram-manager-update",
+        &bot.platform_bot_id,
+        "1",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected initial claim")
+    };
+    assert_eq!(
+        ordinary_post(&state, &update).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    assert!(EventDedupStore::release(&state.db, &claim).await.unwrap());
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    wait_for_callbacks(&state, &bot, 1).await;
+}
+
+#[tokio::test]
+async fn manager_admission_crash_after_commit_never_replays_pending_callback() {
+    let (state, server, bot) = ordinary_fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let update = message(json!({"text":"hello"}));
+    use crate::services::channel_inbound_service::{ManagerDelivery, admit_manager_message};
+    let ManagerDelivery::Admitted(dispatch) =
+        admit_manager_message(state.clone(), bot.clone(), update.clone())
+            .await
+            .unwrap()
+    else {
+        panic!("Expected newly admitted update")
+    };
+    drop(dispatch);
+    let messages = state
+        .db
+        .collection::<bson::Document>(crate::models::channel_message::COLLECTION_NAME);
+    let row = messages
+        .find_one(doc! {"channel_bot_id":&bot.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("callback_status"), Ok("pending"));
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 1);
+    // Simulate metadata from an older replica without a coordination marker.
+    state
+        .db
+        .collection::<bson::Document>(crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME)
+        .delete_one(doc! {"namespace":"telegram-manager-update", "state":"committed"})
+        .await
+        .unwrap();
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 1);
+    messages
+        .delete_one(doc! {"_id": row.get_str("_id").unwrap()})
+        .await
+        .unwrap();
+    assert_eq!(ordinary_post(&state, &update).await, StatusCode::OK);
+    assert_eq!(ordinary_count(&state, &bot).await, 0);
+    assert!(
+        !server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/ordinary")
+    );
+}
+
+#[test]
+fn manager_admission_retryable_errors_are_explicit() {
+    use crate::errors::AppError;
+    use crate::services::channel_inbound_service::manager_retryable;
+    use mongodb::error::{CommandError, ErrorKind, WriteConcernError, WriteFailure};
+    let command = |code: i32| {
+        let error: CommandError = bson::from_document(doc! {
+            "code":code, "codeName":"test", "errmsg":"test"
+        })
+        .unwrap();
+        AppError::DatabaseError(ErrorKind::Command(error).into())
+    };
+    let concern: WriteConcernError = bson::from_document(doc! {
+        "code":64, "codeName":"test", "errmsg":"test"
+    })
+    .unwrap();
+    for error in [
+        AppError::SecurityReadinessUnavailable,
+        AppError::OAuthAuthorityUnavailable,
+        AppError::RateLimited,
+        AppError::RateLimitedWithRetry { retry_after: 1 },
+        AppError::DatabaseError(mongodb::error::Error::from(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        ))),
+        AppError::DatabaseError(mongodb::error::Error::from(std::io::Error::from(
+            std::io::ErrorKind::TimedOut,
+        ))),
+        AppError::DatabaseError(ErrorKind::Write(WriteFailure::WriteConcernError(concern)).into()),
+        command(50),
+        command(112),
+        command(10107),
+    ] {
+        assert!(manager_retryable(&error));
+    }
+    for error in [
+        AppError::ValidationError(String::new()),
+        AppError::BadRequest(String::new()),
+        AppError::Unauthorized(String::new()),
+        AppError::Forbidden(String::new()),
+        AppError::ChannelBotInactive(String::new()),
+        AppError::NotFound(String::new()),
+        AppError::ChannelPlatformError(String::new()),
+        AppError::Conflict(String::new()),
+        AppError::Internal(String::new()),
+        command(121),
+        command(11000),
+    ] {
+        assert!(!manager_retryable(&error));
+    }
 }
 
 #[tokio::test]

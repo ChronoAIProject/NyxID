@@ -480,12 +480,13 @@ The frontend nginx config (`frontend/nginx.conf.template`) handles:
 - Gzip compression and cache headers for hashed assets
 - Response-specific enforcing CSP and complete security headers on every location
 
-The private SPA document shows a static loading status and **Retry** link inside
-the React root before JavaScript executes. The shell stays available until the
-first React commit, including when the entry module cannot load. **Retry** makes
-a normal document request for the current path and query and drops the fragment.
-The link leaves the existing automatic asset-recovery guard in place. Public
-prerendering replaces the whole root with its hydration content. [Startup languages](MULTILINGUAL.md#choosing-a-language)
+The private SPA document shows the centered NyxID icon and gives screen readers
+a polite loading status until the first React commit. After eight seconds, CSS
+reveals a slow-loading message and a native **Retry** link, even if the entry
+module fails to load. With JavaScript disabled, instructions to enable it and
+**Retry** appear immediately. **Retry** requests the current path and query,
+drops the fragment and preserves the automatic asset-recovery guard. Public
+prerendering replaces the shell with its hydration content. [Startup languages](MULTILINGUAL.md#choosing-a-language)
 
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for the resource
 inventory, validated `NYXID_PUBLIC_ORIGIN`/`NYXID_BROWSER_CONNECT_ORIGINS`, HSTS
@@ -1343,7 +1344,8 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves the five worker observations and NyxAgent capacity counters on a dedicated listener when
+The backend serves worker observations, NyxAgent capacity counters and per-route
+HTTP request and body-byte metrics on a dedicated listener when
 `METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
 explicit empty/malformed values and bind failures abort startup. Use
 `127.0.0.1:9091` for local inspection, with a distinct port for each backend on
@@ -1423,6 +1425,8 @@ RUST_LOG=nyxid::services::auth_service=debug,nyxid=info
 ```
 
 Logs are written to stdout in a human-readable format. For JSON-structured logs suitable for log aggregation (ELK, Datadog, etc.), modify the tracing subscriber in `main.rs` to use `.json()` format.
+
+Request bodies of at least 1 MiB read through the shared body reader are logged at `info` under the `nyxid::large_request` target twice: when a declared `Content-Length` is accepted ("Large request body started") and after the body is read ("Large request body read"). Each line carries the byte count, the reader context, the process's resident memory in MiB (`rss_mib`, Linux only) and the request span's method, route and service; proxy requests also record the caller's user and Agent Key IDs. Body content is never logged. A request that is still in flight when a process exits has these lines but no completion log, which identifies requests that may have exhausted memory.
 
 ### Audit Log
 

@@ -2,6 +2,7 @@
 //! HTTP adapters subscribe to events; execution owns its permit and persistence.
 use crate::models::assistant_agent::AssistantAgent;
 use crate::models::assistant_conversation::TurnOrigin;
+use crate::services::assistant_continuation::ContinuationPolicy;
 use crate::services::assistant_nyxagent::{excerpt, identifier};
 use crate::services::{assistant_group_service as groups, assistant_team_service as team};
 use chrono::{DateTime, Utc};
@@ -2536,6 +2537,7 @@ async fn execute_turn_inner(
         String::new()
     };
     let turn = row.active_turn.as_ref().expect("claimed turn");
+    let handoff_fact = Box::pin(super::assistant_channel_media::handoff::run(state, row)).await;
     let run_deadline = if let Some(run_id) = turn
         .trigger_run_id
         .as_ref()
@@ -3213,6 +3215,9 @@ async fn execute_turn_inner(
                 continuations.count == 0 || binding.is_none(),
             );
             let mut body = engine::upstream_body(&row.model, &input, binding.as_deref(), &prompt);
+            if let Some(fact) = &handoff_fact {
+                body["instructions"] = json!(format!("{prompt}\n\n{fact}"));
+            }
             if row.guest_model_setup {
                 body["input"] = json!(super::assistant_guest_model_setup::INSTRUCTION);
                 body["instructions"] = json!(super::assistant_guest_model_setup::INSTRUCTION);

@@ -60,6 +60,8 @@ const KNOWN_EVENTS = new Set([
 
 export type AssistantLiveReply = {
   cursor: number;
+  textCursor?: number;
+  localReplyKey?: string;
   conversationId?: string;
   turnId?: string;
   messageId?: string;
@@ -119,6 +121,7 @@ export function applyAssistantEvent(
         throw localizedError("Duplicate assistant block.");
       return {
         ...next,
+        textCursor: event.cursor,
         blocks: [
           ...state.blocks,
           { id: event.block_id, index: event.index, text: event.block.text },
@@ -136,6 +139,7 @@ export function applyAssistantEvent(
         throw localizedError("Assistant block was not started.");
       return {
         ...next,
+        textCursor: event.cursor,
         blocks: state.blocks.map((item) =>
           item.id === event.block_id
             ? {

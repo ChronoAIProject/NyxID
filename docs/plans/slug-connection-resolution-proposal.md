@@ -387,7 +387,7 @@ credential/endpoint removal behavior.
 
 Return a stable machine-readable reason, a safe human message, and an authorized
 recovery action. Preserve the existing error envelope and numeric code registry
-in `backend/src/errors/mod.rs`; allocate any new variant there during
+in `nyxid-core/src/errors/mod.rs`; allocate any new variant there during
 implementation rather than inventing a competing code table in this proposal.
 
 Add structured reasons while retaining existing applicable HTTP status/code

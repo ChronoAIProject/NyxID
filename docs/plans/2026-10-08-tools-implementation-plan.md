@@ -17,7 +17,7 @@ Status: approved for implementation on 2026-10-08. Branch: `enrich-ai-search-too
 
 All new fields are additive, serde-defaulted, and must not change behavior for existing rows. Follow CLAUDE.md Critical Rules 1-3 (model conventions, layer separation, `AppError`). Never put business logic in handlers.
 
-### 2.1 `DownstreamService` additions (`backend/src/models/downstream_service.rs`)
+### 2.1 `DownstreamService` additions (`nyxid-core/src/models/downstream_service.rs`)
 
 ```rust
 #[serde(default)] pub offering_kind: OfferingKind,      // enum: AiService (default) | Tool
@@ -30,7 +30,7 @@ All new fields are additive, serde-defaulted, and must not change behavior for e
 
 Validation in `handlers/services.rs` create/update DTOs: `offering_kind = tool` requires `service_category = "internal"` and (`auth_method = "none"` or a stored master credential present or `platform_key` present). Reject `offering_kind = tool` with `service_category = "connection"` (`AppError::ValidationError`). Topics: 0-20 entries, each lowercase kebab, 2-40 chars, deduplicated, must be in the vocabulary (2.7). Expose all four fields on the admin service response, the catalog detail response, and the user-facing tools responses (2.5).
 
-### 2.2 `ServiceEndpoint` additions (`backend/src/models/service_endpoint.rs`)
+### 2.2 `ServiceEndpoint` additions (`nyxid-core/src/models/service_endpoint.rs`)
 
 ```rust
 #[serde(default)] pub data_scope: Option<DataScope>,     // Public | Account | OwnedResource

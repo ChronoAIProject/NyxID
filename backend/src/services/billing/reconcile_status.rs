@@ -18,6 +18,7 @@ const STEPS: &[&str] = &[
     "exact_readiness",
     "taxes_before_recovery",
     "model_recovery",
+    "model_resolution",
     "pool_recovery",
     "voice_recovery",
     "managed_recovery",

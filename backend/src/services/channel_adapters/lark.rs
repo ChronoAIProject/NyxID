@@ -234,21 +234,21 @@ impl LarkFamilyAdapter {
             .map_err(|_| AppError::Internal("Invalid token_exchange credential".into()))?;
 
         if registration {
-            let key = provider_token_exchange_service::cache_key(
-                &self.base_url,
-                &credential_json,
-                &config,
-            );
-            return self.token_exchange_cache.get_or_fetch(&key, || async {
-                provider_token_exchange_service::fetch_exchange_token_with_response_check(
+            // A previously valid secret may have been revoked since the cache fill.
+            let fresh = provider_token_exchange_service::fetch_exchange_token_with_response_check(
                     http, &self.base_url, &config, &credential_map,
                     |response| super::check_token_verification_status(
                         response,
                         &format!("{} credential verification", self.platform),
                         &format!("{} rejected the app credentials. Check the App ID and App Secret in the developer console and try again.", self.display_name()),
                     ),
-                ).await
-            }).await;
+                ).await?;
+            if fresh.token.trim().is_empty() {
+                return Err(AppError::ChannelPlatformError(
+                    "Missing tenant token".into(),
+                ));
+            }
+            return Ok(fresh.token);
         }
 
         provider_token_exchange_service::get_cached_exchange_token(
@@ -986,6 +986,10 @@ impl PlatformAdapter for LarkFamilyAdapter {
         }
     }
 
+    fn supports_verified_forwarding(&self) -> bool {
+        true
+    }
+
     fn platform_id(&self) -> &str {
         &self.platform
     }
@@ -1661,6 +1665,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "active".to_string(),
             is_active: true,

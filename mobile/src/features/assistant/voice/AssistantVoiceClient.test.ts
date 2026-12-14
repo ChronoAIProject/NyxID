@@ -157,6 +157,8 @@ class Socket implements VoiceControlSocket {
 }
 
 class Clock implements VoiceClientClock {
+  time = 0;
+  now = () => this.time;
   intervals = new Map<number, () => void>();
   timeouts = new Map<number, () => void>();
   timeoutDelays = new Map<number, number>();
@@ -185,9 +187,27 @@ class Clock implements VoiceClientClock {
   expire() {
     [...this.timeouts.values()].forEach((callback) => callback());
   }
+  async advance(ms: number) {
+    const end = this.time + ms;
+    while (true) {
+      const next = [...this.timeoutDelays].sort((a, b) => a[1] - b[1])[0];
+      if (!next || this.time + next[1] > end) break;
+      const [id, delay] = next;
+      this.time += delay;
+      for (const [otherId, remaining] of this.timeoutDelays)
+        this.timeoutDelays.set(otherId, remaining - delay);
+      const callback = this.timeouts.get(id);
+      this.clearTimeout(id);
+      callback?.();
+      await setImmediate();
+    }
+    for (const [id, delay] of this.timeoutDelays)
+      this.timeoutDelays.set(id, delay - (end - this.time));
+    this.time = end;
+  }
 }
 
-function setup() {
+function setup({ useDefaultClock = false } = {}) {
   const media = new Media();
   const socket = new Socket();
   const clock = new Clock();
@@ -216,6 +236,7 @@ function setup() {
   }[] = [];
   const snapshots: VoiceSnapshot[] = [];
   const inputChanges: boolean[] = [];
+  const reconnecting: boolean[] = [];
   const paths: string[] = [];
   let closed = 0;
   let ready = 0;
@@ -236,7 +257,7 @@ function setup() {
           ? { state: "closed" as const, end_requested: true }
           : {}),
       }),
-    socket: async (): Promise<VoiceControlSocket> => socket,
+    socket: async (_signal: AbortSignal): Promise<VoiceControlSocket> => socket,
     cancel: async (): Promise<void> => {},
   };
   const api: AssistantVoiceApi = {
@@ -261,16 +282,17 @@ function setup() {
     conversationId,
     media,
     api,
-    clock,
-    createSocket: async (path) => {
+    clock: useDefaultClock ? undefined : clock,
+    createSocket: async (path, signal) => {
       paths.push(path);
-      return responses.socket();
+      return responses.socket(signal);
     },
     onSnapshot: (value) => snapshots.push(value),
     onReady: () => {
       ready++;
     },
     onInputChanged: (enabled) => inputChanges.push(enabled),
+    onReconnecting: (value) => reconnecting.push(value),
     onError: (value, recovery, kind) => {
       errors.push(value);
       errorKinds.push(kind);
@@ -322,6 +344,7 @@ function setup() {
     cleanup,
     snapshots,
     inputChanges,
+    reconnecting,
     paths,
     responses,
     snapshot,
@@ -997,9 +1020,9 @@ test("failed End retains the owned call identity after immediate local audio cle
   assert.equal(e.controls.length, 1);
 });
 
-test("automatic transport failure exposes owned cleanup before the End response arrives", async () => {
+test("Grok transport failure exposes owned cleanup before the End response arrives", async () => {
   const e = setup();
-  await e.open();
+  await e.open("xai_realtime");
   const waiting = deferred<unknown>();
   e.responses.control = async () => waiting.promise;
   e.socket.onclose!();
@@ -1359,6 +1382,231 @@ test("socket loss immediately disables input, ends once and never reconnects", a
     ["end"],
   );
   await e.client.end();
+  assert.equal(e.clock.intervals.size, 0);
+  assert.equal(e.clock.timeouts.size, 0);
+});
+
+function recoverySnapshot(socket: Socket, changes: Partial<VoiceSession> = {}) {
+  socket.receive({ type: "snapshot", session: session(changes), captions: [], tasks: [] });
+}
+
+for (const offset of [-60_000, 60_000]) {
+  test(`the native default clock preserves the heartbeat budget after a ${offset} ms wall-clock jump`, async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    let elapsed = 0;
+    let wall = 1_000_000;
+    context.mock.method(performance, "now", () => elapsed);
+    context.mock.method(Date, "now", () => wall);
+    const advance = async (ms: number) => {
+      elapsed += ms;
+      wall += ms;
+      context.mock.timers.tick(ms);
+      await setImmediate();
+    };
+    const e = setup({ useDefaultClock: true });
+    await e.open("openai_live", "automatic");
+    await advance(1_000);
+    assert.deepEqual(e.socket.events().map(({ type }) => type), ["heartbeat"]);
+    await advance(500);
+    wall += offset;
+
+    const replacement = new Socket();
+    e.responses.socket = async () => replacement;
+    e.socket.onclose!();
+    assert.equal(e.client.isClosed, false);
+    assert.equal(e.media.input, false);
+    await advance(1_000);
+    assert.equal(e.paths.length, 2);
+    assert.equal(e.paths[0], e.paths[1]);
+    await advance(28_499);
+    assert.equal(e.client.isClosed, false);
+    await advance(1);
+    assert.equal(e.client.isClosed, true);
+    assert.equal(replacement.closed, 1);
+    assert.equal(e.media.closed, 1);
+    assert.equal(e.media.input, false);
+  });
+}
+
+test("recovery keeps the latest Mute while an earlier Unmute response is outstanding", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  e.snapshot({ muted: true, control_revision: 1 });
+  const unmuteResponse = deferred<VoiceSession>();
+  const muteResponse = deferred<VoiceSession>();
+  e.responses.control = (input) =>
+    input.action === "unmute" ? unmuteResponse.promise : muteResponse.promise;
+  const unmuting = e.client.mute(false);
+  const replacement = new Socket();
+  e.responses.socket = async () => replacement;
+  e.socket.onclose!();
+  await e.clock.advance(1000);
+  const unmuted = { muted: false, control_revision: 2 };
+  recoverySnapshot(replacement, unmuted);
+  assert.equal(e.media.input, false);
+  await e.client.mute(true);
+  unmuteResponse.resolve(session(unmuted));
+  await setImmediate();
+  assert.deepEqual(e.controls.map(({ input }) => input.action), ["unmute", "mute"]);
+  assert.equal(e.controls.at(-1)?.input.expected_revision, 2);
+  recoverySnapshot(replacement, unmuted);
+  assert.equal(e.media.input, false);
+  muteResponse.resolve(session({ muted: true, control_revision: 3 }));
+  await unmuting;
+  assert.equal(e.media.input, false);
+  assert.equal(e.client.isClosed, false);
+  e.responses.control = async () => session({ state: "closed", control_revision: 4 });
+  await e.client.end();
+});
+
+test("OpenAI restores the same call only from the replacement socket's current active snapshot", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  e.snapshot({ control_revision: 2 });
+  e.clock.tick();
+  const replacement = new Socket();
+  e.responses.socket = async () => replacement;
+  const lateMessage = e.socket.onmessage!;
+  const lateClose = e.socket.onclose!;
+  e.socket.onerror!();
+  lateClose();
+  assert.equal(e.media.input, false);
+  assert.deepEqual(e.reconnecting, [true]);
+  await e.clock.advance(1000);
+  assert.deepEqual(e.paths, [e.paths[0], e.paths[0]]);
+  replacement.onopen?.();
+  lateMessage({ data: JSON.stringify({ type: "snapshot", session: session({ generation: 8 }), captions: [], tasks: [] }) });
+  recoverySnapshot(replacement, { id: crypto.randomUUID() });
+  recoverySnapshot(replacement, { generation: 0 });
+  recoverySnapshot(replacement, { control_revision: 1 });
+  assert.equal(e.media.input, false);
+  assert.deepEqual(replacement.sent, []);
+  await e.clock.advance(28_999);
+  recoverySnapshot(replacement, { generation: 2 });
+  assert.equal(replacement.events()[0]?.type, "heartbeat");
+  assert.equal(replacement.events()[0]?.generation, 2);
+  assert.equal(e.media.input, true);
+  assert.deepEqual(e.reconnecting, [true, false]);
+  assert.equal(e.starts.length, 1);
+  assert.equal(e.media.closed, 0);
+  await e.clock.advance(1);
+  assert.equal(e.client.isClosed, false);
+  await e.client.end();
+});
+
+for (const mode of ["muted", "hold", "pending mute"] as const) {
+  test(`OpenAI recovery preserves the capture gate for ${mode}`, async () => {
+    const e = setup();
+    await e.open("openai_live", mode === "hold" ? "push_to_talk" : "automatic");
+    if (mode === "hold") assert.equal(e.client.hold(true), true);
+    if (mode === "muted") e.snapshot({ muted: true, control_revision: 1 });
+    let finishMute: (value: VoiceSession) => void = () => {};
+    let mute: Promise<void> | undefined;
+    if (mode === "pending mute") {
+      e.responses.control = async () => new Promise((resolve) => { finishMute = resolve; });
+      mute = e.client.mute(true);
+    }
+    const replacement = new Socket();
+    e.responses.socket = async () => replacement;
+    e.socket.onclose!();
+    assert.equal(e.media.input, false);
+    await e.clock.advance(1000);
+    recoverySnapshot(replacement, mode === "muted" ? { muted: true, control_revision: 1 } : {});
+    assert.equal(e.media.input, false);
+    if (mute) {
+      finishMute(session({ muted: true, control_revision: 1 }));
+      await mute;
+      assert.equal(e.media.input, false);
+      e.responses.control = async () => session({ state: "closed", control_revision: 2 });
+    }
+    if (mode === "hold") {
+      assert.equal(e.client.hold(false), false);
+      assert.equal(e.media.input, false);
+      assert.equal(e.client.hold(true), true);
+      assert.equal(e.media.input, true);
+    }
+    await e.client.end();
+  });
+}
+
+for (const reason of ["no snapshot", "socket creation", "retries", "media failure", "hang-up", "heartbeat send"] as const) {
+  test(`OpenAI stops recovery after ${reason} and ignores late events`, async () => {
+    const e = setup();
+    await e.open("openai_live", "automatic");
+    await e.clock.advance(1000);
+    e.clock.tick();
+    await e.clock.advance(900);
+    const replacement = new Socket();
+    const lateSocket = new Socket();
+    let finishSocket: (socket: Socket) => void = () => {};
+    let reconnectSignal: AbortSignal | undefined;
+    e.responses.socket = async (signal) => {
+      reconnectSignal = signal;
+      if (reason === "socket creation") return new Promise((resolve) => { finishSocket = resolve; });
+      if (reason === "retries") throw new Error("network unavailable");
+      return replacement;
+    };
+    const lateClose = e.socket.onclose!;
+    e.socket.onclose!();
+    assert.equal(e.media.input, false);
+    await e.clock.advance(1000);
+    const lateMessage = replacement.onmessage;
+    if (reason === "media failure") {
+      e.media.emit({ type: "error", message: "private cause", providerDisconnected: true });
+    } else if (reason === "hang-up") {
+      await e.client.end();
+    } else if (reason === "retries") {
+      await e.clock.advance(20_000);
+      assert.equal(e.paths.length, 7);
+    } else {
+      await e.clock.advance(28_099);
+      assert.equal(e.client.isClosed, false);
+      if (reason === "heartbeat send") {
+        replacement.send = () => { throw new Error("socket gone"); };
+        recoverySnapshot(replacement);
+        assert.equal(e.media.input, false);
+        assert.deepEqual(e.reconnecting, [true]);
+      }
+      await e.clock.advance(1);
+    }
+    assert.equal(e.client.isClosed, true);
+    assert.equal(e.media.closed, 1);
+    assert.equal(e.media.input, false);
+    assert.equal(reconnectSignal?.aborted, true);
+    finishSocket(lateSocket);
+    await setImmediate();
+    lateClose();
+    lateMessage?.({ data: JSON.stringify({ type: "snapshot", session: session(), captions: [], tasks: [] }) });
+    await e.clock.advance(30_000);
+    if (reason === "socket creation") assert.equal(lateSocket.closed, 1);
+    else if (reason !== "retries") assert.equal(replacement.closed, 1);
+    assert.equal(e.snapshots.some((value) => value.session.state === "active" && value !== e.snapshots[0]), false);
+    assert.equal(e.starts.length, 1);
+    assert.equal(e.clock.intervals.size, 0);
+    assert.equal(e.clock.timeouts.size, 0);
+    assert.deepEqual(e.controls.map((value) => value.input.action), ["end"]);
+    if (reason !== "hang-up") assert.match(e.errors[0]!, /start a new call/i);
+  });
+}
+
+test("native input failure during control loss closes before scheduling recovery", async () => {
+  const e = setup();
+  await e.open("openai_live", "automatic");
+  const apply = e.media.setInput.bind(e.media);
+  let failed = false;
+  e.media.setInput = (enabled) => {
+    apply(enabled);
+    if (!enabled && !failed) {
+      failed = true;
+      e.media.emit({ type: "error", message: "ended track", providerDisconnected: true });
+    }
+  };
+  e.socket.onerror!();
+  await e.clock.advance(30_000);
+  assert.equal(e.client.isClosed, true);
+  assert.equal(e.media.closed, 1);
+  assert.deepEqual(e.reconnecting, []);
+  assert.equal(e.paths.length, 1);
   assert.equal(e.clock.intervals.size, 0);
   assert.equal(e.clock.timeouts.size, 0);
 });
@@ -2020,9 +2268,9 @@ test("draining End ignores wrong-resource and regressing terminal snapshots", as
   assert.equal(e.media.closed, 1);
 });
 
-test("a transport fault closes media immediately while a noncooperative End request remains bounded", async () => {
+test("an unrecoverable transport fault closes media immediately while a noncooperative End remains bounded", async () => {
   const e = setup();
-  await e.open();
+  await e.open("xai_realtime");
   const waiting = deferred<unknown>();
   e.responses.control = async () => waiting.promise;
   e.socket.onclose!();

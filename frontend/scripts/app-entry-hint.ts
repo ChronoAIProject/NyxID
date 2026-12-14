@@ -1,11 +1,21 @@
 import { createHash } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
-import type { Plugin } from "vite";
+import { build, type Plugin } from "vite";
 
 /** A classic head script must run before the prerendered public body is parsed. */
-export function appEntryHint(root: string): Plugin {
-  const source = fs.readFileSync(path.join(root, "scripts/app-entry-hint.js"), "utf8");
+export async function appEntryHint(root: string): Promise<Plugin> {
+  const result = await build({
+    root,
+    configFile: false,
+    logLevel: "warn",
+    build: {
+      write: false,
+      lib: { entry: path.join(root, "scripts/browser-entry.js"), formats: ["iife"], name: "appEntryHint" },
+    },
+  });
+  const bundle = Array.isArray(result) ? result[0] : result;
+  if (!("output" in bundle)) throw new Error("Expected a standalone app entry hint");
+  const source = bundle.output[0].code;
   const fileName = `assets/app-entry-hint-${createHash("sha256").update(source).digest("hex").slice(0, 16)}.js`;
   return {
     name: "app-entry-hint",

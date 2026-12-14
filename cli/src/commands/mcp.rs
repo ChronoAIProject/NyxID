@@ -7,6 +7,18 @@ use crate::api::ApiClient;
 use crate::cli::{McpCommands, OutputFormat};
 
 pub async fn run(command: McpCommands) -> Result<()> {
+    let mut session_client = None;
+    let result = run_command(command, &mut session_client).await;
+    if let Some(client) = session_client {
+        client.close().await;
+    }
+    result
+}
+
+async fn run_command(
+    command: McpCommands,
+    session_client: &mut Option<client::Client>,
+) -> Result<()> {
     match command {
         McpCommands::Tools { service, auth } => {
             let mut api = super::billing_support::human_api(&auth).await?;
@@ -39,7 +51,7 @@ pub async fn run(command: McpCommands) -> Result<()> {
                 }
                 None => None,
             };
-            let mut client = client::Client::for_discovery(api);
+            let client = session_client.insert(client::Client::for_discovery(api));
             let mut tools = vec![];
             let mut cursor = None;
             let mut seen = std::collections::BTreeSet::new();
@@ -135,7 +147,7 @@ pub async fn run(command: McpCommands) -> Result<()> {
                 bail!("MCP --args must be a JSON object");
             }
             let api = super::billing_support::human_api(&auth).await?;
-            let mut client = client::Client::new(api);
+            let client = session_client.insert(client::Client::new(api));
             let params = if tool.starts_with("nyx__") || tool.starts_with("nyxid__") {
                 json!({"name":tool,"arguments":args})
             } else {

@@ -19,7 +19,7 @@ use crate::{
 };
 
 // Chat delivery must not occupy Telegram's single manager webhook connection.
-static MANAGER_CHANNEL_DELIVERIES: Semaphore = Semaphore::const_new(32);
+pub(crate) static MANAGER_CHANNEL_DELIVERIES: Semaphore = Semaphore::const_new(32);
 
 pub(crate) fn service(state: &AppState) -> TelegramNewService<'_> {
     TelegramNewService {
@@ -522,6 +522,7 @@ pub(crate) async fn webhook_with_producers(
         std::sync::Arc<crate::services::platform_manager_contract::PlatformManagerProducers>,
     >,
 ) -> AppResult<StatusCode> {
+    let admission_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     if let Some((bot, update)) = service.webhook(headers, body).await? {
         match crate::services::platform_manager_transport::dispatch_update(
             state, producers, &bot, &update, service,
@@ -578,7 +579,7 @@ pub(crate) async fn webhook_with_producers(
                 return Ok(native_dispatch_status(&error));
             }
         }
-        relay_manager_channel(state.clone(), bot, update).await;
+        return Ok(relay_manager_channel(state.clone(), bot, update, admission_deadline).await);
     }
     Ok(StatusCode::OK)
 }
@@ -611,61 +612,71 @@ pub(crate) fn native_dispatch_status(error: &AppError) -> StatusCode {
     }
 }
 
-pub(crate) async fn relay_manager_channel(
+async fn relay_manager_channel(
     state: AppState,
     bot: crate::models::channel_bot::ChannelBot,
     update: serde_json::Value,
-) {
-    let prepared: AppResult<_> = async {
-        let adapter =
-            super::channel_bots::resolve_adapter(&bot.platform, &state.token_exchange_cache)?;
-        let channel_body = serde_json::to_vec(&update).map_err(|_| {
-            AppError::Internal("Unable to serialize Telegram channel update".into())
-        })?;
-        let messages = adapter.parse_inbound(&channel_body).await?;
-        Ok((adapter, messages))
-    }
-    .await;
-    let (adapter, messages) = match prepared {
-        Ok(prepared) => prepared,
-        Err(_) => {
-            tracing::warn!(bot_id = %bot.id, "Telegram manager channel parsing failed; ordinary update dropped");
-            return;
-        }
+    admission_deadline: tokio::time::Instant,
+) -> StatusCode {
+    use crate::services::channel_inbound_service::{
+        ManagerDelivery, admit_manager_message, manager_retryable,
     };
-    if messages.is_empty() {
-        return;
+    if crate::services::channel_relay_service::native_event_id(&bot.platform, &update).is_none() {
+        tracing::warn!(bot_id = %bot.id, "Telegram manager update missing identity");
+        return StatusCode::OK;
     }
     let Ok(permit) = MANAGER_CHANNEL_DELIVERIES.try_acquire() else {
-        tracing::warn!(bot_id = %bot.id, "Telegram manager channel delivery capacity reached; message dropped");
-        return;
+        return StatusCode::SERVICE_UNAVAILABLE;
     };
     let deadline = std::time::Duration::from_secs(
         u64::from(state.config.channel_relay_callback_timeout_secs) + 10,
     );
-    crate::services::shutdown::process().spawn(async move {
+    let bot_id = bot.id.clone();
+    // The HTTP deadline bounds only the wait for admission. Losing the waiter
+    // must never cancel a transaction or strand its single callback.
+    let (ack, response) = tokio::sync::oneshot::channel();
+    let work = async move {
         let _permit = permit;
-        match tokio::time::timeout(
-            deadline,
-            crate::services::channel_inbound_service::process_inbound_messages(
-                crate::services::channel_inbound_service::InboundSource::Webhook,
-                (&state).into(),
-                &bot,
-                adapter.as_ref(),
-                &messages,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {}
-            Ok(Err(_)) => {
-                tracing::warn!(bot_id = %bot.id, "Telegram manager channel relay failed");
+        let status = match admit_manager_message(state, bot, update).await {
+            Ok(ManagerDelivery::Pending) => StatusCode::SERVICE_UNAVAILABLE,
+            Ok(ManagerDelivery::Complete) => StatusCode::OK,
+            Ok(ManagerDelivery::Admitted(dispatch)) => {
+                let _ = ack.send(StatusCode::OK);
+                if tokio::time::timeout(deadline, dispatch).await.is_err() {
+                    tracing::warn!(bot_id = %bot_id, "Telegram manager callback deadline exceeded");
+                }
+                return;
             }
-            Err(_) => {
-                tracing::warn!(bot_id = %bot.id, "Telegram manager channel delivery deadline exceeded");
+            Err(error) => {
+                tracing::warn!(
+                    code = error.error_code(),
+                    "Telegram manager admission failed"
+                );
+                if manager_retryable(&error) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            }
+        };
+        let _ = ack.send(status);
+    };
+    #[cfg(test)]
+    let work = {
+        use crate::services::channel_inbound_service::MANAGER_TEST;
+        let fault = MANAGER_TEST.try_with(Clone::clone).ok();
+        async move {
+            match fault {
+                Some(fault) => MANAGER_TEST.scope(fault, work).await,
+                None => work.await,
             }
         }
-    });
+    };
+    crate::services::shutdown::process().spawn(work);
+    match tokio::time::timeout_at(admission_deadline, response).await {
+        Ok(Ok(status)) => status,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 /// Scoped URL selects exactly one additional manager; its secret is still

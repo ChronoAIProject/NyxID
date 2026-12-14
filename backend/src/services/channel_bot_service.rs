@@ -15,6 +15,7 @@ use crate::crypto::aes::EncryptionKeys;
 use crate::errors::{AppError, AppResult};
 use crate::models::channel_bot::{COLLECTION_NAME, ChannelBot};
 use crate::models::channel_conversation::COLLECTION_NAME as CONVERSATIONS;
+mod registration_replacement;
 use crate::services::channel_platform::{
     BotCredentials, BotIdentity, PlatformAdapter, RegistrationDescriptor, RegistrationValues,
 };
@@ -211,6 +212,7 @@ pub async fn create_bot(
         label,
         fields,
         None,
+        None,
     )
     .await
 }
@@ -227,6 +229,7 @@ pub(crate) async fn create_bot_linked(
     label: Option<&str>,
     fields: &RegistrationValues<'_>,
     link_claim: Option<&super::channel_connect_link_service::Claim>,
+    proof_state: Option<&crate::AppState>,
 ) -> AppResult<CreateBotResult> {
     let descriptor = adapter.registration();
     if descriptor.managed_only {
@@ -242,6 +245,17 @@ pub(crate) async fn create_bot_linked(
     }
 
     let effective_token = adapter.registration_token(fields)?;
+    if proof_state.is_some() && registration_replacement::supported(adapter.platform_id()) {
+        let limiter = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
+            db.clone(),
+            "channel_bot_live_registration",
+            20,
+            60,
+        );
+        if !limiter.check_shared(actor_id).await? {
+            return Err(AppError::RateLimited);
+        }
+    }
     let identity = adapter
         .verify_bot_token(
             http_client,
@@ -342,6 +356,7 @@ pub(crate) async fn create_bot_linked(
         None,
         None,
         link_claim,
+        proof_state,
     )
     .await?;
     created.setup_warning = setup_warning;
@@ -380,6 +395,7 @@ pub(crate) async fn persist_verified_bot(
     managed: Option<(&str, &crate::models::channel_bot::ManagedBotSetup)>,
     connection: Option<(&str, &super::channel_platform::PollOutcome)>,
     link_claim: Option<&super::channel_connect_link_service::Claim>,
+    proof_state: Option<&crate::AppState>,
 ) -> AppResult<CreateBotResult> {
     let descriptor = adapter.registration();
     let BotIdentity {
@@ -398,7 +414,8 @@ pub(crate) async fn persist_verified_bot(
         })
         .await?;
 
-    if let Some(existing) = existing {
+    let mut replacement = None;
+    if let Some(existing) = existing.as_ref() {
         super::platform_bot_authority::require_personal_routes(db, &existing.id).await?;
         if link_claim.is_none()
             && managed.is_none()
@@ -408,17 +425,26 @@ pub(crate) async fn persist_verified_bot(
             && existing.credential_source == "telegram_manager"
         {
             return Ok(CreateBotResult {
-                bot: existing,
+                bot: existing.clone(),
                 webhook_secret: String::new(),
                 reused: true,
                 setup_warning: None,
             });
         }
-        return Err(AppError::Conflict(format!(
-            "Bot {} is already registered on {}. Open its existing connection in Channel Bots to complete setup. Check Personal and organization scopes, or ask the connection owner for access.",
-            platform_bot_username,
-            adapter.platform_id()
-        )));
+        if let (Some(state), Some(actor)) = (proof_state, actor_id)
+            && link_claim.is_none()
+            && managed.is_none()
+            && connection.is_none()
+            && registration_replacement::eligible(existing, user_id)
+        {
+            replacement = Some(std::sync::Arc::new(registration_replacement::Replacement {
+                state: state.clone(),
+                actor: actor.to_owned(),
+                old: existing.clone(),
+            }));
+        } else {
+            return Err(registration_replacement::conflict(adapter.platform_id()));
+        }
     }
 
     let active_count = db
@@ -553,6 +579,8 @@ pub(crate) async fn persist_verified_bot(
         app_secret_encrypted: None,
         lark_verification_token_encrypted: None,
         lark_encrypt_key_encrypted: None,
+        forward_url_encrypted: None,
+        forward_origin: None,
         public_key: None,
         status: if !descriptor.webhook_ingestion || connection.is_some() {
             "active"
@@ -581,14 +609,32 @@ pub(crate) async fn persist_verified_bot(
     let mut bot: ChannelBot = bson::from_document(document)
         .map_err(|_| AppError::Internal("Invalid channel bot storage fields".to_string()))?;
     super::channel_bot_record::mark_new(&mut bot, encryption_keys)?;
-    insert_registered_bot_linked(
-        db,
-        &bot,
-        config.channel_relay_max_bots_per_user,
-        None,
-        link_claim,
-    )
-    .await?;
+    let capacity = config.channel_relay_max_bots_per_user;
+    if let Some(replacement) = replacement {
+        let insert = Box::pin(insert_registered_bot_inner(
+            db,
+            &bot,
+            capacity,
+            None,
+            None,
+            None,
+            None,
+            Some(replacement.clone()),
+        ));
+        if bot.platform == "telegram" {
+            super::telegram_new_service::with_operation(
+                db,
+                &format!("telegram-manager-identity:{}", bot.platform_bot_id),
+                insert,
+            )
+            .await?;
+        } else {
+            insert.await?;
+        }
+        replacement.after_commit().await;
+    } else {
+        insert_registered_bot_linked(db, &bot, capacity, None, link_claim).await?;
+    }
     let bot = get_bot(db, &bot.id).await?;
 
     Ok(CreateBotResult {
@@ -739,6 +785,7 @@ pub(crate) async fn create_managed_bot_linked(
             None,
             Some((connection_id, &outcome)),
             link_claim,
+            None,
         )
         .await?;
         progress.stage("subscribing");
@@ -795,6 +842,7 @@ pub(crate) async fn create_managed_bot_linked(
         Some((&result.registration_pin, &result.setup)),
         None,
         link_claim,
+        None,
     )
     .await?;
     let webhook_url = format!(
@@ -859,6 +907,7 @@ pub(crate) async fn insert_registered_bot_linked(
                 link_claim,
                 None,
                 None,
+                None,
             ),
         )
         .await
@@ -869,6 +918,7 @@ pub(crate) async fn insert_registered_bot_linked(
             capacity,
             telegram_request_revision,
             link_claim,
+            None,
             None,
             None,
         )
@@ -893,6 +943,7 @@ pub(crate) async fn insert_approved_telegram_bot(
             None,
             Some(request),
             None,
+            None,
         ),
     )
     .await
@@ -904,9 +955,10 @@ pub(crate) async fn insert_meta_bot(
     capacity: u32,
     session: &crate::models::channel_meta::OAuthSession,
 ) -> AppResult<()> {
-    insert_registered_bot_inner(db, bot, capacity, None, None, None, Some(session)).await
+    insert_registered_bot_inner(db, bot, capacity, None, None, None, Some(session), None).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_registered_bot_inner(
     db: &mongodb::Database,
     bot: &ChannelBot,
@@ -915,6 +967,7 @@ async fn insert_registered_bot_inner(
     link_claim: Option<&super::channel_connect_link_service::Claim>,
     captured_request: Option<&crate::models::telegram_bot_request::TelegramBotRequest>,
     meta_session: Option<&crate::models::channel_meta::OAuthSession>,
+    replacement: Option<std::sync::Arc<registration_replacement::Replacement>>,
 ) -> AppResult<()> {
     use super::api_key_mutation_service::{map_transaction_error, transaction_result};
     use crate::models::platform_settings::{COLLECTION_NAME as SETTINGS, PLATFORM_SETTINGS_ID};
@@ -980,16 +1033,19 @@ async fn insert_registered_bot_inner(
                 if telegram_request_revision.is_some() && existing.is_active && existing.user_id == bot.user_id && existing.platform_bot_id == bot.platform_bot_id { return Ok(()); }
                 return Err(AppError::Conflict("Bot registration already exists".into()));
             }
+            if let Some(replacement) = &replacement {
+                Box::pin(replacement.retire(&bot, session)).await?;
+            }
             let platform = if matches!(bot.platform.as_str(), "telegram" | "telegram-new") { bson::Bson::Document(doc! {"$in": ["telegram", "telegram-new"]}) } else { bson::Bson::String(bot.platform.clone()) };
             if bots.find_one(doc! {"platform": platform, "platform_bot_id": &bot.platform_bot_id, "is_active": true}).session(&mut *session).await?.is_some() {
-                return Err(AppError::Conflict("This bot is already connected. Open its existing connection in Channel Bots to complete setup. Check Personal and organization scopes, or ask the connection owner for access.".into()));
+                return Err(registration_replacement::conflict(&bot.platform));
             }
             if db.collection::<bson::Document>(crate::models::platform_bot_config::COLLECTION_NAME)
                 .find_one(super::platform_bot_authority::profile_filter(&bot.id, &bot.platform, &bot.platform_bot_id)).session(&mut *session).await?.is_some() {
                 return Err(AppError::Forbidden("Platform manager registration is controlled through platform configuration".into()));
             }
             if matches!(bot.platform.as_str(), "telegram" | "telegram-new") && let Some(manager) = db.collection::<crate::models::platform_credential::PlatformCredential>(crate::models::platform_credential::COLLECTION_NAME).find_one(doc! {"provider": {"$in":["telegram-new".to_owned(), format!("telegram-new/{}", &bot.platform_bot_id)]}, "fields.manager_bot_id": &bot.platform_bot_id}).session(&mut *session).await? {
-                if bot.platform != "telegram" || manager.fields.get("webhook_ready").map(String::as_str) != Some("true") {
+                if replacement.is_some() || bot.platform != "telegram" || manager.fields.get("webhook_ready").map(String::as_str) != Some("true") {
                     return Err(AppError::Conflict("Save the Telegram manager configuration successfully before connecting it with Telegram bot token.".into()));
                 }
                 bot.credential_source = "telegram_manager".into();
@@ -2848,6 +2904,14 @@ async fn delete_bot_serialized(
     .await
 }
 
+fn deactivation(now: bson::DateTime, connection_webhook: bool) -> bson::Document {
+    doc! {"$set":{"is_active":false,"status":"inactive","webhook_registered":connection_webhook,"updated_at":now}}
+}
+
+fn owned_conversations(bot_id: &str, user_id: &str) -> bson::Document {
+    doc! {"channel_bot_id": bot_id, "$or":[{"user_id":user_id},{"user_id":null}]}
+}
+
 async fn delete_bot_inner(
     db: &mongodb::Database,
     http_client: &reqwest::Client,
@@ -2888,12 +2952,7 @@ async fn delete_bot_inner(
     let deleted = db.collection::<ChannelBot>(COLLECTION_NAME)
         .update_one(
             doc! { "_id": bot_id, "user_id": user_id, "updated_at": bson::DateTime::from_chrono(bot.updated_at) },
-            doc! { "$set": {
-                "is_active": false,
-                "status": "inactive",
-                "webhook_registered": connection_webhook,
-                "updated_at": now,
-            }},
+            deactivation(now, connection_webhook),
         )
         .await?;
     if deleted.matched_count != 1 {
@@ -2908,14 +2967,7 @@ async fn delete_bot_inner(
     // Deactivate all conversations tied to this bot
     db.collection::<mongodb::bson::Document>(CONVERSATIONS)
         .update_many(
-            doc! {
-                "channel_bot_id": bot_id,
-                "$or": [
-                    { "user_id": user_id },
-                    { "user_id": { "$exists": false } },
-                    { "user_id": bson::Bson::Null },
-                ],
-            },
+            owned_conversations(bot_id, user_id),
             doc! { "$set": {
                 "is_active": false,
                 "updated_at": now,
@@ -3585,6 +3637,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "pending_webhook".to_string(),
             is_active: true,

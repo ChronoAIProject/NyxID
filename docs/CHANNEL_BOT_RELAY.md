@@ -183,7 +183,7 @@ The adapter's `Ingestion::Poll` and `CredentialResolution::OAuthConnection` hook
 
 [The DM events endpoint](https://docs.x.com/x-api/direct-messages/get-dm-events) does **not** support `since_id`. The adapter requests 100 `MessageCreate` events per page, follows `pagination_token` newest-first until the saved event ID (or an older ID) is reached, and emits the batch chronologically. Own-account messages are skipped. At onboarding it saves the newest existing ID without emitting history; empty accounts use an explicit empty baseline. At most ten pages (about 1,000 events) are walked. When that limit is reached before the cursor, the fetched batch is emitted chronologically and the cursor advances to its newest event after processing. Older DMs are skipped, with a persistent, locally authored `last_poll_notice` on the detail page and CLI; this does not count as an error or fail the bot. A processing error or a 429 before the bounded window completes retains the old cursor. X exposes only the last 30 days of events.
 
-The shared pipeline retains the existing webhook behavior, metadata-only message storage, routing, callback telemetry and touch semantics. X opts into the existing bot/platform/message-ID dedup hook. Overlapping completed batches are suppressed. Callback delivery retains the existing relay semantics: a stored message is not automatically redelivered after callback failure. This is not an exactly-once end-to-end delivery guarantee, and an interrupted provider reply may already have sent an earlier chunk.
+For a routed X DM, the poller requires atomic admission of the inbound metadata or evidence of an earlier commit for the same bot, owner and DM ID. An in-flight duplicate or lost admission fence without a confirmed commit leaves the batch incomplete. The poller keeps the old cursor and applies processing-error backoff. The next sweep can admit missing DMs while suppressing completed ones. Unrouted messages are skipped. A stored message is never automatically resent, even if a process exits between admission and callback or the callback outcome is uncertain.
 
 X can return HTTP 200 with both DM `data` and an `errors` array ([partial errors](https://docs.x.com/x-api/fundamentals/response-codes-and-errors#partial-errors)). An empty error array is a successful response. When DM events are present, errors limited to optional `user` or `media` expansions do not block those events; missing sender details and unavailable media use the normal normalization fallbacks. Errors about DM events, unclassified errors, malformed error arrays, and nonempty errors without any DM events still fail the poll and retain the cursor.
 
@@ -971,7 +971,7 @@ Implement `PlatformAdapter` in `backend/src/services/channel_adapters/<platform>
 - `PlatformVerifySecrets` is a generic map of zeroizing secret values, with redacted Debug output. Its default builder decrypts only fields marked as webhook secrets; an adapter may override `build_verify_secrets`.
 - `webhook_policy` selects inline processing, immediate acknowledgment with background processing, or the existing challenge-only response. Lark/Feishu challenges remain inside authenticated `prepare_webhook`. `subscription_handshake` defaults to denial and handles GET protocols when supported.
 - `prepare_webhook` verifies and preprocesses raw payloads before normalization. WhatsApp filters app-wide events by the bot's Phone Number ID here. `reply_context` translates stored thread context into outbound metadata; `supports_reply_metadata` admits platform-native content without text.
-- `dedup_inbound_by_platform_message_id` defaults to false and selects the existing metadata lookup used by X. WhatsApp also opts into `atomic_inbound_admission`, which claims the bot/owner/message identity and commits inbound metadata in one transaction before dispatch. Keep deduplication off for platforms such as Telegram where edited messages legitimately reuse an ID.
+- `dedup_inbound_by_platform_message_id` defaults to false. WhatsApp, X, Messenger and Instagram use `atomic_inbound_admission` to commit the bot/owner/message claim together with inbound metadata before dispatch. On immediate-ACK webhooks this transaction runs in the background, so a crash can lose an acknowledged delivery before admission. X polling follows [Polling and message semantics](#polling-and-message-semantics). Keep message-ID deduplication off for platforms such as Telegram where edits legitimately reuse an ID.
 - The public `/api/v1/webhooks/channel/{platform}/{bot_id}` GET/POST handlers use these hooks. No new per-platform handler or generic pipeline branch is needed. Unknown platforms and OpenClaw return 404 on both methods; OpenClaw has its own integration path.
 - Mirror the registration fields in `frontend/src/lib/channel-platforms.ts`, extend the frontend platform type/schema and CLI options, and add normalization, verification, lifecycle, and reply tests. Callback payloads stay platform-independent.
 
@@ -1102,6 +1102,29 @@ NyxID resolves the live bot credential and calls the adapter's `fetch_attachment
 Webhook URLs are untrusted input even after parsing. Adapter allowlists, HTTPS/443, public DNS/IP checks, address pinning, and disabled redirects prevent SSRF. Credentials are never sent to a rejected host. Fetch errors use locally authored messages and never echo a URL. A debug record includes only message ID, index and byte count; downloads are not audited.
 
 ### Lark/Feishu posts and NyxBot ingestion
+
+The owner or a current organization admin can use a first-party human session
+to PATCH `/channel-bots/{id}` with one `forward_url` (default off, empty
+string clears it). Only relay sources accept forwarding. Native gateway
+sources receive events at the gateway. The URL requires public HTTPS, checked
+DNS at connection time and no redirects. The bot stores it encrypted and
+shows only its origin plus `/…`. The audit records actor, bot and host.
+Writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
+Pulling `GET /open-apis/im/v1/messages` cannot enumerate private bot chats
+and would double API usage.
+
+After token and configured signature and encryption checks, NyxID answers
+`url_verification` locally. All other verified callbacks on this same route,
+including card actions if configured there, pass through unchanged. Separate
+callback routes are outside this contract. The POST copies the original
+bounded bytes (including encryption), content type and the three Lark
+timestamp, nonce and signature headers. No NyxID credentials are included.
+Within Lark's three-second response window the forward has a 2.5-second
+deadline. Only a 2xx acknowledges it. Lark retries failures and timeouts,
+so receivers deduplicate each event. Relay admission independently deduplicates
+the platform message and continues on forward failure. There is no forwarding
+queue or stored copy. [Listen-only](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
+is independent of forwarding.
 
 The adapter parses rich `post` title and content in document order: text, links,
 mentions, emotion, code and horizontal rules become bounded text; image and
@@ -1870,6 +1893,28 @@ flowchart TD
 
 ## API Endpoints
 
+### Re-registering a bot
+
+A first-party human registering a bot directly through `POST /channel-bots`
+can replace another owner's active user-supplied registration by proving live
+control. The shared limit is 20 attempts per actor per minute, including failed
+proofs. Lark and Feishu require a fresh tenant token from the submitted app ID
+and secret, Telegram requires getMe, Discord requires Bot-authenticated
+users/@me and Slack requires auth.test with a bot identity. The verified
+platform and remote ID identify the registration. Verification precedes lookup.
+A rejected credential reveals no registration state. Same-owner duplicates,
+tracked setup requests, managed installations, manager identities, OAuth
+connections and adapters without this proof retain their existing authority.
+
+The registration transaction rechecks the observed registration and capacity,
+retires its routes and NyxBot links, records [gateway release obligations](CHANNEL_EVENT_GATEWAY.md#nyxbot-gateway-retirement-and-recovery),
+and creates a new bot with fresh secrets and no inherited conversations,
+access or links. It records chained audit events for both owners. Previous
+owners receive a security notice through configured notification channels
+(organization administrators for organization ownership). Telegram webhook
+setup replaces the old webhook. A late delete must never remove its successor.
+Normal verification and recovery apply to a failed new webhook setup.
+
 ### Platform Discovery (authenticated)
 
 | Method | Path | Auth | Description |
@@ -2180,7 +2225,7 @@ The only new surface is `POST /requests` for external creation and the response 
 Prerequisite for agent tool execution. Backend + frontend changes to properly render tool approvals.
 
 **Backend (modified):**
-- `backend/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
+- `nyxid-core/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
 - `backend/src/services/approval_service.rs` -- add `create_tool_approval_request()` function
 - `backend/src/handlers/approvals.rs` -- add `create_request` handler (`POST /requests`), new request/response types (`CreateToolApprovalRequest`, `CreateApprovalResponse`). Existing `get_request_by_id` adds optional `tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive` fields to `ApprovalRequestItem` (additive, no behavior change -- `null` for existing proxy approvals). Aevatar polls the existing `GET /requests/{id}` endpoint and checks for `"rejected"` status.
 - `backend/src/routes.rs` -- add `POST /requests` to approval routes
@@ -2219,15 +2264,15 @@ gantt
 ```
 
 **Backend (new):**
-- `backend/src/models/channel_bot.rs`
-- `backend/src/models/channel_conversation.rs`
-- `backend/src/models/channel_message.rs`
+- `nyxid-core/src/models/channel_bot.rs`
+- `nyxid-core/src/models/channel_conversation.rs`
+- `nyxid-core/src/models/channel_message.rs`
 - `backend/src/services/channel_platform.rs` (trait + types)
 
 **Backend (modified):**
-- `backend/src/models/mod.rs` -- register modules
+- `nyxid-core/src/models/mod.rs` -- register modules
 - `backend/src/services/mod.rs` -- register module
-- `backend/src/errors/mod.rs` -- new error variants (10000-10005)
+- `nyxid-core/src/errors/mod.rs` -- new error variants (10000-10005)
 - `backend/src/config.rs` -- new env vars
 - `backend/src/db.rs` -- new indexes
 
@@ -2606,7 +2651,7 @@ Bot links have their own collection and terminal state transitions. The existing
 
 | Responsibility | Implementation |
 |---|---|
-| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../backend/src/models/channel_connect_link.rs) |
+| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../nyxid-core/src/models/channel_connect_link.rs) |
 | Owner checks, renewable claims, atomic bot association, completion, recovery, and delivery | [`services/channel_connect_link_service.rs`](../backend/src/services/channel_connect_link_service.rs) |
 | Request validation, public preview, human setup, and managed progress streaming | [`handlers/channel_connect_links.rs`](../backend/src/handlers/channel_connect_links.rs) |
 | Bot creation with an optional link claim | [`services/channel_bot_service.rs`](../backend/src/services/channel_bot_service.rs) |
@@ -2640,7 +2685,13 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 - X rate limits are honoured: a poll backs off until the reset; a refused reply is not retried.
 - `402` means the shared X app has run out of its own X API credits. Only an administrator can restore them. This is separate from NyxID credits; NyxID billing suspension is `billing_suspended`.
 
-**Health endpoints.** All reads are metadata only:
+**Health endpoints.** All reads are metadata only.
+
+Management diagnostics include `forward_last_success_at`,
+`forward_last_failure` (a fixed failure code) and
+`forward_consecutive_failures`. A successful forward resets the count.
+While the count is positive Health recommends `check_forward_url`.
+Replacing or clearing the address resets these diagnostics.
 
 | Method | Route | Access |
 | --- | --- | --- |

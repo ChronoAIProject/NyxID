@@ -310,7 +310,7 @@ reading; the tree evolves.**
   the branch against the live image tag (deploy branches move — verify, don't assume).
 - **NyxID** (`ChronoAIProject/NyxID`): endpoint handlers in `backend/src/handlers/` (proxy, auth,
   oauth, approvals, mcp, node/ssh); vault logic in `backend/src/services/`; **all error variants +
-  numeric codes in `backend/src/errors/`** (observed ranges — confirm: ~2000 auth, ~3000 approval,
+  numeric codes in `nyxid-core/src/errors/`** (observed ranges — confirm: ~2000 auth, ~3000 approval,
   ~4000 ssh, ~5000 service, ~8000 credential-node); **contract** in `backend/src/api_docs.rs`
   (OpenAPI) + `README.md`.
 - **Ornn** (`ChronoAIProject/Ornn`): registry + skillsets in `ornn-api/src/domains/`; NyxID/sandbox

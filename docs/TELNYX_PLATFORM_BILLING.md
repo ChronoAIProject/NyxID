@@ -353,6 +353,7 @@ names, and fails loudly for any missing or invalid schema. Service calls use
 `nyx__call_tool`; native meta-tools are called directly. The client reinitializes
 once on HTTP 404 or JSON-RPC session-expired -32002 only when a session was sent;
 a 404 during initialization is an `http_error`.
+Before exiting, `nyxid mcp call` and `nyxid mcp tools` make a best-effort request to end their MCP session.
 
 Calls wait indefinitely by default, matching proxy requests, with a 10-second
 connection timeout. `--timeout-secs` bounds the whole MCP exchange. A timeout

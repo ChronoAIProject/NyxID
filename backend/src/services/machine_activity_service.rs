@@ -38,6 +38,7 @@ pub fn action(operation: Operation, args: &Value) -> &'static str {
         Operation::EditFile => "file.edit",
         Operation::ListFiles => "file.list",
         Operation::SaveAttachment => "file.save_attachment",
+        Operation::GuestHandoff => "file.guest_handoff",
         Operation::ShareFile => "file.share",
         Operation::Computer => "computer.action",
         Operation::FillLogin => "browser.fill_login",

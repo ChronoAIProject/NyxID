@@ -21,6 +21,7 @@ mod llm_bound;
 pub mod machine_runtime;
 pub mod meter;
 pub mod metric_resolution;
+pub(crate) mod model_resolution;
 pub mod model_tariffs;
 pub mod model_usage;
 pub mod owner_resolver;
@@ -94,6 +95,7 @@ pub async fn startup_diagnostics(
     db: &mongodb::Database,
 ) -> AppResult<Vec<BillingStartupDiagnostic>> {
     let mut items = crate::services::platform_model_execution::diagnostics(db).await?;
+    items.extend(model_resolution::diagnostics(db).await?);
     let mut profiles = db
         .collection::<crate::models::billing_profile::BillingProfile>(
             crate::models::billing_profile::COLLECTION_NAME,

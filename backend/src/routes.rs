@@ -2445,6 +2445,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
         .route(
+            "/{org_id}/members/{member_id}/removal-impact",
+            get(handlers::orgs::removal_impact),
+        )
+        .route(
             "/{org_id}/email-invites",
             post(handlers::orgs::invite_by_email),
         )
@@ -3360,6 +3364,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/agents/{id}/operations/{service_id}",
             axum::routing::put(handlers::assistant_team::set_agent_operations_http),
+        )
+        .route(
+            "/nyxagent/agents/{id}/guest-handoff",
+            get(handlers::guest_handoff::get)
+                .put(handlers::guest_handoff::save)
+                .delete(handlers::guest_handoff::clear),
         )
         .route(
             "/nyxagent/agents/{id}/grants",
@@ -4531,3 +4541,6 @@ mod refusal_throttle_tests;
 
 #[cfg(test)]
 mod quick_access_tests;
+
+#[cfg(test)]
+mod authenticated_get_tests;

@@ -417,7 +417,7 @@ All changes are additive. No breaking changes for existing users:
 |---|---|
 | `backend/src/mw/auth.rs` | AuthUser with api_key_id, scopes, rate limits |
 | `backend/src/mw/rate_limit.rs` | PerAgentRateLimiter (token bucket) |
-| `backend/src/models/agent_service_binding.rs` | Credential override model |
+| `nyxid-core/src/models/agent_service_binding.rs` | Credential override model |
 | `backend/src/services/agent_binding_service.rs` | Binding CRUD + lookup |
 | `backend/src/services/proxy_service.rs` | resolve_agent_credential_override() |
 | `backend/src/handlers/agent_bindings.rs` | Binding REST endpoints |

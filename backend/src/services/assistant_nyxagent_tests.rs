@@ -6,6 +6,54 @@ use crate::services::assistant_engine_policy as engine_policy;
 use crate::services::catalog_credential_record_service as catalog_record;
 use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
 
+#[tokio::test]
+async fn admission_reads_owner_once_and_distinguishes_cleanup() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "admission_reads",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find") == Ok(CONVERSATIONS)
+            {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    )
+    .await;
+    let id = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+    let cleanup = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+    let now = bson::DateTime::now();
+    db.collection::<bson::Document>(CONVERSATIONS).insert_many([
+        doc!{"_id":&id,"user_id":"owner","title":"thread","model":"nyxagent/default",
+            "credential_api_key_id":"credential","message_count":0_i64,"created_at":now,"updated_at":now},
+        doc!{"_id":&cleanup,"user_id":"owner","platform_cleanup_pending":true},
+    ]).await.unwrap();
+    let mut session = db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    reads.store(0, Ordering::SeqCst);
+    let row = conversation_for_admission(&db, &mut session, "owner", &id)
+        .await
+        .unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        conversation_for_admission(&db, &mut session, "owner", &cleanup).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        conversation_for_admission(&db, &mut session, "other", &cleanup).await,
+        Err(AppError::NotFound(_))
+    ));
+    session.abort_transaction().await.unwrap();
+    db.drop().await.unwrap();
+}
+
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
     TurnRequest {
         acknowledgement_id: None,

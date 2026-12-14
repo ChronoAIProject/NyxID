@@ -2518,7 +2518,7 @@ async fn issue_1844_revocation_uses_one_database_clock_across_replicas() {
 async fn issue_1844_revocation_expiry_preserves_delivery_quarantine_and_legacy_recovery() {
     let f = fixture("issue1844_pending").await;
     enable(&f).await;
-    let n = v2(&f).await;
+    let mut n = v2(&f).await;
     let outbox = f.state.db.collection::<Document>(model::OUTBOX);
     let id = uuid::Uuid::new_v4().to_string();
     outbox.insert_one(doc! {"_id":&id,"agent_id":&f.chat.agent_id,"node_id":&n.id,"revision":2_i64,"pending":true,"claim_until":bson::DateTime::from_millis(0)}).await.unwrap();
@@ -2592,6 +2592,7 @@ async fn issue_1844_revocation_expiry_preserves_delivery_quarantine_and_legacy_r
         )
         .await
         .unwrap();
+    n.machine.as_mut().unwrap().authority_timing_v1 = false;
     f.state
         .db
         .collection::<Document>(crate::models::node::COLLECTION_NAME)
@@ -2610,6 +2611,12 @@ async fn issue_1844_revocation_expiry_preserves_delivery_quarantine_and_legacy_r
     // Deliver the retained work after expiry; only this actual ACK clears it.
     let (peer, mut requests) =
         super::machine_integration_tests::peer(&f, &n, json!({"accepted":true})).await;
+    let published = read().await;
+    assert_eq!(published[0]["revocation_pending"], true);
+    assert_eq!(
+        published[0]["revocation_diagnostic"],
+        "authority_timing_upgrade_required"
+    );
     access::revoke_one(&f.state, row).await.unwrap();
     assert_eq!(
         requests.recv().await.unwrap().operation,

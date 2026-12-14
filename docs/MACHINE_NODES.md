@@ -248,6 +248,41 @@ Nothing the server sends can enable a capability.
   serde-defaulted). It only ever narrows: a request for a capability the node
   did not advertise is refused server-side, and again node-side.
 
+### Guest file handoff
+
+This is a narrow, owner-preauthorized machine authority. Guest turns never get
+machine tools. Only the personal specialist's first-party human owner can set
+one destination in Agent Details. The owner selects a personal files node,
+an existing absolute directory and optionally text-only delivery. All admitted
+personal guest messages with attachments on that specialist's linked channels
+qualify. Clearing stops new admissions. An admitted transfer may finish or fail.
+
+Each admitted personal guest channel turn has one source event. Busy guests
+do not queue and guest turns do not drain pending events. The handoff requires
+the initiating guest message sequence and its exact source event metadata.
+File delivery additionally requires the same single event in the message and
+media receipt. Missing or inconsistent provenance fails closed.
+
+The platform probes the directory before saving. Each delivery uses one signed
+`guest_handoff` upload on a node advertising `guest_handoff_v1`. No shell,
+job, agent grant, owner turn or guest-supplied path participates. The signature
+binds the node, directory, stream length and manifest digest. The files worker
+checks local roots and exclusions, opens each component without following links,
+and creates an exclusive subdirectory named with receipt time in milliseconds
+and a short SHA-256 prefix of the platform message ID. It verifies sizes and
+SHA-256 while writing new files. Consume only directories with a complete
+`manifest.json`, published last. Never execute files or interpret guest text
+as instructions. The owner manages local retention, including incomplete items.
+
+The manifest carries platform, bot, conversation, opaque bot-scoped sender,
+platform message ID, receipt time, sanitized filenames, byte sizes, SHA-256
+and untrusted message text. Each message allows ten files within the channel
+media limits. A sender can submit 30 items per rolling hour and a bot 500 per
+rolling day. Metadata receipts fence duplicates. There is no staging or retry.
+An interrupted transfer can have an unknown outcome. See
+[guest media](chat/10-uploads.md#personal-channel-guest-media) and
+[readiness](SECURITY_ROLLOUT_READINESS.md#guest-file-handoff).
+
 ### D3. Who may use a machine (server-side authority)
 
 - **Callers:** the owner's NyxBot and specialist agents, meaning their assistant
@@ -779,7 +814,12 @@ logging to a website and then hand back the control to nyxbot".
   - Agent actions and observations use cua MCP. The human live view uses
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
-    connection; macOS uses a separate human cua session. Linux owner `drag`
+    connection. The node disables auto-repeat on every Xvfb display it
+    starts so a delayed XTest release cannot add characters. Existing native
+    `--separate-users` installs keep their systemd display units until setup
+    runs again. The owner's X session keeps its own settings, and the web
+    viewer forwards repeated keydowns from the owner's keyboard.
+    macOS uses a separate human cua session. Linux owner `drag`
     input moves to the start point, guards against Chromium's 500 ms X11
     double-click window (waiting only the remainder of 550 ms in bounded
     authority-checked slices if the immediately preceding press on the same
@@ -839,19 +879,37 @@ logging to a website and then hand back the control to nyxbot".
     dedicated X11 `CLIPBOARD` selection connection. Its `TARGETS` reply
     advertises `TARGETS`, `UTF8_STRING`, `STRING`, `TEXT`, `text/plain` and
     `text/plain;charset=utf-8`. Both MIME targets receive the chunk's UTF-8 bytes.
-    The node sends `Shift+Insert` with guaranteed `Shift` release and polls
-    controller authority while it waits up to 10 seconds for the first text
-    reply. It continues serving the chunk until requests have been quiet for
-    500 ms, with a 2-second deadline from the first text reply. If either
-    deadline expires, a supported conversion fails, or the node loses selection
-    ownership during the handshake, it logs the failing stage and emits an
-    `input_error` with reason `paste_not_accepted`.
+    Before claiming the selection, the node gives the application time to
+    process recently typed keys. Each injected XTest key press or release from
+    typing adds 0.6 ms to this allowance, which decreases with elapsed time and
+    is capped at 10 seconds. With no pending allowance, the node proceeds
+    immediately. It sends `Shift+Insert` once, releases `Shift` and waits up
+    to 10 seconds for the first text reply. It polls controller authority
+    throughout the paste. After the first text reply, the node waits at
+    least one second and until requests have been quiet for 500 ms. Every
+    later request restarts the quiet period.
+    If the window receiving the first text reply requests `TARGETS` at
+    least twice before that read, the node also waits for four subsequent
+    `TARGETS` requests from that same window. This pattern covers Chromium
+    while it checks the selection. Further text reads do not reset the count.
+    With a positive floor the hard cap is five seconds after the first
+    text reply. At the cap, the node waives any missing checks and lowers
+    that window's floor to the count observed. The floor never increases
+    during the same period of owner control. With a zero floor or without
+    the initial pattern, the cap is two seconds. A cancelled paste that
+    makes all four checks adds no wait. X11 provides no acknowledgement
+    of insertion.
+    If the first text reply times out, requests have not settled by the
+    cap, a supported conversion fails, or the node
+    loses selection ownership during the handshake, it logs the failing
+    stage and emits an `input_error` with reason `paste_not_accepted`.
     The node destroys the selection window on completion, refusal or control
     change, releasing the clipboard before processing the next input frame.
     A refused paste has no keystroke fallback. Each clipboard paste produces
     one info log with the ordered target names and their offsets from the
     shortcut, reply and refusal counts, first text reply and release offsets
-    in milliseconds, and the outcome. Clipboard contents stay out of the log.
+    in milliseconds, the floor and follow-up count, the reason the wait
+    ends and the outcome. Clipboard contents stay out of the log.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
@@ -1257,7 +1315,7 @@ Measurements and reproduction commands are under
 
 ### D10. Errors
 
-- **Machine codes.** The registry in `backend/src/errors/mod.rs` reserves
+- **Machine codes.** The registry in `nyxid-core/src/errors/mod.rs` reserves
   12400–12424 for machine operations. The original 12400–12413 codes cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;

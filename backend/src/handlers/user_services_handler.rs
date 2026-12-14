@@ -263,8 +263,8 @@ pub async fn list_user_services(
     use futures::TryStreamExt as _;
 
     let user_id_str = auth_user.user_id.to_string();
-    let mut services =
-        user_service_service::list_user_services_with_sources(&state.db, &user_id_str).await?;
+    let (mut services, catalog_display_map) =
+        user_service_service::list_for_display(&state.db, &user_id_str).await?;
     let scope = auth_user.api_key_service_scope();
     services.retain(|item| {
         scope.is_none_or(|ids| ids.contains(&item.service.id))
@@ -295,29 +295,6 @@ pub async fn list_user_services(
             .collect()
     };
 
-    let catalog_ids: Vec<&str> = services
-        .iter()
-        .filter_map(|item| item.service.catalog_service_id.as_deref())
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect();
-    let catalog_display_map: std::collections::HashMap<String, (String, Option<String>)> =
-        if catalog_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            let catalog_services: Vec<crate::models::downstream_service::DownstreamService> = state
-                .db
-                .collection(crate::models::downstream_service::COLLECTION_NAME)
-                .find(doc! { "_id": { "$in": &catalog_ids } })
-                .await?
-                .try_collect()
-                .await?;
-            catalog_services
-                .into_iter()
-                .map(|ds| (ds.id.clone(), (ds.name, ds.description)))
-                .collect()
-        };
-
     let mut displayed_headers = std::collections::HashMap::new();
     for item in &services {
         let svc = &item.service;
@@ -345,9 +322,9 @@ pub async fn list_user_services(
             let mut response = user_service_with_source_response(&state.config, item);
             response.default_request_headers = displayed_headers.remove(&response.id).flatten();
             response.label = label;
-            response.catalog_service_name = catalog_display.map(|(name, _)| name.clone());
+            response.catalog_service_name = catalog_display.and_then(|entry| entry.name.clone());
             response.catalog_service_description =
-                catalog_display.and_then(|(_, description)| description.clone());
+                catalog_display.and_then(|entry| entry.description.clone());
             response
         })
         .collect();

@@ -22,8 +22,9 @@ At startup the frontend uses, in order:
 3. The first supported browser language preference.
 4. English.
 
-The emergency startup shell shows English, Simplified Chinese, and Traditional
-Chinese together because language preference resolution may never run. Each
+The private startup shell uses the same preference order in the early entry-hint
+script. If the script cannot run, the loading status defaults to English and
+the recovery instructions and **Retry** link show all three languages. Each
 variant declares its language in the HTML. [Frontend startup shell](DEPLOYMENT.md#building-images)
 
 Chinese locale tags resolve by script. Explicit `Hans` selects Simplified Chinese

@@ -23,7 +23,7 @@ async function openCmaAssistant(
   await openAssistant(page, options);
   const source = await page.evaluate((useSpecialist) => {
     const state = JSON.parse(
-      sessionStorage.getItem("nyxagent-http-fixture-v4")!,
+      sessionStorage.getItem("nyxagent-http-fixture-v5")!,
     ) as {
       rows: [string, { agentId: string }][];
       agents: { id: string; kind: string }[];
@@ -74,6 +74,19 @@ async function mockCma(
   const deniedId = "00000000-0000-4000-8000-000000000001";
   const actionCount = options.actionCount ?? 1;
   const requests: string[] = [];
+  // Let the receipt fixture below answer instead of the empty demo inventory.
+  await page.route("**/src/lib/mock-data.ts*", async (route) => {
+    const response = await route.fetch();
+    const signature = 'export function getMockResponse(endpoint, method = "GET", body) {';
+    const source = await response.text();
+    expect(source).toContain(signature);
+    await route.fulfill({
+      response,
+      body: source.replace(signature,
+        `${signature}
+        if (endpoint.startsWith("/assistant/nyxagent/cma-sessions?")) return undefined;`),
+    });
+  });
   await page.route(
     "**/api/v1/assistant/nyxagent/cma-sessions?*",
     async (route) => {
@@ -429,7 +442,7 @@ for (const width of [1440, 390]) {
     await openCmaAssistant(page, { faults: { nyxagentEnabled: true } });
     await page.evaluate(() => {
       const state = JSON.parse(
-        sessionStorage.getItem("nyxagent-http-fixture-v4")!,
+        sessionStorage.getItem("nyxagent-http-fixture-v5")!,
       ) as {
         rows: [string, { history: { cma_operations: unknown[] } }][];
       };
@@ -453,7 +466,7 @@ for (const width of [1440, 390]) {
           checked_at: null,
         },
       ];
-      sessionStorage.setItem("nyxagent-http-fixture-v4", JSON.stringify(state));
+      sessionStorage.setItem("nyxagent-http-fixture-v5", JSON.stringify(state));
     });
     await page.reload();
     const receipt = page.getByRole("region", {
@@ -532,7 +545,7 @@ test("recovers the initial task outcome, stops settled polling, and reauthorizes
   const lifecycleId = "original-lifecycle-operation";
   await openCmaAssistant(page, { faults: { nyxagentEnabled: true } });
   await page.evaluate(({ connectionId, agentId, lifecycleId }) => {
-    const state = JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v4")!) as {
+    const state = JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v5")!) as {
       rows: [string, { history: { cma_operations: unknown[] } }][];
     };
     const conversation = new URL(location.href).searchParams.get("c");
@@ -552,7 +565,7 @@ test("recovers the initial task outcome, stops settled polling, and reauthorizes
         created_at: "2026-11-17T07:15:09Z", checked_at: "2026-11-17T07:15:09Z",
       },
     ];
-    sessionStorage.setItem("nyxagent-http-fixture-v4", JSON.stringify(state));
+    sessionStorage.setItem("nyxagent-http-fixture-v5", JSON.stringify(state));
   }, { connectionId: cmaSession.connection.id, agentId: cmaSession.agentId, lifecycleId });
 
   const status = page.locator('[data-cma-operation="initial-task-receipt"]').getByRole("status");
@@ -619,7 +632,7 @@ for (const width of [1440, 390]) {
     await mockCma(page, { actionCount: 5 });
     await openCmaAssistant(page, { faults: { nyxagentEnabled: true } });
     await page.evaluate(({ serviceId, agentId }) => {
-      const state = JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v4")!) as {
+      const state = JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v5")!) as {
         rows: [string, { history: { cma_operations: unknown[] } }][];
       };
       const conversation = new URL(location.href).searchParams.get("c");
@@ -635,7 +648,7 @@ for (const width of [1440, 390]) {
         created_at: new Date(Date.now() - (index ? 12 : 1) * 60_000).toISOString(),
         checked_at: new Date().toISOString(),
       }));
-      sessionStorage.setItem("nyxagent-http-fixture-v4", JSON.stringify(state));
+      sessionStorage.setItem("nyxagent-http-fixture-v5", JSON.stringify(state));
     }, { serviceId: cmaSession.connection.id, agentId: cmaSession.agentId });
     await page.reload();
     const live = card(page);
@@ -1150,7 +1163,7 @@ test("unattributed CMA inventory and old pin objects never appear as local activ
 
 for (const [group, paths] of [
   ["assistant shell routes", [
-    "/assistant/plugins", "/assistant/approvals", "/assistant/automations",
+    "/assistant/learn", "/assistant/plugins", "/assistant/approvals", "/assistant/automations",
     "/assistant/machines", "/assistant/machines/new", "/assistant/machines/pair",
   ]],
   ["CMA shell routes", [
@@ -1167,10 +1180,14 @@ test(`renders one pinned surface on ${group} and restores source-only visibility
 }) => {
   await mockCma(page);
   await openCmaAssistant(page, { faults: { nyxagentEnabled: true } });
+  await expect(sessions(page)).toHaveCount(1);
   await card(page).getByRole("button", { name: "Pin CMA session" }).click();
   for (const path of paths) {
     await page.goto(`${path}?mock=1`);
     await expect(sessions(page)).toHaveCount(1);
+    const preview = page.getByRole("complementary", { name: "Preview", exact: true });
+    await expect(preview.getByRole("complementary", { name: "CMA sessions" }))
+      .toHaveCount(group === "dashboard and standalone routes" ? 0 : 1);
     await expect(
       card(page).getByRole("button", { name: "Unpin CMA session (Pinned)" }),
     ).toBeVisible();

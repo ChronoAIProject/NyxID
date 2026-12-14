@@ -1,6 +1,7 @@
 mod pool_monitor;
 mod schema;
 mod session_cursor;
+mod worker_indexes;
 
 pub(crate) use session_cursor::{next_document, read_documents};
 
@@ -307,6 +308,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
     }
 
     Box::pin(ensure_service_indexes(db)).await?;
+    worker_indexes::ensure_indexes(db).await?;
     backfill_downstream_service_types(db).await?;
     migrate_legacy_ssh_auth_mode(db).await?;
     backfill_org_scope_sources(db).await?;
@@ -1617,6 +1619,19 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
 
     // ── trigger_deliveries ──
     let trigger_deliveries = db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES);
+    trigger_deliveries
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"source": 1, "updated_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .name("trigger_delivery_pending_recovery".to_owned())
+                        .partial_filter_expression(doc! {"status":"pending"})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     trigger_deliveries
         .create_index(
             IndexModel::builder()

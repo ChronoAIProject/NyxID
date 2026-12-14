@@ -41,7 +41,12 @@ const METADATA_ONLY_RETENTION_HOURS: i64 = 72;
 const MAX_LABEL_LEN: usize = 128;
 const MAX_EVENT_ID_LEN: usize = 128;
 
+mod outbox;
 mod replay_claim;
+pub(crate) use outbox::{RECOVERY_CAPABILITY, sweep_webhook_deliveries};
+
+#[cfg(test)]
+mod outbox_tests;
 
 #[cfg(test)]
 #[path = "trigger_service/replay_tests.rs"]
@@ -966,7 +971,7 @@ pub async fn deliver_event(
                         max_body_bytes,
                     )
                     .await;
-                    update_delivery_after_attempt(db, &record, &outcome).await?;
+                    update_delivery_after_attempt(db, &record, &outcome, None).await?;
                     outcome.map_err(|_| AppError::TriggerDeliveryFailed)?;
                 }
             } else {
@@ -1087,6 +1092,8 @@ pub async fn admit_webhook_delivery(
         event_id: event_id.to_string(),
         status: TriggerDeliveryRecordStatus::Pending,
         attempts: 0,
+        source: trigger.source,
+        dispatch_cycles: (trigger.source == TriggerSource::Webhook).then_some(1),
         last_status_code: None,
         failure_reason: None,
         envelope_encrypted: None,
@@ -1123,6 +1130,7 @@ pub async fn admit_webhook_delivery(
         {
             return Err(AppError::TriggerNotFound);
         }
+        record.updated_at = Utc::now();
         db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
             .insert_one(&record)
             .session(&mut session)
@@ -1153,34 +1161,21 @@ pub fn dispatch_webhook_event(
     max_body_bytes: usize,
 ) {
     crate::services::shutdown::process().spawn(async move {
-        let event_id = record.event_id.clone();
-        let outcome =
-            deliver_webhook_body(&encryption_keys, &trigger, &event_id, &body, max_body_bytes)
-                .await;
-        if let Err(error) = update_delivery_after_attempt(&db, &record, &outcome).await {
+        if let Err(error) = outbox::dispatch(
+            &db,
+            &encryption_keys,
+            &trigger,
+            &record,
+            &body,
+            max_body_bytes,
+        )
+        .await
+        {
             tracing::warn!(
                 trigger_id = %trigger.id,
-                event_id,
-                %error,
-                "failed to update trigger delivery record"
+                error_code = error.error_code(),
+                "Failed to settle trigger delivery"
             );
-        }
-        match outcome {
-            Ok(()) => audit_service::log_async(
-                db.clone(),
-                Some(trigger.user_id.clone()),
-                "trigger_event_forwarded".to_string(),
-                Some(serde_json::json!({
-                    "trigger_id": &trigger.id,
-                    "event_id": &event_id,
-                    "delivery_type": "webhook",
-                })),
-                None,
-                None,
-                None,
-                None,
-            ),
-            Err(failure) => record_webhook_delivery_failure(&db, &trigger, &event_id, failure),
         }
     });
 }
@@ -1189,6 +1184,7 @@ async fn update_delivery_after_attempt(
     db: &Database,
     record: &TriggerDeliveryRecord,
     outcome: &Result<(), DeliveryFailure>,
+    session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<()> {
     let now = Utc::now();
     let (status, last_status_code) = match outcome {
@@ -1204,15 +1200,18 @@ async fn update_delivery_after_attempt(
     if outcome.is_ok() {
         set_doc.insert("delivered_at", bson::DateTime::from_chrono(now));
     }
-    db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
-        .update_one(
-            doc! { "_id": &record.id, "trigger_id": &record.trigger_id },
-            doc! {
-                "$set": set_doc,
-                "$inc": { "attempts": 1_i32 },
-            },
-        )
-        .await?;
+    let records = db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES);
+    let update = records.update_one(
+        outbox::pending_claim(record),
+        doc! { "$set": set_doc, "$inc": { "attempts": 1_i32 } },
+    );
+    let changed = match session {
+        Some(session) => update.session(session).await?,
+        None => update.await?,
+    };
+    if changed.matched_count != 1 {
+        return Err(outbox::lost_claim());
+    }
     Ok(())
 }
 
@@ -1274,39 +1273,6 @@ async fn deliver_webhook_body(
     .await
 }
 
-fn record_webhook_delivery_failure(
-    db: &Database,
-    trigger: &Trigger,
-    event_id: &str,
-    failure: DeliveryFailure,
-) {
-    tracing::error!(
-        trigger_id = %trigger.id,
-        event_id,
-        attempts = failure.attempts,
-        reason = failure.reason,
-        last_status = failure.last_status,
-        "trigger webhook delivery exhausted"
-    );
-    audit_service::log_async(
-        db.clone(),
-        Some(trigger.user_id.clone()),
-        "trigger_webhook_delivery_failed".to_string(),
-        Some(serde_json::json!({
-            "trigger_id": &trigger.id,
-            "event_id": event_id,
-            "delivery_type": "webhook",
-            "attempts": failure.attempts,
-            "reason": failure.reason,
-            "last_status": failure.last_status,
-        })),
-        None,
-        None,
-        None,
-        None,
-    );
-}
-
 pub async fn list_deliveries(
     db: &Database,
     trigger_id: &str,
@@ -1353,7 +1319,7 @@ pub async fn redeliver(
     check_replay_revision(trigger, expectation)?;
     let trigger = ensure_delivery_key_id(db, trigger.clone()).await?;
     check_replay_revision(&trigger, expectation)?;
-    let record = db
+    let mut record = db
         .collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
         .find_one(doc! {
             "trigger_id": &trigger.id,
@@ -1377,19 +1343,10 @@ pub async fn redeliver(
         entered.notify_one();
         release.notified().await;
     }
-    replay_claim::claim(db, &trigger, &record, expectation).await?;
-    let outcome = deliver_webhook_body(
-        encryption_keys,
-        &trigger,
-        event_id,
-        body.as_slice(),
-        max_body_bytes,
-    )
-    .await;
-    update_delivery_after_attempt(db, &record, &outcome).await?;
-    if let Err(failure) = outcome {
-        record_webhook_delivery_failure(db, &trigger, event_id, failure);
-    }
+    record.updated_at = replay_claim::claim(db, &trigger, &record, expectation).await?;
+    let outcome =
+        outbox::send_reserved(encryption_keys, &trigger, &record, &body, max_body_bytes).await?;
+    outbox::settle(db, &record, &outcome).await?;
     db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
         .find_one(doc! { "_id": &record.id })
         .await?
@@ -1862,6 +1819,13 @@ mod tests {
             .await
             .unwrap();
         verify_ingress(&strict, &live, &headers, None, body)
+            .await
+            .unwrap();
+        db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
+            .update_one(
+                doc! {"event_id":"before-cutover"},
+                doc! {"$set":{"status":"failed"}},
+            )
             .await
             .unwrap();
         let replayed = redeliver(&db, &strict, &live, "before-cutover", 1024 * 1024, None)
@@ -2353,6 +2317,13 @@ mod tests {
         .await
         .unwrap();
 
+        db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES)
+            .update_one(
+                doc! {"event_id":"event-legacy"},
+                doc! {"$set":{"status":"failed"}},
+            )
+            .await
+            .unwrap();
         redeliver(
             &db,
             &keys,

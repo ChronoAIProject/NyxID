@@ -25,6 +25,35 @@ export function isAssetRecoveryReloading(): boolean { return reloading; }
 
 const STORAGE_KEY = "nyxid_chunk_reload";
 
+let prefetches = 0;
+const pendingErrors = new Set<unknown>();
+
+export async function prefetchChunk<T>(load: () => Promise<T>): Promise<T | undefined> {
+  prefetches++;
+  try {
+    return await load();
+  } catch (error) {
+    pendingErrors.delete(error);
+    return undefined;
+  } finally {
+    prefetches--;
+  }
+}
+
+export function handlePreloadError(event: Event) {
+  // Vite dispatches before rejecting the import with the same error. Give
+  // speculative loads one task to claim their own errors before recovering.
+  if (prefetches && "payload" in event) {
+    const error = event.payload;
+    pendingErrors.add(error);
+    setTimeout(() => {
+      if (pendingErrors.delete(error)) recoverFromAssetError();
+    }, 0);
+    return;
+  }
+  if (recoverFromAssetError() === "reloading") event.preventDefault();
+}
+
 /**
  * Message fragments emitted when a dynamic import or preload cannot be fetched
  * or is served with the wrong MIME type. Cross-browser: Chrome and Safari word

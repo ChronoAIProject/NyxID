@@ -140,7 +140,7 @@ contract and supersede older wording below:
 
 | Claim | Reality at HEAD |
 |---|---|
-| `OAuthState` fields | `backend/src/models/oauth_state.rs:7-59`. No `flow_kind` / `attempt_nonce` yet. All-fields struct literals (no `..Default`), so new fields are compiler-enforced at every constructor. |
+| `OAuthState` fields | `nyxid-core/src/models/oauth_state.rs:7-59`. No `flow_kind` / `attempt_nonce` yet. All-fields struct literals (no `..Default`), so new fields are compiler-enforced at every constructor. |
 | `OAuthState` constructors | Exactly five: `services/user_token_service.rs:731` (OAuth initiate), `:1021` (device-code initiate), `handlers/user_tokens.rs:1407` (test helper), `services/user_api_key_service.rs:2067` (test helper, used by `live_oauth_state` / `live_oauth_state_for_org`), `models/oauth_state.rs:72,99,126` (model tests). Plus the legacy-doc bson test at `models/oauth_state.rs:152`. |
 | Initiate handler | `handlers/user_tokens.rs:361` `initiate_oauth_connect`; query struct `OAuthInitiateQuery` at `:71` (`redirect_path`, `scope`, `scope_override`, `target_org_id`, `key_id`). Calls service at `:395`. Service fn `services/user_token_service.rs:576` (10 params, already `#[allow(clippy::too_many_arguments)]` at `:567`, returns `String`). |
 | Generic callback | `handlers/user_tokens.rs:492` `generic_oauth_callback_impl`. Branch order: provider-error (`:500`), missing code (`:550`), missing state (`:556`), peek (`:564`), session mismatch (`:587`), `handle_oauth_callback` (`:655`) with success / sync-failure / exchange-failure arms. POST form_post variant at `:811` funnels into the same impl. |
@@ -245,7 +245,7 @@ an error marooned in a popup helps nobody.
 Order matters: backend first (frontend tests can then be written against the
 real contract), each task compiles and passes tests on its own.
 
-### B1 — `backend/src/models/oauth_flow_kind.rs` (new)
+### B1 — `nyxid-core/src/models/oauth_flow_kind.rs` (new)
 
 The flow-kind enum + wire tokens. Model layer: no business logic, no HTTP.
 
@@ -256,7 +256,7 @@ The flow-kind enum + wire tokens. Model layer: no business logic, no HTTP.
 - Unit tests: round-trip every variant; `parse` rejects unknown/empty/case
   variants; `ALL_WIRE_TOKENS` matches the documented set exactly.
 
-### B2 — `backend/src/models/oauth_state.rs`
+### B2 — `nyxid-core/src/models/oauth_state.rs`
 
 Add two serde-defaulted fields:
 
@@ -662,7 +662,7 @@ doc's body in this PR).
 
 ## 3. `flow_kind` enum — exact shape
 
-Rust — `backend/src/models/oauth_flow_kind.rs` (single source of truth):
+Rust — `nyxid-core/src/models/oauth_flow_kind.rs` (single source of truth):
 
 ```rust
 /// NyxID-owned identifier of which surface initiated an OAuth flow, used
@@ -694,7 +694,7 @@ rationale: unknown tokens degrade, never fail deserialization).
 TS mirror — `frontend/src/types/oauth-popup.ts`:
 
 ```ts
-/** Mirrors backend/src/models/oauth_flow_kind.rs — both sides pin this set in tests. */
+/** Mirrors nyxid-core/src/models/oauth_flow_kind.rs — both sides pin this set in tests. */
 export const OAUTH_FLOW_TOKENS = ["cc", "kc", "pc", "sa", "wz", "sl"] as const;
 export type OauthFlowKind = (typeof OAUTH_FLOW_TOKENS)[number];
 ```

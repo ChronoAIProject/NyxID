@@ -183,6 +183,12 @@ The `nyxid` CLI communicates with the backend exclusively via the public REST AP
 
 ### Backend Components
 
+The `nyxid-core` workspace crate owns the MongoDB models, shared redaction
+types and HTTP error registry. The `nyxid` server crate owns handlers, services
+and startup. It re-exports the core types at `crate::models` and
+`crate::errors`. The database-backed MCP session store lives in the server
+alongside its transaction and admission logic.
+
 The Rust backend is organized into six distinct layers, each with clear responsibilities and dependencies flowing strictly downward.
 
 #### 1. Entry Point (`main.rs`)

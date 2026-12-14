@@ -4,13 +4,11 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { navigateWithBuildUpdate } from "@/lib/build-update-navigation";
-import { AutomationsPage } from "@/pages/automations";
-import { MachinesPage } from "@/pages/machines";
-import { MachineSetupPage, MachinePairPage } from "@/pages/machine-setup";
 import {
   lazy,
   Suspense,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useSyncExternalStore,
   type ComponentType,
@@ -18,7 +16,6 @@ import {
 } from "react";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { ApprovalsView } from "@/components/assistant/approvals-view";
 import {
   AssistantChatPage,
   DirectAssistantChatPage,
@@ -27,7 +24,6 @@ import {
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantEngineSidebar } from "@/components/assistant/assistant-engine-sidebar";
 import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
-import { PluginsView } from "@/components/assistant/plugins-view";
 import { SkillTemplateChat } from "@/components/assistant/skill-template-chat";
 import { useAssistantChat } from "@/hooks/use-assistant-chat";
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
@@ -43,7 +39,17 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
 import type { Conversation } from "@/types/assistant";
 
-const AssistantLearnPage = lazy(() => import("./assistant-learn").then((module) => ({ default: module.AssistantLearnPage })));
+import {
+  ApprovalsView,
+  AssistantLearnPage,
+  AutomationsPage,
+  MachinePairPage,
+  MachineSetupPage,
+  MachinesPage,
+  PluginsView,
+  scheduleWorkspacePrefetch,
+} from "@/lib/assistant/workspace-views";
+
 const AssistantCmaSandboxesPage = lazy(() => import("./assistant-cma-sandboxes").then((module) => ({ default: module.AssistantCmaSandboxesPage })));
 const AssistantCmaSandboxDetailPage = lazy(() => import("./assistant-cma-sandbox-detail").then((module) => ({ default: module.AssistantCmaSandboxDetailPage })));
 const AssistantCmaAgentPage = lazy(() => import("./assistant-cma-agent").then((module) => ({ default: module.AssistantCmaAgentPage })));
@@ -319,6 +325,7 @@ function NyxAgentWorkspacePage({ view }: { readonly view: WorkspaceView }) {
 export function AssistantPage(props: { readonly view?: "chat" | WorkspaceView }) {
   const account = useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision);
   useLayoutEffect(watchAssistantSession, []);
+  useEffect(scheduleWorkspacePrefetch, []);
   return <AssistantContent key={account} {...props} />;
 }
 

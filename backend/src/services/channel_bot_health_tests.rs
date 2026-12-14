@@ -12,6 +12,7 @@ async fn record_connection(
 
 fn facts(platform: &'static str, status: &'static str) -> HealthFacts<'static> {
     HealthFacts {
+        forward_failing: false,
         answer_delivery: None,
         org_guest_billing: None,
         inbound_outcome: None,
@@ -176,6 +177,7 @@ fn recommendation_table_covers_status_mode_and_failure_codes() {
     ];
     for (platform, status, registered, reason, backoff, expected) in rows {
         let facts = HealthFacts {
+            forward_failing: false,
             answer_delivery: None,
             org_guest_billing: None,
             inbound_outcome: None,

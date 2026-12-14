@@ -581,7 +581,7 @@ async fn access_result(
         owner,
         "nyxbot_channel_access_updated",
         json!({"channel_agent_id":&row.id,
-        "private_chats":settings.private_chats,"private_chat_posts":settings.private_chat_posts,
+        "listen_only":settings.listen_only,"private_chats":settings.private_chats,"private_chat_posts":settings.private_chat_posts,
         "apply_to_existing":settings.apply_to_existing,"applied_count":applied}),
     )
     .await;
@@ -592,7 +592,7 @@ async fn access_result(
             crate::services::org_channel_service::management::PERSONAL_GUEST_EXPLANATION
         },
         "private_chats":settings.private_chats.as_deref().or(row.private_chats.as_deref()).unwrap_or("owner"),
-        "private_chat_posts":settings.private_chat_posts.or(row.private_chat_posts).unwrap_or(false),"applied_count":applied});
+        "listen_only":settings.listen_only.or(row.listen_only).unwrap_or(false),"private_chat_posts":settings.private_chat_posts.or(row.private_chat_posts).unwrap_or(false),"applied_count":applied});
     if let Some(access) = settings
         .private_chats
         .as_deref()

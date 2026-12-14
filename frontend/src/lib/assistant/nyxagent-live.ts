@@ -111,7 +111,8 @@ export function listenNyxAgentLive(listener: (event: NyxAgentLiveEvent) => void)
   if (!connection) {
     const controller = new AbortController();
     connection = { controller, users: 0 };
-    void run(controller.signal);
+    // Let a view that unmounts in the same commit withdraw before opening SSE.
+    queueMicrotask(() => void run(controller.signal));
   }
   connection.users += 1;
   let closed = false;
@@ -143,9 +144,13 @@ async function run(signal: AbortSignal) {
         headers: { Accept: "text/event-stream" },
         signal: request.signal,
       }), 15_000, request);
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        await response.body?.cancel().catch(() => undefined);
+        return;
+      }
       if (!response.headers.get("content-type")?.includes("text/event-stream")) {
         // Something other than the live stream answered (an older server).
+        void response.body?.cancel().catch(() => undefined);
         setStatus("unsupported");
         await wait(NYXAGENT_LIVE_UNSUPPORTED_RETRY_MS, signal);
         continue;

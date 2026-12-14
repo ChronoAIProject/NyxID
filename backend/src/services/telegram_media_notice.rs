@@ -543,6 +543,14 @@ async fn chat_permission(
         "kind":if private {"private"} else {"group"},"platform_thread_id":&inbound.thread_id,
         "record_scope":{"$ne":super::channel_thread_follow_service::SCOPE},
     }).await?;
+    if chat
+        .as_ref()
+        .and_then(|c| c.listen_only)
+        .or(channel.listen_only)
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
     let sender = &inbound.sender_platform_id;
     if channel.org_specialist.is_some() {
         let Some(agent) = chat

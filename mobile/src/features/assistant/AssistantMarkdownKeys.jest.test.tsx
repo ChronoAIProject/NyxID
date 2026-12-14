@@ -1,3 +1,4 @@
+import { longMarkdownPrefix, longMarkdownTail, markdownAppendCases } from "../../../../shared/assistantStreamingFixtures";
 import { fireEvent, render, screen } from "@testing-library/react-native";
 import { AssistantMarkdownBody } from "./AssistantMarkdownBody";
 
@@ -9,6 +10,23 @@ jest.mock("markdown-it/lib/rules_inline/image.mjs", () => {
   return new MarkdownIt().inline.ruler.__rules__.find(
     (rule: { name: string }) => rule.name === "image",
   ).fn;
+});
+
+const mockParsed: string[] = [];
+jest.mock("./assistantMarkdown", () => {
+  const actual = jest.requireActual<typeof import("./assistantMarkdown")>("./assistantMarkdown");
+  return {
+    ...actual,
+    configureAssistantMarkdown(tokenizer: Parameters<typeof actual.configureAssistantMarkdown>[0]) {
+      const configured = actual.configureAssistantMarkdown(tokenizer);
+      const parse = configured.parse.bind(configured);
+      jest.spyOn(configured, "parse").mockImplementation((text, env) => {
+        mockParsed.push(text);
+        return parse(text, env);
+      });
+      return configured;
+    },
+  };
 });
 
 it("keeps the mounted heading and nested list text when a streamed paragraph grows", async () => {
@@ -54,4 +72,44 @@ it("turns an earlier reference into a working link when its definition arrives",
 
   await fireEvent.press(screen.getByRole("link", { name: "Guide" }));
   expect(onLinkPress).toHaveBeenCalledWith(href);
+});
+
+it.each(markdownAppendCases)("matches the native whole render after each append for %s", async (_name, chunks) => {
+  const split = await render(<AssistantMarkdownBody text="" />);
+  const whole = await render(<AssistantMarkdownBody text="" reusePrefix={false} />);
+  let text = "";
+  for (const chunk of chunks) {
+    text += chunk;
+    await split.rerender(<AssistantMarkdownBody text={text} />);
+    await whole.rerender(<AssistantMarkdownBody text={text} reusePrefix={false} />);
+    expect(JSON.stringify(split.toJSON())).toBe(JSON.stringify(whole.toJSON()));
+  }
+});
+
+it("reuses the native heading and list across splitting and three more chunks", async () => {
+  const short = longMarkdownPrefix.replace(/The broker[^\n]+/, "Summary.") + "Working";
+  const view = await render(<AssistantMarkdownBody text={short} />);
+  const heading = screen.getByText("Status");
+  const item = screen.getByText("Nested detail");
+  mockParsed.length = 0;
+  let tail: string = longMarkdownTail[0];
+  await view.rerender(<AssistantMarkdownBody text={longMarkdownPrefix + tail} />);
+  // Keep measuring the same heading and list while the established tail grows.
+  expect(screen.getByText("Status")).toBe(heading);
+  expect(screen.getByText("Nested detail")).toBe(item);
+  for (const chunk of longMarkdownTail.slice(1)) {
+    tail += chunk;
+    await view.rerender(<AssistantMarkdownBody text={longMarkdownPrefix + tail} />);
+  }
+  expect(screen.getByText("Status")).toBe(heading);
+  expect(screen.getByText("Nested detail")).toBe(item);
+  expect(mockParsed).toHaveLength(5);
+  expect(mockParsed.filter((text) => text.startsWith("# Status"))).toHaveLength(1);
+
+  mockParsed.length = 0;
+  for (let count = 1; count <= longMarkdownTail.length; count += 1) {
+    await view.rerender(<AssistantMarkdownBody text={longMarkdownPrefix + longMarkdownTail.slice(0, count).join("")} reusePrefix={false} />);
+  }
+  expect(mockParsed).toHaveLength(4);
+  expect(mockParsed.filter((text) => text.startsWith("# Status"))).toHaveLength(4);
 });

@@ -2190,6 +2190,7 @@ async fn internal_proxy_upload(
             envelope.request.operation,
             nyxid_machine::Operation::ProxyUpload
                 | nyxid_machine::Operation::SaveAttachment
+                | nyxid_machine::Operation::GuestHandoff
                 | nyxid_machine::Operation::ShareFile
         )
         || !authorize_live_local_fence(&dispatch, &node_id, &envelope.fence).await

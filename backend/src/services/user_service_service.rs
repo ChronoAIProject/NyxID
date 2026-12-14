@@ -481,7 +481,15 @@ async fn list_user_services_inner(
     user_id: &str,
     include_disabled: bool,
 ) -> AppResult<Vec<UserService>> {
-    list_user_services_selected(db, user_id, include_disabled, None, None).await
+    let mut services =
+        list_user_services_selected(db, user_id, include_disabled, None, None).await?;
+    let retired = retired_catalog_ids(db, services.iter()).await?;
+    services.retain(|s| {
+        s.catalog_service_id
+            .as_ref()
+            .is_none_or(|id| !retired.contains(id))
+    });
+    Ok(services)
 }
 
 async fn list_user_services_selected(
@@ -501,41 +509,42 @@ async fn list_user_services_selected(
     if !include_disabled {
         filter.insert("is_active", true);
     }
-    let mut services: Vec<UserService> =
+    let services: Vec<UserService> =
         crate::services::service_history::collection::<UserService>(db, COLLECTION_NAME)
             .find(filter)
             .sort(doc! { "created_at": -1 })
             .await?
             .try_collect()
             .await?;
-    let catalog_ids: Vec<_> = services
-        .iter()
+    Ok(services)
+}
+
+async fn retired_catalog_ids<'a>(
+    db: &Database,
+    services: impl Iterator<Item = &'a UserService>,
+) -> AppResult<std::collections::HashSet<String>> {
+    let catalog_ids: std::collections::HashSet<_> = services
         .filter_map(|s| s.catalog_service_id.as_deref())
         .collect();
-    if !catalog_ids.is_empty() {
-        let retired: Vec<mongodb::bson::Document> = db
-            .collection::<mongodb::bson::Document>(
-                crate::models::downstream_service::COLLECTION_NAME,
-            )
-            .find(doc! { "_id": { "$in": catalog_ids }, "$or": [
+    if catalog_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let retired: Vec<mongodb::bson::Document> = db
+        .collection::<mongodb::bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .find(
+            doc! { "_id": { "$in": catalog_ids.into_iter().collect::<Vec<_>>() }, "$or": [
                 { "service_category": super::retired_service_service::RETIRED_CATEGORY },
                 { "service_category": "internal", "slug": { "$regex": "^platform-" } },
-            ] })
-            .projection(doc! { "_id": 1 })
-            .await?
-            .try_collect()
-            .await?;
-        let retired_ids: std::collections::HashSet<_> = retired
-            .iter()
-            .filter_map(|row| row.get_str("_id").ok())
-            .collect();
-        services.retain(|s| {
-            s.catalog_service_id
-                .as_deref()
-                .is_none_or(|id| !retired_ids.contains(id))
-        });
-    }
-    Ok(services)
+            ] },
+        )
+        .projection(doc! { "_id": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    Ok(retired
+        .iter()
+        .filter_map(|row| row.get_str("_id").ok().map(str::to_owned))
+        .collect())
 }
 
 /// Provenance tag distinguishing personal credentials from org-shared ones.
@@ -592,6 +601,68 @@ pub async fn list_user_services_with_sources(
     user_id: &str,
 ) -> AppResult<Vec<UserServiceWithSource>> {
     list_user_services_with_sources_impl(db, user_id, false, false).await
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CatalogDisplay {
+    #[serde(rename = "_id")]
+    id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    service_category: String,
+}
+
+pub(crate) async fn list_for_display(
+    db: &Database,
+    user_id: &str,
+) -> AppResult<(
+    Vec<UserServiceWithSource>,
+    std::collections::HashMap<String, CatalogDisplay>,
+)> {
+    let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+    let mut services = scoped_service_candidates(
+        db,
+        user_id,
+        false,
+        false,
+        &memberships,
+        ServiceSelection {
+            ids: None,
+            catalog_service_id: None,
+        },
+    )
+    .await?;
+    let ids: std::collections::HashSet<_> = services
+        .iter()
+        .filter_map(|row| row.service.catalog_service_id.as_deref())
+        .collect();
+    let mut catalog = std::collections::HashMap::new();
+    if !ids.is_empty() {
+        let rows: Vec<CatalogDisplay> = db
+            .collection(DOWNSTREAM_SERVICES)
+            .find(doc! {"_id":{"$in":ids.into_iter().collect::<Vec<_>>()}})
+            .projection(doc! {"name":1,"description":1,"slug":1,"service_category":1})
+            .await?
+            .try_collect()
+            .await?;
+        catalog.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
+        services.retain(|row| {
+            row.service
+                .catalog_service_id
+                .as_ref()
+                .and_then(|id| catalog.get(id))
+                .is_none_or(|entry| {
+                    !super::retired_service_service::is_retired_category(
+                        &entry.service_category,
+                        &entry.slug,
+                    )
+                })
+        });
+    }
+    Ok((services, catalog))
 }
 
 /// Source-tagged listing that also returns disabled services.
@@ -687,6 +758,33 @@ pub(crate) struct ServiceSelection<'a> {
 }
 
 pub(crate) async fn list_user_services_with_sources_selected_in_group(
+    db: &mongodb::Database,
+    user_id: &str,
+    include_scope_denied: bool,
+    include_disabled: bool,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    selection: ServiceSelection<'_>,
+) -> AppResult<Vec<UserServiceWithSource>> {
+    let mut services = scoped_service_candidates(
+        db,
+        user_id,
+        include_scope_denied,
+        include_disabled,
+        memberships,
+        selection,
+    )
+    .await?;
+    let retired = retired_catalog_ids(db, services.iter().map(|row| &row.service)).await?;
+    services.retain(|row| {
+        row.service
+            .catalog_service_id
+            .as_ref()
+            .is_none_or(|id| !retired.contains(id))
+    });
+    Ok(services)
+}
+
+async fn scoped_service_candidates(
     db: &mongodb::Database,
     user_id: &str,
     include_scope_denied: bool,

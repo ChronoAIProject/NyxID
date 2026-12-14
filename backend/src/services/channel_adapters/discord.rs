@@ -1500,6 +1500,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: public_key.map(String::from),
             status: "active".to_string(),
             is_active: true,

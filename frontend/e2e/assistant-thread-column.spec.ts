@@ -41,7 +41,7 @@ async function openThreadPreview(page: Page) {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await expect(page.getByRole("button", { name: /^NyxBot —/ })).toBeVisible();
   await page.evaluate(() => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const fixture = JSON.parse(sessionStorage.getItem(key)!);
     const nyxbot = fixture.agents.find((agent: { kind: string }) => agent.kind === "nyxbot");
     const template = fixture.rows.find(([, row]: [string, { agentId: string }]) => row.agentId === nyxbot.id)[1];
@@ -146,7 +146,7 @@ for (const mode of ["light", "dark"] as const) {
     await page.screenshot({ path: testInfo.outputPath(`thread-preview-${mode}.png`) });
     await page.getByRole("button", { name: /^NyxBot —/ }).click();
     await expect(column).toBeVisible();
-    const background = await column.evaluate((element) => getComputedStyle(element.firstElementChild!).backgroundColor);
+    const background = await column.evaluate((element) => getComputedStyle(element).backgroundColor);
     expect(background).toBe(await page.getByRole("main").evaluate((element) => getComputedStyle(element).backgroundColor));
     expect(background).not.toBe(await page.locator('aside[data-tour="sidebar"]:visible').evaluate((element) => getComputedStyle(element).backgroundColor));
     await page.screenshot({ path: testInfo.outputPath(`thread-expanded-${mode}.png`) });

@@ -2168,9 +2168,24 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
 async fn fetch_and_parse_user_spec(
     spec_url: &str,
     owner_id: &str,
+    user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let fetched = api_docs_service::fetch_spec_with_size_scoped(spec_url, owner_id).await?;
+    let spec = fetched.value;
+    let started = std::time::Instant::now();
+    let (mut parsed, budget_exhausted) =
+        openapi_parser::parse_openapi_spec_for_url_with_stats(&spec, spec_url)?;
+    let duration = started.elapsed();
+    if budget_exhausted || duration >= std::time::Duration::from_millis(100) {
+        tracing::info!(
+            user_service_id,
+            spec_bytes = fetched.byte_len,
+            endpoint_count = parsed.len(),
+            parse_ms = duration.as_millis() as u64,
+            budget_exhausted,
+            "Parsed user OpenAPI spec"
+        );
+    }
     let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
         .filter(|hosted| hosted.as_ref() == spec.as_ref());
     if hosted.is_some() {
@@ -2300,7 +2315,7 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
-    match fetch_and_parse_user_spec(spec_url, owner_id).await {
+    match fetch_and_parse_user_spec(spec_url, owner_id, user_service_id).await {
         Ok(mut parsed) if !parsed.endpoints.is_empty() => {
             // A hosted catalog overlay is served from NyxID's own copy, never
             // fetched: it is as much a catalog contract as a stored row.
@@ -4787,6 +4802,24 @@ impl PreparedProxyCall {
     }
 
     fn carries_override(&self, exact: bool) -> bool {
+        Self::request_carries_override(
+            &self.method,
+            self.parameter_headers.iter().map(|(name, _)| name.as_str()),
+            self.query.as_deref(),
+            self.body.as_deref(),
+            self.body_content_type.as_deref().unwrap_or_default(),
+            exact,
+        )
+    }
+
+    fn request_carries_override<'a>(
+        method: &reqwest::Method,
+        mut header_names: impl Iterator<Item = &'a str>,
+        query: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: &str,
+        exact: bool,
+    ) -> bool {
         fn normalized(key: &str) -> String {
             key.split(|c: char| c.is_control() || c == '[')
                 .next()
@@ -4799,7 +4832,7 @@ impl PreparedProxyCall {
                 })
                 .collect()
         }
-        let sent = self.method.as_str();
+        let sent = method.as_str();
         let override_field = |key: &str, value: Option<&str>| {
             let key = normalized(key);
             if key.starts_with("_method") || key == "_httpmethod" {
@@ -4837,19 +4870,13 @@ impl PreparedProxyCall {
                 })
             })
         };
-        let content_type = self.body_content_type.as_deref().unwrap_or_default();
         let sent_as_json = super::content_type::is_json_content_type(content_type);
         let sent_as_form = content_type
             .to_ascii_lowercase()
             .contains("application/x-www-form-urlencoded");
-        self.parameter_headers
-            .iter()
-            .any(|(name, _)| override_header(name))
-            || self
-                .query
-                .as_deref()
-                .is_some_and(|query| form(query.as_bytes()))
-            || self.body.as_deref().is_some_and(|body| {
+        header_names.any(override_header)
+            || query.is_some_and(|query| form(query.as_bytes()))
+            || body.is_some_and(|body| {
                 // An empty body carries nothing.
                 if body.iter().all(u8::is_ascii_whitespace) {
                     false
@@ -4875,43 +4902,17 @@ pub(crate) fn http_carries_method_override(
     let Ok(method) = reqwest::Method::from_bytes(method.as_bytes()) else {
         return true;
     };
-    PreparedProxyCall {
-        lark_message: None,
-        managed_base: None,
-        base_attachment_read: None,
-        image_publication: None,
-        attachment_binding: None,
-        resource_source: None,
-        service_approval: None,
-        channel_guest_approval: None,
-        automatic_receipt: None,
-        async_submission: None,
-        async_continuation: None,
-        acknowledgement_id: None,
-        endpoint_target: None,
-        method,
-        path: String::new(),
-        literal_path: None,
-        query: query.map(str::to_owned),
-        parameter_headers: headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    value.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect(),
-        server_owned_headers: Vec::new(),
-        body: Some(bytes::Bytes::copy_from_slice(body)),
-        body_content_type: headers
+    PreparedProxyCall::request_carries_override(
+        &method,
+        headers.keys().map(|name| name.as_str()),
+        query,
+        Some(body),
+        headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-        is_generic_proxy_endpoint: true,
-        approval_metadata: Default::default(),
-    }
-    .carries_override(true)
+            .unwrap_or_default(),
+        true,
+    )
 }
 
 /// Build and authorize the exact request before any approval, billing, node,
@@ -12537,6 +12538,31 @@ mod tests {
         };
         assert!(prepared("{\"a\":\"&_method=DELETE&\"}"));
         assert!(!prepared("Body=please+remove+it&To=1"));
+    }
+
+    #[tokio::test]
+    async fn mounted_spec_lists_operation_with_a_partially_resolved_body() {
+        use serde_json::json;
+        let _cache_guard = crate::services::api_docs_service::SpecCacheTestGuard::acquire();
+        let url = "https://example.com/referenced-body.json";
+        let mut spec = json!({
+            "openapi": "3.0.3",
+            "paths": {"/entry": {"post": {"operationId": "save_entry",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/alias0"}}}}
+            }}}
+        });
+        for index in 0..24 {
+            spec[format!("alias{index}")] = json!({"$ref": format!("#/alias{}", index + 1)});
+        }
+        spec["alias24"] = json!({"type": "string"});
+        crate::services::api_docs_service::cache_test_spec(url, Some("owner"), spec);
+        let parsed = try_user_spec_endpoints(url, "owner", "service")
+            .await
+            .unwrap();
+        assert_eq!(parsed.endpoints.len(), 1);
+        let endpoint = &parsed.endpoints[0];
+        assert_eq!(endpoint.name, "save_entry");
+        assert!(endpoint.request_body_schema.as_ref().unwrap()["$ref"].is_string());
     }
 
     /// A service that mounts NyxID's hosted overlay by URL gets it from the

@@ -49,7 +49,7 @@ Verdict: the three seeds are correct as confidential clients. The only real risk
 - `both`: BYO (connection-embedded or legacy row) wins, else platform; readiness for the platform side follows the same rule, so `has_platform_oauth_credentials` becomes true for an id-only `none` provider with no other change (`catalog_service.rs:243` already derives from `provider_has_admin_oauth_credentials`).
 - `user`/BYO on a `none` provider: user supplies their own CIMD URL as `client_id`, no secret. Niche for PostHog but free.
 
-**Single source of truth.** Add `ProviderConfig::requires_client_secret(&self) -> bool` in `backend/src/models/provider_config.rs` (oauth2 and method != `none`; device_code false; api_key false). Use it in:
+**Single source of truth.** Add `ProviderConfig::requires_client_secret(&self) -> bool` in `nyxid-core/src/models/provider_config.rs` (oauth2 and method != `none`; device_code false; api_key false). Use it in:
 - `user_credentials_service::provider_has_admin_oauth_credentials` (`:230-243`): oauth2 arm becomes `client_id.is_some() && (!requires_secret || client_secret.is_some())`.
 - `user_token_service::ensure_oauth_provider_configured` (`:384-403`): same predicate for admin mode.
 - `handlers/providers.rs` create (`:396-399` enum, `:438-452` pair rule): admin requires secret only when `requires_client_secret`; the "both/user fallback pair" rule becomes "client_id required whenever a secret is given; secret required with client_id iff requires_secret; secret forbidden when method is none".

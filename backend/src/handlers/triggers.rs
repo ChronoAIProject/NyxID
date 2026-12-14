@@ -971,6 +971,8 @@ mod tests {
                 event_id: "event-id".to_string(),
                 status: TriggerDeliveryRecordStatus::Failed,
                 attempts: 1,
+                source: Default::default(),
+                dispatch_cycles: None,
                 last_status_code: Some(503),
                 failure_reason: None,
                 envelope_encrypted: Some(vec![4, 5, 6]),

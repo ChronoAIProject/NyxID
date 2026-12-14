@@ -1321,6 +1321,8 @@ pub(crate) fn bot() -> ChannelBot {
         app_secret_encrypted: None,
         lark_verification_token_encrypted: None,
         lark_encrypt_key_encrypted: None,
+        forward_url_encrypted: None,
+        forward_origin: None,
         public_key: None,
         status: "active".to_string(),
         is_active: true,

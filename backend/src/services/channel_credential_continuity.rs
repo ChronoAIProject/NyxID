@@ -479,9 +479,10 @@ pub(super) async fn publish_rewrap(
 ) -> AppResult<bool> {
     use super::platform_entry_credentials::EntryCredentialSnapshot;
     if !keys.contextual_record_writes()
-        || set
-            .keys()
-            .any(|field| field != "secret_context_versions" && !FIELDS.contains(&field.as_str()))
+        || set.keys().any(|field| {
+            field != "secret_context_versions"
+                && !super::channel_bot_record::FIELDS.contains(&field.as_str())
+        })
     {
         return Err(invalid());
     }
@@ -500,7 +501,7 @@ pub(super) async fn publish_rewrap(
         let mut target = source.clone();
         target.extend(set.clone());
         let updated: ChannelBot = bson::from_document(target).map_err(|_| invalid())?;
-        for name in FIELDS {
+        for &name in super::channel_bot_record::FIELDS {
             if super::channel_bot_record::external_token(&bot, name) && !set.contains_key(name) {
                 continue;
             }
@@ -553,7 +554,7 @@ pub(super) async fn transfer(
     );
     let mut set = Document::new();
     let mut versions = Document::new();
-    for name in FIELDS {
+    for &name in super::channel_bot_record::FIELDS {
         if let Some(plain) = super::channel_bot_record::plaintext(keys, bot, name).await? {
             let encrypted = crate::crypto::record_field::encrypt(
                 keys,

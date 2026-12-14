@@ -1,7 +1,7 @@
 //! Private X server for single-user Linux installs without a service-managed one.
 use super::{browser, process::Identity};
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::{io::AsyncBufReadExt, process::Command, sync::OnceCell};
 
 pub struct Server {
@@ -66,26 +66,10 @@ impl Server {
         std::fs::File::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         std::io::Write::write_all(&mut file, &record)?;
         browser::chown(&authority, identity.uid, identity.gid)?;
-        let mut command = Command::new("Xvfb");
+        let mut command = xvfb_command(&authority);
         identity.prepare(&mut command)?;
         parent_bound(&mut command);
         command
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "1280x800x24",
-                "-nolisten",
-                "tcp",
-                // X clients can use the authenticated pathname socket. An
-                // abstract listener outside the client's Landlock domain is
-                // refused with EPERM, which libxcb does not fall back from.
-                "-nolisten",
-                "local",
-                "-auth",
-            ])
-            .arg(&authority)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
@@ -127,6 +111,29 @@ impl Server {
     }
 }
 
+fn xvfb_command(authority: &Path) -> Command {
+    let mut command = Command::new("Xvfb");
+    command
+        .args([
+            "-displayfd",
+            "1",
+            "-r",
+            "-screen",
+            "0",
+            "1280x800x24",
+            "-nolisten",
+            "tcp",
+            // X clients can use the authenticated pathname socket. An
+            // abstract listener outside the client's Landlock domain is
+            // refused with EPERM, which libxcb does not fall back from.
+            "-nolisten",
+            "local",
+            "-auth",
+        ])
+        .arg(authority);
+    command
+}
+
 fn parent_bound(command: &mut Command) {
     let parent = unsafe { libc::getpid() };
     unsafe {
@@ -138,4 +145,10 @@ fn parent_bound(command: &mut Command) {
             Ok(())
         });
     }
+}
+
+#[test]
+fn private_xvfb_disables_auto_repeat() {
+    let command = xvfb_command(Path::new("/desktop/Xauthority"));
+    assert!(command.as_std().get_args().any(|arg| arg == "-r"));
 }

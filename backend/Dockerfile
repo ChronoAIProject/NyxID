@@ -18,6 +18,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 COPY cli/Cargo.toml cli/Cargo.toml
 COPY cloud-auth/Cargo.toml cloud-auth/Cargo.toml
+COPY nyxid-core/Cargo.toml nyxid-core/Cargo.toml
 COPY service-adapters/Cargo.toml service-adapters/Cargo.toml
 COPY mcp-demo/Cargo.toml mcp-demo/Cargo.toml
 COPY nyxid-crypto/Cargo.toml nyxid-crypto/Cargo.toml
@@ -48,6 +49,7 @@ COPY --from=dependency-recipe /recipe/ ./
 RUN mkdir -p backend/src && echo "fn main() {}" > backend/src/main.rs \
     && mkdir -p cli/src && echo "fn main() {}" > cli/src/main.rs \
     && mkdir -p cloud-auth/src && echo "pub fn _stub() {}" > cloud-auth/src/lib.rs \
+    && mkdir -p nyxid-core/src && echo "pub fn _stub() {}" > nyxid-core/src/lib.rs \
     && mkdir -p service-adapters/src && echo "pub fn _stub() {}" > service-adapters/src/lib.rs \
     && mkdir -p mcp-demo/src && echo "fn main() {}" > mcp-demo/src/main.rs \
     && mkdir -p nyxid-crypto/src && echo "pub fn _stub() {}" > nyxid-crypto/src/lib.rs \
@@ -69,9 +71,10 @@ COPY --from=dependency-recipe /input/ ./
 
 # Remove the dummy build artifacts (forces recompilation of our code only).
 # Drop the cloud-auth artifacts too so its real source is recompiled.
-RUN rm -rf backend/src cloud-auth/src service-adapters/src machine/src machine-updater/src permissions/src \
+RUN rm -rf backend/src nyxid-core/src cloud-auth/src service-adapters/src machine/src machine-updater/src permissions/src \
     target/release/build/nyxid \
     target/release/build/nyxid-cloud-auth \
+    target/release/build/nyxid-core \
     target/release/build/nyxid-service-adapters \
     target/release/build/nyxid-machine \
     target/release/build/nyxid-machine-updater \
@@ -81,6 +84,7 @@ RUN rm -rf backend/src cloud-auth/src service-adapters/src machine/src machine-u
     target/release/libnyxid_machine.* \
     target/release/libnyxid_service_adapters.* \
     target/release/libnyxid_cloud_auth.* \
+    target/release/libnyxid_core.* \
     target/release/nyxid-server
 
 # Copy the real source code, build script, docs, prompts, and catalog spec overlays
@@ -94,6 +98,7 @@ COPY backend/specs backend/specs
 COPY backend/assets backend/assets
 COPY shared/agent-avatars/catalog.json shared/agent-avatars/catalog.json
 COPY cloud-auth/src cloud-auth/src
+COPY nyxid-core/src nyxid-core/src
 COPY service-adapters/src service-adapters/src
 COPY machine/src machine/src
 COPY permissions/src permissions/src
@@ -114,7 +119,7 @@ COPY docs/examples/nyxbot-voice-service.template.json docs/examples/nyxbot-voice
 COPY integrations/oracle/cdp-worker/worker.mjs integrations/oracle/cdp-worker/worker.mjs
 
 # Touch entry points so cargo sees them as newer than the cached dummies.
-RUN touch backend/src/main.rs cloud-auth/src/lib.rs service-adapters/src/lib.rs machine/src/lib.rs machine-updater/src/lib.rs permissions/src/lib.rs
+RUN touch backend/src/main.rs nyxid-core/src/lib.rs cloud-auth/src/lib.rs service-adapters/src/lib.rs machine/src/lib.rs machine-updater/src/lib.rs permissions/src/lib.rs
 
 # Build the real binary without a per-commit input. The runtime stage stamps
 # /health below; unchanged Rust/embedded inputs reuse this entire layer even

@@ -1766,11 +1766,27 @@ keep their existing independent recovery rules; no provider session or device
 operation is recreated. Legacy client-delegation calls may still reattach under
 a fresh fence. xAI's process-local relay is never replayed after restart.
 
-The browser keeps the WebRTC media object alive while its control WebSocket reconnects
-with bounded 1, 2, 4, 8, 15 and 30 second backoff. A recovered snapshot may carry a new
-generation for the same session and is adopted after the session-id check. A closed
-snapshot with `server_update` is shown as “The call ended during a server update; start
-a new call”. `GET .../voice-sessions/active` exposes only the caller's metadata for a
+Web and native OpenAI clients keep the existing WebRTC peer during a control
+WebSocket outage and show **Reconnecting**. Up to six retries use 1, 2, 3, 4, 5
+and 6 second backoff. Connection setup and snapshot delivery share one deadline,
+estimated from the last heartbeat successfully sent plus the server's 30-second
+window. Both clients measure elapsed time with a monotonic clock. The server
+measures liveness from the last persisted heartbeat and owns expiry. If wall time
+advances at least one heartbeat interval beyond monotonic time while Web is
+waiting for an active OpenAI snapshot, it discards that replacement socket and
+requires a snapshot from a new connection within the existing recovery budget.
+Opening the socket alone leaves the microphone paused. An active snapshot
+from the current socket must match the session ID and meet its current generation
+and control revision. The client sends a heartbeat on that socket before it
+restores input. Input stays paused while a mute or unmute request is pending.
+If the user changes mute again before the request completes on Web or on native
+OpenAI, the client keeps the newest intent and submits it with the latest control
+revision. An unconfirmed mute ends the local call with input disabled. Hold to talk
+requires a new press. Expiry, retry exhaustion, confirmed
+media failure and explicit End release local audio and cancel recovery. A new
+session requires another explicit Start. A closed snapshot with `server_update`
+is shown as “The call ended during a server update; start a new call”.
+`GET .../voice-sessions/active` exposes only the caller's metadata for a
 live call, so a 409 start can offer **Rejoin** when the session is resumable and **End
 call** always. End is a durable control operation even without a worker or provider
 socket; recovery performs best-effort close, uncertain settlement and a
@@ -1862,10 +1878,13 @@ it does not restart the call. The active panel is a compact composer control bar
 inside the same composer surface with status, microphone mute, speaker mute and
 End. Settings, tasks, resume, conflict/rejoin and Grok Hold to talk remain
 accessible. Prices, payer and billing explanations live under **Credit usage** in
-voice settings, outside the active controls. The waveform intentionally requests
-microphone permission and starts the exact available saved configuration
-after source validation. First use opens account settings before capture. The
-composer chevron opens the same account editor, including before a thread exists;
+voice settings, outside the active controls. The Web disclosure shows duration
+and each applicable token or start rate on separate rows in the interface
+language. It displays the full precision of configured rates, including zero,
+with the payer and billing explanations below the rates. The waveform
+intentionally requests microphone permission and starts the exact available
+saved configuration after source validation. First use opens account settings
+before capture. The composer chevron opens the same account editor, including before a thread exists;
 it saves defaults without starting media. Changes there apply to the next call. OpenAI defaults to Automatic hands-free input;
 an explicit saved mode remains authoritative and Grok requires Hold to talk. An
 unavailable saved source never silently selects another paid provider. The

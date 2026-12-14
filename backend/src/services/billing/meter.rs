@@ -614,6 +614,19 @@ pub(super) async fn save_component_intent(
         let saved = saved
             .as_ref()
             .ok_or_else(|| super::model_tariffs::unavailable("missing_meter"))?;
+        // A committed platform write-off already returned the reservations.
+        // Attach a validated late vector once, without reviving a funding claim.
+        if saved.released
+            && saved.status == UsageStatus::Abandoned
+            && saved.last_error.as_deref() == Some("model_usage_written_off")
+            && let Some(vector) = &platform.model_charges
+        {
+            Box::pin(super::model_resolution::settle_late(
+                db, saved, vector, &digest,
+            ))
+            .await?;
+            return Ok(None);
+        }
         if saved
             .model_tariff
             .as_ref()

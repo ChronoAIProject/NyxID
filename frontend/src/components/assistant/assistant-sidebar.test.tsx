@@ -1386,6 +1386,40 @@ describe("NyxBot agents in the sidebar", () => {
     expect(screen.getByRole("button", { name: /^researcher, specialist/ })).toBe(researcher);
   });
 
+  it("preserves the focused agent and workspace links when leaving Plugins for chat", async () => {
+    const user = userEvent.setup();
+    function Workspace() {
+      const [chat, setChat] = useState(false);
+      return <TooltipProvider>
+        <AssistantSidebar
+          activeView={chat ? "chat" : "plugins"}
+          conversations={[]}
+          activeConversationId={undefined}
+          onNewChat={vi.fn()}
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          agents={{
+            agents,
+            selectedAgentId: chat ? "agent-nyxbot" : undefined,
+            threads: [],
+            onSelectAgent: () => setChat(true),
+            onNewThread: vi.fn(),
+            onNewAgent: vi.fn(),
+          }}
+        />
+      </TooltipProvider>;
+    }
+    render(<Workspace />);
+    const plugins = screen.getByRole("link", { name: "Plugins" });
+    const nyxbot = screen.getByRole("button", { name: "NyxBot — your personal agent" });
+    expect(plugins).toHaveAttribute("aria-current", "page");
+    nyxbot.focus();
+    await user.keyboard("{Enter}");
+    expect(nyxbot).toHaveFocus();
+    expect(screen.getByRole("link", { name: "Plugins" })).toBe(plugins);
+    expect(plugins).not.toHaveAttribute("aria-current");
+  });
+
   it("unfolds the selected agent on the home, where no thread is open", async () => {
     const user = userEvent.setup();
     render(

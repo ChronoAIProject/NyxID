@@ -18,6 +18,9 @@ struct PasteTrace {
     refused_targets: u32,
     first_text_ms: Option<u128>,
     released_ms: Option<u128>,
+    floor: u32,
+    followups: u32,
+    hold_end: &'static str,
 }
 
 fn connect(
@@ -147,6 +150,8 @@ pub struct Input {
     stopped: Option<tokio::sync::watch::Receiver<bool>>,
     last_button_press: Option<super::drag::LastButtonPress>,
     last_hotkey_at: Option<std::time::Instant>,
+    recent_typing: super::clipboard::RecentTyping,
+    clipboard_floors: HashMap<Window, u32>,
 }
 impl Input {
     pub fn for_display(
@@ -165,6 +170,8 @@ impl Input {
             stopped: None,
             last_button_press: None,
             last_hotkey_at: None,
+            recent_typing: Default::default(),
+            clipboard_floors: HashMap::new(),
         })
     }
     pub fn stop_when(&mut self, stopped: Option<tokio::sync::watch::Receiver<bool>>) {
@@ -283,7 +290,7 @@ impl Input {
         Ok(())
     }
 
-    fn paste_via_clipboard(&self, bytes: &[u8]) -> Result<()> {
+    fn paste_via_clipboard(&mut self, bytes: &[u8]) -> Result<()> {
         let mut trace = PasteTrace::default();
         let result = self.serve_clipboard(bytes, &mut trace);
         let outcome = match &result {
@@ -300,15 +307,27 @@ impl Input {
             refused_targets = trace.refused_targets,
             first_text_ms = ?trace.first_text_ms,
             released_ms = ?trace.released_ms,
+            floor = trace.floor,
+            followups = trace.followups,
+            hold_end = if trace.hold_end.is_empty() { "interrupted" } else { trace.hold_end },
             outcome,
             "X11 clipboard paste"
         );
         result
     }
 
-    fn serve_clipboard(&self, bytes: &[u8], trace: &mut PasteTrace) -> Result<()> {
+    fn serve_clipboard(&mut self, bytes: &[u8], trace: &mut PasteTrace) -> Result<()> {
         super::clipboard::check_payload_size(bytes)?;
-        self.check_authority()?;
+        // A shortcut queued behind a long run of keys can reach Chromium too
+        // late to trigger a selection request, even while we own CLIPBOARD.
+        loop {
+            self.check_authority()?;
+            let delay = self.recent_typing.shortcut_delay(Instant::now());
+            if delay.is_zero() {
+                break;
+            }
+            std::thread::sleep(delay.min(super::clipboard::CLIPBOARD_POLL_SLICE));
+        }
         let (clipboard_conn, screen) = connect(self.display, self.endpoint.clone())
             .inspect_err(|err| Self::log_paste_x_error("connect", err))?;
         let clipboard_root = clipboard_conn.setup().roots[screen].root;
@@ -410,7 +429,6 @@ impl Input {
 
             let mut wait = super::clipboard::ClipboardWaitState::new(started_at);
             loop {
-                self.check_authority()?;
                 let event = clipboard_conn
                     .poll_for_event()
                     .map_err(anyhow::Error::from)
@@ -419,9 +437,21 @@ impl Input {
                 if let Some(Event::SelectionRequest(req)) = &event {
                     requests.push((req.target, (now - started_at).as_millis()));
                 }
-                match wait.poll(now, event.is_none()) {
-                    super::clipboard::WaitDecision::Delivered => return Ok(()),
+                match wait.poll_authorized(now, event.is_none(), || self.check_authority())? {
+                    super::clipboard::WaitDecision::Delivered => {
+                        trace.hold_end = if wait.followups < wait.floor {
+                            wait.learn_at_cap(now, &mut self.clipboard_floors);
+                            "cap"
+                        } else if wait.floor > 0 {
+                            "floor"
+                        } else {
+                            "quiet"
+                        };
+                        return Ok(());
+                    }
                     super::clipboard::WaitDecision::TimedOut => {
+                        wait.learn_at_cap(now, &mut self.clipboard_floors);
+                        trace.hold_end = "timeout";
                         if let Some(Event::SelectionRequest(req)) = &event
                             && req.owner == window
                         {
@@ -477,7 +507,8 @@ impl Input {
                                     return Err(DesktopInputFailure::PasteNotAccepted.into());
                                 }
                                 trace.targets_replies += 1;
-                                wait.note_request(Instant::now());
+                                wait.note_targets(Instant::now(), req.requestor);
+                                trace.followups = wait.followups;
                             }
                             super::clipboard::SelectionAction::SendText {
                                 property,
@@ -507,7 +538,12 @@ impl Input {
                                 trace
                                     .first_text_ms
                                     .get_or_insert((sent_at - started_at).as_millis());
-                                wait.note_text_delivered(sent_at);
+                                wait.note_text_delivered(
+                                    sent_at,
+                                    req.requestor,
+                                    &self.clipboard_floors,
+                                );
+                                trace.floor = wait.floor;
                             }
                             super::clipboard::SelectionAction::Refuse => {
                                 trace.refused_targets += 1;
@@ -575,6 +611,14 @@ impl Input {
         control: tokio::sync::watch::Receiver<u64>,
         revision: u64,
     ) -> Result<()> {
+        // The display's cached input can outlive an owner control epoch.
+        if self
+            .authority
+            .as_ref()
+            .is_some_and(|(_, old)| *old != revision)
+        {
+            self.clipboard_floors.clear();
+        }
         self.authority = Some((control, revision));
         let settle = super::input::post_hotkey_settle_delay(
             self.last_hotkey_at,
@@ -730,6 +774,8 @@ impl Input {
                                 .check()?;
                         }
                         result?;
+                        self.recent_typing
+                            .record_events(Instant::now(), if shifted { 4 } else { 2 });
                     }
                 } else {
                     self.paste_via_clipboard(text.as_bytes())?;

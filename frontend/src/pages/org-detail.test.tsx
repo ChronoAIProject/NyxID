@@ -61,6 +61,7 @@ const {
         remote_credential_integrity_verification_opt_out: false,
       },
       members: [] as MemberResponse[],
+      impactError: false,
       keys: [] as KeyInfo[],
       roleScopes: [] as OrgRoleScope[],
       invites: [
@@ -157,6 +158,12 @@ vi.mock("@tanstack/react-router", () => ({
 
 vi.mock("@/hooks/use-orgs", () => ({
   useMembershipDecision: () => ({ mutate: vi.fn() }),
+  useRemovalImpact: (_org: string, member?: string) => ({
+    data: member ? { bots: ["Recruiting"], connections: ["org-calendar"] } : undefined,
+    isFetching: false,
+    isError: fixtures.impactError,
+    refetch: vi.fn(),
+  }),
   useOrg: () => ({
     data: { ...fixtures.org, your_role: fixtures.orgRole },
     isLoading: false,
@@ -414,6 +421,7 @@ describe("OrgDetailPage", () => {
     vi.clearAllMocks();
     fixtures.orgRole = "admin";
     fixtures.members = [];
+    fixtures.impactError = false;
     fixtures.keys = [
       makeOrgKey("service-1", "Ops API", "ops-api"),
       makeOrgKey("service-2", "Build API", "build-api"),
@@ -718,6 +726,25 @@ describe("OrgDetailPage", () => {
     });
   });
 
+  it("offers retry and keeps leave available when the preview fails", async () => {
+    fixtures.impactError = true;
+    renderOrgDetailPage();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Leave organization" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(dialog.getByRole("button", { name: "Leave organization" })).toBeEnabled();
+    expect(dialog.queryByText("Recruiting")).toBeNull();
+  });
+
+  it("warns about organization automations before leaving", async () => {
+    fixtures.orgRole = "member";
+    renderOrgDetailPage();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Leave organization" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("Recruiting")).toBeVisible();
+    expect(dialog.getByText("org-calendar")).toBeVisible();
+  });
+
   it("confirms member removal before calling the remove mutation", async () => {
     const user = userEvent.setup();
     fixtures.members = [
@@ -731,6 +758,8 @@ describe("OrgDetailPage", () => {
       screen.getByRole("button", { name: "Remove Member User" }),
     );
     const dialog = screen.getByRole("dialog", { name: "Remove member" });
+    expect(within(dialog).getByText("Recruiting")).toBeVisible();
+    expect(within(dialog).getByText("org-calendar")).toBeVisible();
     await user.click(within(dialog).getByRole("button", { name: "Remove" }));
 
     await waitFor(() => {

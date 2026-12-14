@@ -117,6 +117,62 @@ it("restores keyboard focus to the metric that opened the picker", async () => {
   await waitFor(() => expect(filter).toHaveFocus());
 });
 
+it.each([
+  ["input tokens", "{Enter}"],
+  ["output tokens", "{Enter}"],
+  ["output tokens", "[Space]"],
+])("returns focus to Filter metrics after removing the last chip (%s, %s)", async (metric, key) => {
+  const user = userEvent.setup();
+  render(allowanceBenefits([billingAllowance("input_tokens"), billingAllowance("output_tokens")]));
+  await user.click(screen.getByText("Example LLM"));
+  const filter = screen.getByRole("button", { name: "Filter metrics" });
+  await user.click(filter);
+  const picker = within(screen.getByRole("dialog", { name: "Choose metrics" }));
+  await user.click(picker.getByRole("button", { name: "Clear" }));
+  await user.click(picker.getByRole("checkbox", { name: new RegExp(metric) }));
+  await user.click(picker.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(filter).toHaveFocus());
+
+  const remove = screen.getByRole("button", { name: `Remove metric: ${metric}` });
+  remove.focus();
+  await user.keyboard(key);
+  expect(allowanceInspector().getByText(emptySelection)).toBeVisible();
+  expect(document.activeElement).toBe(filter);
+  await user.tab();
+  expect(document.activeElement).toBe(allowanceInspector().getByRole("button", { name: emptySelection }));
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("dialog", { name: "Choose metrics" })).toBeVisible();
+});
+
+it("keeps keyboard focus on the remaining chip after removing the first metric", async () => {
+  const user = userEvent.setup();
+  render(allowanceBenefits([billingAllowance("input_tokens"), billingAllowance("output_tokens")]));
+  await user.click(screen.getByText("Example LLM"));
+  const filter = screen.getByRole("button", { name: "Filter metrics" });
+  await user.click(filter);
+  const picker = within(screen.getByRole("dialog", { name: "Choose metrics" }));
+  await user.click(picker.getByRole("checkbox", { name: /^output tokens/ }));
+  await user.click(picker.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(filter).toHaveFocus());
+
+  const remove = screen.getByRole("button", { name: "Remove metric: input tokens" });
+  remove.focus();
+  await user.keyboard("{Enter}");
+  expect(remove).not.toBeInTheDocument();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit metric filter: output tokens" }));
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove metric: output tokens" }));
+});
+
+it("does not move focus to Filter metrics on mouse removal", async () => {
+  const user = userEvent.setup();
+  render(allowanceBenefits([billingAllowance()]));
+  await user.click(screen.getByText("Example LLM"));
+  await user.click(screen.getByRole("button", { name: "Remove metric: input tokens" }));
+  expect(allowanceInspector().getByText(emptySelection)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Filter metrics" })).not.toHaveFocus();
+});
+
 it("selects multiple allowance metrics without hiding separate limits, exhaustion, or reservations", async () => {
   const fixture = {
     data: { allowances: billingExpandedAllowances() },

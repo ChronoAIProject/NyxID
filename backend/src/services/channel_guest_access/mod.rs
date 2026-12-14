@@ -34,7 +34,6 @@ const ACTIVATION_FENCES: &str = "channel_guest_activation_fences";
 const FENCE_COUNT: u8 = 16;
 const WORK: &str = "channel_guest_work_v1";
 const OBSERVATIONS: &str = "channel_guest_verified_observations";
-const CONVERSATION_PREFIX: &str = "nyxag-";
 
 pub use crate::models::channel_guest_access::{
     AnswerAudience, GuestActor, GuestAssurance, GuestTurn,
@@ -356,104 +355,9 @@ pub(crate) async fn fence_in_session(
     assignment::fence(db, session, turn).await
 }
 
-fn digest(parts: &[&str]) -> String {
-    let mut hash = Sha256::new();
-    for part in parts {
-        hash.update((part.len() as u64).to_be_bytes());
-        hash.update(part.as_bytes());
-    }
-    hex::encode(hash.finalize())
-}
-
-fn event_identity(bot_id: &str, binding_id: &str, platform: &str, event_id: &str) -> String {
-    digest(&[
-        "channel-guest-event-v1",
-        bot_id,
-        binding_id,
-        platform,
-        event_id,
-    ])
-}
-
-impl GuestTurn {
-    // Unverified actors are event-scoped; the follow validator independently
-    // binds the retained source sender and exact event delivery.
-    pub(crate) fn matches_sender(&self, sender: &str) -> bool {
-        let (scope, subject) = match self.actor.assurance {
-            GuestAssurance::ProviderVerified => ("provider", sender),
-            GuestAssurance::Unverified => ("event", self.source_event_id.as_str()),
-        };
-        let mut parts = vec![
-            "channel-guest-actor-v1",
-            self.bot_id.as_str(),
-            self.binding_id.as_str(),
-            self.platform.as_str(),
-            scope,
-            subject,
-        ];
-        parts.extend(self.meta_grant_id.as_deref());
-        self.actor.id == digest(&parts)
-    }
-
-    pub(crate) fn allows_shared_sheets_write(&self) -> bool {
-        self.shared_room_verified
-            && self.audience == AnswerAudience::Shared
-            && self.actor.assurance == GuestAssurance::ProviderVerified
-    }
-
-    pub(crate) fn hosted_conversation_id(&self) -> String {
-        let audience = match self.audience {
-            AnswerAudience::Private => "private",
-            AnswerAudience::Shared => "shared",
-        };
-        let epoch = self.activation_epoch.to_string();
-        let revision = self.bot_revision.to_string();
-        let policy = self.policy_revision.to_string();
-        let mut scope = vec![
-            "channel-guest-session-v1",
-            &self.bot_id,
-            &self.binding_id,
-            &self.platform,
-            &self.conversation_id,
-            &self.actor.id,
-            audience,
-            &epoch,
-            &revision,
-            &policy,
-        ];
-        if self.allows_shared_sheets_write() {
-            scope.push("verified-shared-room-v1");
-        }
-        let settings_generation;
-        let channel_generation;
-        if let Some(assignment) = &self.hosted_assignment {
-            settings_generation = assignment.settings_generation.to_string();
-            channel_generation = assignment.channel_generation.to_string();
-            scope.extend([
-                "hosted-assignment-v1",
-                assignment.agent_id.as_str(),
-                assignment.settings_chat_id.as_str(),
-                &settings_generation,
-                &channel_generation,
-            ]);
-            scope.extend(assignment.org_binding_revision.as_deref());
-            if let Some(child) = assignment.followed_child_id.as_deref() {
-                scope.extend(["followed-child", child]);
-            }
-        }
-        let hash = digest(&scope);
-        format!("{CONVERSATION_PREFIX}{}", &hash[..32])
-    }
-
-    fn work_id(&self) -> String {
-        event_identity(
-            &self.bot_id,
-            &self.binding_id,
-            &self.platform,
-            &self.source_event_id,
-        )
-    }
-}
+use crate::models::channel_guest_access::{
+    CONVERSATION_PREFIX, digest, event_identity, verified_room,
+};
 
 pub(crate) fn audience_guidance(audience: AnswerAudience) -> &'static str {
     match audience {
@@ -969,40 +873,6 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
         ])
         .await?;
     Ok(())
-}
-
-fn verified_room(
-    bot: &str,
-    binding: &str,
-    platform: &str,
-    conversation: &str,
-    grant: Option<&str>,
-) -> String {
-    let mut room_scope = vec![
-        "channel-guest-room-v1",
-        bot,
-        binding,
-        platform,
-        conversation,
-    ];
-    room_scope.extend(grant);
-    digest(&room_scope)
-}
-
-impl GuestTurn {
-    pub(crate) fn verified_room_id(&self) -> Option<String> {
-        (self.actor.assurance == GuestAssurance::ProviderVerified
-            && !self.conversation_id.is_empty())
-        .then(|| {
-            verified_room(
-                &self.bot_id,
-                &self.binding_id,
-                &self.platform,
-                &self.conversation_id,
-                self.meta_grant_id.as_deref(),
-            )
-        })
-    }
 }
 
 pub(crate) async fn live_turn(

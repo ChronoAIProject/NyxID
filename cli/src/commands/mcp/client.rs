@@ -46,6 +46,12 @@ impl Client {
         self.call_dispatched
     }
 
+    pub(super) async fn close(self) {
+        if let Some(session) = self.session {
+            self.api.end_mcp_session(&session, &self.version).await;
+        }
+    }
+
     async fn send(&mut self, method: &str, params: Value, notification: bool) -> Result<Reply> {
         self.next_id = self
             .next_id
@@ -78,17 +84,18 @@ impl Client {
             .into());
         }
         if method == "initialize" {
-            self.session = response
+            let session = response
                 .headers()
                 .get("Mcp-Session-Id")
                 .map(|v| v.to_str().map(str::to_owned))
                 .transpose()
                 .context("Invalid MCP session header")?;
-            if self.session.as_ref().is_some_and(|s| {
+            if session.as_ref().is_some_and(|s| {
                 s.is_empty() || s.len() > 1024 || !s.bytes().all(|b| (0x21..=0x7e).contains(&b))
             }) {
                 bail!("Invalid MCP session header");
             }
+            self.session = session;
         }
         if notification {
             return Ok(Reply::Message(Value::Null));
@@ -144,6 +151,7 @@ impl Client {
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         for attempt in 0..2 {
             if !self.initialized && !self.initialize().await? {
+                self.session = None;
                 if attempt == 0 {
                     continue;
                 }

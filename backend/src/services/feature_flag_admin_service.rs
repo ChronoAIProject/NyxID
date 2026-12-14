@@ -953,6 +953,7 @@ mod tests {
             }
             for key in [
                 flags::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
+                flags::GUEST_HANDOFF,
                 super::super::channel_guest_access::FLAG,
             ] {
                 for (kind, target_id) in &targets {
