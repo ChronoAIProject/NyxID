@@ -7,6 +7,7 @@ vi.mock("@/hooks/use-keys", async (original) => {
   } };
 });
 vi.mock("./composer-editor", () => import("./composer-editor.test-support"));
+vi.mock("@/hooks/use-account-panel", () => ({ useAccountPanel: () => ({ open: vi.fn() }) }));
 import {
   act,
   fireEvent,
@@ -69,6 +70,59 @@ afterEach(() => {
   // Zustand copies actions into new snapshots, beyond spyOn's original target.
   useAssistantDraftStore.setState({ clearDraft: originalClearDraft });
 });
+
+function emptyChat(person: string, model = "nyxagent/chat", available = true, low = false) {
+  useAuthStore.getState().setUser({ id: person, email: "owner@example.com", display_name: "Owner",
+    avatar_url: null, email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
+    created_at: "2026-09-28T00:00:00Z", capabilities: { billing_available: false,
+    enabled_features: ["assistant:own-model-keys", "inference:platform-models"],
+  } });
+  vi.spyOn(nyxBotApi, "models").mockResolvedValue([{ id: "nyxagent/chat", label: "Default model", available: true }]);
+  vi.spyOn(nyxBotApi, "platformModels").mockResolvedValue({
+    models: [], next_after: null, own_key_providers: available
+      ? [{ slug: null, name: "", protocol: null, connections: [] }] : undefined,
+  });
+  vi.spyOn(api, "get").mockResolvedValue(low
+    ? { level: "low", available: "1", own_key: false, valid_for_ms: 60000 } : null);
+  return render(<QueryClientProvider client={client}><NyxAgentComposer
+    active={false} sending={false} ownerUserId={person} draftKey="screen:nyxagent:assistant"
+    agentModel={model} creditAgent="nyxbot" emptyChat
+    scope={{ kind: "conversations" }} onSend={onSend} onStop={async () => {}}
+  /></QueryClientProvider>);
+}
+
+it("opens the own-key picker from an empty chat and remembers dismissal per person", async () => {
+  const user = userEvent.setup();
+  const first = emptyChat("hint-one");
+  await user.click(await screen.findByRole("button", { name: "Use your own key" }));
+  expect(await screen.findByRole("dialog", { name: "Use your own key" })).toBeVisible();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Dismiss model hint" }));
+  expect(screen.queryByText("Use your own key")).toBeNull();
+  first.unmount();
+  const reopened = emptyChat("hint-one");
+  await screen.findByText("Default model");
+  expect(screen.queryByText("Use your own key")).toBeNull();
+  reopened.unmount();
+  emptyChat("hint-two");
+  expect(await screen.findByText("Use your own key")).toBeVisible();
+});
+
+it("gives a visible credit notice priority over the model hint", async () => {
+  emptyChat("hint-low", undefined, true, true);
+  await screen.findByText(/running low/);
+  expect(screen.queryByText("Use your own key")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(await screen.findByText("Use your own key")).toBeVisible();
+});
+
+it.each([["nyxid/own-example", true], ["nyxagent/chat", false]] as const)(
+  "hides the hint for personal or unavailable choices (%s)", async (model, available) => {
+    emptyChat("hint-hidden", model, available);
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByText("Use your own key")).toBeNull();
+  },
+);
 
 it("opens voice settings from the chevron without starting a call or creating a draft", async () => {
   const onVoiceSettings = vi.fn();

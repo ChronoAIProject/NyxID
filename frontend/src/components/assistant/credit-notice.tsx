@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useState } from "react";
+import { useEffect, useReducer, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useAccountPanel } from "@/hooks/use-account-panel";
@@ -32,7 +32,11 @@ function dismissal(key: string) {
   }
 }
 
-export function CreditNotice({ person, status }: { person?: string; status?: CreditStatus | null }) {
+export function CreditNotice({ person, status, children }: {
+  person?: string;
+  status?: CreditStatus | null;
+  children?: ReactNode;
+}) {
   useUiTranslation();
   const key = `nyxbot-credit-dismissal:${person}`;
   const [now, setNow] = useState(Date.now);
@@ -51,8 +55,8 @@ export function CreditNotice({ person, status }: { person?: string; status?: Cre
     return () => window.clearTimeout(timer);
   }, [key, level, saved, now, until]);
 
-  if (!person || !status || !level || level === "sufficient" || until > now) return null;
-  if (level === "low" && (!status.available || !(Number(status.available) > 0))) return null;
+  if (!person || !status || !level || level === "sufficient" || until > now) return children ?? null;
+  if (level === "low" && (!status.available || !(Number(status.available) > 0))) return children ?? null;
   return <div role="status" className={cn("mb-2 flex items-start gap-2", BANNER_FRAME,
     level === "exhausted" ? BANNER_DESTRUCTIVE : BANNER_NEUTRAL)}>
     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3">

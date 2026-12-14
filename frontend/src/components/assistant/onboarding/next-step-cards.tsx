@@ -48,10 +48,14 @@ function PersonalSteps(props: Props) {
   const { i18n } = useUiTranslation();
   const names = ownProviders?.flatMap(p => p.slug ? [p.name] : [translateUi("Custom endpoint")]) ?? [];
   const show = ownProviders && !ownProviders.some(p => p.connections.some(c => c.models.length));
-  const title = translateUi("Use your own model key ({{providers}})", {
-    providers:new Intl.ListFormat(i18n.resolvedLanguage, {type:"disjunction"}).format(names),
-  });
-  const step = { ...props.steps[0]!,id:"own-model-key",title,description:translateUi("Connect your key"),prompt:"",connect:false };
+  const step: NextStep = {
+    id: "own-model-key",
+    icon: "key",
+    title: translateUi("Use your own model key"),
+    description: new Intl.ListFormat(i18n.resolvedLanguage, { type: "disjunction" }).format(names),
+    prompt: "",
+    connect: false,
+  };
   const steps = show && props.steps.length ? [step,...props.steps.slice(0,-1)] : props.steps;
   return <>
     <Cards {...props} steps={steps} onStart={s => s.id === step.id ? setOpen(true) : props.onStart(s)} />

@@ -1688,6 +1688,7 @@ function NyxAgentThreadPage() {
           </CardLanguageContext.Provider>
           <TallComposerContext value={inlineHome}>
           <ThreadComposer
+            emptyChat={!home && !chat.isLoading && !chat.session.messages.length}
             creditAgent={selectedId ? undefined : creditAgent}
             agentId={headerAgent?.id}
             onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? openVoiceSettings : undefined}

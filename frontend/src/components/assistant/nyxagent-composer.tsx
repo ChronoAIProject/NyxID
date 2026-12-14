@@ -8,7 +8,7 @@ import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
 import { CreditNotice } from "./credit-notice";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Link2 } from "lucide-react";
+import { Link2, X } from "lucide-react";
 import { UploadComposer } from "./upload-composer";
 import { Button } from "@/components/ui/button";
 import { ApiError } from "@/lib/api-client";
@@ -29,6 +29,7 @@ import type { NyxAgentAccessMode, NyxAgentConversation } from "@/schemas/assista
 
 type UploadProps = ComponentProps<typeof UploadComposer>;
 type Props = Omit<UploadProps, "onSend"> & {
+  readonly emptyChat?: boolean;
   readonly conversation?: NyxAgentConversation;
   readonly agentModel?: string;
   readonly creditAgent?: string;
@@ -38,9 +39,38 @@ type Props = Omit<UploadProps, "onSend"> & {
   readonly onSend: (...args: [...Parameters<UploadProps["onSend"]>, model?: string]) => Promise<void>;
 };
 
-/** Key by person + thread: pending guidance must never move with navigation. */
-export function NyxAgentComposer({ conversation, agentModel, agentId, creditAgent, agentOverride, onVoiceSettings, ...props }: Props) {
+const dismissedHints = new Set<string>();
+
+function ModelHint({ person, onOpen }: { person: string; onOpen: () => void }) {
   useUiTranslation();
+  const key = `nyxbot-model-hint:${person}`;
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(key) === "1" || dismissedHints.has(key); }
+    catch { return dismissedHints.has(key); }
+  });
+  if (dismissed) return null;
+  return (
+    <div className="order-last mt-1 flex flex-wrap items-center justify-center gap-x-2 text-13 text-muted-foreground">
+      <span>{translateUi("Running on NyxID’s model")}</span>
+      <button type="button" className="min-h-6 underline focus-visible:ring-2 focus-visible:ring-violet-deep" onClick={onOpen}>
+        {translateUi("Use your own key")}
+      </button>
+      <button type="button" className="grid size-6 place-items-center rounded hover:bg-overlay focus-visible:ring-2 focus-visible:ring-violet-deep"
+        aria-label={translateUi("Dismiss model hint")} title={translateUi("Dismiss model hint")}
+        onClick={() => {
+          try { localStorage.setItem(key, "1"); } catch { dismissedHints.add(key); }
+          setDismissed(true);
+        }}>
+        <X aria-hidden className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+/** Key by person + thread: pending guidance must never move with navigation. */
+export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentId, creditAgent, agentOverride, onVoiceSettings, ...props }: Props) {
+  useUiTranslation();
+  const ownPicker = useState(false);
   const [draftModel, setDraftModel] = useState<string>();
   const models = useNyxAgentModels(true, { conversationId: conversation?.id, agentId });
   const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
@@ -181,7 +211,11 @@ export function NyxAgentComposer({ conversation, agentModel, agentId, creditAgen
   }
 
   return <>
-    <CreditNotice person={draft.person} status={conversation ? threadCredit : draft.status} />
+    <CreditNotice person={draft.person} status={conversation ? threadCredit : draft.status}>
+      {emptyChat && !connectionLocked && !props.voiceActive && draft.person && models.ownProviders &&
+        selectedModel && !selectedModel.startsWith("nyxid/own-") &&
+        <ModelHint key={draft.person} person={draft.person} onOpen={() => ownPicker[1](true)} />}
+    </CreditNotice>
     <UploadComposer {...props}
     attachmentTriggerRef={attachmentTrigger}
     focusRequest={(props.focusRequest ?? 0) + connectionFocusRequest}
@@ -194,6 +228,7 @@ export function NyxAgentComposer({ conversation, agentModel, agentId, creditAgen
     imageWarning={cannotViewImages ? translateUi("This model can’t view images. You can still send, choose another model, or describe the image in text.") : undefined}
     onVoiceSettings={onVoiceSettings}
     footerControls={<ComposerSettings
+      ownPicker={ownPicker}
       conversationId={conversation?.id}
       agentId={agentId}
       model={selectedModel}

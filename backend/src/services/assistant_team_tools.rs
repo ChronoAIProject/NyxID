@@ -376,6 +376,8 @@ pub fn schema(name: &str) -> Value {
                     "description": "Short unique name, e.g. github-analyst"},
                 "description": {"type": "string", "minLength": 1, "maxLength": 2048,
                     "description": "The specialist's role and scope, reused for future work"},
+                "model": {"type":"string","minLength":1,"maxLength":126,
+                    "description":"Owner-selected model ID for the specialist and first task. Omit to inherit. Include the platform offering ID or exact personal connection ID in services."},
                 "services": services(),
                 "machines": {"type":"array","maxItems":64,"items":string(200)},
                 "logins": {"type":"array","maxItems":64,"items":string(200)},
@@ -403,7 +405,10 @@ pub fn schema(name: &str) -> Value {
             }),
             vec![],
         ),
-        "list_subagents" => (json!({"include_destroyed": {"type": "boolean"}}), vec![]),
+        "list_subagents" => (
+            json!({"include_destroyed": {"type": "boolean"}, "include_models": {"type": "boolean"}}),
+            vec![],
+        ),
         "read_subagent" => (
             json!({"subagent": subagent,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
@@ -1992,6 +1997,25 @@ mod tests {
 
     #[test]
     fn schemas_reject_unknown_fields_and_bad_values() {
+        let model = format!(
+            "nyxid/own-{}.{}.custom",
+            uuid::Uuid::new_v4(),
+            "a".repeat(32)
+        );
+        assert!(
+            validate(
+                "spawn_subagent",
+                &json!({"name":"gh","description":"c","model":model})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate(
+                "spawn_subagent",
+                &json!({"name":"gh","description":"c","model":false})
+            )
+            .is_err()
+        );
         assert!(validate("spawn_subagent", &json!({"name": "gh", "description": "c"})).is_ok());
         assert!(
             validate(

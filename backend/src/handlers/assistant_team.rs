@@ -2258,6 +2258,15 @@ async fn dispatch_specialists(
         }
         "spawn_subagent" => {
             let resource_owner = args["org"].as_str().unwrap_or(owner);
+            let model = args["model"].as_str();
+            if let Some(model) = model {
+                Box::pin(super::assistant_nyxagent::require_available_model(
+                    state,
+                    &owner_auth(owner)?,
+                    model,
+                ))
+                .await?;
+            }
             let targets = Box::pin(team::resolve_targets(
                 db,
                 state.node_ws_manager.as_ref(),
@@ -2279,12 +2288,13 @@ async fn dispatch_specialists(
                 specialty: args["specialty"].as_str().map(str::to_owned),
                 created_by: "nyxbot",
             };
-            match Box::pin(team::create_specialist_for(
+            match Box::pin(team::spawn_specialist(
                 db,
                 &state.encryption_keys,
                 owner,
                 resource_owner,
                 request,
+                model,
             ))
             .await?
             {
@@ -2376,7 +2386,23 @@ async fn dispatch_specialists(
                     row
                 })
                 .collect();
-            (json!({"subagents": rows}), false)
+            let mut result = json!({"subagents": rows});
+            if args["include_models"] == true
+                && args.get("org").is_none()
+                && !chat.invocation_controlled
+                && chat.org_agent_access.is_none()
+                && let Some(choices) = Box::pin(
+                    crate::services::assistant_platform_model::own::specialist_choices(
+                        db,
+                        owner,
+                        &team::agent(db, owner, &chat.agent_id).await?,
+                    ),
+                )
+                .await?
+            {
+                result["personal_models"] = choices;
+            }
+            (result, false)
         }
         "read_subagent" => {
             let agent = team::delegable_specialist(db, owner, text_arg(args, "subagent")).await?;
