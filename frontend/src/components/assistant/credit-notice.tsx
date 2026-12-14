@@ -62,7 +62,8 @@ export function CreditNotice({ person, status }: { person?: string; status?: Cre
     </div>
     <button type="button" aria-label={translateUi("Dismiss")} className="grid size-6 shrink-0 place-items-center rounded hover:bg-muted"
       onClick={() => {
-        const value = JSON.stringify({ level, until: Date.now() + day });
+        // Store only the fixed level name and expiry; never the observed amount.
+        const value = JSON.stringify({ level: level === "exhausted" ? "exhausted" : "low", until: Date.now() + day });
         try { localStorage.setItem(key, value); fallback.delete(key); } catch { fallback.set(key, value); }
         refresh();
       }}><X aria-hidden className="size-4" /></button>
