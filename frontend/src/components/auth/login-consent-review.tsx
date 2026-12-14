@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import {
   canonicalScope,
@@ -16,9 +17,11 @@ import type { RequestedPermissions } from "@/schemas/login-request";
 export function LoginConsentNotices({
   original,
   review,
+  action,
 }: {
   original: RequestedPermissions;
   review: ConsentView;
+  action?: ReactNode;
 }) {
   const { t } = useUiTranslation();
   const hints = [
@@ -27,16 +30,17 @@ export function LoginConsentNotices({
     ...original.service_permissions,
   ];
   return (
-    <>
-      <div className="space-y-1 break-words text-12 text-muted-foreground">
-        <p>
+    <div className="space-y-1 break-words text-12 text-muted-foreground">
+      <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+        <p className="min-w-36 flex-1">
           {t("Original request hints")} ·{" "}
           {hints.length ? hints.join(", ") : t("None")}
         </p>
-        {review.filtersDiffer && (
-          <p>{t("Matching filters differ from the original request.")}</p>
-        )}
+        {action}
       </div>
+      {review.filtersDiffer && (
+        <p>{t("Matching filters differ from the original request.")}</p>
+      )}
       {review.retainedEdits && (
         <p role="status" className="text-12 text-warning">
           {t(
@@ -44,7 +48,7 @@ export function LoginConsentNotices({
           )}
         </p>
       )}
-    </>
+    </div>
   );
 }
 

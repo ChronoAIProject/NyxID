@@ -51,6 +51,59 @@ describe("explicit Agent Key baseline", () => {
   });
 });
 
+describe("optional access reduction", () => {
+  it("resets the reviewed and retained draft without submitting it", async () => {
+    const user = userEvent.setup();
+    const onDraft = vi.fn();
+    const onApprove = vi.fn();
+    render(
+      <LoginKeyDraft
+        initial={{
+          ...newApiKeyDefaults(),
+          name: "Runner",
+          scopes: ["read", "admin", "proxy"],
+          allow_all_services: true,
+          rate_limit_burst: 7,
+        }}
+        inventory={loginInventory()}
+        requested={requestedRead}
+        initialRequested={{
+          ...requestedRead,
+          permissions: ["read", "admin", "proxy"],
+        }}
+        actor="user"
+        disabled={false}
+        onDraft={onDraft}
+        onApprove={onApprove}
+        onRequestedChange={vi.fn()}
+        onDeny={vi.fn()}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Remove optional extras" }),
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("Optional access removed. Review the updated grant."),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Remove optional extras" }),
+    ).toBeNull();
+    const expected = {
+      name: "Runner",
+      scopes: ["read", "proxy"],
+      allow_all_services: false,
+      allowed_service_ids: ["svc"],
+      rate_limit_burst: 7,
+    };
+    expect(onDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected));
+    await user.click(
+      screen.getByRole("button", { name: "Create key & approve device" }),
+    );
+    expect(onApprove).toHaveBeenCalledWith(expect.objectContaining(expected));
+  });
+});
+
 describe("login key draft owner authority", () => {
   it("shows the hinted name outside Customize and blocks blank or invalid names", async () => {
     const user = userEvent.setup();

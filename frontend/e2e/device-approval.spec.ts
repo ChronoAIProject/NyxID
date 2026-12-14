@@ -288,6 +288,57 @@ for (const flow of ["device", "agent-key"] as const) {
   }
 }
 
+for (const flow of ["device", "agent-key"] as const) {
+  test(`${flow} submits the reduced grant with only the selected required connection`, async ({ page }) => {
+    const inventory = loginInventory();
+    inventory.connections.push({
+      ...inventory.connections[0]!,
+      id: "other",
+      slug: "other",
+      catalog_service_slug: "other",
+      label: "Other service",
+    });
+    inventory.options.services.push({ id: "other", name: "Other service", owner_id: "user" });
+    inventory.options.nodes = [{ id: "extra-node", name: "Other node", owner_id: "user" }];
+    const requests = await fixture(page, true, false, true, inventory, flow);
+    await page.goto(`/login/${flow}?user_code=ABCDEFGH&login_type=agent&key_name=Reduced+key&expiry_days=30&permissions=read,write,proxy&service_permissions=github::repo:read`);
+    await restricted(page);
+    await page.getByRole("button", { name: "Create new Agent Key", exact: true }).click();
+    await page.getByText("Customize", { exact: true }).click();
+    await page.getByRole("button", { name: "Remove NyxID: write" }).click();
+    await page.getByRole("checkbox", { name: "All current and future services", exact: true }).check();
+    await page.getByRole("checkbox", { name: "All current and future nodes", exact: true }).check();
+    const writes = () => requests.filter(({ path }) => /\/(approve|approve-agent-key|keys)$/.test(path));
+    await page.getByRole("button", { name: "Remove optional extras" }).click();
+    await expect(page.getByText("Optional access removed. Review the updated grant.")).toBeFocused();
+    await expect(page.getByRole("button", { name: "Remove optional extras" })).toHaveCount(0);
+    await expect(page.getByText("All current and future services.", { exact: true })).toHaveCount(0);
+    expect(writes()).toEqual([]);
+    await page.getByRole("button", { name: "Create key & approve device" }).click();
+    await expect(page.getByText("Approved — return to the requesting device")).toBeVisible();
+    const expiry = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    expect(writes()).toEqual([{
+      path: `/api/v1/auth/${flow}/${flow === "device" ? "approve-agent-key" : "approve"}`,
+      body: {
+        user_code: "ABCDEFGH",
+        selection: {
+          kind: "new",
+          name: "Reduced key",
+          scopes: "read proxy",
+          expires_at: `${expiry}T23:59:59.000Z`,
+          allowed_service_ids: ["svc"],
+          allowed_node_ids: [],
+          allow_all_services: false,
+          allow_auto_connected_services: false,
+          allow_all_nodes: false,
+          platform: "generic",
+          connection_snapshots: [{ service_id: "svc", permission_snapshot: "c".repeat(64) }],
+        },
+      },
+    }]);
+  });
+}
+
 for (const locale of [
   { language: "zh-CN", next: "继续", review: "继续前往审批", create: "创建新的智能体密钥", baseline: "仅使用内置读取权限", finish: "创建密钥并批准设备", scheme: "light" },
   { language: "zh-TW", next: "繼續", review: "繼續前往核准", create: "建立新的代理程式金鑰", baseline: "僅使用內建讀取權限", finish: "建立金鑰並核准裝置", scheme: "dark" },

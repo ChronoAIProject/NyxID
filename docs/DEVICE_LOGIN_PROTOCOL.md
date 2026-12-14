@@ -467,7 +467,14 @@ ambiguous, unknown and node-backed connections require an explicit choice.
 The rows show selected connections, their effective provider permissions,
 missing requirements and optional access. Ready to approve means the draft
 passes validation and meets current filters. Customize holds filters and
-secondary settings. Changes take effect only upon explicit final approval.
+secondary settings. “Remove optional extras” is available in new drafts with
+removable access. It keeps chosen connections for requested services and
+covering bare provider filters, removes wildcards and unrelated grants, and
+preserves eligible node access already granted for retained connections.
+It uses built-in read as the baseline when no scope remains. The review
+recalculates missing choices and continues to show retained provider
+permissions and unknown access. Changes take effect only upon explicit final
+approval.
 
 New web clients send `selection.permission_snapshot` for existing keys or
 `selection.connection_snapshots: [{service_id, permission_snapshot}]` for new keys.

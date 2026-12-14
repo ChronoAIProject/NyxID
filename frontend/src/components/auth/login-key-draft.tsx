@@ -2,7 +2,7 @@ import { getFormattingLocale } from "@/lib/formatting-locale";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Form, useAppForm } from "@/components/ui/form";
 import { Button } from "@/components/ui/button";
 import { LoginActions } from "./login-actions";
@@ -32,7 +32,7 @@ import {
 } from "@/lib/login-permissions";
 import { LoginPermissionPicker } from "./login-permission-picker";
 import { LoginAccessRows } from "./login-access-rows";
-import { hasServiceRequirements, reviewDraft } from "@/lib/login-consent";
+import { hasServiceRequirements, removeOptionalExtras, reviewDraft } from "@/lib/login-consent";
 import { LoginConsentScopes } from "./login-consent-scopes";
 import { LoginConsentNotices } from "./login-consent-review";
 import { LoginGrantReview } from "./login-grant-review";
@@ -61,6 +61,8 @@ export function LoginKeyDraft({
   onRequestedChange: (value: RequestedPermissions) => void;
 }) {
   const { t } = useUiTranslation();
+  const [removed, setRemoved] = useState(false);
+  const removalStatus = useRef<HTMLParagraphElement>(null);
   const form = useAppForm<CreateApiKeyFormData>({
     resolver: zodResolver(createApiKeySchema),
     defaultValues: initial,
@@ -74,6 +76,14 @@ export function LoginKeyDraft({
   const review = reviewDraft(data, context);
   const { grant: summary, comparison } = review;
   const canApprove = comparison.matches && createApiKeySchema.safeParse(data).success;
+  function reduceAccess() {
+    const reduced = removeOptionalExtras(form.getValues(), context);
+    form.reset(reduced);
+    onDraft(reduced);
+    void form.trigger();
+    setRemoved(true);
+    removalStatus.current?.focus();
+  }
   const selected = data.allowed_service_ids ?? [];
   const implied = summary.allowed_services
     .filter((s) => !selected.includes(s.id))
@@ -287,7 +297,30 @@ export function LoginKeyDraft({
               </div>
             }
           >
-            <LoginConsentNotices original={initialRequested} review={review} />
+            <LoginConsentNotices
+              original={initialRequested}
+              review={review}
+              action={review.removableCount > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-auto min-h-control max-w-full whitespace-normal py-1"
+                  onClick={reduceAccess}
+                >
+                  {t("Remove optional extras")}
+                </Button>
+              )}
+            />
+            <p
+              role="status"
+              aria-live="polite"
+              tabIndex={-1}
+              ref={removalStatus}
+              className={removed ? "text-12 text-muted-foreground" : "sr-only"}
+            >
+              {removed && t("Optional access removed. Review the updated grant.")}
+            </p>
             {!initialRequested.permissions.length && !hasServiceRequirements(initialRequested) && !data.scopes.length && (
               <p className="text-12 text-muted-foreground">
                 {t("This request does not specify permissions. Choose the access you want to grant.")}

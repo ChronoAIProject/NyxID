@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { loginInventory, requestedRead } from "./__fixtures__/login-inventory";
 import { emptyRequested } from "./login-permissions";
-import { initialConsentScopes, reviewDraft } from "./login-consent";
+import {
+  initialConsentScopes,
+  removeOptionalExtras,
+  reviewDraft,
+} from "./login-consent";
 import { newApiKeyDefaults } from "@/schemas/api-keys";
 import type { RequestedPermissions } from "@/schemas/login-request";
 
@@ -149,5 +153,108 @@ describe("Agent Key consent", () => {
     );
     expect(review.removableCount).toBe(0);
     expect(review.comparison.exact).toBe(false);
+  });
+});
+
+describe("remove optional extras", () => {
+  it("materializes only already-effective eligible connections and node access", () => {
+    const inventory = loginInventory();
+    const source = inventory.connections[0]!;
+    inventory.connections = [
+      { ...source, node_id: "desk" },
+      { ...source, id: "second" },
+      { ...source, id: "inactive", is_active: false },
+      { ...source, id: "unrelated", catalog_service_slug: "other" },
+      { ...source, id: "foreign", owner_id: "org" },
+    ];
+    inventory.options.services = inventory.connections.map(
+      ({ id, label, owner_id }) => ({
+        id,
+        name: label,
+        owner_id: owner_id ?? "user",
+        auto_connected: id === "second",
+      }),
+    );
+    inventory.options.nodes = [
+      { id: "desk", name: "Desk", owner_id: "user" },
+      { id: "extra", name: "Other node", owner_id: "user" },
+    ];
+    const draft = {
+      ...newApiKeyDefaults(),
+      name: "Runner",
+      scopes: ["proxy", "admin"],
+      allow_all_services: true,
+      allow_auto_connected_services: true,
+      allow_all_nodes: true,
+      rate_limit_per_second: 5,
+    } satisfies ReturnType<typeof newApiKeyDefaults>;
+    const filters = { ...emptyRequested(), services: ["github"] };
+    const context = { original: filters, filters, inventory, actor: "user" };
+    const reduced = removeOptionalExtras(draft, context);
+    expect(reduced).toEqual({
+      ...draft,
+      scopes: ["proxy"],
+      allow_all_services: false,
+      allow_auto_connected_services: false,
+      allow_all_nodes: false,
+      allowed_service_ids: ["svc", "second", "foreign"],
+      allowed_node_ids: ["desk"],
+    });
+    expect(removeOptionalExtras(reduced, context)).toEqual(reduced);
+    expect(inventory.connections[0]!.granted_scopes).toEqual(["repo:read"]);
+    const orgDraft = { ...draft, target_org_id: "org" };
+    expect(removeOptionalExtras(orgDraft, context)).toMatchObject({
+      allowed_service_ids: ["foreign"],
+      allowed_node_ids: [],
+    });
+  });
+
+  it("keeps a selected bare-scope connection without adding missing proxy or node access", () => {
+    const inventory = loginInventory();
+    inventory.connections = inventory.connections.map((connection) => ({
+      ...connection,
+      node_id: "desk",
+    }));
+    inventory.options.nodes = [{ id: "desk", name: "Desk", owner_id: "user" }];
+    const filters = { ...emptyRequested(), service_permissions: ["repo:read"] };
+    const context = { original: filters, filters, inventory, actor: "user" };
+    const reduced = removeOptionalExtras(
+      {
+        ...newApiKeyDefaults(),
+        scopes: ["admin"],
+        allowed_service_ids: ["svc"],
+      },
+      context,
+    );
+    expect(reduced).toMatchObject({
+      scopes: ["read"],
+      allowed_service_ids: ["svc"],
+      allowed_node_ids: [],
+    });
+    expect(reviewDraft(reduced, context).missing).toEqual(
+      expect.arrayContaining([
+        { kind: "scope", scope: "proxy" },
+        { kind: "node", group: "github", id: "desk", name: "Desk" },
+      ]),
+    );
+  });
+
+  it("reports write missing after removing unrequested admin", () => {
+    const filters = { ...emptyRequested(), permissions: ["write"] };
+    const context = {
+      original: filters,
+      filters,
+      inventory: loginInventory(),
+      actor: "user",
+    };
+    const reduced = removeOptionalExtras(
+      { ...newApiKeyDefaults(), scopes: ["admin"] },
+      context,
+    );
+    expect(reduced.scopes).toEqual(["read"]);
+    expect(reviewDraft(reduced, context).missing).toContainEqual({
+      kind: "scope",
+      scope: "write",
+    });
   });
 });

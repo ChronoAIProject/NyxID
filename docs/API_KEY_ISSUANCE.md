@@ -49,7 +49,7 @@ disclosed dependencies. With no scope or service requirements, the approver
 explicitly chooses access, including the built-in read-only option. Resource
 restrictions and finite expiry defaults apply. See the
 [device-login consent contract](DEVICE_LOGIN_PROTOCOL.md#requester-hints-in-logindevice-and-loginagent-key)
-for draft retention and grant review.
+for draft retention, reduction and grant review.
 
 Device-code provisioning (`/devices/code/approve` and approved polling) and QR
 onboard redemption create finite keys and expose their actual stored lifetime

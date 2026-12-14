@@ -9,6 +9,7 @@ import {
   canonicalScope,
   compareKey,
   connectionCovers,
+  connectionReady,
   connectionSlug,
   draftSummary,
   effectiveLoginConnections,
@@ -112,6 +113,16 @@ function coversBare(
   );
 }
 
+function requiredConnection(
+  connection: LoginConnection,
+  groups: ReadonlyMap<string, string[]>,
+  filters: RequestedPermissions,
+) {
+  return (
+    groups.has(connectionSlug(connection)) || coversBare(connection, filters)
+  );
+}
+
 export function bareConnectionGroups(
   filters: RequestedPermissions,
   inventory: LoginInventory,
@@ -138,7 +149,7 @@ export function reviewDraft(
   const bare = barePermissions(filters);
   const connections = effectiveLoginConnections(grant, inventory);
   const isRequired = (connection: LoginConnection) =>
-    groups.has(connectionSlug(connection)) || coversBare(connection, filters);
+    requiredConnection(connection, groups, filters);
   const hasNode = (id: string) =>
     grant.allow_all_nodes || grant.allowed_node_ids.includes(id);
   const requiredNodes = new Set(
@@ -294,5 +305,50 @@ export function reviewDraft(
     filtersDiffer,
     removableCount,
     retainedEdits: removableCount > 0,
+  };
+}
+
+export function removeOptionalExtras(
+  draft: CreateApiKeyFormData,
+  { filters, inventory, actor }: ConsentContext,
+): CreateApiKeyFormData {
+  const grant = draftSummary(draft, inventory, actor);
+  const groups = requestedGroups(filters);
+  const connections = effectiveLoginConnections(grant, inventory).filter(
+    (connection) =>
+      connectionReady(connection) &&
+      requiredConnection(connection, groups, filters) &&
+      inventory.options.services.some(
+        (service) =>
+          service.id === connection.id &&
+          (grant.owner_type === "personal" ||
+            service.owner_id === grant.owner_id),
+      ),
+  );
+  const allowedServices = new Set(
+    connections.map((connection) => connection.id),
+  );
+  const requiredNodes = new Set(
+    connections.map((connection) => connection.node_id),
+  );
+  const allowedNodes = inventory.options.nodes.filter(
+    (node) =>
+      requiredNodes.has(node.id) &&
+      (grant.owner_type === "personal" || node.owner_id === grant.owner_id) &&
+      (grant.allow_all_nodes || grant.allowed_node_ids.includes(node.id)),
+  );
+  const scopes = draft.scopes.filter(
+    (scope) =>
+      filters.permissions.includes(scope) ||
+      (scope === "proxy" && allowedServices.size > 0),
+  );
+  return {
+    ...draft,
+    scopes: scopes.length ? scopes : ["read"],
+    allowed_service_ids: [...allowedServices],
+    allowed_node_ids: [...new Set(allowedNodes.map((node) => node.id))],
+    allow_all_services: false,
+    allow_auto_connected_services: false,
+    allow_all_nodes: false,
   };
 }
