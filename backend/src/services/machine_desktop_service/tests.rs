@@ -250,6 +250,23 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
         take(&db, &owner, "other").await,
         Err(AppError::Conflict(_))
     ));
+    for invalid in [
+        bson::Bson::String("invalid expiry".into()),
+        bson::Bson::DateTime(bson::DateTime::from_millis(i64::MAX)),
+    ] {
+        rows.update_one(
+            doc! {"_id": &owner.id},
+            doc! {"$set":{"controller_expires_at":invalid}},
+        )
+        .await
+        .unwrap();
+        let current = get(&db, &owner.id).await.unwrap().unwrap();
+        assert_eq!(control_wait(&current, "other", Utc::now()), Unavailable);
+        assert!(matches!(
+            take(&db, &owner, "other").await,
+            Err(AppError::Conflict(_))
+        ));
+    }
     assert!(take(&db, &owner, "controller").await.is_ok());
     db.drop().await.unwrap();
 }
