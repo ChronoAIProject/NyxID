@@ -522,7 +522,6 @@
   "Recent: {{name}}, running": "最近：{{name}}，正在執行",
   "Recent: {{name}}, running, {{count}} unread": "最近：{{name}}，正在執行，{{count}} 則未讀",
   "Recent: {{name}}, {{count}} unread": "最近：{{name}}，{{count}} 則未讀",
-  "Reconnecting": "重新連線",
   "Reconnecting pose": "重新連線姿態",
   "Remembered on {{service}}": "已在 {{service}} 上記住",
   "Remembered {{object}}": "已記住{{object}}",

@@ -755,6 +755,7 @@ mod tests {
                 Some("Chat"),
                 &fields,
                 Some(&claim),
+                None,
             )
             .await;
             if expected == "enabled" {

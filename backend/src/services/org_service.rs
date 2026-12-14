@@ -34,6 +34,7 @@ mod deletion;
 pub(crate) mod diagnostics;
 pub(crate) mod membership;
 pub(crate) mod profile;
+pub(crate) mod removal_impact;
 
 /// Wall-clock timeout for the proxy fallback membership query.
 ///

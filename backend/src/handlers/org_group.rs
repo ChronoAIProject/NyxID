@@ -4,12 +4,13 @@ use crate::{
     AppState,
     errors::{AppError, AppResult},
     models::{
+        assistant_agent::AssistantAgent,
         assistant_conversation::{AssistantConversation, TurnOrigin},
         assistant_group::{AssistantGroup, GroupMessage, GroupRequest},
     },
     services::{
-        assistant_group_service as personal, assistant_nyxagent as engine,
-        org_group_service as groups,
+        assistant_group_service as personal, assistant_model_policy as policy,
+        assistant_nyxagent as engine, org_group_service as groups,
     },
 };
 use chrono::Utc;
@@ -203,11 +204,26 @@ async fn run_member(
         groups::remove_pending_agent(&state.db, &request.id, agent_id).await?;
         return Ok(true);
     }
+    let cohort = policy::cohort_enabled(&state.db, &access.actor).await?;
+    policy::with_request_cohort(
+        access.actor.clone(),
+        cohort,
+        start_member(state, access, request, &agent),
+    )
+    .await
+}
+
+async fn start_member(
+    state: &AppState,
+    access: &groups::Access,
+    request: &GroupRequest,
+    agent: &AssistantAgent,
+) -> AppResult<bool> {
     let thread = Box::pin(groups::member_thread(
         &state.db,
         &state.encryption_keys,
         access,
-        &agent,
+        agent,
         &request.id,
     ))
     .await?;
@@ -255,7 +271,7 @@ async fn run_member(
         origin: TurnOrigin::Group,
         channel: None,
         title: None,
-        note: Some(groups::note(&state.db, access, &agent).await?),
+        note: Some(groups::note(&state.db, access, agent).await?),
         new_id: None,
         agent_id: Some(agent.id.clone()),
         report_to: None,

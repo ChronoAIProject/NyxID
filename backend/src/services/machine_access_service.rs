@@ -319,6 +319,19 @@ pub async fn ensure_indexes(db: &Database) -> AppResult<()> {
             .create_index(IndexModel::builder().keys(keys).build())
             .await?;
     }
+    db.collection::<Document>(AGENTS)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"destroyed_at":1,"_id":1})
+                .options(
+                    mongodb::options::IndexOptions::builder()
+                        .name("machine_access_migration".to_owned())
+                        .partial_filter_expression(pending_migration())
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     db.collection::<Document>(model::LEASES)
         .create_index(
             IndexModel::builder()
@@ -1907,6 +1920,11 @@ async fn tick(state: &crate::AppState) -> AppResult<()> {
     LeaseStore::release(&state.db, &token).await?;
     result.unwrap_or(Ok(()))
 }
+
+fn pending_migration() -> Document {
+    doc! {"machine_access":bson::Bson::Null,"destroyed_at":bson::Bson::Null}
+}
+
 async fn migrate_pending(state: &crate::AppState) -> AppResult<()> {
     use super::coordination_service::{LeaseStore, cluster_lease_runtime};
     let runtime = cluster_lease_runtime();
@@ -1921,7 +1939,7 @@ async fn migrate_pending(state: &crate::AppState) -> AppResult<()> {
                 let agents: Vec<Document> = state
                     .db
                     .collection::<Document>(AGENTS)
-                    .find(doc! {"machine_access":bson::Bson::Null,"destroyed_at":bson::Bson::Null})
+                    .find(pending_migration())
                     .projection(doc! {"_id":1})
                     .limit(25)
                     .await?

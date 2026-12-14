@@ -1468,6 +1468,7 @@ async fn authorize_inner(
 
     let force_login = prompts.contains("login");
     let force_consent = prompts.contains("consent");
+    let silent = prompts.contains("none");
 
     if is_browser_mode {
         // prompt=login: treat as unauthenticated to force re-login
@@ -1476,7 +1477,7 @@ async fn authorize_inner(
         match effective_auth {
             None => {
                 // prompt=none + unauthenticated → error, not redirect
-                if prompts.contains("none") {
+                if silent {
                     let redirect_url = build_callback_error_url(
                         params,
                         "login_required",
@@ -1541,7 +1542,7 @@ async fn authorize_inner(
 
                 if needs_consent {
                     // prompt=none + needs consent → error, not redirect
-                    if prompts.contains("none") {
+                    if silent {
                         let redirect_url = build_callback_error_url(
                             params,
                             "consent_required",
@@ -1551,7 +1552,8 @@ async fn authorize_inner(
                     }
 
                     let mut default_service_hints =
-                        resolve_app_default_service_hints(state, &client, &user_id_str).await?;
+                        review_app_default_service_hints(state, &client, &auth_user, silent)
+                            .await?;
                     default_service_hints
                         .include_flow_grants(resolved_resources.as_ref(), binding_grant.as_ref());
                     let prepared = prepare_incremental_params(
@@ -1645,7 +1647,7 @@ async fn authorize_inner(
             .await?
         {
             let mut default_service_hints =
-                resolve_app_default_service_hints(state, &client, &user_id_str).await?;
+                review_app_default_service_hints(state, &client, &auth_user, silent).await?;
             default_service_hints
                 .include_flow_grants(resolved_resources.as_ref(), binding_grant.as_ref());
             let prepared = prepare_incremental_params(
@@ -2224,6 +2226,30 @@ impl AppDefaultServiceHints {
             self.current_binding_allow_all_services = binding_grant.allow_all_services;
         }
     }
+}
+
+async fn review_app_default_service_hints(
+    state: &AppState,
+    client: &crate::models::oauth_client::OauthClient,
+    auth: &AuthUser,
+    silent: bool,
+) -> AppResult<AppDefaultServiceHints> {
+    let user_id = auth.user_id.to_string();
+    // The JSON authorize path can return a consent URL even for a silent probe.
+    if !silent
+        && auth.auth_method == AuthMethod::Session
+        && !client.default_service_catalog_slugs.is_empty()
+        && let Err(err) = crate::services::unified_key_service::auto_provision_personal_services(
+            &state.db, &user_id,
+        )
+        .await
+    {
+        tracing::warn!(
+            reason = err.error_key(),
+            "OAuth consent provisioning failed, matching existing connections"
+        );
+    }
+    resolve_app_default_service_hints(state, client, &user_id).await
 }
 
 /// Resolve `client.default_service_catalog_slugs` against the consenting
@@ -8447,6 +8473,226 @@ mod tests {
         )
         .await;
         assert!(matches!(wrong_owner, Err(AppError::NotFound(_))));
+    }
+
+    async fn default_service_request(db: &mongodb::Database, org_id: &str) -> AuthorizeQuery {
+        use crate::models::downstream_service::{
+            COLLECTION_NAME, DownstreamService, PlatformKeyAudience, PlatformKeyConfig,
+            test_helpers::dummy_service,
+        };
+
+        let mut public = dummy_service();
+        public.id = Uuid::new_v4().to_string();
+        public.name = "Chrono LLM (public)".into();
+        public.slug = "chrono-llm-public".into();
+        public.auth_method = "bearer".into();
+        public.credential_encrypted = Uuid::new_v4().as_bytes().to_vec();
+        public.platform_key = Some(PlatformKeyConfig {
+            enabled: true,
+            audience: PlatformKeyAudience::Public,
+            ..Default::default()
+        });
+        let mut restricted = public.clone();
+        restricted.id = Uuid::new_v4().to_string();
+        restricted.slug = "org-only".into();
+        restricted.name = "Org only".into();
+        restricted.platform_key = Some(PlatformKeyConfig {
+            enabled: true,
+            audience: PlatformKeyAudience::Restricted,
+            allowed_owner_ids: vec![org_id.to_string()],
+            ..Default::default()
+        });
+        db.collection::<DownstreamService>(COLLECTION_NAME)
+            .insert_many([&public, &restricted])
+            .await
+            .unwrap();
+
+        let client_id = "default-services";
+        insert_public_client(db, client_id, "openid proxy").await;
+        db.collection::<OauthClient>(OAUTH_CLIENTS)
+            .update_one(
+                doc! { "_id": client_id },
+                doc! { "$set": { "default_service_catalog_slugs": [public.slug, restricted.slug] } },
+            )
+            .await
+            .unwrap();
+        serde_json::from_value(serde_json::json!({
+            "response_type": "code", "client_id": client_id, "scope": "openid proxy",
+            "redirect_uri": "https://app.example/callback",
+            "code_challenge": "challenge", "code_challenge_method": "S256"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn authorize_defaults_preselect_personal_service_without_provisioning_org() {
+        let Some(db) = connect_test_database("oauth_default_review").await else {
+            return;
+        };
+        let state = test_app_state(db.clone());
+        let org_id = Uuid::new_v4().to_string();
+        db.collection::<User>(USERS)
+            .insert_one(test_user(&org_id, UserType::Org))
+            .await
+            .unwrap();
+        let params = default_service_request(&db, &org_id).await;
+        for browser in [true, false] {
+            let user_id = Uuid::new_v4().to_string();
+            insert_person_user(&db, &user_id).await;
+            db.collection::<crate::models::org_membership::OrgMembership>(ORG_MEMBERSHIPS)
+                .insert_one(test_membership(&org_id, &user_id, OrgRole::Member, None))
+                .await
+                .unwrap();
+            let auth = crate::test_utils::test_auth_user(&user_id);
+            let result = authorize_inner(
+                &state,
+                OptionalAuthUser(Some(auth.clone())),
+                &params,
+                browser,
+                None,
+            )
+            .await;
+            let url = match result {
+                Ok(response) if browser => response.headers()[axum::http::header::LOCATION]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                Err(AppError::ConsentRequired { consent_url }) if !browser => consent_url,
+                _ => panic!("expected consent review"),
+            };
+            let url = url::Url::parse(&url).unwrap();
+            let values = |key: &str| {
+                url.query_pairs()
+                    .filter(|(name, _)| name == key)
+                    .map(|(_, value)| value.into_owned())
+                    .collect::<Vec<_>>()
+            };
+            let Json(inventory) = crate::handlers::user_services_handler::list_user_services(
+                State(state.clone()),
+                auth,
+            )
+            .await
+            .unwrap();
+            assert_eq!(inventory.services.len(), 1);
+            let service = &inventory.services[0];
+            assert_eq!(
+                service.catalog_service_name.as_deref(),
+                Some("Chrono LLM (public)")
+            );
+            assert!(service.is_active);
+            assert_eq!(values("preselect_service_ids"), [service.id.as_str()]);
+            assert_eq!(values("unmatched_defaults"), ["Org only"]);
+            assert_eq!(
+                db.collection::<UserService>(USER_SERVICES)
+                    .count_documents(doc! { "user_id": &org_id })
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorize_defaults_skip_silent_probes_and_non_session_callers() {
+        let Some(db) = connect_test_database("oauth_default_skip").await else {
+            return;
+        };
+        let state = test_app_state(db.clone());
+        let user_id = Uuid::new_v4().to_string();
+        insert_person_user(&db, &user_id).await;
+        let mut params = default_service_request(&db, &Uuid::new_v4().to_string()).await;
+        let mut auth = crate::test_utils::test_auth_user(&user_id);
+        params.prompt = Some("none".into());
+        for browser in [true, false] {
+            let result = authorize_inner(
+                &state,
+                OptionalAuthUser(Some(auth.clone())),
+                &params,
+                browser,
+                None,
+            )
+            .await;
+            if browser {
+                assert!(
+                    result.unwrap().headers()[axum::http::header::LOCATION]
+                        .to_str()
+                        .unwrap()
+                        .contains("error=consent_required")
+                );
+            } else {
+                assert!(matches!(result, Err(AppError::ConsentRequired { .. })));
+            }
+        }
+        params.prompt = None;
+        for method in [
+            AuthMethod::ApiKey,
+            AuthMethod::Delegated,
+            AuthMethod::AccessToken,
+        ] {
+            let first_party = method == AuthMethod::AccessToken;
+            auth.auth_method = method;
+            let result = authorize_inner(
+                &state,
+                OptionalAuthUser(Some(auth.clone())),
+                &params,
+                true,
+                None,
+            )
+            .await;
+            assert_eq!(result.is_ok(), first_party);
+        }
+        assert_eq!(
+            db.collection::<UserService>(USER_SERVICES)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_defaults_fall_back_to_matching_when_provider_lookup_fails() {
+        let Some(db) = connect_test_database("oauth_default_fallback").await else {
+            return;
+        };
+        let state = test_app_state(db.clone());
+        let user_id = Uuid::new_v4().to_string();
+        insert_person_user(&db, &user_id).await;
+        let auth = crate::test_utils::test_auth_user(&user_id);
+        let mut params = default_service_request(&db, &Uuid::new_v4().to_string()).await;
+
+        insert_public_client(&db, "no-defaults", "openid proxy").await;
+        let client_id = std::mem::replace(&mut params.client_id, "no-defaults".into());
+        authorize_inner(
+            &state,
+            OptionalAuthUser(Some(auth.clone())),
+            &params,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.collection::<UserService>(USER_SERVICES)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            0
+        );
+
+        params.client_id = client_id;
+        db.collection::<mongodb::bson::Document>(crate::models::provider_config::COLLECTION_NAME)
+            .insert_one(doc! { "_id": "incomplete-provider" })
+            .await
+            .unwrap();
+        let response = authorize_inner(&state, OptionalAuthUser(Some(auth)), &params, true, None)
+            .await
+            .unwrap();
+        let location = response.headers()[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap();
+        assert!(location.contains("unmatched_defaults=Chrono%20LLM%20%28public%29"));
+        assert!(!location.contains("preselect_service_ids="));
     }
 
     #[tokio::test]

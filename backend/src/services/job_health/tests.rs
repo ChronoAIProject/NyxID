@@ -145,6 +145,50 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     );
 }
 
+#[tokio::test]
+async fn private_scrape_reports_public_api_and_unmatched_requests() {
+    let state = crate::test_utils::test_app_state_no_db().await;
+    let jobs = state.jobs.clone();
+    let (public, api) = crate::routes::build_router_with_state(state.clone());
+    let app = crate::mw::request_metrics::with_request_trace(
+        public.merge(api).with_state(state),
+        Some(jobs.requests.clone()),
+    );
+    let cases = [
+        ("/public/s/demo/secret", "/public/s/{slug}/{*path}", "demo"),
+        (
+            "/api/v1/llm/demo/v1/secret",
+            "/api/v1/llm/{provider_slug}/v1/{*path}",
+            "demo",
+        ),
+        ("/health", "/health", ""),
+        ("/unknown/secret", "<unmatched>", ""),
+    ];
+    for (path, _, _) in cases {
+        let request = Request::builder()
+            .method("TRACE")
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        drop(app.clone().oneshot(request).await.unwrap());
+    }
+    let runtime = Runtime::default();
+    let text = scrape(&jobs, &runtime).await;
+    for (_, route, service) in cases {
+        let labels = format!(r#"{{route="{route}",service="{service}"}}"#);
+        assert_eq!(
+            sample(&text, &format!("nyxid_http_requests_total{labels}")),
+            1.0
+        );
+        assert_eq!(
+            sample(&text, &format!("nyxid_http_requests_in_flight{labels}")),
+            0.0
+        );
+    }
+    assert!(!text.contains("secret"));
+    assert_eq!(scrape(&jobs, &runtime).await, text);
+}
+
 #[tokio::test(start_paused = true)]
 async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
     let mut config = test_app_config();
@@ -159,16 +203,16 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        9
+        14
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 9);
+    assert_eq!(types.len(), 14);
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
-        6
+        8
     );
     for family in ["refusals_total", "exhausted_total", "wait_seconds_total"] {
         let name = format!("nyxid_assistant_capacity_{family}");

@@ -10,7 +10,7 @@ links for each boundary the change crosses. [Local setup](SETUP.md),
 
 | When working on | Read |
 | --- | --- |
-| HTTP request or response shapes, routes and error codes | [API reference](API.md), [route registration](../backend/src/routes.rs), [error registry](../backend/src/errors/mod.rs) |
+| HTTP request or response shapes, routes and error codes | [API reference](API.md), [route registration](../backend/src/routes.rs), [error registry](../nyxid-core/src/errors/mod.rs) |
 | Startup, feature flags, rolling upgrades and releases | [Environment reference](ENV.md), [release and graceful drain](DEPLOYMENT.md), [fleet readiness](SECURITY_ROLLOUT_READINESS.md), [binary release integrity](RELEASING.md) |
 | Collection models, encryption, export or erasure | [MongoDB conventions](DEVELOPER_GUIDE.md#mongodb-patterns), [encryption architecture](ENCRYPTION_ARCHITECTURE.md), [encrypted fields](security/ENCRYPTED_FIELD_INVENTORY.md), [erasure inventory](security/PERSONAL_ERASURE_INVENTORY.md), [account data export](ACCOUNT_DATA_EXPORT.md) |
 | Authentication, sessions, MFA, OAuth/OIDC and delegated tokens | [Security](SECURITY.md), [OIDC](OIDC.md), [Domain migration](DOMAIN_MIGRATION.md), [OAuth authority rollout](security/OAUTH_AUTHORITY_ROLLOUT.md), [MCP delegation](MCP_DELEGATION_FLOW.md), [Codex connection](CODEX_CONNECTION.md) |
@@ -52,7 +52,7 @@ contracts.
 | --- | --- |
 | 1. MongoDB Model Conventions | [MongoDB patterns](DEVELOPER_GUIDE.md#mongodb-patterns) |
 | 2. Layer Architecture | [Layered architecture](DEVELOPER_GUIDE.md#layered-architecture) |
-| 3. Error Handling | [Error handling patterns](DEVELOPER_GUIDE.md#error-handling-patterns), [error registry](../backend/src/errors/mod.rs) |
+| 3. Error Handling | [Error handling patterns](DEVELOPER_GUIDE.md#error-handling-patterns), [error registry](../nyxid-core/src/errors/mod.rs) |
 | 4. Frontend Patterns | [Frontend conventions](DEVELOPER_GUIDE.md#frontend-conventions), [localization](MULTILINGUAL.md) |
 | 5. Security | [Security](SECURITY.md), [contracts by subsystem](#contracts-by-subsystem) |
 | 5a. Vendor URN Namespace | [Vendor URNs](OIDC.md#vendor-urn-namespace) |

@@ -4,7 +4,7 @@ import { z } from "zod";
 /**
  * Client-side validation for service-level default request headers
  * (NyxID#356). Mirrors the backend rules in
- * `backend/src/models/default_request_header.rs` so users get instant
+ * `nyxid-core/src/models/default_request_header.rs` so users get instant
  * feedback before the request round-trips.
  *
  * v1 stores values in plaintext — `sensitive` is a UI redaction flag

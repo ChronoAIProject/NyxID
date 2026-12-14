@@ -7,7 +7,6 @@ use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw}
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod api_docs;
@@ -16,14 +15,13 @@ mod config;
 mod crypto;
 mod db;
 mod downstream_disconnect;
-mod errors;
+pub use nyxid_core::{errors, exact_credit_model, redaction};
 mod handlers;
 mod login_cli;
-mod models;
+pub mod models;
 mod mw;
 #[cfg(test)]
 mod pool_starvation_tests;
-mod redaction;
 mod routes;
 mod services;
 mod shutdown_servers;
@@ -1664,6 +1662,30 @@ async fn server_run(cli: Cli) {
         });
     }
 
+    if config.connect_link_expiry_sweep_interval_secs > 0 {
+        let db = state.db.clone();
+        let keys = state.encryption_keys.clone();
+        let interval_secs = config.connect_link_expiry_sweep_interval_secs;
+        let max_body_bytes = config
+            .trigger_payload_max_bytes
+            .saturating_add(services::trigger_service::TRIGGER_ENVELOPE_OVERHEAD_BYTES);
+        services::shutdown::process().spawn_worker(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+                if let Err(error) =
+                    services::trigger_service::sweep_webhook_deliveries(&db, &keys, max_body_bytes)
+                        .await
+                {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Trigger webhook sweep failed"
+                    );
+                }
+            }
+        });
+    }
+
     // Bot links use their own sweep so slow receivers cannot delay connector links.
     if config.connect_link_expiry_sweep_interval_secs > 0 {
         let bot_link_state = state.clone();
@@ -2157,11 +2179,15 @@ async fn server_run(cli: Cli) {
         .layer(Extension(per_ip_rate_limiter))
         .layer(Extension(global_rate_limiter))
         .layer(Extension(trusted_proxy_ranges))
-        .layer(Extension(rate_limit_exempt_ips))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(mw::request_trace::span::<axum::body::Body>),
-        )
-        .layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
+        .layer(Extension(rate_limit_exempt_ips));
+    let app = mw::request_metrics::with_request_trace(
+        app,
+        config
+            .metrics_bind_addr
+            .as_ref()
+            .map(|_| shutdown_state.jobs.requests.clone()),
+    );
+    let app = app.layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
     // Wrap last so early middleware errors (including rate limits) receive
     // the same deployment-controlled policy as handler responses.
     let app = mw::security_headers::with_response_headers_for_origin(app, &public_backend_url)

@@ -2,7 +2,6 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
 import { QrCode } from "lucide-react";
-import QRCode from "qrcode";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -128,6 +127,7 @@ export function AssistantDeviceOnboardDialog({
       }
       if (response.qrPayload) {
         try {
+          const { default: QRCode } = await import("qrcode");
           setQrDataUrl(
             await QRCode.toDataURL(response.qrPayload, {
               errorCorrectionLevel: "M",

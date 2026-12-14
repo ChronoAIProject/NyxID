@@ -75,7 +75,7 @@ channel; the popup validates and self-navigates (§4 invariant 3).
 
 ### Flow-kind enum
 
-`backend/src/models/oauth_flow_kind.rs`, mirrored by
+`nyxid-core/src/models/oauth_flow_kind.rs`, mirrored by
 `frontend/src/types/oauth-popup.ts` (`OAUTH_FLOW_TOKENS`):
 
 | Wire token | Variant | Status |

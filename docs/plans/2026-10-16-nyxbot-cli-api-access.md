@@ -270,7 +270,7 @@ are recorded on PR #1941 and in durable task validation records.
   [agent isolation](../AGENT_ISOLATION.md).
 - [Invocation handlers](../../backend/src/handlers/assistant_invocations.rs),
   [lifecycle service](../../backend/src/services/assistant_invocation_service.rs),
-  and [receipt models](../../backend/src/models/assistant_invocation.rs).
+  and [receipt models](../../nyxid-core/src/models/assistant_invocation.rs).
 - [CLI commands](../../cli/src/commands/nyxbot.rs),
   [HTTP/auth client](../../cli/src/api.rs), and
   [authentication middleware](../../backend/src/mw/auth.rs).

@@ -8,6 +8,11 @@ Auto considers eligible routes in precedence order, then uses the built-in profi
 
 ## Preferences and conversation history
 
+[Personal key models](../PLATFORM_MODELS.md#personal-model-keys)
+require an explicit choice. Auto skips them even in inherited routes. A saved
+personal choice outside the effective list or without live authority fails
+with `model_unavailable` and retains the choice for repair.
+
 The model picker lists Auto first. Thinking in Auto selects the Thinking route. A thread or agent can store an explicit allowed model ID. The thread stores this preference separately from its admitted model. When the preference leaves the allowed list, Auto handles the turn and the conversation shows a system note. A later turn can use the saved preference again when it becomes eligible. A change to the model that owns upstream context clears its session, instruction binding and last response and records a model change. Auto exposes its profile label to the owner. Account exports and policy change audits expose the stored preference. Policy routes do not add reasoning effort to platform requests.
 
 With the cohort enabled, `model_choice` takes precedence over the stored execution model, including an explicit pick of `nyxagent/chat` or `nyxagent/research`. When the choice is absent, `nyxagent/chat` means Auto and `nyxagent/research` means Auto with Thinking. An inherited `nyxagent/channel` means Auto for channel and automation work. On a general-purpose agent or ordinary chat it is an explicit profile. Specialists inherit their parent’s preference. Every other stored profile or platform model is an explicit pick. This interpretation applies at admission, inheritance and presentation without a collection migration. A disabled cohort uses the legacy model.

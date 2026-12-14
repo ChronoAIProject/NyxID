@@ -218,6 +218,18 @@ export const nyxBotApi = {
       body: { private_chat_posts: enabled, apply_to_existing: applyToExisting },
     });
   },
+  async setListenOnly(id: string, enabled: boolean) {
+    await assistantJson(`${ROOT}/channels/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: { listen_only: enabled },
+    });
+  },
+  async channelForwarding(botId: string, url?: string) {
+    const result = await assistantJson(`/channel-bots/${encodeURIComponent(botId)}`,
+      url === undefined ? {} : { method: "PATCH", body: { forward_url: url } },
+    );
+    return z.object({ forward_url: z.string().nullish() }).parse(result).forward_url ?? null;
+  },
   /** The bot's chats, most recent first. */
   async channelChats(channelAgentId: string) {
     return nyxAgentChannelChatListSchema.parse(

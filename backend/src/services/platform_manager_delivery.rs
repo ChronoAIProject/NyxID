@@ -1,4 +1,5 @@
 //! Ordered delivery of retained personal replies and ephemeral command output.
+use super::platform_manager_command_service::CommandEffectReply;
 mod media;
 use super::{
     api_key_mutation_service as tx, platform_bot_runtime_control_service as controls,

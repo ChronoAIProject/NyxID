@@ -6,7 +6,7 @@ import { getAssistantIdentityUserId, transitionAssistantIdentity } from "@/lib/a
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
-const { contexts } = vi.hoisted(() => ({ contexts: vi.fn() }));
+const { contexts, access } = vi.hoisted(() => ({ contexts: vi.fn(), access: vi.fn() }));
 vi.mock("@/hooks/use-public-config", () => ({
   usePublicConfig: () => ({ data: { node_ws_url: "https://nyxid.example" } }),
 }));
@@ -15,6 +15,7 @@ vi.mock("@/hooks/use-machines", () => ({
 }));
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineContexts: contexts,
+  useMachineAccess: access,
 }));
 class Socket {
   static OPEN = 1;
@@ -39,6 +40,7 @@ class Socket {
 }
 beforeEach(() => {
   contexts.mockReturnValue({ data: [], isError: false });
+  access.mockReturnValue({ data: [] });
   Socket.instances = [];
   vi.stubGlobal("WebSocket", Socket);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
@@ -83,6 +85,35 @@ it("offers reconnect immediately on an error and cancels the stall timer on conn
   act(() => vi.advanceTimersByTime(9000));
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
+it("shows only the current request across takeover, hand-back and reconnect", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" reason="Old request" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "requested", reason: "Please sign in" }));
+  await drawFullFrame(socket, setupPresentation(screen.getByLabelText(/Machine screen/)));
+  expect(screen.getByText(/Please sign in/)).toBeVisible();
+  for (const controller of ["taking", "owner", "returning", "agent"]) {
+    act(() => socket.message({ type: "state", controller, controls: false, reason: "Please sign in" }));
+    expect(screen.queryByText(/NyxBot needs you/)).toBeNull();
+  }
+  act(() => socket.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1000));
+  act(() => Socket.instances[1]!.message({ type: "connected", session_id: "id", controller: "agent", reason: "Old request" }));
+  expect(screen.queryByText(/NyxBot needs you/)).toBeNull();
+});
+
+it("offers Dev in a separated context only with developer browser access", () => {
+  contexts.mockReturnValue({ data: [{ context_id: "ctx", agent_id: "agent", agent_name: "Bot" }] });
+  const panel = () => <MachineDesktopPanel nodeId="node" initialContextId="ctx" />;
+  access.mockReturnValue({ data: [{ node_id: "node", capabilities: { developer_browser: false } }] });
+  const view = render(panel());
+  expect(screen.queryByRole("button", { name: "Dev browser" })).toBeNull();
+  access.mockReturnValue({ data: [{ node_id: "node", capabilities: { developer_browser: true } }] });
+  view.rerender(panel());
+  expect(screen.getByRole("button", { name: "Dev browser" })).toBeEnabled();
+});
+
 it("watches, requests control, protects owner input, and hands back with a note", async () => {
   const view = render(
     <MachineDesktopPanel

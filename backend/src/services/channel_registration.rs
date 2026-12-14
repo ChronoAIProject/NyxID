@@ -170,6 +170,7 @@ pub(super) fn stored_secret<'a>(bot: &'a ChannelBot, field: &str) -> AppResult<O
         "app_secret_encrypted" => bot.app_secret_encrypted.as_deref(),
         "lark_verification_token_encrypted" => bot.lark_verification_token_encrypted.as_deref(),
         "lark_encrypt_key_encrypted" => bot.lark_encrypt_key_encrypted.as_deref(),
+        "forward_url_encrypted" => bot.forward_url_encrypted.as_deref(),
         _ => {
             return Err(AppError::Internal(
                 "Unknown channel bot credential field".into(),

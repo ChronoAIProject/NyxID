@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import test from "node:test";
 import { URL, fileURLToPath } from "node:url";
 import { deferred, hookHarness } from "./assistantHookTestHarness";
+import { liveReplyText } from "./assistantStream";
 import { HISTORY_UNAVAILABLE } from "./assistantHistoryCompat";
 import {
   ASSISTANT_HISTORY_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
   acknowledgementSchema,
   historySchema,
   type AssistantHistory,
+  type AssistantTurnEvent,
 } from "./assistantTypes";
 import type { useAssistant } from "./useAssistant";
 import type { streamAssistantTurn } from "../../lib/api/assistantApi";
@@ -56,6 +58,7 @@ function savedHistory(id = CHAT): AssistantHistory {
 
 function setup(options: {
   decide?: typeof import("../../lib/api/assistantApi").assistantApi.decide;
+  stream?: typeof streamAssistantTurn;
 } = {}) {
   let focused = true;
   let route: string | undefined = CHAT;
@@ -67,7 +70,7 @@ function setup(options: {
   let invalidate: ((id: string) => Promise<unknown>) | undefined;
   const terminal = deferred<void>();
   const mutations: string[] = [];
-  const stream: typeof streamAssistantTurn = async (
+  const stream: typeof streamAssistantTurn = options.stream ?? (async (
     _input,
     _onEvent,
     _controller,
@@ -76,7 +79,8 @@ function setup(options: {
     mutations.push("send");
     onAdmitted?.();
     await terminal.promise;
-  };
+  });
+  let poll: (() => void) | undefined;
   const requests: {
     id: string;
     before?: number;
@@ -143,7 +147,7 @@ function setup(options: {
       },
     },
     // Model the single Error realm used by the application and its API modules.
-    { Error },
+    { Error, setInterval(callback: () => void) { poll = callback; return 1; }, clearInterval() { poll = undefined; } },
   );
   const hook = h.load(
     fileURLToPath(new URL("./useAssistant.ts", import.meta.url)),
@@ -154,6 +158,7 @@ function setup(options: {
     requests,
     mutations,
     terminal,
+    poll: () => { assert.ok(poll, "history polling is active"); poll(); },
     invalidate() {
       assert.ok(invalidate, "live history invalidation is subscribed");
       return invalidate(CHAT);
@@ -363,7 +368,7 @@ test("paging history keeps existing rows and releases its own loading on timeout
   assert.equal(x.h.value().loadingOlder, true);
   assert.equal(x.request(1).before, 5);
   context.mock.timers.tick(ASSISTANT_HISTORY_TIMEOUT_MS);
-  await earlier;
+  assert.equal(await earlier, false);
   await x.h.settle();
   assert.equal(x.h.value().loadingOlder, false);
   assert.equal(x.h.value().history?.messages.length, 6);
@@ -372,9 +377,25 @@ test("paging history keeps existing rows and releases its own loading on timeout
   const olderPage = savedHistory();
   olderPage.messages = olderPage.messages.filter((message) => message.seq < 5);
   x.request(2).pending.resolve(olderPage);
-  await retry;
+  assert.equal(await retry, true);
   await x.h.settle();
   assert.equal(x.h.value().history?.messages.length, 10);
+  assert.equal(x.h.value().history?.before_seq, null);
+});
+
+test("paging history reports when the response does not prepend rows", async (context) => {
+  const x = setup();
+  context.after(() => x.h.unmount());
+  const page = savedHistory();
+  page.before_seq = 5;
+  page.messages = page.messages.filter((message) => message.seq >= 5);
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const earlier = x.h.value().loadOlder();
+  x.request(1).pending.resolve({ ...page, messages: [], before_seq: null });
+  assert.equal(await earlier, false);
+  await x.h.settle();
+  assert.equal(x.h.value().history?.messages[0]?.seq, 5);
   assert.equal(x.h.value().history?.before_seq, null);
 });
 
@@ -581,4 +602,164 @@ test("a parsed owner-chat approval cannot submit either decision from the mobile
   assert.equal(x.h.value().history?.approvals[0]?.decision_destination, "originating_owner_chat");
   for (const approved of [false,true]) await assert.rejects(x.h.value().decideApproval(bound.id, approved), /original private chat/);
   assert.deepEqual(x.mutations, []);
+});
+
+
+test("a completed reply keeps polling after failed and non-matching history reads", async () => {
+  const turnId = "requires-persistence";
+  const x = setup({ stream: async (_request, emit, _controller, admitted) => {
+    admitted?.();
+    emit({ event: "turn.status", conversation_id: CHAT, turn_id: turnId, status: "running", cursor: 1 });
+    emit({ event: "message.started", role: "assistant", message_id: "live", cursor: 2 });
+    emit({ event: "block.started", message_id: "live", block_id: "b", index: 0, block: { type: "text", block_id: "b", text: "Complete reply" }, cursor: 3 });
+    emit({ event: "turn.completed", turn_id: turnId, status: "completed", error: null, cursor: 4 });
+  } });
+  const page = savedHistory(CHAT);
+  x.request(0).pending.resolve(page);
+  await x.h.settle();
+  const sending = x.h.value().send("Question");
+  await x.h.settle();
+  x.request(1).pending.reject(new Error("Temporary history failure"));
+  await sending;
+  await x.h.settle();
+  assert.equal(x.h.value().sending, false);
+  assert.equal(x.h.value().live?.terminal, "completed");
+
+  x.poll();
+  x.request(2).pending.resolve(page);
+  await x.h.settle();
+  assert.equal(x.h.value().live?.terminal, "completed");
+  x.poll();
+  const reply = { ...page.messages[0]!, id: "durable", turn_id: turnId, role: "assistant" as const, text: "Complete reply" };
+  x.request(3).pending.resolve({ ...page, messages: [reply] });
+  await x.h.settle();
+  assert.equal(x.h.value().history?.messages[0]?.id, reply.id);
+  assert.throws(x.poll, /polling is active/);
+  x.h.unmount();
+});
+
+function checkpoint(cursor: number, text: string) {
+  const page = savedHistory();
+  page.conversation.active_turn = {
+    turn_id: "live-turn", started_at: DATE, activities: [], attachments: [],
+    reply: { message_id: "live", block_id: "b", cursor, text },
+  };
+  return page;
+}
+
+async function openStream(context: test.TestContext) {
+  let emit!: (event: AssistantTurnEvent) => void;
+  let posts = 0;
+  const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
+    posts++;
+    emit = onEvent;
+    admitted?.();
+    controller.signal.addEventListener("abort", () => x.terminal.reject(new Error("Disconnected")));
+    await x.terminal.promise;
+  } });
+  context.after(() => x.h.unmount());
+  x.request(0).pending.resolve(savedHistory());
+  await x.h.settle();
+  const sending = x.h.value().send("Question");
+  const delta = (cursor: number, text: string) => emit({ event: "block.delta", cursor, block_id: "b", text });
+  emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
+  emit({ event: "message.started", role: "assistant", message_id: "live", cursor: 2 });
+  emit({ event: "block.started", message_id: "live", block_id: "b", index: 0, block: { type: "text", block_id: "b", text: "" }, cursor: 3 });
+  emit({ event: "turn.notice", code: "retrying", message: "Retry", cursor: 4 });
+  delta(5, "I ");
+  delta(6, "found");
+  delta(7, " ");
+  assert.equal(x.requests.length, 1);
+  delta(9, "issues.");
+  assert.equal(x.request(1).id, CHAT);
+  return { ...x, sending, delta, posts: () => posts, text: () => liveReplyText(x.h.flush().live!) };
+}
+
+test("a same-cursor repair survives late duplicates and the next live delta", async (context) => {
+  const x = await openStream(context);
+  assert.equal(x.text(), "I found ");
+  x.request(1).pending.resolve(checkpoint(9, "I found two issues."));
+  await x.h.settle();
+  assert.equal(x.text(), "I found two issues.");
+  x.delta(8, "two ");
+  x.delta(9, "issues.");
+  x.delta(10, " Fixed.");
+  assert.equal(x.text(), "I found two issues. Fixed.");
+  assert.equal(x.requests.length, 2);
+});
+
+test("a stale poll holds the prefix and replay requests history again at the next gap", async (context) => {
+  const x = await openStream(context);
+  x.delta(10, " Both");
+  x.delta(12, " fixed.");
+  x.request(1).pending.resolve(checkpoint(7, "I found "));
+  await x.h.settle();
+  assert.equal(x.text(), "I found ");
+  assert.equal(x.requests.length, 2);
+  x.poll();
+  x.request(2).pending.resolve(checkpoint(8, "I found two "));
+  await x.h.settle();
+  assert.equal(x.text(), "I found two issues. Both");
+  x.request(3).pending.resolve(checkpoint(11, "I found two issues. Both are"));
+  await x.h.settle();
+  x.delta(13, " Done.");
+  assert.equal(x.text(), "I found two issues. Both are fixed. Done.");
+});
+
+test("a delayed gap refresh cannot change a newly selected conversation", async (context) => {
+  const x = await openStream(context);
+  x.route(OTHER);
+  await x.h.settle();
+  assert.ok(x.request(1).signal.aborted);
+  x.request(2).pending.resolve(savedHistory(OTHER));
+  x.request(1).pending.resolve(checkpoint(9, "I found two issues."));
+  await x.h.settle();
+  assert.equal(x.h.value().history?.conversation.id, OTHER);
+  assert.equal(x.h.value().history?.conversation.active_turn, null);
+  assert.equal(x.h.value().live, undefined);
+  assert.equal(x.posts(), 1);
+});
+
+test("a saved final reply closes a stalled gap reader without resending", async (context) => {
+  const x = await openStream(context);
+  const page = savedHistory();
+  page.messages.push({ ...page.messages[1]!, seq: 11, id: "saved", turn_id: "live-turn", text: "I found two issues." });
+  x.request(1).pending.resolve(page);
+  await x.h.settle();
+  assert.equal(x.h.value().sending, false);
+  assert.equal(await x.sending, true);
+  assert.equal(x.h.value().history?.messages.at(-1)?.text, "I found two issues.");
+  assert.equal(x.h.value().live, undefined);
+  assert.equal(x.h.value().error, undefined);
+  assert.equal(x.h.value().recoveryRequired, false);
+  assert.equal(x.posts(), 1);
+});
+
+test("a new chat recovers a lost initial status only from the streamed block", async (context) => {
+  const x = setup({ stream: async (_request, emit, controller, admitted) => {
+    admitted?.(OTHER);
+    emit({ event: "block.delta", cursor: 9, block_id: "b", text: "issues." });
+    controller.signal.addEventListener("abort", () => x.terminal.resolve());
+    await x.terminal.promise;
+  } });
+  context.after(() => x.h.unmount());
+  x.request(0).pending.resolve(savedHistory());
+  await x.h.settle();
+  x.route(undefined);
+  void x.h.value().send("Question");
+  await x.h.settle();
+  assert.equal(x.request(1).id, OTHER);
+  const unrelated = checkpoint(15, "Wrong reply");
+  unrelated.conversation.id = OTHER;
+  unrelated.conversation.active_turn!.reply!.block_id = "other-block";
+  x.request(1).pending.resolve(unrelated);
+  await x.h.settle();
+  assert.equal(x.h.value().live?.turnId, undefined);
+  x.poll();
+  const matching = checkpoint(8, "I found two ");
+  matching.conversation.id = OTHER;
+  x.request(2).pending.resolve(matching);
+  await x.h.settle();
+  assert.equal(x.h.value().live?.turnId, "live-turn");
+  assert.equal(liveReplyText(x.h.value().live!), "I found two issues.");
 });

@@ -81,7 +81,11 @@ async fn integrity_producers_report_their_explicit_severities() {
         for (code, severity) in expected {
             let diagnostic = diagnostics.iter().find(|d| d.code == code).unwrap_or_else(|| panic!("missing {code}: {diagnostics:?}"));
             assert_eq!(diagnostic.severity, severity, "{code}");
-            assert!(diagnostic.technical_details.is_none(), "{code}");
+            if code == "platform_model_usage_pending" {
+                assert!(diagnostic.technical_details.as_deref().is_some_and(|s| s.contains("counts_by_reason unknown=1")));
+            } else {
+                assert!(diagnostic.technical_details.is_none(), "{code}");
+            }
         }
         db.collection::<Document>(CONTROL_COLLECTION).update_one(doc! {"_id":COVERAGE_ID}, doc! {"$set":{"ready":false}}).await.unwrap();
         let warming = usage_comparison::diagnostics(&db).await.unwrap();

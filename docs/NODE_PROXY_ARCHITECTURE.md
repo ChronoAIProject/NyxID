@@ -165,7 +165,7 @@ node stores without a generation map load it as empty (generation zero).
 Represents a registered node instance owned by a user.
 
 ```rust
-// File: backend/src/models/node.rs
+// File: nyxid-core/src/models/node.rs
 
 pub const COLLECTION_NAME: &str = "nodes";
 
@@ -243,7 +243,7 @@ Editing the connection priority changes the connection alone. Owners manage
 additional fallback nodes and their ordering through the binding endpoints.
 
 ```rust
-// File: backend/src/models/node_service_binding.rs
+// File: nyxid-core/src/models/node_service_binding.rs
 
 pub const COLLECTION_NAME: &str = "node_service_bindings";
 
@@ -274,7 +274,7 @@ in the token. The node's
 One-time tokens for registering new nodes. Created via the management API, consumed during WebSocket registration handshake.
 
 ```rust
-// File: backend/src/models/node_registration_token.rs
+// File: nyxid-core/src/models/node_registration_token.rs
 
 pub const COLLECTION_NAME: &str = "node_registration_tokens";
 

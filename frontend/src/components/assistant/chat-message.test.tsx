@@ -1,3 +1,4 @@
+import { longMarkdownPrefix, longMarkdownTail, longTranscriptSize, transcriptFixtureText } from "../../../../shared/assistantStreamingFixtures";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { CAPACITY_ACKNOWLEDGEMENT } from "@/lib/assistant/capacity-wait";
@@ -621,6 +622,52 @@ describe("canonical chat presentation", () => {
       />,
     );
     expect(rendered).toEqual(["settled", "live"]);
+  });
+
+  it("keeps the mounted reply and skips history renders across a long transcript handoff", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0, y: 0, top: 0, left: 0, right: 600, bottom: 600, width: 600, height: 600,
+      toJSON: () => ({}),
+    } as DOMRect);
+    const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+    try {
+      const history = Array.from({ length: longTranscriptSize }, (_, index): ChatMessage => ({
+        ...BASE, id: `fixture-${index + 1}`, content: transcriptFixtureText(index + 1),
+        role: index % 2 ? "assistant" : "user",
+      }));
+      let live: ChatMessage = {
+        ...BASE, id: "sse-reply", content: longMarkdownPrefix + longMarkdownTail[0],
+        renderKey: "same-row", status: "streaming",
+      };
+      const renderMessage = vi.fn((message: ChatMessage) => <p>{message.content}</p>);
+      const list = (reply: ChatMessage) => (
+        <ChatMessageList session={{
+          clientId: "long", conversationId: "long", title: "Long",
+          status: reply.status === "streaming" ? "streaming" : "completed_text",
+          expectedTurnCount: longTranscriptSize / 2, messages: [...history, reply],
+        }} bottomInset={0} renderMessage={renderMessage} />
+      );
+      const { container, rerender } = render(list(live));
+      const row = container.querySelector("#message-sse-reply");
+      expect(row).not.toBeNull();
+      renderMessage.mockClear();
+      for (const chunk of longMarkdownTail.slice(1)) {
+        live = { ...live, content: live.content + chunk };
+        rerender(list(live));
+      }
+      expect(renderMessage.mock.calls.map(([message]) => message.id)).toEqual(Array(3).fill(live.id));
+      renderMessage.mockClear();
+      rerender(list({ ...live, id: "durable-reply", status: "complete" }));
+      expect(renderMessage.mock.calls.map(([message]) => message.id)).toEqual(["durable-reply"]);
+      expect(container.querySelector("#message-durable-reply")).toBe(row);
+      expect([...container.querySelectorAll("[data-chat-message-index]")]
+        .filter((element) => element.textContent === live.content)).toHaveLength(1);
+    } finally {
+      rect.mockRestore();
+      width.mockRestore();
+      height.mockRestore();
+    }
   });
 
   it("mounts a bounded window of a long transcript, ending at the newest message", () => {

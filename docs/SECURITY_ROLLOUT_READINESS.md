@@ -218,6 +218,8 @@ revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+`triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation
@@ -433,6 +435,17 @@ remains v1 with a Channel audience; it never becomes a private permission.
 
 ## Platform model foundation
 
+The default-off `assistant:own-model-keys` capability gates
+[personal model keys](PLATFORM_MODELS.md#personal-model-keys).
+Enablement and serving require this capability and the assistant bridge,
+registry, pricing, execution, image, family contract and hosted intent gates.
+
+`billing:model-resolution-v1` requires recorded activation and live serving
+support for [post-disconnect streaming and automatic review](PLATFORM_MODELS.md#pr-3-execution-contract).
+Upgrade all executors, reconcilers and ledger readers before activation.
+Unsupported live replicas pause new automatic releases. Existing intent and
+terminal reservation recovery continue. Retain compatible ledger readers on rollback.
+
 PRs 1–3 advertise `inference:platform-model-registry-v1` for registry/entitlements,
 `billing:model-prices-v1` for exact tariffs and `inference:platform-models-v1` for
 the bounded stateless Chat executor. They do not advertise the paired NyxAgent
@@ -450,6 +463,14 @@ text tariffs do not acquire an image dependency. The assistant guard remains;
 this capability does not advertise `assistant:platform-models-v1`. No new
 environment setting or automatic model/rate activation is introduced.
 
+### Channel listening and forwarding
+
+`channel:listen-forward-v1` requires observed support on every live executor
+and durable activation for writes to channel or chat `listen_only` and bot
+`forward_url`, including resets. Saved settings apply independently of
+readiness. Older readers ignore the optional fields and retain their existing
+reply modes. Keep supported executors in service while any settings are saved.
+
 ### Channel guest media
 
 `assistant:channel-guest-media` is a separate default-off flag and replica
@@ -459,6 +480,14 @@ must be recorded and supported by every observed API/async worker before a linki
 person opts in; no roster/drain declaration is required. Flag-off denies new guest
 fetch/model reads, including model-setup waits, without deleting retained
 human-owner uploads. Retention and erasure continue normally.
+
+### Guest file handoff
+
+`assistant:guest-handoff` is a default-off per-person flag and an independent
+fleet readiness capability. Require both for the specialist owner on save and
+admission. Delivery additionally requires [channel guest media](#channel-guest-media).
+Clearing stays available during rollback. Disable and drain before downgrading.
+See [machine authority](MACHINE_NODES.md#guest-file-handoff).
 
 ### Platform model family contracts
 

@@ -16,6 +16,7 @@ async fn combined_meta_patch_preserves_assignment_and_closed_or_open_access_on_r
                     agent_id: None,
                     private_chats: Some("everyone".into()),
                     private_chat_posts: None,
+                    listen_only: None,
                     apply_to_existing: false,
                 }),
             )
@@ -44,6 +45,7 @@ async fn combined_meta_patch_preserves_assignment_and_closed_or_open_access_on_r
                             if initially_open { "owner" } else { "everyone" }.into(),
                         ),
                         private_chat_posts: Some(true),
+                        listen_only: None,
                         apply_to_existing: true,
                     }),
                 )
@@ -89,6 +91,7 @@ async fn combined_meta_patch_preserves_assignment_and_closed_or_open_access_on_r
                 agent_id: None,
                 private_chats: Some("owner".into()),
                 private_chat_posts: Some(false),
+                listen_only: None,
                 apply_to_existing: false,
             }),
         )
@@ -115,6 +118,7 @@ async fn combined_meta_patch_preserves_assignment_and_closed_or_open_access_on_r
                 agent_id: Some(second.id.clone()),
                 private_chats: Some("everyone".into()),
                 private_chat_posts: Some(true),
+                listen_only: None,
                 apply_to_existing: true,
             }),
         )
@@ -434,6 +438,7 @@ async fn enabled_org_meta_combined_patch_keeps_the_old_policy_and_assignment_on_
                 agent_id: Some(second.id.clone()),
                 private_chats: Some("owner".into()),
                 private_chat_posts: Some(false),
+                listen_only: None,
                 apply_to_existing: false,
             }),
         )
@@ -853,6 +858,7 @@ async fn combined_org_meta_patch_shares_authority_and_preserves_old_and_new_bind
                 agent_id: Some(second.id.clone()),
                 private_chats: Some("everyone".into()),
                 private_chat_posts: Some(false),
+                listen_only: None,
                 apply_to_existing: false,
             }),
         )
@@ -917,6 +923,7 @@ async fn combined_org_meta_patch_shares_authority_and_preserves_old_and_new_bind
                     &crate::services::nyxbot_chat_settings_service::AccessSettings {
                         private_chats: Some("everyone".into()),
                         private_chat_posts: None,
+                        listen_only: None,
                         apply_to_existing: false,
                     }
                 ),
@@ -1253,6 +1260,7 @@ fn meta_connect_with_lost_activation_ack_rejects_a_superseding_patch() {
                                     agent_id: Some(second.id.clone()),
                                     private_chats: None,
                                     private_chat_posts: None,
+                                    listen_only: None,
                                     apply_to_existing: false,
                                 }),
                             )
@@ -1293,6 +1301,7 @@ async fn combined_meta_patch_keeps_readiness_for_its_committed_target_during_a_s
                     agent_id: Some(second.id.clone()),
                     private_chats: Some("everyone".into()),
                     private_chat_posts: None,
+                    listen_only: None,
                     apply_to_existing: false,
                 }),
             )
@@ -1321,6 +1330,7 @@ async fn combined_meta_patch_keeps_readiness_for_its_committed_target_during_a_s
                     agent_id: Some(first.id.clone()),
                     private_chats: None,
                     private_chat_posts: None,
+                    listen_only: None,
                     apply_to_existing: false,
                 }),
             )

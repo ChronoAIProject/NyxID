@@ -52,6 +52,15 @@ pub(super) async fn validate_event(
     row: &AssistantConversation,
     event: &NyxbotEvent,
 ) -> AppResult<()> {
+    validate_source(db, row, event, true).await
+}
+
+pub(super) async fn validate_source(
+    db: &Database,
+    row: &AssistantConversation,
+    event: &NyxbotEvent,
+    with_media: bool,
+) -> AppResult<()> {
     let turn = engine::live_turn(row, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(missing)?;
@@ -66,10 +75,11 @@ pub(super) async fn validate_event(
         || event.conversation_id.as_deref() != Some(&row.id)
         || event.turn_id.as_deref() != Some(&turn.turn_id)
         || turn.channel_event_id.as_deref() != Some(&event.id)
-        || !event
-            .media
-            .as_ref()
-            .is_some_and(|m| m.guest && !m.interrupted)
+        || (with_media
+            && !event
+                .media
+                .as_ref()
+                .is_some_and(|m| m.guest && !m.interrupted))
         || turn.channel_context.as_ref().is_none_or(|c| {
             !c.guest
                 || c.org_origin.is_some()
@@ -108,7 +118,7 @@ pub(super) async fn validate_event(
     Ok(())
 }
 
-async fn for_turn(
+pub(super) async fn for_turn(
     db: &Database,
     row: &AssistantConversation,
     id: &str,

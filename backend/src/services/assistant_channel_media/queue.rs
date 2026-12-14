@@ -71,7 +71,10 @@ pub async fn notice_in_session(
 /// early rollback drain. No feature flag, provider call or owner request runs.
 pub async fn convert_queued(db: &Database, before: DateTime<Utc>) -> AppResult<u64> {
     let cutoff = bson::DateTime::from_chrono(before);
+    // The dotted predicate selects the partial index. Both conditions must
+    // still hold on the same event.
     let candidates:Vec<AssistantConversation> = db.collection::<AssistantConversation>(CONVERSATIONS).find(doc! {
+        "pending_events.media_sent_at":{"$exists":true},
         "pending_events":{"$elemMatch":{"media_event_ids.0":{"$exists":true},"media_sent_at":{"$lte":cutoff}}}
     }).sort(doc! {"pending_events.media_sent_at":1,"_id":1}).limit(50).await?.try_collect().await?;
     let mut removed = 0;

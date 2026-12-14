@@ -2,8 +2,7 @@ import { VoiceRippleBanner } from "./avatar/voice-ripple-banner";
 import { AgentAvatar, type AvatarAgent } from "./nyxbot-agent-avatar";
 import { resolveAvatar,resolveProcess } from "@/lib/assistant/agent-avatar-model";
 import { useAgentAvatarsEnabled } from "@/hooks/use-agent-avatars";
-import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { translateUi } from "@/i18n/use-ui-translation";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -27,8 +26,9 @@ import {
 } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { useAppForm } from "@/components/ui/form";
-import { metricLabel } from "@/schemas/billing-metrics";
+import { metricLabel, PRICE_FRACTIONAL_DIGITS } from "@/schemas/billing-metrics";
 import { api } from "@/lib/api-client";
+import { formatCreditAmount } from "@/lib/credits";
 import { useAuthStore } from "@/stores/auth-store";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
@@ -43,12 +43,18 @@ import {
 function tariff(option: VoiceOption) {
   if (option.key_source === "own" && !option.pricing) {
     const tokens = option.reported_token_pricing;
-    const extras = tokens
+    const prices = tokens
       ? [tokens, ...tokens.components].filter(
           (p) => p.sync_status === "synced" && p.metric.includes("tokens"),
         )
       : [];
-    return `No NyxID ${extras.length ? "duration" : "voice"} charge; your provider's charges still apply${extras.map((p) => translateUi("; {{rate}} credits per reported {{metric}}", { rate: p.credits_per_unit, metric: metricLabel(p.metric, 1) })).join("")}`;
+    return {
+      prices,
+      reported: true,
+      notice: prices.length
+        ? translateUi("No NyxID duration charge; your provider's charges still apply")
+        : translateUi("No NyxID voice charge; your provider's charges still apply"),
+    };
   }
   const prices = option.pricing
     ? [option.pricing, ...option.pricing.components]
@@ -68,19 +74,46 @@ function tariff(option: VoiceOption) {
         )),
   );
   return duration
-    ? `${duration.credits_per_unit} credits per second${extras.map((p) => ` plus ${p.credits_per_unit} credits per ${p.metric === "requests" ? "start" : metricLabel(p.metric, 1)}`).join("")}`
-    : translateUi("Voice tariff unavailable");
+    ? { prices: [duration, ...extras] }
+    : { prices: [], notice: translateUi("Voice tariff unavailable") };
+}
+
+function voiceRateText(
+  price: { metric: string; credits_per_unit: string },
+  reported?: boolean,
+): string {
+  const amount = formatCreditAmount(price.credits_per_unit, PRICE_FRACTIONAL_DIGITS);
+  if (price.metric === "voice_seconds")
+    return translateUi("Call duration: {{amount}} per second", { amount });
+  if (price.metric === "requests")
+    return translateUi("Call start: {{amount}} per start", { amount });
+  const metric = metricLabel(price.metric, 1);
+  return reported
+    ? translateUi("{{metric}}: {{amount}} per reported token", { amount, metric })
+    : translateUi("{{metric}}: {{amount}} per token", { amount, metric });
 }
 
 function VoiceCreditUsage({ option }: { option: VoiceOption }) {
   useUiTranslation();
+  const { prices, notice, reported } = tariff(option);
   return (
     <details className="mt-3 text-14 text-text-tertiary">
       <summary className="cursor-pointer">{translateUi("Credit usage")}</summary>
-      <p className="mt-2">
-        {tariff(option)}{translateUi(". Paid by")}{" "}
-        {option.billing_owner === "organization" ? translateUi("the organization") : translateUi("you")}.
-      </p>
+      <div className="mt-2 space-y-1">
+        {notice && <p>{notice}</p>}
+        {prices.length > 0 && (
+          <ul role="list">
+            {prices.map((price) => (
+              <li key={price.metric}>{voiceRateText(price, reported)}</li>
+            ))}
+          </ul>
+        )}
+        <p>
+          {option.billing_owner === "organization"
+            ? translateUi("Paid by the organization.")
+            : translateUi("Paid by you.")}
+        </p>
+      </div>
       <p className="mt-1">{translateUi("Assistant tasks are billed separately. Muting keeps the call running and billed.")}{" "}
         {option.billing_owner === "organization"
           ? translateUi("Charges are recorded against the organization's credits.")
@@ -246,6 +279,7 @@ export function VoicePanel({
           choices.find((o) => o.available && o.default_model) ??
           choices.find((o) => o.available));
   const isGrok = option?.voice.protocol === "xai_realtime";
+  const startNewCall = !isGrok && voice.hasConnected;
   const inputMode =
     active && callPreferences
       ? callPreferences.input_mode
@@ -281,13 +315,14 @@ export function VoicePanel({
       : voice.connectionStatus === "audio"
         ? "Preparing audio"
         : voice.connectionStatus === "reconnecting"
-          ? "Reconnecting"
+          ? translateUi("Reconnecting")
           : "Connecting"
     : voice.snapshot?.session.state === "active"
       ? "Connected"
       : voice.snapshot?.session.state === "closing"
         ? "Ending"
         : "Ready";
+  const initialConnection = voice.starting && voice.connectionStatus !== "reconnecting";
   const microphoneMuted = voice.snapshot?.session.muted ?? false;
   const canTalk =
     voice.connected &&
@@ -541,7 +576,7 @@ export function VoicePanel({
         <div className="flex min-h-9 flex-wrap items-center gap-1 border-b border-hairline pb-1.5">
           <span role="status" className="min-w-0 flex-1 text-primary">
             {active
-              ? voice.starting
+              ? initialConnection
                 ? translateUi("Connecting…")
                 : status
               : options.isPending
@@ -690,7 +725,7 @@ export function VoicePanel({
             className="text-destructive"
             aria-label={
               active
-                ? voice.starting
+                ? initialConnection
                   ? translateUi("Cancel voice connection")
                   : translateUi("End call")
                 : translateUi("Close voice")
@@ -759,7 +794,9 @@ export function VoicePanel({
           !loadingError &&
           !preparingCapture &&
           !voice.conflictSession && (
-            <Button size="sm" variant="outline" onClick={() => void start()}>{translateUi("Retry voice")}</Button>
+            <Button size="sm" variant="outline" onClick={() => void start()}>
+              {startNewCall ? translateUi("Start a new call") : translateUi("Retry voice")}
+            </Button>
           )}
         {voice.snapshot?.session.idle_warning && (
           <p role="status" className="mt-1 text-warning">{translateUi("Speak to keep this call open. It will end shortly.")}</p>
@@ -999,7 +1036,11 @@ export function VoicePanel({
               void start();
             }}
           >
-            <Mic className="h-4 w-4" />{translateUi("Start voice")}</Button>
+            <Mic className="h-4 w-4" />
+            {startNewCall
+              ? translateUi("Start a new call")
+              : translateUi("Start voice")}
+          </Button>
         ) : (
           <>
             {inputMode === "push_to_talk" && (

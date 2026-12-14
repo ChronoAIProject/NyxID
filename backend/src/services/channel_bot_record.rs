@@ -16,6 +16,7 @@ pub(super) const FIELDS: &[&str] = &[
     "app_secret_encrypted",
     "lark_verification_token_encrypted",
     "lark_encrypt_key_encrypted",
+    "forward_url_encrypted",
 ];
 
 fn invalid() -> AppError {

@@ -2,6 +2,7 @@
 //! HTTP adapters subscribe to events; execution owns its permit and persistence.
 use crate::models::assistant_agent::AssistantAgent;
 use crate::models::assistant_conversation::TurnOrigin;
+use crate::services::assistant_continuation::ContinuationPolicy;
 use crate::services::assistant_nyxagent::{excerpt, identifier};
 use crate::services::{assistant_group_service as groups, assistant_team_service as team};
 use chrono::{DateTime, Utc};
@@ -1645,7 +1646,11 @@ async fn drive_owner_turn(
         } else { None };
         if result.error.as_ref().is_some_and(|error| !super::assistant_model_observer::is_policy_failure(error.code)) && !executor_lost(&result) && let Some(mut terminal) = confirmation.and_then(|confirmed| confirmed.terminal) {
             if let Some(prepared) = &instruction_context { terminal.text = prepared.redact(&terminal.text); }
-            if terminal.error.is_none() || result.text.is_empty() { result = terminal; }
+            // A terminal success won the race and carries a reusable binding.
+            // An acknowledgement of our own cancellation is still a hand-off.
+            let handoff_cancel = result.error.as_ref().is_some_and(engine::TurnError::is_machine_handoff)
+                && terminal.error.as_ref().is_some_and(|error| error.code == "cancelled");
+            if terminal.error.is_none() || (result.text.is_empty() && !handoff_cancel) { result = terminal; }
         }
     }
     if result
@@ -1730,6 +1735,10 @@ async fn drive_owner_turn(
 
 /// Bound on the queue's own writes: a stalled write must not hold capacity.
 const QUEUE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a turn has to write its final reply after a machine hand-off before the
+/// worker interrupts it. Long enough for a slower model's short reply, so the
+/// usual path keeps the upstream session.
+pub(crate) const MACHINE_HANDOFF_GRACE: chrono::Duration = chrono::Duration::seconds(20);
 
 pub(crate) fn turn_remaining(row: &AssistantConversation) -> Duration {
     let cap = stream_bounds().turn_cap;
@@ -1952,6 +1961,15 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                         )
                         .into();
                         return error;
+                    }
+                    // Give the tool result (or owner_in_control refusal) time
+                    // to elicit a terminal response and commit the session.
+                    // The same deadline follows the turn across replicas.
+                    if let Some(handoff) = &turn.machine_handoff
+                        && (turn.queued_at.is_some()
+                            || Utc::now() - handoff.requested_at >= MACHINE_HANDOFF_GRACE)
+                    {
+                        return TurnError::internal("turn_timeout", "machine_handoff");
                     }
                     Ok(false)
                 }
@@ -2508,7 +2526,7 @@ async fn execute_turn_inner(
             .await
             .map_err(proxy_turn_error)?;
         Some(
-            super::assistant_platform_model::selection_plan(state, &row.user_id, &row.model)
+            super::assistant_platform_model::selected_manifest(state, &row.user_id, &row.model)
                 .await
                 .map_err(proxy_turn_error)?,
         )
@@ -2536,6 +2554,7 @@ async fn execute_turn_inner(
         String::new()
     };
     let turn = row.active_turn.as_ref().expect("claimed turn");
+    let handoff_fact = Box::pin(super::assistant_channel_media::handoff::run(state, row)).await;
     let run_deadline = if let Some(run_id) = turn
         .trigger_run_id
         .as_ref()
@@ -2675,7 +2694,7 @@ async fn execute_turn_inner(
     );
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
-    let (authoring, system_skills_enabled) =
+    let (authoring, system_skills_enabled, own_models) =
         crate::services::assistant_system_skills_service::guidance_flags(
             &state.db,
             &row.user_id,
@@ -2684,7 +2703,7 @@ async fn execute_turn_inner(
         .await
         .unwrap_or_else(|_| {
             tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
-            (false, false)
+            (false, false, false)
         });
     let guidance = if !authoring {
         ""
@@ -2702,6 +2721,15 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if own_models
+        && !row.is_subagent()
+        && super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
+            .await
+            .unwrap_or(false)
+    {
+        guidance.push_str("\nFor questions about using a personal model key, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+    }
+
     let system_guidance = crate::services::assistant_system_skills_service::guidance(
         &state.db,
         &row.user_id,
@@ -2942,10 +2970,9 @@ async fn execute_turn_inner(
         Value::Null
     };
     let capabilities = match platform_plan.as_ref() {
-        Some(plan) => super::assistant_platform_model::image_capabilities(
-            capabilities,
-            plan.image_limits().as_ref(),
-        ),
+        Some(plan) => {
+            super::assistant_platform_model::image_capabilities(capabilities, plan.image_limits())
+        }
         None => capabilities,
     };
     let image_notice = if model_text_only {
@@ -3213,6 +3240,9 @@ async fn execute_turn_inner(
                 continuations.count == 0 || binding.is_none(),
             );
             let mut body = engine::upstream_body(&row.model, &input, binding.as_deref(), &prompt);
+            if let Some(fact) = &handoff_fact {
+                body["instructions"] = json!(format!("{prompt}\n\n{fact}"));
+            }
             if row.guest_model_setup {
                 body["input"] = json!(super::assistant_guest_model_setup::INSTRUCTION);
                 body["instructions"] = json!(super::assistant_guest_model_setup::INSTRUCTION);

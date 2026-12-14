@@ -1,7 +1,7 @@
 import { ApiError } from "@/lib/api-client";
 import type { ApiKey } from "@/types/api";
 
-// Verification and auth errors defined in backend/src/errors/mod.rs.
+// Verification and auth errors defined in nyxid-core/src/errors/mod.rs.
 const VERIFICATION_ERROR_CODES: ReadonlySet<number> = new Set([
   1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 2000, 2001, 10000,
   10001, 10003, 10005,

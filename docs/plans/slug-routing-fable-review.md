@@ -475,7 +475,7 @@ sections 3 and 4 above, this section wins.
    `choose_default` reason. This supersedes the "one determinism fix"
    wording in section 3.6.
 3. **No numeric codes allocated here.** The 11800-11809 suggestion in
-   section 3.3 is withdrawn. `backend/src/errors/mod.rs` is the registry and
+   section 3.3 is withdrawn. `nyxid-core/src/errors/mod.rs` is the registry and
    allocation happens at implementation.
 4. **Platform mapping.** Same-row fallback reuses the existing validated
    master-credential predicate and authorization path. An admin-configured

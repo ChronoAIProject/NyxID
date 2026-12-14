@@ -25,6 +25,7 @@ import { GroupedDetailContext } from "@/lib/grouped-detail";
 import { GroupedDraftBoundary, GroupedDraftDialog, GroupedDraftNavigation } from "@/components/ui/grouped-drafts";
 import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { CollaborationGuestControls } from "./collaboration-guest-controls";
+import { GuestHandoff } from "./guest-handoff";
 import { GuestReadiness } from "./guest-readiness";
 import { ShareAgentDialog, SharedAgentMemory, SharedAgentProfile, SharedConsentCards } from "./shared-agent-controls";
 import { AgentSkills } from "./agent-skills";
@@ -131,6 +132,7 @@ import {
 } from "@/lib/assistant/nyxbot-labels";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { OwnModels } from "./own-models";
 import { ModelSelect } from "@/components/assistant/nyxbot-access-controls";
 import { formatDateTime } from "@/lib/utils";
 import {
@@ -671,6 +673,9 @@ function AgentDetailsContent({
                                       disabled={readOnly}
                                     />
                                   ) : null}
+                                  {agent.owner_kind !== "org" && !agent.share_role && selected === "grants" && (
+                                    <GuestHandoff agentId={agent.id} disabled={readOnly} />
+                                  )}
                                   {canManageGuests ? (
                                     <AgentOperationScopes
                                       agentId={agent.id}
@@ -767,7 +772,9 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   useUiTranslation();
   const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const modelControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const advancedControls = modelPolicy || modelControls;
+  const ownKeys = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const advancedControls = modelPolicy || modelControls || ownKeys;
   const update = useUpdateNyxBotAgent();
   const models = useNyxAgentModels(advancedControls, { agentId: agent.id });
   const navigate = useContext(DrawerNavigationContext);
@@ -915,6 +922,10 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         disabled={readOnly}
                         onChange={field.onChange}
                       />
+                      {models.ownProviders && !readOnly && <>
+                        <Button type="button" variant="ghost" onClick={() => setOwnOpen(true)}>{translateUi("Use your own key")}</Button>
+                        <OwnModels providers={models.ownProviders} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={field.onChange} />
+                      </>}
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Used by this agent's new threads. Each thread can switch from its composer.")}</FormDescription>
                       <FormMessage role="alert" className="basis-full text-13" />
                     </FormItem>

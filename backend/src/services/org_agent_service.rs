@@ -569,6 +569,17 @@ pub async fn resolve_org(db: &Database, actor: &str, selector: &str) -> AppResul
 
 pub async fn visible_owners(db: &Database, actor: &str) -> AppResult<Vec<String>> {
     let memberships = org_service::list_memberships_for_member(db, actor, false).await?;
+    visible_membership_owners(db, actor, &memberships).await
+}
+
+pub(super) async fn visible_membership_owners(
+    db: &Database,
+    actor: &str,
+    memberships: &[crate::models::org_membership::OrgMembership],
+) -> AppResult<Vec<String>> {
+    if memberships.is_empty() {
+        return Ok(vec![actor.to_owned()]);
+    }
     let ids: Vec<_> = memberships.iter().map(|m| &m.org_user_id).collect();
     let mut owners: Vec<String> = db
         .collection::<User>(USERS)

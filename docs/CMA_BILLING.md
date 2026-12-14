@@ -239,7 +239,7 @@ Application errors use the existing envelope `{"error":"...","error_code":1004,"
 Axum JSON/body rejections may instead return plain text: malformed JSON is 400,
 an unsupported content type is 415, invalid field types or unknown fields are
 422, and an oversized body is 413. Correct those requests before retrying.
-The authoritative numeric registry is `backend/src/errors/mod.rs`; clients must
+The authoritative numeric registry is `nyxid-core/src/errors/mod.rs`; clients must
 branch on both HTTP status and `error`. The exact exclusion contract below is
 the sole exception that also pins `message` for compatibility with the CMA client:
 

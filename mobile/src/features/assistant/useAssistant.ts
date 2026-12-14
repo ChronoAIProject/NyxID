@@ -1,3 +1,4 @@
+import { savedLiveReply } from "./assistantLiveRow";
 import { localizedError } from "../../i18n/localizedError";
 import { useLocalizedState } from "../../i18n/useLocalizedState";
 import { translateApp } from "../../i18n/appTranslation";
@@ -38,6 +39,7 @@ import {
   selectAssistantHistoryTarget,
 } from "./assistantHistoryTarget";
 import {
+  applyAssistantCheckpoint,
   applyAssistantEvent,
   emptyLiveReply,
   type AssistantLiveReply,
@@ -117,6 +119,7 @@ export function useAssistant(
   const recoverSequence = useRef(0);
   const indexSequence = useRef(0);
   const cancelStream = useRef<((outcome?: "cancelled" | "error") => void) | undefined>(undefined);
+  const streamHistory = useRef<((page: AssistantHistory) => void) | undefined>(undefined);
   const sendLock = useRef(false);
   const sendOperation = useRef<object | undefined>(undefined);
   const decisionLock = useRef(false);
@@ -208,7 +211,7 @@ export function useAssistant(
   }, [agentId]);
 
   const refreshHistory = useCallback(
-    (id: string, beforeSeq?: number, replace = false) => {
+    (id: string, beforeSeq?: number, replace = false): Promise<AssistantHistory | undefined> => {
       if (
         !mounted.current ||
         !activeRef.current ||
@@ -226,6 +229,12 @@ export function useAssistant(
         pending.sequence === historySequence.current
       )
         return pending.promise;
+
+      if (!beforeSeq && pending?.id === id && pending.beforeSeq) {
+        return pending.promise.catch(() => undefined).then(() =>
+          refreshHistory(id, undefined, replace),
+        );
+      }
 
       cancelHistory();
       const sequence = historySequence.current;
@@ -256,6 +265,7 @@ export function useAssistant(
           setDeniedThread(undefined);
           updateHistory(merged);
           setRecoveryRequired(false);
+          if (!beforeSeq) streamHistory.current?.(page);
           return merged;
         })
         .catch((cause: unknown) => {
@@ -448,7 +458,10 @@ export function useAssistant(
             "Connection interrupted. The assistant may still be working. Refresh or open its history before sending again.",
           )
         : undefined;
+  const awaitingReplyHistory = Boolean(live?.terminal && live.conversationId === conversationId &&
+    live.turnId && !savedLiveReply(history?.messages ?? [], live));
   const needsPolling =
+    awaitingReplyHistory ||
     unresolvedInterruption ||
     !!history?.conversation.active_turn ||
     !!history?.acknowledgements.some((row) => row.status === "pending") ||
@@ -541,8 +554,11 @@ export function useAssistant(
       setError(undefined);
       setInputText(text);
       setInputAttachments(uploads?.attachments ?? []);
-      let reply = emptyLiveReply();
       let id = selected.current ?? uploads?.conversationId;
+      let reply: AssistantLiveReply = {
+        ...emptyLiveReply(),
+        localReplyKey: createIdempotencyKey("assistant-reply", id ?? agentId ?? "draft"),
+      };
       if (id) reply.conversationId = id;
       setLive(reply);
       let keepDraft = false;
@@ -552,6 +568,28 @@ export function useAssistant(
         selected.current = id;
         setConversationId(id);
         adopt.current?.(id);
+      };
+      let settled = false;
+      const refreshGap = () => {
+        if (id) void refreshHistory(id, undefined, true).catch(() => undefined);
+      };
+      // Apply polls and gap reads to the same state the next SSE callback will use.
+      streamHistory.current = (page) => {
+        if (controller.signal.aborted || epoch.current !== localEpoch ||
+            page.conversation.id !== id || reply.terminal) return;
+        const turn = page.conversation.active_turn;
+        const saved = !turn && savedLiveReply(page.messages, reply);
+        if (saved) {
+          settled = true;
+          sample?.finish(saved.status === "completed" ? "completed" : saved.error_code === "cancelled" ? "cancelled" : "error");
+          controller.abort();
+          return;
+        }
+        const restored = applyAssistantCheckpoint(reply, turn);
+        if (restored === reply) return;
+        reply = restored;
+        setLive(reply);
+        if (reply.recovery) refreshGap();
       };
       try {
         await streamAssistantTurn(
@@ -565,9 +603,10 @@ export function useAssistant(
             attachmentIds: uploads?.attachmentIds,
           },
           (event) => {
-            if (!mounted.current || epoch.current !== localEpoch) return;
+            if (!mounted.current || epoch.current !== localEpoch || controller.signal.aborted) return;
             const previous = reply;
             reply = applyAssistantEvent(reply, event);
+            if (reply === previous) return;
             if (event.event === "turn.status") {
               id = event.conversation_id;
               selected.current = id;
@@ -576,19 +615,25 @@ export function useAssistant(
             } else if (!reply.conversationId) {
               throw localizedError("Assistant did not identify the conversation.");
             }
-            if (reply !== previous) sample?.observe(event, reply);
+            if (!previous.recovery && reply.recovery) refreshGap();
+            sample?.observe(event, reply);
             setLive(reply);
           },
           controller,
-          () => {
+          (responseId) => {
             admitted = true;
             sample?.admitted();
+            if (!id && responseId) {
+              id = responseId;
+              reply = { ...reply, conversationId: id };
+            }
             // The server has already claimed the files, even if SSE fails later.
             adoptKnownDraft();
           },
           sample ? () => sample.finish("timeout") : undefined,
         );
       } catch (cause) {
+        if (settled) return true;
         sample?.finish("error");
         if (mounted.current && epoch.current === localEpoch) {
           if (isAgentAccessRefusal(cause)) void refreshAgents.current();
@@ -610,11 +655,14 @@ export function useAssistant(
           }
         }
       } finally {
-        if (cancelStream.current === cancel) cancelStream.current = undefined;
+        if (cancelStream.current === cancel) {
+          cancelStream.current = undefined;
+          streamHistory.current = undefined;
+        }
         if (sendOperation.current === operation) sendLock.current = false;
         try {
           if (mounted.current && epoch.current === localEpoch) {
-            if (id && selected.current === id)
+            if (!settled && id && selected.current === id)
               await refreshHistory(id, undefined, true).catch(() => undefined);
             if (mounted.current && epoch.current === localEpoch)
               await refreshIndex().catch(() => undefined);
@@ -627,7 +675,8 @@ export function useAssistant(
             if (mounted.current) {
               setSending(false);
               if (epoch.current === localEpoch) {
-                setLive(undefined);
+                const persisted = savedLiveReply(latestHistory.current?.messages ?? [], reply);
+                if (persisted || !reply.turnId || !reply.textCursor) setLive(undefined);
                 setInputText(undefined);
                 setInputAttachments([]);
               }
@@ -878,13 +927,16 @@ export function useAssistant(
 
   async function loadOlder() {
     const id = selected.current;
-    const before = latestHistory.current?.before_seq;
-    if (!id || !before || loadingOlder) return;
+    const currentHistory = latestHistory.current;
+    const before = currentHistory?.before_seq;
+    if (!id || !currentHistory || !before || loadingOlder) return false;
+    const firstSeq = currentHistory.messages[0]?.seq ?? before;
     const localEpoch = epoch.current;
     const operation = reopenSequence.current;
     setLoadingOlder(true);
     try {
-      await refreshHistory(id, before);
+      const history = await refreshHistory(id, before);
+      return (history?.messages[0]?.seq ?? firstSeq) < firstSeq;
     } catch (cause) {
       if (
         mounted.current &&
@@ -893,6 +945,7 @@ export function useAssistant(
         reopenSequence.current === operation
       )
         setError(() => (errorMessage(cause)));
+      return false;
     } finally {
       if (
         mounted.current &&

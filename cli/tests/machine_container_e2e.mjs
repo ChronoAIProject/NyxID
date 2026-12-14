@@ -309,7 +309,7 @@ CHECK`,cwd:'/workspace',services:[],timeout_secs:10});
    req.on('end',()=>{
     const body=Buffer.concat(chunks);
     const note=new URLSearchParams(body.toString('utf8')).get('note');
-    pastePosts.push({bodyHash:hash(body),length:note?.length,fieldHash:note===null?null:hash(note)});
+    pastePosts.push({note,bodyHash:hash(body),length:note?.length,fieldHash:note===null?null:hash(note)});
     res.writeHead(204).end();
    });
    return;
@@ -1156,14 +1156,31 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
   }
   for(const chunk of plan.chunks)sendOwnerBinary(11,'type_text',{text:chunk});
   sendOwnerBinary(11,'click',{x:Number(pasteReady.submit_x),y:Number(pasteReady.submit_y),button:'left',count:1});
-  await waitFor(()=>pastePosts.length>postsBefore,`${label} Chromium form POST`,45000);
+  let errors;
+  try{
+   await waitFor(()=>pastePosts.length>postsBefore,`${label} Chromium form POST`,45000);
+  }finally{
+   errors=pasteInputErrors(errorsBefore);
+   if(errors.length)console.error(label,'input_error',JSON.stringify(errors));
+  }
   const expected=text.replaceAll('\n','\r\n');
-  assert.deepEqual(pastePosts[postsBefore],{
+  const {note,...posted}=pastePosts[postsBefore];
+  const expectedPost={
    bodyHash:hash(new URLSearchParams({note:expected}).toString()),
    length:expected.length,
    fieldHash:hash(expected),
-  },`${label} submitted paste`);
-  assert.deepEqual(pasteInputErrors(errorsBefore),[],`${label} input refusals`);
+  };
+  if(note!==expected||posted.bodyHash!==expectedPost.bodyHash){
+   let index=0;
+   while(index<expected.length&&note?.[index]===expected[index])index++;
+   const context=value=>value?.slice(Math.max(0,index-40),index+41)??null;
+   console.error(label,'paste mismatch',JSON.stringify({
+    postedLength:note?.length??null,expectedLength:expected.length,firstDifference:note===expected?null:index,
+    posted:context(note),expected:context(expected),
+   }));
+  }
+  assert.deepEqual(posted,expectedPost,`${label} submitted paste`);
+  assert.deepEqual(errors,[],`${label} input refusals`);
  }
  // Unfocused non-ASCII paste must not silently succeed: Chromium never requests
  // CLIPBOARD text when no editable field is focused, so the node must emit

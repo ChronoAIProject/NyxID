@@ -78,6 +78,43 @@ it("shares one stream, delivers its events, and closes it with the last listener
   expect(getNyxAgentLiveStatus()).toBe("idle");
 });
 
+it("opens only the surviving live subscription when a view immediately remounts", async () => {
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    requests.push(endpoint);
+    return sse([{ type: "ready" }]);
+  };
+  const first = listenNyxAgentLive(() => undefined);
+  first();
+  const listener = vi.fn();
+  const stop = listenNyxAgentLive(listener);
+  await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce());
+  expect(requests).toEqual(["/assistant/nyxagent/live"]);
+  stop();
+});
+
+it("cancels a live response that arrives after the last listener leaves", async () => {
+  vi.useFakeTimers();
+  const cancel = vi.fn();
+  let deliver!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { deliver = resolve; });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    requests.push(endpoint);
+    return pending;
+  };
+  const listener = vi.fn();
+  const stop = listenNyxAgentLive(listener);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(requests).toHaveLength(1);
+  stop();
+  deliver(new Response(new ReadableStream({ cancel }), {
+    headers: { "content-type": "text/event-stream" },
+  }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(listener).not.toHaveBeenCalled();
+  expect(getNyxAgentLiveStatus()).toBe("idle");
+});
+
 it("reconnects a silent live stream and cancels its old reader", async () => {
   vi.useFakeTimers();
   const cancel = vi.fn();

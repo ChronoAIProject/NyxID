@@ -1,3 +1,5 @@
+export const ASSISTANT_LAYOUT_ID = "assistantLayout";
+
 export const ASSISTANT_SHELL_ROUTES = [
   "/assistant",
   "/assistant/learn",

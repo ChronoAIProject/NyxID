@@ -5,6 +5,7 @@ import { test } from "../e2e/production-policy-fixture";
 const machinePath = "/assistant/machines?machine=fixture-machine&section=overview";
 const shellId = "#nyxid-boot-shell";
 const languages = ["en", "zh-CN", "zh-TW"];
+const retryTimeout = 10_000;
 const manifest = JSON.parse(fs.readFileSync("dist/.vite/manifest.json", "utf8")) as
   Record<string, { file: string }>;
 const main = `**/${manifest["index.html"]!.file}`;
@@ -21,17 +22,23 @@ function documentRequests(page: Page) {
   return urls;
 }
 
-async function expectBootShell(page: Page) {
+async function expectLoading(page: Page, loadingText = "Loading NyxID") {
   const shell = page.locator(`#root > ${shellId}`);
-  await expect(shell).toHaveCount(1);
-  await expect(shell.getByRole("heading", { name: "NyxID" })).toBeVisible();
-  const status = shell.getByRole("status");
-  await expect(status).toHaveAttribute("aria-live", "polite");
-  const retry = shell.getByRole("link", { name: "Retry 重试 重試" });
+  await expect(shell.locator('img[src="/nyxid-coloured-icon.svg"]')).toBeVisible();
+  await expect(shell.getByRole("status")).toMatchAriaSnapshot(`- status: ${loadingText}`);
+  await expect(shell.locator("#nyxid-boot-retry")).toBeHidden();
+  await expect(shell.locator(".boot-slow")).toBeHidden();
+}
+
+async function expectRecovery(page: Page, visibleLanguages = ["en"]) {
+  const shell = page.locator(`#root > ${shellId}`);
+  const retry = shell.getByRole("link");
+  await expect(retry).toBeVisible({ timeout: retryTimeout });
   await expect(retry).toHaveAttribute("href", "");
   for (const language of languages) {
-    await expect(status.locator(`[lang="${language}"]`)).toBeVisible();
-    await expect(retry.locator(`[lang="${language}"]`)).toBeVisible();
+    const visible = visibleLanguages.includes(language);
+    await expect(shell.locator(`.boot-slow [lang="${language}"]`)).toBeVisible({ visible });
+    await expect(retry.locator(`[lang="${language}"]`)).toBeVisible({ visible });
   }
   return retry;
 }
@@ -53,11 +60,11 @@ test("wrong-MIME entry leaves a keyboard Retry that reloads the document", async
   const response = await page.goto(`${machinePath}#fixture`);
   expect(response?.headers()["content-security-policy"]).toContain("script-src-attr 'none'");
   await rejected;
-  const retry = await expectBootShell(page);
+  await expectLoading(page);
 
   // Compare the same observation window as the incident reproduction.
   await new Promise<void>((resolve) => setTimeout(resolve, 17_000));
-  await expect(retry).toBeVisible();
+  const retry = await expectRecovery(page);
   expect(navigations).toEqual([machinePath]);
   expect(responses).toBe(1);
   expect(apiRequests).toBe(0);
@@ -70,7 +77,7 @@ test("wrong-MIME entry leaves a keyboard Retry that reloads the document", async
     page.keyboard.press("Enter"),
   ]);
   await expect(page).toHaveURL((url) => url.pathname + url.search === machinePath && !url.hash);
-  await expect(retry).toBeVisible();
+  await expect(retry).toBeVisible({ timeout: retryTimeout });
   expect(navigations).toEqual([machinePath, machinePath]);
   expect(responses).toBe(2);
   expect(apiRequests).toBe(0);
@@ -82,7 +89,8 @@ test("wrong-MIME entry leaves a keyboard Retry that reloads the document", async
   expect(navigations.filter((url) => url === machinePath)).toHaveLength(3);
 });
 
-test("an aborted entry leaves the static shell visible", async ({ page }) => {
+test("an aborted entry reveals recovery in the saved language", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("nyxid.language", "zh-Hant"));
   let aborted = false;
   await page.route(main, (route) => {
     aborted = true;
@@ -90,7 +98,27 @@ test("an aborted entry leaves the static shell visible", async ({ page }) => {
   });
   await page.goto(machinePath);
   expect(aborted).toBe(true);
-  await expectBootShell(page);
+  await expectLoading(page, "正在載入 NyxID");
+  await expectRecovery(page, ["zh-TW"]);
+});
+
+test.describe("with a Simplified Chinese browser", () => {
+  test.use({ locale: "zh-SG", contextOptions: { reducedMotion: "reduce" } });
+
+  test("reveals recovery in the browser language under reduced motion", async ({ page }) => {
+    await page.route(main, (route) => route.abort());
+    await page.goto(machinePath);
+    await expectLoading(page, "正在加载 NyxID");
+    await expectRecovery(page, ["zh-CN"]);
+  });
+});
+
+test("a failed language script leaves all recovery translations available", async ({ page }) => {
+  await page.route("**/assets/app-entry-hint-*.js", (route) => route.abort());
+  await page.route(main, (route) => route.abort());
+  await page.goto(machinePath);
+  await expectLoading(page);
+  await expectRecovery(page, languages);
 });
 
 test("the shell remains until the first React commit", async ({ page }) => {
@@ -101,7 +129,16 @@ test("the shell remains until the first React commit", async ({ page }) => {
   await page.goto(machinePath, { waitUntil: "commit" });
   await requested;
   try {
-    await expectBootShell(page);
+    await expectLoading(page);
+    const shell = page.locator(shellId);
+    const firstPaint = await shell.screenshot();
+    const withoutText = await shell.screenshot({ style: `${shellId} * { color: transparent !important; }` });
+    expect(firstPaint.equals(withoutText), "The loading shell should paint only the icon").toBe(true);
+    await page.keyboard.press("Tab");
+    await expect(page.locator("#nyxid-boot-retry")).not.toBeFocused();
+    // Keep the app pending into the delay, then let the real entry commit.
+    await page.waitForTimeout(3_000);
+    await expectLoading(page);
   } finally {
     resume();
   }
@@ -118,13 +155,13 @@ test("manual navigation after lazy-entry exhaustion keeps automatic recovery cap
   await page.route(appEntry, (route) => route.fulfill({ status: 404, body: "Missing fixture asset" }));
   await page.goto(machinePath, { waitUntil: "commit" });
   await expect.poll(() => boots.length).toBe(1);
-  const retry = await expectBootShell(page);
+  const retry = await expectRecovery(page);
   expect(navigations).toEqual([machinePath, machinePath]);
   await expect(page.getByText("NyxID could not load interactive controls.")).toHaveCount(0);
 
   await retry.click();
   await expect.poll(() => boots.length).toBe(2);
-  await expect(retry).toBeVisible();
+  await expect(retry).toBeVisible({ timeout: retryTimeout });
   await expect(page.getByText("NyxID could not load interactive controls.")).toHaveCount(0);
   expect(navigations).toEqual([machinePath, machinePath, machinePath]);
 });
@@ -136,14 +173,15 @@ test.describe("without JavaScript", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     const navigations = documentRequests(page);
     await page.goto(`${machinePath}#fixture`);
-    const retry = await expectBootShell(page);
+    const retry = page.getByRole("link", { name: "Retry 重试 重試" });
+    await expect(retry).toBeVisible({ timeout: 1_000 });
     for (const language of languages)
       await expect(page.locator(`${shellId} noscript [lang="${language}"]`)).toBeVisible();
     await retry.focus();
     await Promise.all([page.waitForEvent("domcontentloaded"), page.keyboard.press("Enter")]);
     await expect(page).toHaveURL((url) => url.pathname + url.search === machinePath && !url.hash);
     expect(navigations).toEqual([machinePath, machinePath]);
-    await expect(retry).toBeVisible();
+    await expect(retry).toBeVisible({ timeout: 1_000 });
   });
 
   test("public pages show prerendered English and Chinese content", async ({ page }) => {

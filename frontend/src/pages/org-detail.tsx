@@ -70,7 +70,7 @@ import {
   type OrgDetailTab,
   parseTab,
 } from "@/lib/url-tabs";
-import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision } from "@/hooks/use-orgs";
+import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision, useRemovalImpact } from "@/hooks/use-orgs";
 import {
   useOrgMembers,
   useUpdateMember,
@@ -101,6 +101,38 @@ import { OrgAvatar } from "@/components/orgs/org-avatar";
 import { OrgDeveloperAppsTab } from "@/components/orgs/org-developer-apps-tab";
 import { OrgServiceAccountsTab } from "@/components/orgs/org-service-accounts-tab";
 import { connectionIconUrl } from "@/lib/connection-icon";
+
+function RemovalWarning({ impact }: { readonly impact: ReturnType<typeof useRemovalImpact> }) {
+  if (impact.isFetching) {
+    return <p role="status">{translateUi("Checking affected automations…")}</p>;
+  }
+  if (impact.isError || !impact.data) {
+    return (
+      <div role="alert" className="space-y-2 text-14">
+        <p>{translateUi("Could not check which automations may stop working.")}</p>
+        <Button variant="outline" onClick={() => void impact.refetch()}>{translateUi("Retry")}</Button>
+      </div>
+    );
+  }
+  const { bots, connections } = impact.data;
+  if (!bots.length && !connections.length) return null;
+  return (
+    <div role="alert" className="max-h-60 space-y-2 overflow-y-auto break-words text-14">
+      <p className="font-medium">{translateUi("These bots or automations using these connections may stop working. Review them before continuing.")}</p>
+      {[
+        { title: translateUi("Affected organization bots"), names: bots },
+        { title: translateUi("Affected organization connections"), names: connections },
+      ].map(({ title, names }) => names.length > 0 && (
+        <div key={title}>
+          <p>{title} ({names.length})</p>
+          <ul className="list-inside list-disc">
+            {names.map((name, index) => <li key={`${index}-${name}`}>{name}</li>)}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 export function OrgDetailPage() {
   useUiTranslation();
@@ -134,6 +166,7 @@ export function OrgDetailPage() {
   useBreadcrumbLabel(org?.display_name);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<MemberResponse | null>(null);
+  const impact = useRemovalImpact(orgId, leaveOpen ? currentUser?.id : revokeTarget?.user_id);
   const [scopeTarget, setScopeTarget] = useState<MemberResponse | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
@@ -351,10 +384,11 @@ export function OrgDetailPage() {
             <DialogTitle>{translateUi("Leave organization")}</DialogTitle>
             <DialogDescription>{translateUi("You will lose access to this organization’s shared services.")}</DialogDescription>
           </DialogHeader>
+          <RemovalWarning impact={impact} />
           {membershipDecision.error && <p role="alert">{membershipDecision.error.message}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setLeaveOpen(false)}>{translateUi("Cancel")}</Button>
-            <Button variant="destructive" disabled={membershipDecision.isPending} onClick={() =>
+            <Button variant="destructive" disabled={membershipDecision.isPending || impact.isFetching} onClick={() =>
               membershipDecision.mutate({ kind: "leave", id: orgId }, { onSuccess: () => void navigate({ to: "/orgs" }) })
             }>{translateUi("Leave organization")}</Button>
           </DialogFooter>
@@ -748,12 +782,14 @@ export function OrgDetailPage() {
                   ""}
               </span>{" "}{translateUi("from this organization? They will lose access to shared services immediately.")}</DialogDescription>
           </DialogHeader>
+          <RemovalWarning impact={impact} />
           <DialogFooter>
             <Button variant="outline" onClick={() => setRevokeTarget(null)}>{translateUi("Cancel")}</Button>
             <Button
               variant="destructive"
               onClick={() => void handleRevokeMember()}
               isLoading={removeMemberMutation.isPending}
+              disabled={impact.isFetching}
             >{translateUi("Remove")}</Button>
           </DialogFooter>
         </DialogContent>

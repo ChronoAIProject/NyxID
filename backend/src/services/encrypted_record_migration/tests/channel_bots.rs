@@ -50,13 +50,22 @@ fn legacy_field(field: &str) -> Vec<u8> {
     hex::decode(ciphertext).unwrap()
 }
 
-fn legacy(id: &str) -> Document {
+async fn legacy(id: &str) -> Document {
     let now = bson::DateTime::now();
     let mut row = doc! {"_id":id,"user_id":"owner","platform":"lark","platform_bot_id":"app","platform_bot_username":"fixture",
     "is_active":false,"status":"inactive","label":"test","created_at":now,"updated_at":now,"webhook_registered":false,
     "webhook_secret_hash":hex::encode(Sha256::digest(b"webhook_secret_encrypted")),"unmodeled_field":42};
     for &field in FIELDS {
-        let bytes = legacy_field(field);
+        let bytes = if field == "forward_url_encrypted" {
+            // This field has no historical vector. Exercise its unmarked v2 envelope.
+            let mut staged = crate::test_utils::test_encryption_keys();
+            staged.set_contextual_record_writes(false);
+            crate::services::channel_bot_record::encrypt(&staged, id, "owner", field, field)
+                .await
+                .unwrap()
+        } else {
+            legacy_field(field)
+        };
         row.insert(
             field,
             if field == "bot_token_encrypted" {
@@ -81,7 +90,7 @@ async fn inactive_channel_bot_rewrap_preserves_pins_and_rejects_stale_sources_an
     let old = EncryptionKeys::from_config(&config);
     config.encryption_key_previous = config.encryption_key.replace("22".repeat(32));
     let new = EncryptionKeys::from_config(&config);
-    let row = legacy("bot");
+    let row = legacy("bot").await;
     let id = doc! {"_id":"bot"};
     rows.insert_one(&row).await.unwrap();
     for mutation in [
@@ -166,7 +175,7 @@ async fn channel_bot_generation_resumes_after_rewrap_before_checkpoint() {
         .unwrap();
     let entry = &REGISTRY[index];
     let rows = db.collection::<Document>(entry.collection);
-    let source = legacy("first");
+    let source = legacy("first").await;
     let mut optional = source.clone();
     optional.insert("_id", "optional");
     optional.remove("webhook_secret_encrypted");

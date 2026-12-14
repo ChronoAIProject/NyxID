@@ -147,11 +147,9 @@ The indexed expansion query only runs for restricted, opted-in keys.
 
 Ownership remains authoritative: a personal platform row cannot be selected for
 an org key, and expansion never includes a different owner's rows. Version 0.20
-includes explicit platform bindings in the auto-connected grant. Human and delegated key listing,
-Agent Key login delivery (login options), and device-code approval/onboarding for
-the acting person's own account invoke shared provisioning, which may idempotently
-create org-owned auto-connected rows only through that person's own active
-Member/Admin memberships with `can_proxy()` and explicit platform-key grants.
+includes explicit platform bindings in the auto-connected grant. See
+[personal and org provisioning](PLATFORM_KEYS_AND_INFERENCE.md#personal-and-org-provisioning)
+for the callers of shared provisioning and the owner boundary for each flow.
 The 0.19.0 guarantee remains: org-targeted device approval/onboarding resolves
 existing org services and never provisions rows for the target org as a side effect
 of targeting. These rows appear as
@@ -417,7 +415,7 @@ All changes are additive. No breaking changes for existing users:
 |---|---|
 | `backend/src/mw/auth.rs` | AuthUser with api_key_id, scopes, rate limits |
 | `backend/src/mw/rate_limit.rs` | PerAgentRateLimiter (token bucket) |
-| `backend/src/models/agent_service_binding.rs` | Credential override model |
+| `nyxid-core/src/models/agent_service_binding.rs` | Credential override model |
 | `backend/src/services/agent_binding_service.rs` | Binding CRUD + lookup |
 | `backend/src/services/proxy_service.rs` | resolve_agent_credential_override() |
 | `backend/src/handlers/agent_bindings.rs` | Binding REST endpoints |

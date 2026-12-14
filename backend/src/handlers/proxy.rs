@@ -1948,7 +1948,7 @@ async fn proxy_request_through_pool(
         .ok_or(AppError::ServicePoolDeadlineExceeded { attempts: vec![] })?;
     let body = tokio::time::timeout(
         body_remaining,
-        read_proxy_request_body(request, state.config.proxy_max_body_size),
+        read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user)),
     )
     .await
     .map_err(|_| AppError::ServicePoolDeadlineExceeded { attempts: vec![] })??;
@@ -2643,6 +2643,21 @@ async fn proxy_request_by_selected_member(
             .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>(
         ) {
             transfer.verify_resolution(&resolved)?;
+        }
+        if let Some(own) = request
+            .extensions()
+            .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        {
+            own.bound.verify(&resolved)?;
+            if own.bound.catalog.is_none() {
+                resolved.target.service.inference =
+                    Some(crate::models::downstream_service::ServiceInference {
+                        wire_protocol: own.bound.declaration.protocol,
+                        model_list: false,
+                        realtime: false,
+                        voice: None,
+                    });
+            }
         }
         if let Some(exact) = exact {
             let pool_id = exact.selection.pool_id.clone();
@@ -3855,6 +3870,16 @@ async fn resolve_proxy_execution_inner(
         if let Some(transfer) = transfer {
             transfer.pin_node_route(node_route.as_mut())?;
         }
+        if let Some(own) = request
+            .extensions()
+            .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        {
+            match (&own.bound.node, node_route.as_mut()) {
+                (None, None) => {}
+                (Some(id), Some(route)) if id == &route.node_id => route.fallback_node_ids.clear(),
+                _ => return Err(AppError::AssistantModelUnavailable),
+            }
+        }
 
         if crate::services::credential_verification::checking() && node_route.is_some() {
             return Err(AppError::Conflict(
@@ -4392,6 +4417,10 @@ async fn execute_resolved_proxy_inner<'a>(
     >,
 ) -> AppResult<ProxyExecutionPhase<'a>> {
     let permission_ingress = request.extensions().get::<PermissionIngress>().cloned();
+    let personal_model = request
+        .extensions()
+        .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        .cloned();
     let exact_transfer = request
         .extensions()
         .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
@@ -4833,6 +4862,17 @@ async fn execute_resolved_proxy_inner<'a>(
         Some(_) => crate::services::billing::NodeIntent::Node,
         None => crate::services::billing::NodeIntent::Direct,
     };
+    if personal_model.is_some()
+        && (billing_owner.owner_id != user_id_str
+            || !matches!(
+                credential_class,
+                crate::models::usage_meter::CredentialClass::UserOwned
+                    | crate::models::usage_meter::CredentialClass::NodeManaged
+                    | crate::models::usage_meter::CredentialClass::NoAuth
+            ))
+    {
+        return Err(AppError::AssistantModelUnavailable);
+    }
     let mut billing_ctx = crate::services::billing::BillingRouteContext::new(
         if request.extensions().get::<PoolGatewayIngress>().is_some() {
             crate::services::billing::BillingIngress::LlmGateway
@@ -4853,7 +4893,9 @@ async fn execute_resolved_proxy_inner<'a>(
         // Verification records request metadata without catalog prices,
         // components, operation prices or resale funding. Ordinary calls keep
         // their original billing policy, including on this same connection.
-        target.service.billing.as_ref().filter(|_| !metering_only),
+        target.service.billing.as_ref().filter(|pricing| {
+            !metering_only && (personal_model.is_none() || pricing.byok_pricing.is_some())
+        }),
         state.billing.resale_enabled(),
     );
     if nyxagent_admission
@@ -5030,7 +5072,9 @@ async fn execute_resolved_proxy_inner<'a>(
             crate::services::machine_gateway_service::stream_upload(request, limit)?;
         (bytes::Bytes::new(), None, Some(body), Some(meter))
     } else {
-        let bytes = read_proxy_request_body(request, state.config.proxy_max_body_size).await?;
+        let bytes =
+            read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user))
+                .await?;
         (bytes, None, None, None)
     };
 
@@ -6087,7 +6131,6 @@ async fn execute_resolved_proxy_inner<'a>(
         Some(body_bytes)
     };
     let body = force_stream_usage_for_service(&target.service.slug, path, body);
-    let durable_authorization_body = body.clone().unwrap_or_default();
     let request_body_len = body.as_ref().map(|b| b.len() as i64).unwrap_or(0);
 
     // Explicit connections carry their own credential in the resolved target.
@@ -6145,6 +6188,9 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    if personal_model.is_some() && !delegated.is_empty() {
+        return Err(AppError::AssistantModelUnavailable);
+    }
     if exact_transfer.is_some() && !delegated.is_empty() {
         return Err(AppError::Forbidden(
             "Attachment transfers require the exact selected connection credentials".into(),
@@ -6298,8 +6344,8 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
 
-    let capture_usage =
-        exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric);
+    let capture_usage = personal_model.is_some()
+        || (exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric));
     let read_usage = capture_usage || model_request.is_some();
     let mut has_operation_headers = !extra_outbound_headers.is_empty();
     if read_usage && !is_pool_attempt && !is_ws && !shared_connect {
@@ -6349,6 +6395,12 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
+    if personal_model.is_some() {
+        // Personal inference remains observable even on a billing-disabled instance.
+        // BillingService::open applies the rollout and configured BYOK price when enabled.
+        billing_ctx = billing_ctx.with_platform_metering(false);
+        billing_ctx.capture_tokens = true;
+    }
     let mut billing_ctx = if (billing_ctx.capture_tokens
         || billing_ctx
             .resale
@@ -6533,7 +6585,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 path,
                 query.as_deref(),
                 &effective_headers,
-                durable_authorization_body.as_ref(),
+                body.as_deref().unwrap_or_default(),
                 grant_id,
                 operation_id,
                 is_ws,
@@ -6784,7 +6836,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     caller_bearer.as_deref(),
                     &extra_outbound_headers,
                 )?;
-                // Build base node request (will be cloned for failover retries)
+                // Keep replay bytes in the shared body and attach them per attempt.
                 let mut node_request = NodeProxyRequest {
                     target_id: target.target_id.clone(),
                     request_id: uuid::Uuid::new_v4().to_string(),
@@ -6795,7 +6847,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     path: prepared.path,
                     query: prepared.query,
                     headers: (prepared.headers),
-                    body: body.as_ref().map(|b| b.to_vec()),
+                    body: None,
                 };
                 if let Some(transfer) = &exact_transfer {
                     transfer.pin_node_request(&mut node_request)?;
@@ -6817,6 +6869,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 while let Some(node_id) = retry.take().or_else(|| nodes.next()) {
                     // Generate a new request_id for each attempt to avoid correlation conflicts
                     let mut attempt_request = node_request.clone();
+                    attempt_request.body = body.as_ref().map(|bytes| bytes.to_vec());
                     attempt_request.request_id = uuid::Uuid::new_v4().to_string();
 
                     // Resolve signing secret for this specific node. When HMAC signing is
@@ -6984,6 +7037,12 @@ async fn execute_resolved_proxy_inner<'a>(
                             .projected(&assistant_projection)
                             .routed(Some(node_route))
                     });
+                    let guard = HttpEgressGuard::with_personal_model(
+                        guard,
+                        personal_model.as_ref(),
+                        state,
+                        auth_user,
+                    );
                     let transfer_guard = HttpEgressGuard::with_zoho_lark_transfer(
                         guard,
                         exact_transfer.as_ref(),
@@ -8357,6 +8416,12 @@ async fn execute_resolved_proxy_inner<'a>(
                 channel_guest_chat,
                 channel_guest_sheets.as_ref(),
             );
+            let egress_guard = HttpEgressGuard::with_personal_model(
+                egress_guard,
+                personal_model.as_ref(),
+                state,
+                auth_user,
+            );
             let egress_guard = HttpEgressGuard::with_zoho_lark_transfer(
                 egress_guard,
                 exact_transfer.as_ref(),
@@ -8379,6 +8444,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 box_proxy_future(|| {
                     proxy_service::forward_request_with_resource_proof(
                         if exact_transfer.is_some()
+                            || personal_model.is_some()
                             || publication_dispatch.is_some()
                             || crate::services::credential_verification::checking()
                             || channel_guest_skill.is_some()
@@ -8800,8 +8866,13 @@ fn apply_agent_attribution_headers(
 async fn read_proxy_request_body(
     request: Request<Body>,
     max_body_size: usize,
+    caller: Option<&AuthUser>,
 ) -> AppResult<bytes::Bytes> {
-    super::body_limit::read_request_body(request, max_body_size, "Proxy").await
+    let caller = caller.map(|auth_user| super::body_limit::BodyCaller {
+        user_id: auth_user.user_id,
+        api_key_id: auth_user.api_key_id.as_deref(),
+    });
+    super::body_limit::read_request_body_for(request, max_body_size, "Proxy", caller).await
 }
 
 fn is_codex_transport_path(path: &str) -> bool {
@@ -8961,20 +9032,7 @@ fn force_stream_usage_for_service(
         return Some(body_bytes);
     }
 
-    let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
-        return Some(body_bytes);
-    };
-    if body_json.get("stream").and_then(|value| value.as_bool()) != Some(true)
-        || !llm_usage_service::force_stream_options_include_usage(&mut body_json)
-    {
-        return Some(body_bytes);
-    }
-
-    Some(
-        serde_json::to_vec(&body_json)
-            .map(bytes::Bytes::from)
-            .unwrap_or(body_bytes),
-    )
+    Some(llm_usage_service::force_stream_usage_bytes(body_bytes))
 }
 
 fn chatgpt_usage_callback(
@@ -10773,7 +10831,7 @@ mod tests {
         let body_size = 1024 * 1024 + 1;
         let request = Request::new(Body::from(vec![b'x'; body_size]));
 
-        let body = read_proxy_request_body(request, 2 * 1024 * 1024)
+        let body = read_proxy_request_body(request, 2 * 1024 * 1024, None)
             .await
             .expect("proxy limit, not the app-wide default, controls raw proxy bodies");
 
@@ -10785,7 +10843,7 @@ mod tests {
         let max_body_size = 1024;
         let request = Request::new(Body::from(vec![b'x'; max_body_size + 1]));
 
-        let error = read_proxy_request_body(request, max_body_size)
+        let error = read_proxy_request_body(request, max_body_size, None)
             .await
             .expect_err("oversize proxy body must fail");
 
@@ -10801,7 +10859,7 @@ mod tests {
         ]);
         let request = Request::new(Body::from_stream(chunks));
 
-        let error = read_proxy_request_body(request, max_body_size)
+        let error = read_proxy_request_body(request, max_body_size, None)
             .await
             .expect_err("chunked oversize proxy body must fail");
 

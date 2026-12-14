@@ -27,6 +27,20 @@ export const orgsQueryKeys = {
 // Queries
 // ─────────────────────────────────────────────────────────────────────────────
 
+export function useRemovalImpact(orgId: string, memberId?: string) {
+  return useQuery({
+    queryKey: [...orgsQueryKeys.detail(orgId), "removal-impact", memberId],
+    enabled: Boolean(memberId),
+    queryFn: () =>
+      api.get<{ bots: string[]; connections: string[] }>(
+        `/orgs/${orgId}/members/${memberId}/removal-impact`,
+      ),
+    retry: false,
+    gcTime: 0,
+    refetchOnMount: "always",
+  });
+}
+
 export function useOrgs() {
   return useQuery({
     queryKey: orgsQueryKeys.list(),

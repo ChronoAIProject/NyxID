@@ -31,11 +31,20 @@ pub(super) async fn ensure_indexes(db: &Database) -> AppResult<()> {
         }
     }
     db.collection::<Document>(PREPARATIONS)
-        .create_index(
+        .create_indexes([
             mongodb::IndexModel::builder()
                 .keys(doc! {"user_id":1,"generation":1,"subject":1,"group":1,"non_legacy":1})
                 .build(),
-        )
+            mongodb::IndexModel::builder()
+                .keys(doc! {"status":1,"version":1,"updated_at":1,"_id":1})
+                .options(
+                    mongodb::options::IndexOptions::builder()
+                        .name("erasure_preparation_claim".to_owned())
+                        .partial_filter_expression(doc! {"status":"preparing"})
+                        .build(),
+                )
+                .build(),
+        ])
         .await?;
     Ok(())
 }

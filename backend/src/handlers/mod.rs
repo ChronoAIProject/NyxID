@@ -1,3 +1,4 @@
+pub mod account_credit_status;
 pub mod admin;
 pub mod admin_anonymous_endpoints;
 pub mod admin_billing;
@@ -84,6 +85,7 @@ pub mod docs;
 pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
+pub mod guest_handoff;
 pub mod health;
 pub mod invite_codes;
 #[cfg(test)]

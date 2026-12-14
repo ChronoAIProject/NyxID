@@ -1193,6 +1193,17 @@ async fn machine_desktop_shared_displays_keep_independent_control_and_dev_reques
     .await
     .unwrap();
     assert_eq!(requests.recv().await.unwrap().parameters["browser"], "dev");
+    let watches = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME);
+    watches
+        .insert_one(doc! {
+            "_id": "pending-service", "user_id": &f.owner, "conversation_id": &f.row.id,
+            "turn_id": &f.chat.turn_id, "state": "waiting"
+        })
+        .await
+        .unwrap();
     let result = Box::pin(call(
         &f.state,
         &f.chat,
@@ -1202,6 +1213,46 @@ async fn machine_desktop_shared_displays_keep_independent_control_and_dev_reques
     .await
     .unwrap();
     assert_eq!(result["waiting_for_owner"], true);
+    let waiting = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert!(!waiting.active_turn.as_ref().unwrap().stop_requested);
+    super::assistant_nyxagent::finish_turn(
+        &f.state.db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &super::assistant_nyxagent::TurnResult {
+            text: "Ready for you".into(),
+            session_id: Some("conv_11111111111111111111111111111111".into()),
+            response_id: None,
+            error: None,
+        },
+    )
+    .await
+    .unwrap();
+    let waiting = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert!(waiting.context_reset_reason.is_none());
+    assert!(waiting.nyxagent_session_id.is_some());
+    let messages = super::assistant_nyxagent::messages(&f.state.db, &f.owner, &f.row.id, 10, None)
+        .await
+        .unwrap();
+    let reply = messages.last().unwrap();
+    assert_eq!(reply.status, "completed");
+    assert_eq!(reply.error_code, None);
+    assert_eq!(
+        watches
+            .count_documents(doc! {"_id":"pending-service", "state":"waiting"})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        serde_json::to_value(&reply.turn_metadata).unwrap()["machine_handoff"]["requested"],
+        true
+    );
     for operation in [Operation::DesktopOpen, Operation::DesktopControl] {
         let request = requests.recv().await.unwrap();
         assert_eq!(request.operation, operation);

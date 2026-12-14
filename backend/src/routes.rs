@@ -2445,6 +2445,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
         .route(
+            "/{org_id}/members/{member_id}/removal-impact",
+            get(handlers::orgs::removal_impact),
+        )
+        .route(
             "/{org_id}/email-invites",
             post(handlers::orgs::invite_by_email),
         )
@@ -3362,6 +3366,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             axum::routing::put(handlers::assistant_team::set_agent_operations_http),
         )
         .route(
+            "/nyxagent/agents/{id}/guest-handoff",
+            get(handlers::guest_handoff::get)
+                .put(handlers::guest_handoff::save)
+                .delete(handlers::guest_handoff::clear),
+        )
+        .route(
             "/nyxagent/agents/{id}/grants",
             axum::routing::put(handlers::assistant_team::set_agent_grants),
         )
@@ -3594,6 +3604,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/direct/skills", get(handlers::assistant_direct::skills))
         .route("/direct/models", get(handlers::assistant_direct::models))
+        .route(
+            "/nyxagent/own-models/{id}",
+            axum::routing::put(handlers::assistant_platform_models::save_own_model),
+        )
         .route(
             "/nyxagent/platform-models",
             get(handlers::assistant_platform_models::list),
@@ -4173,6 +4187,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let api_v1 = api_v1_public
+        .route(
+            "/billing/credit-status",
+            get(handlers::account_credit_status::get)
+                .layer(middleware::from_fn(reject_api_key_tokens))
+                .layer(middleware::from_fn(reject_service_account_tokens))
+                .layer(middleware::from_fn(reject_relay_tokens))
+                .layer(middleware::from_fn(
+                    handlers::account_credit_status::no_store,
+                )),
+        )
         .nest("/billing/sandboxes", handlers::sandbox_billing::router())
         .nest("/catalog-curation", handlers::catalog_curation::router())
         .merge(api_v1_delegated)
@@ -4531,3 +4555,6 @@ mod refusal_throttle_tests;
 
 #[cfg(test)]
 mod quick_access_tests;
+
+#[cfg(test)]
+mod authenticated_get_tests;

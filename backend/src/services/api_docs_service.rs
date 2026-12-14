@@ -47,8 +47,23 @@ static SPEC_CACHE: LazyLock<DashMap<String, CachedSpecEntry>> = LazyLock::new(Da
 static YAML_PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_YAML_PARSES)));
 #[derive(Clone)]
+pub(crate) struct FetchedSpec {
+    pub value: Arc<serde_json::Value>,
+    pub byte_len: usize,
+}
+
+impl FetchedSpec {
+    fn from_json(value: Arc<serde_json::Value>) -> Self {
+        let byte_len = serde_json::to_vec(&*value)
+            .expect("JSON value serializes")
+            .len();
+        Self { value, byte_len }
+    }
+}
+
+#[derive(Clone)]
 struct CachedSpecEntry {
-    spec: Arc<serde_json::Value>,
+    spec: FetchedSpec,
     expires_at: Instant,
 }
 
@@ -147,13 +162,17 @@ pub fn is_auto_discovered_asyncapi_spec_url(base_url: &str, spec_url: &str) -> b
 /// pinning, response-size limit, redirect policy, 60s cache). Returns the
 /// cached Arc, always as a JSON value.
 pub async fn fetch_spec_json(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    fetch_json_spec_internal(url, None).await
+    Ok(fetch_json_spec_internal(url, None).await?.value)
 }
 
 /// Like [`fetch_spec_json`] but partitions the cache by `scope` (e.g. the
 /// owning `user_id`). Use this for user-supplied spec URLs so two users
 /// pointing at the same private URL don't share a cached payload.
 pub async fn fetch_spec_json_scoped(url: &str, scope: &str) -> AppResult<Arc<serde_json::Value>> {
+    Ok(fetch_spec_with_size_scoped(url, scope).await?.value)
+}
+
+pub(crate) async fn fetch_spec_with_size_scoped(url: &str, scope: &str) -> AppResult<FetchedSpec> {
     fetch_json_spec_internal(url, Some(scope)).await
 }
 
@@ -841,7 +860,7 @@ fn is_probe_url(base_url: &str, spec_url: &str, candidate_paths: &[&str]) -> boo
 }
 
 async fn fetch_json_spec(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    fetch_json_spec_internal(url, None).await
+    Ok(fetch_json_spec_internal(url, None).await?.value)
 }
 
 /// Build the DashMap cache key. Unscoped callers share the global URL-keyed
@@ -854,15 +873,13 @@ fn build_cache_key(url: &str, scope: Option<&str>) -> String {
     }
 }
 
-async fn fetch_json_spec_internal(
-    url: &str,
-    scope: Option<&str>,
-) -> AppResult<Arc<serde_json::Value>> {
+async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<FetchedSpec> {
     if let Some(spec) = hosted_catalog_spec_for_url(url)? {
         let cache_key = build_cache_key(url, scope);
         if let Some(cached) = get_cached_spec(&cache_key) {
             return Ok(cached);
         }
+        let spec = FetchedSpec::from_json(spec);
         cache_spec(&cache_key, spec.clone());
         return Ok(spec);
     }
@@ -897,7 +914,11 @@ async fn fetch_json_spec_internal(
     }
 
     let body = read_spec_body(response, &log_url).await?;
-    let spec = Arc::new(parse_spec_body(body).await?);
+    let byte_len = body.len();
+    let spec = FetchedSpec {
+        value: Arc::new(parse_spec_body(body).await?),
+        byte_len,
+    };
     cache_spec(&cache_key, spec.clone());
     Ok(spec)
 }
@@ -1180,7 +1201,7 @@ fn normalize_fetch_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn get_cached_spec(url: &str) -> Option<Arc<serde_json::Value>> {
+fn get_cached_spec(url: &str) -> Option<FetchedSpec> {
     let now = Instant::now();
     let entry = SPEC_CACHE.get(url)?;
     if entry.is_fresh(now) {
@@ -1192,7 +1213,7 @@ fn get_cached_spec(url: &str) -> Option<Arc<serde_json::Value>> {
     None
 }
 
-fn cache_spec(url: &str, spec: Arc<serde_json::Value>) {
+fn cache_spec(url: &str, spec: FetchedSpec) {
     prune_stale_cache_entries(Instant::now());
     if !SPEC_CACHE.contains_key(url) {
         while SPEC_CACHE.len() >= MAX_SPEC_CACHE_ENTRIES && evict_oldest_cache_entry() {}
@@ -1210,7 +1231,7 @@ fn cache_spec(url: &str, spec: Arc<serde_json::Value>) {
 #[cfg(test)]
 pub(crate) fn cache_test_spec(url: &str, scope: Option<&str>, spec: serde_json::Value) {
     let cache_key = build_cache_key(url, scope);
-    cache_spec(&cache_key, Arc::new(spec));
+    cache_spec(&cache_key, FetchedSpec::from_json(Arc::new(spec)));
 }
 
 /// Serializes test access to the process-wide `SPEC_CACHE`. Tests that
@@ -1270,11 +1291,12 @@ fn evict_oldest_cache_entry() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedSpecEntry, MAX_SPEC_CACHE_ENTRIES, MAX_SPEC_RESPONSE_BYTES, MAX_YAML_SPEC_DEPTH,
-        ServiceDocumentationMetadata, SpecCacheTestGuard, build_asyncapi_document, cache_spec,
-        catalog_csp, detect_streaming_from_openapi, discover_service_docs_for_category,
-        fetch_spec_json, get_cached_spec, parse_spec_body, parse_spec_body_with_permits,
-        read_spec_body, render_scalar_html, scalar_docs_csp, validate_spec_fetch_target,
+        CachedSpecEntry, FetchedSpec, MAX_SPEC_CACHE_ENTRIES, MAX_SPEC_RESPONSE_BYTES,
+        MAX_YAML_SPEC_DEPTH, ServiceDocumentationMetadata, SpecCacheTestGuard,
+        build_asyncapi_document, cache_spec, catalog_csp, detect_streaming_from_openapi,
+        discover_service_docs_for_category, fetch_spec_json, get_cached_spec, parse_spec_body,
+        parse_spec_body_with_permits, read_spec_body, render_scalar_html, scalar_docs_csp,
+        validate_spec_fetch_target,
     };
     use crate::errors::AppError;
     use std::sync::Arc;
@@ -1677,9 +1699,12 @@ paths:
         let _cache_guard = super::SpecCacheTestGuard::acquire();
         let url = "https://example.com/openapi.json";
         let spec = serde_json::json!({ "openapi": "3.1.0" });
-        cache_spec(url, Arc::new(spec.clone()));
+        cache_spec(url, FetchedSpec::from_json(Arc::new(spec.clone())));
 
-        assert_eq!(get_cached_spec(url).as_deref(), Some(&spec));
+        assert_eq!(
+            get_cached_spec(url).map(|cached| cached.value).as_deref(),
+            Some(&spec)
+        );
     }
 
     #[test]
@@ -1689,7 +1714,7 @@ paths:
         super::SPEC_CACHE.insert(
             url.to_string(),
             CachedSpecEntry {
-                spec: Arc::new(serde_json::json!({ "openapi": "3.1.0" })),
+                spec: FetchedSpec::from_json(Arc::new(serde_json::json!({ "openapi": "3.1.0" }))),
                 expires_at: Instant::now() - Duration::from_secs(1),
             },
         );
@@ -1706,7 +1731,9 @@ paths:
             super::SPEC_CACHE.insert(
                 format!("https://example.com/spec-{idx}.json"),
                 CachedSpecEntry {
-                    spec: Arc::new(serde_json::json!({ "openapi": "3.1.0", "idx": idx })),
+                    spec: FetchedSpec::from_json(Arc::new(
+                        serde_json::json!({ "openapi": "3.1.0", "idx": idx }),
+                    )),
                     expires_at: Instant::now() + Duration::from_secs(120 + idx as u64),
                 },
             );
@@ -1714,7 +1741,9 @@ paths:
 
         cache_spec(
             "https://example.com/spec-new.json",
-            Arc::new(serde_json::json!({ "openapi": "3.1.0", "idx": "new" })),
+            FetchedSpec::from_json(Arc::new(
+                serde_json::json!({ "openapi": "3.1.0", "idx": "new" }),
+            )),
         );
 
         assert_eq!(super::SPEC_CACHE.len(), MAX_SPEC_CACHE_ENTRIES);

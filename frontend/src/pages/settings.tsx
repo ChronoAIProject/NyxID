@@ -185,11 +185,11 @@ function SettingsContent({
     return <DisplayViews section={current?.startsWith("display/") ? current : "display"} navigate={go} />;
   }
   return <GroupedFormScope viewport>
-    <section aria-label={translateUi("Account settings")} className="flex min-h-0 flex-1 flex-col">
-      {presentation === "page" && <PageHeader title={translateUi("Account Settings")} description={translateUi("Manage your account settings and preferences.")} />}
+    <section aria-label={translateUi("Account settings")} data-page-viewport={presentation === "page" ? "" : undefined} className="flex min-h-0 flex-1 flex-col data-page-viewport:h-full">
+      {presentation === "page" && <PageHeader className="shrink-0" title={translateUi("Account Settings")} description={translateUi("Manage your account settings and preferences.")} />}
       {presentation === "panel" && !current && <CompactChrome className="shrink-0 pr-6"><h2 className="type-card-title">{translateUi("Account Settings")}</h2></CompactChrome>}
-      <FormViewport className="flex min-h-0 flex-1 flex-col">
-        <div ref={setLayoutContainer} className={`relative flex min-h-0 flex-1 flex-col${presentation === "page" ? " h-[min(48rem,80dvh)] min-h-96" : ""}`}>
+      <FormViewport className={`flex flex-1 flex-col ${presentation === "page" ? "min-h-120" : "min-h-0"}`}>
+        <div ref={setLayoutContainer} className="relative flex min-h-0 flex-1 flex-col">
           <SectionWorkspace wide={wide} selected={current} title={translateUi("Account Settings")} searchLabel={translateUi("Search settings")}
             groups={[["profile", "security", "sessions", "notifications", "privacy"], ["display", "mcp"]].map(group => group.map(value => {
               const section = value as keyof typeof icons;

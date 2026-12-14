@@ -2187,7 +2187,7 @@ impl NodeWsManager {
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect();
 
-            let body_b64 = request.body.as_ref().map(|b| {
+            let body_b64 = request.body.map(|b| {
                 use base64::Engine;
                 base64::engine::general_purpose::STANDARD.encode(b)
             });
@@ -2226,6 +2226,7 @@ impl NodeWsManager {
                     "Failed to serialize proxy request: {e}"
                 )))
             })?;
+            drop(ws_msg);
 
             // All request encoding/capability checks precede the fixed transfer's
             // durable wire CAS. Never hold the synchronous cancellation lock
@@ -2365,7 +2366,7 @@ impl NodeWsManager {
         }
         if matches!(
             request.operation,
-            nyxid_machine::Operation::SaveAttachment | nyxid_machine::Operation::ShareFile
+            nyxid_machine::Operation::SaveAttachment | nyxid_machine::Operation::ShareFile | nyxid_machine::Operation::GuestHandoff
         ) && !conn.machine_profile.lock().is_ok_and(|p| {
             p.as_ref().is_some_and(|p| {
                 request.operation.allowed(p) && (request.version == 1 || p.authority_v2())

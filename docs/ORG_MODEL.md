@@ -519,6 +519,17 @@ Every direct add, including one initiated by a platform administrator with organ
 | POST | `/orgs/me/invitations/{id}/decline` | Remove the pending invitation. |
 | POST | `/orgs/{id}/email-invites` | Invite a verified email address without looking up its account. Takes `email`, `role` and optional scope. |
 | POST | `/orgs/{id}/leave` | Revoke the caller’s membership. A sole active administrator receives 409. |
+| GET | `/orgs/{id}/members/{member_id}/removal-impact` | Preview the effect of leaving or removing an active member. |
+
+The first-party member or an active organization administrator can preview
+the warning before confirming. `bots` lists active organization bot labels for
+live links to the member's personal specialists. `connections` lists active
+organization connection slugs in scope referenced by live personal agent
+grants, model routes or enabled triggers. Each list counts organization
+resources once regardless of the number of references. No private names,
+identifiers or counts are returned. The preview is advisory and may change
+before revocation. An unavailable preview is shown explicitly and does not
+prevent revocation.
 
 Targeted invitations use the existing `org_invites` collection. Their `targeted` field carries the recipient and issuer. The legacy issuer field is empty so older redemption code rejects these rows. A legacy demotion may conservatively cancel outstanding targeted invitations. Upgrade or drain the replicas serving member-add requests before relying on consent for every write.
 

@@ -224,6 +224,12 @@ const ASSISTANT_AVATARS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const OWN_MODEL_KEYS: FeatureFlagDef = FeatureFlagDef {
+    key: super::assistant_platform_model::own::FLAG,
+    description: "Use personal inference connections for explicitly selected NyxBot models.",
+    default_enabled: false,
+};
+
 const ASSISTANT_MODEL_POLICY_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::assistant_model_policy::FLAG,
     description: "Apply scoped model choices and Auto routing at turn admission.",
@@ -331,6 +337,12 @@ const ASSISTANT_CHANNEL_MEDIA_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 pub const ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY: &str = "assistant:channel-guest-media";
+pub const GUEST_HANDOFF: &str = "assistant:guest-handoff";
+const GUEST_HANDOFF_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: GUEST_HANDOFF,
+    description: "Allow a personal specialist owner to deliver guest files to a fixed directory on a personal machine.",
+    default_enabled: false,
+};
 const ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
     description: "Allow personal channel guests' current-message media after all replicas support exact-turn guest media authority.",
@@ -588,6 +600,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_POLICY_FLAG,
+    OWN_MODEL_KEYS,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -606,6 +619,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CHANNEL_MEDIA_FLAG,
     ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
+    GUEST_HANDOFF_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
@@ -675,6 +689,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_POLICY_FLAG,
+    OWN_MODEL_KEYS,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -693,6 +708,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_CHANNEL_MEDIA_FLAG,
     ASSISTANT_PDF_VISION_FLAG,
     ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG,
+    GUEST_HANDOFF_FLAG,
     ASSISTANT_ATTACHMENT_WRITES_FLAG,
     ASSISTANT_LIVE_TURN_GATE_FLAG,
     ASSISTANT_INVOCATIONS_FLAG,
@@ -1295,31 +1311,46 @@ pub async fn resolve_personal_features(
     db: &mongodb::Database,
     user_id: &str,
 ) -> AppResult<Vec<String>> {
-    let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+    Ok(personal_feature_snapshot(db, user_id).await?.enabled)
+}
 
-    // One query for the platform rows (`org_user_id: null`) plus every
-    // membership org's rows — no per-org fan-out on the hot /users/me path.
-    let mut scope_keys: Vec<bson::Bson> = vec![bson::Bson::Null];
-    scope_keys.extend(
-        memberships
-            .iter()
-            .map(|m| bson::Bson::String(m.org_user_id.clone())),
-    );
-    let rows: Vec<FeatureFlagOverride> = db
-        .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .find(doc! { "org_user_id": { "$in": scope_keys } })
-        .await?
-        .try_collect()
-        .await?;
+pub(crate) struct PersonalFeatures {
+    pub enabled: Vec<String>,
+    pub memberships: Vec<crate::models::org_membership::OrgMembership>,
+}
+
+pub(crate) async fn personal_feature_snapshot(
+    db: &mongodb::Database,
+    user_id: &str,
+) -> AppResult<PersonalFeatures> {
+    let scoped_rows = async {
+        let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+
+        // One query for the platform rows (`org_user_id: null`) plus every
+        // membership org's rows — no per-org fan-out on the hot /users/me path.
+        let mut scope_keys: Vec<bson::Bson> = vec![bson::Bson::Null];
+        scope_keys.extend(
+            memberships
+                .iter()
+                .map(|m| bson::Bson::String(m.org_user_id.clone())),
+        );
+        let rows: Vec<FeatureFlagOverride> = db
+            .collection::<FeatureFlagOverride>(COLLECTION_NAME)
+            .find(doc! { "org_user_id": { "$in": scope_keys } })
+            .await?
+            .try_collect()
+            .await?;
+        Ok((memberships, rows))
+    };
+    let ((memberships, rows), definitions) = tokio::try_join!(scoped_rows, list_definitions(db))?;
     let (org_rows, platform): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|row| row.org_user_id.is_some());
     let membership_roles: Vec<(String, OrgRole)> = memberships
-        .into_iter()
-        .map(|m| (m.org_user_id, m.role))
+        .iter()
+        .map(|m| (m.org_user_id.clone(), m.role))
         .collect();
 
-    let definitions = list_definitions(db).await?;
-    Ok(resolve_personal_definitions(
+    let enabled = resolve_personal_definitions(
         definitions
             .iter()
             .map(|d| (d.key.as_str(), d.default_enabled, d.id.as_deref())),
@@ -1327,7 +1358,11 @@ pub async fn resolve_personal_features(
         &org_rows,
         &membership_roles,
         user_id,
-    ))
+    );
+    Ok(PersonalFeatures {
+        enabled,
+        memberships,
+    })
 }
 
 /// Resolve just the built-in diagnostics flag, sharing its override snapshot
@@ -1553,7 +1588,11 @@ pub(crate) fn reset_unready_flag_throttle() {
 /// Readiness gates admin activation; existing flag reads remain available.
 /// Throttle locally before diagnostic I/O, then share a one-minute emission
 /// window per flag across replicas so enabled flags that cannot serve remain visible.
-async fn warn_if_flag_in_effect_unready(db: &mongodb::Database, user_id: &str, flag_key: &str) {
+pub(super) async fn warn_if_flag_in_effect_unready(
+    db: &mongodb::Database,
+    user_id: &str,
+    flag_key: &str,
+) {
     let throttle_key = flag_key.to_owned();
     // Isolated test databases model independent deployments in one process.
     #[cfg(test)]
@@ -3872,6 +3911,7 @@ mod tests {
                 "assistant:nyxagent-engine",
                 "assistant:avatars",
                 "assistant:model-policy",
+                "assistant:own-model-keys",
                 "assistant:model-controls",
                 "assistant:workspace-preview",
                 "assistant:cma-sandboxes",
@@ -3890,6 +3930,7 @@ mod tests {
                 "assistant:channel-media",
                 "assistant:pdf-vision",
                 "assistant:channel-guest-media",
+                "assistant:guest-handoff",
                 "assistant:attachment-writes",
                 "assistant:live-turn-gate",
                 "assistant:owner-invocations",
@@ -4619,6 +4660,7 @@ mod tests {
             ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY,
             ASSISTANT_CHANNEL_MEDIA_FLAG_KEY,
             ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
+            GUEST_HANDOFF,
             ASSISTANT_ATTACHMENT_WRITES_FLAG_KEY,
         ] {
             let flag = FEATURE_FLAGS.iter().find(|flag| flag.key == key).unwrap();

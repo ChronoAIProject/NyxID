@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Error body every NyxID API error returns (`backend/src/errors/mod.rs`).
+/// Error body every NyxID API error returns (`nyxid-core/src/errors/mod.rs`).
 struct APIErrorBody: Decodable, Equatable {
   let error: String
   let errorCode: Int

@@ -83,19 +83,22 @@ class Peer {
 class Socket {
   static OPEN = 1;
   static current: Socket;
+  readonly url: URL;
   readyState = 1;
   onmessage?: (e: { data: string | ArrayBuffer }) => void;
   onclose?: () => void;
+  onerror?: () => void;
   send = vi.fn();
   close = vi.fn();
-  constructor() {
+  constructor(url: URL) {
+    this.url = url;
     Socket.current = this;
   }
-  snapshot() {
+  snapshot(changes: Partial<typeof session> = {}) {
     this.onmessage?.({
       data: JSON.stringify({
         type: "snapshot",
-        session,
+        session: { ...session, ...changes },
         captions: [],
         tasks: [],
       }),
@@ -106,7 +109,9 @@ let track: { enabled: boolean; stop: ReturnType<typeof vi.fn> };
 let microphone: ReturnType<typeof vi.fn>;
 let audio: HTMLAudioElement;
 beforeEach(() => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
   mocks.capture.mockReset();
   mocks.enqueue.mockReset();
   mocks.flush.mockReset();
@@ -293,16 +298,24 @@ describe("voice media boundaries", () => {
       data: JSON.stringify({ type: "session.started" }),
     });
     const first = Socket.current;
-    first.snapshot();
+    first.snapshot({ control_revision: 2 });
     expect(track.enabled).toBe(true);
-    first.onclose?.();
+    const close = first.onclose;
+    first.onerror?.();
+    close?.();
     expect(track.enabled).toBe(false);
     expect(status).toHaveBeenLastCalledWith("reconnecting");
     expect(client.isClosed).toBe(false);
     await vi.advanceTimersByTimeAsync(1000);
     expect(Socket.current).not.toBe(first);
+    expect(Socket.current.url.href).toBe(first.url.href);
     first.snapshot();
+    Socket.current.snapshot({ id: crypto.randomUUID() });
+    Socket.current.snapshot({ generation: 0 });
+    Socket.current.snapshot({ control_revision: 1 });
     expect(track.enabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(28_999);
+    expect(Socket.current.send).not.toHaveBeenCalled();
     const recovered = { ...session, generation: 2 };
     Socket.current.onmessage?.({
       data: JSON.stringify({
@@ -319,9 +332,231 @@ describe("voice media boundaries", () => {
     );
     expect(client.isClosed).toBe(false);
     expect(track.enabled).toBe(true);
+    expect(JSON.parse(Socket.current.send.mock.calls[0]?.[0] ?? "null")).toMatchObject({
+      type: "heartbeat",
+      generation: 2,
+    });
+    expect(status).toHaveBeenLastCalledWith("ready");
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    await client.end();
+  });
+
+  it.each(["muted", "hold", "pending mute"])(
+    "keeps the input gate shut after reconnecting with %s",
+    async (mode) => {
+      const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+      await client.start({ ...preferences, input_mode: mode === "hold" ? "push_to_talk" : "automatic" });
+      const peer = Peer.current;
+      peer.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+      Socket.current.snapshot({ muted: mode === "muted" });
+      if (mode === "hold") client.hold(true);
+      expect(track.enabled).toBe(mode !== "muted");
+      let finishMute: (value: unknown) => void = () => {};
+      const mute = mode === "pending mute"
+        ? (mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishMute = resolve; })), client.mute(true))
+        : undefined;
+      Socket.current.onclose?.();
+      expect(track.enabled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      Socket.current.snapshot({ muted: mode === "muted" });
+      expect(track.enabled).toBe(false);
+      if (mute) {
+        finishMute({ ...session, control_revision: 1, muted: true });
+        await mute;
+        expect(track.enabled).toBe(false);
+      }
+      if (mode === "hold") {
+        client.hold(false);
+        expect(track.enabled).toBe(false);
+        client.hold(true);
+        expect(track.enabled).toBe(true);
+      }
+      expect(peer.close).not.toHaveBeenCalled();
+      await client.end();
+    },
+  );
+
+  it.each([false, true])("honors Mute during an unfinished Unmute after recovery (mute fails: %s)", async (muteFails) => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    Socket.current.snapshot({ muted: true, control_revision: 1 });
+
+    let finishUnmute!: (value: unknown) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishUnmute = resolve; }));
+    const unmuting = client.mute(false);
+    Socket.current.onclose?.();
+    await vi.advanceTimersByTimeAsync(1000);
+    Socket.current.snapshot({ muted: false, control_revision: 2 });
+    expect(track.enabled).toBe(false);
+    const muting = client.mute(true);
+    expect(track.enabled).toBe(false);
+
+    let finishMute!: (value: unknown) => void;
+    let rejectMute!: (reason: Error) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve, reject) => {
+      finishMute = resolve;
+      rejectMute = reject;
+    }));
+    finishUnmute({ ...session, muted: false, control_revision: 2 });
+    await Promise.resolve();
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      expect.stringContaining(session.id),
+      expect.objectContaining({ action: "mute", expected_revision: 2 }),
+    );
+    Socket.current.snapshot({ muted: false, control_revision: 2 });
+    expect(track.enabled).toBe(false);
+    if (muteFails) rejectMute(new Error("mute was not confirmed"));
+    else finishMute({ ...session, muted: true, control_revision: 3 });
+    await Promise.all([unmuting, muting]);
+    expect(track.enabled).toBe(false);
+    expect(client.isClosed).toBe(muteFails);
+    await client.end();
+  });
+
+  it.each([-60_000, 60_000])("bounds recovery from the last heartbeat despite a %s ms wall-clock jump", async (offset) => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    const first = Socket.current;
+    first.snapshot();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(first.send).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(Date.now() + offset);
+    first.onclose?.();
+    expect(track.enabled).toBe(false);
+    expect(client.isClosed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Socket.current).not.toBe(first);
+    await vi.advanceTimersByTimeAsync(28_499);
+    expect(client.isClosed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.isClosed).toBe(true);
+    expect(track.stop).toHaveBeenCalledOnce();
+  });
+
+  it("requires a post-wake control socket when a snapshot was queued before suspension", async () => {
+    const onSnapshot = vi.fn();
+    const client = new AssistantVoiceClient("thread", onSnapshot, vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    const original = Socket.current;
+    original.snapshot();
+    await vi.advanceTimersByTimeAsync(1_000);
+    original.onclose?.();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const preSleep = Socket.current;
+    const beforeSleep = performance.now();
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(performance.now()).toBe(beforeSleep);
+    preSleep.snapshot({ control_revision: 1 });
+    expect(track.enabled).toBe(false);
+    expect(preSleep.close).toHaveBeenCalledOnce();
+    expect(onSnapshot).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const postWake = Socket.current;
+    expect(postWake.url.href).toBe(original.url.href);
+    expect(postWake).not.toBe(preSleep);
+    preSleep.snapshot({ control_revision: 2 });
+    postWake.snapshot({ id: crypto.randomUUID() });
+    expect(track.enabled).toBe(false);
+    postWake.snapshot({ control_revision: 1 });
+    expect(postWake.send).toHaveBeenCalledOnce();
+    expect(track.enabled).toBe(true);
+    expect(mocks.create).toHaveBeenCalledOnce();
+    await client.end();
+  });
+
+  it("keeps an established OpenAI control connection active during a wall-clock adjustment", async () => {
+    const status = vi.fn();
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn(), vi.fn(), vi.fn(), undefined, status);
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    const socket = Socket.current;
+    socket.snapshot();
+    await vi.advanceTimersByTimeAsync(1_000);
+    vi.setSystemTime(Date.now() + 60_000);
+    socket.snapshot({ control_revision: 1 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(socket.close).not.toHaveBeenCalled();
+    expect(socket.send).toHaveBeenCalledTimes(2);
+    expect(track.enabled).toBe(true);
     expect(status).toHaveBeenLastCalledWith("ready");
     await client.end();
   });
+
+  it("drops a queued Mute if End closes the call before Unmute settles", async () => {
+    const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+    await client.start(preferences);
+    Peer.current.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+    Socket.current.snapshot({ muted: true });
+    let finishUnmute!: (value: unknown) => void;
+    mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishUnmute = resolve; }));
+    const unmuting = client.mute(false);
+    await client.mute(true);
+    await client.end();
+    finishUnmute({ ...session, control_revision: 1 });
+    await unmuting;
+    Socket.current.snapshot({ control_revision: 1 });
+    expect(track.enabled).toBe(false);
+    expect(mocks.post.mock.calls.map(([, request]) => request.action)).toEqual([
+      "unmute",
+      "end",
+    ]);
+  });
+
+  it.each(["deadline", "retries", "media failure", "hang-up", "heartbeat send"])(
+    "ends recovery on %s and fences all late events",
+    async (reason) => {
+      const onSnapshot = vi.fn();
+      const onError = vi.fn();
+      const onClosed = vi.fn();
+      const client = new AssistantVoiceClient("thread", onSnapshot, onError, onClosed);
+      await client.start(preferences);
+      const peer = Peer.current;
+      peer.channel.onmessage?.({ data: JSON.stringify({ type: "session.started" }) });
+      Socket.current.snapshot();
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(Socket.current.send).toHaveBeenCalledTimes(1);
+      Socket.current.onclose?.();
+      await vi.advanceTimersByTimeAsync(1000);
+      const retry = Socket.current;
+      if (reason === "deadline" || reason === "heartbeat send") {
+        await vi.advanceTimersByTimeAsync(28_099);
+        expect(client.isClosed).toBe(false);
+        expect(retry.send).not.toHaveBeenCalled();
+        if (reason === "heartbeat send") {
+          retry.send.mockImplementation(() => { throw new Error("socket gone"); });
+          retry.snapshot();
+          expect(track.enabled).toBe(false);
+        }
+        await vi.advanceTimersByTimeAsync(1);
+      } else if (reason === "retries") {
+        for (const delay of [2000, 3000, 4000, 5000, 6000]) {
+          Socket.current.onclose?.();
+          await vi.advanceTimersByTimeAsync(delay);
+        }
+        Socket.current.onclose?.();
+      } else if (reason === "media failure") {
+        peer.connectionState = "failed";
+        peer.onconnectionstatechange?.();
+      } else await client.end();
+      expect(client.isClosed).toBe(true);
+      expect(track.stop).toHaveBeenCalledOnce();
+      expect(peer.close).toHaveBeenCalledOnce();
+      retry.snapshot();
+      Socket.current.onclose?.();
+      peer.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(track.enabled).toBe(false);
+      expect(onSnapshot).toHaveBeenCalledOnce();
+      expect(onClosed).toHaveBeenCalledOnce();
+      expect(mocks.create).toHaveBeenCalledOnce();
+      if (reason !== "hang-up")
+        expect(onError).toHaveBeenCalledWith(expect.stringContaining("Start a new call"));
+    },
+  );
 
   it("keeps media live when a newer server sends incompatible presentation rows", async () => {
     const error = vi.fn();
@@ -531,6 +766,66 @@ it("Grok relays only held PCM, pairs bounded output, and commits before mic mute
   expect(mocks.enqueue).toHaveBeenCalledTimes(1);
   expect(mocks.close).toHaveBeenCalled();
 });
+
+it("Grok queues Mute during Unmute and keeps fresh holds from sending PCM", async () => {
+  const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+  await client.start({ ...preferences, input_mode: "push_to_talk" }, "xai_realtime");
+  const socket = Socket.current;
+  socket.snapshot({ muted: true });
+  let finishUnmute!: (value: unknown) => void;
+  mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishUnmute = resolve; }));
+  const unmuting = client.mute(false);
+  socket.snapshot({ control_revision: 1 });
+  await client.mute(true);
+  socket.snapshot({ control_revision: 2 });
+  let finishMute!: (value: unknown) => void;
+  mocks.post.mockReturnValueOnce(new Promise((resolve) => { finishMute = resolve; }));
+  finishUnmute({ ...session, control_revision: 1 });
+  await Promise.resolve();
+  expect(mocks.post).toHaveBeenLastCalledWith(
+    expect.stringContaining(session.id),
+    expect.objectContaining({ action: "mute", expected_revision: 2 }),
+  );
+  client.hold(true);
+  mocks.pcm?.(new ArrayBuffer(320));
+  expect(track.enabled).toBe(false);
+  expect(socket.send).not.toHaveBeenCalled();
+  finishMute({ ...session, muted: true, control_revision: 3 });
+  await unmuting;
+  client.hold(true);
+  expect(track.enabled).toBe(false);
+  expect(socket.send).not.toHaveBeenCalled();
+
+  socket.snapshot({ control_revision: 4 });
+  expect(track.enabled).toBe(false);
+  client.hold(true);
+  expect(track.enabled).toBe(true);
+  expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: "ptt_begin" }));
+  await client.end();
+});
+
+it("Grok ends the call if Mute cannot be confirmed while Hold to talk is active", async () => {
+  const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
+  await client.start({ ...preferences, input_mode: "push_to_talk" }, "xai_realtime");
+  const socket = Socket.current;
+  socket.snapshot();
+  client.hold(true);
+  expect(track.enabled).toBe(true);
+  mocks.post.mockRejectedValueOnce(new Error("Mute response was lost"));
+
+  const muting = client.mute(true);
+  expect(track.enabled).toBe(false);
+  expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "ptt_commit" }));
+  await muting;
+  client.hold(true);
+  expect(track.enabled).toBe(false);
+  expect(client.isClosed).toBe(true);
+  expect(mocks.post.mock.calls.map(([, request]) => request.action)).toEqual([
+    "mute",
+    "end",
+  ]);
+});
+
 it("Grok refuses automatic mode before creating a provider session", async () => {
   const client = new AssistantVoiceClient("thread", vi.fn(), vi.fn());
   await client.start(preferences, "xai_realtime");

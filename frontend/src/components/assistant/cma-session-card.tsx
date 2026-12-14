@@ -37,6 +37,7 @@ import {
 import type { CmaOperation } from "@/schemas/cma-operation";
 import { Link, useRouterState } from "@tanstack/react-router";
 import { safeCmaUrl } from "@/lib/assistant/cma-url";
+import { ASSISTANT_LAYOUT_ID } from "@/lib/assistant/shell-routes";
 import {
   useObservedCmaSessions,
   type ObservedCmaSession,
@@ -124,25 +125,12 @@ export function FloatingCmaSessions() {
       !state.matches.some(
         (match) => match.globalNotFound || match.status === "error",
       ) &&
-      state.matches.some(
-        (match) =>
-          [
-            "/assistant",
-            "/assistant/learn",
-            "/assistant/plugins",
-            "/assistant/approvals",
-            "/assistant/automations",
-            "/assistant/machines",
-            "/assistant/machines/new",
-            "/assistant/machines/pair",
-            "/assistant/sandboxes",
-            "/assistant/sandboxes/$sandboxId",
-            "/assistant/cma-agents/$agentId",
-          ].includes(match.routeId) &&
-          match.status === "success" &&
-          match.pathname.replace(/\/$/, "") ===
-            state.location.pathname.replace(/\/$/, ""),
-      ),
+      state.matches.some((match) =>
+        match.routeId === `/${ASSISTANT_LAYOUT_ID}` && match.status === "success",
+      ) &&
+      state.matches.at(-1)?.status === "success" &&
+      state.matches.at(-1)?.pathname.replace(/\/$/, "") ===
+        state.location.pathname.replace(/\/$/, ""),
   });
   if (assistant) return null;
   return (

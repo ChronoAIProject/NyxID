@@ -117,7 +117,7 @@ commands, clicking the dashboard, wiring an agent/MCP). It also fits the existin
 - **Developers** (build an app *on* NyxID): Add login to your app · React SDK · Core SDK ·
   Raw OAuth 2.0 / PKCE · OIDC & `.well-known` · Scopes reference · Service accounts ·
   Token exchange / delegation · **API Reference**
-  — *REUSE `integration-guide`, SDK READMEs, `OIDC.md`, `SERVICE_ACCOUNTS.md`, `API.md` (split), `backend/src/errors/mod.rs`*
+  — *REUSE `integration-guide`, SDK READMEs, `OIDC.md`, `SERVICE_ACCOUNTS.md`, `API.md` (split), `nyxid-core/src/errors/mod.rs`*
 
 **Authoring summary:** Guides and most Concepts already exist in `/docs`. The real new
 authoring is each surface's **Get Started** path (AI-assisted especially) and the **CLI

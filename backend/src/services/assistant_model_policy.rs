@@ -148,16 +148,28 @@ pub(crate) async fn with_request_cohort<T>(
     REQUEST_COHORT.scope((actor, enabled), admission).await
 }
 
+/// A group ACL covers one owner. The personal cohort also honors flag
+/// overrides from the actor's other active memberships.
+pub(crate) async fn cohort_enabled(db: &Database, actor: &str) -> AppResult<bool> {
+    let enabled = !flags::personal_flags_enabled(db, actor, &[FLAG])
+        .await?
+        .is_empty();
+    if enabled {
+        flags::warn_if_flag_in_effect_unready(db, actor, FLAG).await;
+    }
+    Ok(enabled)
+}
+
 pub async fn active(db: &Database, actor: &str) -> AppResult<bool> {
     let cohort = REQUEST_COHORT
         .try_with(|(person, enabled)| (person == actor).then_some(*enabled))
         .ok()
         .flatten();
-    let active = match cohort {
+    let enabled = match cohort {
         Some(enabled) => enabled,
-        None => flags::personal_flag_enabled(db, actor, FLAG).await?,
+        None => cohort_enabled(db, actor).await?,
     };
-    require_ready_when_active(db, active).await
+    require_ready_when_active(db, enabled).await
 }
 
 pub(crate) async fn active_for_turn(
@@ -288,7 +300,10 @@ pub fn resolve<'a>(
         }
     });
     for model in specialties.chain(routes).chain(chat_defaults) {
-        if allowed(rows, model) && !unusable.contains(model) {
+        if !super::assistant_platform_model::own::is_own(model)
+            && allowed(rows, model)
+            && !unusable.contains(model)
+        {
             return Resolution {
                 model,
                 reason,
@@ -654,6 +669,9 @@ pub(crate) async fn bind_turn(
         .unwrap_or_default();
     let resolution = loop {
         let result = resolve(rows, &choice, work, builtin, &unusable);
+        if platform::own::is_own(&choice) && result.model != choice {
+            return Err(platform::unavailable());
+        }
         if !result.model.starts_with("nyxid/") {
             break result;
         }
@@ -680,7 +698,9 @@ pub(crate) async fn bind_turn(
                 | AppError::SecurityReadinessUnavailable
                 | AppError::Forbidden(_)
                 | AppError::NotFound(_),
-            ) if routed || (!rows.is_empty() && start.conversation_id.is_some()) => {
+            ) if !platform::own::is_own(&choice)
+                && (routed || (!rows.is_empty() && start.conversation_id.is_some())) =>
+            {
                 unusable.insert(result.model.into());
             }
             Err(e) => return Err(e),

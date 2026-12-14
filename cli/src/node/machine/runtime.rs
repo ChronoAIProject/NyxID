@@ -1119,6 +1119,7 @@ impl Runtime {
             authority_versions: vec![2, 3],
             exact_cancel: true,
             owner_paste_chunks: true,
+            guest_handoff_v1: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
             separation_choice: self.config.separation_choice,
@@ -1334,7 +1335,7 @@ impl Runtime {
         self.custody.observe(&self.custody_identities()).await;
     }
 
-    async fn require_custody(&self) -> Result<()> {
+    pub(super) async fn require_custody(&self) -> Result<()> {
         #[cfg(any(target_os = "linux", test))]
         let separated = self.context_binding.is_some();
         #[cfg(not(any(target_os = "linux", test)))]
@@ -2592,6 +2593,7 @@ impl Runtime {
             Operation::DesktopClose => self.desktop_close(&parameters).await,
             Operation::DesktopOpen => self.desktop_open(&parameters).await,
             Operation::DesktopInput => self.desktop_input(&parameters).await,
+            Operation::GuestHandoff => bail!("handoff requires a signed upload"),
             Operation::SaveAttachment => {
                 self.file_operation(Operation::WriteFile, parameters).await
             }

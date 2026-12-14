@@ -103,7 +103,8 @@ when the person is in `allowed_owner_ids`, and an org row only when that org is 
 `allowed_owner_ids` and is reached through an active `can_proxy()` membership.
 Human grant inventory, human and delegated key listing, Agent Key login delivery (login options), and
 device-code approval/onboarding for the acting person's own account invoke this
-shared provisioning. The 0.19.0 guarantee remains: org-targeted device
+shared provisioning. [OAuth consent review](OIDC.md#oauth-consent-disclosure)
+uses only the personal part of this provisioning. The 0.19.0 guarantee remains: org-targeted device
 approval/onboarding resolves existing org services and never provisions rows for
 the target org as a side effect of targeting. Legacy no-auth provisioning remains
 personal-only during the org walk. Org views badge eligible rows

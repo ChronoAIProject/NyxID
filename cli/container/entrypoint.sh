@@ -69,7 +69,7 @@ for MACHINE_DESKTOP in secure dev; do
     # SIGTERM on `docker stop` to `nyxid` without terminating Xvfb before
     # Chromium finishes flushing its profile.
     setsid -w runuser -u "$MACHINE_USER" -- env -i PATH=/usr/bin:/bin HOME="/home/$MACHINE_USER" DISPLAY="$MACHINE_DISPLAY" XAUTHORITY="$MACHINE_AUTH" \
-        Xvfb "$MACHINE_DISPLAY" -screen 0 1280x800x24 -nolisten tcp -auth "$MACHINE_AUTH" &
+        Xvfb "$MACHINE_DISPLAY" -r -screen 0 1280x800x24 -nolisten tcp -auth "$MACHINE_AUTH" &
     MACHINE_XVFB_PID=$!
     MACHINE_XVFB_WAIT=0
     until runuser -u "$MACHINE_USER" -- env -i PATH=/usr/bin:/bin HOME="/home/$MACHINE_USER" DISPLAY="$MACHINE_DISPLAY" XAUTHORITY="$MACHINE_AUTH" \

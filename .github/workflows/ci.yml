@@ -155,6 +155,7 @@ jobs:
               # Use direct paths: the backend/cli filters also include docs
               # and other inputs that should not spend container runner time.
               - 'backend/**'
+              - 'nyxid-core/**'
               - 'cli/**'
               - '.github/**'
               - 'frontend/scripts/machine-seccomp.ts'
@@ -189,6 +190,7 @@ jobs:
               - 'scripts/docker-dependency-recipe.py'
               - 'scripts/test-docker-dependency-recipe.py'
               - 'backend/**'
+              - 'nyxid-core/**'
               - 'permissions/**'
               - 'machine/**'
               - 'machine-updater/**'
@@ -232,6 +234,7 @@ jobs:
               # is depended on by backend + cli (NyxID#716) so it also
               # needs to trigger workspace-wide checks.
               - 'backend/**'
+              - 'nyxid-core/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
               - 'shared/agent-avatars/catalog.json'
               - 'shared/agent-avatars/activity-fixture.json'

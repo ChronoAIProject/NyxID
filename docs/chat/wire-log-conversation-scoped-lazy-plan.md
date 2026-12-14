@@ -69,7 +69,7 @@ Response body (dedicated response struct in the handler — never the model):
 
 ### 2.3 Mongo model
 
-New file `backend/src/models/assistant_wire_log.rs`:
+New file `nyxid-core/src/models/assistant_wire_log.rs`:
 
 ```rust
 pub struct AssistantWireLog {
@@ -135,7 +135,7 @@ Ordered so the tree builds and tests pass after every step. Steps 1–4 backend,
 
 ### Step 2 (backend): model + service + TTL index
 
-- New `backend/src/models/assistant_wire_log.rs` per §2.3; register in `backend/src/models/mod.rs`.
+- New `nyxid-core/src/models/assistant_wire_log.rs` per §2.3; register in `nyxid-core/src/models/mod.rs`.
 - New `backend/src/services/assistant_wire_log_service.rs`; register in `backend/src/services/mod.rs`:
   - `pub async fn store(db: &Database, user_id: &str, conversation_id: Option<&str>, payload_json: String) -> AppResult<String>` — generates the UUID, sets `created_at`/`expires_at`, inserts, returns the id. Rejects payloads over `WIRE_LOG_MAX_PAYLOAD_BYTES` with an `AppError::Internal` (callers degrade to the inline fallback; they never surface this to the client).
   - `pub async fn fetch_for_user(db: &Database, user_id: &str, id: &str) -> AppResult<Option<AssistantWireLog>>` — `find_one(doc! { "_id": id, "user_id": user_id })`. Belt-and-braces: also filter `"expires_at": { "$gt": now }` since Mongo TTL sweeps are minute-granular.

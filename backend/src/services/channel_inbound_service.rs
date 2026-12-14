@@ -73,7 +73,158 @@ pub(crate) async fn process_inbound_messages(
     adapter: &dyn crate::services::channel_platform::PlatformAdapter,
     messages: &[crate::services::channel_platform::InboundMessage],
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    process_messages(source, state, bot, adapter, messages, None).await
+    process_messages(source, state, bot, adapter, messages, None, None).await
+}
+
+struct ManagerAdmission {
+    claim: super::coordination_service::EventDedupClaim,
+    admitted: tokio::sync::oneshot::Sender<()>,
+    dispatch: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static MANAGER_TEST: ManagerTest;
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum ManagerTest {
+    Refused,
+    Readiness,
+    Interrupt,
+    Hold(
+        std::sync::Arc<tokio::sync::Notify>,
+        std::sync::Arc<tokio::sync::Notify>,
+    ),
+}
+
+pub(crate) enum ManagerDelivery {
+    Complete,
+    Pending,
+    Admitted(futures::future::BoxFuture<'static, ()>),
+}
+
+/// Retrying a deterministic refusal would block later updates in the chat.
+pub(crate) fn manager_retryable(error: &AppError) -> bool {
+    use axum::http::StatusCode;
+    use mongodb::error::{ErrorKind, WriteFailure};
+    let AppError::DatabaseError(error) = error else {
+        return matches!(
+            error.status_code(),
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+        );
+    };
+    if [
+        "TransientTransactionError",
+        "UnknownTransactionCommitResult",
+        "RetryableWriteError",
+    ]
+    .iter()
+    .any(|label| error.contains_label(label))
+    {
+        return true;
+    }
+    let code = match error.kind.as_ref() {
+        ErrorKind::Io(_)
+        | ErrorKind::ConnectionPoolCleared { .. }
+        | ErrorKind::ServerSelection { .. }
+        | ErrorKind::DnsResolve { .. }
+        | ErrorKind::Write(WriteFailure::WriteConcernError(_)) => return true,
+        ErrorKind::Command(command) => command.code,
+        ErrorKind::Write(WriteFailure::WriteError(write)) => write.code,
+        _ => return false,
+    };
+    // Network, timeout, write concern, write conflict and primary changes.
+    matches!(
+        code,
+        6 | 7 | 50 | 64 | 89 | 91 | 112 | 189 | 262 | 9001 | 10107 | 11600 | 11602 | 13435 | 13436
+    )
+}
+
+/// Drive the ordinary manager pipeline inline up to its transaction boundary.
+/// Only the returned future can continue to the callback.
+pub(crate) async fn admit_manager_message(
+    state: AppState,
+    bot: crate::models::channel_bot::ChannelBot,
+    update: serde_json::Value,
+) -> crate::errors::AppResult<ManagerDelivery> {
+    use super::coordination_service::{EventDedupClaimResult, EventDedupStore};
+    use std::time::Duration;
+    const NAMESPACE: &str = "telegram-manager-update";
+    let manager = bot.platform_bot_id.clone();
+    let event = channel_relay_service::native_event_id(&bot.platform, &update)
+        .ok_or_else(|| AppError::ValidationError("Missing Telegram update identity".into()))?;
+    let db = super::transaction_service::durable_database(&state.db);
+    let claim =
+        match EventDedupStore::claim(&db, NAMESPACE, &manager, &event, Duration::from_secs(30))
+            .await?
+        {
+            EventDedupClaimResult::Claimed(claim) => claim,
+            EventDedupClaimResult::Duplicate => {
+                return if EventDedupStore::is_committed(&db, NAMESPACE, &manager, &event).await? {
+                    Ok(ManagerDelivery::Complete)
+                } else {
+                    Ok(ManagerDelivery::Pending)
+                };
+            }
+        };
+    let (admitted, ready) = tokio::sync::oneshot::channel();
+    let (start, dispatch) = tokio::sync::oneshot::channel();
+    let admission = ManagerAdmission {
+        claim: claim.clone(),
+        admitted,
+        dispatch,
+    };
+    let mut work = Box::pin(async move {
+        let adapter =
+            super::channel_adapters::resolve_adapter(&bot.platform, &state.token_exchange_cache)?;
+        let messages = adapter.parse_inbound(&serde_json::to_vec(&update)?).await?;
+        if messages.is_empty() {
+            tracing::warn!(bot_id = %bot.id, "Telegram manager update has no relay message");
+        }
+        process_messages(
+            InboundSource::Webhook,
+            (&state).into(),
+            &bot,
+            adapter.as_ref(),
+            &messages,
+            None,
+            Some(admission),
+        )
+        .await
+    });
+    tokio::select! {
+        Ok(()) = ready => Ok(ManagerDelivery::Admitted(Box::pin(async move {
+            let _ = start.send(());
+            if !matches!(work.await, Ok(true)) {
+                tracing::warn!("Telegram manager callback processing failed");
+            }
+        }))),
+        result = &mut work => {
+            if let Err(error) = result {
+                if let Ok(error) = error.downcast::<AppError>()
+                    && manager_retryable(&error)
+                {
+                    let _ = EventDedupStore::release(&db, &claim).await;
+                    return Err(*error);
+                }
+                tracing::warn!(manager, event, "Telegram manager update refused");
+            }
+            // Terminal refusal or no route. The exact lease must still be
+            // live, or the transaction must already have committed a receipt.
+            let ttl = Duration::from_secs(super::channel_admission_service::MANAGER_RECEIPT_DAYS as u64 * 86400);
+            match EventDedupStore::commit(&db, &claim, ttl).await {
+                Ok(true) => Ok(ManagerDelivery::Complete),
+                Ok(false) if EventDedupStore::is_committed(&db, NAMESPACE, &manager, &event).await? => Ok(ManagerDelivery::Complete),
+                Ok(false) => Ok(ManagerDelivery::Pending),
+                Err(error) => {
+                    let _ = EventDedupStore::release(&db, &claim).await;
+                    Err(error)
+                }
+            }
+        }
+    }
 }
 
 pub(crate) async fn process_discord_gateway_message(
@@ -103,6 +254,7 @@ pub(crate) async fn process_discord_gateway_message(
         adapter,
         std::slice::from_ref(inbound),
         Some((fence, facts)),
+        None,
     )
     .await
 }
@@ -117,6 +269,7 @@ async fn process_messages(
         &super::discord_gateway::Fence,
         &crate::models::channel_thread::ChannelThreadFacts,
     )>,
+    mut manager: Option<ManagerAdmission>,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     if messages.is_empty() {
         return Ok(true);
@@ -144,6 +297,15 @@ async fn process_messages(
                 inbound,
             )
             .await;
+        #[cfg(test)]
+        let authorization = if matches!(
+            MANAGER_TEST.try_with(Clone::clone),
+            Ok(ManagerTest::Refused)
+        ) {
+            Err(AppError::Forbidden("Admission refused".into()))
+        } else {
+            authorization
+        };
         if let Err(error) = authorization {
             let transient = super::channel_adapters::meta::is_meta(&bot.platform)
                 && (matches!(
@@ -161,6 +323,9 @@ async fn process_messages(
                 },
             )
             .await;
+            if manager.is_some() {
+                return Err(Box::new(error));
+            }
             continue;
         }
         let activity = adapter.activity_metadata(inbound);
@@ -270,6 +435,9 @@ async fn process_messages(
                     error_code = e.error_code(),
                     "agent resolution failed"
                 );
+                if manager.is_some() {
+                    return Err(Box::new(e));
+                }
                 complete = false;
                 continue;
             }
@@ -344,7 +512,7 @@ async fn process_messages(
             telegram,
             route_id: &route.conversation.id,
         };
-        match guest_relay::prepare(
+        let authority = guest_relay::prepare(
             state.db,
             state.encryption_keys,
             bot,
@@ -352,8 +520,17 @@ async fn process_messages(
             inbound,
             &mut metadata,
         )
-        .await
-        {
+        .await;
+        #[cfg(test)]
+        let authority = if matches!(
+            MANAGER_TEST.try_with(Clone::clone),
+            Ok(ManagerTest::Readiness)
+        ) {
+            Err(AppError::SecurityReadinessUnavailable)
+        } else {
+            authority
+        };
+        match authority {
             Ok(true) => {}
             Ok(false) => {
                 if media {
@@ -365,6 +542,9 @@ async fn process_messages(
             Err(error) => {
                 matched.record(Outcome::StorageUnavailable).await;
                 tracing::warn!(bot_id = %bot.id, error_code = error.error_code(), "channel ingress authority unavailable");
+                if manager.is_some() {
+                    return Err(Box::new(error));
+                }
                 selector_failed |= matches!(error, AppError::SecurityReadinessUnavailable);
                 complete = false;
                 continue;
@@ -372,12 +552,24 @@ async fn process_messages(
         }
         let stored = if let Some((fence, _)) = gateway {
             super::channel_admission_service::store_discord(state.db, metadata, fence).await
-        } else if adapter.atomic_inbound_admission() {
+        } else if source == InboundSource::Poll && adapter.atomic_inbound_admission() {
+            super::channel_admission_service::store_polled(state.db, metadata).await
+        } else if adapter.atomic_inbound_admission()
+            || (adapter.supports_verified_forwarding() && bot.forward_url_encrypted.is_some())
+        {
             super::channel_admission_service::store(state.db, metadata).await
         } else {
-            let stored =
-                super::channel_admission_service::store_current_owner(state.db, metadata).await;
-            if matches!(stored, Ok(None)) && telegram.is_some() {
+            let stored = if let Some(admission) = manager.as_ref() {
+                super::channel_admission_service::store_owner_message(
+                    state.db,
+                    metadata,
+                    Some(admission.claim.clone()),
+                )
+                .await
+            } else {
+                super::channel_admission_service::store_current_owner(state.db, metadata).await
+            };
+            if matches!(stored, Ok(None)) && (telegram.is_some() || manager.is_some()) {
                 diagnostics::telegram_outcome(
                     state.db,
                     &bot.id,
@@ -425,10 +617,19 @@ async fn process_messages(
             Err(error) => {
                 matched.record(Outcome::StorageUnavailable).await;
                 tracing::error!(bot_id = %bot.id, stage = "storage", error_code = error.error_code(), "failed to admit inbound message");
+                if manager.is_some() {
+                    return Err(Box::new(error));
+                }
                 complete = false;
                 continue;
             }
         };
+        if let Some(admission) = manager.take() {
+            let _ = admission.admitted.send(());
+            if admission.dispatch.await.is_err() {
+                return Ok(true);
+            }
+        }
         if bot.platform == "x" {
             tracing::info!(bot_id = %bot.id, message_id = %stored_message.id,
                 kind = activity.as_ref().map(|value| value.kind.as_str()),

@@ -231,6 +231,7 @@ const channelBotNoticeSchema = z.object({
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
 const turnMetadataSchema = z.object({
+  machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
   model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
@@ -978,6 +979,7 @@ export const nyxAgentChannelAgentSchema = z.object({
   /** Who may talk to the agent in private chats with the bot. */
   private_chats: z.enum(["owner", "everyone"]).catch("owner"),
   private_chat_posts: z.boolean().default(false),
+  listen_only: z.boolean().optional(),
   /** `ok`, `failing`, `interrupted`, or `media_failed`; null before a message is judged. */
   delivery_status: z.string().nullable().default(null),
   delivery_error: z.string().nullable().default(null),
@@ -1033,6 +1035,7 @@ export const nyxAgentChannelChatSchema = z.object({
   agent_id: z.string().nullable().default(null),
   /** `all` answers every message; `mention` only mentions and replies. */
   reply_mode: z.enum(["mention", "all"]).catch("mention"),
+  listen_only: z.boolean().nullish(),
   /**
    * Who may talk to the agent: members too, or only the user (private
    * chats: the bot's setting). Groups open once the user has talked there.
@@ -1058,6 +1061,7 @@ export const nyxAgentChannelChatUpdatedSchema = z.object({
 });
 export type NyxAgentChannelChatUpdated = z.infer<typeof nyxAgentChannelChatUpdatedSchema>;
 export type NyxAgentChannelChatSettings = Partial<{
+  listen_only: boolean | null;
   threads: "follow" | "off";
   reply_mode: "mention" | "all";
   /** `default` lets members talk once the user has talked there. */

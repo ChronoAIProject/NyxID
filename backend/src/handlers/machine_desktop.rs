@@ -527,7 +527,13 @@ pub async fn request_control(
         &link,
     )
     .await;
-    engine::request_stop(&state.db, &chat.user_id, &chat.conversation_id).await?;
+    if conversation
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| chat.turn_id.as_deref() == Some(turn.turn_id.as_str()))
+    {
+        engine::machine_handoff(&state.db, &conversation, &node.name, true).await?;
+    }
     audit(state, &row, "control_requested");
     Ok(json!({
         "waiting_for_owner":true,

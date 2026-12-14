@@ -1055,6 +1055,15 @@ async fn send_update_impl(
     occurrence: Option<&str>,
     mut decision: Option<&mut super::supplemental::Decision>,
 ) -> AppResult<Option<&'static str>> {
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &origin.nyxbot_channel_id,
+        &origin.partition,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     let unavailable = || AppError::NotFound("Native reply source unavailable".into());
     if !source::ready(row) {
         return Err(unavailable());

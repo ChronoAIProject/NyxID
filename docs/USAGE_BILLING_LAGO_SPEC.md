@@ -688,6 +688,7 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
 
 ## 10. Surfaces
 
+
 - **Admin (P1):** `ServiceBilling` in the service edit "Service Metadata" section; full write-path
   plumbing per §3.1 (R10); `nyxid catalog show <slug>` displays it.
 - **Personal readiness:** `GET /api/v1/billing/wallet/readiness` is an additive,
@@ -705,6 +706,50 @@ unless the required modules are wired — fail-closed, not honor-system (Hard re
   and `nyxid admin credits grant issue|list|revoke`. See the
   [native command reference](../skills/nyxid/references/billing.md) for exact
   prices, funding, readiness and execution correlation.
+
+### Account credit status
+
+`GET /api/v1/billing/credit-status?owner_id=<optional UUID>` observes account
+funding without provisioning, reconciliation, reservations, charges or provider
+requests. First-party people may read their own account or an organization they
+can manage through the existing wallet owner resolver. Delegated service tokens
+require the exact `billing:credits:read` scope, explicitly configured on the
+downstream/user service delegation policy. `account:read`, ordinary OAuth client
+tokens, Agent Keys, relay tokens and service-account credentials do not grant
+this access. Organization members without wallet management authority cannot
+read organization balances. The selected owner is checked against the verified
+delegated subject's live owner/admin access, never supplied by the acting service.
+
+The version-1 response includes `owner_id`, `wallet_status` (`available`,
+`exhausted`, `unconfigured`, or `suspended`), `freshness` (`current` or `stale`),
+`observed_at`, nullable `balance_synced_at`, `maximum_age_seconds: 300`, nullable
+`available`, `unit: credits`, `fractional_digits: 12`, and `allowances`.
+`available` is an exact decimal string, clamped at zero after the existing
+reservation, pending debit, expiry and transfer deductions; it excludes overdraft
+and service-scoped grants. Wallet exhaustion does not mean every operation is
+unfunded: grants and unit allowances are evaluated at request admission.
+Each allowance contains `id`, `service_id`, `metric`, `available_quantity`,
+`period_start` and nullable `resets_at`. Unit allowances remain separate from
+wallet credits and are never summed across metrics or services.
+
+Financial rows share one read-only MongoDB snapshot on the primary. Allowance
+audiences are resolved immediately before that snapshot. Current allowance periods
+are fetched together in one bounded batch. Missing periods are projected from the
+definition without creating rows. The response contains
+at most 128 applicable allowances; overflow returns unavailable rather than a
+partial observation. A wallet whose provider synchronization is older than 300
+seconds, or dated in the future, is stale. This is an observation of locally
+committed accounting, not a guarantee of external-provider convergence. A fresh
+read observes committed local top-up/spend changes and calculates the current UTC
+allowance window. Clients refresh after top-up/spend/reset and before displaying
+a new decision; every response has `Cache-Control: private, no-store`.
+
+The complete owner lookup and financial observation have a five-second budget.
+Dependency failures return HTTP 503 with `freshness: unavailable`,
+`reason: account_status_unavailable`, `observed_at` and `available: null`; they
+never imply exhaustion or a missing wallet. Authorization failures disclose no
+balance. Per-request model eligibility and actual funding reservations remain
+separate contracts.
 
 ## 11. Migration / backfill + Lago spike
 

@@ -276,6 +276,7 @@ describe("updateServiceSchema", () => {
   it("accepts every delegation token scope the backend allows", () => {
     // Backend source of truth: SERVICE_DELEGATION_SCOPES in backend/src/mw/auth.rs.
     for (const delegation_token_scope of [
+      "billing:credits:read",
       "llm:proxy",
       "proxy:*",
       "llm:status",

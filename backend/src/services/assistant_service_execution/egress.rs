@@ -35,6 +35,12 @@ struct AttachmentEgress<'a> {
 }
 
 enum EgressAuthority<'a> {
+    PersonalModel {
+        base: Option<Box<HttpEgressGuard<'a>>>,
+        request: &'a crate::services::assistant_platform_model::own::Dispatch,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    },
     ZohoLark {
         base: Option<Box<HttpEgressGuard<'a>>>,
         request: &'a crate::services::zoho_lark_transfer::provider::ExactRequest,
@@ -368,6 +374,26 @@ impl<'a> HttpEgressGuard<'a> {
         })
     }
 
+    pub(crate) fn with_personal_model(
+        base: Option<Self>,
+        request: Option<&'a crate::services::assistant_platform_model::own::Dispatch>,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    ) -> Option<Self> {
+        let Some(request) = request else { return base };
+        Some(Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::PersonalModel {
+                base: base.map(Box::new),
+                request,
+                state,
+                auth,
+            },
+        })
+    }
     pub(crate) fn with_zoho_lark_transfer(
         base: Option<Self>,
         request: Option<&'a crate::services::zoho_lark_transfer::provider::ExactRequest>,
@@ -617,6 +643,17 @@ impl<'a> HttpEgressGuard<'a> {
     pub(crate) fn revalidate(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             match &self.authority {
+                EgressAuthority::PersonalModel {
+                    base,
+                    request,
+                    state,
+                    auth,
+                } => {
+                    if let Some(base) = base {
+                        base.revalidate().await?;
+                    }
+                    request.revalidate(state, auth).await
+                }
                 EgressAuthority::ZohoLark {
                     base,
                     request,

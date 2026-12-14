@@ -101,7 +101,26 @@ pub(crate) async fn bind(
     Ok(())
 }
 
-impl MachineSource {
+pub(super) trait MachineSourceAccess {
+    fn job_filter(&self) -> Document;
+    fn selectors(&self, task: &TaskAdmission) -> AppResult<Vec<(&'static str, Document)>>;
+    async fn job(&self, db: &Database) -> AppResult<MachineJob>;
+    async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()>;
+    async fn live_with_authority(
+        &self,
+        db: &Database,
+        task: &TaskAdmission,
+        authority: Option<&authority::Snapshot>,
+    ) -> AppResult<()>;
+    async fn fence(
+        &self,
+        db: &Database,
+        session: &mut ClientSession,
+        task: &TaskAdmission,
+    ) -> AppResult<()>;
+}
+
+impl MachineSourceAccess for MachineSource {
     fn job_filter(&self) -> Document {
         doc! {"_id":&self.job_id,"user_id":&self.actor_id,"api_key_id":&self.key_id,
         "agent_id":&self.agent_id,"conversation_id":&self.conversation_id,"issuing_turn_id":&self.turn_id,
@@ -153,7 +172,7 @@ impl MachineSource {
             (tasks::collection(&task.task), tasks::live_filter(task)?),
         ])
     }
-    pub(crate) async fn job(&self, db: &Database) -> AppResult<MachineJob> {
+    async fn job(&self, db: &Database) -> AppResult<MachineJob> {
         db.collection::<MachineJob>("machine_jobs")
             .find_one(self.job_filter())
             .await?
@@ -161,7 +180,7 @@ impl MachineSource {
     }
     /// One indexed aggregate; each joined selector starts with a unique _id.
     /// No transaction, write, provider call or per-chunk credential resolution.
-    pub(crate) async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()> {
+    async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()> {
         self.live_with_authority(db, task, None).await
     }
     async fn live_with_authority(
@@ -235,7 +254,7 @@ impl MachineSource {
         }
         Ok(())
     }
-    pub(crate) async fn fence(
+    async fn fence(
         &self,
         db: &Database,
         session: &mut ClientSession,

@@ -513,7 +513,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "Local cleanup deletes assistant_agents owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
+        why: "Local cleanup deletes assistant_agents including guest_handoff settings and health owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
     },
     Entry {
         collection: "assistant_analytics_settings",
@@ -1141,7 +1141,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::NotPersonal("singleton billing recovery coordination"),
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "billing_stuck_request_recovery stores the fixed ordinary singleton id, cursor_0/cursor_1/cursor_2 as opaque usage-meter row ids, next_source as a rotating source index, aggregate ended_requests/ended_rows counters, and last_ended_at; it has no person, owner, wallet, or request identifiers and no financial amounts.",
+        why: "billing_stuck_request_recovery stores ordinary recovery cursors and totals plus the platform model write-off serialization clock and aggregate counts and credits. Neither singleton contains person, owner, wallet, or request identifiers.",
     },
     Entry {
         collection: "billing_tax_profiles",
@@ -1380,7 +1380,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("channels"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "channel_bots stores the person-owned channel bots record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "channel_bots stores the person-owned channel bot and guest_handoff_serial quota fence keyed by user_id. Local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "channel_connect_links",
@@ -2246,7 +2246,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "nyxbot_events stores the person-owned nyxbot events record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "nyxbot_events includes guest_handoff metadata receipts keyed by user_id. Local cleanup removes the event and receipt together after the erasure admission fence.",
     },
     Entry {
         collection: "nyxbot_gateway_releases",
@@ -4266,6 +4266,11 @@ mod tests {
             }
         }
         gather(&root, &registry, &mut files);
+        gather(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src"),
+            &registry,
+            &mut files,
+        );
         let source_seen = scan_collection_calls(&files)
             .unwrap_or_else(|errors| panic!("unresolved production collection calls: {errors:?}"));
         let registered: BTreeSet<String> = ENTRIES
@@ -4923,7 +4928,7 @@ mod tests {
 
     #[test]
     fn persisted_history_actor_shapes_and_redaction_registry_are_complete() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src/models");
         let structures = regex::Regex::new(r"(?s)pub struct (\w+)\s*\{(.*?)\n\}").unwrap();
         let fields = regex::Regex::new(
             r"(?m)^\s*pub\s+(\w+):[^\n]*\b(HistoryActor|HistoryContext|ServiceChangeSummary)\b",
@@ -5391,7 +5396,7 @@ mod tests {
 
     #[test]
     fn every_personal_owner_selector_names_a_model_or_document_field() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src/models");
         let mut fields = BTreeSet::new();
         let field_regex =
             regex::Regex::new(r"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:").unwrap();

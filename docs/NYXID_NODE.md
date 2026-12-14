@@ -1070,6 +1070,14 @@ administrator inspection. Older nodes without timing support require an update
 and real acknowledgement. See [authority timing and pending states](MACHINE_NODES.md#per-agent-capabilities-m12)
 for protocol details and rolling-upgrade limits.
 
+### Receiving guest files
+
+Enable files locally, prepare a dedicated writable directory under a file root
+and choose it in the personal specialist's settings. Use its absolute path
+without symlinks. Only nodes advertising `guest_handoff_v1` accept the signed
+[guest file handoff](MACHINE_NODES.md#guest-file-handoff). Keep this directory
+away from startup scripts and automatic importers that execute content.
+
 ### Saved website logins
 
 Save labels, exact HTTPS origins, usernames, passwords and optional TOTP on the

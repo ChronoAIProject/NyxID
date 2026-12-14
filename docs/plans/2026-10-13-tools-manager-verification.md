@@ -2349,8 +2349,8 @@ test and product documentation files. Per-file hashes are recorded below.
 | `backend/src/handlers/ssh_tunnel.rs` | `45463229afb35a01eee8fa248c4c8aadf87a379c19ed0157ee6b63f4538f4ecd` |
 | `backend/src/handlers/tools_manager_tests.rs` | `e87759a2472a3d41860c9fd82ffbef9d8fb3453fafa404c00394c47400570ea3` |
 | `backend/src/handlers/users.rs` | `42e571c62f410d16619319980c9c23cc89715c163ce8b4953c7380f77f329cc6` |
-| `backend/src/models/downstream_service.rs` | `a09f0266373800b0669b03c63cc5735301abddc9178d9e89cf46abfa271fed81` |
-| `backend/src/models/role.rs` | `99145fe1ebecdce5996cc9b2ebf522752b305f4ba810e491b09e03d26fb2490c` |
+| `nyxid-core/src/models/downstream_service.rs` | `a09f0266373800b0669b03c63cc5735301abddc9178d9e89cf46abfa271fed81` |
+| `nyxid-core/src/models/role.rs` | `99145fe1ebecdce5996cc9b2ebf522752b305f4ba810e491b09e03d26fb2490c` |
 | `backend/src/routes.rs` | `791898cece45e2d52c5ff0ceac3b75ff77018f1cbd89b7d7a13af13e02214512` |
 | `backend/src/services/anonymous_endpoint_service.rs` | `4212234e4acbd0131adc1b2efda255e4fc2b1f4dd03df9bc09054e9d716980f7` |
 | `backend/src/services/assistant_oneshot_inference_tests.rs` | `daec373737d316c5c600d123ecd94568dc9d061d83cb151d67cce6a02bd24f2d` |

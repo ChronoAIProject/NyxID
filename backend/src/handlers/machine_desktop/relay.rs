@@ -234,7 +234,8 @@ pub(super) async fn relay(
                                 Some("take_control") => {
                                     row = desktop::take(&state.db, &row, &viewer).await?;
                                     if let Some(id) = &row.conversation_id {
-                                        engine::request_stop(&state.db, &row.user_id, id).await?;
+                                        let conversation = engine::get(&state.db, &row.user_id, id).await?;
+                                        engine::machine_handoff(&state.db, &conversation, &node.name, false).await?;
                                     }
                                     authority.command(
                                         ready, Operation::DesktopControl,

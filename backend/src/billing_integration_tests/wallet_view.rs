@@ -5,6 +5,7 @@ use futures::TryStreamExt;
 use mongodb::bson::Document;
 use serde_json::{Value, json};
 
+mod account_status;
 mod credentials;
 mod no_provider;
 mod readiness;

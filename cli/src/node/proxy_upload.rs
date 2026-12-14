@@ -63,7 +63,10 @@ impl Uploads {
             )?;
         if !matches!(
             request.operation,
-            Operation::ProxyUpload | Operation::SaveAttachment | Operation::ShareFile
+            Operation::ProxyUpload
+                | Operation::SaveAttachment
+                | Operation::ShareFile
+                | Operation::GuestHandoff
         ) {
             bail!("invalid upload operation");
         }

@@ -12,7 +12,7 @@ pub(super) async fn claim(
     trigger: &Trigger,
     record: &TriggerDeliveryRecord,
     expectation: Option<ReplayExpectation<'_>>,
-) -> AppResult<()> {
+) -> AppResult<chrono::DateTime<Utc>> {
     let Some(expected) = expectation else {
         return claim_record(db, record, None, None).await;
     };
@@ -27,7 +27,7 @@ pub(super) async fn claim(
         .read_concern(mongodb::options::ReadConcern::snapshot())
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
-            let result: AppResult<()> = async {
+            let result: AppResult<chrono::DateTime<Utc>> = async {
                 // Share the scheduler's write fence without changing its
                 // configuration generation: active runs retain that generation
                 // through completion. A snapshot read alone allows write skew.
@@ -60,21 +60,21 @@ async fn claim_record(
     record: &TriggerDeliveryRecord,
     attempts: Option<u32>,
     session: Option<&mut ClientSession>,
-) -> AppResult<()> {
+) -> AppResult<chrono::DateTime<Utc>> {
     let mut filter = doc! {
         "_id": &record.id,
         "trigger_id": &record.trigger_id,
         "expires_at": { "$gt": bson::DateTime::now() },
     };
-    if let Some(attempts) = attempts {
-        filter.insert("attempts", i64::from(attempts));
-        filter.insert("status", doc! { "$in": ["delivered", "failed"] });
-    }
+    filter.insert("created_at", bson::DateTime::from_chrono(record.created_at));
+    filter.insert("attempts", i64::from(attempts.unwrap_or(record.attempts)));
+    filter.insert("status", doc! { "$in": ["delivered", "failed"] });
+    let reserved_at = Utc::now();
     let records = db.collection::<TriggerDeliveryRecord>(TRIGGER_DELIVERIES);
     let update = records.update_one(
         filter,
         doc! {
-            "$set": { "status": "pending", "updated_at": bson::DateTime::now() },
+            "$set": { "status": "pending", "updated_at": bson::DateTime::from_chrono(reserved_at) },
             "$unset": { "delivered_at": "" },
         },
     );
@@ -83,11 +83,9 @@ async fn claim_record(
         None => update.await?,
     };
     if result.matched_count != 1 {
-        return Err(if attempts.is_some() {
-            AppError::Conflict("The delivery changed. Refresh its history before replaying.".into())
-        } else {
-            AppError::TriggerDeliveryRecordNotFound
-        });
+        return Err(AppError::Conflict(
+            "The delivery changed. Refresh its history before replaying.".into(),
+        ));
     }
-    Ok(())
+    Ok(reserved_at)
 }

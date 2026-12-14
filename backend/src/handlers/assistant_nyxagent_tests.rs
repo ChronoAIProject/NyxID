@@ -356,11 +356,20 @@ async fn setup_options_with_tool_gate(
                     }
                     sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
+                    if matches!(failure, Some("handoff_completed" | "handoff_cancelled")) {
+                        let row = engine::list(&image_state.db, OWNER, 1, None, None).await.unwrap().remove(0);
+                        engine::machine_handoff(&image_state.db, &row, "Lab", true).await.unwrap();
+                        if failure == Some("handoff_cancelled") {
+                            backdate_machine_handoff(&image_state.db, &row.id).await;
+                            let stream = futures::stream::pending::<Result<axum::body::Bytes, Infallible>>();
+                            return ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response();
+                        }
+                    }
                     let multipart = matches!(failure, Some("multipart_success" | "multipart_budget"));
                     let delay_first = matches!(failure, Some("delay_before_image" | "delay_image_success" | "delay_image_failure"));
                     let metadata_failure = failure == Some("metadata_failure");
                     let failure = match failure {
-                        Some("multipart_success" | "delay_image_success" | "metadata_failure") => None,
+                        Some("multipart_success" | "delay_image_success" | "metadata_failure" | "handoff_completed") => None,
                         Some("multipart_budget") => Some("tool_budget_exhausted"),
                         Some("delay_image_failure") => Some("upstream_error"),
                         other => other,
@@ -545,7 +554,7 @@ async fn setup_options_with_tool_gate(
                     assert!(headers["authorization"] == calls[index].headers["authorization"]);
                     return Json(json!({"status":"cancelled","conversation_id":null,"response_id":null,"last_sequence_number":null,"response":null})).into_response();
                 }
-                if script.get(index) != Some(&"invalid_stream_confirmed") {
+                if !matches!(script.get(index).copied(), Some("invalid_stream_confirmed" | "handoff_cancelled")) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 assert!(headers["authorization"] == calls[index].headers["authorization"]);
@@ -616,6 +625,7 @@ async fn register_upstream(state: &AppState, upstream: Router) -> tokio::task::J
 /// One scripted SSE frame of an upstream response body.
 #[derive(Clone)]
 enum Frame {
+    Gate(Arc<tokio::sync::Semaphore>),
     /// An SSE comment: transport bytes without any data event.
     Keepalive,
     Created,
@@ -654,6 +664,10 @@ async fn setup_stream(
                     let mut sequence = 0u64;
                     for frame in frames {
                         let data = match frame {
+                            Frame::Gate(gate) => {
+                                gate.acquire().await.unwrap().forget();
+                                continue;
+                            }
                             Frame::Sleep(duration) => {
                                 tokio::time::sleep(duration).await;
                                 continue;
@@ -1501,6 +1515,181 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     );
     assert!(!dto.contains("nyxagent_instruction_binding"));
     server.abort();
+}
+
+#[tokio::test]
+async fn machine_handoff_keeps_the_session_for_the_handback_event() {
+    for requested in [true, false] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (state, calls, server) = setup_stream(
+            "machine_handoff_event",
+            Duration::ZERO,
+            vec![Frame::Created, Frame::Gate(gate.clone()), Frame::Completed],
+        )
+        .await;
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        let row = wait_for_machine_response(&state).await;
+        engine::machine_handoff(&state.db, &row, "Lab", requested)
+            .await
+            .unwrap();
+        // A takeover on a second replica must not overwrite the request.
+        engine::machine_handoff(&state.db, &row, "Lab", false)
+            .await
+            .unwrap();
+        gate.add_permits(2);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let events = String::from_utf8(body.to_vec()).unwrap();
+        assert!(events.contains("\"status\":\"completed\""));
+        assert!(!events.contains("context_reset"));
+        let waiting = settled(&state).await;
+        assert_eq!(waiting.nyxagent_session_id.as_deref(), Some(SESSION));
+        assert!(waiting.context_reset_at.is_none());
+        assert!(waiting.stopped_window.is_none());
+        let messages = engine::messages(&state.db, OWNER, &row.id, 10, None)
+            .await
+            .unwrap();
+        let reply = messages.last().unwrap();
+        assert_eq!(reply.status, "completed");
+        let handoff = reply
+            .turn_metadata
+            .as_ref()
+            .unwrap()
+            .machine_handoff
+            .as_ref()
+            .unwrap();
+        assert_eq!(handoff.machine, "Lab");
+        assert_eq!(handoff.requested, requested);
+
+        engine::push_events(
+            &state.db,
+            OWNER,
+            &row.id,
+            vec![crate::services::assistant_team_service::event(
+                "machine_control_returned",
+                "Handed back".into(),
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+        crate::handlers::assistant_team::wake(&state, OWNER, &row.id).await;
+        let resumed = settled(&state).await;
+        assert!(resumed.pending_events.is_empty());
+        assert_eq!(resumed.message_count, waiting.message_count + 2);
+        assert_eq!(resumed.nyxagent_session_id.as_deref(), Some(SESSION));
+        assert!(resumed.context_reset_reason.is_none());
+        assert!(resumed.thread_secret_fence.is_none());
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].body["conversation"], SESSION);
+        assert!(calls[0].headers["authorization"] == calls[1].headers["authorization"]);
+        server.abort();
+    }
+}
+
+/// Bring a hand-off deadline to about a second away instead of waiting out the grace.
+async fn backdate_machine_handoff(db: &mongodb::Database, conversation_id: &str) {
+    let requested_at = Utc::now()
+        - crate::services::assistant_nyxagent_runtime::MACHINE_HANDOFF_GRACE
+        + chrono::Duration::seconds(1);
+    db.collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": conversation_id, "active_turn.machine_handoff": { "$ne": null } },
+            doc! { "$set": {
+                "active_turn.machine_handoff.requested_at": bson::DateTime::from_chrono(requested_at),
+            } },
+        )
+        .await
+        .unwrap();
+}
+
+async fn wait_for_machine_response(state: &AppState) -> AssistantConversation {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = engine::list(&state.db, OWNER, 1, None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                && row
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.running_response.is_some())
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("response created")
+}
+
+#[tokio::test]
+async fn machine_handoff_interrupts_an_uncooperative_agent_and_explicit_stop_still_wins() {
+    for stop_first in [false, true] {
+        let (state, _, server) = setup_stream(
+            "machine_handoff_deadline",
+            Duration::ZERO,
+            vec![Frame::Created, Frame::Sleep(Duration::from_secs(30))],
+        )
+        .await;
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        let row = wait_for_machine_response(&state).await;
+        engine::machine_handoff(&state.db, &row, "Lab", true)
+            .await
+            .unwrap();
+        backdate_machine_handoff(&state.db, &row.id).await;
+        if stop_first {
+            engine::request_stop(&state.db, OWNER, &row.id)
+                .await
+                .unwrap();
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(9),
+            axum::body::to_bytes(response.into_body(), 100_000),
+        )
+        .await
+        .expect("worker should interrupt the quiet stream")
+        .unwrap();
+        let events = String::from_utf8(bytes.to_vec()).unwrap();
+        let messages = engine::messages(&state.db, OWNER, &row.id, 10, None)
+            .await
+            .unwrap();
+        let reply = messages.last().unwrap();
+        assert_eq!(
+            reply
+                .turn_metadata
+                .as_ref()
+                .unwrap()
+                .machine_handoff
+                .is_some(),
+            !stop_first
+        );
+        if stop_first {
+            assert!(events.contains("\"status\":\"cancelled\""));
+            assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
+        } else {
+            assert!(events.contains("\"status\":\"completed\""));
+            assert_eq!(reply.status, "completed");
+            assert_eq!(reply.error_code, None);
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]

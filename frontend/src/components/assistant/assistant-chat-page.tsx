@@ -71,6 +71,7 @@ import { completePlatformSetup } from "@/lib/assistant/platform-setup";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import {
   lazy,
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -618,6 +619,8 @@ export function DirectAssistantChatPage() {
  * The NyxAgent engine: a group chat (`?g=`), a thread (`?c=`, `?draft`,
  * `?agent=`), or the NyxBot home when none of those are set.
  */
+const ThreadComposer = memo(NyxAgentComposer);
+
 export function NyxAgentAssistantChatPage() {
   useUiTranslation();
   const search = useRouterState({
@@ -657,7 +660,9 @@ function NyxAgentThreadPage() {
     };
   }, []);
   const voicePanelRef = useRef<HTMLDivElement>(null);
-  function setVoiceThread(id?: string, preparation?: PreparedMicrophone) {
+  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  const user = useAuthStore((state) => state.user);
+  const setVoiceThread = useCallback((id?: string, preparation?: PreparedMicrophone) => {
     const existing = voiceBindingRef.current;
     if (id && existing?.threadId === id && existing.actorId === user?.id) {
       if (preparation) {
@@ -707,10 +712,8 @@ function NyxAgentThreadPage() {
             }
           : null,
       );
-  }
-  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  }, [user?.id, voiceView?.active]);
   const navigate = useNavigate();
-  const user = useAuthStore((state) => state.user);
   const search = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
   });
@@ -930,18 +933,18 @@ function NyxAgentThreadPage() {
     search.proposal,
   ]);
 
-  function navigateTo(next: { c?: string; draft?: true; agent?: string; g?: string }) {
+  const navigateTo = useCallback((next: { c?: string; draft?: true; agent?: string; g?: string }) => {
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
     }));
-  }
+  }, [navigate, search.mock]);
 
   /**
    * Open a thread. Without one, a specialist starts a new thread and NyxBot
    * returns to its home (where the composer starts a new NyxBot thread).
    */
-  function go(id?: string) {
+  const go = useCallback((id?: string) => {
     setVoiceSettingsOpen(false);
     setVoiceThread(undefined);
     setFocusRequest((value) => value + 1);
@@ -949,14 +952,31 @@ function NyxAgentThreadPage() {
     else if (selectedAgent?.kind === "specialist") {
       navigateTo({ draft: true, agent: selectedAgent.id });
     } else navigateTo({});
-  }
+  }, [navigateTo, selectedAgent?.kind, selectedAgent?.id, setVoiceThread]);
 
-  async function sendMessage(text: string, uploads?: Parameters<typeof chat.send>[1], model?: string) {
+  // Keep the frame's controls stable while only the transcript changes.
+  const { deleteConversation, renameConversation } = chat;
+  const sidebar = useMemo(() => (
+    <AssistantEngineSidebar
+      engine="nyxagent"
+      conversations={[]}
+      activeConversationId={restricted ? undefined : selectedId}
+      onNewChat={restricted ? () => navigateTo({}) : () => go()}
+      onSelect={go}
+      onDelete={deleteConversation}
+    />
+  ), [deleteConversation, go, navigateTo, restricted, selectedId]);
+  const renameTitle = useMemo(() => selectedId && !destroyed
+    ? (title: string) => renameConversation(selectedId, title)
+    : undefined, [selectedId, destroyed, renameConversation]);
+
+  const { send, stop } = chat;
+  const sendMessage = useCallback(async (text: string, uploads?: Parameters<typeof send>[1], model?: string) => {
     const sending = { scope: errorScope };
     pendingSend.current = sending;
     setRequestError(undefined);
     try {
-      await chat.send(text, uploads, model);
+      await send(text, uploads, model);
     } catch (error) {
       // Keep admission marked for upload/draft handling, but do not copy a
       // transient stream notice into a permanent component error or toast.
@@ -977,7 +997,46 @@ function NyxAgentThreadPage() {
       if (pendingSend.current === sending)
         pendingSend.current = undefined;
     }
-  }
+  }, [errorScope, send]);
+
+  const stopMessage = useCallback(async () => {
+    setRequestError(undefined);
+    try {
+      await stop();
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "Could not stop NyxBot. Try again shortly.";
+      setRequestError({ scope: errorScope, message });
+      toast.error(translateErrorMessage("Could not stop NyxBot"), {
+        description: translateErrorMessage(assistantErrorSummary(message)),
+      });
+    }
+  }, [errorScope, stop]);
+
+  const composerScope = useMemo(() => ({
+    kind: "conversations" as const,
+    id: selectedId,
+    agentId: headerAgent?.id,
+  }), [selectedId, headerAgent?.id]);
+  const openVoiceSettings = useCallback(() => setVoiceSettingsOpen(true), []);
+  const voiceReady = Boolean(nyxBotSettings.data?.voice && !nyxBotSettings.isError && !nyxBotSettings.isPending);
+  const prepareVoice = useCallback(() => {
+    if (!voiceReady) openVoiceSettings();
+    return voiceReady;
+  }, [openVoiceSettings, voiceReady]);
+  const startVoice = useCallback(async (id: string, preparation?: PreparedMicrophone) => {
+    if (
+      preparation?.isClosed ||
+      selection.current !== selectedId ||
+      useAuthStore.getState().user?.id !== user?.id
+    ) {
+      preparation?.close();
+      return;
+    }
+    setVoiceThread(id, preparation);
+    adopt(id);
+  }, [adopt, selectedId, setVoiceThread, user?.id]);
 
   // First-run intro and next steps. A step's prompt goes to NyxBot from its
   // home, so a step started elsewhere returns home first.
@@ -1289,8 +1348,7 @@ function NyxAgentThreadPage() {
   ) : null;
 
   if (restricted) return (
-    <AssistantShell title={agentName} sidebar={<AssistantEngineSidebar engine="nyxagent" conversations={[]} activeConversationId={undefined}
-      onNewChat={() => navigateTo({})} onSelect={go} onDelete={chat.deleteConversation} />}>
+    <AssistantShell title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
         <p role="status">{translateUi("Chat access is restricted.")}</p>
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
@@ -1320,21 +1378,8 @@ function NyxAgentThreadPage() {
       displayTitle={showHome ? undefined : displayTitle}
       contentTitle={desktop}
       titleKey={selectedId}
-      onRenameTitle={
-        selectedId && !destroyed
-          ? (title) => chat.renameConversation(selectedId, title)
-          : undefined
-      }
-      sidebar={
-        <AssistantEngineSidebar
-          engine="nyxagent"
-          conversations={[]}
-          activeConversationId={selectedId}
-          onNewChat={() => go()}
-          onSelect={go}
-          onDelete={chat.deleteConversation}
-        />
-      }
+      onRenameTitle={renameTitle}
+      sidebar={sidebar}
     >
       <ReviewCardNavigation selectionKey={`${user?.id}:${selectedId ?? "draft"}:${search.card ?? ""}`}>
       <NyxBotHandoffContext value={{
@@ -1637,16 +1682,10 @@ function NyxAgentThreadPage() {
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
           <TallComposerContext value={inlineHome}>
-          <NyxAgentComposer
+          <ThreadComposer
             agentId={headerAgent?.id}
-            onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? () => setVoiceSettingsOpen(true) : undefined}
-            onVoicePrepare={() => {
-              if (!nyxBotSettings.data?.voice || nyxBotSettings.isError || nyxBotSettings.isPending) {
-                setVoiceSettingsOpen(true);
-                return false;
-              }
-              return true;
-            }}
+            onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? openVoiceSettings : undefined}
+            onVoicePrepare={prepareVoice}
             voiceControls={
               voiceEnabled &&
               voiceThread &&
@@ -1681,27 +1720,8 @@ function NyxAgentThreadPage() {
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
             key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
-            onVoice={
-              voiceEnabled && !destroyed && !channelPlatform
-                ? async (id, preparation) => {
-                    if (
-                      preparation?.isClosed ||
-                      selection.current !== selectedId ||
-                      useAuthStore.getState().user?.id !== user?.id
-                    ) {
-                      preparation?.close();
-                      return;
-                    }
-                    setVoiceThread(id, preparation);
-                    adopt(id);
-                  }
-                : undefined
-            }
-            scope={{
-              kind: "conversations",
-              id: selectedId,
-              agentId: headerAgent?.id,
-            }}
+            onVoice={voiceEnabled && !destroyed && !channelPlatform ? startVoice : undefined}
+            scope={composerScope}
             active={chat.isStreaming}
             sending={chat.isStreaming}
             disabled={destroyed || galleryQueued || Boolean(template && !conversation)}
@@ -1717,21 +1737,7 @@ function NyxAgentThreadPage() {
             agentOverride={agentOverride}
             placeholder={inlineHome ? translateUi("Ask NyxBot to get something done") : translateUi("Message {{value1}}", { value1: agentName })}
             onSend={sendMessage}
-            onStop={async () => {
-              setRequestError(undefined);
-              try {
-                await chat.stop();
-              } catch (error) {
-                const message =
-                  error instanceof Error
-                    ? error.message
-                    : "Could not stop NyxBot. Try again shortly.";
-                setRequestError({ scope: errorScope, message });
-                toast.error(translateErrorMessage("Could not stop NyxBot"), {
-                  description: translateErrorMessage(assistantErrorSummary(message)),
-                });
-              }
-            }}
+            onStop={stopMessage}
           />
           </TallComposerContext>
         </div>

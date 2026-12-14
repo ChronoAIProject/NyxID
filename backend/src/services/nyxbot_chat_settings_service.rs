@@ -57,6 +57,7 @@ pub(crate) fn record_update(
 pub(crate) struct AccessSettings {
     pub private_chats: Option<String>,
     pub private_chat_posts: Option<bool>,
+    pub listen_only: Option<bool>,
     #[serde(default)]
     pub apply_to_existing: bool,
 }
@@ -76,7 +77,10 @@ impl AccessSettings {
                 "apply_to_existing requires private_chat_posts".into(),
             ));
         }
-        if self.private_chats.is_none() && self.private_chat_posts.is_none() {
+        if self.private_chats.is_none()
+            && self.private_chat_posts.is_none()
+            && self.listen_only.is_none()
+        {
             return Err(AppError::ValidationError(
                 "Pass private_chats or private_chat_posts".into(),
             ));
@@ -188,6 +192,10 @@ pub(crate) async fn update_in_session(
         }
     }
     let mut set = doc! {"updated_at": bson::DateTime::now()};
+    if let Some(value) = settings.listen_only {
+        super::channel_listening::require_ready(db).await?;
+        set.insert("listen_only", value);
+    }
     if let Some(access) = &settings.private_chats {
         set.insert("private_chats", access);
     }

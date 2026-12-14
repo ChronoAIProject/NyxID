@@ -29,6 +29,7 @@ const UPLOAD_LIMIT: u64 = nyxid_machine::MAX_ATTACHMENT_UPLOAD_BYTES as u64;
 
 fn transfer_limit(operation: Operation, metadata: &Value) -> Result<u64> {
     let ceiling = match operation {
+        Operation::GuestHandoff => nyxid_machine::handoff::MAX_STREAM as u64,
         Operation::SaveAttachment => UPLOAD_LIMIT,
         Operation::ShareFile => LIMIT,
         _ => bail!("invalid file operation"),
@@ -189,6 +190,17 @@ impl Runtime {
         upload: VerifiedUpload,
         sender: &mpsc::Sender<NodeWsMessage>,
     ) -> Result<()> {
+        if upload.operation() == Operation::GuestHandoff {
+            if metadata["_authority_version"] != 1 || !metadata["_authority"].is_null() {
+                bail!("invalid handoff authority");
+            }
+            let _admission = self.operation_admission.read().await;
+            if self.upgrading.load(std::sync::atomic::Ordering::Acquire) {
+                bail!("machine upgrading");
+            }
+            self.require_custody().await?;
+            return self.transfer_inner(metadata, upload, sender).await;
+        }
         self.ensure_authority_watch();
         let authority: Option<Box<nyxid_machine::authority::Authority>> =
             serde_json::from_value(metadata["_authority"].clone())
@@ -292,7 +304,10 @@ impl Runtime {
             bail!("machine files disabled");
         }
         let operation = upload.operation();
-        if !matches!(operation, Operation::SaveAttachment | Operation::ShareFile) {
+        if !matches!(
+            operation,
+            Operation::SaveAttachment | Operation::ShareFile | Operation::GuestHandoff
+        ) {
             bail!("invalid file operation");
         }
         let limit = transfer_limit(operation, metadata)?;
@@ -329,7 +344,7 @@ impl Runtime {
         let start = || {
             sender.send(NodeWsMessage::Text(json!({"type":"proxy_response_start","request_id":id,"status":200,"headers":{"content-type":"application/octet-stream"}}).to_string()))
         };
-        if operation == Operation::SaveAttachment {
+        if operation != Operation::ShareFile {
             start().await?;
         }
         let upload = async {
@@ -409,6 +424,10 @@ pub fn worker() -> Result<()> {
     let limit = transfer_limit(request.operation, &request.parameters)?;
     let mut output = std::io::stdout().lock();
     match request.operation {
+        Operation::GuestHandoff => {
+            roots.handoff(path, &request.parameters, &mut input, limit)?;
+            output.write_all(b"accepted")?;
+        }
         Operation::SaveAttachment => {
             let length = request.parameters["size"]
                 .as_u64()

@@ -235,7 +235,12 @@ pub fn validate_postings(entry: &BillingLedgerEntry) -> AppResult<()> {
     if entry.postings.is_empty()
         && matches!(
             movement,
-            "topup_created" | "opening_balance" | "wallet_credited" | "stripe_purchase"
+            "topup_created"
+                | "opening_balance"
+                | "wallet_credited"
+                | "stripe_purchase"
+                | "model_writeoff_capped"
+                | "model_writeoff_uncapped"
         )
     {
         return Ok(());
