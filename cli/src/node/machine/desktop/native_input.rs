@@ -3,13 +3,13 @@ use tokio::sync::watch;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{failure}")]
-pub(super) struct NativeInputError {
-    pub(super) failure: DesktopInputFailure,
+pub(in super::super) struct NativeInputError {
+    pub(in super::super) failure: DesktopInputFailure,
     pub(super) not_started: bool,
 }
 
 impl NativeInputError {
-    pub(super) fn not_started(failure: DesktopInputFailure) -> Self {
+    pub(in super::super) fn not_started(failure: DesktopInputFailure) -> Self {
         Self {
             failure,
             not_started: true,

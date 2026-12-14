@@ -236,3 +236,51 @@ async fn proven_pre_dispatch_refusal_protects_only_the_confirmed_field() {
         "the proven unsent suffix consumes no patterns"
     );
 }
+
+#[tokio::test]
+async fn undelivered_paste_reports_refusal_without_pausing_input() {
+    let field = Arc::new(SyncMutex::new(String::new()));
+    let native = field.clone();
+    let mut fixture = TestDesktopFixture::new(Arc::new(move |_, args| {
+        let value = args["text"].as_str().unwrap();
+        if value == B {
+            // The page never requested the pasted text, so nothing was inserted.
+            return Err(super::super::native_input::NativeInputError::not_started(
+                DesktopInputFailure::PasteNotAccepted,
+            )
+            .into());
+        }
+        native.lock().unwrap().push_str(value);
+        Ok(())
+    }))
+    .await;
+
+    fixture
+        .runtime
+        .desktop_input(&text(&fixture, A))
+        .await
+        .unwrap();
+    let frame = fixture.binary_input_frame(1, 1, "type_text", json!({"text": B}), &fixture.secret);
+    fixture.runtime.binary(&frame).await;
+    assert_eq!(
+        fixture.recv_activity_json().await,
+        json!({
+            "tool": "", "event": "input_error", "input_tool": "type_text",
+            "reason": "paste_not_accepted", "code": 12407,
+        }),
+    );
+    assert_eq!(*field.lock().unwrap(), A);
+
+    fixture
+        .runtime
+        .desktop_input(&text(&fixture, " synthetic gamma"))
+        .await
+        .expect("input continues after a refused paste");
+    assert_eq!(*field.lock().unwrap(), format!("{A} synthetic gamma"));
+    fixture
+        .runtime
+        .desktop_control(&control(&fixture, 2, false))
+        .await
+        .expect("hand-back is not blocked by a refused paste");
+    assert!(!fixture.runtime.owner_in_control());
+}
