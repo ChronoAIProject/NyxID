@@ -1420,7 +1420,7 @@ Measurements and reproduction commands are under
 ### D10. Errors
 
 - **Machine codes.** The registry in `nyxid-core/src/errors/mod.rs` reserves
-  12400–12424 for machine operations. The original 12400–12413 codes cover:
+  12400–12426 for machine operations. Codes 12400–12413 cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;
   - a path outside roots;
@@ -1434,6 +1434,12 @@ Measurements and reproduction commands are under
   offline and timeout.
 - **File sharing.** Code 12423 (`machine_file_not_found`, HTTP 404) identifies a missing share source in the authorized workspace.
 - **Secure browser screenshots.** Code 12424 (`secure_browser_screenshot_refused`, HTTP 403) identifies a screenshot attachment request in the secure browser, including when the browser selector is omitted. The tool result gives the developer-browser retry steps and the Computer alternative.
+- **Desktop control.** `MachineDesktopLeaseActive` (12425,
+  `desktop_control_lease_active`) indicates that a live lease blocks takeover.
+  `MachineDesktopInputUncertain` (12426, `input_delivery_uncertain`) identifies a
+  control refusal while the node checks text delivery or cannot confirm it.
+  Both map to HTTP 409. See [D15 transport](#d15-live-desktop-watch-the-agent-take-over-hand-back)
+  for the WebSocket messages and recovery behavior.
 - **Tool results.** Tool results carry the stable code and a short
   instruction.
 
