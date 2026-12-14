@@ -93,7 +93,7 @@
     "@playwright/test": "^1.62.0",
     "@tailwindcss/vite": "^4.2.2",
     "@tanstack/react-query-devtools": "^5.91.3",
-    "@tanstack/router-devtools": "^1.159.5",
+    "@tanstack/router-devtools": "^1.167.5",
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.3.2",
     "@testing-library/user-event": "^14.6.1",
