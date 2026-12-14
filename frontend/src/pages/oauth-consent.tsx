@@ -51,7 +51,7 @@ import {
   type AccessLevel,
   type AccessServiceRow,
 } from "@/lib/agent-grant";
-import { ServiceAccessTable } from "./oauth-consent-access";
+import { ServiceAccessTable, UnmatchedDefaults } from "./oauth-consent-access";
 import { OAuthIncrementalConsentPage } from "./oauth-incremental-consent";
 import {
   ConsentDuration,
@@ -708,6 +708,7 @@ function StandardConsentPage({
         {agentAccess ? (
           <ServiceAccessTable
             clientName={clientName}
+            unmatchedDefaults={unmatchedDefaults}
             rows={accessRows}
             inventoryState={inventoryState}
             defaultLevel={defaultLevel}
@@ -751,11 +752,11 @@ function StandardConsentPage({
                     : translateUi("This app will be able to use these services through the proxy:")
                   : translateUi("No service access requested. This app only signs you in.")}
             </p>
+            <UnmatchedDefaults names={unmatchedDefaults} />
             <div id="oauth-service-list" className="mt-4">
               {!customize &&
                 !serviceAccess.allow_all_services &&
-                (summaryServices.length > 0 ||
-                  unmatchedDefaults.length > 0) && (
+                summaryServices.length > 0 && (
                   <ServiceScrollList>
                     {summaryServices.map((item) => (
                       <div
@@ -794,14 +795,6 @@ function StandardConsentPage({
                             <Badge key={label} variant="secondary" className="text-12"><ConsentSelectionLabel provenance={label} /></Badge>
                           ))}
                         </div>
-                      </div>
-                    ))}
-                    {unmatchedDefaults.map((name) => (
-                      <div key={`unmatched-${name}`} className="py-3.5">
-                        <p className="break-words text-14 text-muted-foreground">
-                          <span className="font-medium text-foreground">
-                            {name}
-                          </span>{" "}{translateUi("— requested by this app, but you have no matching service in your account.")}</p>
                       </div>
                     ))}
                   </ServiceScrollList>

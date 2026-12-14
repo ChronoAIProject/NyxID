@@ -1913,6 +1913,20 @@ pub async fn auto_provision_no_auth_services(
     auto_provision_with_grants(db, user_id, &grants, &providers).await
 }
 
+/// Consent review may match existing shared connections but must never
+/// provision or reconcile an organization on the person's behalf.
+pub(crate) async fn auto_provision_personal_services(
+    db: &mongodb::Database,
+    user_id: &str,
+) -> AppResult<()> {
+    let (grants, actor) = OwnerGrants::from_memberships_with_actor(db, user_id, &[]).await?;
+    if !actor.is_some_and(|user| user.user_type.is_person()) {
+        return Ok(());
+    }
+    let providers = platform_key_service::load_providers(db).await?;
+    auto_provision_with_grants(db, user_id, &grants, &providers).await
+}
+
 pub(crate) async fn auto_provision_with_grants(
     db: &mongodb::Database,
     user_id: &str,
