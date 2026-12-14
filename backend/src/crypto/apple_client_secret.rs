@@ -129,6 +129,7 @@ ci0O2dgc19c2/sLtanU7P2KAzhEo8O0tIc0Dwe/nMqKfue82eGVL3DqM\n\
             admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
+            recipient_eligibility_service_account_ids: Vec::new(),
             base_url: "https://auth.example.com".to_string(),
             chrono_probe_url: None,
             invocation_diagnostics_enabled: false,

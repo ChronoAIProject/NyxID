@@ -133,6 +133,7 @@ pub mod providers;
 pub mod proxy;
 pub mod public_mcp;
 pub mod public_proxy;
+pub mod recipient_eligibility;
 pub mod runtime_config;
 pub mod sandbox_billing;
 pub mod service_account_key_reads;

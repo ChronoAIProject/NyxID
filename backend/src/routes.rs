@@ -4183,6 +4183,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let api_v1 = api_v1_public
+        .route(
+            crate::services::recipient_eligibility::ROUTE,
+            post(handlers::recipient_eligibility::check)
+                .layer(DefaultBodyLimit::max(2 * 1024))
+                .layer(middleware::from_fn(
+                    handlers::recipient_eligibility::no_store,
+                )),
+        )
         .nest("/billing/sandboxes", handlers::sandbox_billing::router())
         .nest("/catalog-curation", handlers::catalog_curation::router())
         .merge(api_v1_delegated)
