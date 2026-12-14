@@ -49,7 +49,7 @@
     "@radix-ui/react-tooltip": "^1.2.8",
     "@rive-app/canvas-advanced": "2.55.1",
     "@tanstack/react-query": "^5.90.20",
-    "@tanstack/react-router": "^1.159.5",
+    "@tanstack/react-router": "^1.171.0",
     "@tanstack/react-virtual": "^3.14.19",
     "@tiptap/core": "^3.32.0",
     "@tiptap/extension-document": "^3.32.0",
