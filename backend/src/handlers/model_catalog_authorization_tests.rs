@@ -459,7 +459,7 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
         (
             "downstream_services",
             catalog.id.as_str(),
-            crate::services::credential_record_service::PLATFORM_OWNER,
+            crate::services::ownership_transfer_service::catalog_owner(&catalog),
         ),
     ] {
         let headers = crate::services::default_header_service::encode(
@@ -485,6 +485,16 @@ async fn model_catalog_authorization_running_http_uses_live_grants_without_upstr
             )
             .await
             .unwrap();
+        // Use the same owner namespace and decoder as live proxy header materialization.
+        crate::services::default_header_service::decode(
+            Some(&state.encryption_keys),
+            collection,
+            record,
+            owner,
+            headers.as_deref(),
+        )
+        .await
+        .expect("A valid encrypted header fixture must decode before proxy comparison");
         let authority_before = db
             .collection::<Document>(collection)
             .find_one(doc! {"_id":record})
