@@ -179,6 +179,49 @@ mod tests {
     }
 
     #[test]
+    fn machine_desktop_recovery_strips_extra_node_fields() {
+        let session = Uuid::new_v4();
+        let runtime = "admitted-runtime";
+        let expected = json!({
+            "version": 1,
+            "runtime_id": runtime,
+            "session_id": session,
+            "delivery_state": "uncertain",
+        });
+        let mut snapshot = expected.clone();
+        snapshot["extra"] = json!({"fixture_marker": true});
+        let parsed = command_result(
+            Operation::DesktopOpen,
+            json!({"input_recovery": snapshot}),
+            runtime,
+            &session.to_string(),
+        )
+        .unwrap();
+        let connected = attach_snapshot(json!({"type": "connected"}), parsed);
+        assert_eq!(connected["input_recovery"], expected);
+
+        let notice = json!({
+            "event": "input_error",
+            "reason": "input_delivery_uncertain",
+            "input_recovery": snapshot,
+        });
+        let encoded = Frame {
+            kind: Kind::DesktopActivity,
+            end: false,
+            id: session,
+            sequence: 1,
+            bytes: &serde_json::to_vec(&notice).unwrap(),
+        }
+        .encode()
+        .unwrap();
+        let outgoing = viewer_frame(&encoded, runtime).unwrap();
+        let frame = Frame::decode(&outgoing).unwrap();
+        let outgoing_notice: Value = serde_json::from_slice(frame.bytes).unwrap();
+        assert_eq!(outgoing_notice["input_recovery"], expected);
+        assert_eq!(outgoing_notice["reason"], notice["reason"]);
+    }
+
+    #[test]
     fn machine_desktop_recovery_preserves_old_and_new_refusals() {
         let session = Uuid::new_v4();
         let runtime = "admitted-runtime";

@@ -268,6 +268,15 @@ async fn machine_desktop_lease_wait_matches_the_persisted_transition_rules() {
         ));
     }
     assert!(take(&db, &owner, "controller").await.is_ok());
+    rows.update_one(
+        doc! {"_id": &owner.id},
+        doc! {"$set":{"controller_expires_at":bson::DateTime::from_millis(i64::MIN)}},
+    )
+    .await
+    .unwrap();
+    let current = get(&db, &owner.id).await.unwrap().unwrap();
+    assert_eq!(current.controller_expires_at, None);
+    assert_eq!(control_wait(&current, "other", Utc::now()), Unavailable);
     db.drop().await.unwrap();
 }
 
