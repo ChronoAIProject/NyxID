@@ -61,6 +61,10 @@ the scope picker aligned with the scopes registered upstream.
 
 ## Opt-in token-body scopes
 
+An enabled provider rejects a custom client-ID parameter named `scope`, so client
+authentication cannot replace or duplicate the selected permission scope. This
+configuration is checked before credential updates and on each token flow.
+
 Administrators may enable `token_scope_required` on an existing OAuth2 provider
 with `PUT /api/v1/providers/{id}` after verifying its token endpoint accepts an
 explicit space-delimited scope. The stored default is false, including newly

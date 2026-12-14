@@ -10,14 +10,35 @@ fn required(scope: Option<&str>) -> AppResult<&str> {
             "Reconnect this provider with explicit permission scopes before exchanging or refreshing tokens".into()))
 }
 
+pub fn validate_config(
+    enabled: bool,
+    provider_type: &str,
+    supports_scopes: bool,
+    client_id_param: Option<&str>,
+) -> AppResult<()> {
+    if enabled
+        && (provider_type != "oauth2" || !supports_scopes || client_id_param == Some("scope"))
+    {
+        return Err(AppError::ValidationError(
+            "Explicit token scopes require an OAuth2 provider with OAuth scopes and a client-ID parameter distinct from scope".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_provider(provider: &ProviderConfig) -> AppResult<()> {
+    validate_config(
+        provider.token_scope_required,
+        &provider.provider_type,
+        provider.supports_oauth_scopes,
+        provider.client_id_param_name.as_deref(),
+    )
+}
+
 pub fn snapshot(provider: &ProviderConfig, selected: Option<&str>) -> AppResult<Option<String>> {
+    validate_provider(provider)?;
     if !provider.token_scope_required {
         return Ok(None);
-    }
-    if provider.provider_type != "oauth2" || !provider.supports_oauth_scopes {
-        return Err(AppError::ValidationError(
-            "Explicit token scopes require a hosted OAuth2 provider".into(),
-        ));
     }
     Ok(Some(required(selected)?.to_owned()))
 }
@@ -26,6 +47,7 @@ pub fn callback_scope<'a>(
     provider: &ProviderConfig,
     saved: Option<&'a str>,
 ) -> AppResult<Option<&'a str>> {
+    validate_provider(provider)?;
     if provider.token_scope_required != saved.is_some() {
         return Err(AppError::ValidationError(
             "OAuth scope configuration changed; reconnect this provider".into(),
@@ -42,6 +64,7 @@ pub fn refresh_scope<'a>(
     provider: &ProviderConfig,
     recorded: Option<&'a str>,
 ) -> AppResult<Option<&'a str>> {
+    validate_provider(provider)?;
     if provider.token_scope_required {
         Ok(Some(required(recorded)?))
     } else {
@@ -120,6 +143,12 @@ mod tests {
         }
         assert!(validate_returned(&provider, Some("GET/user"), &json!({})).is_err());
         validate_refreshed(&provider, Some("GET/user"), &json!({})).unwrap();
+        provider.client_id_param_name = Some("scope".into());
+        assert!(snapshot(&provider, Some("GET/user")).is_err());
+        assert!(callback_scope(&provider, Some("GET/user")).is_err());
+        assert!(refresh_scope(&provider, Some("GET/user")).is_err());
+        assert!(validate_config(true, "oauth2", true, Some("scope")).is_err());
+        validate_config(false, "oauth2", true, Some("scope")).unwrap();
         provider.token_scope_required = false;
         assert!(callback_scope(&provider, Some("GET/user")).is_err());
         assert_eq!(snapshot(&provider, Some("GET/user")).unwrap(), None);

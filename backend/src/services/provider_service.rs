@@ -8296,6 +8296,19 @@ async fn update_provider_with_observation(
             "credential_mode only applies to oauth2/device_code providers; omit it or set \"admin\" for api_key providers".to_string(),
         ));
     }
+    super::oauth_token_scope::validate_config(
+        updates
+            .token_scope_required
+            .unwrap_or(existing.token_scope_required),
+        &existing.provider_type,
+        updates
+            .supports_oauth_scopes
+            .unwrap_or(existing.supports_oauth_scopes),
+        updates
+            .client_id_param_name
+            .as_deref()
+            .or(existing.client_id_param_name.as_deref()),
+    )?;
     if updates.authorization_nonce_required == Some(true) && existing.provider_type != "oauth2" {
         return Err(AppError::ValidationError(
             "authorization_nonce_required is only supported for hosted oauth2 providers"
@@ -8530,19 +8543,6 @@ async fn update_provider_with_observation(
                 bytes: enc,
             },
         );
-    }
-    let token_scope_required = updates
-        .token_scope_required
-        .unwrap_or(existing.token_scope_required);
-    if token_scope_required
-        && (existing.provider_type != "oauth2"
-            || !updates
-                .supports_oauth_scopes
-                .unwrap_or(existing.supports_oauth_scopes))
-    {
-        return Err(AppError::ValidationError(
-            "token_scope_required requires an OAuth2 provider with OAuth scopes".into(),
-        ));
     }
     if let Some(required) = updates.token_scope_required {
         set_doc.insert("token_scope_required", required);
