@@ -155,6 +155,14 @@ async fn token_scope_running_http_preserves_selection_and_refuses_expanded_grant
                 .expect(1)
                 .mount(&upstream)
                 .await;
+            // Manual refresh reuses a still-valid token; expire it to exercise provider refresh.
+            db.collection::<mongodb::bson::Document>(USER_PROVIDER_TOKENS)
+                .update_one(
+                    doc! {"_id": &stored.id},
+                    doc! {"$set":{"expires_at":mongodb::bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(2))}},
+                )
+                .await
+                .unwrap();
             let refreshed = client
                 .post(format!("http://{address}/api/v1/providers/{id}/refresh"))
                 .bearer_auth(&token)
@@ -163,6 +171,11 @@ async fn token_scope_running_http_preserves_selection_and_refuses_expanded_grant
                 .unwrap();
             assert_eq!(refreshed.status(), 200);
             let requests = upstream.received_requests().await.unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "Expired credential must reach provider refresh"
+            );
             let form: std::collections::HashMap<_, _> =
                 url::form_urlencoded::parse(&requests[0].body)
                     .into_owned()
