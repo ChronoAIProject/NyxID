@@ -277,7 +277,7 @@ test("reopened viewers wait for the lease and request fresh control after restar
   await next.reload();
   await view.draw();
   await expect(next.getByText(restartCopy)).toHaveCount(0);
-  await expect(next.getByText(/Try Take control again in [1-3] seconds/)).toBeVisible();
+  await expect(next.getByText(/Try Take control again in (?:1 second|[23] seconds)\./)).toBeVisible();
   await expect(view.take).toBeDisabled();
   await next.clock.fastForward(3_000);
   await expect(next.getByText(/Control has not changed automatically/)).toBeVisible();
