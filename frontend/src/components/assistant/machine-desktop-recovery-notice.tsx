@@ -8,14 +8,14 @@ export function MachineDesktopRecoveryNotice({
   seconds,
   legacyGuidance,
   transportStatus,
-  reload,
+  recoverTransport,
 }: {
   readonly delivery: DeliveryHold | undefined;
   readonly wait: ControlWait | undefined;
   readonly seconds: number;
   readonly legacyGuidance: boolean;
   readonly transportStatus?: string;
-  readonly reload?: () => void;
+  readonly recoverTransport?: () => void;
 }) {
   const { t } = useUiTranslation();
   if (delivery) {
@@ -25,8 +25,8 @@ export function MachineDesktopRecoveryNotice({
           ? t("Text may already have arrived. Desktop input, Take control and Hand back are blocked. Restart the NyxID node on this machine, then reload this page. Reloading alone will not recover control. The agent may then see text typed before the restart.")
           : t("The control change is paused while the node checks text delivery. Do not resend the text.")}</p>
         {transportStatus && <p>{transportStatus}</p>}
-        {reload && <Button type="button" variant="outline" size="sm" className="h-auto max-w-full whitespace-normal py-1" onClick={reload}>
-          {t("Reload page after restarting the node")}
+        {recoverTransport && <Button type="button" variant="outline" size="sm" className="h-auto max-w-full whitespace-normal py-1" onClick={recoverTransport}>
+          {delivery.kind === "restart" ? t("Reload page after restarting the node") : t("Reconnect")}
         </Button>}
       </div>
     );

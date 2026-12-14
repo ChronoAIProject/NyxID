@@ -161,7 +161,7 @@ const desktopPage = "/assistant/machines/node/desktop?context_id=context";
 const ownerState = { type: "state", controller: "owner", controls: true };
 const restartCopy = /Text may already have arrived/;
 
-async function recoveryViewer(page: Page, readState: () => Record<string, unknown>) {
+async function recoveryViewer(page: Page, readState: () => Record<string, unknown> | undefined) {
   await mockDashboard(page);
   await page.route("**/api/v1/assistant/nyxagent/machines/*/contexts", (route) =>
     route.fulfill({ json: [] }));
@@ -174,11 +174,13 @@ async function recoveryViewer(page: Page, readState: () => Record<string, unknow
       if (typeof data === "string") commands.push(JSON.parse(data).type);
       else inputCount++;
     });
+    const state = readState();
+    if (!state) return;
     socket.send(JSON.stringify({
       type: "connected",
       session_id: desktopSession,
       owner_paste_chunks: true,
-      ...readState(),
+      ...state,
     }));
   });
   await page.goto(desktopPage);
@@ -319,6 +321,51 @@ test("after transport retries end, restart guidance offers an explicit reload", 
   await expect(page.getByRole("alert")).toHaveText(restartCopy);
   expect(view.commands).toEqual([]);
   expect(view.inputCount()).toBe(0);
+});
+
+test("manual reconnect during delivery checking requires a fresh control grant", async ({ page }) => {
+  await page.clock.install();
+  let admit = true;
+  const view = await recoveryViewer(page, () => admit ? {
+    controller: "owner",
+    input_recovery: delivery("runtime-1", "confirmed"),
+  } : undefined);
+  await view.draw();
+  view.send({
+    type: "error", code: "input_delivery_uncertain", error_code: 12426,
+    input_recovery: delivery("runtime-1", "in_flight"),
+  });
+  const checking = page.getByRole("alert");
+  await expect(checking).toHaveText(/checks text delivery/);
+  const reconnect = checking.getByRole("button", { name: "Reconnect", exact: true });
+  admit = false;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const connections = view.sockets.length;
+    await view.currentSocket().close({ code: 1011 });
+    await expect(checking).toHaveText(new RegExp(`Reconnecting to the desktop.*\\(${attempt}/4\\)`));
+    await expect(reconnect).toHaveCount(0);
+    await page.clock.fastForward(1_250 * 2 ** (attempt - 1));
+    await expect.poll(() => view.sockets.length).toBe(connections + 1);
+  }
+  await view.currentSocket().close({ code: 1011 });
+  await expect(reconnect).toBeVisible();
+  await expect(view.take).toBeDisabled();
+  await expect(view.handBack).toBeDisabled();
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+
+  admit = true;
+  await reconnect.click();
+  await view.draw();
+  await expect(checking).toHaveCount(0);
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  expect(view.commands).toEqual([]);
+  expect(view.inputCount()).toBe(0);
+  await view.take.click();
+  await expect.poll(() => view.commands).toEqual(["take_control"]);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "0");
 });
 
 for (const [locale, restart, take, handBack] of [

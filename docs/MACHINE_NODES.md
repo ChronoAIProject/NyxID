@@ -785,6 +785,12 @@ logging to a website and then hand back the control to nyxbot".
     **Reconnect** overlay.
   - **Stop** stops the agent's turn (existing Stop).
 
+When a control change is paused while the node checks text delivery, the
+viewer keeps the desktop covered and input disabled. If automatic connection
+retries stop, **Reconnect** opens a new connection to obtain fresh desktop
+status. Input requires a new **Take control** request and owner-control
+acknowledgement after the node confirms delivery.
+
 **Agent asks for the owner (handoff)**
 - **The request.** A new tool, `nyx__machine_request_control {machine, reason}`,
   lets the agent ask the owner to take over, for a login, a CAPTCHA, a payment
