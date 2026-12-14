@@ -161,7 +161,7 @@ const desktopPage = "/assistant/machines/node/desktop?context_id=context";
 const ownerState = { type: "state", controller: "owner", controls: true };
 const restartCopy = /Text may already have arrived/;
 
-async function recoveryViewer(page: Page, readState: () => Record<string, unknown>) {
+async function recoveryViewer(page: Page, readState: () => Record<string, unknown> | undefined) {
   await mockDashboard(page);
   await page.route("**/api/v1/assistant/nyxagent/machines/*/contexts", (route) =>
     route.fulfill({ json: [] }));
@@ -174,11 +174,13 @@ async function recoveryViewer(page: Page, readState: () => Record<string, unknow
       if (typeof data === "string") commands.push(JSON.parse(data).type);
       else inputCount++;
     });
+    const state = readState();
+    if (!state) return;
     socket.send(JSON.stringify({
       type: "connected",
       session_id: desktopSession,
       owner_paste_chunks: true,
-      ...readState(),
+      ...state,
     }));
   });
   await page.goto(desktopPage);
@@ -321,9 +323,54 @@ test("after transport retries end, restart guidance offers an explicit reload", 
   expect(view.inputCount()).toBe(0);
 });
 
-for (const [locale, restart, take, handBack] of [
-  ["zh-CN", /请重启此机器上的 NyxID 节点/, "接管控制", "交还控制"],
-  ["zh-TW", /請重新啟動此機器上的 NyxID 節點/, "接手控制", "交還控制"],
+test("manual reconnect during delivery checking requires a fresh control grant", async ({ page }) => {
+  await page.clock.install();
+  let admit = true;
+  const view = await recoveryViewer(page, () => admit ? {
+    controller: "owner",
+    input_recovery: delivery("runtime-1", "confirmed"),
+  } : undefined);
+  await view.draw();
+  view.send({
+    type: "error", code: "input_delivery_uncertain", error_code: 12426,
+    input_recovery: delivery("runtime-1", "in_flight"),
+  });
+  const checking = page.getByRole("alert");
+  await expect(checking).toHaveText(/checks text delivery/);
+  const reconnect = checking.getByRole("button", { name: "Reconnect", exact: true });
+  admit = false;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const connections = view.sockets.length;
+    await view.currentSocket().close({ code: 1011 });
+    await expect(checking).toHaveText(new RegExp(`Reconnecting to the desktop.*\\(${attempt}/4\\)`));
+    await expect(reconnect).toHaveCount(0);
+    await page.clock.fastForward(1_250 * 2 ** (attempt - 1));
+    await expect.poll(() => view.sockets.length).toBe(connections + 1);
+  }
+  await view.currentSocket().close({ code: 1011 });
+  await expect(reconnect).toBeVisible();
+  await expect(view.take).toBeDisabled();
+  await expect(view.handBack).toBeDisabled();
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+
+  admit = true;
+  await reconnect.click();
+  await view.draw();
+  await expect(checking).toHaveCount(0);
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  expect(view.commands).toEqual([]);
+  expect(view.inputCount()).toBe(0);
+  await view.take.click();
+  await expect.poll(() => view.commands).toEqual(["take_control"]);
+  await expect(view.canvas).toHaveAttribute("tabindex", "-1");
+  view.send(ownerState);
+  await expect(view.canvas).toHaveAttribute("tabindex", "0");
+});
+
+for (const [locale, restart, lease, take, handBack] of [
+  ["zh-CN", /请重启此机器上的 NyxID 节点/, /请在 \d+ 秒后再次尝试接管控制/, "接管控制", "交还控制"],
+  ["zh-TW", /請重新啟動此機器上的 NyxID 節點/, /請在 \d+ 秒後再次嘗試接手控制/, "接手控制", "交還控制"],
 ] as const) {
   test(`restart guidance fits a phone in ${locale}`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
@@ -340,5 +387,30 @@ for (const [locale, restart, take, handBack] of [
       const bounds = element.getBoundingClientRect();
       return bounds.left >= 0 && bounds.right <= innerWidth && element.scrollWidth <= element.clientWidth;
     })).toBe(true);
+  });
+
+  test(`typed refusals use the ${locale} catalog despite English fallback messages`, async ({ page }) => {
+    await page.addInitScript(language => localStorage.setItem("nyxid.language", language), locale);
+    const view = await recoveryViewer(page, () => ({
+      controller: "owner",
+      input_recovery: delivery("runtime-1", "confirmed"),
+    }));
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeEnabled();
+    const leaseFallback = "A previous desktop control session is still active. Try Take control again in 30 seconds. If the previous viewer is open, hand back there first.";
+    view.send({
+      type: "error", code: "desktop_control_lease_active", error_code: 12425,
+      message: leaseFallback, control_wait: { kind: "lease_active", retry_after_ms: 30_000 },
+    });
+    await expect(page.getByText(lease)).toBeVisible();
+    await expect(page.getByText(leaseFallback, { exact: true })).toHaveCount(0);
+
+    const deliveryFallback = "Text may already have arrived. Restart the NyxID node on this machine, then reload this page. The agent may then see text typed before the restart.";
+    view.send({
+      type: "error", code: "input_delivery_uncertain", error_code: 12426,
+      message: deliveryFallback, input_recovery: delivery("runtime-1", "uncertain"),
+    });
+    await expect(page.getByRole("alert")).toHaveText(restart);
+    await expect(page.getByText(deliveryFallback, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(lease)).toHaveCount(0);
   });
 }

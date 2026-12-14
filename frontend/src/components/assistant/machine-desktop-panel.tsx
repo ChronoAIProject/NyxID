@@ -214,7 +214,11 @@ export function MachineDesktopPanel({
   const [controller, setController] = useState("agent");
   const [requestReason, setRequestReason] = useState(reason);
   const [action, setAction] = useState("");
-  const [connectionError, setConnectionError] = useState<string>();
+  const [connectionFailure, setConnectionFailure] = useState<{
+    kind: "pending" | "stopped";
+    label: string;
+  }>();
+  const connectionError = connectionFailure?.label;
   const [controlError, setControlError] = useState<string>();
   const [inputNotice, setInputNotice] = useState<InputNotice>();
   const {
@@ -289,6 +293,7 @@ export function MachineDesktopPanel({
     }
     send.current(JSON.stringify({ type, note }));
   }, [drawn, connectionError, updateControls, canChangeControl, requestPrivacyResume, waitingForLease]);
+  const reconnect = () => setAttempt((value) => value + 1);
   useEffect(() => {
     const target = canvas.current;
     const startup = beginStartup();
@@ -298,7 +303,7 @@ export function MachineDesktopPanel({
     setRecovery(0);
     setInterruption(undefined);
     setWaitingNetwork(false);
-    setConnectionError(undefined);
+    setConnectionFailure(undefined);
     setControlError(undefined);
     setInputNotice(undefined);
     setStalled(false);
@@ -312,11 +317,11 @@ export function MachineDesktopPanel({
       if (next === "stop") {
         setRecovery(0);
         setWaitingNetwork(false);
-        setConnectionError(label);
+        setConnectionFailure({ kind: "stopped", label });
         return;
       }
       setInterruption(label);
-      setConnectionError(undefined);
+      setConnectionFailure(undefined);
       setControlError(undefined);
       if (next === "wait") {
         setWaitingNetwork(true);
@@ -416,7 +421,7 @@ export function MachineDesktopPanel({
           window.clearTimeout(firstFrameTimer);
           setDrawn(true);
           setRecovery(0);
-          setConnectionError(undefined);
+          setConnectionFailure(undefined);
         }
         if (activity?.cursor) {
           const x = activity.cursor.x * target.width,
@@ -534,7 +539,7 @@ export function MachineDesktopPanel({
               startup.connected();
               updateControls(false);
               setStalled(false);
-              setConnectionError(undefined);
+              setConnectionFailure(undefined);
               setControlError(undefined);
               setInputNotice(undefined);
               setInterruption(undefined);
@@ -624,7 +629,7 @@ export function MachineDesktopPanel({
         if (disposed) return;
         updateControls(false);
         clearWait();
-        if (!established) setConnectionError(UNAVAILABLE_COPY);
+        if (!established) setConnectionFailure({ kind: "pending", label: UNAVAILABLE_COPY });
         // Browsers dispatch a close after an error, which supplies the policy code.
         window.clearTimeout(errorTimer);
         errorTimer = window.setTimeout(() => disconnect(established ? INTERRUPTED_COPY : UNAVAILABLE_COPY), 1000);
@@ -834,6 +839,14 @@ export function MachineDesktopPanel({
     target.addEventListener("wheel", wheel, { passive: false });
     return () => target.removeEventListener("wheel", wheel);
   }, [controls, input]);
+  let recoverTransport: (() => void) | undefined;
+  if (!connected) {
+    if (delivery?.kind === "restart" && connectionError) {
+      recoverTransport = () => window.location.reload();
+    } else if (delivery?.kind === "checking" && connectionFailure?.kind === "stopped") {
+      recoverTransport = reconnect;
+    }
+  }
   return (
     <section
       ref={panel}
@@ -1085,7 +1098,6 @@ export function MachineDesktopPanel({
           }}
           onKeyUp={(event) => pressedKeys.current.delete(event.code || event.key)}
         />
-        {/* What is wrong, or what is needed, shows on the screen itself. */}
         {delivery ? (
           <div aria-hidden="true" className="absolute inset-0 rounded-xl bg-background/80 backdrop-blur-md" />
         ) : !drawn || error ? (
@@ -1107,7 +1119,7 @@ export function MachineDesktopPanel({
               </p>
             )}
             {error || (!waitingNetwork && !recovery && !connected && stalled) ? (
-              <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
+              <Button size="sm" onClick={reconnect}>{translateUi("Reconnect")}</Button>
             ) : null}
             {requestReason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{requestReason}</p> : null}
           </div>
@@ -1132,7 +1144,7 @@ export function MachineDesktopPanel({
             : delivery && recovery
               ? translateUi("Reconnecting to the desktop… ({{attempt}}/{{limit}})", { attempt: recovery, limit: MAX_RETRIES })
               : undefined}
-        reload={delivery?.kind === "restart" && connectionError && !connected ? () => window.location.reload() : undefined}
+        recoverTransport={recoverTransport}
       />
       {privacyPause && !delivery ? (
         <MachineDesktopPrivacyNotice

@@ -1,88 +1,15 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
+import { Socket, connect, desktopSession, drawFullFrame, installDesktopSocketFixtures } from "./machine-desktop-panel.test-fixtures";
+import { MAX_DESKTOP_RETRIES } from "@/lib/machine-desktop-startup";
 
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineContexts: () => ({ data: [], isError: false }),
   useMachineAccess: () => ({ data: [] }),
 }));
 
-class Socket {
-  static OPEN = 1;
-  static instances: Socket[] = [];
-  readyState = 1;
-  bufferedAmount = 0;
-  onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null;
-  onopen: (() => void) | null = null;
-  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
-  onerror: (() => void) | null = null;
-  send = vi.fn();
-  close = vi.fn();
-  constructor() {
-    Socket.instances.push(this);
-  }
-  message(value: unknown) {
-    act(() => this.onmessage?.({ data: JSON.stringify(value) }));
-  }
-}
-
-const desktopSession = "12345678-1234-4234-8234-123456789abc";
-
-function framePacket(sequence: bigint) {
-  const payload = new Uint8Array(24 + 3);
-  payload.set([78, 89, 88, 68]);
-  const payloadView = new DataView(payload.buffer);
-  [1280, 800, 0, 0, 1280, 800].forEach((value, n) => payloadView.setUint16(4 + n * 2, value));
-  payloadView.setBigUint64(16, 0n);
-  const bytes = new Uint8Array(30 + payload.length);
-  bytes.set([78, 89, 88, 77, 1, 0]);
-  const hex = desktopSession.replaceAll("-", "");
-  for (let n = 0; n < 16; n++) bytes[6 + n] = Number.parseInt(hex.slice(n * 2, n * 2 + 2), 16);
-  new DataView(bytes.buffer).setBigUint64(22, sequence);
-  bytes.set(payload, 30);
-  return bytes.buffer;
-}
-
-async function drawFullFrame(socket: Socket, target: HTMLElement) {
-  const visible = { drawImage: vi.fn(), clearRect: vi.fn() };
-  const surface = { drawImage: vi.fn() };
-  const pending: FrameRequestCallback[] = [];
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
-    return (this === target ? visible : surface) as unknown as CanvasRenderingContext2D;
-  });
-  vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1280, height: 800, close: vi.fn() }));
-  vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => pending.push(cb)));
-  vi.stubGlobal("cancelAnimationFrame", vi.fn());
-  await act(async () => socket.onmessage?.({ data: framePacket(1n) }));
-  act(() => {
-    for (const cb of pending.splice(0)) cb(0);
-  });
-}
-
-beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-  Socket.instances = [];
-  vi.stubGlobal("WebSocket", Socket);
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-    clearRect: vi.fn(),
-  } as unknown as CanvasRenderingContext2D);
-});
-
-afterEach(() => {
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
-
-async function connect(socket: Socket, controller = "agent", ownerPasteChunks?: boolean) {
-  socket.message({
-    type: "connected",
-    session_id: desktopSession,
-    controller,
-    owner_paste_chunks: ownerPasteChunks,
-  });
-  await drawFullFrame(socket, screen.getByLabelText(/Machine screen/));
-}
+installDesktopSocketFixtures();
 
 async function setup(nodeId = "node") {
   render(<MachineDesktopPanel nodeId={nodeId} initialContextId="context" />);
@@ -476,4 +403,69 @@ it("updates a typed lease wait with a monotonic clock and requires an explicit r
   act(() => socket.onclose?.({ code: 1006 }));
   expect(screen.queryByText(/Try Take control again in/)).not.toBeInTheDocument();
   expect(take).toBeDisabled();
+});
+
+it("reconnects after checking exhausts its retries and waits for a fresh control grant", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="checking-transport-node" />);
+  const canvas = screen.getByLabelText(/Machine screen/);
+  const take = screen.getByRole("button", { name: "Take control" });
+  const confirmed = deliverySnapshot("confirmed");
+  const connected = { type: "connected", controller: "owner", session_id: desktopSession };
+  const owner = { type: "state", controller: "owner", controls: true };
+  const initial = Socket.instances[0]!;
+  initial.message({ ...connected, input_recovery: confirmed });
+  await drawFullFrame(initial, canvas);
+  initial.message({
+    type: "error", code: "input_delivery_uncertain", error_code: 12426,
+    input_recovery: deliverySnapshot("in_flight"),
+  });
+  const cover = canvas.nextElementSibling;
+  expect(cover).toHaveClass("backdrop-blur-md");
+  for (let retry = 0; retry < MAX_DESKTOP_RETRIES; retry++) {
+    const socket = Socket.instances.at(-1)!;
+    act(() => socket.onerror?.());
+    expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+    act(() => socket.onclose?.({ code: 1006 }));
+    expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1000 * 2 ** retry));
+    expect(Socket.instances).toHaveLength(retry + 2);
+  }
+  act(() => Socket.instances.at(-1)!.onclose?.({ code: 1006 }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Desktop connection interrupted.");
+  expect(screen.getByRole("alert")).toHaveTextContent("checks text delivery");
+  expect(screen.queryByRole("button", { name: "Reload page after restarting the node" })).not.toBeInTheDocument();
+  expect(take).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Hand back" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Stop" })).toBeDisabled();
+  expect(canvas.nextElementSibling).toBe(cover);
+
+  fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+  expect(Socket.instances).toHaveLength(MAX_DESKTOP_RETRIES + 2);
+  const replacement = Socket.instances.at(-1)!;
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  expect(canvas.nextElementSibling).toBe(cover);
+  expect(take).toBeDisabled();
+  replacement.message({ ...connected, input_recovery: confirmed });
+  await drawFullFrame(replacement, canvas);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  replacement.message(owner);
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(replacement.send).not.toHaveBeenCalled();
+  expect(canvas).toHaveAttribute("tabindex", "-1");
+  expect(canvas).not.toHaveFocus();
+
+  fireEvent.click(take);
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(commands(replacement)).toEqual([{ type: "take_control" }]);
+  expect(inputs(replacement)).toEqual([]);
+  replacement.message(owner);
+  expect(canvas).toHaveAttribute("tabindex", "0");
+  fireEvent.keyDown(canvas, { key: "Enter" });
+  expect(inputs(replacement)).toHaveLength(1);
+
+  replacement.message({ ...owner, input_recovery: deliverySnapshot("uncertain") });
+  expect(screen.getByRole("alert")).toHaveTextContent("Text may already have arrived.");
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });

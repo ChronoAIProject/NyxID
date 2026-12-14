@@ -780,10 +780,10 @@ logging to a website and then hand back the control to nyxbot".
     "logged in"). Submitting it immediately withdraws local input permission;
     delayed owner-status updates alone cannot restore it. An error during the
     local hand-back wait that supports retry reopens the form with the note
-    preserved. The owner can edit and retry while input stays revoked. A state with
-    controls disabled clears the local wait. A server `returning` state leaves
-    **Take control** available after that wait clears, so an incomplete
-    hand-back can be recovered after its lease expires.
+    preserved. The owner can edit and retry while input stays revoked. A state
+    with controls disabled clears the local wait. If the server remains in
+    `returning`, the owner can request control again once the lease and any
+    delivery hold clear.
     Input resumes only after an explicit takeover request and an owner-control
     state. An agent state with controls disabled or a newly accepted takeover
     clears the control error notice and its overlay. Clearing that notice does
@@ -792,8 +792,15 @@ logging to a website and then hand back the control to nyxbot".
     shows one restart-and-reload notice even when collapsed. It disables
     input, **Take control** and **Hand back**. Connection and frame failures
     remain visible. If reconnect attempts are exhausted while a restart is
-    required, the manual recovery action is **Reload page after restarting the node**.
+    required, the manual recovery action is **Reload page after restarting the
+    node**.
   - **Stop** stops the agent's turn (existing Stop).
+
+When a control change is paused while the node checks text delivery, the
+viewer keeps the desktop covered and input disabled. If automatic connection
+retries stop, **Reconnect** opens a new connection to obtain fresh desktop
+status. Input requires a new **Take control** request and owner-control
+acknowledgement after the node confirms delivery.
 
 **Agent asks for the owner (handoff)**
 - **The request.** A new tool, `nyx__machine_request_control {machine, reason}`,
