@@ -2931,6 +2931,21 @@ failure audit/settlement log include the same metadata. Upstream error prose,
 request bodies, prompts, headers and key material are never copied. Reading the
 stored NyxAgent response or exposing its thread credential is unnecessary.
 
+### Personal credit notices
+
+The [credit notice rule](../BILLING_UI_GLOSSARY.md#nyxbot-credit-notices)
+applies only to the acting owner paying personally with billing enabled.
+Guest, shared, organization, personal-key and free model routes have no
+reminder. The web composer refreshes after settlement and top-up.
+An insufficient-credit refusal means the turn could not be funded. It
+offers the same actions without asserting a zero balance.
+
+Channel replies carry the reminder inside the saved reply plan at most
+once per person per 24 hours across channels. A refusal always includes
+the applicable remedies. Both use the billing top-up section and, when
+available, the NyxBot overview. NyxBot answers questions with these same
+settings links. The server supplies the reminder independently of model output.
+
 ### Capacity wait visibility and engine diagnostics
 
 Each request admission wait persists `capacity_wait_started_at` and its fixed

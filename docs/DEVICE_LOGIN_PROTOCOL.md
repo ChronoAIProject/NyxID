@@ -473,6 +473,7 @@ secondary settings. “Remove optional extras” is available in new drafts with
 removable access. It keeps chosen connections for requested services and
 covering bare provider filters, removes wildcards and unrelated grants, and
 preserves eligible node access already granted for retained connections.
+When it removes `admin`, it keeps `write` if the matching filters request it.
 It uses built-in read as the baseline when no scope remains. The review
 recalculates missing choices and continues to show retained provider
 permissions and unknown access. Changes take effect only upon explicit final

@@ -174,6 +174,9 @@ pub struct TurnMetadata {
     /// Exact settled source of this desktop hand-back event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_handoff_turn_id: Option<String>,
+    /// Fixed first-party channel guidance, frozen before reply planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_credit_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_handoff: Option<Box<super::assistant_conversation::MachineHandoff>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

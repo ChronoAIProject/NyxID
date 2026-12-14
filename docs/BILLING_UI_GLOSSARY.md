@@ -372,6 +372,23 @@ authorization denial clears protected balance details. Balances remain independe
 of historical usage filters. Funding stays matching allowances first, then eligible
 grants in expiry order, then wallet credits.
 
+### NyxBot credit notices
+
+For a person's own NyxBot or specialist using a paid platform or NyxID
+default model, **low** means less than 2 spendable credits. Add the current
+wallet availability to active, unreserved grants usable for that service,
+respecting service limits. A positive allowance for a paid metric on the
+same service suppresses the reminder while it has room. Allowance units
+never count as credits. An exhausted wallet with spendable grants can
+still fund a turn.
+
+The composer says “Your credits are running low (N left)” for a positive
+balance and “You're out of credits” for confirmed exhaustion. It offers
+**Add credits** and, where enabled, **Use your own model key**. Dismissing
+the notice lasts until the level changes or 24 hours pass for that person
+in this browser. Unknown, stale, suspended and unconfigured balances show
+no notice. See [turn reporting](chat/08-nyxagent-engine.md#personal-credit-notices).
+
 ### Empty / error states
 
 Personal clients use the readiness states above and offer read-only **Check again**

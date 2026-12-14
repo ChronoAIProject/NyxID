@@ -42,6 +42,7 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
         });
     TurnMetadata {
         desktop_handoff_turn_id: None,
+        channel_credit_notice: None,
         machine_handoff: None,
         model_policy_reason: None,
         model_policy_notice: None,

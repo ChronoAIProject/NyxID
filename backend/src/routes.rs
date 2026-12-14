@@ -3609,6 +3609,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             axum::routing::put(handlers::assistant_platform_models::save_own_model),
         )
         .route(
+            "/nyxagent/credit-notice",
+            get(handlers::assistant_platform_models::credit_notice),
+        )
+        .route(
             "/nyxagent/platform-models",
             get(handlers::assistant_platform_models::list),
         )
