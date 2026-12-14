@@ -1,5 +1,6 @@
 use super::*;
 use crate::services::machine_desktop_admission::ReadyDesktop;
+use std::time::Instant;
 
 pub(super) async fn live_session(state: &AppState, actor: &str, id: uuid::Uuid) -> AppResult<bool> {
     use crate::models::{

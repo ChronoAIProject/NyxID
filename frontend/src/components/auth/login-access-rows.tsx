@@ -1,5 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode, type Ref } from "react";
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,8 @@ import {
   type LoginInventory,
   type PermissionComparison,
 } from "@/lib/login-permissions";
+import { bareConnectionGroups, type ConsentView } from "@/lib/login-consent";
+import { ConsentGrantEntries, ConsentMissingChoices } from "./login-consent-review";
 import { PermissionIcon } from "./login-permission-picker";
 import { AccessEntries } from "./login-grant-review";
 import {
@@ -33,6 +35,10 @@ export function LoginAccessRows({
   inventory,
   selection,
   scopes,
+  scopeSummaryRef,
+  consent,
+  ready,
+  onGrantNode,
   disabled,
 }: {
   apiKey: AgentKeySummary;
@@ -41,6 +47,10 @@ export function LoginAccessRows({
   inventory: LoginInventory;
   selection?: ConnectionSelection;
   scopes?: ReactNode;
+  scopeSummaryRef?: Ref<HTMLElement>;
+  consent?: ConsentView;
+  ready?: boolean;
+  onGrantNode?: (id: string) => void;
   disabled: boolean;
 }) {
   const { t } = useUiTranslation();
@@ -50,10 +60,14 @@ export function LoginAccessRows({
   const required = requestedGroups(requested);
   const connections = effectiveLoginConnections(apiKey, inventory);
   const options = permissionOptions(inventory);
+  const bareGroups = consent ? bareConnectionGroups(requested, inventory) : [];
   const groups = [
     ...new Set([
       "nyxid",
       ...required.keys(),
+      ...bareGroups,
+      ...(consent ? connections.map(connectionSlug) : []),
+      ...(consent?.entries.some((entry) => entry.kind === "node") ? ["nodes"] : []),
       ...comparison.matched.map((e) => e.group),
       ...comparison.extras.map((e) => e.group),
     ]),
@@ -68,19 +82,27 @@ export function LoginAccessRows({
             : (options.find((o) => o.group === group)?.service ??
               matched[0]?.service ??
               extras[0]?.service ??
-              group);
+              (group === "nodes" ? t("Nodes") : group));
+        const choices = consent?.missing.filter((choice) =>
+          choice.kind === "node" || choice.kind === "connection"
+            ? choice.group === group
+            : choice.kind === "provider"
+              ? bareGroups.includes(group) || (!bareGroups.length && group === "nyxid")
+              : group === "nyxid",
+        ) ?? [];
         const missing =
-          required.has(group) &&
+          choices.some((choice) => choice.kind === "connection" || choice.kind === "node" || (choice.kind === "provider" && group !== "nyxid")) ||
+          (required.has(group) &&
           !accounts.some(
             (c) =>
               connectionCovers(c, required.get(group) ?? [], requested) &&
               (!c.node_id ||
                 apiKey.allow_all_nodes ||
                 apiKey.allowed_node_ids.includes(c.node_id)),
-          );
+          ));
         const nyxidMissing =
           group === "nyxid" &&
-          comparison.missing.some((m) => m.startsWith("NyxID"));
+          (choices.length > 0 || comparison.missing.some((m) => m.startsWith("NyxID")));
         const requestedEntries = options
           .filter(
             (o) => o.group === group && requested[o.field].includes(o.value),
@@ -101,6 +123,7 @@ export function LoginAccessRows({
           missing,
           nyxidMissing,
           requestedEntries,
+          choices,
           // Short lists open fully; long lists open only rows awaiting a choice.
           defaultOpen:
             groups.length <= AUTO_EXPAND_ROW_LIMIT || missing || nyxidMissing,
@@ -113,7 +136,9 @@ export function LoginAccessRows({
     setOpenOverrides(Object.fromEntries(groups.map((g) => [g, open])));
   return (
     <div className="space-y-2">
-      <div className="sticky top-0 z-10 -mx-1 flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-card px-1 py-2 text-11">
+      <div
+        className={`sticky top-0 z-10 -mx-1 flex flex-wrap items-center justify-between gap-x-2 border-b border-border/60 bg-card px-1 text-11 ${consent ? "py-1" : "gap-y-2 py-2"}`}
+      >
         <p className="font-medium">{t("Allow this device to access")}</p>
         <span className="flex items-center gap-2">
           <span
@@ -121,7 +146,9 @@ export function LoginAccessRows({
               comparison.extras.length ? "text-warning" : "text-muted-foreground"
             }
           >
-            {comparison.matches
+            {consent
+              ? ready ? t("Ready to approve") : t("Selection needed")
+              : comparison.matches
               ? comparison.exact
                 ? t("Exact match")
                 : t("Matched + {{count}} extra permissions", { count: comparison.extras.length })
@@ -147,7 +174,7 @@ export function LoginAccessRows({
       </div>
       <div className="divide-y divide-border rounded-xl border border-border">
       {rows.map((row) => {
-        const { group, matched, extras, accounts, name, missing, nyxidMissing, requestedEntries } = row;
+        const { group, matched, extras, accounts, name, missing, nyxidMissing, requestedEntries, choices } = row;
         const open = isOpen(row);
         return (
           <details
@@ -162,7 +189,10 @@ export function LoginAccessRows({
             className="group/row"
             aria-label={t("{{name}} access", { name: name })}
           >
-            <summary className="flex cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+            <summary
+              ref={group === "nyxid" ? scopeSummaryRef : undefined}
+              className="flex cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden"
+            >
               <PermissionIcon group={group} />
               <span className="min-w-0 flex-1">
                 <strong className="block break-words text-12">
@@ -170,7 +200,7 @@ export function LoginAccessRows({
                 </strong>
                 <span className="block break-words text-11 text-muted-foreground">
                   {group === "nyxid"
-                    ? apiKey.scopes
+                    ? consent ? consent.entries.filter((entry) => entry.kind === "scope").map((entry) => entry.scope).join(" · ") : apiKey.scopes
                     : accounts.length
                       ? accounts.map((c, index) => {
                           const owner = connectionOwner(c, inventory, apiKey);
@@ -202,7 +232,7 @@ export function LoginAccessRows({
                 {missing
                   ? accounts.length
                     ? t("Check access")
-                    : t("Choose account")
+                    : consent ? t("Choose connection") : t("Choose account")
                   : nyxidMissing
                     ? t("Choose permissions")
                     : extras.length
@@ -218,6 +248,9 @@ export function LoginAccessRows({
               {selection && requestedEntries.length > 0 && (
                 <AccessEntries label={t("Requested")} entries={requestedEntries} />
               )}
+              {choices.length > 0 && onGrantNode && (
+                <ConsentMissingChoices missing={choices} disabled={disabled} onGrantNode={onGrantNode} />
+              )}
               {group === "nyxid" && scopes}
               {selection &&
                 group !== "nyxid" &&
@@ -230,8 +263,20 @@ export function LoginAccessRows({
                     disabled={disabled}
                   />
                 )}
-              <AccessEntries label={t("Included permissions")} entries={matched} />
-              <AccessEntries label={t("Extra access included")} entries={extras} />
+              {consent ? (
+                <ConsentGrantEntries
+                  review={consent}
+                  group={group}
+                  accounts={accounts}
+                  matched={matched}
+                  extras={extras}
+                />
+              ) : (
+                <>
+                  <AccessEntries label={t("Included permissions")} entries={matched} />
+                  <AccessEntries label={t("Extra access included")} entries={extras} />
+                </>
+              )}
               {selection && group !== "nyxid" && accounts.length > 0 && (
                 <p className="text-11 text-muted-foreground">{t("The selected accounts keep all their provider permissions.")}</p>
               )}
