@@ -98,7 +98,7 @@ async fn account_status_running_http_observes_money_and_allowances_without_write
         .unwrap();
     assert_eq!(body["freshness"], "stale");
     db.collection::<Document>(BILLING_WALLET).update_one(doc!{"_id":&wallet.id},
-        doc!{"$set":{"balance":Credits::ZERO.decimal(), "balance_synced_at":bson::DateTime::now()}}).await.unwrap();
+        doc!{"$set":{"balance_credits":Credits::ZERO.decimal(), "balance_synced_at":bson::DateTime::now()}}).await.unwrap();
     let body: Value = client
         .get(&url)
         .bearer_auth(&token)
@@ -177,7 +177,7 @@ async fn account_status_running_http_observes_money_and_allowances_without_write
     db.collection::<Document>(BILLING_WALLET)
         .update_one(
             doc! {"_id": &wallet.id},
-            doc! {"$set":{"balance":"invalid-money"}},
+            doc! {"$set":{"balance_credits":"invalid-money"}},
         )
         .await
         .unwrap();
