@@ -5,11 +5,51 @@ import {
   loginInventory,
   requestedRead,
 } from "@/lib/__fixtures__/login-inventory";
+import { emptyRequested } from "@/lib/login-permissions";
 import { newApiKeyDefaults } from "@/schemas/api-keys";
 import { newKeySelection } from "@/schemas/agent-key-login";
 import { LoginKeyDraft } from "./login-key-draft";
 
 afterEach(cleanup);
+
+describe("explicit Agent Key baseline", () => {
+  it("requires a scope choice and submits read-only access explicitly", async () => {
+    const user = userEvent.setup();
+    const onApprove = vi.fn();
+    const filters = emptyRequested();
+    render(
+      <LoginKeyDraft
+        initial={{ ...newApiKeyDefaults(), name: "Baseline", scopes: [] }}
+        inventory={loginInventory()}
+        requested={filters}
+        initialRequested={filters}
+        actor="user"
+        disabled={false}
+        onDraft={vi.fn()}
+        onApprove={onApprove}
+        onRequestedChange={vi.fn()}
+        onDeny={vi.fn()}
+      />,
+    );
+    const submit = screen.getByRole("button", {
+      name: "Create key & approve device",
+    });
+    expect(submit).toBeDisabled();
+    expect(screen.queryByRole("checkbox", { name: /^read$/ })).toBeNull();
+    await user.click(screen.getByRole("checkbox", { name: "proxy" }));
+    expect(submit).toBeEnabled();
+    await user.click(screen.getByRole("checkbox", { name: "proxy" }));
+    expect(submit).toBeDisabled();
+    await user.click(
+      screen.getByRole("button", { name: "Use built-in read only" }),
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+    await user.click(submit);
+    expect(onApprove).toHaveBeenCalledWith(
+      expect.objectContaining({ scopes: ["read"] }),
+    );
+  });
+});
 
 describe("login key draft owner authority", () => {
   it("shows the hinted name outside Customize and blocks blank or invalid names", async () => {
@@ -39,7 +79,9 @@ describe("login key draft owner authority", () => {
     expect(name).toBeVisible();
     expect(name).toHaveValue("Hinted Key");
     expect(name.closest("details")).toBeNull();
-    const submit = screen.getByRole("button", { name: "Create & continue" });
+    const submit = screen.getByRole("button", {
+      name: "Create key & approve device",
+    });
     expect(submit).toBeEnabled();
     await user.clear(name);
     expect(submit).toBeDisabled();

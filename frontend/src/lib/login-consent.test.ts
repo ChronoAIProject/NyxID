@@ -8,7 +8,9 @@ import type { RequestedPermissions } from "@/schemas/login-request";
 describe("Agent Key consent", () => {
   it("requires a choice with no access hints", () => {
     expect(initialConsentScopes(emptyRequested())).toEqual([]);
-    expect(initialConsentScopes({ ...emptyRequested(), permissions: ["proxy"] })).toEqual(["proxy"]);
+    expect(
+      initialConsentScopes({ ...emptyRequested(), permissions: ["proxy"] }),
+    ).toEqual(["proxy"]);
   });
 
   it.each([
@@ -16,20 +18,44 @@ describe("Agent Key consent", () => {
     { service_permissions: ["repo:read"] },
     { service_permissions: ["github::repo:read"] },
   ])("adds only the proxy dependency for service filters %j", (filters) => {
-    expect(initialConsentScopes({ ...emptyRequested(), ...filters })).toEqual(["proxy"]);
+    expect(initialConsentScopes({ ...emptyRequested(), ...filters })).toEqual([
+      "proxy",
+    ]);
   });
 
   it("classifies inherent read, implied write and retained draft changes", () => {
     const filters = { ...emptyRequested(), permissions: ["proxy"] };
-    const review = reviewDraft({
-      ...newApiKeyDefaults(),
-      scopes: ["admin", "proxy"],
-    }, { original: requestedRead, filters, inventory: loginInventory(), actor: "user" });
-    expect(review.entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "scope", scope: "read", category: "built-in" }),
-      expect.objectContaining({ kind: "scope", scope: "write", category: "dependency" }),
-      expect.objectContaining({ kind: "scope", scope: "admin", category: "removable" }),
-    ]));
+    const review = reviewDraft(
+      {
+        ...newApiKeyDefaults(),
+        scopes: ["admin", "proxy"],
+      },
+      {
+        original: requestedRead,
+        filters,
+        inventory: loginInventory(),
+        actor: "user",
+      },
+    );
+    expect(review.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "scope",
+          scope: "read",
+          category: "built-in",
+        }),
+        expect.objectContaining({
+          kind: "scope",
+          scope: "write",
+          category: "dependency",
+        }),
+        expect.objectContaining({
+          kind: "scope",
+          scope: "admin",
+          category: "removable",
+        }),
+      ]),
+    );
     expect(review.retainedEdits).toBe(true);
     expect(review.filtersDiffer).toBe(true);
     expect(review.removableCount).toBe(1);
@@ -69,33 +95,58 @@ describe("Agent Key consent", () => {
 
   it("identifies a missing proxy scope and a missing node for a chosen connection", () => {
     const inventory = loginInventory();
-    inventory.connections = inventory.connections.map((connection) => ({ ...connection, node_id: "node" }));
+    inventory.connections = inventory.connections.map((connection) => ({
+      ...connection,
+      node_id: "node",
+    }));
     inventory.options.nodes = [{ id: "node", name: "Desk", owner_id: "user" }];
     const filters = { ...emptyRequested(), services: ["github"] };
-    const review = reviewDraft({
-      ...newApiKeyDefaults(),
-      scopes: ["read"],
-      allowed_service_ids: ["svc"],
-    }, { original: filters, filters, inventory, actor: "user" });
+    const review = reviewDraft(
+      {
+        ...newApiKeyDefaults(),
+        scopes: ["read"],
+        allowed_service_ids: ["svc"],
+      },
+      { original: filters, filters, inventory, actor: "user" },
+    );
     expect(review.comparison.matches).toBe(false);
-    expect(review.missing).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "scope", scope: "proxy" }),
-      expect.objectContaining({ kind: "node", group: "github", id: "node", name: "Desk" }),
-    ]));
+    expect(review.missing).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "scope", scope: "proxy" }),
+        expect.objectContaining({
+          kind: "node",
+          group: "github",
+          id: "node",
+          name: "Desk",
+        }),
+      ]),
+    );
   });
 
   it("exposes an unreported provider grant and keeps it outside the removable extras count", () => {
     const inventory = loginInventory();
-    inventory.connections = inventory.connections.map((connection) => ({ ...connection, granted_scopes: null }));
+    inventory.connections = inventory.connections.map((connection) => ({
+      ...connection,
+      granted_scopes: null,
+    }));
     const filters = { ...emptyRequested(), services: ["github"] };
-    const review = reviewDraft({
-      ...newApiKeyDefaults(),
-      scopes: ["proxy"],
-      allowed_service_ids: ["svc"],
-    }, { original: filters, filters, inventory, actor: "user" });
-    expect(review.entries).toEqual(expect.arrayContaining([
-      expect.objectContaining({ kind: "provider", connectionId: "svc", category: "unknown" }),
-    ]));
+    const review = reviewDraft(
+      {
+        ...newApiKeyDefaults(),
+        scopes: ["proxy"],
+        allowed_service_ids: ["svc"],
+      },
+      { original: filters, filters, inventory, actor: "user" },
+    );
+    expect(review.entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "provider",
+          connectionId: "svc",
+          category: "unknown",
+        }),
+      ]),
+    );
     expect(review.removableCount).toBe(0);
     expect(review.comparison.exact).toBe(false);
   });

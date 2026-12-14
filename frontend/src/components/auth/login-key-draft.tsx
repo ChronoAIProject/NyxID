@@ -18,7 +18,6 @@ import { PlatformServiceScope } from "@/components/shared/platform-service-scope
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   ApiKeyNameField,
-  ApiKeyScopesField,
   ApiKeyExpiryField,
 } from "@/components/dashboard/api-key-form-fields";
 import {
@@ -28,13 +27,14 @@ import {
 } from "@/schemas/api-keys";
 import type { RequestedPermissions } from "@/schemas/login-request";
 import {
-  compareKey,
-  draftSummary,
   permissionOptions,
   type LoginInventory,
 } from "@/lib/login-permissions";
 import { LoginPermissionPicker } from "./login-permission-picker";
 import { LoginAccessRows } from "./login-access-rows";
+import { hasServiceRequirements, reviewDraft } from "@/lib/login-consent";
+import { LoginConsentScopes } from "./login-consent-scopes";
+import { LoginConsentNotices } from "./login-consent-review";
 import { LoginGrantReview } from "./login-grant-review";
 
 export function LoginKeyDraft({
@@ -70,8 +70,10 @@ export function LoginKeyDraft({
     return () => subscription.unsubscribe();
   }, [form, onDraft]);
   const data = form.watch();
-  const summary = draftSummary(data, inventory, actor);
-  const comparison = compareKey(summary, requested, inventory);
+  const context = { original: initialRequested, filters: requested, inventory, actor };
+  const review = reviewDraft(data, context);
+  const { grant: summary, comparison } = review;
+  const canApprove = comparison.matches && createApiKeySchema.safeParse(data).success;
   const selected = data.allowed_service_ids ?? [];
   const implied = summary.allowed_services
     .filter((s) => !selected.includes(s.id))
@@ -88,7 +90,14 @@ export function LoginKeyDraft({
     );
   return (
     <Form {...form}>
-      <form onSubmit={form.handleSubmit(onApprove)} className="space-y-4">
+      <form
+        onSubmit={form.handleSubmit((submitted) => {
+          if (!disabled && reviewDraft(submitted, context).comparison.matches) {
+            onApprove(submitted);
+          }
+        })}
+        className="space-y-4"
+      >
         <fieldset disabled={disabled} className="space-y-4">
           <LoginGrantReview
             apiKey={summary}
@@ -270,26 +279,42 @@ export function LoginKeyDraft({
                 <LoginActions onDeny={onDeny} disabled={disabled}>
                   <Button
                     type="submit"
-                    variant="primary"
-                    disabled={
-                      disabled ||
-                      !data.name.trim() ||
-                      !comparison.matches ||
-                      !createApiKeySchema.safeParse(data).success
-                    }
+                    disabled={disabled || !canApprove}
                     isLoading={disabled}
-                  >{t("Create & continue")}</Button>
+                    className="border-success bg-success text-white hover:border-success hover:bg-success/90"
+                  >{t("Create key & approve device")}</Button>
                 </LoginActions>
               </div>
             }
           >
+            <LoginConsentNotices original={initialRequested} review={review} />
+            {!initialRequested.permissions.length && !hasServiceRequirements(initialRequested) && !data.scopes.length && (
+              <p className="text-12 text-muted-foreground">
+                {t("This request does not specify permissions. Choose the access you want to grant.")}
+              </p>
+            )}
             <LoginAccessRows
               apiKey={summary}
               comparison={comparison}
               requested={requested}
               inventory={inventory}
               disabled={disabled}
-              scopes={<ApiKeyScopesField form={form} />}
+              consent={review}
+              ready={canApprove}
+              onGrantNode={(id) => {
+                if (inventory.options.nodes.some((node) =>
+                  node.id === id && (!data.target_org_id || node.owner_id === data.target_org_id)
+                )) {
+                  form.setValue("allowed_node_ids", [
+                    ...new Set([...(form.getValues("allowed_node_ids") ?? []), id]),
+                  ]);
+                }
+              }}
+              scopes={<LoginConsentScopes
+                scopes={data.scopes}
+                requested={requested}
+                onChange={(scopes) => form.setValue("scopes", scopes)}
+              />}
               selection={{
                 inventory,
                 organizationId: data.target_org_id,

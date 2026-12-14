@@ -282,7 +282,7 @@ describe("three-step device approval", () => {
       within(cancel.parentElement!)
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual(["Create & continue", "Cancel request"]);
+    ).toEqual(["Create key & approve device", "Cancel request"]);
     await click("Cancel request");
     expect(screen.getByText("Request denied")).toBeVisible();
     expect(approvals()).toEqual([]);
@@ -574,10 +574,10 @@ describe("three-step device approval", () => {
     ).toHaveTextContent("Account reader");
     expect(screen.queryByLabelText("GitHub access")).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Create & continue" }),
+      screen.getByRole("button", { name: "Create key & approve device" }),
     ).toBeEnabled();
     expect(approvals()).toEqual([]);
-    await click("Create & continue");
+    await click("Create key & approve device");
     expect(approvals()).toEqual([
       [
         "/auth/device/approve-agent-key",
@@ -593,6 +593,19 @@ describe("three-step device approval", () => {
       ],
     ]);
   });
+  it("starts with a finite lifetime when the requester hints no expiry", async () => {
+    mocks.query += "&login_type=agent&permissions=read&expiry_days=none";
+    await scope();
+    await click("Create new Agent Key");
+    expect(approvals()).toEqual([]);
+    await click("Create key & approve device");
+    const selection = approvals()[0]?.[1]?.selection;
+    expect(selection).toMatchObject({
+      kind: "new",
+      expires_at: "2026-04-01T23:59:59.000Z",
+    });
+    expect(selection).not.toHaveProperty("never_expires");
+  });
   it.each(["device", "agent-key"] as const)("steps up inline and retries %s approval", async (flow) => {
     let denied = false;
     const original = mocks.post.getMockImplementation()!;
@@ -604,8 +617,9 @@ describe("three-step device approval", () => {
       mount(); await click("Continue"); await click("Continue"); await click("Continue to approval"); await click("Approve full account access");
     } else {
       await scope("agent-key");
-      // The existing key flow still requires explicit permission confirmation.
-      await click("Create new Agent Key"); await click("Create & continue");
+      await click("Create new Agent Key");
+      await click("Use built-in read only");
+      await click("Create key & approve device");
     }
     expect(screen.getByRole("region", {name: "Verify this session"})).toBeVisible();
     expect(screen.queryByText("Approved — return to the requesting device")).not.toBeInTheDocument();
@@ -713,7 +727,7 @@ describe("three-step device approval", () => {
       }),
     ).toBeChecked();
     expect(approvals()).toEqual([]);
-    await click("Create & continue");
+    await click("Create key & approve device");
     expect(approvals()[0]).toEqual([
       `/auth/${flow}/${flow === "device" ? "approve-agent-key" : "approve"}`,
       expect.objectContaining({
@@ -781,7 +795,7 @@ describe("three-step device approval", () => {
         .querySelector('details[aria-label="Platform access"] summary'),
     ).not.toHaveTextContent("Platform org");
     expect(approvals()).toEqual([]);
-    await click("Create & continue");
+    await click("Create key & approve device");
     expect(approvals()[0]).toEqual([
       "/auth/device/approve-agent-key",
       expect.objectContaining({
