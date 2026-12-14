@@ -806,7 +806,10 @@ logging to a website and then hand back the control to nyxbot".
     UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
     up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
     chunk to native input, it reserves the worst-case redaction cost for that
-    field from the owner-text budget. The node commits confirmed text before
+    field from the owner-text budget. `reserve_field` reserves the worst case
+    for a 16 KiB field (about 187 KiB of the 4 MiB owner pool), so even a short
+    field can be refused with `redactor_full` if less capacity remains.
+    The node commits confirmed text before
     `click`, `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or a control
     change. If protection
     cannot commit, the node keeps the pending field and its reservation.
