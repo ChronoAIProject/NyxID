@@ -368,9 +368,9 @@ test("manual reconnect during delivery checking requires a fresh control grant",
   await expect(view.canvas).toHaveAttribute("tabindex", "0");
 });
 
-for (const [locale, restart, take, handBack] of [
-  ["zh-CN", /请重启此机器上的 NyxID 节点/, "接管控制", "交还控制"],
-  ["zh-TW", /請重新啟動此機器上的 NyxID 節點/, "接手控制", "交還控制"],
+for (const [locale, restart, lease, take, handBack] of [
+  ["zh-CN", /请重启此机器上的 NyxID 节点/, /请在 \d+ 秒后再次尝试接管控制/, "接管控制", "交还控制"],
+  ["zh-TW", /請重新啟動此機器上的 NyxID 節點/, /請在 \d+ 秒後再次嘗試接手控制/, "接手控制", "交還控制"],
 ] as const) {
   test(`restart guidance fits a phone in ${locale}`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
@@ -387,5 +387,30 @@ for (const [locale, restart, take, handBack] of [
       const bounds = element.getBoundingClientRect();
       return bounds.left >= 0 && bounds.right <= innerWidth && element.scrollWidth <= element.clientWidth;
     })).toBe(true);
+  });
+
+  test(`typed refusals use the ${locale} catalog despite English fallback messages`, async ({ page }) => {
+    await page.addInitScript(language => localStorage.setItem("nyxid.language", language), locale);
+    const view = await recoveryViewer(page, () => ({
+      controller: "owner",
+      input_recovery: delivery("runtime-1", "confirmed"),
+    }));
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeEnabled();
+    const leaseFallback = "A previous desktop control session is still active. Try Take control again in 30 seconds. If the previous viewer is open, hand back there first.";
+    view.send({
+      type: "error", code: "desktop_control_lease_active", error_code: 12425,
+      message: leaseFallback, control_wait: { kind: "lease_active", retry_after_ms: 30_000 },
+    });
+    await expect(page.getByText(lease)).toBeVisible();
+    await expect(page.getByText(leaseFallback, { exact: true })).toHaveCount(0);
+
+    const deliveryFallback = "Text may already have arrived. Restart the NyxID node on this machine, then reload this page. The agent may then see text typed before the restart.";
+    view.send({
+      type: "error", code: "input_delivery_uncertain", error_code: 12426,
+      message: deliveryFallback, input_recovery: delivery("runtime-1", "uncertain"),
+    });
+    await expect(page.getByRole("alert")).toHaveText(restart);
+    await expect(page.getByText(deliveryFallback, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(lease)).toHaveCount(0);
   });
 }
