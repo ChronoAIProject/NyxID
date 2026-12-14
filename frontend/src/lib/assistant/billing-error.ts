@@ -4,12 +4,14 @@ interface BillingError {
   readonly openBilling: boolean;
 }
 
-export function billingError(code: string | null | undefined): BillingError | undefined {
+export function billingError(code: string | null | undefined, ownKey = false): BillingError | undefined {
   switch (code) {
     case "insufficient_credits":
       return {
         title: "Not enough credits",
-        message: "There aren't enough credits to run this turn. Add credits in Billing & Usage, then try again.",
+        message: ownKey
+          ? "There aren't enough credits to run this turn. Add credits or use your own model key, then try again."
+          : "There aren't enough credits to run this turn. Add credits in Billing & Usage, then try again.",
         openBilling: true,
       };
     case "wallet_suspended":

@@ -1092,6 +1092,7 @@ name and choices for eligible personal connections. An empty provider offers
 refreshes and labels each choice **Your key**. Management and removal use the
 existing connection editor. Setup never changes the model automatically.
 NyxBot can link to its own agent overview. It never asks for a secret in chat.
+The same availability gate applies to [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
 
 The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
 picks. The digest binds destination, protocol, limits and native model.
