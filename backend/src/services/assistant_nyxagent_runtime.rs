@@ -2526,7 +2526,7 @@ async fn execute_turn_inner(
             .await
             .map_err(proxy_turn_error)?;
         Some(
-            super::assistant_platform_model::selection_plan(state, &row.user_id, &row.model)
+            super::assistant_platform_model::selected_manifest(state, &row.user_id, &row.model)
                 .await
                 .map_err(proxy_turn_error)?,
         )
@@ -2694,7 +2694,7 @@ async fn execute_turn_inner(
     );
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
-    let (authoring, system_skills_enabled) =
+    let (authoring, system_skills_enabled, own_models) =
         crate::services::assistant_system_skills_service::guidance_flags(
             &state.db,
             &row.user_id,
@@ -2703,7 +2703,7 @@ async fn execute_turn_inner(
         .await
         .unwrap_or_else(|_| {
             tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
-            (false, false)
+            (false, false, false)
         });
     let guidance = if !authoring {
         ""
@@ -2721,6 +2721,15 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if own_models
+        && !row.is_subagent()
+        && super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
+            .await
+            .unwrap_or(false)
+    {
+        guidance.push_str("\nFor questions about using a personal model key, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+    }
+
     let system_guidance = crate::services::assistant_system_skills_service::guidance(
         &state.db,
         &row.user_id,
@@ -2961,10 +2970,9 @@ async fn execute_turn_inner(
         Value::Null
     };
     let capabilities = match platform_plan.as_ref() {
-        Some(plan) => super::assistant_platform_model::image_capabilities(
-            capabilities,
-            plan.image_limits().as_ref(),
-        ),
+        Some(plan) => {
+            super::assistant_platform_model::image_capabilities(capabilities, plan.image_limits())
+        }
         None => capabilities,
     };
     let image_notice = if model_text_only {

@@ -1179,7 +1179,9 @@ pub async fn list(
     )
     .await?;
     for dto in &mut conversations {
-        if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
+        if crate::services::assistant_platform_model::own::is_own(&dto.model) {
+            dto.project_model(&state.db, &user_id).await?;
+        } else if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
             dto.model.clear();
             dto.model_unavailable = true;
         }
@@ -2593,7 +2595,7 @@ pub(crate) async fn require_available_model(
             false,
         )
         .await?;
-        crate::services::assistant_platform_model::selection_plan(
+        crate::services::assistant_platform_model::selected_manifest(
             state,
             &auth.user_id.to_string(),
             model,
