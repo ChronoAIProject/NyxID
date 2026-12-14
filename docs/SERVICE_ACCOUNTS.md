@@ -562,8 +562,10 @@ reject expired evidence and obtain a new observation for a new admission.
 
 The account authority read, shared rate limiter and recipient lookup have a
 three-second total budget after normal authentication. Unknown or unavailable
-authority returns HTTP 503 `oauth_authority_unavailable`, never an ineligible
-result. An enrolled account has a cluster-wide budget of 60 checks per minute;
+authority returns HTTP 503 `recipient_eligibility_unavailable` with
+`Retry-After: 1`, never an ineligible result. The numeric code is registered in
+the [error registry](../nyxid-core/src/errors/mod.rs). An enrolled account has a
+cluster-wide budget of 60 checks per minute;
 exhaustion returns HTTP 429. All responses use `Cache-Control: private, no-store`.
 Only security counters are written; the endpoint changes no account, credential,
 grant or resource state. The consuming application still authorizes the sharing

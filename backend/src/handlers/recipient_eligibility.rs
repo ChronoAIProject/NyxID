@@ -48,7 +48,7 @@ pub async fn check(
     {
         Ok(Ok(value)) => value,
         Ok(Err(error @ (AppError::Forbidden(_) | AppError::RateLimited))) => return Err(error),
-        _ => return Err(AppError::OAuthAuthorityUnavailable),
+        _ => return Err(AppError::RecipientEligibilityUnavailable),
     };
     Ok(Json(Response {
         version: 1,

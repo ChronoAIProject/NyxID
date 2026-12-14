@@ -203,14 +203,11 @@ async fn recipient_eligibility_running_http_binds_subject_and_live_service_autho
         .await
         .unwrap();
     assert_eq!(response.status(), 503);
-    assert!(
-        response
-            .json::<Value>()
-            .await
-            .unwrap()
-            .get("eligibility")
-            .is_none()
-    );
+    assert_eq!(response.headers()["retry-after"], "1");
+    let unavailable: Value = response.json().await.unwrap();
+    assert_eq!(unavailable["error"], "recipient_eligibility_unavailable");
+    assert_eq!(unavailable["error_code"], 13800);
+    assert!(unavailable.get("eligibility").is_none());
     db.collection::<Document>("users")
         .update_one(
             doc! {"_id":&owner},
