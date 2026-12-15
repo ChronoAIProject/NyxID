@@ -1,9 +1,15 @@
 import { act, fireEvent, render } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { appI18n } from "@/i18n";
 import { billingRow } from "@/test/billing-fixture";
 import { dimensions, type Dimension } from "@/lib/billing-usage";
 import { BillingUsageExplorer } from "./billing-usage-explorer";
+
+function ExplorerFixture({ rows }: Pick<Parameters<typeof BillingUsageExplorer>[0], "rows">) {
+  const [dimension, setDimension] = useState<Dimension>("service");
+  return <BillingUsageExplorer view="explorer" catalog={[]} rows={rows} dimension={dimension} onDimensionChange={setDimension} />;
+}
 
 vi.mock("./billing-quantity-chart", () => ({
   BillingQuantityChart: () => null,
@@ -58,7 +64,7 @@ for (const count of [1, 3]) {
         metric: ["tokens", "requests", "bytes"][i]!,
       }),
     );
-    const view = render(<BillingUsageExplorer view="explorer" catalog={[]} rows={rows} />);
+    const view = render(<ExplorerFixture rows={rows} />);
     const countNode = () => view.container.querySelector(".usage-group-count")!;
     for (const dimension of Object.keys(dimensions) as Dimension[]) {
       await act(async () => {
