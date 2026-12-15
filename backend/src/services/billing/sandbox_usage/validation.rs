@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use mongodb::{
-    ClientSession, Database,
+    ClientSession, Collection, Database,
     bson::{Bson, DateTime, doc},
 };
 use serde::Deserialize;
@@ -85,27 +85,82 @@ async fn advance_in_session(
     else {
         return Ok(false);
     };
-    let sequence = stream.validated.checked_add(1).ok_or(Error::Unavailable)?;
-    if sequence > stream.custody {
-        return Err(Error::Unavailable);
-    }
+    let Some(sequence) = stream
+        .validated
+        .checked_add(1)
+        .filter(|&sequence| sequence <= stream.custody)
+    else {
+        return defer_stream(
+            &streams,
+            session,
+            &stream,
+            now,
+            "Sandbox usage validation cannot advance beyond custody",
+        )
+        .await;
+    };
     let events = db.collection::<EventRecord>(EVENTS);
-    let mut next = events
+    let Some(mut next) = events
         .find_one(doc! {"stream_id":&stream.stream_id,"sequence":sequence})
         .session(&mut *session)
         .await?
-        .ok_or(Error::Unavailable)?;
-    let parsed = parse_event(&next.payload.bytes).map_err(|_| Error::Unavailable)?;
+    else {
+        return defer_stream(
+            &streams,
+            session,
+            &stream,
+            now,
+            "Sandbox usage validation is missing the next event",
+        )
+        .await;
+    };
+    let Ok(parsed) = parse_event(&next.payload.bytes) else {
+        return defer_stream(
+            &streams,
+            session,
+            &stream,
+            now,
+            "Sandbox usage validation cannot read the next event payload",
+        )
+        .await;
+    };
     let source_reason = if parsed.is_correction() {
-        prior_source_proof(db, session, &stream, &parsed).await?
+        match prior_source_proof(db, session, &stream, &parsed).await {
+            Err(Error::Unavailable) => {
+                return defer_stream(
+                    &streams,
+                    session,
+                    &stream,
+                    now,
+                    "Sandbox usage validation cannot read prior source evidence",
+                )
+                .await;
+            }
+            result => result?,
+        }
     } else if stream.validated > 0 {
-        let row = events
+        let Some(row) = events
             .find_one(doc! {"stream_id":&stream.stream_id,"sequence":{"$lte":stream.validated},"correction":false})
             .sort(doc! {"sequence":-1})
             .session(&mut *session)
             .await?
-            .ok_or(Error::Unavailable)?;
-        let prior = parse_event(&row.payload.bytes).map_err(|_| Error::Unavailable)?;
+        else {
+            return defer_stream(
+                &streams, session, &stream, now,
+                "Sandbox usage validation is missing prior source evidence",
+            )
+            .await;
+        };
+        let Ok(prior) = parse_event(&row.payload.bytes) else {
+            return defer_stream(
+                &streams,
+                session,
+                &stream,
+                now,
+                "Sandbox usage validation cannot read prior source evidence",
+            )
+            .await;
+        };
         source_error(&prior, &parsed)
     } else {
         None
@@ -154,9 +209,25 @@ async fn advance_in_session(
             .as_ref()
             .is_some_and(|bound| bound != owner_id)
         {
-            tracing::warn!("Sandbox usage validation found a conflicting stream owner binding");
-            return Err(Error::Unavailable);
+            return defer_stream(
+                &streams,
+                session,
+                &stream,
+                now,
+                "Sandbox usage validation found a conflicting stream owner binding",
+            )
+            .await;
         }
+        let Some(revision) = stream.revision.checked_add(1) else {
+            return defer_stream(
+                &streams,
+                session,
+                &stream,
+                now,
+                "Sandbox usage validation cannot advance the stream revision",
+            )
+            .await;
+        };
         stream_filter.insert(
             "$or",
             vec![doc! {"owner_id": null}, doc! {"owner_id": owner_id}],
@@ -165,7 +236,7 @@ async fn advance_in_session(
         next.validation_status = ValidationStatus::Validated;
         stream.validated = sequence;
         stream.validated_digest = Some(next.payload_digest.clone());
-        stream.revision = stream.revision.checked_add(1).ok_or(Error::Unavailable)?;
+        stream.revision = revision;
     }
     stream.validation_due =
         stream.validated < stream.custody && next.validation_status != ValidationStatus::Rejected;
@@ -173,7 +244,7 @@ async fn advance_in_session(
     stream.next_attempt_at = if sequence == stream.validated {
         now
     } else {
-        DateTime::from_millis(now.timestamp_millis() + RETRY_MS)
+        retry_at(now)
     };
     next.next_attempt_at = stream.next_attempt_at;
     stream_fields.insert("validated", stream.validated);
@@ -194,6 +265,28 @@ async fn advance_in_session(
         return Err(Error::Unavailable);
     }
     Ok(true)
+}
+
+async fn defer_stream(
+    streams: &Collection<StreamRecord>,
+    session: &mut ClientSession,
+    stream: &StreamRecord,
+    now: DateTime,
+    reason: &'static str,
+) -> Result<bool, Error> {
+    tracing::warn!("{reason}");
+    let outcome = streams
+        .update_one(
+            doc! {"_id": &stream.stream_id, "revision": stream.revision},
+            doc! {"$set": {"next_attempt_at": retry_at(now)}},
+        )
+        .session(session)
+        .await?;
+    Ok(outcome.matched_count == 1)
+}
+
+fn retry_at(now: DateTime) -> DateTime {
+    DateTime::from_millis(now.timestamp_millis() + RETRY_MS)
 }
 
 fn source_error(prior: &ParsedEvent, next: &ParsedEvent) -> Option<ValidationReason> {
