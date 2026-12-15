@@ -35,7 +35,9 @@ use crate::services::billing::sandbox_usage::{
     Error,
     contract::{ParsedEvent, digest, text, valid_digest},
     facts::Fact,
-    fingerprint, pricing, provider,
+    fingerprint,
+    fleet::require_raw_financial_fleet,
+    pricing, provider,
     statement::{self, Coverage, Dimension, Statement},
     validation::{OwnerResolution, account_subject, resolve_owner},
 };
@@ -125,6 +127,7 @@ impl BillingService {
         let (target, taxes) = if cards.is_empty() {
             (None, None)
         } else {
+            require_raw_financial_fleet(db).await?;
             let wallet = db
                 .collection::<BillingWallet>(WALLETS)
                 .find_one(doc! {"owner_id":owner})

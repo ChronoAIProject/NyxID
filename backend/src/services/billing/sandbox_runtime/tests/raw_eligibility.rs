@@ -6,14 +6,18 @@ use crate::services::billing::sandbox_runtime::tests::{
     *,
 };
 use crate::{
-    models::sandbox_usage::{
-        FinancialStatus,
-        application::COLLECTION_NAME as APPLICATIONS,
-        event::{COLLECTION_NAME as EVENTS, EventRecord},
-        prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+    db::SCHEMA_MIGRATIONS,
+    models::{
+        sandbox_usage::{
+            FinancialStatus,
+            application::COLLECTION_NAME as APPLICATIONS,
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+        },
+        security_replica::COLLECTION_NAME as REPLICAS,
     },
     services::{
-        billing::sandbox_usage::{self, Error, contract::digest},
+        billing::sandbox_usage::{self, Error, contract::digest, fleet::FINANCIAL_FLOOR},
         feature_flag_service::{
             BILLING_FLAG_KEY, CMA_SANDBOX_BILLING_FLAG_KEY, FlagTarget, set_platform_override,
         },
@@ -226,9 +230,16 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
     for entitlement in [
         EntitlementProof::Missing,
         EntitlementProof::TimedOut,
+        EntitlementProof::FleetUndrained,
+        EntitlementProof::DisableRollout(BILLING_FLAG_KEY),
+        EntitlementProof::DisableRollout(CMA_SANDBOX_BILLING_FLAG_KEY),
         EntitlementProof::ReplacePrepaidPolicy,
         EntitlementProof::SuspendBeforeCommit,
     ] {
+        f.db.collection::<Document>(REPLICAS)
+            .update_one(doc! {"_id":"test-process"}, doc! {"$set":{"drained":true}})
+            .await
+            .unwrap();
         let probe = EntitlementProbe::new(&f, entitlement);
         let worker =
             BillingService::new_with_lago(f.db.clone(), billing.config.clone(), probe.clone());
@@ -247,6 +258,16 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
                 .unwrap(),
             0
         );
+        assert!(
+            f.db.collection::<Document>(SCHEMA_MIGRATIONS)
+                .find_one(doc! {"_id":FINANCIAL_FLOOR})
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if let EntitlementProof::DisableRollout(flag) = entitlement {
+            set_rollout(&f, flag, true).await;
+        }
     }
     assert!(wallet(&f).await.is_suspended());
     f.db.collection::<Document>(WALLETS)
@@ -259,12 +280,22 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
     retry_raw_event(&f, event_id).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(raw_status(&f, event_id).await, FinancialStatus::Applied);
+    assert!(
+        f.db.collection::<Document>(SCHEMA_MIGRATIONS)
+            .find_one(doc! {"_id":FINANCIAL_FLOOR})
+            .await
+            .unwrap()
+            .is_some()
+    );
     f.db.drop().await.unwrap();
 }
 
+#[derive(Clone, Copy)]
 enum EntitlementProof {
     Missing,
     TimedOut,
+    FleetUndrained,
+    DisableRollout(&'static str),
     ReplacePrepaidPolicy,
     SuspendBeforeCommit,
 }
@@ -338,6 +369,29 @@ impl LagoApi for EntitlementProbe {
         match self.entitlement {
             EntitlementProof::Missing => Ok(Vec::new()),
             EntitlementProof::TimedOut => std::future::pending().await,
+            EntitlementProof::FleetUndrained => {
+                let entitlement = self.provider.entitlements(subscription).await?;
+                let changed = self
+                    .db
+                    .collection::<Document>(REPLICAS)
+                    .update_one(doc! {"_id":"test-process"}, doc! {"$set":{"drained":false}})
+                    .await?;
+                assert_eq!(changed.modified_count, 1);
+                Ok(entitlement)
+            }
+            EntitlementProof::DisableRollout(flag) => {
+                let entitlement = self.provider.entitlements(subscription).await?;
+                let owner = &self.provider.owner;
+                set_platform_override(
+                    &self.db,
+                    flag,
+                    &FlagTarget::User(owner.clone()),
+                    false,
+                    owner,
+                )
+                .await?;
+                Ok(entitlement)
+            }
             EntitlementProof::ReplacePrepaidPolicy => {
                 let entitlement = self.provider.entitlements(subscription).await?;
                 let changed = self

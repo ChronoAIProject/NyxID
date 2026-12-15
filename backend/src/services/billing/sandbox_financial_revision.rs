@@ -78,34 +78,6 @@ fn pending_after_adjustment(
     Ok(current.pending_lago_debits.checked_add(adjustment)?)
 }
 
-/// Preserve the applied wallet exposure until a provider refresh can replace
-/// it in full. A dead-lettered raw delivery still owns unsettled exposure.
-pub(super) async fn can_publish_provider_balance(
-    db: &Database,
-    session: &mut ClientSession,
-    wallet: &BillingWallet,
-    can_clear_existing_pending: bool,
-) -> AppResult<bool> {
-    let filter = if can_clear_existing_pending {
-        doc! {"lago_acked":false}
-    } else {
-        doc! {"$or": [
-            {"lago_acked":false},
-            {"updated_at":{"$gte":DateTime::from_chrono(wallet.balance_synced_at)}},
-        ]}
-    };
-    let mut filter = filter;
-    filter.insert("wallet_id", wallet.id.as_str());
-    filter.insert("operation", super::sandbox_usage::application::RAW_ORIGIN);
-    Ok(db
-        .collection::<Document>(crate::models::usage_meter::COLLECTION_NAME)
-        .find_one(filter)
-        .projection(doc! {"_id":1})
-        .session(session)
-        .await?
-        .is_none())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

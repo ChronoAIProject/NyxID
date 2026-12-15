@@ -27,7 +27,9 @@ use super::{
     Error,
     application::{ApplicationContext, FactPlan},
     contract::{Basis, ParsedEvent, digest, parse_event},
-    durable_transaction, finish, pricing, provider,
+    durable_transaction, finish,
+    fleet::{record_raw_financial_floor_in_session, require_raw_financial_fleet},
+    pricing, provider,
 };
 
 mod eligibility;
@@ -160,6 +162,9 @@ impl BillingService {
         } else {
             None
         };
+        if plan.has_new_financial_application() {
+            require_raw_financial_fleet(db).await?;
+        }
         let mut session = durable_transaction(db).await?;
         let result = self
             .apply_fact_in_session(
@@ -239,6 +244,7 @@ impl BillingService {
                 admission.prepaid_buffer,
             )
             .await?;
+            record_raw_financial_floor_in_session(db, session).await?;
         }
         let applied = plan.persist(db, session, fact).await?;
         let has_applied_facts = row.has_applied_facts || applied;

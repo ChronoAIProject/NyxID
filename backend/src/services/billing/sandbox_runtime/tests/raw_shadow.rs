@@ -4,6 +4,7 @@ use crate::services::billing::sandbox_runtime::tests::{
     *,
 };
 use crate::{
+    db::SCHEMA_MIGRATIONS,
     models::sandbox_usage::{
         FactApplicationStatus, FinancialStatus, ValidationStatus,
         application::{Application, COLLECTION_NAME as APPLICATIONS},
@@ -11,7 +12,7 @@ use crate::{
         fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
         policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
     },
-    services::billing::sandbox_usage::{self, contract::digest},
+    services::billing::sandbox_usage::{self, contract::digest, fleet::FINANCIAL_FLOOR},
 };
 use serde_json::{Value, json};
 
@@ -51,6 +52,13 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     let shadow_id = original["facts"][0]["fact_id"].as_str().unwrap();
     assert_shadow(&f, shadow_id, 1).await;
     assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
+    assert!(
+        f.db.collection::<Document>(SCHEMA_MIGRATIONS)
+            .find_one(doc! {"_id":FINANCIAL_FLOOR})
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 25_120_000);
 

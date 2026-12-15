@@ -27,12 +27,7 @@ use crate::{
 mod plan;
 use plan::{MetricPlan, plan_metric};
 
-pub(in crate::services::billing) const RAW_ORIGIN: &str = "raw_usage_v2";
-
-pub(in crate::services::billing) fn is_raw_origin(row: &UsageMeterRow) -> bool {
-    row.operation.as_deref() == Some(RAW_ORIGIN)
-        && super::sandbox_runtime::METRICS.contains(&row.metric)
-}
+pub(super) use super::delivery::RAW_ORIGIN;
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplicationContext<'a> {

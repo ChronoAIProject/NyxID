@@ -10,7 +10,10 @@ use crate::{
         policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
         prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
     },
-    services::billing::sandbox_usage::{self, Config, Error, contract::digest},
+    services::{
+        billing::sandbox_usage::{self, Config, Error, contract::digest},
+        security_readiness_service::{ready_test_replica, stop_test_replica},
+    },
 };
 use serde_json::{Value, json};
 
@@ -219,6 +222,8 @@ async fn raw_finance_needs_coverage_and_charges_only_the_prospective_slice() {
 }
 
 pub(super) async fn setup_authority(f: &Fixture) -> (sandbox_usage::Producer, BillingService) {
+    ready_test_replica(&f.db).await;
+    stop_test_replica(&f.db).await;
     let mut config = (*f.billing.config).clone();
     config.jwt_issuer = ISSUER.into();
     config.sandbox_usage = Config::test_ingest(NAMESPACE);
@@ -491,8 +496,3 @@ async fn raw_event_status(
         .unwrap()
         .unwrap()
 }
-
-#[path = "raw_eligibility.rs"]
-mod local_raw_eligibility;
-#[path = "raw_shadow.rs"]
-mod local_raw_shadow;
