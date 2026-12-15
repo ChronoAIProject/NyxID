@@ -169,6 +169,32 @@ impl Fixture {
         self.send(Method::GET, ME, Credential::Bearer(value)).await
     }
 
+    async fn account_profile(&self) -> Reply {
+        let stored = self
+            .db
+            .collection::<user::User>(user::COLLECTION_NAME)
+            .find_one(doc! {"_id": &self.owner.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let response = users::get_me(State(self.state.clone()), ProfileAccount(stored))
+            .await
+            .unwrap()
+            .into_response();
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        headers.insert(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from(bytes.len()),
+        );
+        Reply {
+            status,
+            headers,
+            bytes,
+        }
+    }
+
     async fn flag(&self, key: &str, enabled: bool) {
         feature_flag_service::set_platform_override(
             &self.db,
@@ -377,23 +403,8 @@ async fn me_identity_human_cookie_and_bearer_preserve_profile() {
         None,
     )
     .unwrap();
-    let stored =
-        f.db.collection::<user::User>(user::COLLECTION_NAME)
-            .find_one(doc! {"_id": &f.owner.id})
-            .await
-            .unwrap()
-            .unwrap();
-    let legacy = users::get_me(State(f.state.clone()), ProfileAccount(stored))
-        .await
-        .unwrap()
-        .into_response();
-    let mut headers = legacy.headers().clone();
-    let bytes = to_bytes(legacy.into_body(), 1 << 20).await.unwrap();
-    headers.insert(
-        header::CONTENT_LENGTH,
-        header::HeaderValue::from(bytes.len()),
-    );
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let legacy = f.account_profile().await;
+    let body = legacy.json();
     assert_eq!(body["role"], "admin");
     assert_eq!(body["capabilities"]["manage_catalog"], true);
     assert!(body.get("credential_type").is_none());
@@ -402,9 +413,9 @@ async fn me_identity_human_cookie_and_bearer_preserve_profile() {
         Credential::Bearer(&bearer),
     ] {
         let reply = f.send(Method::GET, ME, credential).await;
-        assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(reply.headers, headers);
-        assert_eq!(reply.bytes, bytes);
+        assert_eq!(reply.status, legacy.status);
+        assert_eq!(reply.headers, legacy.headers);
+        assert_eq!(reply.bytes, legacy.bytes);
     }
     f.db.drop().await.unwrap();
 }

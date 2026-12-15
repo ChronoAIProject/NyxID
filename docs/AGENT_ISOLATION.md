@@ -34,6 +34,9 @@ only. Allow-all mode omits service IDs, and the scope and service lists remain
 ceilings on execution. The exact GET exception for conversation keys still
 requires the applicable organization and live-turn authority.
 
+Eligible delegated `account:read` GETs continue to receive the full account
+profile described in the [API reference](API.md#get-apiv1usersme).
+
 ### Channel list credential boundaries
 
 An Agent Key login does not authorize the human management commands `nyxid channel-bot list` or `nyxid channel-event channel list`. These require human account access (session cookie or account access token): personal lists are owner-scoped and `--org` requires org-admin access. Their existing OAuth-client account policy is unchanged; first-party-only routes separately reject OAuth-client tokens. To use a management list, ask a human to run `nyxid login` and choose account access, or explicitly select an existing human profile. Never fall back to another identity, create credentials or widen permissions automatically.

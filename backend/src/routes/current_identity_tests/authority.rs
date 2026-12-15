@@ -165,22 +165,60 @@ async fn me_identity_purpose_bound_keys_keep_existing_refusals() {
 }
 
 #[tokio::test]
+async fn me_identity_delegated_account_read_preserves_profile() {
+    let f = Fixture::new().await;
+    let owner = Uuid::parse_str(&f.owner.id).unwrap();
+    let delegated = |scope| {
+        jwt::generate_delegated_access_token(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &owner,
+            scope,
+            "identity-client",
+            60,
+            None,
+        )
+        .unwrap()
+    };
+
+    let account_read = delegated("account:read");
+    let reply = f.get(&account_read).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let legacy = f.account_profile().await;
+    assert_eq!(reply.headers, legacy.headers);
+    assert_eq!(reply.bytes, legacy.bytes);
+
+    let no_account_read = f.get(&delegated("proxy")).await;
+    no_account_read.refused(StatusCode::FORBIDDEN);
+    assert_eq!(
+        no_account_read.json()["details"]["reason"],
+        "insufficient_scope"
+    );
+
+    for method in [Method::PUT, Method::DELETE] {
+        let reply = f.send(method, ME, Credential::Bearer(&account_read)).await;
+        reply.refused(StatusCode::FORBIDDEN);
+        assert_eq!(
+            reply.json()["details"]["reason"],
+            "credential_type_unsupported"
+        );
+        assert_eq!(reply.json()["details"]["credential_type"], "delegated");
+    }
+    let head = f
+        .send(Method::HEAD, ME, Credential::Bearer(&account_read))
+        .await;
+    head.refused(StatusCode::FORBIDDEN);
+    assert!(head.bytes.is_empty());
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn me_identity_other_credential_types_remain_denied() {
     let f = Fixture::new().await;
     let owner = Uuid::parse_str(&f.owner.id).unwrap();
     let keys = &f.state.jwt_keys;
     let config = &f.state.config;
     let agent = f.key("proxy", false).await;
-    let delegated = jwt::generate_delegated_access_token(
-        keys,
-        config,
-        &owner,
-        "account:read",
-        "identity-client",
-        60,
-        None,
-    )
-    .unwrap();
     let relay = jwt::generate_relay_access_token(
         keys,
         config,
@@ -219,7 +257,6 @@ async fn me_identity_other_credential_types_remain_denied() {
     .await
     .unwrap();
     for (credential, kind) in [
-        (delegated, "delegated"),
         (relay, "relay"),
         (service_token.access_token, "service_account"),
     ] {
