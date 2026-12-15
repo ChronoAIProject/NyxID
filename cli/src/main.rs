@@ -149,7 +149,10 @@ async fn run_main() {
         }
         eprintln!("{}", error_format::render_error(&e, json_output_from_argv));
         // 3: a human must log in again; 4: renewal outcome unknown, retry later.
-        let code = if e.downcast_ref::<auth::ReauthRequired>().is_some() {
+        let code = if e.downcast_ref::<auth::ReauthRequired>().is_some()
+            || e.downcast_ref::<commands::whoami::SavedAgentKeyRejected>()
+                .is_some()
+        {
             3
         } else if e.downcast_ref::<auth::RefreshUnavailable>().is_some() {
             4

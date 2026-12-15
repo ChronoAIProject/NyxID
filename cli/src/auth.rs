@@ -348,6 +348,7 @@ const API_KEY_ENV: &str = "NYXID_API_KEY";
 pub(crate) enum AccessTokenSource {
     Explicit,
     Environment,
+    ApiKeyEnvironment,
     SavedSession,
     SavedAgentKey,
 }
@@ -378,7 +379,11 @@ pub(crate) fn resolve_access_token_override(auth: &AuthArgs) -> Option<ResolvedA
     if let Some(token) = nonempty_env(&auth.access_token_env) {
         return Some(ResolvedAccessToken {
             token,
-            source: AccessTokenSource::Environment,
+            source: if auth.access_token_env == API_KEY_ENV {
+                AccessTokenSource::ApiKeyEnvironment
+            } else {
+                AccessTokenSource::Environment
+            },
         });
     }
 
@@ -390,7 +395,7 @@ pub(crate) fn resolve_access_token_override(auth: &AuthArgs) -> Option<ResolvedA
     {
         return Some(ResolvedAccessToken {
             token,
-            source: AccessTokenSource::Environment,
+            source: AccessTokenSource::ApiKeyEnvironment,
         });
     }
 

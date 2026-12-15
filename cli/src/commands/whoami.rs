@@ -1,12 +1,16 @@
 use anyhow::{Result, anyhow, ensure};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, ApiError};
 use crate::cli::OutputFormat;
 
 pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
-    let user: Value = api.get("/users/me").await?;
+    let user: Value = api
+        .get("/users/me")
+        .await
+        .map_err(|error| identity_error(api, error))?;
     if user.get("credential_type").is_some()
         || user.get("agent_key_id").is_some()
         || user.get("allow_all_services").is_some()
@@ -55,6 +59,40 @@ pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
     }
 
     Ok(())
+}
+
+const KEY_REJECTED: &str =
+    "The Agent Key was rejected. Ask the key owner to check its validity and renew or replace it.";
+
+#[derive(Debug, thiserror::Error)]
+#[error("{KEY_REJECTED}")]
+pub(crate) struct SavedAgentKeyRejected;
+
+fn identity_error(api: &ApiClient, error: anyhow::Error) -> anyhow::Error {
+    if api.is_agent_key_auth()
+        && error
+            .downcast_ref::<crate::auth::ReauthRequired>()
+            .is_some_and(|rejected| rejected.code == "agent_key_rejected")
+    {
+        return SavedAgentKeyRejected.into();
+    }
+    let Some(http) = error.downcast_ref::<ApiError>() else {
+        return error;
+    };
+    if !api.uses_agent_key_for_diagnostics() {
+        return error;
+    }
+    let message = match http.status() {
+        StatusCode::UNAUTHORIZED => KEY_REJECTED,
+        StatusCode::FORBIDDEN => {
+            "The Agent Key was denied. Ask the key owner to check its access and re-grant it if needed."
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            "The Agent Key is rate limited. Retry later or ask the key owner to check its rate limit."
+        }
+        _ => return error,
+    };
+    ApiError::new("/users/me", http.status(), message.into()).into()
 }
 
 #[derive(Deserialize, Serialize)]

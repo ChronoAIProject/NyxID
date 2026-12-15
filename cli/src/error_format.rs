@@ -60,6 +60,15 @@ pub fn render_error(err: &anyhow::Error, json: bool) -> String {
         return rendered;
     }
 
+    if let Some(rejected) = err.downcast_ref::<crate::commands::whoami::SavedAgentKeyRejected>() {
+        return json!({
+            "error": "agent_key_rejected",
+            "message": rejected.to_string(),
+            "exit_code": 3,
+            "action": "contact_key_owner",
+        })
+        .to_string();
+    }
     if let Some(reauth) = err.downcast_ref::<crate::auth::ReauthRequired>() {
         return json!({
             "error": reauth.code,

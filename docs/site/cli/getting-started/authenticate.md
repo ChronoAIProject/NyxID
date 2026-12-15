@@ -162,7 +162,10 @@ scopes and service grants, and active status. Table output goes to stderr.
 to stdout. A saved Agent Key now returns this common identity object. Update
 the backend before the CLI. Success exits 0. A refused explicit or environment
 key exits 1, and a saved Agent Key rejected with HTTP 401 exits 3. Other
-server refusals exit 1.
+server refusals exit 1. For a rejected key, ask the key owner to check its
+validity or renew it. For an access denial, ask the owner to review the grant.
+If the key reaches its rate limit, wait and retry or ask the owner to check its
+configured limit.
 
 ### Agent Key identity
 

@@ -48,8 +48,8 @@ impl Fixture {
             saved: Uuid::new_v4().to_string(),
             alias: Uuid::new_v4().to_string(),
             default: Uuid::new_v4().to_string(),
-            custom: Uuid::new_v4().to_string(),
-            explicit: Uuid::new_v4().to_string(),
+            custom: format!("nyx_{}", Uuid::new_v4().simple()),
+            explicit: format!("nyxid_ag_{}", Uuid::new_v4().simple()),
         };
         let dir = fixture.home.path().join(".nyxid/profiles/fixture");
         std::fs::create_dir_all(&dir).unwrap();
@@ -66,9 +66,15 @@ impl Fixture {
     }
 
     fn command(&self, name: &str, output: &str) -> Command {
+        let mut command = self.command_with_home(name, output, self.home.path());
+        command.args(["--profile", "fixture"]);
+        command
+    }
+
+    fn command_with_home(&self, name: &str, output: &str, home: &std::path::Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nyxid"));
         command
-            .env("HOME", self.home.path())
+            .env("HOME", home)
             .env("CI", "1")
             .env("NYXID_NO_UPDATE_CHECK", "1")
             .env("NYXID_SKIP_SKILL_SELF_HEAL", "1")
@@ -82,15 +88,7 @@ impl Fixture {
             .env_remove("NYXID_3654_CUSTOM")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
-            .args([
-                name,
-                "--profile",
-                "fixture",
-                "--base-url",
-                &self.server.uri(),
-                "--output",
-                output,
-            ]);
+            .args([name, "--base-url", &self.server.uri(), "--output", output]);
         command
     }
 
@@ -223,30 +221,64 @@ async fn whoami_agent_key_json_is_minimal() {
 #[tokio::test]
 async fn whoami_agent_key_table_has_no_account_fields() {
     let f = Fixture::new().await;
-    for (all, grants, expected) in [
-        (false, vec!["granted-service"], "granted-service"),
-        (false, vec![], "None"),
-        (
-            true,
-            vec![],
-            "All services; execution restrictions still apply",
-        ),
+    for source in [
+        Source::Alias,
+        Source::Explicit,
+        Source::Custom,
+        Source::Saved,
+    ] {
+        f.me(source.credential(&f), 200, &identity()).await;
+        let mut command = f.command("whoami", "table");
+        source.select(&f, &mut command);
+        assert_agent_key_table(f.run(command).await, "granted-service");
+        f.assert_requests(&[ME]).await;
+    }
+    for (all, expected) in [
+        (false, "None"),
+        (true, "All services; execution restrictions still apply"),
     ] {
         let mut body = identity();
         body["allow_all_services"] = json!(all);
-        body["allowed_service_ids"] = json!(grants);
+        body["allowed_service_ids"] = json!([]);
         f.me(&f.alias, 200, &body).await;
         let mut command = f.command("whoami", "table");
         Source::Alias.select(&f, &mut command);
+        assert_agent_key_table(f.run(command).await, expected);
+        f.assert_requests(&[ME]).await;
+    }
+}
+
+fn assert_agent_key_table(output: Output, services: &str) {
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Authentication: Agent Key\nSubject ID: subject\nAgent Key ID: parent\nScopes: proxy\nServices: {services}\nStatus: active\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn whoami_environment_agent_key_works_without_a_profile() {
+    let f = Fixture::new().await;
+    for format in ["json", "table"] {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+        f.me(&f.alias, 200, &identity()).await;
+        let mut command = f.command_with_home("whoami", format, home.path());
+        Source::Alias.select(&f, &mut command);
         let output = f.run(command).await;
-        assert_eq!(output.status.code(), Some(0));
-        assert!(output.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap(),
-            format!(
-                "Authentication: Agent Key\nSubject ID: subject\nAgent Key ID: parent\nScopes: proxy\nServices: {expected}\nStatus: active\n"
-            )
-        );
+        if format == "table" {
+            assert_agent_key_table(output, "granted-service");
+        } else {
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                identity()
+            );
+        }
         f.assert_requests(&[ME]).await;
     }
 }
@@ -273,27 +305,50 @@ async fn whoami_credential_precedence_is_preserved() {
 #[tokio::test]
 async fn whoami_rejected_keys_never_refresh_or_switch_identity() {
     let f = Fixture::new().await;
-    for source in [Source::Explicit, Source::Alias, Source::Saved] {
-        for status in [401, 403, 429] {
-            f.me(
-                source.credential(&f),
-                status,
-                &json!({
-                    "error": "refused", "error_code": 1001, "message": "Request refused"
-                }),
-            )
-            .await;
-            let mut command = f.command("whoami", "table");
-            source.select(&f, &mut command);
-            let output = f.run(command).await;
-            let expected = if matches!(source, Source::Saved) && status == 401 {
-                3
-            } else {
-                1
-            };
-            assert_eq!(output.status.code(), Some(expected));
-            assert!(output.stdout.is_empty());
-            f.assert_requests(&[ME]).await;
+    for source in [
+        Source::Explicit,
+        Source::Alias,
+        Source::Custom,
+        Source::Saved,
+    ] {
+        for (status, action) in [(401, "renew"), (403, "re-grant"), (429, "retry")] {
+            for format in ["table", "json"] {
+                f.me(
+                    source.credential(&f),
+                    status,
+                    &json!({
+                        "error": "refused", "error_code": 1001,
+                        "message": "Run nyxid login",
+                        "details": {"hint": "Switch to a personal account"}
+                    }),
+                )
+                .await;
+                let mut command = f.command("whoami", format);
+                source.select(&f, &mut command);
+                let output = f.run(command).await;
+                let saved_rejection = matches!(source, Source::Saved) && status == 401;
+                assert_eq!(
+                    output.status.code(),
+                    Some(if saved_rejection { 3 } else { 1 })
+                );
+                assert!(output.stdout.is_empty());
+                let error = String::from_utf8(output.stderr).unwrap().to_lowercase();
+                assert!(error.contains("agent key") && error.contains("key owner"));
+                assert!(error.contains(action));
+                assert!(!error.contains("nyxid login"));
+                assert!(!error.contains("personal account"));
+                if format == "json" {
+                    let body: Value = serde_json::from_str(&error).unwrap();
+                    if saved_rejection {
+                        assert_eq!(body["error"], "agent_key_rejected");
+                        assert_eq!(body["action"], "contact_key_owner");
+                    } else {
+                        assert_eq!(body["status"], status);
+                        assert_eq!(body["path"], "/users/me");
+                    }
+                }
+                f.assert_requests(&[ME]).await;
+            }
         }
     }
 }
