@@ -10,10 +10,8 @@ use crate::services::billing::sandbox_runtime::tests::{
 use crate::{
     models::{
         sandbox_usage::{
-            FinancialStatus,
-            application::COLLECTION_NAME as APPLICATIONS,
-            event::COLLECTION_NAME as EVENTS,
-            policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+            FinancialStatus, application::COLLECTION_NAME as APPLICATIONS,
+            event::COLLECTION_NAME as EVENTS, policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
             prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
         },
         security_replica::COLLECTION_NAME as REPLICAS,

@@ -3,15 +3,18 @@ use crate::models::{
     billing_ledger::{BillingLedgerEntry, BillingPosting, COLLECTION_NAME as LEDGER, PostingSide},
     billing_wallet::BillingWallet,
     sandbox_usage::{
-        FactApplicationStatus, application::Application,
-        fact_head::{FactHead, COLLECTION_NAME as FACT_HEADS},
+        FactApplicationStatus,
+        application::Application,
+        fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
     },
     usage_meter::UsageMeterRow,
 };
 use futures::TryStreamExt;
 
-pub(in crate::services::billing::sandbox_runtime::tests) const FULL_QUANTITIES: [i64; 3] = [2_000, 512, 0];
-pub(in crate::services::billing::sandbox_runtime::tests) const HALF_QUANTITIES: [i64; 3] = [1_000, 256, 0];
+pub(in crate::services::billing::sandbox_runtime::tests) const FULL_QUANTITIES: [i64; 3] =
+    [2_000, 512, 0];
+pub(in crate::services::billing::sandbox_runtime::tests) const HALF_QUANTITIES: [i64; 3] =
+    [1_000, 256, 0];
 
 #[derive(Debug, PartialEq)]
 pub(in crate::services::billing::sandbox_runtime::tests) struct SettlementState {
@@ -189,7 +192,10 @@ pub(in crate::services::billing::sandbox_runtime::tests) async fn assert_settled
 
 fn added_rows<'a>(before: &[Document], after: &'a [Document]) -> Vec<&'a Document> {
     for previous in before {
-        assert!(after.contains(previous), "missing or changed row {previous:?}");
+        assert!(
+            after.contains(previous),
+            "missing or changed row {previous:?}"
+        );
     }
     after.iter().filter(|row| !before.contains(row)).collect()
 }

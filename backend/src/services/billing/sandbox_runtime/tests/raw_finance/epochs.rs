@@ -1,15 +1,17 @@
 use super::{
-    *,
     settlement_assertions::{
         FULL_QUANTITIES, HALF_QUANTITIES, Outcome, SettlementState, assert_settled,
     },
+    *,
 };
 use crate::{
     models::{
         sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
         sandbox_usage::{application::Application, fact_head::COLLECTION_NAME as FACT_HEADS},
     },
-    services::billing::sandbox_runtime::tests::raw_eligibility::{EntitlementProbe, EntitlementProof},
+    services::billing::sandbox_runtime::tests::raw_eligibility::{
+        EntitlementProbe, EntitlementProof,
+    },
 };
 use futures::TryStreamExt;
 
@@ -370,9 +372,12 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
             let id = correction["event_id"].as_str().unwrap();
             retry_raw_event(&f, id).await;
             assert_held(&f, &stream, &correction).await;
-            apps.update_one(application.clone(), doc! {"$set":{"policy_epoch":FIRST_EPOCH}})
-                .await
-                .unwrap();
+            apps.update_one(
+                application.clone(),
+                doc! {"$set":{"policy_epoch":FIRST_EPOCH}},
+            )
+            .await
+            .unwrap();
             retry_raw_event(&f, id).await;
             assert_lineage_drift_holds(&f, &stream, &correction, &application).await;
             retry_raw_event(&f, id).await;
@@ -435,14 +440,13 @@ async fn assert_lineage_drift_holds(
         .insert("completeness_digest", injected_digest)
         .unwrap();
     before.assert_unchanged(f).await;
-    let restored = f
-        .db
-        .collection::<Document>(APPLICATIONS)
-        .update_one(
-            application.clone(),
-            doc! {"$set":{"completeness_digest":original_digest}},
-        )
-        .await
-        .unwrap();
+    let restored =
+        f.db.collection::<Document>(APPLICATIONS)
+            .update_one(
+                application.clone(),
+                doc! {"$set":{"completeness_digest":original_digest}},
+            )
+            .await
+            .unwrap();
     assert_eq!(restored.modified_count, 1);
 }

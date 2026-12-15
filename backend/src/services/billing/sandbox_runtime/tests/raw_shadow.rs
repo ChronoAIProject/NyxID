@@ -101,7 +101,15 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
 
     debited.assert_unchanged(&f).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
-    let shadow = assert_settled(&f, &debited, &correction, 0, "fixture-epoch", Outcome::Shadow).await;
+    let shadow = assert_settled(
+        &f,
+        &debited,
+        &correction,
+        0,
+        "fixture-epoch",
+        Outcome::Shadow,
+    )
+    .await;
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 25_120_000);
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_settled(
