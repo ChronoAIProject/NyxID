@@ -131,6 +131,11 @@ A fact crossing a later policy cutoff keeps its start epoch and buffer.
 Tariffs can still split the priced interval. Held retries repeat selection for
 the original start.
 
+Every new epoch must list all streams for the account and service whose usage
+should be billed. Usage under an epoch that omits its stream stays held.
+[#3667](https://github.com/ChronoAIProject/NyxID/issues/3667) tracks the operational
+work required before enabling raw debit in production.
+
 The selected epoch must match the producer namespace and supply exactly one
 fence for the stream. Positive fences require matching validated sequence and
 digest evidence. Missing or invalid evidence holds the fact. A sequence at or

@@ -1,11 +1,12 @@
 # Security readiness from observed fleet support
 
-No configuration or operator step is required for security readiness. Start any
-number of backend replicas with the default environment. Each process publishes
-its generation and capabilities before serving, then renews every ten seconds.
-A new capability becomes usable after every live generation supports it across a
-90-second observation window. Roster names and drain declarations are optional
-advisories; they never authorize or refuse a request.
+The shared serving gate works with the default environment and requires no
+operator step. Each backend process publishes its generation and capabilities
+before serving, then renews every ten seconds. A new capability can activate
+after every live generation supports it across a 90-second observation window.
+The shared gate treats roster names and drain declarations as advisories. Raw
+Sandbox finance follows the strict readiness exception described under
+[Entry points and what requires a clean roster](#entry-points-and-what-requires-a-clean-roster).
 
 Feature flags retain their defaults and precedence. The security-gated flags are
 default off and still need an admin enable; recording capability support does not
@@ -89,10 +90,13 @@ Optional declarations preserve the old diagnostic and immediate-recording path:
   identically on every replica and set drained true to obtain legacy `ready: true`
   and immediate first recording while that declaration matches observations.
 - If a Deployment uses generated pod names but an optional roster omits them,
-  those generations are reported as undeclared. This is advisory, never a refusal.
+  those generations are reported as undeclared. The shared serving gate treats
+  this as an advisory.
 
-These settings are still parsed and published unchanged so older binaries can read
-them. In this binary, false and unset drain values have the same advisory meaning.
+Older binaries can read both declarations. For the shared serving gate, false
+and unset drain values have the same advisory meaning. Raw Sandbox finance
+requires a complete declared roster and a positive drain declaration under the
+[strict readiness exception](#entry-points-and-what-requires-a-clean-roster).
 A declaration exists for mismatch logging when the local process or a live row
 contains a nonempty roster or a positive `drained=true` assertion; historical false
 booleans cannot distinguish explicit false from an unset variable.
