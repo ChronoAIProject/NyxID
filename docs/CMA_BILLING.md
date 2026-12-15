@@ -414,6 +414,12 @@ delivery is outstanding, or when a partial refresh could count delivery already
 included in pending exposure. Dead-lettered raw deliveries remain outstanding.
 Ordinary pending usage retains its existing wallet refresh rules.
 
+After a raw financial application sets `sandbox_financial_revision` on a wallet,
+provider balance refresh for that wallet defers while fleet readiness is lost.
+It can resume once the full compatible fleet is ready and the delivery checks
+pass. Operators can inspect the fleet in `GET /api/v1/admin/security-readiness`
+and see deferred Lago webhook refreshes in the `wallet_refresh_deferred` log.
+
 Zero-priced shadow applications retain evidence lineage for later corrections
 without meter deliveries or wallet or journal movements. Financial applications
 keep their signed metric deliveries while applying the net pending-exposure
