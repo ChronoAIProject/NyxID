@@ -1065,14 +1065,10 @@ tokio::task_local! {
 pub(super) fn warn_reconcile_failure(
     last_application_warning: &mut Option<(String, Instant)>,
     application_due: bool,
-    error: Option<&AppError>,
+    error: &AppError,
     now: Instant,
 ) {
     if application_due {
-        let Some(error) = error else {
-            *last_application_warning = None;
-            return;
-        };
         let message = error.to_string();
         if last_application_warning
             .as_ref()
@@ -1085,9 +1081,7 @@ pub(super) fn warn_reconcile_failure(
         }
         *last_application_warning = Some((message, now));
     }
-    if let Some(error) = error {
-        tracing::warn!(error = %error, application_due, "Billing reconcile sweep failed");
-    }
+    tracing::warn!(error = %error, application_due, "Billing reconcile sweep failed");
 }
 
 pub(super) async fn run_reconcile_worker(
@@ -1112,13 +1106,14 @@ pub(super) async fn run_reconcile_worker(
         };
         let Some(_work) = work else { break };
         let pass = reconciler.run_leased(cluster_lease_runtime(), &shutdown, application_due);
-        let result = job.observe(pass).await;
-        warn_reconcile_failure(
-            &mut last_application_warning,
-            application_due,
-            result.as_ref().err(),
-            Instant::now(),
-        );
+        if let Err(error) = job.observe(pass).await {
+            warn_reconcile_failure(
+                &mut last_application_warning,
+                application_due,
+                &error,
+                Instant::now(),
+            );
+        }
         #[cfg(test)]
         if let Ok(Ok(acknowledged)) = RECONCILE_PASSES.try_with(|passes| {
             let (acknowledge, acknowledged) = tokio::sync::oneshot::channel();
