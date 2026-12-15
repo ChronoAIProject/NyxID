@@ -139,7 +139,8 @@ entitlement readiness. The worker holds and retries financial work when a new
 debit lacks eligibility or prepaid capacity. An eligible retry applies the
 fact once. A validated allocated schema 2 fact before the prospective boundary
 records zero-priced shadow applications and heads for CPU, memory and disk.
-Its corrections inherit the original shadow history and policy epoch. Later
+These rows preserve lineage evidence and are excluded from financial application
+counts. Corrections inherit the original shadow history and policy epoch. Later
 eligible facts continue through the worker. Schema 1 and measured evidence
 retain their existing shadow behavior.
 

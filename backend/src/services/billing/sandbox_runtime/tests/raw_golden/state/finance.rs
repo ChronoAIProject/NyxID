@@ -10,6 +10,7 @@ use crate::{
             Error,
             application::{MetricApplication, apply_in_session},
             contract::parse_event,
+            fleet::FINANCIAL_FLOOR,
         },
         security_readiness_service::ready_test_replica,
         transaction_service,
@@ -20,6 +21,58 @@ const ACTIVE: &str = "c1-allocated-v2-active.json";
 const ACTIVE_STREAM: &str = "00000000-0000-4000-8000-000000000001";
 
 mod partial;
+
+fn expects_shadow(setup: &Value) -> bool {
+    setup["target_event_file"].is_string()
+        && setup["expected_segments"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+}
+
+pub(super) async fn verify_shadow_rows(f: &Fixture, setup: &Value) {
+    use futures::TryStreamExt;
+
+    let rows: Vec<Application> =
+        f.db.collection(APPLICATIONS)
+            .find(doc! {"status":"shadow"})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+    let expected = if expects_shadow(setup) { 3 } else { 0 };
+    assert_eq!(rows.len(), expected, "unexpected shadow application count");
+    for row in rows {
+        assert!(row.target.is_none());
+        assert!(row.cumulative.is_empty());
+        assert!(row.deliveries.is_empty());
+    }
+}
+
+async fn financial_state(f: &Fixture) -> (u64, u64, Document, Option<Document>) {
+    let meter_rows =
+        f.db.collection::<Document>(USAGE)
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+    let ledger_rows =
+        f.db.collection::<Document>("billing_ledger")
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+    let wallet =
+        f.db.collection::<Document>(WALLETS)
+            .find_one(doc! {"owner_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+    let floor =
+        f.db.collection::<Document>(crate::db::SCHEMA_MIGRATIONS)
+            .find_one(doc! {"_id":FINANCIAL_FLOOR})
+            .await
+            .unwrap();
+    (meter_rows, ledger_rows, wallet, floor)
+}
 
 pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, case_id: &str, setup: &Value) {
     if let Some(available) = setup["provider_available"].as_bool() {
@@ -140,9 +193,21 @@ pub(super) async fn operation(
                 super::process_validation(f).await;
             }
             let target = fixture.setup["target_event_file"].as_str();
+            let before = if expects_shadow(&fixture.setup) {
+                Some(financial_state(f).await)
+            } else {
+                None
+            };
             drain(f, &fixture.state.config, target).await;
             if let Some(target) = target {
                 verify_segments(f, target, &fixture.setup).await;
+            }
+            if let Some(before) = before {
+                assert_eq!(
+                    financial_state(f).await,
+                    before,
+                    "shadow changed financial state"
+                );
             }
         }
         "apply_validated_metric" | "retry_application" => {
@@ -205,9 +270,6 @@ async fn verify_segments(f: &Fixture, target: &str, setup: &Value) {
         if segments.is_empty() {
             let applied = applied.unwrap();
             assert_eq!(applied.status, FactApplicationStatus::Shadow);
-            assert!(applied.target.is_none());
-            assert!(applied.cumulative.is_empty());
-            assert!(applied.deliveries.is_empty());
             assert_eq!(original, integer(&setup["expected_shadow_quantities"][key]));
             continue;
         }

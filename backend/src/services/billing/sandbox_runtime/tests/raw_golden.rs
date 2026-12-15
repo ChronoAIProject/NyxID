@@ -211,7 +211,14 @@ async fn run_mounted(f: &Fixture, case: Case) {
             other => panic!("unsupported NyxID scenario step {other:?}"),
         }
     }
-    verify_state(f, &case.expected_persisted, &observations, initial).await;
+    verify_state(
+        f,
+        &case.expected_persisted,
+        &case.nyxid_only,
+        &observations,
+        initial,
+    )
+    .await;
 }
 
 fn is_raw_server_case(case: &Value) -> bool {

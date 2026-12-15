@@ -418,10 +418,12 @@ impl StateSnapshot {
 pub(super) async fn verify_state(
     f: &Fixture,
     expected: &Value,
+    setup: &Value,
     observed: &Observations,
     initial: StateSnapshot,
 ) {
     assert_eq!(StateSnapshot::capture(f, expected).await, initial);
+    finance::verify_shadow_rows(f, setup).await;
     let events = f.db.collection::<Document>(EVENTS);
     let event_count = events.count_documents(doc! {}).await.unwrap();
     let statements =
@@ -437,7 +439,7 @@ pub(super) async fn verify_state(
             "applications" => assert_eq!(
                 Some(
                     f.db.collection::<Document>(APPLICATIONS)
-                        .count_documents(doc! {})
+                        .count_documents(doc! {"status":{"$ne":"shadow"}})
                         .await
                         .unwrap()
                 ),
