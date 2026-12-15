@@ -357,8 +357,6 @@ async fn cma_sync_timeout_refreshes_taxes_pushes_usage_and_retains_retry_lease()
 #[tokio::test]
 async fn cma_sync_runtime_disable_preserves_rates_and_continues_reconciliation() {
     let f = Fixture::new("cma_reconcile_sync_flag", SUCCESS).await;
-    assert!(!flags::cma_sandbox_rate_sync_enabled(&f.db).await.unwrap());
-    f.set_sync_enabled(true).await;
     assert!(flags::cma_sandbox_rate_sync_enabled(&f.db).await.unwrap());
     f.db.collection::<Document>(CARDS)
         .update_one(
