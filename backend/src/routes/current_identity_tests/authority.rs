@@ -108,7 +108,7 @@ async fn me_identity_preserves_live_authority_refusal() {
     }
 
     let org = test_user(&Uuid::new_v4().to_string(), user::UserType::Org);
-    f.db.collection(user::COLLECTION_NAME)
+    f.db.collection::<user::User>(user::COLLECTION_NAME)
         .insert_one(&org)
         .await
         .unwrap();
@@ -120,7 +120,7 @@ async fn me_identity_preserves_live_authority_refusal() {
     specialist.id = Uuid::new_v4().to_string();
     specialist.user_id = org.id;
     specialist.kind = assistant_agent::AgentKind::Specialist;
-    f.db.collection(assistant_agent::COLLECTION_NAME)
+    f.db.collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
         .insert_one(&specialist)
         .await
         .unwrap();

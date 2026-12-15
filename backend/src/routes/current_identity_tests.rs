@@ -56,7 +56,7 @@ impl Fixture {
         owner.profile_config.analytics.prompt_seen = true;
         let roles = role_service::get_platform_role_ids(&db).await.unwrap();
         owner.role_ids = vec![roles.admin];
-        db.collection(user::COLLECTION_NAME)
+        db.collection::<user::User>(user::COLLECTION_NAME)
             .insert_one(&owner)
             .await
             .unwrap();
@@ -243,7 +243,7 @@ async fn me_identity_agent_key_bearer_and_header_are_minimal() {
         }
     }
     let organization = test_user(&Uuid::new_v4().to_string(), user::UserType::Org);
-    f.db.collection(user::COLLECTION_NAME)
+    f.db.collection::<user::User>(user::COLLECTION_NAME)
         .insert_one(&organization)
         .await
         .unwrap();
