@@ -10,14 +10,13 @@ use crate::{
         policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
         prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
     },
-    services::{
-        billing::sandbox_usage::{self, Config, Error, contract::digest},
-        security_readiness_service::{ready_test_replica, stop_test_replica},
-    },
+    services::billing::sandbox_usage::{self, Error, contract::digest},
 };
 use serde_json::{Value, json};
 
 mod cadence;
+mod fixtures;
+pub(super) use fixtures::setup_authority;
 
 pub(super) fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
     let mut event = header(owner, stream, 2, Some(predecessor));
@@ -146,6 +145,7 @@ async fn raw_finance_needs_coverage_and_charges_only_the_prospective_slice() {
     assert_eq!(settled.pending_lago_debits.pico(), 12_560_000);
 
     let rows = f.db.collection::<Document>(USAGE);
+    fixtures::isolate_wallet_readback(&f.db).await;
     let age = doc! {"$set":{
         "updated_at":bson::DateTime::from_chrono(Utc::now() - Duration::minutes(1)),
     }};
@@ -219,31 +219,6 @@ async fn raw_finance_needs_coverage_and_charges_only_the_prospective_slice() {
     assert_eq!(replay.balance_credits, effective);
     assert_eq!(replay.pending_lago_debits, Credits::ZERO);
     f.db.drop().await.unwrap();
-}
-
-pub(super) async fn setup_authority(f: &Fixture) -> (sandbox_usage::Producer, BillingService) {
-    ready_test_replica(&f.db).await;
-    stop_test_replica(&f.db).await;
-    let mut config = (*f.billing.config).clone();
-    config.jwt_issuer = ISSUER.into();
-    config.sandbox_usage = Config::test_ingest(NAMESPACE);
-    config.sandbox_usage.debit = true;
-    let actor = f.producer.id();
-    let jti = &f.producer.token_jti;
-    let scope = sandbox_usage::WRITE_SCOPE;
-    f.db.collection::<Document>(crate::models::service_account::COLLECTION_NAME)
-        .update_one(doc! {"_id":actor}, doc! {"$set":{"allowed_scopes":scope}})
-        .await
-        .unwrap();
-    f.db.collection::<Document>(crate::models::service_account_token::COLLECTION_NAME)
-        .update_one(doc! {"jti":jti}, doc! {"$set":{"scope":scope}})
-        .await
-        .unwrap();
-    let producer = sandbox_usage::authorize(&f.db, &config, actor, scope, jti, scope)
-        .await
-        .unwrap();
-    let billing = BillingService::new_with_lago(f.db.clone(), Arc::new(config), f.provider.clone());
-    (producer, billing)
 }
 
 pub(super) async fn setup_epoch(f: &Fixture, stream: &str, opening_digest: &str) {
