@@ -590,13 +590,14 @@ async fn key_authority_request_command_counts() {
             Case::Rotate => 30,
             Case::Delete => 23,
             Case::Operations => 17,
-            // Provisioned key inserts pass the personal erasure fence (#2859).
-            Case::Provision => 73,
+            // Both scoped catalogs cover every allowed ID in one pass.
+            // The personal erasure fence still precedes the key insert.
+            Case::Provision => 51,
             Case::Grant => 4,
             // The new key insert passes the personal erasure fence (#2859)
-            // and catalog authority is read before endpoint metadata (CASA).
-            // Frame defaults and provider validation share one catalog read.
-            Case::Create => 19,
+            // and catalog authority is checked before credential use (CASA).
+            // Header defaults, frame defaults and policy share the catalog row.
+            Case::Create => 17,
             Case::Pause => 3,
             Case::Revoke => 13,
         };

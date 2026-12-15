@@ -229,22 +229,43 @@ async fn resolve_policy(
         #[serde(default)]
         user_type: crate::models::user::UserType,
     }
-    let service_owner_is_org = db
-        .collection::<ServiceOwner>(USERS)
-        .find_one(doc! { "_id": service_owner_user_id })
-        .projection(doc! {"_id":0,"user_type":1})
-        .await?
-        .is_some_and(|u| u.user_type.is_org());
-    if service_owner_is_org
-        && let Some(org_config) = db
-            .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-            .find_one(doc! {
-                "user_id": service_owner_user_id,
-                "service_id": service_id,
-                "disabled": {"$ne":true},
-            })
-            .await?
-    {
+    let owner_type = async {
+        db.collection::<ServiceOwner>(USERS)
+            .find_one(doc! { "_id": service_owner_user_id })
+            .projection(doc! {"_id":0,"user_type":1})
+            .await
+    };
+    let actor_policy = async {
+        db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+            .find_one(doc! { "user_id": actor_user_id, "service_id": service_id })
+            .await
+    };
+    // An org key can have the same owner and actor. Read that one rule
+    // alongside the owner type, then apply the org cascade first.
+    let (org_config, actor_config) = if actor_user_id == service_owner_user_id {
+        let (owner, mut config) = tokio::try_join!(owner_type, actor_policy)?;
+        let org = owner.is_some_and(|u| u.user_type.is_org());
+        (config.take_if(|c| org && !c.disabled), config)
+    } else {
+        let org_config = if owner_type.await?.is_some_and(|u| u.user_type.is_org()) {
+            db.collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
+                .find_one(doc! {
+                    "user_id": service_owner_user_id,
+                    "service_id": service_id,
+                    "disabled": {"$ne":true},
+                })
+                .await?
+        } else {
+            None
+        };
+        let actor_config = if org_config.is_none() {
+            actor_policy.await?
+        } else {
+            None
+        };
+        (org_config, actor_config)
+    };
+    if let Some(org_config) = org_config {
         // Org rules retain the keyless cascade in this phase. The caller key
         // selects only actor rules until the separate org-policy rollout (P1b).
         let decision = approval_policy::evaluate(&org_config, descriptor, None).unwrap_or(
@@ -269,11 +290,6 @@ async fn resolve_policy(
     }
 
     // Step 2: fall back to the actor's policy (existing behavior).
-    let actor_config = db
-        .collection::<ServiceApprovalConfig>(SERVICE_APPROVAL_CONFIGS)
-        .find_one(doc! { "user_id": actor_user_id, "service_id": service_id })
-        .await?;
-
     let actor_decision = actor_config
         .as_ref()
         .and_then(|cfg| approval_policy::evaluate(cfg, descriptor, api_key_id));
