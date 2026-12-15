@@ -26,6 +26,7 @@ use crate::{
     },
 };
 
+mod discovery;
 mod state;
 mod transport;
 use state::{Configurable, StateSnapshot, seed, update_producer, verify_state};

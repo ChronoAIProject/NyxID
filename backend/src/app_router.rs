@@ -1,6 +1,13 @@
 use std::sync::Arc;
 
-use axum::{Router, extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw};
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Extension, Request, State},
+    http::{Method, header},
+    middleware::{self as axum_mw, Next},
+    response::Response,
+};
+use tower::{Layer, ServiceExt};
 use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::{AppState, config::AppConfig, handlers, mw, routes, turn_trace};
@@ -31,10 +38,12 @@ pub(crate) fn build(state: AppState) -> Router {
     let (public_oauth, private_api) = routes::build_router_with_state(state.clone());
 
     let csrf_state = state.clone();
-    let private_api = private_api.layer(cors).layer(axum_mw::from_fn_with_state(
-        csrf_state,
-        mw::csrf::browser_csrf_middleware,
-    ));
+    let private_api = private_api
+        .layer(axum_mw::from_fn_with_state(cors, apply_private_cors))
+        .layer(axum_mw::from_fn_with_state(
+            csrf_state,
+            mw::csrf::browser_csrf_middleware,
+        ));
     let device_code_rate_limiters = mw::rate_limit::DeviceCodeRateLimiters {
         per_ip: state.device_code_ip_limiter.clone(),
         per_pubkey: state.device_code_pubkey_limiter.clone(),
@@ -91,6 +100,29 @@ pub(crate) fn build(state: AppState) -> Router {
         .expect("BASE_URL must be a valid public HTTP(S) URL without credentials")
         .layer(axum_mw::from_fn_with_state(shutdown, mw::shutdown::track))
         .layer(axum_mw::map_request(handlers::proxy::ingress::stamp))
+}
+
+async fn apply_private_cors(
+    State(cors): State<CorsLayer>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // tower-http terminates every OPTIONS request before running the route.
+    // Keep producer discovery on the existing private middleware stack.
+    if request.method() == Method::OPTIONS
+        && request.uri().path() == "/api/v1/billing/sandboxes/usage-events"
+        && !request.headers().contains_key(header::ORIGIN)
+        && !request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        return next.run(request).await;
+    }
+
+    match cors.layer(next).oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
 }
 
 pub(super) fn configured_cors_origins(

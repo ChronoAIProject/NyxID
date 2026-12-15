@@ -118,7 +118,10 @@ event identities, stream positions or statement revisions return 409.
 Reads use *Cache-Control: private, no-store*. An invalidated cursor page
 returns 409 and the producer starts with an unpaged read. GET and OPTIONS
 reject nonempty bodies with 400 and `{"error":"invalid_request"}`.
-Completeness scope, capture and interval times use whole-second boundaries.
+For capability discovery, send the authenticated `OPTIONS /usage-events`
+request with neither `Origin` nor `Access-Control-Request-Method`. The private
+CORS layer handles OPTIONS requests carrying either header. Completeness
+scope, capture and interval times use whole-second boundaries.
 
 Validation checks the stream chain, trusted owner binding and completeness
 references. Receipt processing advances independently of custody. Financial
