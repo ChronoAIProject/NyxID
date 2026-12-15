@@ -38,11 +38,15 @@ pub fn label(metric: &str, singular: bool) -> &str {
         ("audio_output_tokens", false) => "audio output tokens",
         ("audio_output_tokens", true) => "audio output token",
         ("images", true) => "image",
+        ("machine_running_seconds", true) => "machine running second",
+        ("sandbox_cpu_millis_seconds", true) => "Sandbox CPU millicore-second",
+        ("sandbox_memory_mib_seconds", true) => "Sandbox RAM MiB-second",
+        ("sandbox_disk_gib_seconds", true) => "Sandbox disk GiB-second",
         _ => metric,
     }
 }
 
-pub fn price(raw: &str) -> Result<String, String> {
+fn price_pico(raw: &str) -> Result<u128, String> {
     let raw = raw.trim();
     let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
     if whole.is_empty()
@@ -64,10 +68,74 @@ pub fn price(raw: &str) -> Result<String, String> {
                 .checked_mul(10_u128.pow((12 - fraction.len()) as u32))
                 .and_then(|fraction| whole.checked_add(fraction))
         });
-    if amount.is_none_or(|amount| amount > 1_000_000_000_000_000_000) {
-        return Err("Price must not exceed 1,000,000 credits per unit".into());
+    amount
+        .filter(|amount| *amount <= 1_000_000_000_000_000_000)
+        .ok_or_else(|| "Price must not exceed 1,000,000 credits per unit".into())
+}
+
+pub fn price(raw: &str) -> Result<String, String> {
+    price_pico(raw).map(|_| raw.trim().to_owned())
+}
+
+pub fn token_quote(metric: &str, raw: &str) -> Option<String> {
+    if !matches!(
+        metric,
+        "tokens"
+            | "input_tokens"
+            | "output_tokens"
+            | "cache_read_tokens"
+            | "cache_write_tokens"
+            | "reasoning_tokens"
+            | "image_input_tokens"
+            | "image_output_tokens"
+            | "audio_input_tokens"
+            | "audio_output_tokens"
+    ) {
+        return None;
     }
-    Ok(raw.to_string())
+    // One picocredit per token is one millionth of a credit per million.
+    let pico = price_pico(raw).ok()?;
+    if pico == 0 {
+        return Some("Free".into());
+    }
+    let whole = pico / 1_000_000;
+    let digits = whole.to_string();
+    let mut amount = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            amount.push(',');
+        }
+        amount.push(digit);
+    }
+    let fraction = format!("{:06}", pico % 1_000_000);
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        amount.push('.');
+        amount.push_str(fraction);
+        if whole < 100 && fraction.len() == 1 {
+            amount.push('0');
+        }
+    }
+    let currency = if amount == "1" { "credit" } else { "credits" };
+    Some(format!("{amount} {currency} / 1M tokens"))
+}
+
+pub fn display_price(metric: &str, raw: &str) -> String {
+    match token_quote(metric, raw) {
+        Some(quote) if metric != "tokens" => {
+            let class = label(metric, false).trim_end_matches(" tokens");
+            format!("{class}: {quote}")
+        }
+        Some(quote) => quote,
+        None => format!("{raw} credits / {}", label(metric, true)),
+    }
+}
+
+pub fn admin_price(metric: &str, raw: &str) -> String {
+    match token_quote(metric, raw) {
+        Some(quote) => format!("{raw} ({quote})"),
+        None => raw.to_owned(),
+    }
 }
 
 pub fn component(raw: &str) -> Result<String, String> {
@@ -92,6 +160,32 @@ pub fn operation(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn token_quotes_preserve_precision_and_units() {
+        for (raw, expected) in [
+            ("0.0000046", "4.60"),
+            ("0.00000023", "0.23"),
+            ("0.000023", "23"),
+            ("0.00000008625", "0.08625"),
+            ("0.000000000001", "0.000001"),
+            ("1", "1,000,000"),
+            ("999999.999999999999", "999,999,999,999.999999"),
+        ] {
+            assert_eq!(
+                display_price("tokens", raw),
+                format!("{expected} credits / 1M tokens")
+            );
+        }
+        assert_eq!(display_price("tokens", "0.00"), "Free");
+        assert_eq!(
+            display_price("future_tokens", "0.01"),
+            "0.01 credits / future_tokens"
+        );
+        assert_eq!(
+            admin_price("audio_input_tokens", "0.0000046"),
+            "0.0000046 (4.60 credits / 1M tokens)"
+        );
+    }
     #[test]
     fn prices_are_exact_and_components_are_validated() {
         assert_eq!(

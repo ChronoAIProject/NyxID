@@ -70,7 +70,8 @@ test("Chinese voice pricing localizes every composed fragment and retains exact 
     }));
     for (const text of [own, platform]) {
       assert.doesNotMatch(text, /credits per|plus |per start|input tokens|output tokens|cache read tokens/);
-      for (const component of components) assert.ok(text.includes(component.credits_per_unit));
+      for (const amount of ["0.000001", "0.000002", "0.000003"]) assert.ok(text.includes(amount));
+      assert.match(text, /100 万词元|100 萬詞元/);
       assert.match(text, language === "zh-CN" ? /输入词元/ : /輸入詞元/);
     }
     assert.match(own, /NyxID/);
@@ -253,8 +254,8 @@ test("xAI tariffs include reported token prices even when the duration metric li
       },
     }),
   );
-  assert.match(text, /0\.000000000021 per input tokens/);
-  assert.match(text, /0\.000000000089 per output tokens/);
+  assert.match(text, /input tokens: 0\.000021 credits \/ 1M tokens/);
+  assert.match(text, /output tokens: 0\.000089 credits \/ 1M tokens/);
   assert.doesNotMatch(text, /0\.9|cache read/);
 });
 
@@ -285,7 +286,7 @@ test("declared OpenAI billing metrics show only their synced prices", () => {
       },
     }),
   );
-  assert.match(text, /0\.001 per input tokens/);
+  assert.match(text, /input tokens: 1,000 credits \/ 1M tokens/);
   assert.doesNotMatch(text, /0\.009|output tokens/);
 });
 
@@ -311,8 +312,8 @@ test("own-key tariffs disclose provider charges and distinguish no duration from
     },
   });
   assert.match(text, /No NyxID duration charge/);
-  assert.match(text, /0\.000000000001 credits per input tokens/);
-  assert.match(text, /0\.000000000002 credits per output tokens/);
+  assert.match(text, /input tokens: 0\.000001 credits \/ 1M tokens/);
+  assert.match(text, /output tokens: 0\.000002 credits \/ 1M tokens/);
   assert.doesNotMatch(text, /7 credits|9 credits|requests/);
 });
 

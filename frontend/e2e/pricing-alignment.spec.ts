@@ -296,7 +296,7 @@ test("Platform Models makes NyxBot costs and component units discoverable", asyn
   await fixtures(page, "user");
   await page.goto("/models");
   await expect(
-    page.getByText("0.000000000001 credits / input token"),
+    page.getByText("0.000001 credits / 1M tokens"),
   ).toBeVisible();
   await expect(page.getByText("quality: standard")).toBeVisible();
   await page.getByText("NyxBot pricing", { exact: true }).click();

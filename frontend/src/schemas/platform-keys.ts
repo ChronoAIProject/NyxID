@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { formatBillingPrice } from "@/lib/billing-price";
+import { translateUi } from "@/i18n/use-ui-translation";
 import {
   SERVICE_BILLING_METRICS,
-  metricLabel,
   unitPriceSchema,
 } from "./billing-metrics";
 
@@ -162,11 +163,13 @@ export type InferenceView = z.infer<typeof inferenceViewSchema>;
 export type LanePricingView = z.infer<typeof lanePricingViewSchema>;
 export type PlatformKeyConfig = z.infer<typeof platformKeyConfigSchema>;
 export function lanePriceLabel(price?: LanePricingView | null): string {
-  if (!price) return "free";
+  if (!price) return translateUi("Free");
   return [price, ...(price.components ?? [])]
-    .map(
-      (component) =>
-        `${component.credits_per_unit} credits / ${metricLabel(component.metric, 1)}${component.sync_status && component.sync_status !== "synced" ? " (price pending; current billing applies)" : ""}`,
-    )
+    .map((component) => {
+      const rate = formatBillingPrice(component.metric, component.credits_per_unit);
+      return component.sync_status && component.sync_status !== "synced"
+        ? translateUi("{{rate}} (price pending; current billing applies)", { rate })
+        : rate;
+    })
     .join(" + ");
 }

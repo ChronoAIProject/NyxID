@@ -435,6 +435,7 @@
   "Message {{name}}. Type @ to ask one agent": "向 {{name}} 傳送訊息。輸入 @ 向指定代理提問",
   "Messages go to the first agent": "訊息將傳送給第一位代理程式",
   "Messages go to {{agent}}": "訊息將傳送給 {{agent}}",
+  "Model usage billed to you": "模型用量由你付費",
   "More agents": "更多代理程式",
   "More appearance options": "更多外觀選項",
   "More apps": "更多應用",

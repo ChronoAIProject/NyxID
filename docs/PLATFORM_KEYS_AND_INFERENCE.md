@@ -234,6 +234,17 @@ and additional components of each lane. Supported units are `tokens` (provider t
 accept only tokens/requests/bytes. Backend `BillingMetric` metadata and frontend
 `schemas/billing-metrics.ts` / CLI `commands/billing_units.rs` centralize unit names and labels.
 
+### Displaying prices
+
+Customer-facing prices on the web, mobile and CLI quote each token class in credits
+per 1M tokens. Shift the exact decimal point six places, group thousands and trim
+trailing fractional zeros. Fractional amounts below 100 retain at least two decimal
+places (for example, `0.0000046` displays as `4.60`, and `0.00000008625` as
+`0.08625`). Whole amounts have no decimal places. Free items display as **Free**.
+Other metrics retain their base unit. Admin summaries with a known token metric
+show the equivalent alongside the original unit price. Authoring, API and JSON
+fields, usage quantities and settlement all retain their base units.
+
 ### Operation prices
 
 A lane whose primary metric is `requests` may also define `operations`, a list of

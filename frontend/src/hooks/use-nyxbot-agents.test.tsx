@@ -211,7 +211,7 @@ it("loads all entitled platform pages only when enabled, with context and certif
   expect(platform).toHaveBeenNthCalledWith(2, { agentId: "specialist" }, "nyxid/gpt-5");
   expect(view.result.current.data?.[1]?.input_modalities).toEqual(["text", "image"]);
   expect(view.result.current.data?.[2]?.input_modalities).toEqual(["text"]);
-  expect(view.result.current.data?.[1]?.description).toContain("input tokens: 0.001 credits / unit");
+  expect(view.result.current.data?.[1]?.description).toContain("Input: 1,000 credits / 1M tokens");
   expect(view.result.current.data?.[1]?.description).not.toContain("input_uncached");
   act(() => { useAuthStore.setState((state) => ({ user: { ...state.user!, capabilities: { ...state.user!.capabilities, enabled_features: [] } } })); });
   await waitFor(() => expect(view.result.current.data?.map((m) => m.id)).toEqual(["nyxagent/chat"]));

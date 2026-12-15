@@ -88,7 +88,7 @@ describe("published service prices", () => {
       />,
     );
     expect(
-      screen.getByText("0.000000000001 credits / input token"),
+      screen.getByText("0.000001 credits / 1M tokens"),
     ).toBeInTheDocument();
   });
   it("keeps absent lanes, no-auth, credential exemptions and resale distinct", () => {

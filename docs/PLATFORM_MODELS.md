@@ -656,6 +656,8 @@ separately; it neither impersonates that person nor calls a model.
 
 Price revisions show exact decimal-string credits per base unit, explicit free
 components, TTL-qualified cache units, sync errors and active/pending readiness.
+Admin previews and customer quotes follow the shared
+[price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices).
 A new revision takes an administrator-supplied certified usage contract, fixture
 digest and request bounds (advanced JSON fields), verification source, finite
 public price variant, and editable components. No certification is invented by

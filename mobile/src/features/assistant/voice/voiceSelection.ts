@@ -1,4 +1,5 @@
-import { translateApp } from "../../../i18n/appTranslation";
+import { appLocale, translateApp } from "../../../i18n/appTranslation";
+import { perMillionTokens } from "../../../../../shared/tokenPrice";
 import type { VoiceOption, VoicePreferences } from "./voiceContracts";
 import { billingMetricName } from "../../billing/billingMetric";
 
@@ -60,6 +61,15 @@ export function resolveVoicePreferences(
   };
 }
 
+function voiceTokenPrice(price: { metric: string; credits_per_unit: string }) {
+  const metric = billingMetricName(price.metric);
+  const credits = perMillionTokens(price.credits_per_unit, appLocale());
+  if (credits === null) return translateApp("Voice tariff unavailable.");
+  return credits === "0"
+    ? translateApp("{{metric}}: Free", { metric })
+    : translateApp("{{metric}}: {{credits}} credits / 1M tokens", { metric, credits });
+}
+
 export function voiceTariff(option: VoiceOption) {
   if (option.key_source === "own" && !option.pricing) {
     const prices = option.reported_token_pricing;
@@ -69,12 +79,7 @@ export function voiceTariff(option: VoiceOption) {
             price.sync_status === "synced" && price.metric.includes("tokens"),
         )
       : [];
-    const amount = tokens.map((price) =>
-      translateApp("{{credits}} credits per {{metric}}.", {
-        credits: price.credits_per_unit,
-        metric: billingMetricName(price.metric),
-      }),
-    ).join(" ");
+    const amount = tokens.map(voiceTokenPrice).join(" · ");
     return translateApp(tokens.length
       ? "No NyxID duration charge. Your provider’s charges still apply. {{amount}}"
       : "No NyxID voice charge. Your provider’s charges still apply.{{amount}}",
@@ -104,7 +109,9 @@ export function voiceTariff(option: VoiceOption) {
     totalCost: extras
     .map(
       (price) =>
-        translateApp("plus {{credits}} per {{metric}}", {
+        price.metric.includes("tokens")
+        ? translateApp("plus {{price}}", { price: voiceTokenPrice(price) })
+        : translateApp("plus {{credits}} per {{metric}}", {
           credits: price.credits_per_unit,
           metric: price.metric === "requests" ? translateApp("start") : billingMetricName(price.metric),
         }),
