@@ -86,6 +86,7 @@ interface LiveTurn {
   controller: AbortController;
   baseMessageIds: ReadonlySet<string>;
   resetBeforeMessageId?: string;
+  machineHandoff?: NonNullable<NyxAgentMessage["turn_metadata"]>["machine_handoff"];
   retrying?: boolean;
   settled?: NyxAgentMessage;
   replyCursor?: number;
@@ -1124,6 +1125,23 @@ export class NyxAgentTransport {
     if ((conversation?.active_turn?.waiting_for_capacity || conversation?.active_turn?.capacity_wait_note_origin === "nyxid_system") && this.acceptedTurns.get(conversation.id) !== conversation.active_turn?.turn_id) {
       messages = messages.map((message) => message.status === "streaming" ? { ...message, waitingForCapacity: conversation.active_turn?.waiting_for_capacity, queued: conversation.active_turn?.queued, systemNote: conversation.active_turn?.capacity_wait_note_origin === "nyxid_system" ? "capacity_wait" : undefined, capacityWaitStartedAt: conversation.active_turn?.engine_request_started_at ?? conversation.active_turn?.capacity_wait_started_at, capacityWaitDeadline: conversation.active_turn?.capacity_wait_deadline } : message);
     }
+    const handoffs = new Map((history?.messages ?? []).flatMap(message => {
+      const handoff = message.turn_metadata?.machine_handoff;
+      return handoff && message.status === "completed" ? [[message.turn_id, handoff] as const] : [];
+    }));
+    if (liveTurnId && live?.machineHandoff) handoffs.set(liveTurnId, live.machineHandoff);
+    if (handoffs.size) {
+      messages = messages.flatMap((message): ChatMessage[] => {
+        const handoff = message.turnId && handoffs.get(message.turnId);
+        if (message.role !== "assistant" || !handoff) return [message];
+        return [message, {
+          id: `machine-handoff:${message.turnId}`, role: "system", timestamp: message.timestamp, status: "complete",
+          content: handoff.requested
+            ? translateUi("Waiting for you on {{machine}}", { machine: handoff.machine })
+            : translateUi("Paused while you control {{machine}}", { machine: handoff.machine }),
+        }];
+      });
+    }
     const resetAt = conversation?.context_reset_at;
     if (resetAt || live?.resetBeforeMessageId) {
       const timestamp = resetAt ? Date.parse(resetAt) : Date.now();
@@ -1528,6 +1546,7 @@ export class NyxAgentTransport {
             if (event.event === "turn.completed") {
               terminal = true;
               turn.terminal = event.status;
+              if (event.status === "completed") turn.machineHandoff = event.turn_metadata?.machine_handoff;
               this.rememberEndedTurn(key, event.turn_id);
               const history = this.histories.get(key);
               this.terminalOutcomes.set(key, {

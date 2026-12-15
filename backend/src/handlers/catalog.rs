@@ -5,8 +5,8 @@ use axum::{
     extract::{Path, Query, State},
 };
 use mongodb::bson::doc;
-use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
+use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
@@ -169,6 +169,9 @@ pub struct CatalogRevocationResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CatalogListResponse {
     pub entries: Vec<CatalogEntryResponse>,
+    /// Present only when another visible page exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -196,14 +199,7 @@ pub struct CatalogEndpointsListResponse {
     pub endpoints: Vec<CatalogEndpointResponse>,
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-pub struct CatalogListQuery {
-    pub offering_kind: Option<crate::models::downstream_service::OfferingKind>,
-    /// Include all active services (including system services without auth).
-    /// Default: false (only shows services requiring user credential setup).
-    #[serde(default)]
-    pub include_all: bool,
-}
+pub use catalog_service::CatalogListQuery;
 
 #[utoipa::path(
     get,
@@ -211,6 +207,7 @@ pub struct CatalogListQuery {
     params(CatalogListQuery),
     responses(
         (status = 200, description = "List of available service catalog entries", body = CatalogListResponse),
+        (status = 400, description = "Invalid catalog filter, limit or cursor"),
         (status = 401, description = "Unauthorized", body = crate::errors::ErrorResponse)
     ),
     tag = "Catalog"
@@ -223,42 +220,31 @@ pub async fn list_catalog(
     Query(query): Query<CatalogListQuery>,
 ) -> AppResult<Json<CatalogListResponse>> {
     let user_id = auth_user.user_id.to_string();
-    let entries = if query.include_all
-        || query.offering_kind == Some(crate::models::downstream_service::OfferingKind::Tool)
-    {
-        catalog_service::list_catalog_all(&state.db, &state.encryption_keys, &user_id).await?
-    } else {
-        catalog_service::list_catalog(&state.db, &state.encryption_keys, &user_id).await?
-    };
-    let items: Vec<CatalogEntryResponse> = entries
+    let page = catalog_service::browse_catalog(&state.db, &state.encryption_keys, &user_id, &query)
+        .await?;
+    let items: Vec<_> = page
+        .entries
         .into_iter()
-        .filter(|entry| {
-            query.include_all
-                || query.offering_kind.map_or(
-                    entry.offering_kind != crate::models::downstream_service::OfferingKind::Tool,
-                    |kind| kind == entry.offering_kind,
-                )
-        })
         .map(|entry| catalog_entry_response(&state.config, entry))
         .collect();
 
-    // Telemetry: catalog.browsed. `filter` is None today because the list
-    // endpoint does not yet accept a search/filter query (only
-    // `include_all`); plumb a filter string through here when a search
-    // parameter lands.
+    // Analytics records the filter kind only. Search terms stay in the request.
     emit_event(
         state.telemetry.as_deref(),
         &user_id,
         auth_user.api_key_id.as_deref(),
         &tele,
         TelemetryEvent::CatalogBrowsed {
-            filter: None,
+            filter: query.search().map(|_| "search".to_owned()),
             result_count: items.len() as i64,
         },
     )
     .await;
 
-    Ok(Json(CatalogListResponse { entries: items }))
+    Ok(Json(CatalogListResponse {
+        entries: items,
+        next_cursor: page.next_cursor,
+    }))
 }
 
 #[utoipa::path(

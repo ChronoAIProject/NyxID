@@ -574,6 +574,22 @@ pub struct BackgroundRefusal {
     pub code: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MachineHandoff {
+    pub machine: String,
+    pub requested: bool,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub requested_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for MachineHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineHandoff")
+            .field("requested", &self.requested)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
     /// Personal supervisor source captured transactionally at delegation admission.
@@ -759,6 +775,8 @@ pub struct ActiveTurn {
     pub started_at: DateTime<Utc>,
     #[serde(default)]
     pub stop_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_handoff: Option<Box<MachineHandoff>>,
     /// Bounded, oldest first; the newest entries are retained.
     #[serde(default)]
     pub activities: Vec<TurnActivity>,

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { NextStepCards } from "./next-step-cards";
 import { appI18n } from "@/i18n";
 
+vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => false }));
 const mocks = vi.hoisted(() => ({ prepare: vi.fn(), connect: vi.fn() }));
 vi.mock("@/lib/assistant/nyxbot-api", () => ({ nyxBotApi: { suggestionSetup: mocks.prepare } }));
 vi.mock("@/hooks/use-connect-links", () => ({ createAssistantConnectLink: mocks.connect }));

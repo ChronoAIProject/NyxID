@@ -21,7 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Bot, Check, ChevronRight } from "lucide-react";
+import { Bot, Check, ChevronRight, KeyRound } from "lucide-react";
 import {
   GroupedList,
   GroupedRow,
@@ -51,7 +51,12 @@ import { useMachineGrantRows } from "./machine-grant-picker";
 import { useAgentGrantServices } from "@/hooks/use-agent-grant-services";
 import { agentInitials } from "@/lib/assistant/nyxbot-avatar";
 import { cn } from "@/lib/utils";
-import { useCreateNyxBotAgent, useNyxBotAgents, useNyxBotOrgLimits } from "@/hooks/use-nyxbot-agents";
+import {
+  nyxBotOf, useChangeNyxAgentModel, useCreateNyxBotAgent, useNyxAgentModels,
+  useNyxBotAgents, useNyxBotOrgLimits, useUpdateNyxBotAgent,
+} from "@/hooks/use-nyxbot-agents";
+import { ModelSelect, modelOptions } from "./nyxbot-access-controls";
+import { OwnModels } from "./own-models";
 import { useAuthStore } from "@/stores/auth-store";
 import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
 import { useAccountPanel } from "@/hooks/use-account-panel";
@@ -297,12 +302,14 @@ function NameFace({ name }: { readonly name: string }) {
 
 function ServiceGrantPills({
   org,
+  modelGrant,
   value,
   onChange,
   disabled,
   footer,
 }: {
   readonly org?: string;
+  readonly modelGrant?: { id: string; label: string };
   readonly value: readonly string[];
   readonly onChange: (slugs: string[]) => void;
   readonly disabled?: boolean;
@@ -310,18 +317,23 @@ function ServiceGrantPills({
 }) {
   useUiTranslation();
   const { keys, models, rows } = useServiceGrantRows(value, org);
+  const required = modelGrant && (keys.data?.find((app) => app.id === modelGrant.id)?.slug ?? modelGrant.id);
+  const selected = required && !value.includes(required) ? [...value, required] : value;
+  const choices: ServiceGrantRow[] = required && modelGrant && !rows.some((row) => row.slug === required)
+    ? [...rows, { slug: required, label: modelGrant.label, unavailable: undefined }] : rows;
   return (
     <GrantPills
       label={translateUi("Apps it can use")}
-      rows={rows.map((row) => ({
+      rows={choices.map((row) => ({
         id: row.slug,
+        required: row.slug === required,
         label: row.label,
         iconSlug: row.catalogSlug,
         iconUrl: row.iconUrl,
         unavailable: row.unavailable,
       }))}
-      value={value}
-      onChange={onChange}
+      value={selected}
+      onChange={(next) => onChange(next.filter((id) => id !== required || value.includes(id)))}
       disabled={disabled}
       pending={keys.isPending}
       pendingText={translateUi("Loading your apps...")}
@@ -563,6 +575,16 @@ export function NewAgentDialog({
 }) {
   useUiTranslation();
   const create = useCreateNyxBotAgent();
+  const update = useUpdateNyxBotAgent();
+  const changeHome = useChangeNyxAgentModel();
+  const ownKeys = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const [picked, setPicked] = useState<string>();
+  const [unfinished, setUnfinished] = useState<{
+    agent: Awaited<ReturnType<typeof create.mutateAsync>>;
+    model: string;
+  }>();
+  const pending = create.isPending || update.isPending || changeHome.isPending;
   const actorId = useAuthStore((state) => state.user?.id);
   const created = useRef(false);
   const orgAgentsEnabled = useFeature(FEATURE_FLAG.ORG_AGENTS);
@@ -590,6 +612,19 @@ export function NewAgentDialog({
   const handle = form.watch("name");
   const [limitSettingsVisited, setLimitSettingsVisited] = useState(false);
   const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
+  const models = useNyxAgentModels(ownKeys && !org);
+  const providers = ownKeys && !org ? models.ownProviders : undefined;
+  const inherited = nyxBotOf(agents.data?.agents)?.model;
+  const model = picked ?? inherited ?? models.data?.find((row) => row.id === "auto")?.id ?? "nyxagent/chat";
+  const connection = providers?.flatMap((provider) => provider.connections)
+    .find((row) => row.models.some((choice) => choice.id === model));
+  const personal = model.startsWith("nyxid/own-");
+  const selected = modelOptions(models.data, model).find((row) => row.id === model);
+  const requiredGrant = providers && selected?.available && model.startsWith("nyxid/") && (!personal || connection)
+    ? { id: connection?.id ?? model, label: connection?.label ?? selected.label } : undefined;
+  const unavailable = Boolean((picked && !providers) || (providers && (
+    agents.isPending || (personal && !connection) || !selected?.available
+  )));
   const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
   const selectedLimit = orgLimits.data?.organizations.find((entry) => entry.org_id === org);
   const personalLive = agents.data?.agents.filter((agent) => agent.kind === "specialist" && !agent.destroyed_at && !agent.share_role && agent.owner_kind !== "org" && (!agent.owner_id || agent.owner_id === actorId)).length;
@@ -605,6 +640,8 @@ export function NewAgentDialog({
   }, [firstOrg, form, orgAgentsEnabled, owner]);
 
   function setOwner(next: string | undefined) {
+    setPicked(undefined);
+    setOwnOpen(false);
     // Grants belong to an owner, so a new owner starts with none.
     form.setValue("org", next);
     form.setValue("services", []);
@@ -614,15 +651,26 @@ export function NewAgentDialog({
   }
 
   async function submit(values: AssistantAgentCreate) {
-    if (atLimit) return;
+    if (pending || (!unfinished && (atLimit || unavailable))) return;
     setError(undefined);
     const display = values.display_name?.trim() ?? "";
     try {
-      const result = await create.mutateAsync({
+      const result = unfinished?.agent ?? await create.mutateAsync({
         ...values,
+        services: requiredGrant ? [...new Set([
+          ...values.services.filter((slug) => slug !== connection?.label),
+          requiredGrant.id,
+        ])] : values.services,
         // A name that is already its handle needs no separate display name.
         display_name: display === values.name ? "" : display,
       });
+      // Creation snapshots the parent preference into both the agent and its home.
+      const selection = unfinished?.model ?? (providers ? picked : undefined);
+      if (selection) {
+        setUnfinished({ agent: result, model: selection });
+        await update.mutateAsync({ id: result.id, model: selection });
+        await changeHome.mutateAsync({ conversationId: result.home_conversation_id, model: selection });
+      }
       created.current = true;
       flushSync(() => form.reset(values));
       onCreated(result);
@@ -643,7 +691,7 @@ export function NewAgentDialog({
       open
       retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
-        if (!open && !create.isPending) onClose();
+        if (!open && !pending) onClose();
       }}
     >
       <GroupedDialogContent
@@ -672,14 +720,23 @@ export function NewAgentDialog({
         <Form {...form}>
           <form noValidate onSubmit={(event) => void form.handleSubmit(submit)(event)}>
             <GroupedDecisionDraft
-              dirty={form.formState.isDirty}
-              pending={create.isPending}
+              dirty={!unfinished && (form.formState.isDirty || picked !== undefined)}
+              pending={pending}
               discard={() => {
                 form.reset();
+                setPicked(undefined);
                 setError(undefined);
                 setHandleEdited(false);
               }}
             />
+            {unfinished ? (
+              <DialogBody className="space-y-3 md:px-5">
+                {error && <p role="alert">{translateUi("Agent created. Could not save its model.")}</p>}
+                <AssistantButton type="submit" isLoading={pending} disabled={pending}>
+                  {translateUi("Retry")}
+                </AssistantButton>
+              </DialogBody>
+            ) : <>
             <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
               {live !== undefined && limit !== undefined && <GroupedList>
                 <GroupedRow title={translateUi("Live specialists: {{live}} of {{limit}}", { live, limit })} />
@@ -746,6 +803,22 @@ export function NewAgentDialog({
                   </FormItem>
                 )}
               />
+              {providers && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="type-assistant-row-title text-foreground">{translateUi("Model")}</span>
+                    <AssistantButton type="button" variant="text" disabled={pending} onClick={() => setOwnOpen(true)}>
+                      <KeyRound aria-hidden className="size-4" />{translateUi("Connect your key")}
+                    </AssistantButton>
+                  </div>
+                  <ModelSelect value={model} label={translateUi("Model")} onChange={setPicked} disabled={pending} className="w-full" />
+                  <OwnModels providers={providers} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={setPicked} />
+                  {unavailable ? <p role="alert" className="text-13 text-stop">{translateUi("Model unavailable")}</p>
+                    : requiredGrant && <p className="text-13 text-faint">
+                      {translateUi("This agent gets access to {{name}} for its model.", { name: requiredGrant.label })}
+                    </p>}
+                </div>
+              )}
               <FormField
                 control={form.control}
                 name="services"
@@ -753,6 +826,7 @@ export function NewAgentDialog({
                   <FormItem className="space-y-0">
                     <ServiceGrantPills
                       org={org}
+                      modelGrant={requiredGrant}
                       value={field.value}
                       onChange={field.onChange}
                       disabled={create.isPending}
@@ -901,7 +975,7 @@ export function NewAgentDialog({
               <AssistantButton
                 type="submit"
                 isLoading={create.isPending}
-                disabled={!form.formState.isValid || create.isPending || atLimit}
+                disabled={!form.formState.isValid || pending || atLimit || unavailable}
                 className="max-w-[60%]"
               >
                 <span className="min-w-0 truncate">
@@ -911,6 +985,7 @@ export function NewAgentDialog({
                 </span>
               </AssistantButton>
             </div>
+            </>}
           </form>
         </Form>
       </GroupedDialogContent>

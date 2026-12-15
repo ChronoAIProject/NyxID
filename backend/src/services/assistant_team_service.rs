@@ -1312,6 +1312,17 @@ pub struct GrantTargets {
     pub ids_by_request: HashMap<String, String>,
 }
 
+impl GrantTargets {
+    pub(crate) fn add_model(&mut self, public_id: &str, offering: String) {
+        self.ids_by_request
+            .insert(public_id.to_owned(), offering.clone());
+        if !self.platform_service_ids.contains(&offering) {
+            self.platform_service_ids.push(offering);
+            self.slugs.push(public_id.to_owned());
+        }
+    }
+}
+
 pub async fn resolve_targets(
     db: &Database,
     node_manager: &NodeWsManager,
@@ -1388,13 +1399,7 @@ pub async fn resolve_each_target(
             let id = model
                 .billing_service_id
                 .ok_or_else(super::assistant_platform_model::unavailable)?;
-            resolved
-                .ids_by_request
-                .insert(target.to_owned(), id.clone());
-            if !resolved.platform_service_ids.contains(&id) {
-                resolved.platform_service_ids.push(id);
-                resolved.slugs.push(target.to_owned());
-            }
+            resolved.add_model(target, id);
             continue;
         }
         let Some(service) = catalog
@@ -1564,6 +1569,17 @@ pub async fn create_specialist_for(
     create_specialist_inner(db, keys, actor, owner, request, None, None).await
 }
 
+pub(crate) async fn spawn_specialist(
+    db: &Database,
+    keys: &std::sync::Arc<EncryptionKeys>,
+    actor: &str,
+    owner: &str,
+    request: CreateRequest,
+    model: Option<&str>,
+) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    create_specialist_inner(db, keys, actor, owner, request, model, None).await
+}
+
 pub(crate) async fn create_approved_specialist(
     db: &Database,
     keys: &std::sync::Arc<EncryptionKeys>,
@@ -1594,7 +1610,7 @@ pub(crate) async fn create_approved_specialist(
         &authority.owner_user_id,
         &authority.owner_user_id,
         request,
-        Some(authority),
+        None,
         Some(job),
     )
     .await
@@ -1606,9 +1622,10 @@ async fn create_specialist_inner(
     actor: &str,
     owner: &str,
     request: CreateRequest,
-    authority: Option<&crate::models::platform_installation::SetupStepAuthority>,
+    selected_model: Option<&str>,
     claimed_step: Option<&crate::models::platform_installation::SetupStepJob>,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    let authority = claimed_step.map(|job| &job.authority);
     if actor != owner {
         super::org_agent_service::require_creation_enabled(db, actor).await?;
     }
@@ -1685,7 +1702,7 @@ async fn create_specialist_inner(
             .clone()
     };
     let now = Utc::now();
-    let agent = AssistantAgent {
+    let mut agent = AssistantAgent {
         org_maintainer_user_ids: None,
         org_user_ids: None,
         org_access_revision: 0,
@@ -1774,6 +1791,13 @@ async fn create_specialist_inner(
         updated_at: now,
     };
     Box::pin(super::org_agent_service::validate_grants(db, actor, &agent)).await?;
+    // Validate against the actual requested grants before writing the agent,
+    // its first thread or a credential. The initial task uses that thread.
+    if let Some(model) = selected_model {
+        let policy = validate_agent_model(db, actor, &agent, model).await?;
+        agent.model = model_policy::legacy_default(model).to_owned();
+        agent.model_choice = policy.then(|| model.to_owned());
+    }
     let authority = authority.cloned();
     let claimed_step = claimed_step.cloned();
     let actor_owned = actor.to_owned();
@@ -1953,6 +1977,16 @@ pub async fn patch_agent(
     id: &str,
     patch: AgentPatch<'_>,
 ) -> AppResult<AssistantAgent> {
+    patch_subagent(db, audit_actor, id, None, patch).await
+}
+
+pub(crate) async fn patch_subagent(
+    db: &Database,
+    audit_actor: &audit_service::AuditActor,
+    id: &str,
+    model_offering: Option<String>,
+    patch: AgentPatch<'_>,
+) -> AppResult<AssistantAgent> {
     let owner = audit_actor.user_id.as_str();
     let AgentPatch {
         name,
@@ -2049,19 +2083,35 @@ pub async fn patch_agent(
             None => {}
         }
     }
+    // Only a personal specialist tool call has a server-resolved offering.
+    // Validate the model against the same grants that reach the thread keys.
+    let mut grant_session = None;
     let mut model_policy_enabled = false;
     if let Some(model) = policy.model {
-        if !super::assistant_nyxagent::valid_model(model)
-            && !super::assistant_model_policy::automatic(model)
-        {
-            return Err(AppError::AssistantModelUnavailable);
-        }
-        if model.starts_with("nyxid/") {
-            super::assistant_platform_model::validate_selection(db, actor, &current, model, false)
-                .await?;
-        }
-        let enabled =
-            super::assistant_model_policy::check_pick(db, actor, &current.user_id, model).await?;
+        let enabled = if let Some(offering) = model_offering {
+            if actor != owner || current.is_nyxbot() {
+                return Err(AppError::AssistantModelUnavailable);
+            }
+            let change = GrantChange::Add(AgentGrants {
+                platform_service_ids: vec![offering],
+                ..Default::default()
+            });
+            let mut session = db.client().start_session().await?;
+            session.start_transaction().await?;
+            let granted = Box::pin(apply_grants_in_session(
+                db,
+                actor,
+                id,
+                &change,
+                &mut session,
+            ))
+            .await?;
+            let enabled = validate_agent_model(db, actor, &granted, model).await?;
+            grant_session = Some(session);
+            enabled
+        } else {
+            validate_agent_model(db, actor, &current, model).await?
+        };
         model_policy_enabled = enabled;
         if enabled {
             set.insert("model_choice", model);
@@ -2126,7 +2176,28 @@ pub async fn patch_agent(
         update.insert("$unset", unset);
     }
     let shared_manager = manager.is_some();
-    let updated = if let Some(manager) = manager {
+    let updated = if let Some(mut session) = grant_session {
+        let updated = db
+            .collection::<AssistantAgent>(AGENTS)
+            .find_one_and_update(
+                doc! {"_id": id, "user_id": owner, "kind": "specialist", "destroyed_at": null},
+                update,
+            )
+            .return_document(ReturnDocument::After)
+            .session(&mut session)
+            .await?
+            .ok_or_else(not_found)?;
+        session.commit_transaction().await?;
+        audit_grants(
+            db,
+            owner,
+            actor,
+            audit_actor.api_key_id.as_deref(),
+            &updated,
+        )
+        .await;
+        updated
+    } else if let Some(manager) = manager {
         let mut session = db.client().start_session().await?;
         session.start_transaction().await?;
         super::shared_agent_service::fence(db, &manager, &mut session).await?;
@@ -2171,6 +2242,19 @@ pub async fn patch_agent(
         }
     }
     Ok(updated)
+}
+
+async fn validate_agent_model(
+    db: &Database,
+    actor: &str,
+    agent: &AssistantAgent,
+    model: &str,
+) -> AppResult<bool> {
+    if !super::assistant_nyxagent::valid_model(model) && !model_policy::automatic(model) {
+        return Err(AppError::AssistantModelUnavailable);
+    }
+    super::assistant_platform_model::validate_selection(db, actor, agent, model, false).await?;
+    model_policy::check_pick(db, actor, &agent.user_id, model).await
 }
 
 /// An agent's model for new threads and its access-mode override. `None`
@@ -2701,6 +2785,17 @@ pub async fn set_grants_as(
         })
         .await
         .map_err(transactions::map_transaction_error)?;
+    audit_grants(db, owner, approver_user_id, approver_api_key_id, &agent).await;
+    Ok(agent)
+}
+
+async fn audit_grants(
+    db: &Database,
+    owner: &str,
+    approver_user_id: &str,
+    approver_api_key_id: Option<&str>,
+    agent: &AssistantAgent,
+) {
     audit(
         db,
         owner,
@@ -2709,7 +2804,7 @@ pub async fn set_grants_as(
             "agent_id": &agent.id, "owner_id": &agent.user_id,
             "approver_user_id": approver_user_id,
             "approver_api_key_id": approver_api_key_id,
-            // Only NyxBot's thread key (grant, revoke and guest-access tools)
+            // Only NyxBot's thread key (grant, revoke, model and guest-access tools)
             // passes a key; the owner's own edits pass none.
             "approver_kind": if approver_api_key_id.is_some() {"nyxbot"} else {"owner"},
             "service_ids": &agent.grants.service_ids,
@@ -2723,7 +2818,6 @@ pub async fn set_grants_as(
         }),
     )
     .await;
-    Ok(agent)
 }
 
 /// Destroy a specialist: request Stop on live turns, revoke every thread key

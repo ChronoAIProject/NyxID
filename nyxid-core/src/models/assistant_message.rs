@@ -171,6 +171,11 @@ pub struct Steering {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    /// Fixed first-party channel guidance, frozen before reply planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_credit_notice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_handoff: Option<Box<super::assistant_conversation::MachineHandoff>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_policy_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -574,7 +574,7 @@ fn error_result_inner(
 ) -> ToolResult {
     let body = error.response_body();
     let message = match error {
-        AppError::AssistantMissingAccess(value) => {
+        AppError::AssistantMissingAccess(value) | AppError::AssistantActionRefusal(value) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,
@@ -689,6 +689,9 @@ fn error_result_inner(
         }
         AppError::Conflict(_) => {
             "The resource changed. Inspect it and request a new acknowledgement."
+        }
+        AppError::AssistantModelUnavailable => {
+            "Model unavailable. Choose an available model and grant the specialist its exact connection or platform offering."
         }
         AppError::AssistantAttachmentExpired
         | AppError::ApprovalUnsupported

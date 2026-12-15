@@ -1,0 +1,569 @@
+use super::*;
+use crate::services::{
+    assistant_platform_model::own, assistant_team_service as team, unified_key_service as keys,
+};
+
+async fn enable(state: &AppState) {
+    for flag in [
+        own::FLAG,
+        crate::services::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
+    ] {
+        state.db.collection::<Document>("feature_flag_overrides").insert_one(doc!{
+            "_id":uuid::Uuid::new_v4().to_string(),"org_user_id":null,"flag_key":flag,"target_kind":"global","target_key":null,
+            "enabled":true,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now(),"updated_by":PERSON
+        }).await.unwrap();
+    }
+}
+
+async fn custom(state: &AppState, server: &MockServer, token: &str) -> (String, String) {
+    let created = keys::create_key(
+        &state.db,
+        &state.encryption_keys,
+        PERSON,
+        PERSON,
+        None,
+        Some(&format!("{}/v1", server.uri())),
+        token,
+        "Custom model",
+        None,
+        Some("bearer"),
+        None,
+        None,
+        None,
+        None,
+        keys::OpenApiSpecUrlInput::Inherit,
+        None,
+        false,
+        keys::OauthClientCredentialsInput::None,
+        false,
+    )
+    .await
+    .unwrap();
+    let id = created.service.id;
+    state
+        .db
+        .collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"own_model":{
+                "models":["team/model-A"],"protocol":"openai_completions","tools":true
+            }}},
+        )
+        .await
+        .unwrap();
+    let agent = team::ensure_nyxbot(&state.db, PERSON).await.unwrap();
+    let list =
+        serde_json::to_value(own::list(&state.db, PERSON, &agent, None).await.unwrap()).unwrap();
+    let model = list.as_array().unwrap().last().unwrap()["connections"][0]["models"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (id, model)
+}
+
+async fn specialist_tools(state: &AppState) -> MockServer {
+    use crate::{
+        models::assistant_settings::{AccessMode, AssistantSettings},
+        services::feature_flag_service as flags,
+    };
+    let db = &state.db;
+    flags::set_platform_override(
+        db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        true,
+        PERSON,
+    )
+    .await
+    .unwrap();
+    db.collection(crate::models::assistant_settings::COLLECTION_NAME)
+        .replace_one(
+            doc! {"_id": PERSON},
+            AssistantSettings {
+                access_mode: AccessMode::Autopilot,
+                ..AssistantSettings::defaults(PERSON)
+            },
+        )
+        .upsert(true)
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(capabilities()))
+        .mount(&server)
+        .await;
+    db.collection::<Document>("downstream_services")
+        .update_one(
+            doc! {"slug":engine::SERVICE_SLUG},
+            doc! {"$set":{"base_url":server.uri()}},
+        )
+        .await
+        .unwrap();
+    server
+}
+
+#[tokio::test]
+async fn spawn_subagent_checks_live_models_and_grants_before_creating_the_home() {
+    use crate::{
+        handlers::assistant_team::execute_tool, services::assistant_acknowledgement_service as acks,
+    };
+    let (state, plan, row, _) = setup().await;
+    let db = &state.db;
+    enable(&state).await;
+    let server = specialist_tools(&state).await;
+    let (connection, personal) = custom(&state, &server, &uuid::Uuid::new_v4().to_string()).await;
+    let chat = acks::for_key(db, PERSON, Some(&row.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let spawn = async |name: &str, model: &str, services: &[&str]| {
+        let args = json!({"name":name,"description":"Research","model":model,"services":services});
+        execute_tool(&state, &chat, "nyxid__spawn_subagent", &args).await
+    };
+    let choices = async || {
+        let (result, error) = execute_tool(
+            &state,
+            &chat,
+            "nyxid__list_subagents",
+            &json!({"include_models":true}),
+        )
+        .await;
+        assert!(!error, "{result}");
+        result["personal_models"].clone()
+    };
+    let available = choices().await;
+    assert_eq!(available[0]["connection_id"], connection);
+    assert_eq!(available[0]["models"][0]["id"], personal);
+    assert!(available[0].get("declaration").is_none());
+    let platform = plan.model.public_id.as_str();
+    for (name, model, grant) in [
+        ("platform", platform, platform),
+        ("personal", personal.as_str(), connection.as_str()),
+    ] {
+        let (result, error) = spawn(name, model, &[grant]).await;
+        assert!(!error, "{result}");
+        let agent = team::specialist(db, PERSON, name).await.unwrap();
+        assert_eq!(agent.model, model);
+        let home = db
+            .collection::<AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":agent.home_conversation_id.unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.model, model);
+        if name == "personal" {
+            let card = db
+                .collection::<Document>("assistant_acknowledgements")
+                .find_one(doc! {
+                    "conversation_id": &chat.conversation_id,
+                    "tool_name": "nyxid__spawn_subagent",
+                    "arguments_digest": acks::arguments_digest(&json!({
+                        "name": name, "description": "Research", "model": model, "services": [grant]
+                    })),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                card.get_str("summary").unwrap(),
+                format!(
+                    "Create a specialist: name personal; model team/model-A; services {connection}"
+                )
+            );
+            assert_eq!(
+                agent.grants.service_ids.as_slice(),
+                std::slice::from_ref(&connection)
+            );
+        }
+    }
+    for (name, model) in [
+        ("missing", "nyxid/nonexistent"),
+        ("no-connection", personal.as_str()),
+    ] {
+        let (result, error) = spawn(name, model, &[]).await;
+        assert!(error, "{result}");
+        assert_eq!(result["error"], "model_unavailable", "{result}");
+        assert_eq!(result["error_code"], 12103);
+    }
+    db.collection::<Document>("feature_flag_overrides")
+        .delete_one(doc! {"flag_key":own::FLAG})
+        .await
+        .unwrap();
+    assert!(choices().await.is_null());
+    let (result, error) = spawn("disabled", &personal, &[&connection]).await;
+    assert!(error, "{result}");
+    assert_eq!(result["error"], "model_unavailable", "{result}");
+    assert_eq!(
+        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .count_documents(team::live_specialists_filter(PERSON))
+            .await
+            .unwrap(),
+        2
+    );
+    cleanup(&state).await;
+}
+
+#[tokio::test]
+async fn personal_specialist_platform_models_use_live_picker_authority_and_exact_grants() {
+    use crate::{
+        handlers::assistant_team::execute_tool, services::assistant_acknowledgement_service as acks,
+    };
+    let (state, plan, row, _) = setup().await;
+    let db = &state.db;
+    let server = specialist_tools(&state).await;
+    let chat = acks::for_key(db, PERSON, Some(&row.credential_api_key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let models = db.collection::<Document>(crate::models::platform_model::COLLECTION_NAME);
+    let model = plan.model.public_id.as_str();
+    let offering = plan.offering.id.as_str();
+    models
+        .update_one(
+            doc! {"_id":&plan.model.id},
+            doc! {"$set":{"display_name":" Gemini 4\n Carbon\u{202e} "}},
+        )
+        .await
+        .unwrap();
+    let choices = async || {
+        let (result, error) = execute_tool(
+            &state,
+            &chat,
+            "nyxid__list_subagents",
+            &json!({"include_models":true}),
+        )
+        .await;
+        assert!(!error, "{result}");
+        assert!(result.get("personal_models").is_none());
+        result["platform_models"].clone()
+    };
+    assert_eq!(
+        engine::card_model_label(db, PERSON, "nyxid/missing").await,
+        "NyxID model"
+    );
+    server.reset().await;
+    assert!(choices().await.is_null());
+    Mock::given(method("GET"))
+        .and(path("/v1/capabilities"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(capabilities()))
+        .mount(&server)
+        .await;
+    assert_eq!(
+        choices().await,
+        json!([{"id":model, "label":"Gemini 4 Carbon", "billing_service_id":offering}])
+    );
+    let (plain, error) = execute_tool(&state, &chat, "nyxid__list_subagents", &json!({})).await;
+    assert!(!error && plain.get("platform_models").is_none(), "{plain}");
+    let mut invocation = chat.clone();
+    invocation.invocation_controlled = true;
+    let (excluded, _) = execute_tool(
+        &state,
+        &invocation,
+        "nyxid__list_subagents",
+        &json!({"include_models":true}),
+    )
+    .await;
+    assert!(excluded.get("platform_models").is_none());
+
+    let spawn = async |name: &str| {
+        execute_tool(
+            &state,
+            &chat,
+            "nyxid__spawn_subagent",
+            &json!({"name":name,"description":"Research","model":model}),
+        )
+        .await
+    };
+    let (result, error) = spawn("carbon").await;
+    assert!(!error, "{result}");
+    let agent = team::specialist(db, PERSON, "carbon").await.unwrap();
+    assert_eq!(agent.model, model);
+    assert_eq!(agent.grants.platform_service_ids, [offering]);
+    assert!(agent.grants.service_ids.is_empty());
+    adapter::validate_selection(db, PERSON, &agent, model, false)
+        .await
+        .unwrap();
+    let card = db
+        .collection::<Document>("assistant_acknowledgements")
+        .find_one(
+            doc! {"conversation_id":&chat.conversation_id,"tool_name":"nyxid__spawn_subagent"},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        card.get_str("summary").unwrap(),
+        "Create a specialist: name carbon; model Gemini 4 Carbon"
+    );
+
+    let (result, error) = execute_tool(
+        &state,
+        &chat,
+        "nyxid__spawn_subagent",
+        &json!({"name":"editor","description":"Editing","account_read":true}),
+    )
+    .await;
+    assert!(!error, "{result}");
+    let update = async || {
+        execute_tool(
+            &state,
+            &chat,
+            "nyxid__update_subagent",
+            &json!({"subagent":"editor","description":"Research","model":model}),
+        )
+        .await
+    };
+    models
+        .update_one(
+            doc! {"_id":&plan.model.id},
+            doc! {"$set":{"entitlements.all_people":false}},
+        )
+        .await
+        .unwrap();
+    assert!(choices().await.is_null());
+    assert_eq!(
+        engine::card_model_label(db, PERSON, model).await,
+        "NyxID model"
+    );
+    for (result, error) in [spawn("revoked").await, update().await] {
+        assert!(error, "{result}");
+        assert_eq!(result["error"], "model_unavailable", "{result}");
+        assert_eq!(result["error_code"], 12103);
+    }
+    assert!(team::specialist(db, PERSON, "revoked").await.is_err());
+    let editor = team::specialist(db, PERSON, "editor").await.unwrap();
+    assert_eq!(editor.description, "Editing");
+    assert!(editor.grants.platform_service_ids.is_empty());
+    models
+        .update_one(
+            doc! {"_id":&plan.model.id},
+            doc! {"$set":{"entitlements.all_people":true}},
+        )
+        .await
+        .unwrap();
+    let agents = db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    agents
+        .update_one(
+            doc! {"_id": &editor.id},
+            doc! {"$set":{"operation_scopes":{(offering):{"revision":1_i64,"operations":[]}}}},
+        )
+        .await
+        .unwrap();
+    let (result, error) = update().await;
+    assert!(error && result["error"] == "model_unavailable", "{result}");
+    let unchanged = team::specialist(db, PERSON, "editor").await.unwrap();
+    assert_eq!(unchanged.description, "Editing");
+    assert!(unchanged.grants.platform_service_ids.is_empty());
+    agents
+        .update_one(
+            doc! {"_id": &editor.id},
+            doc! {"$set":{"operation_scopes":{}}},
+        )
+        .await
+        .unwrap();
+    let (result, error) = update().await;
+    assert!(!error, "{result}");
+    let editor = team::specialist(db, PERSON, "editor").await.unwrap();
+    assert!(editor.grants.account_read);
+    assert_eq!(editor.grants.platform_service_ids, [offering]);
+    assert_eq!(editor.model, model);
+    adapter::validate_selection(db, PERSON, &editor, model, false)
+        .await
+        .unwrap();
+    let home = db
+        .collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .find_one(doc! {"_id":editor.home_conversation_id.unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let key = db
+        .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME)
+        .find_one(doc! {"_id":home.credential_api_key_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.allowed_platform_service_ids, [offering]);
+
+    let offerings = db.collection::<Document>("downstream_services");
+    offerings
+        .update_one(doc! {"_id":offering}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert!(choices().await.is_null());
+    let (result, error) = spawn("inactive").await;
+    assert!(error && result["error"] == "model_unavailable", "{result}");
+    offerings
+        .update_one(doc! {"_id":offering}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    assert!(choices().await.is_array());
+    db.collection::<Document>("feature_flag_overrides")
+        .delete_one(doc! {"flag_key":registry::FLAG})
+        .await
+        .unwrap();
+    assert!(choices().await.is_null());
+    assert_eq!(
+        engine::card_model_label(db, PERSON, model).await,
+        "NyxID model"
+    );
+    cleanup(&state).await;
+}
+
+#[tokio::test]
+async fn own_models_flag_off_catalog_protocol_and_excluded_lanes() {
+    let (state, _, _, _) = setup().await;
+    let mut agent = team::ensure_nyxbot(&state.db, PERSON).await.unwrap();
+    assert!(
+        own::list(&state.db, PERSON, &agent, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    enable(&state).await;
+    let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+    service.slug = "new-inference-provider".into();
+    service.id = uuid::Uuid::new_v4().to_string();
+    service.visibility = "public".into();
+    service.is_active = true;
+    service.platform_key = None;
+    service.inference =
+        Some(serde_json::from_value(json!({"wire_protocol":"anthropic_messages"})).unwrap());
+    state
+        .db
+        .collection::<DownstreamService>("downstream_services")
+        .insert_one(service)
+        .await
+        .unwrap();
+    let list =
+        serde_json::to_value(own::list(&state.db, PERSON, &agent, None).await.unwrap()).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["slug"] == "new-inference-provider" && p["connections"] == json!([]))
+    );
+    let server = MockServer::start().await;
+    let (connection, model) = custom(&state, &server, &uuid::Uuid::new_v4().to_string()).await;
+    assert!(
+        adapter::validate_selection(&state.db, PERSON, &agent, &model, true)
+            .await
+            .is_err()
+    );
+    agent.kind = crate::models::assistant_agent::AgentKind::Specialist;
+    assert!(
+        adapter::validate_selection(&state.db, PERSON, &agent, &model, false)
+            .await
+            .is_err()
+    );
+    agent.grants.service_ids.push(connection);
+    adapter::validate_selection(&state.db, PERSON, &agent, &model, false)
+        .await
+        .unwrap();
+    for different_owner in ["shared-owner", "organization", "automation-payer"] {
+        agent.user_id = different_owner.into();
+        assert!(matches!(
+            adapter::validate_selection(&state.db, PERSON, &agent, &model, false).await,
+            Err(AppError::AssistantModelUnavailable)
+        ));
+    }
+    cleanup(&state).await;
+}
+
+#[tokio::test]
+async fn own_models_proxy_uses_exact_key_meters_without_tariff_and_refuses_revocation() {
+    let (state, _, _, _) = setup().await;
+    enable(&state).await;
+    set_person_approvals(&state, PERSON, false).await;
+    let server = MockServer::start().await;
+    let token = uuid::Uuid::new_v4().to_string();
+    let (connection, model) = custom(&state, &server, &token).await;
+    Mock::given(method("POST")).and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::header("authorization",format!("Bearer {token}")))
+        .and(wiremock::matchers::body_partial_json(json!({"model":"team/model-A","stream":false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"response","model":"team/model-A",
+            "choices":[{"index":0,"message":{"content":"answer","role":"assistant"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}))).expect(1).mount(&server).await;
+    let row = engine::begin_turn(&state.db, PERSON, &start(&model), &state.encryption_keys)
+        .await
+        .unwrap();
+    let credential =
+        credentials::load_for_conversation(&state.db, &state.encryption_keys, PERSON, &row.id)
+            .await
+            .unwrap()
+            .unwrap();
+    adapter::activate_bridge(&state.db, &row, &capabilities())
+        .await
+        .unwrap();
+    let app = router(
+        state.clone(),
+        Arc::new(execution::Runtime::mocked(&server.uri())),
+    );
+    let call = || request(&credential, &row, &model, &uuid::Uuid::new_v4().to_string());
+    let response = app.clone().oneshot(call()).await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["model"],
+        model
+    );
+    // Proxy settlement completes asynchronously after the body is delivered.
+    let meters = state.db.collection::<Document>("usage_meter");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while meters
+            .count_documents(doc! {
+                "user_service_id":&connection,"$or":[{"reported_model":"team/model-A"},{"model":"team/model-A"}],
+                "token_breakdown.prompt_tokens":4,"token_breakdown.completion_tokens":2,
+                "wallet_id":null,"model_tariff":null
+            })
+            .await
+            .unwrap()
+            != 1
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        meters
+            .count_documents(doc! {"user_service_id":&connection})
+            .await
+            .unwrap(),
+        1
+    );
+    let services = state.db.collection::<Document>("user_services");
+    let service = services
+        .find_one(doc! {"_id":&connection})
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .db
+        .collection::<Document>("user_api_keys")
+        .update_one(
+            doc! {"_id":service.get_str("api_key_id").unwrap()},
+            doc! {"$inc":{"credential_epoch":1_i64}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !app.clone()
+            .oneshot(call())
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    services
+        .update_one(doc! {"_id":connection}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert!(!app.oneshot(call()).await.unwrap().status().is_success());
+    assert!(own::resolve(&state.db, PERSON, &model).await.is_err());
+    cleanup(&state).await;
+}

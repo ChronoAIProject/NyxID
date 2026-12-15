@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
 import { getAuthRevision } from "@/lib/auth-revision";
@@ -80,16 +80,32 @@ export function useSetSkillPreload(agentId: string, skillId: string) {
       ]),
   });
 }
+async function skillPage(query: string, page: number, signal: AbortSignal) {
+  return skillSearchSchema.parse(
+    await assistantJson(
+      `${base}/skills/catalog?q=${encodeURIComponent(query)}&page=${page}`,
+      { signal },
+    ),
+  );
+}
+
+export function useSkillPages(query: string) {
+  const owner = useAuthStore((s) => s.user?.id);
+  return useInfiniteQuery({
+    queryKey: ["ornn-skills", owner, query, "pages"],
+    initialPageParam: 1,
+    queryFn: ({ pageParam, signal }) => skillPage(query, pageParam, signal),
+    getNextPageParam: (page) => page.page < page.total_pages ? page.page + 1 : undefined,
+    enabled: Boolean(owner),
+    retry: false,
+  });
+}
+
 export function useSkillSearch(query: string | null, page: number) {
   const owner = useAuthStore((s) => s.user?.id);
   return useQuery({
     queryKey: ["ornn-skills", owner, query, page],
-    queryFn: async () =>
-      skillSearchSchema.parse(
-        await assistantJson(
-          `${base}/skills/catalog?q=${encodeURIComponent(query ?? "")}&page=${page}`,
-        ),
-      ),
+    queryFn: ({ signal }) => skillPage(query ?? "", page, signal),
     enabled: Boolean(owner) && query !== null,
     retry: false,
   });

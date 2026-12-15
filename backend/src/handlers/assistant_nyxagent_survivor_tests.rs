@@ -152,6 +152,31 @@ async fn ambiguous_image_window_fences_credential_when_preserving_base_reply() {
 }
 
 #[tokio::test]
+async fn machine_handoff_resolves_the_enrolled_window_before_wake() {
+    for mode in ["handoff_completed", "handoff_cancelled"] {
+        let (saved, reply, keys) = scripted_windows(vec![mode], 0).await;
+        assert_eq!(keys.len(), 1);
+        assert!(saved.stopped_window.is_none());
+        assert_eq!(reply.status, "completed");
+        assert!(reply.error_code.is_none());
+        assert!(
+            reply
+                .turn_metadata
+                .unwrap()
+                .machine_handoff
+                .unwrap()
+                .requested
+        );
+        if mode == "handoff_completed" {
+            assert_eq!(saved.nyxagent_session_id.as_deref(), Some(SESSION));
+            assert!(saved.context_reset_reason.is_none());
+        } else {
+            assert_eq!(saved.context_reset_reason.as_deref(), Some("session_lost"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn deadline_before_created_fences_the_dispatched_window() {
     short_bounds();
     let (saved, reply, keys) = scripted_windows(vec!["http_delayed_accept"], 0).await;

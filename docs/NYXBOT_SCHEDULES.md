@@ -203,7 +203,19 @@ of `notification_delivery` (`state`, fixed `reason`/actionable `message`, attemp
 count, optional HTTP status and retry time). A completed task with failed or
 unknown delivery has overall run outcome `failed`. Final delivery failures also
 commit one durable event beside the saved report, with an Automations link and
-recovery instructions. The list highlights the last run's delivery problem.
+recovery instructions. The automation list's primary last-run summary and history
+heading show task execution and mobile push separately, such as **Task completed ·
+Push disabled**. Provider acceptance is labelled **Push accepted**, not a device
+delivery receipt. Rows without execution metadata retain their overall outcome.
+Fixed delivery reasons and recovery messages are localized in the web UI.
+
+Selecting Mobile push in the editor checks the owner's push switch and registered
+devices and shows an actionable warning with a Notification settings link when
+setup is incomplete. Notification settings opens the Assistant account settings
+panel at `panel=settings&panelTab=notifications`, preserving the open automation
+editor and its unsaved draft. Loading or failed readiness reads are visible. This check is
+advisory: saving preserves the selected destination and never enables push or
+registers a device. Delivery still rechecks live configuration before sending.
 Availability failures distinguish missing setup, disabled push, no devices and
 missing server provider configuration. Invalid device tokens and provider
 rejections have separate remedies. No provider prose, report content, device
@@ -386,8 +398,8 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
 - **Audit.** Metadata-only audit for trigger create/update/delete, pause and
   resume, and each run's outcome. No instruction text or payloads in audit or
   logs.
-- **Errors.** Reuse the trigger error block (11600–11606). Add codes there, or
-  in a new reserved block, and update the error-code table in `AGENTS.md` (Critical Rule 3).
+- **Errors.** Reuse the trigger error block (11600–11606). Register new codes
+  and any new reserved block in the [backend error registry](../nyxid-core/src/errors/mod.rs).
 - **Docs.** Update `AGENTS.md` (Triggers rule, NyxAgent paragraph, key routes),
   `docs/chat/09-nyxbot-orchestrator.md`, and this document.
 

@@ -96,8 +96,24 @@ function LevelControl({
   );
 }
 
+export function UnmatchedDefaults({ names }: { readonly names: readonly string[] }) {
+  if (names.length === 0) return null;
+  return (
+    <div className="mt-3 space-y-1.5 text-14 text-muted-foreground">
+      <p>{translateUi("These services requested by the app are not connected or unavailable for your account.")}</p>
+      <ul className="list-disc pl-5 text-foreground">
+        {names.map((name, index) => (
+          <li key={index} className="break-words">{name}</li>
+        ))}
+      </ul>
+      <p>{translateUi("In AI Services, connect any available services you want to use. Then sign in again from the app to review them.")}</p>
+    </div>
+  );
+}
+
 export interface ServiceAccessTableProps {
   readonly clientName: string;
+  readonly unmatchedDefaults: readonly string[];
   readonly rows: readonly AccessServiceRow[];
   readonly inventoryState: ConsentInventoryState;
   readonly defaultLevel: AccessLevel;
@@ -112,6 +128,7 @@ export interface ServiceAccessTableProps {
 /** Service choices map to the OAuth grant enforced by the server. */
 export function ServiceAccessTable({
   clientName,
+  unmatchedDefaults,
   rows,
   inventoryState,
   defaultLevel,
@@ -149,6 +166,7 @@ export function ServiceAccessTable({
       </div>
       <p className="mt-1 text-14 text-muted-foreground">{translateUi("Allow lets ")}{clientName}{translateUi(" read data and take actions, including creating, updating or deleting data, using that service. Approval prompts depend on your configured policies.")}</p>
 
+      <UnmatchedDefaults names={unmatchedDefaults} />
       {rows.length > 0 && (
         <div className="relative mt-3">
           <Search

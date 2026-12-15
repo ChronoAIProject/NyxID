@@ -541,6 +541,8 @@ enum MachineError {
     SecureBrowserRequired,
     #[error(transparent)]
     DesktopInput(#[from] desktop::DesktopInputFailure),
+    #[error("desktop text delivery is uncertain; owner control remains active")]
+    DesktopDelivery(nyxid_machine::desktop::DesktopInputRecoveryV1),
     #[error("machine operation refused")]
     File(FileFailure),
     #[error("machine operation refused")]
@@ -652,6 +654,10 @@ impl MachineError {
                 Cow::Borrowed("saved logins require the secure browser; use browser=secure"),
             ),
             Self::DesktopInput(failure) => (12407, Cow::Borrowed(failure.public_message())),
+            Self::DesktopDelivery(_) => (
+                12407,
+                Cow::Borrowed(desktop::DesktopInputFailure::DeliveryUncertain.public_message()),
+            ),
             Self::File(failure) if failure.reason == "disk_full" => (
                 12407,
                 Cow::Borrowed(
@@ -980,9 +986,10 @@ impl Runtime {
 
     pub async fn connect(
         self: &Arc<Self>,
-        sender: tokio::sync::mpsc::Sender<crate::node::ws_client::NodeWsMessage>,
+        sender: impl Into<crate::node::ws_client::DesktopDelivery>,
         signing_secret: &[u8],
     ) -> Result<()> {
+        let sender = sender.into();
         self.refresh_custody().await;
         self.custody.monitor(self.custody_identities());
         self.ensure_authority_watch();
@@ -997,7 +1004,7 @@ impl Runtime {
                 )
             })
             .await?;
-        gateway.connect(sender.clone()).await;
+        gateway.connect((*sender).clone()).await;
         *self.desktop.sender.lock().await = Some(sender.clone());
         *self.dev_desktop.sender.lock().await = Some(sender.clone());
         #[cfg(target_os = "linux")]
@@ -1015,8 +1022,10 @@ impl Runtime {
         Ok(())
     }
     pub async fn disconnect(&self) {
+        self.suspend_owner_fields().await;
         #[cfg(target_os = "linux")]
         for child in self.context_children().await {
+            child.suspend_owner_fields().await;
             *child.desktop.sender.lock().await = None;
             *child.dev_desktop.sender.lock().await = None;
         }
@@ -1116,6 +1125,7 @@ impl Runtime {
             authority_versions: vec![2, 3],
             exact_cancel: true,
             owner_paste_chunks: true,
+            takeover_correlation: true,
             guest_handoff_v1: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
@@ -1680,8 +1690,28 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
-        self.handle_with_input_sequence(request, signing_secret, None)
-            .await
+        // Attach validated protocol metadata after result scrubbing, including
+        // refusals and receipt replays. A replay retains the original revision.
+        let takeover = if request.operation == Operation::DesktopControl
+            && request.parameters["owner"] == true
+        {
+            nyxid_machine::desktop::takeover_id(&request.parameters["takeover_id"])
+                .map(|id| (id.to_owned(), request.parameters["revision"].as_u64()))
+        } else {
+            None
+        };
+        let mut result = self
+            .handle_with_input_sequence(request, signing_secret, None)
+            .await;
+        if let Some((id, revision)) = takeover {
+            result["takeover_id"] = json!(id);
+            if result["controller"] == "owner"
+                && let Some(revision) = revision
+            {
+                result["grant_id"] = json!(revision.to_string());
+            }
+        }
+        result
     }
 
     pub(super) async fn handle_desktop_input_frame(
@@ -2040,7 +2070,9 @@ impl Runtime {
         }
         match result {
             Ok(mut value) => {
-                scrub_value(&mut value, &*self.redactor.lock().await);
+                if request.operation != Operation::DesktopOpen {
+                    scrub_value(&mut value, &*self.redactor.lock().await);
+                }
                 if agent_operation && (*first.borrow(), *second.borrow()) != revision {
                     let (code, message) = MachineError::OwnerInControl.public();
                     return json!({"error":{"code":code,"message":message}});
@@ -2057,11 +2089,14 @@ impl Runtime {
                     result["error"]["reason"] = json!(browser::POLICY_MISMATCH_REASON);
                     result["error"]["setup_command"] = json!(setup_command);
                 }
-                if let MachineError::DesktopInput(failure) = &error {
-                    result["error"]["reason"] = json!(failure.reason());
-                    if let Some(limit_bytes) = failure.limit_bytes() {
-                        result["error"]["limit_bytes"] = json!(limit_bytes);
+                match &error {
+                    MachineError::DesktopInput(failure) => failure.annotate(&mut result["error"]),
+                    MachineError::DesktopDelivery(snapshot) => {
+                        desktop::DesktopInputFailure::DeliveryUncertain
+                            .annotate(&mut result["error"]);
+                        result["error"]["input_recovery"] = json!(snapshot);
                     }
+                    _ => {}
                 }
                 if let MachineError::File(failure) = &error {
                     result["error"]["reason"] = json!(failure.reason);
@@ -2589,96 +2624,8 @@ impl Runtime {
                 }
                 Ok(json!({"stopped":true}))
             }
-            Operation::DesktopControl => {
-                let display = nyxid_machine::desktop::Display::from_parameters(&parameters)
-                    .map_err(anyhow::Error::msg)?;
-                let desktop = self.desktop_for(display);
-                let control = self.control_for(display);
-                let owner = parameters["owner"]
-                    .as_bool()
-                    .context("invalid controller")?;
-                #[cfg(target_os = "macos")]
-                if owner {
-                    let other =
-                        self.desktop_for(if display == nyxid_machine::desktop::Display::Secure {
-                            nyxid_machine::desktop::Display::Dev
-                        } else {
-                            nyxid_machine::desktop::Display::Secure
-                        });
-                    if other
-                        .session
-                        .lock()
-                        .await
-                        .as_ref()
-                        .is_some_and(|s| s.controller.is_some())
-                    {
-                        return Err(MachineError::OwnerInControl.into());
-                    }
-                }
-                let mut session_guard = desktop.session.lock().await;
-                let session = session_guard.as_mut().context("desktop session closed")?;
-                if parameters["session_id"] != session.id.to_string() {
-                    bail!("desktop session mismatch");
-                }
-                let revision = parameters["revision"]
-                    .as_u64()
-                    .context("controller revision missing")?;
-                if revision <= session.control_revision {
-                    bail!("stale desktop controller");
-                }
-                if !owner && session.controller.as_deref() != parameters["viewer_id"].as_str() {
-                    bail!("desktop controller changed");
-                }
-                let viewer = if owner {
-                    Some(string(&parameters, "viewer_id")?.to_owned())
-                } else {
-                    None
-                };
-                session.flush_owner_text(&self.redactor).await?;
-                // Fence agent admission before stopping drivers or preempting jobs.
-                control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2 + 1);
-                session.controller = viewer;
-                session.control_revision = revision;
-                session.last_input_sequence = 0;
-                session.budget.reset();
-                session.frame_revision += 1;
-                drop(session_guard);
-                if owner {
-                    if (cfg!(target_os = "macos")
-                        || display == nyxid_machine::desktop::Display::Secure)
-                        && let Some(driver) = &self.driver
-                    {
-                        driver.stop().await;
-                    }
-                    self.jobs.preempt_identity(self.identity.uid).await;
-                }
-                if !owner {
-                    if (cfg!(target_os = "macos")
-                        || display == nyxid_machine::desktop::Display::Secure)
-                        && let Some(driver) = &self.owner_driver
-                    {
-                        driver.stop().await;
-                    }
-                    let session = desktop.session.lock().await;
-                    if session.as_ref().is_none_or(|active| {
-                        active.control_revision != revision || active.controller.is_some()
-                    }) {
-                        bail!("desktop controller changed during hand-back");
-                    }
-                    control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
-                }
-                Ok(json!({"controller":if owner{"owner"}else{"agent"}}))
-            }
-            Operation::DesktopClose => {
-                let display = nyxid_machine::desktop::Display::from_parameters(&parameters)
-                    .map_err(anyhow::Error::msg)?;
-                let desktop = self.desktop_for(display);
-                if *self.control_for(display).borrow() & 1 != 0 {
-                    return Err(MachineError::OwnerInControl.into());
-                }
-                *desktop.session.lock().await = None;
-                Ok(json!({"closed":true}))
-            }
+            Operation::DesktopControl => self.desktop_control(&parameters).await,
+            Operation::DesktopClose => self.desktop_close(&parameters).await,
             Operation::DesktopOpen => self.desktop_open(&parameters).await,
             Operation::DesktopInput => self.desktop_input(&parameters).await,
             Operation::GuestHandoff => bail!("handoff requires a signed upload"),
@@ -3139,26 +3086,10 @@ impl Runtime {
         false
     }
 
-    async fn release_owner_control(&self) {
-        for (desktop, control) in [
-            (&self.desktop, &self.owner_control),
-            (&self.dev_desktop, &self.dev_owner_control),
-        ] {
-            let text = {
-                let mut session = desktop.session.lock().await;
-                session
-                    .take()
-                    .map(|mut active| std::mem::take(&mut active.owner_text))
-            };
-            // Advance to an even epoch so owner_in_control() becomes false and
-            // any active owner input or drag observing this watch cancels.
-            control.send_modify(|epoch| *epoch = ((*epoch >> 1) + 1) * 2);
-            drop(text);
-        }
-    }
-
     async fn release_local_control_and_drivers(&self) {
-        self.release_owner_control().await;
+        if self.release_owner_control().await.is_err() {
+            tracing::error!("desktop shutdown retained owner exclusion after redaction failure");
+        }
         if let Some(task) = self.dev_desktop.capture.get() {
             task.abort();
         }
@@ -5622,7 +5553,10 @@ mod authority_runtime_tests {
         let session_id = session.id;
         session.controller = Some("owner".into());
         session.control_revision = 1;
-        session.owner_text = zeroize::Zeroizing::new("1".into());
+        session
+            .owner_field
+            .append(&mut *runtime.redactor.lock().await, "1")
+            .unwrap();
         *runtime
             .desktop_for(nyxid_machine::desktop::Display::Secure)
             .session
@@ -5640,7 +5574,10 @@ mod authority_runtime_tests {
             let mut guard = desktop.session.lock().await;
             let active = guard.as_mut().unwrap();
             active.controller = Some("owner".into());
-            active.owner_text = zeroize::Zeroizing::new(owner_secret.into());
+            active
+                .owner_field
+                .append(&mut *runtime.redactor.lock().await, owner_secret)
+                .unwrap();
         }
         runtime
             .execute(

@@ -3605,6 +3605,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/direct/skills", get(handlers::assistant_direct::skills))
         .route("/direct/models", get(handlers::assistant_direct::models))
         .route(
+            "/nyxagent/own-models/{id}",
+            axum::routing::put(handlers::assistant_platform_models::save_own_model),
+        )
+        .route(
+            "/nyxagent/credit-notice",
+            get(handlers::assistant_platform_models::credit_notice),
+        )
+        .route(
             "/nyxagent/platform-models",
             get(handlers::assistant_platform_models::list),
         )
@@ -4183,6 +4191,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let api_v1 = api_v1_public
+        .route(
+            "/billing/credit-status",
+            get(handlers::account_credit_status::get)
+                .layer(middleware::from_fn(reject_api_key_tokens))
+                .layer(middleware::from_fn(reject_service_account_tokens))
+                .layer(middleware::from_fn(reject_relay_tokens))
+                .layer(middleware::from_fn(
+                    handlers::account_credit_status::no_store,
+                )),
+        )
         .nest("/billing/sandboxes", handlers::sandbox_billing::router())
         .nest("/catalog-curation", handlers::catalog_curation::router())
         .merge(api_v1_delegated)

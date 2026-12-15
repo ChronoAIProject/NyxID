@@ -238,7 +238,7 @@ it("arrow keys move between intro screens", async () => {
 it("next-step cards start their step and carry no per-card dismiss", async () => {
   const user = userEvent.setup();
   const onStart = vi.fn();
-  render(<NextStepCards steps={[step("connect_inbox", "Connect your inbox")]} onStart={onStart} />);
+  render(<QueryClientProvider client={client}><NextStepCards steps={[step("connect_inbox", "Connect your inbox")]} onStart={onStart} /></QueryClientProvider>);
   expect(screen.queryByRole("button", { name: /Dismiss/ })).toBeNull();
   await user.click(screen.getByRole("button", { name: /Connect your inbox description/ }));
   expect(onStart).toHaveBeenCalledTimes(1);
@@ -263,7 +263,7 @@ it("renders Chinese replay guidance, step tooltips and API recommendations inclu
     await user.click(chief);
     expect(screen.getByText(/只.*NyxID|通过 NyxID/)).toBeTruthy();
     cleanup();
-    render(<NextStepCards steps={[recommendation]} onStart={onStart} />);
+    render(<QueryClientProvider client={client}><NextStepCards steps={[recommendation]} onStart={onStart} /></QueryClientProvider>);
     await user.click(screen.getByRole("button", { name: /获取每日简报/ }));
     expect(onStart).toHaveBeenCalledWith({ ...recommendation, prompt: expect.stringContaining("每个工作日") });
   } finally {

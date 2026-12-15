@@ -154,6 +154,11 @@ pub enum AppError {
     #[error("Access is not granted and no request was created")]
     AssistantMissingAccess(Box<serde_json::Value>),
 
+    /// In-process service policy decision for a native assistant tool.
+    /// Only the tool projection may expose the server-authored refusal.
+    #[error("Assistant service policy refused the operation")]
+    AssistantActionRefusal(Box<serde_json::Value>),
+
     #[error("Not found: {0}")]
     NotFound(String),
 
@@ -423,7 +428,7 @@ pub enum AppError {
     #[error("External provider not configured: {0}")]
     ExternalProviderNotConfigured(String),
 
-    // 12400–12424: machine access, controller privacy and saved-login filling.
+    // 12400–12426: machine access, controller privacy and saved-login filling.
     #[error("Machine capability is disabled; the owner must enable it on the node")]
     MachineCapabilityDisabled,
 
@@ -503,6 +508,12 @@ pub enum AppError {
 
     #[error("{}", nyxid_machine::SECURE_BROWSER_SCREENSHOT_GUIDANCE)]
     SecureBrowserScreenshotRefused,
+
+    #[error("A previous desktop control session is still active")]
+    MachineDesktopLeaseActive { retry_after_ms: u64 },
+
+    #[error("Desktop input delivery could not be confirmed")]
+    MachineDesktopInputUncertain(Option<Box<nyxid_machine::desktop::DesktopInputRecoveryV1>>),
 
     #[error("Node not found: {0}")]
     NodeNotFound(String),
@@ -1014,6 +1025,7 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1103,6 +1115,9 @@ impl AppError {
             Self::MachineAuthorityBusy => StatusCode::TOO_MANY_REQUESTS,
             Self::MachineFileNotFound => StatusCode::NOT_FOUND,
             Self::SecureBrowserScreenshotRefused => StatusCode::FORBIDDEN,
+            Self::MachineDesktopLeaseActive { .. } | Self::MachineDesktopInputUncertain(_) => {
+                StatusCode::CONFLICT
+            }
             Self::NodeNotFound(_) => StatusCode::NOT_FOUND,
             Self::NodeOffline(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::NodeProxyTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -1282,6 +1297,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1379,6 +1395,8 @@ impl AppError {
             Self::MachineAuthorityBusy => 12422,
             Self::MachineFileNotFound => 12423,
             Self::SecureBrowserScreenshotRefused => 12424,
+            Self::MachineDesktopLeaseActive { .. } => 12425,
+            Self::MachineDesktopInputUncertain(_) => 12426,
             Self::NodeNotFound(_) => 8000,
             Self::NodeOffline(_) => 8001,
             Self::NodeProxyTimeout => 8002,
@@ -1598,6 +1616,7 @@ impl AppError {
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1696,6 +1715,8 @@ impl AppError {
             Self::MachineAuthorityBusy => "machine_authority_busy",
             Self::MachineFileNotFound => "machine_file_not_found",
             Self::SecureBrowserScreenshotRefused => "secure_browser_screenshot_refused",
+            Self::MachineDesktopLeaseActive { .. } => "desktop_control_lease_active",
+            Self::MachineDesktopInputUncertain(_) => "input_delivery_uncertain",
             Self::NodeNotFound(_) => "node_not_found",
             Self::NodeOffline(_) => "node_offline",
             Self::NodeProxyTimeout => "node_proxy_timeout",
@@ -2078,6 +2099,27 @@ impl From<crate::models::credits::CreditsError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_recovery_conflicts_use_reserved_codes() {
+        for (error, key, code) in [
+            (
+                AppError::MachineDesktopLeaseActive { retry_after_ms: 1 },
+                "desktop_control_lease_active",
+                12425,
+            ),
+            (
+                AppError::MachineDesktopInputUncertain(None),
+                "input_delivery_uncertain",
+                12426,
+            ),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::CONFLICT);
+            let body = error.response_body();
+            assert_eq!(body.error, key);
+            assert_eq!(body.error_code, code);
+        }
+    }
+
     #[test]
     fn crypto_operation_public_errors_hide_failure_classes_and_diagnostics() {
         for detail in [
