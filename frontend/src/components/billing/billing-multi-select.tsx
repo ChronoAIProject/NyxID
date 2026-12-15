@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,6 +35,11 @@ export interface BillingMultiSelectProps {
   className?: string;
 }
 
+type PickerOpening = {
+  id: number;
+  opener: HTMLButtonElement | null;
+};
+
 export function BillingMultiSelect({
   label,
   itemLabel,
@@ -54,12 +59,36 @@ export function BillingMultiSelect({
   useUiTranslation();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const chipEditButtons = useRef<(HTMLButtonElement | null)[]>([]);
-  const editInvoker = useRef<HTMLButtonElement>(null);
-  const [internalOpen, setInternalOpen] = useState(false);
+  const [request, setRequest] = useState<{ open: boolean; opener: HTMLButtonElement | null }>({
+    open: false,
+    opener: null,
+  });
   const [search, setSearch] = useState("");
-  const open = controlledOpen ?? internalOpen;
-  const setOpen = (next: boolean) => {
-    setInternalOpen(next);
+  const open = controlledOpen ?? request.open;
+  const [observed, setObserved] = useState<{
+    open: boolean;
+    request: typeof request;
+    opening: PickerOpening;
+  }>({
+    open,
+    request,
+    opening: { id: 0, opener: null },
+  });
+  const { opening } = observed;
+  if (open !== observed.open || request !== observed.request) {
+    setObserved({
+      open,
+      request,
+      opening: open && !observed.open
+        ? { id: opening.id + 1, opener: request !== observed.request ? request.opener : null }
+        : opening,
+    });
+  }
+  const latestOpening = useRef(opening);
+  const outsideDismissal = useRef<PickerOpening>(null);
+  useLayoutEffect(() => { latestOpening.current = opening; }, [opening]);
+  const setOpen = (next: boolean, opener: HTMLButtonElement | null = null) => {
+    setRequest({ open: next, opener });
     setSearch("");
     onOpenChange?.(next);
   };
@@ -92,13 +121,16 @@ export function BillingMultiSelect({
             </Button>
           </PopoverTrigger>
           <PopoverContent
-            onInteractOutside={() => { editInvoker.current = null; }}
+            key={opening.id}
+            onInteractOutside={() => { outsideDismissal.current = opening; }}
             onCloseAutoFocus={(event) => {
-              const button = editInvoker.current;
-              editInvoker.current = null;
-              if (canRestoreFocus(button)) {
+              if (latestOpening.current !== opening) {
                 event.preventDefault();
-                button.focus();
+                return;
+              }
+              if (outsideDismissal.current !== opening && canRestoreFocus(opening.opener)) {
+                opening.opener.focus();
+                if (document.activeElement === opening.opener) event.preventDefault();
               }
             }}
             align="start"
@@ -202,10 +234,7 @@ export function BillingMultiSelect({
                 type="button"
                 className="min-w-0 break-words rounded text-left type-row-title outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Edit {{value1}} filter: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
-                onClick={(event) => {
-                  editInvoker.current = event.currentTarget;
-                  setOpen(true);
-                }}
+                onClick={(event) => setOpen(true, event.currentTarget)}
               >
                 <span className="text-muted-foreground">{itemLabel}:</span>{" "}
                 <span className={cn("break-words", capitalize && "capitalize")}>

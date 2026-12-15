@@ -351,8 +351,10 @@ keeps the disclosure open and never derives the headline from the loaded rows.
 Free usage groups by service. Only identical metrics, recurrence and period
 boundaries share a subtotal. Different units and windows retain separate balances.
 The Metrics selector and allowance gauges remain inside the breakdown. Escape
-and Done return focus to the Edit button that opened the picker. If the user
-removes that metric, focus returns to the main filter.
+and Done return focus to the Edit button that opened the current picker, or to
+the main filter if that button cannot receive focus. An outside dismissal keeps
+focus on the outside target. Reopening the picker gives focus to Search, and
+only the current opening can restore focus when it closes.
 Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
