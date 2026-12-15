@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 mod authority;
+mod recovery;
 mod relay;
 mod startup;
 #[cfg(test)]

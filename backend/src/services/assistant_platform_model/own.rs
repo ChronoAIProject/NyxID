@@ -432,6 +432,36 @@ pub(crate) fn granted(agent: &AssistantAgent, actor: &str, connection: &str) -> 
         && (agent.is_nyxbot() || agent.grants.service_ids.iter().any(|s| s == connection))
 }
 
+/// The owner's roster needs only the selectable IDs and labels, never the
+/// endpoint, credentials or complete model declaration.
+pub(crate) async fn specialist_choices(
+    db: &Database,
+    actor: &str,
+    agent: &AssistantAgent,
+) -> AppResult<Option<serde_json::Value>> {
+    if !agent.is_nyxbot() || agent.user_id != actor {
+        return Ok(None);
+    }
+    let allowed = if assistant_model_policy::active(db, actor).await? {
+        assistant_model_policy::for_agent(db, actor, actor)
+            .await?
+            .into_iter()
+            .find_map(|row| row.allowed_models)
+    } else {
+        None
+    };
+    let Some(providers) = list(db, actor, agent, allowed.as_deref()).await? else {
+        return Ok(None);
+    };
+    let connections = providers
+        .into_iter()
+        .flat_map(|p| p.connections)
+        .filter(|c| !c.models.is_empty())
+        .map(|c| serde_json::json!({"connection_id":c.id,"label":c.label,"models":c.models}))
+        .collect();
+    Ok(Some(serde_json::Value::Array(connections)))
+}
+
 pub(crate) async fn list(
     db: &Database,
     actor: &str,

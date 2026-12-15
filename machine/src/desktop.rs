@@ -2,6 +2,59 @@
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopDeliveryState {
+    Confirmed,
+    InFlight,
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct DesktopInputRecoveryV1 {
+    #[serde(deserialize_with = "deserialize_recovery_version")]
+    version: u8,
+    pub runtime_id: String,
+    pub session_id: uuid::Uuid,
+    pub delivery_state: DesktopDeliveryState,
+}
+
+impl DesktopInputRecoveryV1 {
+    pub fn new(
+        runtime_id: String,
+        session_id: uuid::Uuid,
+        delivery_state: DesktopDeliveryState,
+    ) -> Self {
+        Self {
+            version: 1,
+            runtime_id,
+            session_id,
+            delivery_state,
+        }
+    }
+}
+
+fn deserialize_recovery_version<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    use serde::Deserialize;
+
+    match u8::deserialize(deserializer)? {
+        1 => Ok(1),
+        _ => Err(serde::de::Error::custom(
+            "unsupported desktop recovery version",
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DesktopControlWait {
+    LeaseActive { retry_after_ms: u64 },
+    None,
+    Unavailable,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Display {
@@ -83,6 +136,77 @@ impl FrameBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn input_recovery_round_trips_only_metadata() {
+        use DesktopDeliveryState::*;
+        let session_id = uuid::Uuid::nil();
+        for (state, wire) in [
+            (Confirmed, "confirmed"),
+            (InFlight, "in_flight"),
+            (Uncertain, "uncertain"),
+        ] {
+            let snapshot = DesktopInputRecoveryV1::new("runtime".into(), session_id, state);
+            let expected = json!({
+                "version": 1,
+                "runtime_id": "runtime",
+                "session_id": session_id,
+                "delivery_state": wire,
+            });
+            assert_eq!(serde_json::to_value(&snapshot).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<DesktopInputRecoveryV1>(expected).unwrap(),
+                snapshot,
+            );
+        }
+    }
+
+    #[test]
+    fn input_recovery_rejects_unknown_or_incomplete_data() {
+        let valid = json!({
+            "version": 1,
+            "runtime_id": "runtime",
+            "session_id": uuid::Uuid::nil(),
+            "delivery_state": "confirmed",
+        });
+        for (field, invalid) in [
+            ("version", json!(2)),
+            ("session_id", json!("invalid")),
+            ("delivery_state", json!("unknown")),
+        ] {
+            let mut value = valid.clone();
+            value[field] = invalid;
+            assert!(serde_json::from_value::<DesktopInputRecoveryV1>(value).is_err());
+        }
+        for field in valid.as_object().unwrap().keys() {
+            let mut value = valid.clone();
+            value.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<DesktopInputRecoveryV1>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn control_wait_round_trips_tagged_states() {
+        use DesktopControlWait::*;
+        for (wait, wire) in [
+            (
+                LeaseActive {
+                    retry_after_ms: 541,
+                },
+                json!({"kind": "lease_active", "retry_after_ms": 541}),
+            ),
+            (None, json!({"kind": "none"})),
+            (Unavailable, json!({"kind": "unavailable"})),
+        ] {
+            assert_eq!(serde_json::to_value(wait).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<DesktopControlWait>(wire).unwrap(),
+                wait
+            );
+        }
+    }
+
     #[test]
     fn idle_screens_have_zero_payload_and_bandwidth_is_bounded() {
         let mut budget = FrameBudget::default();

@@ -1,12 +1,32 @@
+use super::recovery::{attach_snapshot, typed_error, viewer_frame};
 use super::*;
 use crate::services::machine_desktop_relay::{
     DesktopRelayEnd, DesktopWriter, OVERFLOW_MESSAGE, WRITE_BUDGET,
 };
+use nyxid_machine::desktop::DesktopInputRecoveryV1;
 use std::time::Instant;
 use tokio::time::timeout;
 
 pub(super) async fn send_json(socket: &mut WebSocket, value: Value) -> bool {
     send_view_json(&mut DesktopWriter::default(), socket, value).await
+}
+
+fn state_message(
+    row: &MachineDesktop,
+    viewer: &str,
+    controls: bool,
+    snapshot: Option<DesktopInputRecoveryV1>,
+) -> Value {
+    attach_snapshot(
+        json!({
+            "type": "state",
+            "controller": row.status,
+            "controls": controls,
+            "reason": row.reason,
+            "control_wait": desktop::control_wait(row, viewer, Utc::now()),
+        }),
+        snapshot,
+    )
 }
 
 pub(super) async fn relay(
@@ -46,7 +66,8 @@ pub(super) async fn relay(
         biased;
         _ = authority_ended => true,
         _ = async {
-    let (ready, mut frames) = match startup::open(&authority, &mut socket, &secret).await {
+    let startup::OpenedDesktop { ready, stream: mut frames, input_recovery } =
+        match startup::open(&authority, &mut socket, &secret).await {
         Ok(opened) => opened,
         Err(failure) => {
             setup_failure = Some(failure);
@@ -56,11 +77,16 @@ pub(super) async fn relay(
     let ready = admitted.insert(ready);
     let terminal = frames.terminal();
     let viewing = async {
+    let Ok(Some(current)) = desktop::current_row(&state.db, &row).await else {
+        setup_failure = Some(startup::Failure::Policy);
+        return;
+    };
+    row = current;
     audit(&state, &row, "session_start");
     started = true;
     if !send_view_json(&mut writer,
         &mut socket,
-        json!({
+        attach_snapshot(json!({
             "type":"connected",
             "task_handoff_note":true,
             "name":node.name,
@@ -68,8 +94,9 @@ pub(super) async fn relay(
             "display":row.display,"session_id":row.session_id,
             "controller":row.status,
             "owner_paste_chunks":ready.owner_paste_chunks,
-            "reason":row.reason
-        }),
+            "reason":row.reason,
+            "control_wait":desktop::control_wait(&row, &viewer, Utc::now()),
+        }), input_recovery),
     )
     .await
     {
@@ -97,39 +124,40 @@ pub(super) async fn relay(
                 if authority.check().await.is_err() {
                     break;
                 }
-                let Ok(Some(current)) = desktop::get(&state.db, &row.id).await else {
+                let Ok(Some(current)) = desktop::current_row(&state.db, &row).await else {
                     break;
                 };
-                if current.session_id != row.session_id || current.user_id != row.user_id {
-                    break;
-                }
                 controls = current.status == "owner" && current.controller.as_deref() == Some(viewer.as_str());
                 row = current;
                 if desktop::touch(&state.db, &row).await.is_err() {
                     break;
                 }
-                if controls && desktop::refresh(&state.db, &row, &viewer).await.is_err() {
-                    break;
+                if controls {
+                    match desktop::refresh(&state.db, &row, &viewer).await {
+                        Ok(Some(expires)) => row.controller_expires_at = Some(expires),
+                        Ok(None) => {
+                            controls = false;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
                 }
-                if authority.command(
+                let snapshot = match authority.command(
                     ready, Operation::DesktopOpen,
                     json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id}),
                     &secret,
                 )
                 .await
-                .is_err()
                 {
-                    node_exchange_ended = true;
-                    break;
-                }
+                    Ok(snapshot) => snapshot,
+                    Err(_) => {
+                        node_exchange_ended = true;
+                        break;
+                    }
+                };
                 if !send_view_json(&mut writer,
                     &mut socket,
-                    json!({
-                        "type":"state",
-                        "controller":row.status,
-                        "controls":controls,
-                        "reason":row.reason
-                    }),
+                    state_message(&row, &viewer, controls, snapshot),
                 )
                 .await
                 {
@@ -139,7 +167,8 @@ pub(super) async fn relay(
             frame = frames.recv() => match frame {
                 Ok(bytes) => {
                     if authority.fresh().await.is_err() || terminal.ended().is_some() { break; }
-                    if writer.send(socket.send(Message::Binary(bytes.as_ref().clone().into()))).await.is_err() {
+                    let Some(bytes) = viewer_frame(bytes.as_ref(), &ready.runtime_id) else { break; };
+                    if writer.send(socket.send(Message::Binary(bytes.into_owned().into()))).await.is_err() {
                         break;
                     }
                 }
@@ -217,7 +246,7 @@ pub(super) async fn relay(
                         let incoming_note = input.get("task_note")
                             .and_then(|note| serde_json::from_value::<Note>(note.clone()).ok());
                         let mut reply_note = None;
-                        let result: AppResult<()> = async {
+                        let result: AppResult<Option<DesktopInputRecoveryV1>> = async {
                             authorized_message(
                                 &state,
                                 &node,
@@ -233,7 +262,7 @@ pub(super) async fn relay(
                             match input["type"].as_str() {
                                 Some("refresh_frame") => {
                                     if last_refresh.elapsed() >= Duration::from_secs(1) {
-                                        authority.command(
+                                        let snapshot = authority.command(
                                             ready, Operation::DesktopOpen,
                                             json!({
                                                 "display": row.display,
@@ -245,10 +274,12 @@ pub(super) async fn relay(
                                         )
                                         .await?;
                                         last_refresh = Instant::now();
+                                        return Ok(snapshot);
                                     }
                                 }
                                 Some("take_control") => {
                                     row = desktop::take(&state.db, &row, &viewer).await?;
+                                    controls = false;
                                     let source_turn = if let Some(id) = &row.conversation_id {
                                         let current = engine::get(&state.db, &row.user_id, id).await?;
                                         let source = handoff::source_turn(&current, &row);
@@ -299,6 +330,7 @@ pub(super) async fn relay(
                                             input["note"].as_str().unwrap_or_default(),
                                         ).await?
                                     };
+                                    controls = false;
                                     authority.command(
                                         ready, Operation::DesktopControl,
                                         json!({
@@ -312,7 +344,6 @@ pub(super) async fn relay(
                                     )
                                     .await?;
                                     row = desktop::returned(&state.db, &row).await?;
-                                    controls = false;
                                     audit(&state, &row, "agent_control");
                                     if let Some(note) = note {
                                         // Delivery survives a closed socket or a failed state reply.
@@ -353,7 +384,7 @@ pub(super) async fn relay(
                                 }
                                 _ => return Err(AppError::MachineNotAllowed),
                             }
-                            Ok(())
+                            Ok(None)
                         }
                         .await;
                         if result.is_err() && input["type"].as_str() == Some("hand_back")
@@ -362,12 +393,7 @@ pub(super) async fn relay(
                             reply_note = Some((note.request_id, Outcome::Failed));
                         }
                         let value = match result {
-                            Ok(()) => json!({
-                                "type":"state",
-                                "controller":row.status,
-                                "controls":controls,
-                                "reason":row.reason
-                            }),
+                            Ok(snapshot) => state_message(&row, &viewer, controls, snapshot),
                             Err(AppError::ValidationError(message)) => json!({
                                 "type":"error", "message":message
                             }),
@@ -375,10 +401,10 @@ pub(super) async fn relay(
                                 node_exchange_ended = true;
                                 break;
                             }
-                            Err(_) => json!({
+                            Err(error) => typed_error(&error).unwrap_or_else(|| json!({
                                 "type":"error",
                                 "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
-                            }),
+                            })),
                         };
                         if !send_view_json(&mut writer, &mut socket, value).await {
                             break;

@@ -1564,6 +1564,17 @@ pub async fn create_specialist_for(
     create_specialist_inner(db, keys, actor, owner, request, None, None).await
 }
 
+pub(crate) async fn spawn_specialist(
+    db: &Database,
+    keys: &std::sync::Arc<EncryptionKeys>,
+    actor: &str,
+    owner: &str,
+    request: CreateRequest,
+    model: Option<&str>,
+) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    create_specialist_inner(db, keys, actor, owner, request, model, None).await
+}
+
 pub(crate) async fn create_approved_specialist(
     db: &Database,
     keys: &std::sync::Arc<EncryptionKeys>,
@@ -1594,7 +1605,7 @@ pub(crate) async fn create_approved_specialist(
         &authority.owner_user_id,
         &authority.owner_user_id,
         request,
-        Some(authority),
+        None,
         Some(job),
     )
     .await
@@ -1606,9 +1617,10 @@ async fn create_specialist_inner(
     actor: &str,
     owner: &str,
     request: CreateRequest,
-    authority: Option<&crate::models::platform_installation::SetupStepAuthority>,
+    selected_model: Option<&str>,
     claimed_step: Option<&crate::models::platform_installation::SetupStepJob>,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    let authority = claimed_step.map(|job| &job.authority);
     if actor != owner {
         super::org_agent_service::require_creation_enabled(db, actor).await?;
     }
@@ -1685,7 +1697,7 @@ async fn create_specialist_inner(
             .clone()
     };
     let now = Utc::now();
-    let agent = AssistantAgent {
+    let mut agent = AssistantAgent {
         org_maintainer_user_ids: None,
         org_user_ids: None,
         org_access_revision: 0,
@@ -1774,6 +1786,13 @@ async fn create_specialist_inner(
         updated_at: now,
     };
     Box::pin(super::org_agent_service::validate_grants(db, actor, &agent)).await?;
+    // Validate against the actual requested grants before writing the agent,
+    // its first thread or a credential. The initial task uses that thread.
+    if let Some(model) = selected_model {
+        let policy = validate_agent_model(db, actor, &agent, model).await?;
+        agent.model = model_policy::legacy_default(model).to_owned();
+        agent.model_choice = policy.then(|| model.to_owned());
+    }
     let authority = authority.cloned();
     let claimed_step = claimed_step.cloned();
     let actor_owned = actor.to_owned();
@@ -2051,17 +2070,7 @@ pub async fn patch_agent(
     }
     let mut model_policy_enabled = false;
     if let Some(model) = policy.model {
-        if !super::assistant_nyxagent::valid_model(model)
-            && !super::assistant_model_policy::automatic(model)
-        {
-            return Err(AppError::AssistantModelUnavailable);
-        }
-        if model.starts_with("nyxid/") {
-            super::assistant_platform_model::validate_selection(db, actor, &current, model, false)
-                .await?;
-        }
-        let enabled =
-            super::assistant_model_policy::check_pick(db, actor, &current.user_id, model).await?;
+        let enabled = validate_agent_model(db, actor, &current, model).await?;
         model_policy_enabled = enabled;
         if enabled {
             set.insert("model_choice", model);
@@ -2171,6 +2180,19 @@ pub async fn patch_agent(
         }
     }
     Ok(updated)
+}
+
+async fn validate_agent_model(
+    db: &Database,
+    actor: &str,
+    agent: &AssistantAgent,
+    model: &str,
+) -> AppResult<bool> {
+    if !super::assistant_nyxagent::valid_model(model) && !model_policy::automatic(model) {
+        return Err(AppError::AssistantModelUnavailable);
+    }
+    super::assistant_platform_model::validate_selection(db, actor, agent, model, false).await?;
+    model_policy::check_pick(db, actor, &agent.user_id, model).await
 }
 
 /// An agent's model for new threads and its access-mode override. `None`

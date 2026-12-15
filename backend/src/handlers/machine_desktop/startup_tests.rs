@@ -70,6 +70,104 @@ async fn assert_close(socket: &mut Client, reason: &str) {
 }
 
 #[tokio::test]
+async fn machine_desktop_connected_uses_open_snapshot_and_fresh_lease() {
+    use crate::services::node_ws_manager::NodeOutboundMessage;
+    use nyxid_machine::desktop::{DesktopDeliveryState, DesktopInputRecoveryV1};
+
+    let mut f = Box::pin(
+        crate::services::assistant_authority_tests::orchestrator_fixture(
+            "machine_desktop_recovery",
+        )
+        .await,
+    );
+    let mut node = machines::node(&f, &f.owner).await;
+    let runtime = Uuid::new_v4().to_string();
+    node.machine.as_mut().unwrap().runtime_id = runtime.clone();
+    let row = desktop::open(&f.state.db, &f.owner, &node.id, None)
+        .await
+        .unwrap();
+    let snapshot = DesktopInputRecoveryV1::new(
+        runtime,
+        Uuid::parse_str(&row.session_id).unwrap(),
+        DesktopDeliveryState::Uncertain,
+    );
+    let (sender, mut outbound) = tokio::sync::mpsc::channel(8);
+    machines::register_ready_peer(&f.state, &node, sender).await;
+    let (mut socket, server, _) = upgrade_client(&mut f, &node).await;
+    let open_request = timeout(Duration::from_secs(5), outbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let NodeOutboundMessage::Text(text) = open_request else {
+        panic!("expected desktop open")
+    };
+    let request: Request = serde_json::from_str(&text).unwrap();
+    assert_eq!(request.operation, Operation::DesktopOpen);
+    assert_eq!(request.parameters["session_id"], row.session_id);
+    let taken = desktop::take(&f.state.db, &row, "old-viewer")
+        .await
+        .unwrap();
+    desktop::controlled(&f.state.db, &taken, "old-viewer")
+        .await
+        .unwrap();
+    f.state.node_ws_manager.deliver_machine_result(
+        &node.id,
+        nyxid_machine::Response {
+            request_id: request.request_id,
+            result: json!({"streaming":true,"input_recovery":snapshot}),
+        },
+    );
+    let connected: Value =
+        serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(connected["type"], "connected");
+    assert_eq!(connected["controller"], "owner");
+    assert_eq!(connected["input_recovery"], json!(snapshot));
+    assert_eq!(connected["control_wait"]["kind"], "lease_active");
+    assert!(
+        (1..=40_000).contains(
+            &connected["control_wait"]["retry_after_ms"]
+                .as_u64()
+                .unwrap()
+        )
+    );
+    assert!(!connected.to_string().contains("old-viewer"));
+
+    let heartbeat = timeout(Duration::from_secs(5), outbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let NodeOutboundMessage::Text(text) = heartbeat else {
+        panic!("expected heartbeat")
+    };
+    let request: Request = serde_json::from_str(&text).unwrap();
+    assert_eq!(request.operation, Operation::DesktopOpen);
+    f.state.node_ws_manager.deliver_machine_result(
+        &node.id,
+        nyxid_machine::Response {
+            request_id: request.request_id,
+            result: json!({"streaming":true,"input_recovery":snapshot}),
+        },
+    );
+    let heartbeat: Value =
+        serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(heartbeat["type"], "state");
+    assert_eq!(heartbeat["controls"], false);
+    assert_eq!(heartbeat["input_recovery"], json!(snapshot));
+    assert_eq!(heartbeat["control_wait"]["kind"], "lease_active");
+    socket
+        .send(ClientMessage::Text(r#"{"type":"take_control"}"#.into()))
+        .await
+        .unwrap();
+    let conflict: Value = serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(conflict["code"], "desktop_control_lease_active");
+    assert_eq!(conflict["error_code"], 12425);
+    assert_eq!(conflict["control_wait"]["kind"], "lease_active");
+    assert!(outbound.try_recv().is_err());
+    server.abort();
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
     let mut f = Box::pin(
         crate::services::assistant_authority_tests::orchestrator_fixture(

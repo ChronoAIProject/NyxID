@@ -386,8 +386,8 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
 - **Audit.** Metadata-only audit for trigger create/update/delete, pause and
   resume, and each run's outcome. No instruction text or payloads in audit or
   logs.
-- **Errors.** Reuse the trigger error block (11600–11606). Add codes there, or
-  in a new reserved block, and update the error-code table in `AGENTS.md` (Critical Rule 3).
+- **Errors.** Reuse the trigger error block (11600–11606). Register new codes
+  and any new reserved block in the [backend error registry](../nyxid-core/src/errors/mod.rs).
 - **Docs.** Update `AGENTS.md` (Triggers rule, NyxAgent paragraph, key routes),
   `docs/chat/09-nyxbot-orchestrator.md`, and this document.
 
