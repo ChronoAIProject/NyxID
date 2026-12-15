@@ -1069,7 +1069,7 @@ it("retains the dirty editor across account-panel navigation and still guards cl
     expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
     await act(async () => history.push("/assistant/automations"));
     expect(screen.getByLabelText("Label")).toHaveValue("Keep this draft");
-    await userEvent.click(screen.getByRole("button", { name: "Cancel", exact: true }));
+    await userEvent.click(screen.getByRole("button", { name: /^Cancel$/ }));
     expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
   } finally {
     history.destroy();
