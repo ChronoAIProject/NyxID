@@ -350,6 +350,7 @@ pub struct AppConfig {
     pub auth_device_eight_char_codes: bool,
     /// Opt-in request-bound read identity proofs for registered resource servers.
     pub resource_request_proof_enabled: bool,
+    pub recipient_eligibility_service_account_ids: Vec<String>,
     /// Additional CORS allowed origins (comma-separated, e.g. "http://localhost:5847,http://localhost:3000")
     pub cors_allowed_origins: Vec<String>,
     /// Additional origins trusted for browser CSRF (comma-separated).
@@ -1403,6 +1404,7 @@ impl AppConfig {
             crash_reporting: CrashReportingConfig::load(|key| env::var(key))
                 .unwrap_or_else(|message| panic!("{message}")),
             resource_request_proof_enabled: parse_bool_env("NYXID_RESOURCE_REQUEST_PROOF_ENABLED", false),
+            recipient_eligibility_service_account_ids: crate::services::recipient_eligibility::parse_enrollment(&env::var("RECIPIENT_ELIGIBILITY_SERVICE_ACCOUNT_IDS").unwrap_or_default()).expect("Invalid recipient eligibility service account enrollment"),
             admin_setup_secret_hash: env::var("NYXID_ADMIN_SETUP_SECRET").ok()
                 .map(zeroize::Zeroizing::new)
                 .filter(|secret| !secret.trim().is_empty())
@@ -2372,6 +2374,7 @@ mod tests {
             admin_setup_secret_hash: None,
             auth_device_eight_char_codes: true,
             resource_request_proof_enabled: false,
+            recipient_eligibility_service_account_ids: Vec::new(),
             base_url: base_url.to_string(),
             chrono_probe_url: None,
             invocation_diagnostics_enabled: false,

@@ -500,8 +500,9 @@ class NyxIDClient:
 | `catalog:skills:write` | Catalog recommendation changes and restore after a platform admin saves the scope; legacy Curation uses its grant |
 | `user-services:read` | Nonsecret private connection metadata with General/Curation connection grants; also required by legacy role-based editors for key GETs |
 | `groups` | Includes groups in OAuth userinfo; service accounts have no group memberships, so the list is empty |
+| `identity:recipients:read` | [Exact grant-recipient eligibility](#exact-grant-recipient-eligibility) for enrolled General accounts |
 
-The default suggestion menu includes all eight values in the table, even before an account exists. The `proxy:*` alias and empty `groups` behavior are labeled explicitly. New service-account scope checks must be added to the suggestions registry. A platform administrator saving catalog scopes grants CatalogEditor access. Legacy editors retain their matching global role requirement until an explicit scope save. Legacy Curation instead requires a platform-admin-issued grant for selected catalog services. Additional values found on the owner's service accounts are labeled as custom/configured suggestions. This does not reinterpret their meaning. `llm:status`, `connections:read/write`, and `providers:read/write` do not establish separate permission checks in the current implementation. Per-service scope strings such as `proxy:<service_id>` are not supported as service restrictions.
+The default suggestion menu includes every value in the table, even before an account exists. The `proxy:*` alias and empty `groups` behavior are labeled explicitly. New service-account scope checks must be added to the suggestions registry. A platform administrator saving catalog scopes grants CatalogEditor access. Legacy editors retain their matching global role requirement until an explicit scope save. Legacy Curation instead requires a platform-admin-issued grant for selected catalog services. Additional values found on the owner's service accounts are labeled as custom/configured suggestions. This does not reinterpret their meaning. `llm:status`, `connections:read/write`, and `providers:read/write` do not establish separate permission checks in the current implementation. Per-service scope strings such as `proxy:<service_id>` are not supported as service restrictions.
 
 General accounts support free-form scope strings; an explicit platform-admin save containing catalog scopes grants CatalogEditor authority. CatalogEditor accounts accept only `catalog:skills:read`, `catalog:skills:write`, `user-services:read`, and `proxy`. Legacy Curation accounts restrict scopes to their grant contract below. A requested token scope must be an exact whitespace-separated subset of the stored values; for example, configuring only `proxy:*` does not allow requesting the different string `proxy`. Changing an account's configured scopes affects subsequent token issuance. Existing tokens retain their issued scopes until expiry or explicit revocation. Curation and key metadata reads additionally check the live configured scope on every request.
 
@@ -521,6 +522,54 @@ The general route table below does not widen CatalogEditor or Curation access. C
 | `PUT /api/v1/keys/{catalog_uuid}` | CatalogEditor only: token and live `catalog:skills:write` (legacy editors also need the global catalog write role); body accepts only `recommended_skill_refs` |
 | `GET /api/v1/mcp/config` | `proxy` or `proxy:*`; General SAs only, using their own discovery identity |
 | Connection/provider management | Existing route authentication and ownership checks; no separate connections/providers scope enforcement |
+
+#### Exact grant-recipient eligibility
+
+`POST /api/v1/identity/recipient-eligibility` accepts a version-1 JSON body with
+exact strings `issuer`, `subject`, and `purpose: grant_recipient`. The issuer
+must equal `JWT_ISSUER` byte-for-byte. The subject is an opaque, case-sensitive
+identifier of 1–256 UTF-8 bytes, without control characters; it is never
+normalized, searched, or used as an email address. Unsupported versions,
+issuers and purposes are rejected with HTTP 400; malformed JSON and unknown
+fields use HTTP 422. The body limit is 2 KiB (HTTP 413 when exceeded).
+
+Only a live General service account listed in
+`RECIPIENT_ELIGIBILITY_SERVICE_ACCOUNT_IDS` may call this endpoint. Its issued
+token and current account scopes both require `identity:recipients:read`.
+The deployment list is empty by default, contains at most 64 distinct canonical
+UUID v4 account IDs, and is validated at startup. Setting a scope on an ordinary
+organization account does not enroll it. Human, API-key, delegated, relay,
+CatalogEditor and Curation credentials are refused. Enrollment changes require
+a coordinated deployment; token revocation and live scope removal use the normal
+service-account authority checks.
+
+The response contains only `version: 1`, the exact requested `issuer`, `subject`
+and `purpose`, `eligibility: eligible|ineligible`, `observed_at` and
+`valid_until`. An active Person that is not marked for personal deletion is
+eligible. Absent, inactive, deleting, organization and service-account subjects
+are ineligible. Email verification does not add a grant-recipient requirement.
+Subjects retain their identifiers through deactivation/reactivation; erased
+identifiers are not reassigned. Eligibility reveals no profile or account-state
+details and grants no resource access.
+
+Each request uses a fresh primary/linearizable read with simple binary collation;
+a completed deactivation is visible to a later read. A concurrent change is
+ordered at MongoDB's read decision, and may invalidate the result immediately
+afterward. `observed_at` records completion of the observation, and `valid_until`
+is five seconds after its start. This bounded observation is not a lease or a
+commit-time guarantee. Consumers check immediately before each fresh grant,
+reject expired evidence and obtain a new observation for a new admission.
+
+The account authority read, shared rate limiter and recipient lookup have a
+three-second total budget after normal authentication. Unknown or unavailable
+authority returns HTTP 503 `recipient_eligibility_unavailable` with
+`Retry-After: 1`, never an ineligible result. The numeric code is registered in
+the [error registry](../nyxid-core/src/errors/mod.rs). An enrolled account has a
+cluster-wide budget of 60 checks per minute;
+exhaustion returns HTTP 429. All responses use `Cache-Control: private, no-store`.
+Only security counters are written; the endpoint changes no account, credential,
+grant or resource state. The consuming application still authorizes the sharing
+action and applies its own resource ACL and account lifecycle policy.
 
 ### Routes Blocked for Service Accounts
 

@@ -4198,6 +4198,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_service_account_tokens))
         .layer(middleware::from_fn(reject_relay_tokens));
 
+    let recipient_eligibility_routes = Router::new().route(
+        crate::services::recipient_eligibility::ROUTE,
+        post(handlers::recipient_eligibility::check)
+            .layer(DefaultBodyLimit::max(2 * 1024))
+            .layer(middleware::from_fn(
+                handlers::recipient_eligibility::no_store,
+            )),
+    );
+
     let api_v1 = api_v1_public
         .route(
             "/billing/credit-status",
@@ -4216,7 +4225,8 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .merge(api_v1_human_only)
         .merge(key_update_routes)
         .merge(service_preference_writes)
-        .merge(ownership_routes);
+        .merge(ownership_routes)
+        .merge(recipient_eligibility_routes);
 
     let well_known_routes = Router::new()
         .route(

@@ -137,6 +137,11 @@ pub enum AppError {
     #[error("OAuth authority is temporarily unavailable; retry the request")]
     OAuthAuthorityUnavailable,
 
+    /// Exact grant-recipient identity authority could not establish a result.
+    /// Reserved identity-recipient dependency code: 13800.
+    #[error("Recipient eligibility is temporarily unavailable; retry the request")]
+    RecipientEligibilityUnavailable,
+
     #[error("Forbidden: {0}")]
     Forbidden(String),
 
@@ -1018,6 +1023,7 @@ impl AppError {
                 StatusCode::UNAUTHORIZED
             }
             Self::OAuthAuthorityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RecipientEligibilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Forbidden(_)
             | Self::ForbiddenWithGuidance { .. }
             | Self::AssistantMissingAccess(_) => StatusCode::FORBIDDEN,
@@ -1292,6 +1298,7 @@ impl AppError {
             Self::RequestBodyTooLarge { .. } => 11700,
             Self::Unauthorized(_) => 1001,
             Self::OAuthAuthorityUnavailable => 12900,
+            Self::RecipientEligibilityUnavailable => 13800,
             Self::Forbidden(_)
             | Self::ForbiddenWithGuidance { .. }
             | Self::AssistantMissingAccess(_) => 1002,
@@ -1612,6 +1619,7 @@ impl AppError {
             Self::RequestBodyTooLarge { .. } => "request_body_too_large",
             Self::Unauthorized(_) => "unauthorized",
             Self::OAuthAuthorityUnavailable => "oauth_authority_unavailable",
+            Self::RecipientEligibilityUnavailable => "recipient_eligibility_unavailable",
             Self::Forbidden(_) | Self::ForbiddenWithGuidance { .. } => "forbidden",
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
@@ -2064,7 +2072,10 @@ impl IntoResponse for AppError {
         }
         let mut response = (self.status_code(), axum::Json(self.response_body())).into_response();
         if self.error_key() == Self::ServiceConcurrencyLimited.error_key()
-            || matches!(self, Self::OAuthAuthorityUnavailable)
+            || matches!(
+                self,
+                Self::OAuthAuthorityUnavailable | Self::RecipientEligibilityUnavailable
+            )
         {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -2253,6 +2264,19 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
         assert_eq!(body["error_code"], 12900);
         assert_eq!(body["error"], "oauth_authority_unavailable");
+    }
+
+    #[tokio::test]
+    async fn recipient_eligibility_unavailability_has_its_own_retryable_contract() {
+        assert!(!AppError::RecipientEligibilityUnavailable.counts_for_refusal_throttle());
+        let response = AppError::RecipientEligibilityUnavailable.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["error_code"], 13800);
+        assert_eq!(body["error"], "recipient_eligibility_unavailable");
+        assert!(body.get("eligibility").is_none());
     }
 
     #[test]
@@ -2712,6 +2736,7 @@ mod tests {
             .error_code(),
             AppError::Unauthorized("".into()).error_code(),
             AppError::OAuthAuthorityUnavailable.error_code(),
+            AppError::RecipientEligibilityUnavailable.error_code(),
             AppError::Forbidden("".into()).error_code(),
             AppError::NotFound("".into()).error_code(),
             AppError::Conflict("".into()).error_code(),

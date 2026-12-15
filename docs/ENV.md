@@ -1,5 +1,10 @@
 # Environment Variables
 
+For the default-off server-to-server recipient check, set
+`RECIPIENT_ELIGIBILITY_SERVICE_ACCOUNT_IDS` to the enrolled service-account UUIDs.
+Its validation, scope and deployment requirements are defined in
+[the recipient eligibility contract](SERVICE_ACCOUNTS.md#exact-grant-recipient-eligibility).
+
 All configuration is loaded from environment variables. A `.env` file is supported via `dotenvy`. Copy `.env.example` as a starting template.
 
 For deployment-specific guidance on these variables, see [DEPLOYMENT.md](DEPLOYMENT.md).

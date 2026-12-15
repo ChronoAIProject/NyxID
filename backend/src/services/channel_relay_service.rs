@@ -2385,6 +2385,7 @@ mod tests {
             admin_setup_secret_hash: None,
             auth_device_eight_char_codes: false,
             resource_request_proof_enabled: false,
+            recipient_eligibility_service_account_ids: Vec::new(),
             port: 0,
             shutdown_drain_timeout_secs: crate::config::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
             base_url: "http://localhost".to_string(),
