@@ -1132,13 +1132,20 @@ pub async fn create_user_service(
         ws_frame_injections,
         admin_only,
         None,
+        None,
     )
     .await
 }
 
+pub(super) struct HostedResources<'a> {
+    pub link: &'a crate::models::connect_link::ConnectLink,
+    pub endpoint: &'a crate::models::user_endpoint::UserEndpoint,
+    pub key: Option<&'a crate::models::user_api_key::UserApiKey>,
+}
+
 /// Create a user service with an optional caller-reserved UUID.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_user_service_with_id(
+pub(super) async fn create_user_service_with_id(
     db: &mongodb::Database,
     user_id: &str,
     actor_user_id: &str,
@@ -1159,6 +1166,7 @@ pub async fn create_user_service_with_id(
     ws_frame_injections: Option<&[WsFrameInjection]>,
     admin_only: bool,
     reserved_id: Option<&str>,
+    hosted: Option<HostedResources<'_>>,
 ) -> AppResult<UserService> {
     validate_slug(slug)?;
     validate_auth_method(auth_method)?;
@@ -1244,32 +1252,46 @@ pub async fn create_user_service_with_id(
         ));
     }
 
-    // Verify endpoint exists and belongs to user
-    let ep_count =
-        crate::services::service_history::collection::<mongodb::bson::Document>(db, USER_ENDPOINTS)
-            .count_documents(doc! { "_id": endpoint_id, "user_id": user_id })
-            .await?;
-    if ep_count == 0 {
-        return Err(AppError::NotFound(
-            "Endpoint not found or does not belong to user".to_string(),
-        ));
-    }
-
-    // Verify api_key exists and belongs to user (skip for no-auth services)
-    if let Some(ak_id) = api_key_id {
-        let ak_count = crate::services::service_history::collection::<mongodb::bson::Document>(
+    if let Some(rows) = &hosted {
+        if rows.link.user_id != user_id
+            || rows.endpoint.user_id != user_id
+            || rows.endpoint.id != endpoint_id
+            || rows.key.map(|k| k.id.as_str()) != api_key_id
+            || rows.key.is_some_and(|k| k.user_id != user_id)
+            || node_id.is_some()
+            || catalog_service_id.is_some()
+        {
+            return Err(AppError::ConnectLinkNotFound);
+        }
+    } else {
+        // Verify endpoint exists and belongs to user
+        let ep_count = crate::services::service_history::collection::<mongodb::bson::Document>(
             db,
-            USER_API_KEYS,
+            USER_ENDPOINTS,
         )
-        .count_documents(doc! { "_id": ak_id, "user_id": user_id })
+        .count_documents(doc! { "_id": endpoint_id, "user_id": user_id })
         .await?;
-        if ak_count == 0 {
+        if ep_count == 0 {
             return Err(AppError::NotFound(
-                "API key not found or does not belong to user".to_string(),
+                "Endpoint not found or does not belong to user".to_string(),
             ));
         }
-    }
 
+        // Verify api_key exists and belongs to user (skip for no-auth services)
+        if let Some(ak_id) = api_key_id {
+            let ak_count = crate::services::service_history::collection::<mongodb::bson::Document>(
+                db,
+                USER_API_KEYS,
+            )
+            .count_documents(doc! { "_id": ak_id, "user_id": user_id })
+            .await?;
+            if ak_count == 0 {
+                return Err(AppError::NotFound(
+                    "API key not found or does not belong to user".to_string(),
+                ));
+            }
+        }
+    }
     // Check slug uniqueness for active services
     let existing = find_by_slug(db, user_id, slug).await?;
     if existing.is_some() {
@@ -1335,7 +1357,38 @@ pub async fn create_user_service_with_id(
         credential_verification: None,
     };
 
-    if let (Some(target), Some(catalog)) = (target.as_ref(), catalog_service_id) {
+    if let Some(rows) = hosted {
+        let context = (db, &service, &rows);
+        transaction::run_send(db, &context, |tx, &(db, service, rows)| {
+            Box::pin(async move {
+                super::connect_link_service::finish_custom_claim(db, tx, rows.link, &service.id)
+                    .await?;
+                service_history::collection::<crate::models::user_endpoint::UserEndpoint>(
+                    db,
+                    USER_ENDPOINTS,
+                )
+                .insert_one(rows.endpoint)
+                .session(&mut *tx)
+                .await?;
+                if let Some(key) = rows.key {
+                    service_history::collection::<crate::models::user_api_key::UserApiKey>(
+                        db,
+                        USER_API_KEYS,
+                    )
+                    .insert_one(key)
+                    .session(&mut *tx)
+                    .await?;
+                }
+                service_history::collection::<UserService>(db, COLLECTION_NAME)
+                    .insert_one(service)
+                    .session(&mut *tx)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(map_transaction_error)?;
+    } else if let (Some(target), Some(catalog)) = (target.as_ref(), catalog_service_id) {
         let context = (db, &service, catalog, target);
         transaction::run_send(db, &context, |tx, &(db, service, catalog, target)| {
             Box::pin(async move {
