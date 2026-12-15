@@ -5,12 +5,15 @@ use crate::services::billing::sandbox_runtime::tests::{
 };
 use crate::{
     db::SCHEMA_MIGRATIONS,
-    models::sandbox_usage::{
-        FactApplicationStatus, FinancialStatus, ValidationStatus,
-        application::{Application, COLLECTION_NAME as APPLICATIONS},
-        event::{COLLECTION_NAME as EVENTS, EventRecord},
-        fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
-        policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+    models::{
+        billing_ledger::COLLECTION_NAME as LEDGER,
+        sandbox_usage::{
+            FactApplicationStatus, FinancialStatus, ValidationStatus,
+            application::{Application, COLLECTION_NAME as APPLICATIONS},
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
+            policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+        },
     },
     services::billing::sandbox_usage::{self, contract::digest, fleet::FINANCIAL_FLOOR},
 };
@@ -48,17 +51,13 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     let first = two_fact_statement(&original, &original_bytes);
     let first_bytes = submit_statement(&f, &producer, &first).await;
 
+    let before = FinancialState::capture(&f).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(FinancialState::capture(&f).await, before);
     let shadow_id = original["facts"][0]["fact_id"].as_str().unwrap();
     assert_shadow(&f, shadow_id, 1).await;
     assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
-    assert!(
-        f.db.collection::<Document>(SCHEMA_MIGRATIONS)
-            .find_one(doc! {"_id":FINANCIAL_FLOOR})
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(before.floor.is_none());
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 25_120_000);
 
@@ -77,7 +76,12 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     successor["previous_statement_digest"] = json!(digest(&first_bytes));
     submit_statement(&f, &producer, &successor).await;
 
+    let before = FinancialState::capture(&f).await;
+    assert!(!before.meter.is_empty());
+    assert!(!before.ledger.is_empty());
+    assert!(before.floor.is_some());
     assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(FinancialState::capture(&f).await, before);
     assert_shadow(&f, shadow_id, 2).await;
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 25_120_000);
     assert!(billing.apply_sandbox_usage().await.unwrap());
@@ -133,6 +137,49 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
         5
     );
     f.db.drop().await.unwrap();
+}
+
+#[derive(Debug, PartialEq)]
+struct FinancialState {
+    meter: Vec<Document>,
+    ledger: Vec<Document>,
+    wallet: Document,
+    floor: Option<Document>,
+}
+
+impl FinancialState {
+    async fn capture(f: &Fixture) -> Self {
+        async fn rows(db: &Database, collection: &str) -> Vec<Document> {
+            use futures::TryStreamExt;
+
+            db.collection::<Document>(collection)
+                .find(doc! {})
+                .sort(doc! {"_id":1})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap()
+        }
+
+        Self {
+            meter: rows(&f.db, USAGE).await,
+            ledger: rows(&f.db, LEDGER).await,
+            wallet: f
+                .db
+                .collection::<Document>(WALLETS)
+                .find_one(doc! {"owner_id":&f.owner})
+                .await
+                .unwrap()
+                .unwrap(),
+            floor: f
+                .db
+                .collection::<Document>(SCHEMA_MIGRATIONS)
+                .find_one(doc! {"_id":FINANCIAL_FLOOR})
+                .await
+                .unwrap(),
+        }
+    }
 }
 
 fn source(revision: u64) -> Value {
