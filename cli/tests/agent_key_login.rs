@@ -375,8 +375,11 @@ async fn whoami_status_and_rejected_credentials_never_refresh_or_prompt() {
         ],
     )
     .await;
-    assert!(!rejected.status.success());
-    assert!(output_text(&rejected).contains("Your Agent Key credential was rejected"));
+    assert_eq!(rejected.status.code(), Some(3));
+    let rejection = output_text(&rejected);
+    assert!(rejection.contains("The Agent Key was rejected"));
+    assert!(rejection.contains("Ask the key owner to check its validity"));
+    assert!(!rejection.contains("nyxid login"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     let refresh = run(
         home.path(),
