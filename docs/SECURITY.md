@@ -378,6 +378,13 @@ Caller `Authorization` and `Cookie` are stripped; credential injection builds do
 **Response headers returned to client:**
 `ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
 
+Only explicitly marked NyxID public resources allow shared caching. For all
+other HTTP responses, including forwarded streams, errors and 304s, NyxID
+removes `public`, `s-maxage` and `proxy-revalidate` from `Cache-Control` and
+requires unqualified `private` unless `no-store` is present. Other browser
+directives remain intact. Missing cache policy defaults to
+`no-store, no-cache, must-revalidate`. NyxID drops `Surrogate-Control` and
+sets both `CDN-Cache-Control` and `Cloudflare-CDN-Cache-Control` to `no-store`.
 
 ### Body Size Limit
 

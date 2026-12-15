@@ -6699,6 +6699,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_edits_personal_model_key_eligibility() {
+        let db = crate::test_utils::connect_transaction_test_database("admin_own_keys").await;
+        let admin = seed_user(&db, true).await;
+        let state = test_app_state(db.clone());
+        let (url, server) = spawn_empty_docs_server().await;
+        let body = create_http_service_request("Chrono", "chrono-llm", url);
+        let Json(created) = create_service(
+            State(state.clone()),
+            test_auth_user(&admin),
+            Default::default(),
+            Json(body),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        for accepts in [false, true] {
+            let update = serde_json::from_value(serde_json::json!({"inference":{
+                "wire_protocol":"openai_completions", "accepts_own_keys":accepts
+            }}))
+            .unwrap();
+            let Json(edited) = update_service(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Default::default(),
+                Path(created.id.clone()),
+                Json(update),
+            )
+            .await
+            .unwrap();
+            assert_eq!(edited.inference.unwrap().accepts_own_keys, accepts);
+            crate::services::inference_service::backfill(&db)
+                .await
+                .unwrap();
+            let stored = db
+                .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+                .find_one(doc! {"_id": &created.id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.inference_admin_modified);
+            assert_eq!(stored.inference.unwrap().accepts_own_keys, accepts);
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn inference_admin_clear_survives_backfill_and_metadata_changes_are_audited() {
         let db =
             crate::test_utils::connect_transaction_test_database("review_inference_clear").await;

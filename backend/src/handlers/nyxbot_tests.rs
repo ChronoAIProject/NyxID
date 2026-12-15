@@ -5999,6 +5999,7 @@ async fn org_group_bots_moved_to_a_specialist_keep_answering() {
     catalog.base_url = model_url.clone();
     catalog.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiResponses,
+        accepts_own_keys: true,
         model_list: false,
         realtime: false,
         voice: None,
@@ -6045,6 +6046,7 @@ async fn org_group_bots_moved_to_a_specialist_keep_answering() {
             inference.then_some(crate::models::downstream_service::ServiceInference {
                 wire_protocol:
                     crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+                accepts_own_keys: true,
                 model_list: false,
                 realtime: false,
                 voice: None,

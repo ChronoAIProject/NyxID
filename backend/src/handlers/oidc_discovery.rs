@@ -196,6 +196,7 @@ pub async fn android_asset_links(State(state): State<AppState>) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     (
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "public, max-age=300"),
@@ -231,6 +232,7 @@ pub async fn apple_app_site_association(State(state): State<AppState>) -> Respon
     });
 
     (
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "public, max-age=300"),

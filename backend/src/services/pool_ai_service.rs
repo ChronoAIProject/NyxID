@@ -766,6 +766,7 @@ mod tests {
         s.base_url = "https://member.invalid/v1".into();
         s.inference = Some(crate::models::downstream_service::ServiceInference {
             wire_protocol: protocol,
+            accepts_own_keys: true,
             model_list: false,
             realtime: false,
             voice: None,

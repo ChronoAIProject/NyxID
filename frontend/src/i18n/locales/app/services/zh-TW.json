@@ -43,6 +43,7 @@
   "Agent order saved for {{name}}": "已儲存 {{name}} 的代理程式排序",
   "All authenticated users": "所有經過驗證的使用者",
   "All registered applications": "所有已註冊的應用程式",
+  "Allow personal model keys in NyxBot": "允許在 NyxBot 中使用個人模型金鑰",
   "An Admin must restore the credential.": "管理員必須恢復憑證。",
   "Anonymous endpoint created": "已建立匿名端點",
   "Anonymous endpoint deleted": "匿名端點已刪除",

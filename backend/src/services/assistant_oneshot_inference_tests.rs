@@ -182,6 +182,7 @@ pub(crate) async fn fixture(
     });
     service.inference = Some(ServiceInference {
         wire_protocol: protocol,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,
