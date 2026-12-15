@@ -722,9 +722,14 @@ async fn catalog_identity_drift_and_expired_quote_do_not_admit_usage() {
 mod admission;
 mod ingestion;
 mod raw_custody;
+mod raw_delivery_classification;
+mod raw_eligibility;
 mod raw_finance;
 mod raw_golden;
+mod raw_mixed_version;
+mod raw_owner_registry;
 mod raw_readiness;
+mod raw_shadow;
 mod routes;
 mod settings;
 

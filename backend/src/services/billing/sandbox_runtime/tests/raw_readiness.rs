@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    models::sandbox_usage::{POLICY_EPOCHS, PREPAID_POLICIES},
+    models::sandbox_usage::{
+        policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+        prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+    },
     services::billing::sandbox_usage::{self, Config, Error, validation},
 };
 use serde_json::json;
@@ -163,7 +166,11 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
 
 #[tokio::test]
 async fn raw_schema_migration_is_explicit_and_installs_unique_indexes() {
-    use crate::models::sandbox_usage::{APPLICATIONS, COMPLETENESS, EVENTS, FACT_HEADS, STREAMS};
+    use crate::models::sandbox_usage::{
+        application::COLLECTION_NAME as APPLICATIONS,
+        completeness::COLLECTION_NAME as COMPLETENESS, event::COLLECTION_NAME as EVENTS,
+        fact_head::COLLECTION_NAME as FACT_HEADS, stream::COLLECTION_NAME as STREAMS,
+    };
     use futures::TryStreamExt;
     use mongodb::event::{EventHandler, command::CommandEvent};
 

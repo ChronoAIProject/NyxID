@@ -14,7 +14,11 @@ use std::{
 use tower::ServiceExt;
 
 use crate::{
-    models::sandbox_usage::{APPLICATIONS, COMPLETENESS, EVENTS, STREAMS},
+    models::sandbox_usage::{
+        application::COLLECTION_NAME as APPLICATIONS,
+        completeness::COLLECTION_NAME as COMPLETENESS, event::COLLECTION_NAME as EVENTS,
+        stream::COLLECTION_NAME as STREAMS,
+    },
     services::billing::sandbox_usage::{
         self, Config, READ_SCOPE, WRITE_SCOPE,
         contract::{Owner, digest},
@@ -264,6 +268,7 @@ async fn golden_c0_c3_execute_against_mounted_router() {
             failure_ids.push(id);
         }
     }
+    crate::services::security_readiness_service::stop_test_replica(&f.db).await;
     f.db.drop().await.unwrap();
     assert_eq!((scenario_count, step_count), (185, 292));
     assert!(

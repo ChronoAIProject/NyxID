@@ -6,7 +6,8 @@ use crate::{
         billing_wallet::BillingWallet,
         sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
         sandbox_usage::{
-            APPLICATIONS, Application, FactApplicationStatus, PriceSegment, ProviderTarget,
+            Application, FactApplicationStatus, PriceSegment, ProviderTarget,
+            application::COLLECTION_NAME as APPLICATIONS,
         },
         service_billing::{BillingMetric, PricingSyncStatus},
         usage_meter::{BillingLayer, UsageMeterRow, UsageStatus},

@@ -11,6 +11,7 @@ use crate::{
             application::{MetricApplication, apply_in_session},
             contract::parse_event,
         },
+        security_readiness_service::ready_test_replica,
         transaction_service,
     },
 };
@@ -51,6 +52,7 @@ pub(super) async fn configure(f: &Fixture, config: &mut AppConfig, case_id: &str
 }
 
 async fn install_policy(f: &Fixture, setup: &Value) {
+    ready_test_replica(&f.db).await;
     let at = setup["effective_at_ms"]
         .as_str()
         .unwrap_or("1796880000000")
@@ -201,7 +203,11 @@ async fn verify_segments(f: &Fixture, target: &str, setup: &Value) {
             .await
             .unwrap();
         if segments.is_empty() {
-            assert!(applied.is_none());
+            let applied = applied.unwrap();
+            assert_eq!(applied.status, FactApplicationStatus::Shadow);
+            assert!(applied.target.is_none());
+            assert!(applied.cumulative.is_empty());
+            assert!(applied.deliveries.is_empty());
             assert_eq!(original, integer(&setup["expected_shadow_quantities"][key]));
             continue;
         }

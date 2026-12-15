@@ -6,7 +6,9 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    models::sandbox_usage::{COMPLETENESS, StatementRecord, StatementStatus},
+    models::sandbox_usage::{
+        StatementRecord, StatementStatus, completeness::COLLECTION_NAME as COMPLETENESS,
+    },
     services::transaction_service::durable_database,
 };
 

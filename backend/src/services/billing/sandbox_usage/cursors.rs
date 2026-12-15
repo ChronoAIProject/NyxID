@@ -4,7 +4,10 @@ use mongodb::{Database, bson::doc};
 use serde::Serialize;
 use sha2::Sha256;
 
-use crate::{models::sandbox_usage::EVENTS, services::transaction_service::durable_database};
+use crate::{
+    models::sandbox_usage::event::COLLECTION_NAME as EVENTS,
+    services::transaction_service::durable_database,
+};
 
 use super::{
     Error, Producer,

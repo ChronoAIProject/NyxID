@@ -76,6 +76,15 @@ not change retention or ownership decisions. The manifest includes 21 owner-inde
 the stream indexes, the group-message author index used for attribution
 redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
 
+The raw Sandbox stream owner index is migration-owned. The explicit
+`nyxid-server migrate-sandbox-usage` command creates the non-partial
+`stream_owner` index on `sandbox_usage_streams_v1` with `{owner_id: 1}`.
+It backfills historical bindings from matching validated receipts in
+bounded batches before publishing raw schema readiness. An existing
+binding is preserved and conflicting evidence prevents readiness.
+Historical attribution works even when the account is inactive.
+The index build and backfill run only through the migration command.
+
 Each row below is a real missing prefix on a collection that grows with
 events, messages, requests, or deliveries. Without it, the owner query would
 scan the whole collection before the page limit could be applied. Small or
@@ -447,6 +456,14 @@ or authority for blanket deletion.
 | Organization membership | Remove/revoke the person's memberships and pending registrations/invites with last-admin fencing. | Preserve org user, wallets, resources, role scopes and other memberships. Never dissolve an org implicitly. |
 | Billing / grants / effects | Settle outstanding operations and preserve immutable financial/effect records. Apply existing grant/wallet/account lifecycle to personally owned balances. | Billing ledger, audit chain, retained settlement/checkpoint/operation and transfer evidence remain under their existing retention rules. Personal erasure does not scrub, TTL-delete or re-sign them. |
 | Telemetry | Central consent/account fence, durable dispatch settlement and current provider-generation drain precede vendor deletion/no-data attestation. Fan out historical destinations and keep unresolved configuration actionable. | Capture acceptance does not prove provider processing is drained. Completion requires supported authenticated deletion/status evidence or a current-generation operator attestation with the same transport/drain fences. |
+
+Raw Sandbox usage events, streams, completeness statements, applications,
+fact heads, and policy epochs are retained financial records excluded from
+ordinary account export. Stream attribution selects the resolved account
+UUID in `owner_id`. The owner fingerprint binds stream evidence.
+The shared prepaid policy has no person selector. See
+[CMA billing recovery](../CMA_BILLING.md#ledger-and-provider-recovery)
+for collection names and model locations.
 
 Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
 

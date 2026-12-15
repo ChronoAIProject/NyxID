@@ -2,7 +2,10 @@ use super::super::raw_custody::{ISSUER, NAMESPACE};
 use super::*;
 use crate::{
     AppState,
-    models::sandbox_usage::{FACT_HEADS, POLICY_EPOCHS, PREPAID_POLICIES},
+    models::sandbox_usage::{
+        fact_head::COLLECTION_NAME as FACT_HEADS, policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+        prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+    },
 };
 
 mod finance;
@@ -10,7 +13,7 @@ mod finance;
 const STREAM: &str = "00000000-0000-4000-8000-000000000001";
 const CURSOR_PATH: &str =
     "/api/v1/billing/sandboxes/usage-cursors/00000000-0000-4000-8000-000000000001";
-const MARKER: &str = "sandbox_raw_usage_custody_v1";
+const MARKER: &str = sandbox_usage::schema::VERSION;
 
 pub(super) struct Configurable {
     pub(super) state: AppState,

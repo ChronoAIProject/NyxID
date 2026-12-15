@@ -7,8 +7,9 @@ use mongodb::{
 };
 
 use crate::models::sandbox_usage::{
-    COMPLETENESS, EVENTS, EventRecord, STREAMS, StatementRecord, StatementStatus, StreamRecord,
-    ValidationStatus,
+    EventRecord, StatementRecord, StatementStatus, StreamRecord, ValidationStatus,
+    completeness::COLLECTION_NAME as COMPLETENESS, event::COLLECTION_NAME as EVENTS,
+    stream::COLLECTION_NAME as STREAMS,
 };
 
 use super::{

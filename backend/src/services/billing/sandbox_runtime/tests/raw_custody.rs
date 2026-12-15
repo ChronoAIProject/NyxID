@@ -11,8 +11,15 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::services::billing::sandbox_usage::{
-    self, Config, Error, READ_SCOPE, WRITE_SCOPE, completeness, contract::digest, cursors, custody,
+use crate::{
+    models::sandbox_usage::{
+        application::COLLECTION_NAME as APPLICATIONS,
+        completeness::COLLECTION_NAME as COMPLETENESS, event::COLLECTION_NAME as EVENTS,
+    },
+    services::billing::sandbox_usage::{
+        self, Config, Error, READ_SCOPE, WRITE_SCOPE, completeness, contract::digest, cursors,
+        custody,
+    },
 };
 
 pub(super) const NAMESPACE: &str = "fixture-producer";
@@ -238,7 +245,7 @@ async fn raw_custody_repairs_out_of_order_delivery_and_fences_live_token_writes(
         .await
         .unwrap();
     assert_eq!(serde_json::to_value(still_pending).unwrap(), accepted);
-    f.db.collection::<Document>(crate::models::sandbox_usage::COMPLETENESS)
+    f.db.collection::<Document>(COMPLETENESS)
         .update_one(
             doc! {"statement_id":&statement_id},
             doc! {"$set":{"next_attempt_at":bson::DateTime::from_millis(0)}},
@@ -426,10 +433,7 @@ async fn mounted_raw_custody_recovers_receipts_and_enforces_transport_bounds() {
         call_raw(&router, token, "GET", &bad_query, vec![]).await,
         (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}))
     );
-    for (collection, expected) in [
-        (crate::models::sandbox_usage::EVENTS, 1),
-        (crate::models::sandbox_usage::APPLICATIONS, 0),
-    ] {
+    for (collection, expected) in [(EVENTS, 1), (APPLICATIONS, 0)] {
         let count =
             f.db.collection::<Document>(collection)
                 .count_documents(doc! {})
