@@ -2653,6 +2653,7 @@ async fn proxy_request_by_selected_member(
                 resolved.target.service.inference =
                     Some(crate::models::downstream_service::ServiceInference {
                         wire_protocol: own.bound.declaration.protocol,
+                        accepts_own_keys: true,
                         model_list: false,
                         realtime: false,
                         voice: None,

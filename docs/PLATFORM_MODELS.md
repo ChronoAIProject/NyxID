@@ -1137,8 +1137,13 @@ visible grants and saves an explicit choice through the agent model setting.
 
 The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
 picks. The digest binds destination, protocol, limits and native model.
-Active public catalog services qualify by `inference.wire_protocol`. Server
-presets supply known model IDs. People can declare IDs for any qualifying
+The picker, declaration saves and live resolution require an active public
+catalog service with `inference.wire_protocol` and
+[`inference.accepts_own_keys`](PLATFORM_KEYS_AND_INFERENCE.md#inference-defaults-and-transports)
+enabled. Private model routes and offerings remain excluded. An ordinary
+platform key can coexist with personal keys. Disabling personal keys leaves
+saved declarations in place. Their threads show **Check your model key**.
+Server presets supply known model IDs. People can declare IDs for any qualifying
 connection. Custom HTTP services use `POST /keys` with a base URL, bearer
 or x-api-key credential or no authentication, then save the model declaration
 through the first-party `PUT /assistant/nyxagent/own-models/{connection_id}`.

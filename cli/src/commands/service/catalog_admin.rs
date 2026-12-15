@@ -7,6 +7,12 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 impl CatalogServiceArgs {
+    fn has_inference_capabilities(&self) -> bool {
+        self.inference_model_list.is_some()
+            || self.inference_realtime.is_some()
+            || self.inference_accepts_own_keys.is_some()
+    }
+
     pub fn is_requested(&self) -> bool {
         self.catalog_admin
             || self.service_category.is_some()
@@ -16,8 +22,7 @@ impl CatalogServiceArgs {
             || self.supplier.is_some()
             || self.clear_supplier
             || self.inference_protocol.is_some()
-            || self.inference_model_list.is_some()
-            || self.inference_realtime.is_some()
+            || self.has_inference_capabilities()
             || self.platform_key_enabled.is_some()
             || self.platform_key_audience.is_some()
             || !self.platform_key_allow.is_empty()
@@ -65,14 +70,11 @@ impl CatalogServiceArgs {
     ) -> Result<()> {
         self.apply_tool_fields(body);
         if self.inference_protocol.as_deref() == Some("none") {
-            if self.inference_model_list.is_some() || self.inference_realtime.is_some() {
+            if self.has_inference_capabilities() {
                 bail!("Cannot clear inference and set its capabilities together");
             }
             body["inference"] = Value::Null;
-        } else if self.inference_protocol.is_some()
-            || self.inference_model_list.is_some()
-            || self.inference_realtime.is_some()
-        {
+        } else if self.inference_protocol.is_some() || self.has_inference_capabilities() {
             let mut block = current["inference"].clone();
             if !block.is_object() {
                 block = json!({"model_list": false, "realtime": false});
@@ -88,6 +90,9 @@ impl CatalogServiceArgs {
             }
             if let Some(value) = self.inference_realtime {
                 block["realtime"] = value.into();
+            }
+            if let Some(value) = self.inference_accepts_own_keys {
+                block["accepts_own_keys"] = value.into();
             }
             body["inference"] = block;
         }
@@ -317,7 +322,7 @@ pub(crate) fn inference_summary(value: &Value) -> String {
         return "-".into();
     };
     format!(
-        "{} / {}{}{}{}",
+        "{} / {}{}{}{}{}",
         protocol,
         block["binding"].as_str().unwrap_or("user"),
         if block["model_list"] == true {
@@ -327,6 +332,11 @@ pub(crate) fn inference_summary(value: &Value) -> String {
         },
         if block["realtime"] == true {
             " / realtime"
+        } else {
+            ""
+        },
+        if block["accepts_own_keys"] == false {
+            " / personal model keys disabled"
         } else {
             ""
         },
@@ -537,21 +547,50 @@ mod tests {
             matches!(cli.command, Commands::Service { command: ServiceCommands::Update { catalog, .. } } if catalog.is_requested() && catalog.byok_free)
         );
     }
+    fn parse_update(flags: &[&str]) -> CatalogServiceArgs {
+        let mut argv = vec!["nyxid", "service", "update", "id"];
+        argv.extend_from_slice(flags);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Commands::Service {
+            command: ServiceCommands::Update { catalog, .. },
+        } = cli.command
+        else {
+            panic!("update expected")
+        };
+        catalog
+    }
+
+    #[tokio::test]
+    async fn personal_model_key_flag_preserves_inference_and_conflicts_with_clear() {
+        let mut api = ApiClient::new("http://127.0.0.1:1", "test".into()).unwrap();
+        let current = json!({"inference":{"wire_protocol":"openai_responses","model_list":true}});
+        let args = parse_update(&["--inference-accepts-own-keys", "false"]);
+        assert!(args.is_requested());
+        let mut body = json!({});
+        args.apply_update(&mut api, &current, &mut body)
+            .await
+            .unwrap();
+        let mut expected = current.clone();
+        expected["inference"]["accepts_own_keys"] = false.into();
+        assert_eq!(body, expected);
+        assert!(inference_summary(&body).contains("personal model keys disabled"));
+        let clear = parse_update(&[
+            "--inference-protocol",
+            "none",
+            "--inference-accepts-own-keys",
+            "true",
+        ]);
+        assert!(
+            clear
+                .apply_update(&mut api, &current, &mut body)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn component_flags_update_preserve_and_clear_prices() {
-        let parse = |flags: &[&str]| {
-            let mut argv = vec!["nyxid", "service", "update", "id"];
-            argv.extend_from_slice(flags);
-            let cli = Cli::try_parse_from(argv).unwrap();
-            let Commands::Service {
-                command: ServiceCommands::Update { catalog, .. },
-            } = cli.command
-            else {
-                panic!("update expected")
-            };
-            catalog
-        };
-        let args = parse(&[
+        let args = parse_update(&[
             "--byok-component",
             "output_tokens=0.000000250001",
             "--byok-component",
@@ -578,7 +617,7 @@ mod tests {
         assert!(lane_price_label(Some(lane)).contains("output: 0.250001 credits / 1M tokens"));
         assert_eq!(body["billing"]["resale_billable"], true);
         let mut cleared = json!({});
-        parse(&["--byok-clear-components"])
+        parse_update(&["--byok-clear-components"])
             .apply_update(&mut api, &body, &mut cleared)
             .await
             .unwrap();
@@ -587,7 +626,7 @@ mod tests {
             cleared["billing"]["byok_pricing"]["credits_per_unit"],
             "0.000000000001"
         );
-        let duplicate = parse(&[
+        let duplicate = parse_update(&[
             "--byok-component",
             "images=1",
             "--byok-component",
