@@ -199,9 +199,10 @@ written by the settle path for its supported capabilities; with no declarations 
 fails closed again. A later roll-forward reuses the same records and rechecks current
 support. This does not make unrelated new data formats safe for old readers:
 feature-specific upgrade/rollback and retained-work requirements below still apply.
-No clean-roster window, drain assertion, manual activation write or reset is required
-for this readiness system. Use feature flags and authorization to disable behaviour;
-deleting support evidence only delays it until a heartbeat records it again.
+The heartbeat can record activation without a clean-roster window or drain
+assertion. It handles activation without a manual write or reset. Use feature
+flags and authorization to disable behaviour. Deleting support evidence only
+delays it until a heartbeat records it again.
 
 ## Entry points and what requires a clean roster
 

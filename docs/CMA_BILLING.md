@@ -172,6 +172,10 @@ fence, lineage and prepaid version. Drift or ambiguous cutoffs hold work for
 retry. Publish policy and epoch changes prospectively with unique cutoffs and
 keep existing versions immutable.
 
+Debit-enabled startup samples the latest effective epoch for the configured
+service and producer namespace to check provider readiness. Each fact still
+establishes its own account, epoch and stream authority at settlement.
+
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
 and publishes raw usage schema readiness after backfilling resolved stream
