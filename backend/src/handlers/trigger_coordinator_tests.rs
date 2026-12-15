@@ -1275,13 +1275,8 @@ async fn v2_scheduler_enrolls_only_ready_configured_first_admissions() {
         .unwrap()
         .unwrap();
     assert!(!persisted.contains_key("continuation_protocol_version"));
-    let off = AppState {
-        config: crate::config::AppConfig {
-            automation_continuation_v2_enabled: false,
-            ..state.config.clone()
-        },
-        ..state.clone()
-    };
+    let mut off = state.clone();
+    off.config.automation_continuation_v2_enabled = false;
     let legacy = automation(&off, &agent.id, None).await;
     make_due(&off, &legacy).await;
     tick(&off).await.unwrap();
@@ -2002,7 +1997,7 @@ async fn v2_slow_committed_admission_keeps_its_driver_and_expired_fence_aborts()
     // The 31-second clock jump tests admission. A real chat capacity permit
     // must remain valid while its independent renewal timer catches up.
     config.cluster_slot_ttl_secs = schedules::continuation::ADMISSION_LEASE_SECONDS as u64;
-    let state = crate::test_utils::test_app_state_with_config(fixture.db, config);
+    let state = crate::test_utils::test_app_state_with_config(fixture.db.clone(), config);
     crate::services::security_readiness_service::ready_automation_test_replica(&state.db).await;
     let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
     let trigger = automation(&state, &agent.id, None).await;

@@ -401,7 +401,7 @@ mod tests {
         let reconciler = super::super::reconcile::BillingReconciler::new(
             db.clone(),
             None,
-            std::sync::Arc::new(state.config),
+            std::sync::Arc::new(state.config.clone()),
         );
         let stats = reconciler.run_once().await.unwrap();
         assert_eq!(

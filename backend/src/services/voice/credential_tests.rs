@@ -48,6 +48,7 @@ async fn configure(state: &mut crate::AppState, owner: &str) -> DownstreamServic
         .await
         .unwrap();
     state.billing = Arc::new(billing_service(db, Arc::new(FakeLago::default()), 0));
+    let db = &state.db;
     db.collection::<crate::models::billing_rate_cache::BillingRateCache>(
         crate::models::billing_rate_cache::COLLECTION_NAME,
     )

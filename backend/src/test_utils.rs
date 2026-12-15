@@ -2468,7 +2468,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
 
     let execution_enrollment =
         crate::services::execution_permission_enrollment::snapshot::Cache::for_database(&db);
-    AppState {
+    AppState(Arc::new(crate::AppStateInner {
         jobs: Arc::new(crate::services::job_health::Jobs::new(&config)),
         app_management_observations: Arc::default(),
         staging_qr: crate::services::staging_qr::Peer::Disabled,
@@ -2694,7 +2694,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         assistant_live: Arc::default(),
         execution_enrollment,
         telemetry: None,
-    }
+    }))
 }
 
 /// Register a test node through the same owner-claim ordering as the WebSocket handler.

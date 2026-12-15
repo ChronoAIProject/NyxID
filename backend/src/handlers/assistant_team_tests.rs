@@ -2091,11 +2091,9 @@ async fn exhausted_event_budget_preserves_queue_until_the_next_window() {
             }),
         ).await;
         let monitored_db = monitor.client().database(state.db.name());
-        let state = AppState {
-            direct_chat_limiter: test_app_state(monitored_db.clone()).direct_chat_limiter,
-            db: monitored_db,
-            ..state
-        };
+        let mut state = state;
+        state.direct_chat_limiter = test_app_state(monitored_db.clone()).direct_chat_limiter.clone();
+        state.db = monitored_db;
         commands.lock().unwrap().clear();
         for _ in 0..2 {
             wake(&state, OWNER, &home.id).await;

@@ -180,7 +180,7 @@ async fn billed_fixture(label: &str, first_response: ResponseTemplate) -> Billed
     }
     proxy.state.config.billing_enabled = true;
     proxy.state.billing = Arc::new(BillingService::new_with_lago(
-        db.clone(),
+        proxy.state.db.clone(),
         Arc::new(proxy.state.config.clone()),
         Arc::new(EntitledLago),
     ));
