@@ -5,19 +5,27 @@ use uuid::Uuid;
 use crate::{
     errors::AppResult,
     models::{
-        billing_wallet::BillingWallet,
         credits::Credits,
         sandbox_usage::{
-            APPLICATIONS, Application, ApplicationDelivery, FACT_HEADS, FactApplicationStatus,
-            FactHead, PriceSegment, PricedQuantity, ProviderTarget,
+            FactApplicationStatus, PriceSegment, PricedQuantity, ProviderTarget,
+            application::{Application, COLLECTION_NAME as APPLICATIONS},
+            fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
         },
-        service_billing::BillingMetric,
         usage_meter::{COLLECTION_NAME as METER, UsageFunding, UsageMeterRow, UsageStatus},
     },
-    services::billing::{ledger, sandbox_financial_revision},
+    services::billing::ledger,
 };
 
-use super::{Error, contract::Event, facts::Fact, pricing};
+use super::{Error, contract::Event, facts::Fact, fingerprint, pricing, sandbox_runtime::METRICS};
+
+#[cfg(test)]
+use crate::{
+    models::{billing_wallet::BillingWallet, service_billing::BillingMetric},
+    services::billing::sandbox_financial_revision,
+};
+
+mod plan;
+use plan::{MetricPlan, plan_metric};
 
 pub(in crate::services::billing) const RAW_ORIGIN: &str = "raw_usage_v2";
 
@@ -26,6 +34,75 @@ pub(in crate::services::billing) fn is_raw_origin(row: &UsageMeterRow) -> bool {
         && super::sandbox_runtime::METRICS.contains(&row.metric)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ApplicationContext<'a> {
+    pub(super) event: &'a Event,
+    pub(super) event_digest: &'a str,
+    pub(super) completeness_digest: &'a str,
+    pub(super) fact: &'a Fact,
+    pub(super) service_id: &'a str,
+    pub(super) policy_epoch: &'a str,
+    pub(super) target: Option<&'a ProviderTarget>,
+    pub(super) owner_id: &'a str,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct FactPlan {
+    metrics: Vec<MetricPlan>,
+    adjustment: Credits,
+}
+
+impl FactPlan {
+    pub(super) async fn read(
+        db: &Database,
+        mut session: Option<&mut ClientSession>,
+        context: ApplicationContext<'_>,
+        prices: [Vec<PriceSegment>; METRICS.len()],
+    ) -> Result<Self, Error> {
+        let mut metrics = Vec::with_capacity(METRICS.len());
+        let mut adjustment = Credits::ZERO;
+        for (metric, segments) in METRICS.into_iter().zip(prices) {
+            let planned =
+                plan_metric(db, session.as_deref_mut(), context, metric, segments).await?;
+            adjustment = adjustment.checked_add(planned.adjustment)?;
+            metrics.push(planned);
+        }
+        Ok(Self {
+            metrics,
+            adjustment,
+        })
+    }
+
+    pub(super) fn commitment(&self) -> Result<String, Error> {
+        Ok(fingerprint(self)?)
+    }
+
+    pub(super) fn adjustment(&self) -> Credits {
+        self.adjustment
+    }
+
+    pub(super) fn has_new_financial_application(&self) -> bool {
+        self.metrics.iter().any(|metric| {
+            !metric.replayed && metric.application.status == FactApplicationStatus::Applied
+        })
+    }
+
+    pub(super) async fn persist(
+        self,
+        db: &Database,
+        session: &mut ClientSession,
+        fact: &Fact,
+    ) -> Result<bool, Error> {
+        let mut applied = false;
+        for metric in self.metrics {
+            applied |=
+                persist_metric(db, session, fact, metric).await? == FactApplicationStatus::Applied;
+        }
+        Ok(applied)
+    }
+}
+
+#[cfg(test)]
 pub(in crate::services::billing) struct MetricApplication<'a> {
     pub(in crate::services::billing) event: &'a Event,
     pub(in crate::services::billing) event_digest: &'a str,
@@ -39,6 +116,7 @@ pub(in crate::services::billing) struct MetricApplication<'a> {
     pub(in crate::services::billing) prices: Vec<PriceSegment>,
 }
 
+#[cfg(test)]
 pub(in crate::services::billing) async fn apply_in_session(
     db: &Database,
     session: &mut ClientSession,
@@ -56,143 +134,99 @@ pub(in crate::services::billing) async fn apply_in_session(
         wallet,
         prices,
     } = input;
-    let owner = wallet.owner_id.as_str();
-    let applications = db.collection::<Application>(APPLICATIONS);
-    let heads = db.collection::<FactHead>(FACT_HEADS);
-    let key = doc! {"producer_namespace":&event.producer_namespace,"fact_id":fact.id(),"metric":metric.as_str()};
-    let mut application_key = key.clone();
-    application_key.insert("evidence_revision", fact.evidence_revision.bson());
-    let source_keys = pricing::source_keys(event, fact, metric)?;
-    let head = heads.find_one(key).session(&mut *session).await?;
-
-    if let Some(head) = &head
-        && (head.source_keys != source_keys
-            || head.owner_id != owner
-            || head.service_id != service_id
-            || head.start_ms != fact.start_ms.bson()
-            || head.end_ms != fact.end_ms.bson())
-    {
-        return Err(Error::PayloadConflict);
-    }
-    if let Some(saved) = applications
-        .find_one(application_key)
-        .session(&mut *session)
-        .await?
-    {
-        if saved.event_digest != event_digest
-            || saved.owner_id != owner
-            || saved.service_id != service_id
-        {
-            return Err(Error::PayloadConflict);
-        }
-        return Ok(saved.status);
-    }
-
-    let (epoch, pinned, previous) = match head.as_ref() {
-        Some(head)
-            if head.evidence_revision.checked_add(1) == Some(fact.evidence_revision.bson()) =>
-        {
-            let prior = applications
-                .find_one(doc! {"_id":&head.application_id})
-                .session(&mut *session)
-                .await?
-                .ok_or(Error::Unavailable)?;
-            if prior.status != head.status
-                || prior.evidence_revision != head.evidence_revision
-                || prior.owner_id != owner
-                || prior.service_id != service_id
-                || prior.target.as_ref().is_some_and(|prior| prior != target)
-            {
-                return Err(Error::PayloadConflict);
-            }
-            let pinned = prior
-                .cumulative
-                .iter()
-                .map(|priced| priced.price.clone())
-                .collect();
-            (prior.policy_epoch, pinned, prior.cumulative)
-        }
-        None if fact.evidence_revision.0 == 1 => (policy_epoch.to_owned(), prices, Vec::new()),
-        _ => return Err(Error::Unavailable),
+    let context = ApplicationContext {
+        event,
+        event_digest,
+        completeness_digest,
+        fact,
+        service_id,
+        policy_epoch,
+        target: Some(target),
+        owner_id: &wallet.owner_id,
     };
-    if head.is_none()
-        && heads.find_one(doc! {"producer_namespace":&event.producer_namespace,"source_keys":{"$in":&source_keys}})
-            .session(&mut *session).await?.is_some()
-    {
-        return Err(Error::PayloadConflict);
+    let plan = plan_metric(db, Some(session), context, metric, prices).await?;
+    let adjustment = plan.adjustment;
+    let should_update_pending =
+        !plan.replayed && plan.application.status == FactApplicationStatus::Applied;
+    let status = persist_metric(db, session, fact, plan).await?;
+    if should_update_pending {
+        sandbox_financial_revision::apply_pending_in_session(
+            db,
+            session,
+            &wallet.owner_id,
+            target,
+            adjustment,
+            Some(Credits::ZERO),
+        )
+        .await?;
     }
-    let cumulative = pricing::price(
-        fact.start_ms.bson(),
-        fact.end_ms.bson(),
-        pricing::quantity(fact, metric)?,
-        pinned,
-    )?;
-    let status = if cumulative.is_empty() {
-        FactApplicationStatus::Shadow
-    } else {
-        FactApplicationStatus::Applied
-    };
-    let id = Uuid::new_v4().to_string();
-    let mut application = Application {
-        id: id.clone(),
-        producer_namespace: event.producer_namespace.clone(),
-        fact_id: fact.id().into(),
-        evidence_revision: fact.evidence_revision.bson(),
-        metric,
-        policy_epoch: epoch,
-        event_digest: event_digest.into(),
-        completeness_digest: completeness_digest.into(),
-        owner_id: owner.into(),
-        service_id: service_id.into(),
-        target: (status == FactApplicationStatus::Applied).then(|| target.clone()),
-        status,
-        cumulative,
-        deliveries: Vec::new(),
-    };
+    Ok(status)
+}
 
-    let mut adjustment = Credits::ZERO;
-    for (index, priced) in application.cumulative.iter().enumerate() {
-        let before = previous.get(index);
-        let (quantity, base, tax) = delta(priced, before)?;
-        if quantity == 0 && base == Credits::ZERO && tax == Credits::ZERO {
-            continue;
-        }
-        let row = new_meter_row(&application, priced, target, quantity, base, tax)?;
+async fn persist_metric(
+    db: &Database,
+    session: &mut ClientSession,
+    fact: &Fact,
+    plan: MetricPlan,
+) -> Result<FactApplicationStatus, Error> {
+    let MetricPlan {
+        replayed,
+        mut application,
+        head,
+        source_keys,
+        ..
+    } = plan;
+    let status = application.status;
+    if replayed {
+        return Ok(status);
+    }
+
+    application.id = Uuid::new_v4().to_string();
+    for index in 0..application.deliveries.len() {
+        let delivery = &application.deliveries[index];
+        let slice = &application.cumulative[delivery.segment];
+        let target = application.target.as_ref().ok_or(Error::Unavailable)?;
+        let row = new_meter_row(
+            &application,
+            slice,
+            target,
+            delivery.quantity,
+            delivery.base,
+            delivery.tax,
+        )?;
         db.collection::<UsageMeterRow>(METER)
             .insert_one(&row)
             .session(&mut *session)
             .await?;
-        if base != Credits::ZERO || tax != Credits::ZERO {
-            ledger::append_in_session(db, session, ledger::usage_settlement_entry(&row, base, tax))
-                .await?;
+        if delivery.base != Credits::ZERO || delivery.tax != Credits::ZERO {
+            ledger::append_in_session(
+                db,
+                session,
+                ledger::usage_settlement_entry(&row, delivery.base, delivery.tax),
+            )
+            .await?;
         }
-        adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
-        application.deliveries.push(ApplicationDelivery {
-            row_id: row.id,
-            segment: index,
-            quantity,
-            base,
-            tax,
-        });
+        application.deliveries[index].row_id = row.id;
     }
-    applications
+    db.collection::<Application>(APPLICATIONS)
         .insert_one(&application)
         .session(&mut *session)
         .await?;
+    let heads = db.collection::<FactHead>(FACT_HEADS);
     let next = FactHead {
         id: head
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |head| head.id.clone()),
-        producer_namespace: event.producer_namespace.clone(),
-        fact_id: fact.id().into(),
-        metric,
+        producer_namespace: application.producer_namespace,
+        fact_id: application.fact_id,
+        metric: application.metric,
         source_keys,
-        owner_id: owner.into(),
-        service_id: service_id.into(),
+        owner_id: application.owner_id,
+        service_id: application.service_id,
         start_ms: fact.start_ms.bson(),
         end_ms: fact.end_ms.bson(),
-        evidence_revision: fact.evidence_revision.bson(),
-        application_id: id,
+        evidence_revision: application.evidence_revision,
+        application_id: application.id,
         status,
     };
     if let Some(head) = head {
@@ -209,28 +243,7 @@ pub(in crate::services::billing) async fn apply_in_session(
     } else {
         heads.insert_one(&next).session(&mut *session).await?;
     }
-    if status == FactApplicationStatus::Applied {
-        sandbox_financial_revision::apply_pending_in_session(db, session, wallet, adjustment)
-            .await?;
-    }
     Ok(status)
-}
-
-fn delta(
-    priced: &PricedQuantity,
-    before: Option<&PricedQuantity>,
-) -> AppResult<(i64, Credits, Credits)> {
-    let quantity = priced
-        .quantity
-        .checked_sub(before.map_or(0, |row| row.quantity))
-        .ok_or_else(pricing::invalid_price)?;
-    let base = priced
-        .base
-        .checked_sub(before.map_or(Credits::ZERO, |row| row.base))?;
-    let tax = priced
-        .tax
-        .checked_sub(before.map_or(Credits::ZERO, |row| row.tax))?;
-    Ok((quantity, base, tax))
 }
 
 fn new_meter_row(
@@ -283,7 +296,7 @@ fn new_meter_row(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{plan::delta, *};
 
     #[test]
     fn correction_decreases_cumulative_charge_at_the_original_price() {

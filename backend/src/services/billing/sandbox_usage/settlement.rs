@@ -8,31 +8,33 @@ use mongodb::{
 use crate::{
     models::{
         billing_wallet::{BillingWallet, COLLECTION_NAME as WALLETS},
+        credits::Credits,
         sandbox_usage::{
-            EVENTS, EventRecord, FactApplicationStatus, POLICY_EPOCHS, PolicyEpoch, PriceSegment,
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            policy_epoch::{COLLECTION_NAME as POLICY_EPOCHS, PolicyEpoch},
         },
     },
     services::{
         billing::{
-            BillingService, exact_migration, sandbox_rates, sandbox_runtime::METRICS,
-            sandbox_settings, taxes,
+            BillingService, exact_migration, sandbox_financial_revision, sandbox_rates,
+            sandbox_settings,
         },
-        feature_flag_service::{self, CMA_SANDBOX_BILLING_FLAG_KEY},
         transaction_service::durable_database,
     },
 };
 
 use super::{
     Error,
-    application::{MetricApplication, apply_in_session},
+    application::{ApplicationContext, FactPlan},
     contract::{Basis, ParsedEvent, digest, parse_event},
-    durable_transaction,
-    facts::Fact,
-    finish, provider,
+    durable_transaction, finish, pricing, provider,
 };
 
+mod eligibility;
+mod prepaid;
 mod proof;
-use proof::{Proof, require_policy, revalidate_proof, valid_epoch};
+use prepaid::require_policy;
+use proof::{Proof, revalidate_proof, valid_epoch};
 
 const RETRY_MS: i64 = 5_000;
 
@@ -57,16 +59,10 @@ impl BillingService {
             || !valid_epoch(&epoch)
             || card.sync_status != crate::models::service_billing::PricingSyncStatus::Synced
             || card.plan_code != self.config.lago_plan_code
-            || !feature_flag_service::personal_flag_enabled(
-                &self.db,
-                &epoch.account_ref,
-                CMA_SANDBOX_BILLING_FLAG_KEY,
-            )
-            .await?
         {
             return Err(Error::Unavailable);
         }
-        require_policy(&self.db, &service.id, epoch.effective_at_ms).await?;
+        require_policy(&self.db, &service.id, epoch.effective_at_ms, None).await?;
         let wallet = self
             .db
             .collection::<BillingWallet>(WALLETS)
@@ -136,112 +132,146 @@ impl BillingService {
         let index = row.next_application_fact as usize;
         let fact = parsed.facts.get(index).ok_or(Error::Unavailable)?;
         let proof = self.prove_sandbox_fact(db, row, &parsed, fact).await?;
-        let mut session = durable_transaction(db).await?;
-        let result = apply_fact_in_session(
-            db,
-            &mut session,
-            row,
-            &parsed,
+        let context = ApplicationContext {
+            event: &parsed.event,
+            event_digest: &row.payload_digest,
+            completeness_digest: &proof.coverage_digest,
             fact,
+            service_id: &proof.service_id,
+            policy_epoch: &proof.epoch.policy_epoch,
+            target: proof.target.as_ref(),
+            owner_id: &proof.owner_id,
+        };
+        let plan = FactPlan::read(
+            db,
+            None,
+            context,
+            pricing::segments_for(
+                fact,
+                proof.start,
+                proof.cards.values(),
+                proof.taxes.as_ref().map(|(_, profile)| profile),
+            )?,
+        )
+        .await?;
+        let prepaid_buffer = if plan.adjustment() > Credits::ZERO {
+            let buffer = self.prove_raw_debit(db, &proof, &row.receipt_id).await?;
+            Some(buffer)
+        } else {
+            None
+        };
+        let mut session = durable_transaction(db).await?;
+        let result = self
+            .apply_fact_in_session(
+                db,
+                &mut session,
+                row,
+                &parsed,
+                &proof,
+                FactAdmission {
+                    context,
+                    plan,
+                    prepaid_buffer,
+                },
+            )
+            .await;
+        finish(&mut session, result).await
+    }
+
+    async fn apply_fact_in_session(
+        &self,
+        db: &Database,
+        session: &mut ClientSession,
+        row: &EventRecord,
+        parsed: &ParsedEvent,
+        proof: &Proof,
+        admission: FactAdmission<'_>,
+    ) -> Result<(), Error> {
+        let events = db.collection::<EventRecord>(EVENTS);
+        let key = doc! {"_id":&row.receipt_id,"validation_status":"validated","payload_digest":&row.payload_digest,
+        "owner_id":&proof.owner_id,"next_application_fact":i64::from(row.next_application_fact),
+        "financial_status":{"$in":["pending","held"]}};
+        if events
+            .find_one(key.clone())
+            .session(&mut *session)
+            .await?
+            .is_none()
+        {
+            return Err(Error::Unavailable);
+        }
+        let fact = admission.context.fact;
+        let owner = revalidate_proof(
+            db,
+            session,
+            row,
+            parsed,
             proof,
+            fact,
             &self.config.jwt_issuer,
         )
-        .await;
-        finish(&mut session, result).await
+        .await?;
+        let plan = FactPlan::read(
+            db,
+            Some(session),
+            admission.context,
+            pricing::segments_for(
+                fact,
+                proof.start,
+                proof.cards.values(),
+                proof.taxes.as_ref().map(|(_, profile)| profile),
+            )?,
+        )
+        .await?;
+        if plan.commitment()? != admission.plan.commitment()? {
+            return Err(Error::Unavailable);
+        }
+        if admission.prepaid_buffer.is_some() {
+            self.recheck_raw_debit_rollout(db, &owner).await?;
+        }
+        if plan.has_new_financial_application() {
+            let target = proof.target.as_ref().ok_or(Error::Unavailable)?;
+            sandbox_financial_revision::apply_pending_in_session(
+                db,
+                session,
+                &proof.owner_id,
+                target,
+                plan.adjustment(),
+                admission.prepaid_buffer,
+            )
+            .await?;
+        }
+        let applied = plan.persist(db, session, fact).await?;
+        let has_applied_facts = row.has_applied_facts || applied;
+        let next = row
+            .next_application_fact
+            .checked_add(1)
+            .ok_or(Error::Unavailable)?;
+        let status = if next as usize != parsed.facts.len() {
+            "pending"
+        } else if has_applied_facts {
+            "applied"
+        } else {
+            "shadow"
+        };
+        let changed = events
+            .update_one(
+                key,
+                doc! {"$set":{
+                    "next_application_fact":i64::from(next),"has_applied_facts":has_applied_facts,
+                    "financial_status":status,"next_attempt_at":DateTime::now(),
+                }},
+            )
+            .session(session)
+            .await?;
+        if changed.modified_count != 1 {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
     }
 }
 
-async fn apply_fact_in_session(
-    db: &Database,
-    session: &mut ClientSession,
-    row: &EventRecord,
-    parsed: &ParsedEvent,
-    fact: &Fact,
-    proof: Proof,
-    issuer: &str,
-) -> Result<(), Error> {
-    let events = db.collection::<EventRecord>(EVENTS);
-    let key = doc! {"_id":&row.receipt_id,"validation_status":"validated","payload_digest":&row.payload_digest,
-    "owner_id":&proof.wallet.owner_id,"next_application_fact":i64::from(row.next_application_fact),
-    "financial_status":{"$in":["pending","held"]}};
-    if events
-        .find_one(key.clone())
-        .session(&mut *session)
-        .await?
-        .is_none()
-    {
-        return Err(Error::Unavailable);
-    }
-    revalidate_proof(db, session, row, parsed, &proof, issuer).await?;
-    let mut has_applied_facts = row.has_applied_facts;
-    for metric in METRICS
-        .into_iter()
-        .filter(|_| !proof.cards.is_empty() || fact.evidence_revision.0 > 1)
-    {
-        let mut prices = Vec::new();
-        if let Some((_, tax_profile)) = &proof.taxes {
-            let mut cards = proof.cards.values().peekable();
-            while let Some(card) = cards.next() {
-                let price = card
-                    .prices
-                    .iter()
-                    .find(|price| price.metric == metric)
-                    .ok_or(Error::Unavailable)?;
-                prices.push(PriceSegment {
-                    start_ms: proof.start.max(card.effective_from.timestamp_millis()),
-                    end_ms: cards.peek().map_or(fact.end_ms.bson(), |next| {
-                        next.effective_from.timestamp_millis()
-                    }),
-                    rate_card_id: card.id.clone(),
-                    rate_card_version: card.version,
-                    lago_metric_code: price.lago_metric_code.clone(),
-                    rate: price.credits_per_unit,
-                    tax: Some(taxes::snapshot(tax_profile, &price.lago_metric_code)?),
-                });
-            }
-        }
-        let applied = apply_in_session(
-            db,
-            session,
-            MetricApplication {
-                event: &parsed.event,
-                event_digest: &row.payload_digest,
-                completeness_digest: &proof.coverage_digest,
-                fact,
-                metric,
-                service_id: &proof.service_id,
-                policy_epoch: &proof.epoch.policy_epoch,
-                target: &proof.target,
-                wallet: &proof.wallet,
-                prices,
-            },
-        )
-        .await?;
-        has_applied_facts |= applied == FactApplicationStatus::Applied;
-    }
-    let next = row
-        .next_application_fact
-        .checked_add(1)
-        .ok_or(Error::Unavailable)?;
-    let status = if next as usize != parsed.facts.len() {
-        "pending"
-    } else if has_applied_facts {
-        "applied"
-    } else {
-        "shadow"
-    };
-    let changed = events
-        .update_one(
-            key,
-            doc! {"$set":{
-                "next_application_fact":i64::from(next),"has_applied_facts":has_applied_facts,
-                "financial_status":status,"next_attempt_at":DateTime::now(),
-            }},
-        )
-        .session(session)
-        .await?;
-    if changed.modified_count != 1 {
-        return Err(Error::Unavailable);
-    }
-    Ok(())
+struct FactAdmission<'a> {
+    context: ApplicationContext<'a>,
+    plan: FactPlan,
+    prepaid_buffer: Option<Credits>,
 }

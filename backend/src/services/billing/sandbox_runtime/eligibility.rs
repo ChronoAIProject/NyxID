@@ -17,7 +17,10 @@ impl BillingService {
     /// The exclusion message is part of CMA's exact quote-refusal contract.
     /// Resolve exclusion before any paid-billing dependency; only this flag
     /// authorizes CMA to proceed unbilled, never a generic provider failure.
-    pub(super) async fn require_sandbox_rollout(&self, owner_id: &str) -> AppResult<()> {
+    pub(in crate::services::billing) async fn require_sandbox_rollout(
+        &self,
+        owner_id: &str,
+    ) -> AppResult<()> {
         if !feature_flag_service::personal_flag_enabled(
             &self.db,
             owner_id,
@@ -30,7 +33,10 @@ impl BillingService {
         Ok(())
     }
 
-    pub(super) async fn sandbox_wallet(&self, owner_id: &str) -> AppResult<BillingWallet> {
+    pub(in crate::services::billing) async fn sandbox_wallet(
+        &self,
+        owner_id: &str,
+    ) -> AppResult<BillingWallet> {
         let owner = self
             .db
             .collection::<User>(USERS)
