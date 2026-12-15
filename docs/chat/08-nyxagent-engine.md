@@ -1174,8 +1174,8 @@ relinks it). Telegram bots always use the Agent Event Gateway (catalog slug
 gateway accepts the platform; a WhatsApp bot is eligible only as a dedicated-app
 BYO bot (managed Embedded Signup bots stay on the relay; see
 [the WhatsApp exception](../CHANNEL_EVENT_GATEWAY.md#native-whatsapp-dedicated-byo-apps-track-2-checkpoint)). On the gateway, NyxID mints a dedicated route key and gateway agent key, creates the
-gateway channel as the owner (the gateway verifies the agent key through
-`GET /users/me`), points the route key's callback at the gateway, and is the
+gateway channel using a separate delegated creator bearer for the owner,
+points the route key's callback at the gateway, and is the
 gateway's `nyxbot` provider under `/api/v1/nyxbot` (Agent Card, bindings,
 conversations, Responses SSE, event context). Other bots use NyxID's own relay:
 the route key's callback is `/api/v1/nyxbot/relay/{id}`, verified with NyxID's

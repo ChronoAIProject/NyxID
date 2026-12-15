@@ -49,11 +49,14 @@ pub(crate) enum CurrentIdentityResponse {
     get,
     path = "/api/v1/users/me",
     tag = "Users",
+    params(
+        ("view" = Option<String>, Query, description = "Use view=identity for the minimal Agent Key identity. Human and delegated callers receive their account profile for any value.")
+    ),
     responses(
-        (status = 200, description = "Full account profile or minimal Agent Key identity", body = CurrentIdentityResponse,
+        (status = 200, description = "Full account profile or an opted-in minimal Agent Key identity", body = CurrentIdentityResponse,
             headers(("Cache-Control" = String, description = "private, no-store for Agent Key identities"))),
         (status = 401, description = "Missing or invalid credentials"),
-        (status = 403, description = "Credential or live authority refused"),
+        (status = 403, description = "Credential refused, including Agent Keys without view=identity"),
         (status = 429, description = "Rate limit exceeded")
     )
 )]

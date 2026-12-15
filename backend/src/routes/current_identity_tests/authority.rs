@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     models::{
         assistant_agent, assistant_agent_credential, assistant_conversation, oauth_client,
-        org_membership,
+        org_membership, session,
     },
     services::{
         assistant_agent_credential_service, assistant_team_service, consent_service,
@@ -58,13 +58,27 @@ async fn me_identity_cma_conversation_get_is_admitted() {
         .unwrap();
     let id = bind_conversation(&f, &agent.id, &nyxbot).await;
     let expected = minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]);
-    f.get(&agent.full_key).await.identity(expected.clone());
+    let credentials = [
+        Credential::Bearer(&agent.full_key),
+        Credential::Header(&agent.full_key),
+    ];
+    for credential in credentials {
+        f.assert_plain_identity_refused(credential).await;
+        f.send(Method::GET, IDENTITY, credential)
+            .await
+            .identity(expected.clone());
+    }
 
     let flag = feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY;
     security_readiness_service::ready_test_replica(&f.db).await;
     f.flag(flag, true).await;
-    f.get(&agent.full_key).await.identity(expected.clone());
-    f.send(Method::HEAD, ME, Credential::Bearer(&agent.full_key))
+    for credential in credentials {
+        f.assert_plain_identity_refused(credential).await;
+        f.send(Method::GET, IDENTITY, credential)
+            .await
+            .identity(expected.clone());
+    }
+    f.send(Method::HEAD, IDENTITY, Credential::Bearer(&agent.full_key))
         .await
         .refused(StatusCode::FORBIDDEN);
     f.flag(flag, false).await;
@@ -75,7 +89,7 @@ async fn me_identity_cma_conversation_get_is_admitted() {
         )
         .await
         .unwrap();
-    f.send(Method::GET, ME, Credential::Header(&agent.full_key))
+    f.send(Method::GET, IDENTITY, Credential::Header(&agent.full_key))
         .await
         .identity(expected);
     f.db.drop().await.unwrap();
@@ -109,6 +123,8 @@ async fn me_identity_preserves_live_authority_refusal() {
         let reply = f.get(&agent.full_key).await;
         reply.refused(StatusCode::CONFLICT);
         assert_eq!(reply.json()["error"], "assistant_turn_required");
+        f.assert_plain_identity_refused(Credential::Bearer(&agent.full_key))
+            .await;
     }
 
     let org = test_user(&Uuid::new_v4().to_string(), user::UserType::Org);
@@ -148,6 +164,51 @@ async fn me_identity_preserves_live_authority_refusal() {
 }
 
 #[tokio::test]
+async fn me_identity_rejects_revoked_session_beside_gated_key() {
+    let f = Fixture::new().await;
+    let agent = f.key("proxy", false).await;
+    let nyxbot = assistant_team_service::ensure_nyxbot(&f.db, &f.owner.id)
+        .await
+        .unwrap();
+    bind_conversation(&f, &agent.id, &nyxbot).await;
+    security_readiness_service::ready_test_replica(&f.db).await;
+    f.flag(
+        feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
+        true,
+    )
+    .await;
+    let (cookie, _) = f.assured_credentials().await;
+    let revoked =
+        f.db.collection::<Document>(session::COLLECTION_NAME)
+            .update_one(
+                doc! {"user_id": &f.owner.id, "revoked": false},
+                doc! {"$set": {"revoked": true}},
+            )
+            .await
+            .unwrap();
+    assert_eq!(revoked.modified_count, 1);
+
+    f.send(Method::GET, IDENTITY, Credential::Header(&agent.full_key))
+        .await
+        .identity(minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]));
+    for path in [ME, IDENTITY] {
+        f.send(Method::GET, path, Credential::Cookie(&cookie))
+            .await
+            .refused(StatusCode::UNAUTHORIZED);
+        f.send(
+            Method::GET,
+            path,
+            Credential::CookieAndHeader(&cookie, &agent.full_key),
+        )
+        .await
+        .agent_key_refused();
+    }
+
+    security_readiness_service::stop_test_replica(&f.db).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn me_identity_purpose_bound_keys_keep_existing_refusals() {
     let f = Fixture::new().await;
     for purpose in [
@@ -159,7 +220,7 @@ async fn me_identity_purpose_bound_keys_keep_existing_refusals() {
         let agent = f.key("proxy", false).await;
         f.parent_update(&agent.id, doc! {"purpose": purpose}).await;
         f.get(&agent.full_key).await.refused(StatusCode::FORBIDDEN);
-        f.send(Method::GET, ME, Credential::Header(&agent.full_key))
+        f.send(Method::GET, IDENTITY, Credential::Header(&agent.full_key))
             .await
             .refused(StatusCode::FORBIDDEN);
     }
@@ -184,18 +245,24 @@ async fn me_identity_delegated_account_read_preserves_profile() {
     };
 
     let account_read = delegated("account:read");
-    let reply = f.get(&account_read).await;
-    assert_eq!(reply.status, StatusCode::OK);
     let legacy = f.account_profile().await;
-    assert_eq!(reply.headers, legacy.headers);
-    assert_eq!(reply.bytes, legacy.bytes);
-
-    let no_account_read = f.get(&delegated("proxy")).await;
-    no_account_read.refused(StatusCode::FORBIDDEN);
-    assert_eq!(
-        no_account_read.json()["details"]["reason"],
-        "insufficient_scope"
-    );
+    let proxy_only = delegated("proxy");
+    for path in [ME, IDENTITY, OTHER_VIEW] {
+        let reply = f
+            .send(Method::GET, path, Credential::Bearer(&account_read))
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers, legacy.headers);
+        assert_eq!(reply.bytes, legacy.bytes);
+        let no_account_read = f
+            .send(Method::GET, path, Credential::Bearer(&proxy_only))
+            .await;
+        no_account_read.refused(StatusCode::FORBIDDEN);
+        assert_eq!(
+            no_account_read.json()["details"]["reason"],
+            "insufficient_scope"
+        );
+    }
 
     for method in [Method::PUT, Method::DELETE] {
         let reply = f.send(method, ME, Credential::Bearer(&account_read)).await;
@@ -230,24 +297,30 @@ async fn me_identity_rejects_mixed_account_and_api_key_credentials() {
     .unwrap();
     let agent = f.key("proxy", false).await;
     let invalid = format!("nyxid_ag_{}", Uuid::new_v4().simple());
-    for key in [agent.full_key.as_str(), invalid.as_str()] {
-        for credential in [
-            Credential::CookieAndHeader(&session, key),
-            Credential::BearerAndHeader(&bearer, key),
-            Credential::BearerAndHeader(&delegated, key),
-        ] {
-            let reply = f.send(Method::GET, ME, credential).await;
-            reply.refused(StatusCode::FORBIDDEN);
-            let denial = reply.json();
-            assert_eq!(
-                denial["message"],
-                "Forbidden: API keys cannot access this endpoint"
-            );
-            assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
-            assert_eq!(denial["details"]["credential_type"], "api_key");
-        }
+    let mixed = [agent.full_key.as_str(), invalid.as_str()]
+        .into_iter()
+        .flat_map(|key| {
+            [
+                Credential::CookieAndHeader(&session, key),
+                Credential::BearerAndHeader(&bearer, key),
+                Credential::BearerAndHeader(&delegated, key),
+                Credential::BearerAndHeader(&agent.full_key, key),
+            ]
+        })
+        .chain([Credential::BearerAndCookie(&agent.full_key, &session)]);
+    for credential in mixed {
+        f.assert_plain_identity_refused(credential).await;
+        let reply = f.send(Method::GET, IDENTITY, credential).await;
+        reply.refused(StatusCode::FORBIDDEN);
+        let denial = reply.json();
+        assert_eq!(
+            denial["message"],
+            "Forbidden: API keys cannot access this endpoint"
+        );
+        assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
+        assert_eq!(denial["details"]["credential_type"], "api_key");
     }
-    f.send(Method::GET, ME, Credential::Header(&agent.full_key))
+    f.send(Method::GET, IDENTITY, Credential::Header(&agent.full_key))
         .await
         .identity(minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]));
     f.db.drop().await.unwrap();

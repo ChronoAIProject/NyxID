@@ -78,7 +78,7 @@ Endpoints marked **Auth: Required** require one of the above, subject to the rou
 Endpoints marked **Auth: Admin** require an authenticated user with `is_admin = true`.
 Endpoints marked **Auth: None** may still require a grant-specific credential in the request body, such as a refresh token.
 
-General-purpose Agent Keys can authenticate to [GET /api/v1/users/me](#get-apiv1usersme)
+General-purpose Agent Keys can authenticate to [GET /api/v1/users/me?view=identity](#get-apiv1usersme)
 with `Authorization: Bearer <key>` or `X-API-Key: <key>`. This self-read
 has a dedicated minimal response. Delegated `account:read` GETs receive the
 existing account profile under the delegated-read policy. Other methods and
@@ -1310,13 +1310,20 @@ new personal-data collection is required.
 
 #### GET /api/v1/users/me
 
-Returns the identity of the authenticated caller.
+Returns the account profile or the explicitly requested Agent Key identity.
 
 **Auth:** Human session, permitted access token, delegated token with the exact
-`account:read` scope, or general-purpose Agent Key.
+`account:read` scope, or general-purpose Agent Key with `view=identity`.
+
+Relying parties use a successful plain GET /users/me as proof of a human
+account, so Agent Keys keep the documented 403 there. For an Agent Key,
+specify `view=identity` exactly once. Other values and duplicate `view`
+parameters receive the same 403 as the plain GET. Send the Agent Key by
+itself, using a single authentication header.
 
 Allowed session and access-token requests, including delegated `account:read`
-GETs, receive the same full account profile. The delegated scope applies only
+GETs, receive the same full account profile for any value of `view` or with
+the parameter omitted. The delegated scope applies only
 to eligible non-upgrade GETs. A missing scope returns HTTP 403 with
 `details.reason: insufficient_scope`. Delegated HEAD, PUT and DELETE on this
 path return HTTP 403 with `details.reason: credential_type_unsupported`.
@@ -1349,7 +1356,7 @@ curl http://localhost:3001/api/v1/users/me \
   -H "Authorization: Bearer <access_token>"
 ```
 
-**Agent Key response (200, `Cache-Control: private, no-store`):**
+**Agent Key response with `view=identity` (200, `Cache-Control: private, no-store`):**
 
 ```json
 {
@@ -1372,9 +1379,9 @@ sorted, deduplicated arrays. An unrestricted key returns
 operation, approval and live-turn requirements in force. `active` describes
 admission for the current request.
 
-Invalid, expired or revoked credentials receive HTTP 401. Credential-purpose
-and live-authority restrictions still apply. A configured per-agent rate limit
-uses the parent bucket for both parent and child credentials and returns HTTP
+The opted-in GET returns HTTP 401 for invalid, expired or revoked Agent Keys.
+Credential-purpose and live-authority restrictions still apply. A configured
+per-agent rate limit uses the parent bucket for both parent and child credentials and returns HTTP
 429 when exhausted. Agent Key PUT, DELETE and profile subroutes retain their
 existing denials.
 

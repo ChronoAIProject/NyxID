@@ -1309,6 +1309,15 @@ async fn gateway_creator_check_accepts_the_owner_bearer_nyxid_sends() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let me: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(me["id"], OWNER);
+    assert!(me.get("credential_type").is_none());
+    for path in [
+        "/api/v1/users/me?view=identity",
+        "/api/v1/users/me?view=profile",
+    ] {
+        let (status, body) = call("GET", path.into(), creator.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), me);
+    }
     let (status, body) = call(
         "GET",
         format!("/api/v1/orgs/{OWNER}/authorization"),
@@ -1326,6 +1335,24 @@ async fn gateway_creator_check_accepts_the_owner_bearer_nyxid_sends() {
         .unwrap();
     let (status, _) = call("GET", "/api/v1/users/me".into(), agent.full_key.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        "GET",
+        "/api/v1/users/me?view=profile".into(),
+        agent.full_key.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = call(
+        "GET",
+        "/api/v1/users/me?view=identity".into(),
+        agent.full_key.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["credential_type"],
+        "agent_key"
+    );
     server.abort();
 }
 

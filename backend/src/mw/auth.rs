@@ -2229,7 +2229,7 @@ pub async fn reject_api_key_tokens(
     request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_api_key_request(&request) {
+    if is_api_key_request(request.headers()) {
         return Err(AppError::unsupported_credential(
             "API keys cannot access this endpoint",
             CredentialType::ApiKey,
@@ -2238,12 +2238,12 @@ pub async fn reject_api_key_tokens(
     Ok(next.run(request).await)
 }
 
-fn is_api_key_request(request: &axum::http::Request<axum::body::Body>) -> bool {
-    if request.headers().get("x-api-key").is_some() {
+fn is_api_key_request(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-api-key") {
         return true;
     }
 
-    request_token(request.headers())
+    request_token(headers)
         .map(|token| {
             token.starts_with("nyx_")
                 || token.starts_with("nyxid_")

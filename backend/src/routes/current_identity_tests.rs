@@ -28,8 +28,11 @@ use crate::{
 
 mod authority;
 mod disclosure;
+mod request_variants;
 
 const ME: &str = "/api/v1/users/me";
+const IDENTITY: &str = "/api/v1/users/me?view=identity";
+const OTHER_VIEW: &str = "/api/v1/users/me?view=profile";
 
 struct Fixture {
     db: Database,
@@ -146,6 +149,9 @@ impl Fixture {
             Credential::Bearer(value) => {
                 request.header(header::AUTHORIZATION, format!("Bearer {value}"))
             }
+            Credential::TwoBearers(first, second) => request
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::AUTHORIZATION, format!("Bearer {second}")),
             Credential::Header(value) => request.header("x-api-key", value),
             Credential::Cookie(value) => {
                 request.header(header::COOKIE, format!("nyx_session={value}"))
@@ -153,6 +159,9 @@ impl Fixture {
             Credential::BearerAndHeader(bearer, key) => request
                 .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
                 .header("x-api-key", key),
+            Credential::BearerAndCookie(bearer, cookie) => request
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::COOKIE, format!("nyx_session={cookie}")),
             Credential::CookieAndHeader(cookie, key) => request
                 .header(header::COOKIE, format!("nyx_session={cookie}"))
                 .header("x-api-key", key),
@@ -172,7 +181,20 @@ impl Fixture {
     }
 
     async fn get(&self, value: &str) -> Reply {
-        self.send(Method::GET, ME, Credential::Bearer(value)).await
+        self.send(Method::GET, IDENTITY, Credential::Bearer(value))
+            .await
+    }
+
+    async fn assert_plain_identity_refused(&self, credential: Credential<'_>) {
+        for path in [
+            ME,
+            OTHER_VIEW,
+            "/api/v1/users/me?view=identity&view=identity",
+        ] {
+            self.send(Method::GET, path, credential)
+                .await
+                .agent_key_refused();
+        }
     }
 
     async fn assured_credentials(&self) -> (String, String) {
@@ -246,11 +268,14 @@ impl Fixture {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Credential<'a> {
     Bearer(&'a str),
+    TwoBearers(&'a str, &'a str),
     Header(&'a str),
     Cookie(&'a str),
     BearerAndHeader(&'a str, &'a str),
+    BearerAndCookie(&'a str, &'a str),
     CookieAndHeader(&'a str, &'a str),
     Absent,
 }
@@ -281,6 +306,18 @@ impl Reply {
             assert!(body.get("credential_type").is_none());
         }
     }
+
+    fn agent_key_refused(&self) {
+        self.refused(StatusCode::FORBIDDEN);
+        let denial = self.json();
+        assert_eq!(denial["error_code"], 1002);
+        assert_eq!(
+            denial["message"],
+            "Forbidden: API keys cannot access this endpoint"
+        );
+        assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
+        assert_eq!(denial["details"]["credential_type"], "api_key");
+    }
 }
 
 fn minimal(owner: &str, parent: &str, scopes: &[&str], all: bool, ids: &[&str]) -> Value {
@@ -299,13 +336,10 @@ async fn me_identity_agent_key_bearer_and_header_are_minimal() {
             Credential::Bearer(&agent.full_key),
             Credential::Header(&agent.full_key),
         ] {
-            f.send(Method::GET, ME, credential).await.identity(minimal(
-                &f.owner.id,
-                &agent.id,
-                &["proxy"],
-                all,
-                &[],
-            ));
+            f.assert_plain_identity_refused(credential).await;
+            f.send(Method::GET, IDENTITY, credential)
+                .await
+                .identity(minimal(&f.owner.id, &agent.id, &["proxy"], all, &[]));
         }
     }
     let organization = test_user(&Uuid::new_v4().to_string(), user::UserType::Org);
@@ -332,6 +366,9 @@ async fn me_identity_child_uses_live_parent_grants() {
     let agent = f.key("proxy", false).await;
     let (child_id, child) = f.child(&agent.id).await;
     assert_ne!(child_id, agent.id);
+    for credential in [Credential::Bearer(&child), Credential::Header(&child)] {
+        f.assert_plain_identity_refused(credential).await;
+    }
     f.get(&child)
         .await
         .identity(minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]));
@@ -340,7 +377,7 @@ async fn me_identity_child_uses_live_parent_grants() {
         doc! {"scopes": "read  proxy read", "allowed_service_ids": ["two", "one", "two"]},
     )
     .await;
-    f.send(Method::GET, ME, Credential::Header(&child))
+    f.send(Method::GET, IDENTITY, Credential::Header(&child))
         .await
         .identity(minimal(
             &f.owner.id,
@@ -359,7 +396,7 @@ async fn me_identity_invalid_revoked_and_expired_are_unauthorized() {
     f.send(Method::GET, ME, Credential::Absent)
         .await
         .refused(UNAUTHORIZED);
-    f.send(Method::GET, ME, Credential::Header("malformed"))
+    f.send(Method::GET, IDENTITY, Credential::Header("malformed"))
         .await
         .refused(UNAUTHORIZED);
     let unknown = api_key_credential_service::generate_secret();
@@ -422,10 +459,12 @@ async fn me_identity_human_cookie_and_bearer_preserve_profile() {
     assert_eq!(body["capabilities"]["manage_catalog"], true);
     assert!(body.get("credential_type").is_none());
     for credential in [Credential::Cookie(&session), Credential::Bearer(&bearer)] {
-        let reply = f.send(Method::GET, ME, credential).await;
-        assert_eq!(reply.status, legacy.status);
-        assert_eq!(reply.headers, legacy.headers);
-        assert_eq!(reply.bytes, legacy.bytes);
+        for path in [ME, IDENTITY, OTHER_VIEW] {
+            let reply = f.send(Method::GET, path, credential).await;
+            assert_eq!(reply.status, legacy.status);
+            assert_eq!(reply.headers, legacy.headers);
+            assert_eq!(reply.bytes, legacy.bytes);
+        }
     }
     f.db.drop().await.unwrap();
 }

@@ -7,8 +7,13 @@ use crate::api::{ApiClient, ApiError};
 use crate::cli::OutputFormat;
 
 pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
+    let path = if api.uses_agent_key_for_diagnostics() {
+        "/users/me?view=identity"
+    } else {
+        "/users/me"
+    };
     let user: Value = api
-        .get("/users/me")
+        .get(path)
         .await
         .map_err(|error| identity_error(api, error))?;
     if user.get("credential_type").is_some()

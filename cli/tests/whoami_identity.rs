@@ -12,6 +12,7 @@ use wiremock::{
 mod mfa;
 
 const ME: &str = "/api/v1/users/me";
+const IDENTITY: &str = "/api/v1/users/me?view=identity";
 
 fn identity() -> Value {
     json!({
@@ -50,7 +51,7 @@ impl Fixture {
             server: MockServer::start().await,
             saved: Uuid::new_v4().to_string(),
             alias: Uuid::new_v4().to_string(),
-            default: Uuid::new_v4().to_string(),
+            default: format!("nyx_{}", Uuid::new_v4().simple()),
             custom: format!("nyx_{}", Uuid::new_v4().simple()),
             explicit: format!("nyxid_ag_{}", Uuid::new_v4().simple()),
         };
@@ -117,7 +118,10 @@ impl Fixture {
     async fn assert_requests(&self, paths: &[&str]) {
         let requests = self.server.received_requests().await.unwrap();
         assert_eq!(
-            requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+            requests
+                .iter()
+                .map(|r| &r.url[url::Position::BeforePath..])
+                .collect::<Vec<_>>(),
             paths
         );
         self.server.verify().await;
@@ -218,7 +222,7 @@ async fn whoami_agent_key_json_is_minimal() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             identity()
         );
-        f.assert_requests(&[ME]).await;
+        f.assert_requests(&[IDENTITY]).await;
     }
 }
 
@@ -235,7 +239,7 @@ async fn whoami_agent_key_table_has_no_account_fields() {
         let mut command = f.command("whoami", "table");
         source.select(&f, &mut command);
         assert_agent_key_table(f.run(command).await, "granted-service");
-        f.assert_requests(&[ME]).await;
+        f.assert_requests(&[IDENTITY]).await;
     }
     for (all, expected) in [
         (false, "None"),
@@ -248,7 +252,7 @@ async fn whoami_agent_key_table_has_no_account_fields() {
         let mut command = f.command("whoami", "table");
         Source::Alias.select(&f, &mut command);
         assert_agent_key_table(f.run(command).await, expected);
-        f.assert_requests(&[ME]).await;
+        f.assert_requests(&[IDENTITY]).await;
     }
 }
 
@@ -283,7 +287,7 @@ async fn whoami_environment_agent_key_works_without_a_profile() {
                 identity()
             );
         }
-        f.assert_requests(&[ME]).await;
+        f.assert_requests(&[IDENTITY]).await;
     }
 }
 
@@ -302,7 +306,7 @@ async fn whoami_credential_precedence_is_preserved() {
         let mut command = f.command("whoami", "json");
         source.select(&f, &mut command);
         assert_eq!(f.run(command).await.status.code(), Some(0));
-        f.assert_requests(&[ME]).await;
+        f.assert_requests(&[IDENTITY]).await;
     }
 }
 
@@ -351,7 +355,7 @@ async fn whoami_rejected_keys_never_refresh_or_switch_identity() {
                         assert_eq!(body["path"], "/users/me");
                     }
                 }
-                f.assert_requests(&[ME]).await;
+                f.assert_requests(&[IDENTITY]).await;
             }
         }
     }
@@ -378,7 +382,7 @@ async fn whoami_malformed_agent_identity_fails_closed() {
             let error = String::from_utf8(output.stderr).unwrap();
             assert!(error.contains("invalid Agent Key identity"));
             assert!(!error.contains("Subject ID:"));
-            f.assert_requests(&[ME]).await;
+            f.assert_requests(&[IDENTITY]).await;
         }
     }
 }
@@ -388,9 +392,9 @@ async fn whoami_human_output_remains_compatible() {
     let f = Fixture::new().await;
     let body = json!({"id": "human", "email": "human@example.test", "is_admin": true});
     for format in ["table", "json"] {
-        f.me(&f.explicit, 200, &body).await;
+        f.me("fixture-human-bearer", 200, &body).await;
         let mut command = f.command("whoami", format);
-        Source::Explicit.select(&f, &mut command);
+        command.args(["--access-token", "fixture-human-bearer"]);
         let output = f.run(command).await;
         assert_eq!(output.status.code(), Some(0));
         if format == "json" {
@@ -410,6 +414,12 @@ async fn whoami_human_output_remains_compatible() {
     }
 }
 
+fn profile_denial() -> Value {
+    json!({"error": "forbidden", "error_code": 1002, "details": {
+        "reason": "credential_type_unsupported", "credential_type": "api_key"
+    }})
+}
+
 #[tokio::test]
 async fn status_saved_agent_key_keeps_account_section_unavailable() {
     let f = Fixture::new().await;
@@ -421,7 +431,7 @@ async fn status_saved_agent_key_keeps_account_section_unavailable() {
             .expect(1)
             .mount(&f.server)
             .await;
-        f.me(&f.saved, 200, &identity()).await;
+        f.me(&f.saved, 403, &profile_denial()).await;
         f.inventory().await;
         let output = f.run(f.command("status", format)).await;
         assert_eq!(output.status.code(), Some(0));
@@ -449,7 +459,7 @@ async fn status_saved_agent_key_keeps_account_section_unavailable() {
 async fn status_refuses_explicit_and_environment_agent_keys() {
     let f = Fixture::new().await;
     for source in [Source::Explicit, Source::Alias] {
-        f.me(source.credential(&f), 200, &identity()).await;
+        f.me(source.credential(&f), 403, &profile_denial()).await;
         let mut command = f.command("status", "json");
         source.select(&f, &mut command);
         let output = f.run(command).await;
