@@ -1564,6 +1564,9 @@ curl -X POST http://localhost:3001/api/v1/api-keys/a1b2c3d4-e5f6-7890-abcd-ef123
 
 List all active downstream services. Supports optional filtering by service category.
 
+`services[].auth_method` returns the stored service value, and the effective
+template value follows the rules in [Catalog Endpoint Discovery](API_DISCOVERY.md#catalog-endpoint-discovery).
+
 **Auth:** Required
 
 **Query Parameters:**
@@ -2829,8 +2832,8 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `provider_config_id` | string   | Yes      | ID of the provider configuration                                         |
 | `required`           | boolean  | Yes      | If `true`, proxy fails when user has no token for this provider          |
 | `scopes`             | string[] | No       | Specific OAuth scopes this service needs from the provider               |
-| `injection_method`   | string   | Yes      | How to inject the token: `bearer`, `header`, or `query`                  |
-| `injection_key`      | string   | No       | Header name or query param. Defaults: `Authorization` (bearer), `X-API-Key` (header), `api_key` (query) |
+| `injection_method`   | string   | Yes      | Token injection method. Accepts `bearer`, `header`, `query`, or `path`.   |
+| `injection_key`      | string   | For `path` except `telegram-bot` | Header name, query parameter, or path prefix. |
 
 **Injection Method Defaults:**
 
@@ -2839,6 +2842,11 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `bearer`            | `Authorization`         | Adds `Authorization: Bearer <token>`  |
 | `header`            | `X-API-Key`             | Adds `<injection_key>: <token>`       |
 | `query`             | `api_key`               | Appends `?<injection_key>=<token>`    |
+| `path`              | None (`bot` for `telegram-bot`) | Prepends `<injection_key><token>` as a segment of the forwarded path. |
+
+For `path`, supply a nonblank `injection_key` without whitespace, `/`, `\`, `?`,
+`#`, NUL, `..`, or `%`. NyxID sets the method to `path` and the key to `bot` for
+`telegram-bot` requirements.
 
 **Blocked Injection Keys:** The following header names are blocked for security: `host`, `authorization`, `cookie`, `set-cookie`, `transfer-encoding`, `content-length`, `connection`, `x-forwarded-for`, `x-forwarded-host`, `x-real-ip`.
 
