@@ -15,7 +15,7 @@ use crate::{errors::AppError, models::sandbox_usage::event::EventRecord};
 use super::{Error, contract::uuid};
 
 const RETRY_MS: i64 = 5_000;
-const WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(in crate::services::billing) const WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::services::billing) enum Reason {
@@ -169,6 +169,7 @@ impl WarningLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::billing::reconcile::warn_reconcile_failure;
     use std::{io::Write, sync::Arc};
 
     #[derive(Clone, Default)]
@@ -232,12 +233,54 @@ mod tests {
             replica.warn(now, reason, 2, stream, event);
             local.warn(now + WARNING_INTERVAL, reason, 2, stream, event);
         });
+        let mut last_application_warning = None;
+        let first = AppError::Internal("first application failure".into());
+        let changed = AppError::Internal("changed application failure".into());
+        let second = Duration::from_secs(1);
+        tracing::dispatcher::with_default(&dispatch, || {
+            for (elapsed, application_due, error) in [
+                (Duration::ZERO, true, Some(&first)),
+                (second, true, Some(&first)),
+                (second * 2, true, Some(&changed)),
+                (second * 3, false, Some(&first)),
+                (second * 4, false, Some(&first)),
+                (second * 5, true, Some(&changed)),
+                (second * 6, true, None),
+                (second * 7, true, Some(&changed)),
+                (WARNING_INTERVAL + second * 6, true, Some(&changed)),
+                (WARNING_INTERVAL + second * 7, true, Some(&changed)),
+            ] {
+                warn_reconcile_failure(
+                    &mut last_application_warning,
+                    application_due,
+                    error,
+                    now + elapsed,
+                );
+            }
+        });
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&output.0.lock().unwrap())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 10);
+        for (line, (application_due, error)) in lines[4..].iter().zip([
+            (true, &first),
+            (true, &changed),
+            (false, &first),
+            (false, &first),
+            (true, &changed),
+            (true, &changed),
+        ]) {
+            assert_eq!(
+                line["fields"],
+                serde_json::json!({
+                    "message":"Billing reconcile sweep failed",
+                    "application_due":application_due,
+                    "error":error.to_string(),
+                })
+            );
+        }
         assert_eq!(
             lines[0]["fields"],
             serde_json::json!({

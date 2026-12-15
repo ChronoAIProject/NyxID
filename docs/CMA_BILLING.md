@@ -201,7 +201,10 @@ Each validated held event stores the current fact's internal `hold_reason`.
 The worker replaces it on retry and clears it when the fact cursor advances or
 the event finishes. Each process logs the first hold and then at most one
 warning per reason every five minutes. Logs include the reason, fact index
-and any canonical stream and event IDs. Public receipts expose financial status.
+and any canonical stream and event IDs. Each reconciliation worker warns on
+the first application sweep failure and again if its text changes or five
+minutes elapse. A successful application pass resets that warning limit.
+Failed maintenance passes always warn. Public receipts expose financial status.
 
 Count held events once each. Inspect pending or rejected evidence separately
 by `validation_reason`. Older held events without a reason appear as
