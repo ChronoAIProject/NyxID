@@ -207,6 +207,216 @@ impl ProxyFixture {
     }
 }
 
+const ASSET_PATH: &str = "/assets/index-I2XyNeuB.js";
+const ASSET_ETAG: &str = "\"asset\"";
+const ASSET_LEN: usize = 2_054_675;
+
+async fn serve_asset(f: &ProxyFixture) -> bytes::Bytes {
+    f.base
+        .db
+        .collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &f.base.catalog.id},
+            doc! {"$set": {"streaming_supported": true}},
+        )
+        .await
+        .unwrap();
+    let asset: bytes::Bytes = (0..ASSET_LEN).map(|i| (i % 251) as u8).collect();
+    let file = asset.clone();
+    Mock::given(method("GET"))
+        .and(path(ASSET_PATH))
+        .respond_with(move |request: &wiremock::Request| {
+            let headers = &request.headers;
+            if headers
+                .get("if-none-match")
+                .is_some_and(|v| v == ASSET_ETAG)
+            {
+                return ResponseTemplate::new(304).insert_header("etag", ASSET_ETAG);
+            }
+            let range = headers.get("range").and_then(|v| v.to_str().ok());
+            let (status, bytes) = match range {
+                _ if headers.get("if-range").is_some_and(|v| v != ASSET_ETAG) => {
+                    (200, 0..ASSET_LEN)
+                }
+                Some("bytes=65536-") => (206, 65_536..ASSET_LEN),
+                Some("bytes=0-99") => (206, 0..100),
+                _ => (200, 0..ASSET_LEN),
+            };
+            let mut response = ResponseTemplate::new(status)
+                .insert_header("etag", ASSET_ETAG)
+                .insert_header("accept-ranges", "bytes");
+            if status == 206 {
+                response = response.insert_header(
+                    "content-range",
+                    format!("bytes {}-{}/{ASSET_LEN}", bytes.start, bytes.end - 1),
+                );
+            }
+            response.set_body_raw(file[bytes].to_vec(), "application/javascript")
+        })
+        .mount(&f.base.server)
+        .await;
+    asset
+}
+
+#[tokio::test]
+async fn cma_proxy_preserves_static_asset_ranges_and_validators() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let f = ProxyFixture::new().await;
+    let asset = serve_asset(&f).await;
+    let token = crate::crypto::jwt::generate_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &f.auth.user_id,
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(f.state.clone());
+    let app = private.with_state(f.state.clone());
+    for (range, encoding, status, bytes) in [
+        (
+            Some("bytes=65536-"),
+            "identity",
+            StatusCode::PARTIAL_CONTENT,
+            65_536..ASSET_LEN,
+        ),
+        (
+            Some("bytes=0-99"),
+            "gzip",
+            StatusCode::PARTIAL_CONTENT,
+            0..100,
+        ),
+        (Some("bytes=65536-"), "gzip", StatusCode::OK, 0..ASSET_LEN),
+        (None, "identity", StatusCode::OK, 0..ASSET_LEN),
+        (None, "identity", StatusCode::NOT_MODIFIED, 0..0),
+    ] {
+        let mut request = Request::builder()
+            .uri(format!("/api/v1/proxy/s/cma{ASSET_PATH}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("user-agent", "curl/8.7.1")
+            .header("accept", "*/*")
+            .header("accept-encoding", encoding);
+        if let Some(range) = range {
+            request = request.header("range", range);
+            if status == StatusCode::OK {
+                request = request.header("if-range", "\"stale\"");
+            }
+        }
+        if status == StatusCode::NOT_MODIFIED {
+            request = request.header("if-none-match", ASSET_ETAG);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let requests = f.base.server.received_requests().await.unwrap();
+        let sent = requests.last().expect("asset GET reached CMA");
+        assert_eq!(
+            sent.headers.get("range").map(|v| v.as_bytes()),
+            range.map(str::as_bytes)
+        );
+        assert_eq!(sent.headers["accept-encoding"], encoding);
+        assert_eq!(sent.headers["user-agent"], "curl/8.7.1");
+        assert_eq!(sent.headers["accept"], "*/*");
+        assert!(sent.headers.contains_key("x-nyxid-identity-token"));
+        assert!(!sent.headers.contains_key("authorization"));
+        assert!(sent.body.is_empty());
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["etag"], ASSET_ETAG);
+        if status != StatusCode::NOT_MODIFIED {
+            assert_eq!(response.headers()["accept-ranges"], "bytes");
+            assert_eq!(
+                response.headers()["content-length"],
+                bytes.len().to_string()
+            );
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            assert_eq!(
+                response.headers()["content-range"],
+                format!("bytes {}-{}/{ASSET_LEN}", bytes.start, bytes.end - 1)
+            );
+        } else {
+            assert!(!response.headers().contains_key("content-range"));
+        }
+        let body = axum::body::to_bytes(response.into_body(), ASSET_LEN)
+            .await
+            .unwrap();
+        assert!(body == asset[bytes]);
+    }
+    f.drop_db().await;
+}
+
+#[tokio::test]
+async fn cma_machine_gateway_resumes_static_asset() {
+    use crate::services::billing::BillingIngress;
+    use crate::services::billing::route_inventory::BillingRoutePolicy;
+    use crate::services::machine_gateway_service::Ingress;
+
+    let f = ProxyFixture::new().await;
+    let asset = serve_asset(&f).await;
+    // The gateway supplies a stream even for a GET with no request body.
+    let get = |body| {
+        Request::builder()
+            .uri(format!("/s/cma{ASSET_PATH}"))
+            .header("range", "bytes=65536-")
+            .extension(BillingRoutePolicy::Metered(BillingIngress::Proxy))
+            .extension(Ingress {
+                declared_id: f.auth.allowed_service_ids[0].clone(),
+                job: None,
+                git: None,
+            })
+            .body(body)
+            .unwrap()
+    };
+    let send = async |request| {
+        Box::pin(crate::handlers::proxy::proxy_request_by_slug_inner(
+            &f.state,
+            &f.auth,
+            "cma",
+            &ASSET_PATH[1..],
+            request,
+            &mut String::new(),
+        ))
+        .await
+    };
+    let mut upload = get(Body::from("x"));
+    upload
+        .headers_mut()
+        .insert("content-length", "0".parse().unwrap());
+    assert!(
+        matches!(send(upload).await, Err(AppError::Forbidden(reason))
+        if reason.starts_with("cma_operation_not_supported"))
+    );
+    assert!(f.base.server.received_requests().await.unwrap().is_empty());
+
+    let empty = futures::stream::empty::<Result<bytes::Bytes, std::io::Error>>();
+    let response = send(get(Body::from_stream(empty)))
+        .await
+        .expect("CMA download");
+    let requests = f.base.server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers["range"], "bytes=65536-");
+    assert!(requests[0].body.is_empty());
+    assert_eq!(response.status(), 206);
+    assert_eq!(response.headers()["accept-ranges"], "bytes");
+    assert_eq!(
+        response.headers()["content-range"],
+        "bytes 65536-2054674/2054675"
+    );
+    let body = axum::body::to_bytes(response.into_body(), ASSET_LEN)
+        .await
+        .unwrap();
+    assert!(body == asset[65_536..]);
+    f.drop_db().await;
+}
+
 #[tokio::test]
 async fn cma_proxy_responses_v2_streaming_tracked_sandbox_preserves_wire_and_idempotency() {
     let f = ProxyFixture::new().await;

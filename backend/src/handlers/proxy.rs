@@ -5067,7 +5067,10 @@ async fn execute_resolved_proxy_inner<'a>(
         };
         let (body, meter) =
             crate::services::machine_gateway_service::stream_upload(request, limit)?;
-        (bytes::Bytes::new(), None, Some(body), Some(meter))
+        let upload =
+            crate::services::service_dispatch_registry::machine_upload(&target, &method, body)
+                .await?;
+        (bytes::Bytes::new(), None, upload, Some(meter))
     } else {
         let bytes =
             read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user))

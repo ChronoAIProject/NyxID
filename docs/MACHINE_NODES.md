@@ -655,7 +655,11 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. Both relay hops share `nyxid-machine`'s end-to-end response-header
+  buffered. For a catalog CMA `GET` with an opaque request stream, the gateway
+  verifies the stream is empty before [CMA admission](chat/12-cma-sessions.md#proxy-creation-and-responses-v2-journey).
+  This lets a download resume with `Range` while keeping streamed uploads
+  blocked. The gateway relays the upstream's `206` or full `200` response.
+  Both relay hops share `nyxid-machine`'s end-to-end response-header
   allowlist (`content-type`, `content-encoding`, `content-length`,
   `content-language`, `content-disposition`, `cache-control`, `etag`,
   `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
