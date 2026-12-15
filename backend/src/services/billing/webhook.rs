@@ -623,7 +623,7 @@ async fn apply_provider_snapshot(
     // count the acknowledged debit twice. The ack and application transactions
     // both bump snapshot_generation, so the next read starts after the drain.
     if has_sandbox_application
-        && !super::sandbox_financial_revision::can_publish_provider_balance(
+        && !super::sandbox_usage::delivery::can_publish_provider_balance(
             db, session, &wallet, clear,
         )
         .await?

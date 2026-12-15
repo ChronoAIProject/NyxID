@@ -15,7 +15,9 @@ mod completeness_validation;
 pub(crate) mod contract;
 pub(crate) mod cursors;
 pub(crate) mod custody;
+pub(super) mod delivery;
 mod facts;
+pub(crate) mod fleet;
 #[cfg(test)]
 pub(in crate::services::billing) mod golden_tests;
 mod pricing;

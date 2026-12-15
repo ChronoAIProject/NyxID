@@ -2448,7 +2448,7 @@ impl LagoEvent {
             .and_then(|funding| funding.lago_billable_quantity_micros)
         {
             Some(micros) => decimal_quantity_value(micros.max(0)),
-            None if super::sandbox_usage::application::is_raw_origin(row) => {
+            None if super::sandbox_usage::delivery::is_raw_origin(row) => {
                 serde_json::Value::from(quantity)
             }
             None => serde_json::Value::from(quantity.max(0)),

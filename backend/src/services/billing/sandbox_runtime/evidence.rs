@@ -182,7 +182,7 @@ pub(in crate::services::billing) async fn verify_usage_provider_rate(
     if !METRICS.contains(&row.metric) {
         return Ok(None);
     }
-    if super::super::sandbox_usage::application::is_raw_origin(row) {
+    if super::super::sandbox_usage::delivery::is_raw_origin(row) {
         return super::super::sandbox_usage::provider::verify_delivery(db, lago, row)
             .await
             .map(Some);
