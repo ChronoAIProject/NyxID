@@ -5312,7 +5312,9 @@ async fn forward_request_with_egress_guard_inner(
     // but different `x-amz-target` headers don't replay each other
     // (BLOCKER 2).
     let cache_key: Option<SecretText> =
-        if cloud_response_cache::is_cacheable_auth_method(&target.auth_method) {
+        if !cloud_response_cache.ttl().is_zero()
+            && cloud_response_cache::is_cacheable_auth_method(&target.auth_method)
+        {
             let body_bytes_for_key: &[u8] = match &body {
                 ProxyBody::Buffered(Some(b)) => b.as_ref(),
                 ProxyBody::Buffered(None) => &[][..],

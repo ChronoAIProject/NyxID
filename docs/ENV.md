@@ -739,6 +739,8 @@ Set `SMTP_HOST` and `SMTP_FROM_ADDRESS` to enable password signup verification m
 
 ## Proxy (Optional)
 
+AWS SigV4 response caching is process-local. `CLOUD_RESPONSE_CACHE_TTL_SECS` defaults to `0`, which skips cache key computation and response capture. With a positive TTL, only complete 2xx responses up to `CLOUD_RESPONSE_CACHE_MAX_ENTRY_BYTES` (default 1 MiB) are cached. Known larger bodies bypass capture. If a body crosses the limit while reading, the proxy forwards the prefix and streams the remainder uncached. `CLOUD_RESPONSE_CACHE_MAX_ENTRIES` defaults to 256.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROXY_MAX_BODY_SIZE` | `104857600` | Maximum request body size for authenticated proxy, MCP and channel-event routes in bytes (100 MiB). Direct and node-routed proxy requests share this raw-body cap; upgraded node agents advertise their capacity, while legacy agents are limited to 11 MiB because their WebSocket frame cap predates capacity negotiation. |

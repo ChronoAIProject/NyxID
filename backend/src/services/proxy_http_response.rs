@@ -395,6 +395,7 @@ async fn relay_response_inner(
                 let mut response_len: i64 = 0;
                 let mut captured: Option<Vec<u8>> =
                     stream_usage_context.as_ref().map(|_| Vec::new());
+                let mut timed_out = false;
                 loop {
                     match tokio::time::timeout(idle_timeout, upstream_stream.next()).await {
                         Ok(Some(Ok(bytes))) => {
@@ -432,6 +433,7 @@ async fn relay_response_inner(
                                 idle_timeout_secs,
                                 "Proxy stream idle timeout reached"
                             );
+                            timed_out = true;
                             break;
                         }
                     }
@@ -462,6 +464,11 @@ async fn relay_response_inner(
                     model,
                 )
                 .await;
+                // Consumers can drop the body immediately on error. Settle
+                // first, then signal truncation even without Content-Length.
+                if timed_out {
+                    yield Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                }
             };
             let body = Body::from_stream(CancelOnDropStream::new(
                 stream,
