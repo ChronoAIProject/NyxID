@@ -4,7 +4,7 @@ use super::{
     service_account_service, test_user, token_service, user,
 };
 use crate::{
-    models::{assistant_conversation, downstream_service, user_endpoint, user_service},
+    models::{assistant_conversation, downstream_service, session, user_endpoint, user_service},
     services::{assistant_team_service, service_account_key_read_service},
     test_utils::{test_auto_connected_catalog_service, test_user_endpoint, test_user_service},
 };
@@ -213,6 +213,62 @@ async fn enable_owner_gate(f: &Fixture) {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn detail_reads_fall_back_to_gated_key_after_session_revocation() {
+    let f = Fixture::new().await;
+    enable_owner_gate(&f).await;
+    let granted = connection(&f, &f.owner.id, "owned", None).await;
+    template(&f, &f.owner.id, "public-template", "public").await;
+    let key_path = format!("/api/v1/keys/{granted}");
+    let paths = [key_path.as_str(), "/api/v1/catalog/public-template"];
+
+    let agent = f.key("proxy", false).await;
+    f.parent_update(&agent.id, doc! {"allowed_service_ids": [&granted]})
+        .await;
+    let nyxbot = assistant_team_service::ensure_nyxbot(&f.db, &f.owner.id)
+        .await
+        .unwrap();
+    let conversation_id = bind_conversation(&f, &agent.id, &nyxbot).await;
+    let (cookie, _) = f.assured_credentials().await;
+    let mixed = || Credential::CookieAndHeader(&cookie, &agent.full_key);
+
+    let revoked =
+        f.db.collection::<Document>(session::COLLECTION_NAME)
+            .update_one(
+                doc! {"user_id": &f.owner.id, "revoked": false},
+                doc! {"$set": {"revoked": true}},
+            )
+            .await
+            .unwrap();
+    assert_eq!(revoked.modified_count, 1);
+
+    for path in paths {
+        f.send(Method::GET, path, Credential::Cookie(&cookie))
+            .await
+            .refused(StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            f.send(Method::GET, path, mixed()).await.status,
+            StatusCode::OK
+        );
+    }
+    f.db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &conversation_id},
+            doc! {"$set": {"active_turn.stop_requested": true}},
+        )
+        .await
+        .unwrap();
+    for path in paths {
+        let reply = f.send(Method::GET, path, mixed()).await;
+        reply.refused(StatusCode::CONFLICT);
+        assert_eq!(reply.json()["error"], "assistant_turn_required");
+        assert_eq!(reply.json()["error_code"], 12102);
+    }
+
+    security_readiness_service::stop_test_replica(&f.db).await;
+    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]
