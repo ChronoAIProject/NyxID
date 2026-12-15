@@ -1,5 +1,5 @@
 use crate::services::billing::sandbox_runtime::tests::{
-    raw_custody::{ISSUER, opening_event},
+    raw_custody::{ISSUER, NAMESPACE, opening_event},
     raw_finance::{allocated_v2, completeness_statement, setup_authority, setup_epoch},
     *,
 };
@@ -13,6 +13,7 @@ use crate::{
             event::{COLLECTION_NAME as EVENTS, EventRecord},
             fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
             policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+            prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
         },
     },
     services::billing::sandbox_usage::{self, contract::digest, fleet::FINANCIAL_FLOOR},
@@ -60,6 +61,23 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     assert!(before.floor.is_none());
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 25_120_000);
+
+    f.db.collection::<Document>(POLICY_EPOCHS)
+        .insert_one(doc! {
+            "account_ref":&f.owner,"service_id":&f.service.id,"producer_namespace":NAMESPACE,
+            "policy_epoch":"fixture-next-epoch","effective_at_ms":60_000_i64,
+            "stream_fences":[{"stream_id":&stream,"sequence":1_i64,"digest":digest(&opening)}],
+        })
+        .await
+        .unwrap();
+    f.db.collection::<Document>(PREPAID_POLICIES)
+        .insert_one(doc! {
+            "schema_version":1,"policy_version":"fixture-next-policy","currency":"USD",
+            "buffer_credits":Credits::ZERO,"service_id":&f.service.id,
+            "effective_at_ms":60_000_i64,"revision":2_i64,
+        })
+        .await
+        .unwrap();
 
     let mut correction = original.clone();
     correction["event_id"] = json!(Uuid::new_v4().to_string());
@@ -121,6 +139,16 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     submit_statement(&f, &producer, &later_statement).await;
 
     assert!(billing.apply_sandbox_usage().await.unwrap());
+    assert_eq!(
+        f.db.collection::<Document>(APPLICATIONS)
+            .count_documents(doc! {
+                "fact_id":later["facts"][0]["fact_id"].as_str().unwrap(),
+                "policy_epoch":"fixture-next-epoch",
+            })
+            .await
+            .unwrap(),
+        3
+    );
     assert!(
         !sandbox_usage::custody::accept(&f.db, &producer, &corrected)
             .await

@@ -12,6 +12,7 @@ use crate::{
             FinancialStatus,
             application::COLLECTION_NAME as APPLICATIONS,
             event::{COLLECTION_NAME as EVENTS, EventRecord},
+            policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
             prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
         },
         security_replica::COLLECTION_NAME as REPLICAS,
@@ -234,6 +235,7 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
         EntitlementProof::DisableRollout(BILLING_FLAG_KEY),
         EntitlementProof::DisableRollout(CMA_SANDBOX_BILLING_FLAG_KEY),
         EntitlementProof::ReplacePrepaidPolicy,
+        EntitlementProof::InsertApplicableEpoch,
         EntitlementProof::SuspendBeforeCommit,
     ] {
         f.db.collection::<Document>(REPLICAS)
@@ -268,6 +270,12 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
         if let EntitlementProof::DisableRollout(flag) = entitlement {
             set_rollout(&f, flag, true).await;
         }
+        if let EntitlementProof::InsertApplicableEpoch = entitlement {
+            f.db.collection::<Document>(POLICY_EPOCHS)
+                .delete_one(doc! {"policy_epoch":"concurrent-epoch"})
+                .await
+                .unwrap();
+        }
     }
     assert!(wallet(&f).await.is_suspended());
     f.db.collection::<Document>(WALLETS)
@@ -297,6 +305,7 @@ enum EntitlementProof {
     FleetUndrained,
     DisableRollout(&'static str),
     ReplacePrepaidPolicy,
+    InsertApplicableEpoch,
     SuspendBeforeCommit,
 }
 
@@ -400,6 +409,21 @@ impl LagoApi for EntitlementProbe {
                     .update_one(doc! {"revision":1_i64}, doc! {"$set":{"revision":2_i64}})
                     .await?;
                 assert_eq!(changed.modified_count, 1);
+                Ok(entitlement)
+            }
+            EntitlementProof::InsertApplicableEpoch => {
+                let entitlement = self.provider.entitlements(subscription).await?;
+                let epochs = self.db.collection::<Document>(POLICY_EPOCHS);
+                let mut epoch = epochs
+                    .find_one(
+                        doc! {"account_ref":&self.provider.owner,"policy_epoch":"fixture-epoch"},
+                    )
+                    .await?
+                    .expect("existing epoch");
+                epoch.remove("_id");
+                epoch.insert("effective_at_ms", 0_i64);
+                epoch.insert("policy_epoch", "concurrent-epoch");
+                epochs.insert_one(epoch).await?;
                 Ok(entitlement)
             }
             EntitlementProof::SuspendBeforeCommit => {

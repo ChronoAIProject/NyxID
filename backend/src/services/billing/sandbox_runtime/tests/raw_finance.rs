@@ -15,6 +15,7 @@ use crate::{
 use serde_json::{Value, json};
 
 mod cadence;
+mod epochs;
 mod fixtures;
 pub(super) use fixtures::setup_authority;
 

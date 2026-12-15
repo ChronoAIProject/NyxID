@@ -123,11 +123,24 @@ Completeness scope, capture and interval times use whole-second boundaries.
 Validation checks the stream chain, trusted owner binding and completeness
 references. Receipt processing advances independently of custody. Financial
 application requires validated allocated schema 2 and an authorized prospective
-policy epoch for a charge. For eligible slices,
-one application applies a metric revision once across policy epochs. Corrections
-use the original prices and apply the difference. The existing wallet, meter,
-delivery and audit ledger record the same transaction. The balance calculation
-subtracts pending Lago exposure until provider reconciliation. Financial
+policy epoch for a charge. A first application selects the latest epoch on the
+account and service timeline effective at or before the fact's start. If the
+start precedes the timeline, use the earliest epoch already effective at proof
+time and begin pricing at that cutoff. A future-only timeline holds the fact.
+A fact crossing a later policy cutoff keeps its start epoch and buffer.
+Tariffs can still split the priced interval. Held retries repeat selection for
+the original start.
+
+The selected epoch must match the producer namespace and supply exactly one
+fence for the stream. Positive fences require matching validated sequence and
+digest evidence. Missing or invalid evidence holds the fact. A sequence at or
+below the selected fence or an empty priced interval produces shadow records.
+Each metric revision applies once. Corrections inherit the original epoch from
+the predecessor applications, with all three metrics agreeing. They carry forward
+the original prices, provider target and shadow history, and apply the signed
+difference. Missing or inconsistent lineage holds the correction. The existing
+wallet, meter, delivery and audit ledger record the same transaction. The balance
+calculation subtracts pending Lago exposure until provider reconciliation. Financial
 application requires fresh fleet readiness before provider proof and again
 before starting the MongoDB transaction. Turning either raw switch off pauses
 raw application and delivery and preserves pending wallet exposure and receipts.
@@ -152,9 +165,12 @@ out. For `D > 0`, the wallet transaction requires `A - D >= -B`, where `B` is
 the nonnegative prepaid buffer. The buffer is independent of the ordinary
 overdraft cap. A zero or negative net adjustment bypasses that capacity check.
 The transaction applies `D` once to pending Lago debits and keeps each metric's
-signed delivery and ledger entries. The worker selects the immutable prepaid
-policy version effective at the prospective epoch and rechecks it in the wallet
-transaction. Changes use a new prospective policy version and epoch.
+signed delivery and ledger entries. It uses the latest immutable prepaid policy
+version effective at the selected epoch's cutoff, including for corrections.
+The wallet transaction repeats epoch selection and checks the complete epoch,
+fence, lineage and prepaid version. Drift or ambiguous cutoffs hold work for
+retry. Publish policy and epoch changes prospectively with unique cutoffs and
+keep existing versions immutable.
 
 Both raw usage switches default off. Before opting in, run the one-shot
 `nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes

@@ -9,10 +9,7 @@ use crate::{
     models::{
         billing_wallet::{BillingWallet, COLLECTION_NAME as WALLETS},
         credits::Credits,
-        sandbox_usage::{
-            event::{COLLECTION_NAME as EVENTS, EventRecord},
-            policy_epoch::{COLLECTION_NAME as POLICY_EPOCHS, PolicyEpoch},
-        },
+        sandbox_usage::event::{COLLECTION_NAME as EVENTS, EventRecord},
     },
     services::{
         billing::{
@@ -33,10 +30,11 @@ use super::{
 };
 
 mod eligibility;
+mod epoch;
 mod prepaid;
 mod proof;
 use prepaid::require_policy;
-use proof::{Proof, revalidate_proof, valid_epoch};
+use proof::{Proof, revalidate_proof};
 
 const RETRY_MS: i64 = 5_000;
 
@@ -49,16 +47,10 @@ impl BillingService {
         exact_migration::require_ready(&self.db).await?;
         let service = sandbox_settings::resolve_service(&self.db).await?;
         let namespace = self.config.sandbox_usage.namespace()?;
-        let epoch = self
-            .db
-            .collection::<PolicyEpoch>(POLICY_EPOCHS)
-            .find_one(doc! {"service_id":&service.id,"producer_namespace":namespace})
-            .await?
-            .ok_or(Error::Unavailable)?;
+        let epoch = epoch::latest_readiness_sample(&self.db, &service.id, namespace).await?;
         let card = sandbox_rates::effective(&self.db, Utc::now()).await?;
         if self.config.billing_fail_closed
             || self.lago.is_none()
-            || !valid_epoch(&epoch)
             || card.sync_status != crate::models::service_billing::PricingSyncStatus::Synced
             || card.plan_code != self.config.lago_plan_code
         {

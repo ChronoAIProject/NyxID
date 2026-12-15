@@ -25,13 +25,13 @@ pub(super) async fn require_policy(
     db: &Database,
     service_id: &str,
     at_ms: i64,
-    session: Option<&mut ClientSession>,
+    mut session: Option<&mut ClientSession>,
 ) -> Result<PrepaidLimit, Error> {
     let policies = db.collection::<Document>(PREPAID_POLICIES);
     let query = policies
         .find_one(doc! {"service_id":service_id,"effective_at_ms":{"$lte":at_ms}})
         .sort(doc! {"effective_at_ms":-1});
-    let mut selected = match session {
+    let mut selected = match session.as_deref_mut() {
         Some(session) => query.session(session).await?,
         None => query.await?,
     }
@@ -46,6 +46,18 @@ pub(super) async fn require_policy(
         || policy.revision < 1
         || !text(&policy.policy_version)
     {
+        return Err(Error::Unavailable);
+    }
+    let at_cutoff = policies
+        .count_documents(doc! {
+            "service_id":service_id,"effective_at_ms":policy.effective_at_ms,
+        })
+        .limit(2);
+    let matches = match session {
+        Some(session) => at_cutoff.session(session).await?,
+        None => at_cutoff.await?,
+    };
+    if matches != 1 {
         return Err(Error::Unavailable);
     }
     Ok(PrepaidLimit {
