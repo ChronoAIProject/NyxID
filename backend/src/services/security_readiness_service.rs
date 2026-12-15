@@ -222,6 +222,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::trigger_service::RECOVERY_CAPABILITY,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
+    super::billing::sandbox_usage::fleet::CAPABILITY,
     super::feature_flag_service::CRASH_REPORTS_FLAG_KEY,
 ];
 pub const AUTOMATION_COMPLETION: &str = "automation:coordinator-completion-v2";
