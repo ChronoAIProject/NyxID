@@ -107,7 +107,7 @@ export function AddCreditsForm({
             onChange={(event) => setCredits(event.target.value)}
             disabled={busy}
             aria-invalid={exceedsMaximum || undefined}
-            aria-describedby={exceedsMaximum ? "topup-total topup-limit" : "topup-total"}
+            aria-describedby={exceedsMaximum ? "topup-limit" : "topup-total"}
           />
           <div className="min-w-0 break-all type-body tabular-nums text-muted-foreground">
             <p id="topup-total">

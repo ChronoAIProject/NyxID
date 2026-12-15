@@ -125,11 +125,10 @@ it.each([
   await userEvent.click(pay);
   for (const mutation of [...Object.values(mocks), onTopUp]) expect(mutation).not.toHaveBeenCalled();
   expect(screen.getByText(correction)).toBeVisible();
-  expect(amount).toHaveAccessibleDescription(new RegExp(correction, "u"));
+  expect(amount).toHaveAccessibleDescription(correction);
   expect(amount).toBeInvalid();
   expect(amount).toHaveAttribute("aria-invalid", "true");
-  expect(amount.getAttribute("aria-describedby")?.split(" ")).toHaveLength(2);
-  expect(amount.getAttribute("aria-describedby")?.split(" ")).toContain(subtotalId);
+  expect(amount).toHaveAttribute("aria-describedby", "topup-limit");
 
   setMaximum(500);
   expect(amount).toHaveValue(500);
@@ -141,6 +140,10 @@ it.each([
   expect(amount).not.toBeInvalid();
   expect(amount).toHaveAttribute("aria-describedby", subtotalId);
   expect(pay).toBeEnabled();
+  fireEvent.change(amount, { target: { value: "" } });
+  expect(amount).toHaveAttribute("aria-describedby", subtotalId);
+  expect(amount).toHaveAccessibleDescription("—");
+  expect(pay).toBeDisabled();
 });
 
 it("clears an overflow above the global ceiling when a preset is selected", async () => {
@@ -148,7 +151,7 @@ it("clears an overflow above the global ceiling when a preset is selected", asyn
   const amount = screen.getByRole("spinbutton");
   fireEvent.change(amount, { target: { value: String(MAX_TOP_UP_CREDITS + 1) } });
   expect(amount).toHaveAttribute("aria-invalid", "true");
-  expect(amount).toHaveAccessibleDescription(/Maximum purchase: 10,000,000 credits\./);
+  expect(amount).toHaveAccessibleDescription("Maximum purchase: 10,000,000 credits.");
   expect(screen.getByRole("button", { name: "Continue to payment" })).toBeDisabled();
   await userEvent.click(screen.getByRole("button", { name: "US$50" }));
   expect(amount).toHaveValue(50);
