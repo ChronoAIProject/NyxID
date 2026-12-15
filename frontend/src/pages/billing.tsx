@@ -98,6 +98,7 @@ export function BillingPage({
           panelOwnerId: next,
           panelService: undefined,
           panelServices: undefined,
+          panelUsageGroup: undefined,
           panelAction: undefined,
         },
         "push",
@@ -109,6 +110,7 @@ export function BillingPage({
           ...search,
           ownerId: next,
           services: [],
+          usageGroup: undefined,
           action: undefined,
         }),
       });
@@ -236,6 +238,7 @@ function BillingContent({
         ...("tab" in patch ? { panelTab: patch.tab } : {}),
         ...("section" in patch ? { panelSection: patch.section } : {}),
         ...("period" in patch ? { panelPeriod: patch.period } : {}),
+        ...("usageGroup" in patch ? { panelUsageGroup: patch.usageGroup } : {}),
         ...("services" in patch
           ? {
               panelServices: patch.services?.length
@@ -369,6 +372,8 @@ function BillingContent({
     return <>
       {filters}
       <BillingUsageExplorer catalog={catalog} rows={rows} totals={selected.length ? undefined : usageQuery.data?.totals}
+        dimension={search.usageGroup ?? "service"}
+        onDimensionChange={usageGroup => updateSearch({ usageGroup }, true, true)}
         view={value === "usage/charts" ? "charts" : "explorer"} fallback={fallback} />
     </>;
   }
@@ -398,6 +403,7 @@ function billingUrlSearch(search: BillingSearch) {
     tab: search.tab,
     section: search.section,
     period: search.period,
+    usageGroup: search.usageGroup,
     services: search.services.length ? search.services : undefined,
     action: search.action,
     ownerId: search.ownerId,

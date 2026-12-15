@@ -13,6 +13,11 @@ export const BILLING_USAGE_PERIODS = [
 
 export type BillingUsagePeriod = (typeof BILLING_USAGE_PERIODS)[number];
 
+export const billingUsageGroupSchema = z.enum([
+  "service", "operation", "model", "agent", "layer", "metric",
+]);
+export type BillingUsageGroup = z.infer<typeof billingUsageGroupSchema>;
+
 export const BILLING_SERVICE_FILTER_LIMIT = 50;
 const billingServiceKeySchema = z.string().trim().min(1).max(200);
 
@@ -21,6 +26,7 @@ export const billingSearchSchema = z.object({
   section: z.unknown().transform(value => billingSections.normalize(value)).optional(),
   tab: z.enum(["billing", "usage"]).optional().catch(undefined),
   period: z.enum(BILLING_USAGE_PERIODS).optional().catch(undefined),
+  usageGroup: billingUsageGroupSchema.optional().catch(undefined),
   /** Legacy single-service filter; `services` wins when both are present. */
   service: billingServiceKeySchema.optional().catch(undefined),
   services: z
@@ -47,6 +53,7 @@ export function normalizeBillingSearch(search: Record<string, unknown>) {
     tab: parsed.tab ?? "billing",
     section: parsed.section,
     period: parsed.period ?? "30d",
+    usageGroup: parsed.usageGroup,
     services:
       parsed.services ??
       (parsed.service && parsed.service !== "all" ? [parsed.service] : []),

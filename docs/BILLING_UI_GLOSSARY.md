@@ -105,6 +105,15 @@ metric/category combinations are gaps, not inferred zeroes. Changing the period
 retains the chosen chart metrics, comparison dimension and explorer grouping.
 The chart plots selected metrics with measurements in the current period.
 
+The Usage explorer stores **Group by** as `usageGroup` on `/billing` and
+`panelUsageGroup` in the assistant Billing panel. The supported values are
+`service`, `operation`, `model`, `agent`, `layer`, and `metric`. Missing or
+invalid values display Service. A grouping change replaces the current
+history entry. Direct links, reloads, and Back or Forward restore the
+entry's grouping. Changing billing owner clears the grouping for the new
+owner. Closing the Billing panel removes its grouping and preserves the
+assistant's own URL state.
+
 The horizontal axis is categorical, not time. Up to eight categories appear per graph
 page, with a consistent vertical scale across pages and exact hover values. Clearing
 the selection keeps the graph frame and the comparison's available categories on the

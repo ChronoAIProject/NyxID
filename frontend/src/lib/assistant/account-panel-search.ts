@@ -11,6 +11,7 @@ export interface AccountPanelSearch {
   panelTab?: string;
   panelSection?: string;
   panelPeriod?: ReturnType<typeof billingSearchSchema.parse>["period"];
+  panelUsageGroup?: ReturnType<typeof billingSearchSchema.parse>["usageGroup"];
   panelService?: string;
   panelServices?: string[];
   panelAction?: "topup";
@@ -18,7 +19,7 @@ export interface AccountPanelSearch {
 }
 export type AccountPanelParams = Omit<AccountPanelSearch, "panel">;
 export const ACCOUNT_PANEL_KEYS = [
-  "panel", "panelTab", "panelSection", "panelPeriod", "panelService", "panelServices", "panelAction", "panelOwnerId",
+  "panel", "panelTab", "panelSection", "panelPeriod", "panelUsageGroup", "panelService", "panelServices", "panelAction", "panelOwnerId",
 ] as const;
 
 export const validateSettingsSearch = (search: Record<string, unknown>): { tab?: string } => ({
@@ -30,6 +31,7 @@ export function billingPanelSearch(search: AccountPanelSearch) {
     tab: search.panelTab,
     section: search.panelSection,
     period: search.panelPeriod,
+    usageGroup: search.panelUsageGroup,
     service: search.panelService,
     services: search.panelServices,
     action: search.panelAction,
@@ -52,7 +54,7 @@ export function parseAccountPanelSearch(search: Record<string, unknown>): Accoun
   }
   if (search.panel !== "billing") return {};
   const billing = billingSearchSchema.parse({
-    tab: search.panelTab, section: search.panelSection, period: search.panelPeriod,
+    tab: search.panelTab, section: search.panelSection, period: search.panelPeriod, usageGroup: search.panelUsageGroup,
     service: search.panelService, services: search.panelServices, action: search.panelAction, ownerId: search.panelOwnerId,
   });
   return {
@@ -61,6 +63,7 @@ export function parseAccountPanelSearch(search: Record<string, unknown>): Accoun
     ...(billing.section !== undefined ? { panelSection: billing.section } : {}),
     ...(billing.tab !== undefined ? { panelTab: billing.tab } : {}),
     ...(billing.period !== undefined ? { panelPeriod: billing.period } : {}),
+    ...(billing.usageGroup !== undefined ? { panelUsageGroup: billing.usageGroup } : {}),
     ...(billing.service !== undefined ? { panelService: billing.service } : {}),
     ...(billing.services !== undefined ? { panelServices: billing.services } : {}),
     ...(billing.action !== undefined ? { panelAction: billing.action } : {}),
