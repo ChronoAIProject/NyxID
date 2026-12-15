@@ -4079,13 +4079,19 @@ mod tests {
                     .entry(captures[1].to_owned())
                     .or_default()
                     .insert(captures[2].to_owned());
-                if let Some(stem) = std::path::Path::new(label)
+                if let Some((_, module)) = label.rsplit_once("/models/")
+                    && let Some(module) = module.strip_suffix(".rs")
+                {
+                    let module = module.replace('/', "::");
+                    global
+                        .entry(format!("crate::models::{module}::{}", &captures[1]))
+                        .or_default()
+                        .insert(captures[2].to_owned());
+                } else if let Some(stem) = std::path::Path::new(label)
                     .file_stem()
                     .and_then(|s| s.to_str())
                 {
-                    let module = if label.contains("/models/") {
-                        "models"
-                    } else if label.contains("/services/") {
+                    let module = if label.contains("/services/") {
                         "services"
                     } else {
                         "src"
@@ -5579,9 +5585,11 @@ mod tests {
                 }
             }
         }
-        for dir in ["../nyxid-core/src/models", "src/models"] {
-            gather(&root.join(dir), &mut fields, &field_regex);
-        }
+        gather(
+            &root.join("../nyxid-core/src/models"),
+            &mut fields,
+            &field_regex,
+        );
         assert_owner_fields_declared(ENTRIES, &fields);
     }
 
