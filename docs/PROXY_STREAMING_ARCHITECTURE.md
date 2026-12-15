@@ -365,6 +365,8 @@ Two changes combined: switch data chunks to binary frames (eliminates 33% base64
 
 ## Timeout Strategy
 
+The direct HTTP relay without an SSE usage observer finishes usage settlement before signalling an idle timeout as a body error. This preserves a detectable interruption for streamed cache bypasses and oversized responses without a declared length.
+
 | Scenario | Connect | Response | Stream Idle | Max Duration |
 |----------|---------|----------|-------------|--------------|
 | Standard API proxy | 10s | 30s | N/A | N/A |
