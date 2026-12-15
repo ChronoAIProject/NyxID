@@ -34,10 +34,11 @@ and **no hard blocker**:
   database error prevents a complete assessment.
 - No durable activation record exists yet (this is what the heartbeat resolves).
 
-All roster conditions and `old_replicas_not_declared_drained` are **advisory**.
+The shared serving gate treats roster conditions and
+`old_replicas_not_declared_drained` as **advisory**.
 Missing or duplicate declared names, undeclared names, differing or empty rosters,
-and a false drain declaration locally or on any live row never refuse serving,
-publication, enables or recording. They still appear in the legacy strict result.
+and a false drain declaration locally or on any live row appear in the strict
+result. Raw Sandbox finance uses that strict result.
 
 The heartbeat records immediately when the legacy `ready` assessment is clean.
 Otherwise it records after consecutive assessments without a hard blocker across
@@ -109,7 +110,7 @@ Public `/health` remains process health, not a fleet-support signal.
 
 | Field | Meaning |
 | --- | --- |
-| `ready`, `blockers` | Unchanged legacy clean, declared, drained-roster assessment. Pure diagnostic and immediate-recording signal; nothing enforces it. |
+| `ready`, `blockers` | Strict clean, declared, drained-roster assessment. A diagnostic and immediate-recording signal for the shared serving gate. Raw Sandbox finance also enforces it. |
 | `activated`, `active_since` | Durable evidence exists and its first UTC timestamp (null without evidence). |
 | `serving_ready`, `serving_blockers` | Durable activation plus no hard blocker; the sorted blocker list includes `capability_not_activated` until evidence exists. |
 | `serving_with_roster_warnings`, `roster_warnings` | Serving with advisory roster/drain conditions; sorted existing blocker strings, also shown when hard blockers refuse serving. The drain condition is included here so all declaration advisories share the existing report/diagnostic envelope. |
@@ -117,7 +118,11 @@ Public `/health` remains process health, not a fleet-support signal.
 | `expected_replicas`, `live_generations` | Optional local declaration and the observed live-generation count. |
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
-Use `serving_blockers`, not `ready`, to diagnose an unavailable capability.
+Use `serving_blockers` to diagnose the shared serving gate. For
+`billing:sandbox-raw-finance-v1`, inspect `ready`, `blockers` and `activated`.
+Raw financial work requires both strict readiness and activation. A duplicate
+replica name can stop raw finance while `serving_ready=true`. See
+[CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 A missing record with a pending countdown converges automatically. A persistent
 hard blocker identifies the unsupported process, policy issue, or unavailable
 assessment. Recording errors have distinct `Security capability activation
@@ -200,9 +205,9 @@ deleting support evidence only delays it until a heartbeat records it again.
 
 ## Entry points and what requires a clean roster
 
-**Nothing is refused for roster or drain warnings once a capability is recorded.**
-A clean legacy assessment only makes first recording immediate rather than waiting
-90 seconds. Empty rosters and missing declared names can settle too.
+The shared serving gate treats roster and drain warnings as advisory after
+activation. A clean assessment makes first recording immediate. Empty rosters
+and missing declared names can converge after the settle period.
 
 - `require_serving` / `serving_report(...).serving_ready`: user/worker execution,
   model and tariff publication, routes, model-only credentials, model-evidence
@@ -212,6 +217,10 @@ A clean legacy assessment only makes first recording immediate rather than waiti
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
+- `billing:sandbox-raw-finance-v1` uses the strict report. Financial application,
+  delivery and marked-wallet balance publication require `ready=true` and
+  `activated=true`, including a clean declared roster. A duplicate replica name
+  stops those operations. See [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
 revision, validation, funding, entitlement and protocol fences remain unchanged.
