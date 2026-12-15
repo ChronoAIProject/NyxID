@@ -298,6 +298,100 @@ async fn member_fixture(auto: bool) -> (Fixture, MockServer, String, SkillRefere
     (f, upstream, row.id, pin)
 }
 
+async fn finish_member_turn(
+    f: &Fixture,
+    row: &crate::models::assistant_conversation::AssistantConversation,
+) {
+    let result = engine::TurnResult {
+        text: "Done".into(),
+        session_id: None,
+        response_id: None,
+        error: None,
+    };
+    assert!(
+        Box::pin(engine::finish_turn(
+            &f.state.db,
+            row,
+            &row.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &result,
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn org_bound_skill_first_read_after_allow_with_card_id() {
+    first_read_after_allow(true).await;
+}
+
+#[tokio::test]
+async fn org_bound_skill_first_read_after_allow_without_card_id() {
+    first_read_after_allow(false).await;
+}
+
+async fn first_read_after_allow(echo_id: bool) {
+    let (f, upstream, conversation, pin) = member_fixture(true).await;
+    let db = &f.state.db;
+    let row = member_turn(&f, &conversation, None).await;
+    let args = json!({"skill":pin.skill_id});
+    let pending = member_read(&f, &conversation, args.clone(), true).await;
+    assert_eq!(pending["code"], "acknowledgement_required");
+    let id = pending["acknowledgement_id"].as_str().unwrap();
+    finish_member_turn(&f, &row).await;
+    let card = Box::pin(acks::decide(db, &f.member, &conversation, id, true))
+        .await
+        .unwrap();
+    assert_eq!(card.status, "allowed");
+    let resumed = member_turn(&f, &conversation, Some(id)).await;
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+
+    let mut retry = args.clone();
+    if echo_id {
+        retry["acknowledgement_id"] = json!(id);
+    }
+    let page = member_read(&f, &conversation, retry.clone(), false).await;
+    assert_eq!(page["content"], "private-package-content");
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        !requests[0]
+            .headers
+            .contains_key(crate::services::assistant_service_execution::ACK_HEADER)
+    );
+    let replay = member_read(&f, &conversation, retry, true).await;
+    assert_eq!(replay["code"], "acknowledgement_used", "{replay}");
+    finish_member_turn(&f, &resumed).await;
+    member_turn(&f, &conversation, None).await;
+    let fresh = member_read(&f, &conversation, args, true).await;
+    assert_eq!(fresh["code"], "acknowledgement_required");
+    assert_ne!(fresh["acknowledgement_id"], id);
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn org_bound_skill_denied_card_refuses_without_dispatch() {
+    let (f, upstream, conversation, pin) = member_fixture(true).await;
+    let db = &f.state.db;
+    let row = member_turn(&f, &conversation, None).await;
+    let mut args = json!({"skill":pin.skill_id});
+    let pending = member_read(&f, &conversation, args.clone(), true).await;
+    let id = pending["acknowledgement_id"].as_str().unwrap();
+    finish_member_turn(&f, &row).await;
+    Box::pin(acks::decide(db, &f.member, &conversation, id, false))
+        .await
+        .unwrap();
+    member_turn(&f, &conversation, None).await;
+    args["acknowledgement_id"] = json!(id);
+    let refusal = member_read(&f, &conversation, args, true).await;
+    assert_eq!(refusal["code"], "acknowledgement_denied", "{refusal}");
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn org_bound_skill_auto_card_resumes_only_the_approved_download_once() {
     use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME};
@@ -345,28 +439,15 @@ async fn org_bound_skill_auto_card_resumes_only_the_approved_download_once() {
     .await
     .unwrap();
 
-    let result = engine::TurnResult {
-        text: "Waiting for approval".into(),
-        session_id: None,
-        response_id: None,
-        error: None,
-    };
-    assert!(
-        Box::pin(engine::finish_turn(
-            db,
-            &row,
-            &row.credential_api_key_id,
-            &Uuid::new_v4().to_string(),
-            &result
-        ))
-        .await
-        .unwrap()
-        .is_none()
-    );
+    finish_member_turn(&f, &row).await;
     Box::pin(acks::decide(db, &f.member, &conversation, id, true))
         .await
         .unwrap();
     let approved = member_turn(&f, &conversation, Some(id)).await;
+    let mut wrong_card = args.clone();
+    wrong_card["acknowledgement_id"] = json!(Uuid::new_v4());
+    let refusal = member_read(&f, &conversation, wrong_card, true).await;
+    assert_eq!(refusal["code"], "acknowledgement_invalid", "{refusal}");
     let other = member_read(
         &f,
         &conversation,
@@ -388,18 +469,7 @@ async fn org_bound_skill_auto_card_resumes_only_the_approved_download_once() {
             .status,
         "used"
     );
-    assert!(
-        Box::pin(engine::finish_turn(
-            db,
-            &approved,
-            &approved.credential_api_key_id,
-            &Uuid::new_v4().to_string(),
-            &result,
-        ))
-        .await
-        .unwrap()
-        .is_none()
-    );
+    finish_member_turn(&f, &approved).await;
     member_turn(&f, &conversation, Some(id)).await;
     let retry = member_read(&f, &conversation, args, true).await;
     assert_eq!(retry["error"], "acknowledgement_invalid", "{retry}");
