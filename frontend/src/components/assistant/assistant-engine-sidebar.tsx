@@ -2,7 +2,7 @@ import { readGroupInvite, clearGroupInvite } from "@/lib/collaboration-invite";
 import { GroupInviteDialog } from "./collaboration-group-controls";
 import { useConnectionDown } from "@/hooks/use-connection-down";
 import { useRosterActivity } from "@/hooks/use-agent-activity";
-import { useContext, useEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { lazy, Suspense, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { AssistantMobileThreadsContext } from "./assistant-threads-context";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
@@ -11,9 +11,6 @@ import {
   type SidebarAgents,
   type SidebarGroups,
 } from "@/components/assistant/assistant-sidebar";
-import { NewAgentDialog } from "@/components/assistant/nyxbot-agent-forms";
-import { AgentDetailsSheet } from "@/components/assistant/nyxbot-agent-details";
-import { NewGroupDialog } from "@/components/assistant/nyxbot-group-forms";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
   unreadSources,
@@ -36,6 +33,10 @@ import { useAuthStore } from "@/stores/auth-store";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import type { Conversation } from "@/types/assistant";
+
+const NewAgentDialog = lazy(() => import("./nyxbot-agent-forms").then((m) => ({ default: m.NewAgentDialog })));
+const AgentDetailsSheet = lazy(() => import("./nyxbot-agent-details").then((m) => ({ default: m.AgentDetailsSheet })));
+const NewGroupDialog = lazy(() => import("./nyxbot-group-forms").then((m) => ({ default: m.NewGroupDialog })));
 
 export function AssistantEngineSidebar({
   engine,
@@ -252,7 +253,7 @@ export function AssistantEngineSidebar({
         }}
       />
       {inviteToken && nyxagentEnabled ? <GroupInviteDialog token={inviteToken} onClose={closeInvite} onJoined={(group) => {closeInvite(); goTo({ g: group.id });}} /> : null}
-      {creatingGroup ? (
+      {creatingGroup && <Suspense fallback={null}>
         <NewGroupDialog
           returnFocus={creationOpener}
           agents={agents.data?.agents ?? []}
@@ -262,8 +263,8 @@ export function AssistantEngineSidebar({
             goTo({ g: group.id });
           }}
         />
-      ) : null}
-      {creatingAgent ? (
+      </Suspense>}
+      {creatingAgent && <Suspense fallback={null}>
         <NewAgentDialog
           returnFocus={creationOpener}
           owner={creatingAgent}
@@ -273,19 +274,21 @@ export function AssistantEngineSidebar({
             goTo({ c: created.home_conversation_id });
           }}
         />
-      ) : null}
-      <AgentDetailsSheet
-        agentId={detailsAgentId}
-        agents={agents.data?.agents ?? []}
-        open={detailsAgentId !== undefined}
-        onOpenChange={(open) => {
-          if (!open) setDetailsAgentId(undefined);
-        }}
-        onDeleted={() => {
-          setDetailsAgentId(undefined);
-          goTo({});
-        }}
-      />
+      </Suspense>}
+      {detailsAgentId !== undefined && <Suspense fallback={null}>
+        <AgentDetailsSheet
+          agentId={detailsAgentId}
+          agents={agents.data?.agents ?? []}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDetailsAgentId(undefined);
+          }}
+          onDeleted={() => {
+            setDetailsAgentId(undefined);
+            goTo({});
+          }}
+        />
+      </Suspense>}
     </>
   );
 }

@@ -378,6 +378,26 @@ describe("desktop paste chunking and limits", () => {
     }
   });
 
+  it("recognizes an uncertainty pause without claiming text was not inserted", () => {
+    const packet = encodeKind11(id, {
+      tool: "",
+      event: "input_error",
+      input_tool: "type_text",
+      reason: "input_delivery_uncertain",
+      code: 12407,
+      input_paused: true,
+      text_not_inserted: true,
+    });
+    expect(desktopActivity(packet, id)).toBeUndefined();
+    expect(desktopInputError(packet, id)).toEqual({
+      inputTool: "type_text",
+      reason: "input_delivery_uncertain",
+      limitBytes: undefined,
+      code: 12407,
+      inputPaused: true,
+    });
+  });
+
   it("decodes owner input refusal frames without colliding with desktop activity frames", () => {
     const errorPacket = encodeKind11(id, {
       tool: "",

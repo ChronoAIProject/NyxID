@@ -202,6 +202,7 @@ fn excluded_variants_never_accumulate_after_one_hundred_repetitions() {
         AppError::ServicePoolAttemptsExhausted { attempts: vec![] },
         AppError::ServicePoolDeadlineExceeded { attempts: vec![] },
         AppError::AssistantMissingAccess(Box::new(serde_json::json!({}))),
+        AppError::AssistantActionRefusal(Box::new(serde_json::json!({}))),
         AppError::SkillRead(crate::errors::skill_read::SkillReadReason::SkillNotBound),
         crate::errors::voice_start::Stage::ProviderAnswer
             .error(AppError::NotFound("synthetic".into())),

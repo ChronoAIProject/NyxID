@@ -393,6 +393,7 @@ pub const MCP_CATALOG_READ_SCOPE: &str = "mcp:catalog:read";
 /// Delegation scopes that may be configured on downstream and user services.
 /// OAuth-client delegation validation intentionally uses a narrower list.
 pub const SERVICE_DELEGATION_SCOPES: &[&str] = &[
+    crate::services::account_credit_status::READ_SCOPE,
     LLM_PROXY_SCOPE,
     WIDE_PROXY_SCOPE,
     "llm:status",
@@ -790,6 +791,11 @@ fn delegated_request_allowed(
     headers: &HeaderMap,
     scopes: &str,
 ) -> bool {
+    if path == "/api/v1/billing/credit-status" {
+        return method == Method::GET
+            && scope_contains(scopes, crate::services::account_credit_status::READ_SCOPE)
+            && !is_websocket_upgrade(headers);
+    }
     if is_delegated_native_path(path) {
         return true;
     }

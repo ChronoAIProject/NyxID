@@ -87,7 +87,8 @@ impl Runtime {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(runtime) = contexts.runtimes.remove(&id) {
+            if let Some(runtime) = contexts.runtimes.get(&id).cloned() {
+                runtime.release_owner_control().await?;
                 if let Some(driver) = &runtime.driver {
                     driver.stop().await;
                 }
@@ -95,8 +96,7 @@ impl Runtime {
                     browser.stop().await;
                 }
                 runtime.dev_browser.lock().await.take();
-                runtime.desktop.session.lock().await.take();
-                runtime.dev_desktop.session.lock().await.take();
+                contexts.runtimes.remove(&id);
             }
         }
         for uid in users {
@@ -166,6 +166,7 @@ impl Runtime {
             // profile generation is opened. Old directory/UID tombstones remain.
             // Parent authority admission already cancels the old revision.
             // Do not stop unrelated agents sharing the node-wide turn registry.
+            runtime.release_owner_control().await?;
             if let Some(driver) = &runtime.driver {
                 driver.stop().await;
             }
@@ -173,8 +174,6 @@ impl Runtime {
                 browser.stop().await;
             }
             runtime.dev_browser.lock().await.take();
-            runtime.desktop.session.lock().await.take();
-            runtime.dev_desktop.session.lock().await.take();
             self.kill_context_uid(runtime.browser_identity.uid).await?;
             if let Some(dev) = &runtime.dev_identity {
                 self.kill_context_uid(dev.uid).await?;

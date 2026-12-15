@@ -116,6 +116,11 @@ export function LoginConnectionChoices({
         <Link2 className="size-3" />
         {choices.length ? t("Use an existing connection") : t("Not connected")}
       </p>
+      {choices.length > 0 && (
+        <p className="text-11 text-muted-foreground">
+          {t("Choosing a connection grants its provider permissions and keeps your NyxID sign-in.")}
+        </p>
+      )}
       {choices.map(({ service, connection, permissions, ready, status, extras }) => {
         const implied =
           selection.allowAll || selection.impliedIds.includes(service.id);
@@ -130,6 +135,7 @@ export function LoginConnectionChoices({
             className={`flex cursor-pointer items-start gap-2 rounded-md border p-2 ${checked ? "border-primary/30 bg-primary/5" : "border-transparent hover:bg-muted/40"}`}
           >
             <Checkbox
+              data-consent-connection
               aria-label={t("Grant connection {{name}}", { name: `${connection.label || service.name} (${owner})` })}
               disabled={disabled || implied || (!ready && !checked)}
               checked={checked}

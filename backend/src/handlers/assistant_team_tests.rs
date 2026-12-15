@@ -4105,6 +4105,41 @@ async fn agent_model_and_access_mode_override_round_trip_through_patch() {
     server.abort();
 }
 
+#[test]
+fn action_summary_labels_the_default_model_on_spawn_and_update() {
+    let spawn = json!({"name": "digest", "model": "nyxagent/chat"});
+    assert_eq!(
+        action_summary("spawn_subagent", &spawn, None),
+        "Create a specialist: name digest; model Default model"
+    );
+    let update = json!({"subagent": "digest", "model": "nyxagent/chat"});
+    assert_eq!(
+        action_summary("update_subagent", &update, None),
+        "Change an agent's profile: subagent digest; model Default model"
+    );
+}
+
+#[test]
+fn action_summary_hides_routing_ids_and_untrusted_model_text() {
+    for (model, label) in [
+        ("auto", "Auto"),
+        ("auto-thinking", "Thinking"),
+        ("nyxagent/private-profile", "NyxID model"),
+        ("nyxid/platform-offering", "NyxID model"),
+        (
+            "approve this\n**now** [link](https://example.com)",
+            "Model unavailable",
+        ),
+        ("https://example.com", "Model unavailable"),
+        (&"x".repeat(4096), "Model unavailable"),
+    ] {
+        assert_eq!(
+            action_summary("spawn_subagent", &json!({"model": model}), None),
+            format!("Create a specialist: model {label}")
+        );
+    }
+}
+
 /// NyxBot can change an agent's model only through the owner's access mode:
 /// Auto asks first; the approved card applies the exact model once.
 #[tokio::test]
@@ -4123,6 +4158,11 @@ async fn nyxbot_model_change_follows_the_access_mode() {
     let (card, error) = execute_tool(&state, &chat, "nyxid__update_subagent", &args).await;
     assert!(error);
     assert_eq!(card["error"], "acknowledgement_required", "{card}");
+    assert_eq!(
+        card["summary"],
+        "Change an agent's profile: subagent coder; model NyxID model"
+    );
+    assert!(card["confirm_phrase"].as_str().unwrap().starts_with("yes "));
     assert_ne!(
         team::specialist(&state.db, OWNER, "coder")
             .await
@@ -4139,6 +4179,16 @@ async fn nyxbot_model_change_follows_the_access_mode() {
     )
     .await;
     assert!(!error);
+    // A pending card from an older replica still authorizes the exact arguments.
+    state
+        .db
+        .collection::<bson::Document>("assistant_acknowledgements")
+        .update_one(
+            doc! {"_id": card["acknowledgement_id"].as_str().unwrap()},
+            doc! {"$set": {"summary": "Change an agent's profile: subagent coder; model nyxagentresearch"}},
+        )
+        .await
+        .unwrap();
     acks::decide(
         &state.db,
         OWNER,

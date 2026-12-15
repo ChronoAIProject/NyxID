@@ -224,6 +224,12 @@ const ASSISTANT_AVATARS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const OWN_MODEL_KEYS: FeatureFlagDef = FeatureFlagDef {
+    key: super::assistant_platform_model::own::FLAG,
+    description: "Use personal inference connections for explicitly selected NyxBot models.",
+    default_enabled: false,
+};
+
 const ASSISTANT_MODEL_POLICY_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::assistant_model_policy::FLAG,
     description: "Apply scoped model choices and Auto routing at turn admission.",
@@ -594,6 +600,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_POLICY_FLAG,
+    OWN_MODEL_KEYS,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -682,6 +689,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     NYXAGENT_ENGINE_FLAG,
     ASSISTANT_AVATARS_FLAG,
     ASSISTANT_MODEL_POLICY_FLAG,
+    OWN_MODEL_KEYS,
     ASSISTANT_MODEL_CONTROLS_FLAG,
     ASSISTANT_WORKSPACE_PREVIEW_FLAG,
     ASSISTANT_CMA_SANDBOXES_FLAG,
@@ -3903,6 +3911,7 @@ mod tests {
                 "assistant:nyxagent-engine",
                 "assistant:avatars",
                 "assistant:model-policy",
+                "assistant:own-model-keys",
                 "assistant:model-controls",
                 "assistant:workspace-preview",
                 "assistant:cma-sandboxes",

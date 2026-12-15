@@ -89,6 +89,9 @@ pub struct MachineProfile {
     /// Queued owner desktop input with fast insertion of unmapped text.
     #[serde(default)]
     pub owner_paste_chunks: bool,
+    /// Echoes desktop takeover IDs and the acknowledged controller revision.
+    #[serde(default)]
+    pub takeover_correlation: bool,
     #[serde(default)]
     pub guest_handoff_v1: bool,
     /// Absent on old nodes; never inferred from protocol v2 alone.
@@ -299,6 +302,7 @@ mod exact_cancel_tests {
         let old: MachineProfile =
             serde_json::from_value(serde_json::json!({"version": 1})).unwrap();
         assert!(!old.owner_paste_chunks);
+        assert!(!old.takeover_correlation);
     }
 
     #[test]

@@ -158,7 +158,8 @@ The [backend error registry](../nyxid-core/src/errors/mod.rs) owns numeric
 assignments, HTTP statuses and stable error keys. Use the response `error`
 key to distinguish assigned numeric collisions. In particular, billing and
 connect links share 11300–11304, and OAuth authority and security readiness
-share 12900.
+share 12900. See [Machine error codes](MACHINE_NODES.md#d10-errors) for machine
+operations and live desktop control refusals.
 
 | Code | Key                        | HTTP Status | Description                              |
 |------|----------------------------|-------------|------------------------------------------|
@@ -1563,6 +1564,9 @@ curl -X POST http://localhost:3001/api/v1/api-keys/a1b2c3d4-e5f6-7890-abcd-ef123
 
 List all active downstream services. Supports optional filtering by service category.
 
+`services[].auth_method` returns the stored service value, and the effective
+template value follows the rules in [Catalog Endpoint Discovery](API_DISCOVERY.md#catalog-endpoint-discovery).
+
 **Auth:** Required
 
 **Query Parameters:**
@@ -2828,8 +2832,8 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `provider_config_id` | string   | Yes      | ID of the provider configuration                                         |
 | `required`           | boolean  | Yes      | If `true`, proxy fails when user has no token for this provider          |
 | `scopes`             | string[] | No       | Specific OAuth scopes this service needs from the provider               |
-| `injection_method`   | string   | Yes      | How to inject the token: `bearer`, `header`, or `query`                  |
-| `injection_key`      | string   | No       | Header name or query param. Defaults: `Authorization` (bearer), `X-API-Key` (header), `api_key` (query) |
+| `injection_method`   | string   | Yes      | Token injection method. Accepts `bearer`, `header`, `query`, or `path`.   |
+| `injection_key`      | string   | For `path` except `telegram-bot` | Header name, query parameter, or path prefix. |
 
 **Injection Method Defaults:**
 
@@ -2838,6 +2842,11 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `bearer`            | `Authorization`         | Adds `Authorization: Bearer <token>`  |
 | `header`            | `X-API-Key`             | Adds `<injection_key>: <token>`       |
 | `query`             | `api_key`               | Appends `?<injection_key>=<token>`    |
+| `path`              | None (`bot` for `telegram-bot`) | Prepends `<injection_key><token>` as a segment of the forwarded path. |
+
+For `path`, supply a nonblank `injection_key` without whitespace, `/`, `\`, `?`,
+`#`, NUL, `..`, or `%`. NyxID sets the method to `path` and the key to `bot` for
+`telegram-bot` requirements.
 
 **Blocked Injection Keys:** The following header names are blocked for security: `host`, `authorization`, `cookie`, `set-cookie`, `transfer-encoding`, `content-length`, `connection`, `x-forwarded-for`, `x-forwarded-host`, `x-real-ip`.
 
@@ -4278,7 +4287,8 @@ Read-only catalog of available service templates for users.
 
 #### GET /api/v1/catalog
 
-List all available service templates from the admin-managed catalog.
+List available service templates from the admin-managed catalog. See
+[catalog filters and pagination](API_DISCOVERY.md#catalog-endpoint-discovery).
 
 **Auth:** Session cookie, human access token, general `nyx_` or scoped/platform `nyxid_ag_` API key (via `X-API-Key` or `Authorization: Bearer`; no proxy scope required). Scheduled-invocation keys, service accounts, and relay tokens are rejected. Delegated tokens retain the existing exact `account:read` GET exception.
 
@@ -9683,6 +9693,16 @@ HTTP 409 `conflict`. Read the current policy and review the draft before saving
 again. With the authoring flag off or fleet readiness blocked, PUT returns
 HTTP 403 `org_agent_access_authoring_unavailable`. The Admin can still read
 the saved lists. See [organization specialist agents](ORG_AGENTS.md).
+
+## Assistant credit notice
+
+`GET /api/v1/assistant/nyxagent/credit-notice` requires a first-party human.
+Supply `agent_id` and either the existing `conversation_id` or a draft
+`model`. The private, non-cacheable response contains `level` (low,
+exhausted, sufficient or null), `available` (exact decimal string when low),
+`valid_for_ms` and `own_key`. A null level supplies no balance evidence.
+An ineligible route returns null. The read creates no financial state.
+See [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
 
 ## Assistant setup handoff presentation
 

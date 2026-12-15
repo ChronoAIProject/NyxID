@@ -75,6 +75,7 @@ impl AppError {
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
+            | Self::AssistantActionRefusal(_)
             | Self::Conflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
@@ -140,6 +141,8 @@ impl AppError {
             | Self::MachineComputerUnavailable
             | Self::MachineOwnerInControl
             | Self::MachineBrowserUnavailable
+            | Self::MachineDesktopLeaseActive { .. }
+            | Self::MachineDesktopInputUncertain(_)
             | Self::MachineDriverRestarting
             | Self::MachineDisplayUnavailable
             | Self::MachineTurnStopped

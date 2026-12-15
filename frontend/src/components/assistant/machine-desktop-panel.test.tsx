@@ -6,7 +6,7 @@ import { getAssistantIdentityUserId, transitionAssistantIdentity } from "@/lib/a
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { MachineDesktopPanel } from "./machine-desktop-panel";
-const { contexts } = vi.hoisted(() => ({ contexts: vi.fn() }));
+const { contexts, access } = vi.hoisted(() => ({ contexts: vi.fn(), access: vi.fn() }));
 vi.mock("@/hooks/use-public-config", () => ({
   usePublicConfig: () => ({ data: { node_ws_url: "https://nyxid.example" } }),
 }));
@@ -15,6 +15,7 @@ vi.mock("@/hooks/use-machines", () => ({
 }));
 vi.mock("@/hooks/use-machine-access", () => ({
   useMachineContexts: contexts,
+  useMachineAccess: access,
 }));
 class Socket {
   static OPEN = 1;
@@ -39,6 +40,7 @@ class Socket {
 }
 beforeEach(() => {
   contexts.mockReturnValue({ data: [], isError: false });
+  access.mockReturnValue({ data: [] });
   Socket.instances = [];
   vi.stubGlobal("WebSocket", Socket);
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
@@ -83,6 +85,35 @@ it("offers reconnect immediately on an error and cancels the stall timer on conn
   act(() => vi.advanceTimersByTime(9000));
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
+it("shows only the current request across takeover, hand-back and reconnect", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  render(<MachineDesktopPanel nodeId="node" reason="Old request" />);
+  const socket = Socket.instances[0]!;
+  act(() => socket.message({ type: "connected", session_id: "id", controller: "requested", reason: "Please sign in" }));
+  await drawFullFrame(socket, setupPresentation(screen.getByLabelText(/Machine screen/)));
+  expect(screen.getByText(/Please sign in/)).toBeVisible();
+  for (const controller of ["taking", "owner", "returning", "agent"]) {
+    act(() => socket.message({ type: "state", controller, controls: false, reason: "Please sign in" }));
+    expect(screen.queryByText(/NyxBot needs you/)).toBeNull();
+  }
+  act(() => socket.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1000));
+  act(() => Socket.instances[1]!.message({ type: "connected", session_id: "id", controller: "agent", reason: "Old request" }));
+  expect(screen.queryByText(/NyxBot needs you/)).toBeNull();
+});
+
+it("offers Dev in a separated context only with developer browser access", () => {
+  contexts.mockReturnValue({ data: [{ context_id: "ctx", agent_id: "agent", agent_name: "Bot" }] });
+  const panel = () => <MachineDesktopPanel nodeId="node" initialContextId="ctx" />;
+  access.mockReturnValue({ data: [{ node_id: "node", capabilities: { developer_browser: false } }] });
+  const view = render(panel());
+  expect(screen.queryByRole("button", { name: "Dev browser" })).toBeNull();
+  access.mockReturnValue({ data: [{ node_id: "node", capabilities: { developer_browser: true } }] });
+  view.rerender(panel());
+  expect(screen.getByRole("button", { name: "Dev browser" })).toBeEnabled();
+});
+
 it("watches, requests control, protects owner input, and hands back with a note", async () => {
   const view = render(
     <MachineDesktopPanel
@@ -904,10 +935,20 @@ it("preserves exact frame sequence order for Ctrl+L followed immediately by URL 
   );
 });
 
-it("refuses a long paste on a connection without chunk support and accepts a smaller retry", async () => {
+it.each([undefined, false])("refuses a long paste after reconnecting with chunk support %s", async (ownerPasteChunks) => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
   render(<MachineDesktopPanel nodeId="node" />);
-  const socket = Socket.instances[0]!;
-  act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+  const first = Socket.instances[0]!;
+  act(() => first.message({
+    type: "connected", session_id: desktopSession, controller: "agent", owner_paste_chunks: true,
+  }));
+  act(() => first.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1000));
+  const socket = Socket.instances[1]!;
+  act(() => socket.message({
+    type: "connected", session_id: desktopSession, controller: "agent", owner_paste_chunks: ownerPasteChunks,
+  }));
   const canvas = screen.getByLabelText(/Machine screen/);
   await grantControl(socket, canvas);
 
@@ -920,13 +961,16 @@ it("refuses a long paste on a connection without chunk support and accepts a sma
   expect(alert).toHaveTextContent(/250/);
   expect(alert).toHaveTextContent(/update/i);
 
-  pasteText(canvas, "short note");
+  const singleFrame = "a".repeat(8192);
+  pasteText(canvas, singleFrame);
+  pasteText(canvas, singleFrame);
   fireEvent.keyDown(canvas, { key: "Tab" });
   fireEvent.keyDown(canvas, { key: "Enter" });
   expect(decodeInputFrames(socket).map((frame) => [frame.sequence, frame.arguments])).toEqual([
-    [1n, { text: "short note" }],
-    [2n, { key: "TAB" }],
-    [3n, { key: "ENTER" }],
+    [1n, { text: singleFrame }],
+    [2n, { text: singleFrame }],
+    [3n, { key: "TAB" }],
+    [4n, { key: "ENTER" }],
   ]);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
@@ -1057,7 +1101,7 @@ it("tracks bytes already typed in the current field across heartbeats and resets
 });
 
 it("surfaces node input refusal frames while in control without disconnecting the panel", async () => {
-  render(<MachineDesktopPanel nodeId="node" />);
+  render(<MachineDesktopPanel nodeId="input-refusals-node" />);
   const socket = Socket.instances[0]!;
   act(() =>
     socket.message({
@@ -1127,6 +1171,18 @@ it("surfaces node input refusal frames while in control without disconnecting th
       data: makeRefusal({
         tool: "",
         event: "input_error",
+        input_tool: "type_text",
+        reason: "input_refused",
+      }),
+    }),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
+
+  act(() =>
+    socket.onmessage?.({
+      data: makeRefusal({
+        tool: "",
+        event: "input_error",
         input_tool: "press_key",
         reason: "redactor_full",
       }),
@@ -1135,18 +1191,6 @@ it("surfaces node input refusal frames while in control without disconnecting th
   expect(screen.getByRole("alert")).toHaveTextContent(/limit for hiding typed text from the agent/i);
   expect(screen.getByRole("alert")).toHaveTextContent(/restart the NyxID node on this machine/i);
   expect(screen.getByRole("alert")).toHaveTextContent(/agent may then see text typed before the restart/i);
-
-  act(() =>
-    socket.onmessage?.({
-      data: makeRefusal({
-        tool: "",
-        event: "input_error",
-        input_tool: "type_text",
-        reason: "input_refused",
-      }),
-    }),
-  );
-  expect(screen.getByRole("alert")).toHaveTextContent(/partial text/i);
 });
 
 it("warns without sending partial chunks when the WebSocket buffer is full", async () => {
@@ -1176,7 +1220,7 @@ async function grantDesktopControl(socket: Socket, canvas: HTMLElement) {
   socket.send.mockClear();
 }
 
-async function setupCursorInput(grant = true) {
+async function setupCursorInput(grant = true, correlation = false) {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const view = render(<MachineDesktopPanel nodeId="node" />);
   const canvas = screen.getByLabelText<HTMLCanvasElement>(/Machine screen/);
@@ -1189,7 +1233,9 @@ async function setupCursorInput(grant = true) {
   expect(socket.send).not.toHaveBeenCalled();
   if (grant) await grantDesktopControl(socket, canvas);
   else {
-    act(() => socket.message({ type: "connected", session_id: desktopSession, controller: "agent" }));
+    act(() => socket.message({
+      type: "connected", session_id: desktopSession, controller: "agent", takeover_correlation: correlation,
+    }));
     await drawFullFrame(socket, setupPresentation(canvas));
   }
   return { view, canvas, socket, move };
@@ -1345,6 +1391,90 @@ it.each([false, true])("rejects moves after Hand back while its reply is pending
   expect(sentDesktopInputs(socket)).toEqual([
     { tool: "move_cursor", arguments: { x: 10, y: 10 } },
   ]);
+});
+
+function requestTakeover(socket: Socket): string {
+  fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+  const command = JSON.parse(socket.send.mock.lastCall![0]) as { takeover_id: string };
+  return command.takeover_id;
+}
+
+const ownerState = { type: "state", controller: "owner", controls: true };
+
+it("keeps a correlated takeover pending through unrelated errors and ignores late refusals", async () => {
+  const { socket, move } = await setupCursorInput(false, true);
+  const first = requestTakeover(socket);
+  act(() => socket.message({ type: "error", message: "Stop failed" }));
+  expect(screen.getByText(/Waiting for control/)).toBeVisible();
+  expect(first).toMatch(/^[0-9a-f-]{36}$/);
+  act(() => socket.message({ type: "error", takeover_id: first, message: "Takeover refused" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Takeover refused");
+  expect(screen.queryByText(/Waiting for control/)).toBeNull();
+  const second = requestTakeover(socket);
+  expect(second).not.toBe(first);
+  act(() => socket.message({ type: "error", takeover_id: first, message: "Late refusal" }));
+  act(() => socket.message({ ...ownerState, takeover_id: first, grant_id: "1" }));
+  act(() => socket.message({ ...ownerState, grant_id: "2" }));
+  act(() => socket.message(ownerState));
+  move(5);
+  expect(sentDesktopInputs(socket)).toEqual([]);
+  expect(screen.getByText(/Waiting for control/)).toBeVisible();
+  act(() => socket.message({ ...ownerState, takeover_id: second, grant_id: "2" }));
+  act(() => socket.message({ type: "error", takeover_id: second, message: "Duplicate refusal" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  move(10);
+  move(20);
+  act(() => socket.message({ ...ownerState, grant_id: "2" }));
+  act(() => vi.advanceTimersByTime(40));
+  expect(sentDesktopInputs(socket)).toHaveLength(2);
+});
+
+it("rejects a retired grant during a new takeover and stops input on transfer", async () => {
+  const { socket, canvas } = await setupCursorInput(false, true);
+  const old = { ...ownerState, takeover_id: requestTakeover(socket), grant_id: "9007199254740992" };
+  act(() => socket.message(old));
+  await act(async () => fireEvent.submit(screen.getByRole("button", { name: "Hand back" }).closest("form")!));
+  act(() => socket.message({ type: "state", controller: "agent", controls: false }));
+  const current = requestTakeover(socket);
+  act(() => socket.message(old));
+  act(() => socket.message({ ...old, takeover_id: current }));
+  fireEvent.keyDown(canvas, { key: "x" });
+  expect(sentDesktopInputs(socket)).toEqual([]);
+  const grant = { ...ownerState, takeover_id: current, grant_id: "9007199254740993" };
+  act(() => socket.message(grant));
+  act(() => socket.message(old));
+  fireEvent.keyDown(canvas, { key: "ArrowLeft" });
+  act(() => socket.message({
+    ...ownerState, controls: false, grant_id: "9007199254740994",
+    control_wait: { kind: "lease_active", retry_after_ms: 1_500 },
+  }));
+  act(() => socket.message({ ...grant, control_wait: { kind: "none" } }));
+  fireEvent.keyDown(canvas, { key: "y" });
+  expect(screen.getByRole("button", { name: "Take control" })).toBeDisabled();
+  expect(screen.getByText("Owner in control in another tab")).toBeVisible();
+  expect(sentDesktopInputs(socket)).toEqual([{ tool: "press_key", arguments: { key: "LEFT" } }]);
+});
+
+it("requires a matching takeover on the replacement socket even for the same desktop session", async () => {
+  const { socket, canvas } = await setupCursorInput(false, true);
+  const old = { ...ownerState, takeover_id: requestTakeover(socket), grant_id: "1" };
+  act(() => socket.message(old));
+  act(() => socket.onclose?.({ code: 1006 }));
+  act(() => vi.advanceTimersByTime(1500));
+  const next = Socket.instances[1]!;
+  act(() => next.message({
+    type: "connected", session_id: desktopSession, controller: "owner", takeover_correlation: true,
+  }));
+  await drawFullFrame(next, setupPresentation(canvas));
+  act(() => next.message(old));
+  fireEvent.keyDown(canvas, { key: "x" });
+  const current = requestTakeover(next);
+  act(() => next.message(old));
+  fireEvent.keyDown(canvas, { key: "y" });
+  expect(sentDesktopInputs(next)).toEqual([]);
+  act(() => next.message({ ...ownerState, takeover_id: current, grant_id: "2" }));
+  fireEvent.keyDown(canvas, { key: "z" });
+  expect(sentDesktopInputs(next)).toHaveLength(1);
 });
 
 it("sends only one pending Take control and keeps same-grant heartbeat movement", async () => {

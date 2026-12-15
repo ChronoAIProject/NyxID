@@ -13,6 +13,8 @@ import { useAccountPanel } from "@/hooks/use-account-panel";
 import { isAssistantShellRoute } from "@/lib/assistant/account-panel-search";
 import { CAPACITY_ACKNOWLEDGEMENT, formatCapacityWait } from "@/lib/assistant/capacity-wait";
 import { billingError } from "@/lib/assistant/billing-error";
+import { CreditContext } from "@/hooks/use-credit-notice";
+import { CreditActions } from "./credit-notice";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   createContext,
@@ -823,6 +825,7 @@ export function ChatMessageBubble({
   const streaming = message.status === "streaming";
   const handoffController = useContext(NyxBotHandoffContext);
   const replyAvatar = useContext(ReplyAvatarContext);
+  const credit = useContext(CreditContext);
   const capacityNote = streaming && message.systemNote === "capacity_wait";
   const [retrying, setRetrying] = useState(false);
   const [retryConfirmed, setRetryConfirmed] = useState(false);
@@ -909,7 +912,8 @@ export function ChatMessageBubble({
   const toolStartedAt = message.turnStatus?.phase === "tool"
     ? message.turnStatus.toolStartedAt
     : undefined;
-  const billing = message.status === "error" ? billingError(message.errorCode) : undefined;
+  const insufficient = message.errorCode === "insufficient_credits" && credit !== undefined;
+  const billing = message.status === "error" ? billingError(message.errorCode, credit?.own_key) : undefined;
   const errorMessage = billing?.message ?? message.error;
   const showFeedback = Boolean(
     feedbackEnabled &&
@@ -962,13 +966,15 @@ export function ChatMessageBubble({
             <div className={BANNER_ROW}>
               <CircleAlert aria-hidden className="h-3.5 w-3.5 shrink-0" />
               <div className="min-w-0">
-                {billing ? <p className="font-medium">{billing.title}</p> : null}
-                <p>{errorMessage}</p>
+                {billing ? <p className="font-medium">{translateUi(billing.title)}</p> : null}
+                <p>{billing ? translateUi(billing.message) : errorMessage}</p>
               </div>
             </div>
           </div>
         ) : null}
-        {billing?.openBilling ? (
+        {billing?.openBilling && insufficient ? (
+          credit && <CreditActions ownKey={credit.own_key} />
+        ) : billing?.openBilling ? (
           <BillingRemedy />
         ) : null}
         {message.status === "error" && message.errorDetail ? (
@@ -1152,12 +1158,12 @@ export function ChatMessageEntry({
   useUiTranslation();
   if (
     message.role === "system" &&
-    message.id.startsWith("nyxagent-context-reset:")
+    (message.id.startsWith("nyxagent-context-reset:") || message.id.startsWith("machine-handoff:"))
   ) {
     return (
       <p
         role="note"
-        aria-label={translateUi("Conversation context reset")}
+        aria-label={message.id.startsWith("nyxagent-context-reset:") ? translateUi("Conversation context reset") : undefined}
         className="text-13 text-text-tertiary"
       >
         {message.content}

@@ -323,7 +323,7 @@ pub enum OrnnOutcome {
     Ok(Vec<u8>),
     /// Refused by NyxID before the proxy was called.
     LocalRefusal(OrnnLocalRefusal),
-    /// NyxID failed before the proxy was called (lookup or identity error).
+    /// NyxID lookup, identity or policy refusal before upstream dispatch.
     LocalError(AppError),
     /// A complete non-2xx response. `code` is `Unknown` when the problem body
     /// was absent, unreadable or oversized.
@@ -367,8 +367,8 @@ impl OrnnOutcome {
         }
     }
 
-    /// The non-publication contract: every error keeps the status and message
-    /// that skill reads, catalog/preview and runtime package reads always had.
+    /// Preserve typed local refusals through native reads. Only sanitized
+    /// diagnostics may cross the adapter boundary for provider failures.
     pub fn into_app_result(self) -> AppResult<Vec<u8>> {
         match self {
             Self::Ok(bytes) => Ok(bytes),

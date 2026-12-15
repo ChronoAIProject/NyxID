@@ -19,7 +19,8 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { NyxAgentModel } from "@/schemas/assistant-nyxagent";
-import { componentLabel } from "@/schemas/platform-models";
+import { translateUi } from "@/i18n/use-ui-translation";
+import { componentLabel, type OwnProvider } from "@/schemas/platform-models";
 import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
@@ -473,6 +474,7 @@ export function useStopNyxBotChannelThread() {
 /** The models NyxAgent offers this owner. */
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
   const userId = useAuthStore((state) => state.user?.id);
+  const ownEnabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
   const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
   const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const legacy = useQuery({
@@ -486,10 +488,12 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
     queryKey: [...nyxBotQueryKeys.models(userId), "platform", context?.conversationId ?? null, context?.agentId ?? null],
     queryFn: async () => {
       const rows: NyxAgentModel[] = [];
+      let providers: OwnProvider[] | undefined;
       const seen = new Set<string>();
       let after: string | undefined;
       do {
         const page = await nyxBotApi.platformModels(context, after);
+        if (!after) providers = page.own_key_providers;
         for (const model of page.models) {
           // The assistant manifest selects the default tariff; other variants
           // cannot advertise prices or image support for this selection.
@@ -506,7 +510,7 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
         if (after && seen.has(after)) throw new Error("Model pagination did not advance");
         if (after) seen.add(after);
       } while (after);
-      return rows;
+      return {rows, providers};
     },
     enabled: enabled && Boolean(userId) && platformEnabled,
     retry: false,
@@ -514,12 +518,18 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
   });
   // A platform outage never hides or authorizes legacy profiles. Cached platform
   // names cannot survive flag-off, actor changes or a failed live refresh.
-  const data = legacy.data && [...legacy.data, ...(platformEnabled && !platform.isError ? platform.data ?? [] : [])];
+  const page = platformEnabled && !platform.isError ? platform.data : undefined;
+  const ownProviders = ownEnabled ? page?.providers : undefined;
+  const personal: NyxAgentModel[] = ownProviders?.flatMap(p => p.connections.flatMap(c => c.models.map(m => ({
+    id:m.id, label:[m.name,c.label,translateUi("Your key")].join(" · "),available:true,
+    input_modalities:c.declaration?.images ? ["text","image"] : ["text"],
+  })))) ?? [];
+  const data = legacy.data && [...legacy.data, ...(page?.rows ?? []), ...personal];
   if (data && policy) {
     const order = (row: NyxAgentModel) => row.id === "auto" ? -1 : row.policy_order ?? Number.MAX_SAFE_INTEGER;
     data.sort((a, b) => order(a) - order(b));
   }
-  return { ...legacy, data };
+  return { ...legacy, data, ownProviders };
 }
 
 /** Select a thread's model; refreshes the thread and its agent's thread list. */
