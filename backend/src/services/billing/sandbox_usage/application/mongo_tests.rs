@@ -3,8 +3,9 @@ use serde_json::json;
 
 use crate::models::{
     billing_ledger::COLLECTION_NAME as LEDGER, billing_wallet::COLLECTION_NAME as WALLETS,
-    sandbox_usage::FactApplicationStatus,
+    sandbox_usage::FactApplicationStatus, security_replica::COLLECTION_NAME as REPLICAS,
 };
+use crate::services::security_readiness_service::{ready_test_replica, stop_test_replica};
 
 use super::*;
 use crate::services::billing::sandbox_usage::{
@@ -284,6 +285,7 @@ async fn applies_exact_exposure_once_across_epochs_and_corrections() {
             .unwrap()
             .unwrap()
     };
+    ready_test_replica(&db).await;
     let snapshot = read_wallet().await;
     let partial_provider_balance = wallet
         .balance_credits
@@ -306,6 +308,32 @@ async fn applies_exact_exposure_once_across_epochs_and_corrections() {
         .unwrap();
     let snapshot = read_wallet().await;
     let settled_provider_balance = persisted.available_credits().unwrap();
+    stop_test_replica(&db).await;
+    let removed = db
+        .collection::<Document>(REPLICAS)
+        .delete_one(doc! {"_id": "test-process"})
+        .await
+        .unwrap();
+    assert_eq!(removed.deleted_count, 1);
+    let wallets = db.collection::<Document>(WALLETS);
+    let wallet_filter = doc! {"_id": &wallet.id};
+    let before_deferred = wallets
+        .find_one(wallet_filter.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        super::super::super::webhook::apply_balance(&db, &snapshot, settled_provider_balance, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        wallets.find_one(wallet_filter).await.unwrap().unwrap(),
+        before_deferred
+    );
+
+    ready_test_replica(&db).await;
     assert!(
         super::super::super::webhook::apply_balance(&db, &snapshot, settled_provider_balance, None)
             .await
@@ -327,6 +355,7 @@ async fn applies_exact_exposure_once_across_epochs_and_corrections() {
         2
     );
 
+    stop_test_replica(&db).await;
     db.drop().await.unwrap();
 }
 
