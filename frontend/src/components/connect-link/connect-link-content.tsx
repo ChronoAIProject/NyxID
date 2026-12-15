@@ -5,6 +5,7 @@ import type { CredentialVerification } from "@/schemas/credential-verification";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useCatalogEntry } from "@/hooks/use-keys";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
 import { ConnectionIdentityHeading } from "@/components/shared/connection-identity-heading";
 import { ConnectLinkDetailRow } from "@/components/shared/connection-detail-row";
@@ -123,11 +124,12 @@ function ConnectLinkSession({
     embedded && oauthLinkId !== null,
   );
   const [platformChoice, setPlatformChoice] = useState<boolean | null>(null);
+  const custom = preview.data?.connect_method === "custom";
   const { data: catalog } = useCatalogEntry(
-    isAuthenticated ? preview.data?.service_slug : undefined,
+    isAuthenticated && !custom ? preview.data?.service_slug : undefined,
   );
   const platformAvailable = Boolean(
-    catalog?.platform_key?.available && !preview.data?.scopes.length,
+    !custom && catalog?.platform_key?.available && !preview.data?.scopes.length,
   );
   const usePlatformKey =
     platformAvailable &&
@@ -297,7 +299,7 @@ function ConnectLinkSession({
       const selected = { use_platform_key: usePlatformKey };
       const result = await complete.mutateAsync({
         token,
-        values: usePlatformKey ? selected : { ...values, ...selected },
+        values: custom ? values : usePlatformKey ? selected : { ...values, ...selected },
       });
       if (!mountedRef.current) return;
       if (result.status === "oauth_required" && result.authorization_url) {
@@ -487,7 +489,8 @@ function ConnectLinkSession({
       {status && status !== "pending" ? (
         <TerminalPanel
           status={status}
-          savedCredential={!usePlatformKey && preview.data?.connect_method === "api_key"}
+          savedCredential={!usePlatformKey && (preview.data?.connect_method === "api_key" ||
+            (custom && preview.data?.auth_method !== "none"))}
           credentialVerification={complete.data?.credential_verification}
           serviceName={preview.data?.service_name}
           callbackUrl={callback ?? null}
@@ -517,14 +520,16 @@ function ConnectLinkSession({
                 {preview.data.assistant_intent_locked ? (
                   <p className="text-14 text-muted-foreground">{preview.data.use_platform_key ? translateUi("Use the NyxID platform connection. This link's intent is fixed.") : translateUi("Connect your own personal account. This link's intent is fixed.")}</p>
                 ) : null}
-                <ConnectionIdentityHeading
+                {custom ? (
+                  <CustomDestination preview={preview.data} />
+                ) : <ConnectionIdentityHeading
                   className="connection-card-heading"
                   serviceSlug={preview.data.service_slug}
                   serviceName={preview.data.service_name}
                   iconUrl={catalog?.icon_url}
                   title={translateUi("NyxID wants to connect to your {{value1}}", { value1: preview.data.service_name })}
                   subtitle={translateUi("Add your connection details and approve the request.")}
-                />
+                />}
                 {submitError ? <ErrorBanner message={submitError} /> : null}
                 <RequestDetails preview={preview.data} />
                 {!preview.data.assistant_intent_locked && platformAvailable &&
@@ -554,7 +559,15 @@ function ConnectLinkSession({
                 {preview.data.status === "pending" &&
                 !deviceChallenge &&
                 !oauthPopupOpen ? (
-                  !usePlatformKey &&
+                  custom ? (
+                    <CustomConnectionForm
+                      preview={preview.data}
+                      pending={actionPending}
+                      onSubmit={(values) => {
+                        if (!withinCooldown()) void submitCompletion(values);
+                      }}
+                    />
+                  ) : !usePlatformKey &&
                   preview.data.connect_method === "api_key" ? (
                     <CredentialForm
                       preview={preview.data}
@@ -807,6 +820,73 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
         <CardContent className="p-5 text-center text-14 text-muted-foreground">{translateUi("Finishing the connection...")}</CardContent>
       </Card>
     </ConnectShell>
+  );
+}
+
+function CustomDestination({ preview }: { readonly preview: ConnectLinkPreview }) {
+  useUiTranslation();
+  if (!preview.endpoint_url) return null;
+  const endpoint = new URL(preview.endpoint_url);
+  return (
+    <header className="space-y-2">
+      <h1 className="type-card-title">{translateUi("Review custom connection")}</h1>
+      <p className="break-all font-mono type-card-title" dir="ltr">{endpoint.host}</p>
+      <p className="break-all font-mono text-14 text-muted-foreground" dir="ltr">{preview.endpoint_url}</p>
+      <p className="text-14 text-muted-foreground">
+        {translateUi("Check the destination carefully. To use a different URL, request a new link.")}
+      </p>
+      {endpoint.protocol === "http:" && (
+        <p className="text-14 text-destructive">{translateUi("HTTP sends data without encryption.")}</p>
+      )}
+    </header>
+  );
+}
+
+function CustomConnectionForm({
+  preview, pending, onSubmit,
+}: {
+  readonly preview: ConnectLinkPreview;
+  readonly pending: boolean;
+  readonly onSubmit: (values: CompleteConnectLinkInput) => void;
+}) {
+  useUiTranslation();
+  const needsSecret = preview.auth_method !== "none";
+  const form = useAppForm({
+    defaultValues: { name: preview.service_name, credential: "" },
+  });
+  const name = form.watch("name").trim();
+  const credential = form.watch("credential");
+  const valid = name.length > 0 && new TextEncoder().encode(name).length <= 200 &&
+    (!needsSecret || credential.trim().length > 0) &&
+    (preview.auth_method !== "basic" || credential.includes(":"));
+  return (
+    <Form {...form}>
+      <form className="space-y-4" onSubmit={form.handleSubmit(() => {
+        if (valid && !pending) onSubmit(needsSecret ? { name, credential } : { name });
+      })}>
+        <FormField control={form.control} name="name" render={({ field }) => (
+          <FormItem>
+            <FormLabel>{translateUi("Connection name")}</FormLabel>
+            <FormControl><Input {...field} disabled={pending} maxLength={200} /></FormControl>
+          </FormItem>
+        )} />
+        {needsSecret && (
+          <FormField control={form.control} name="credential" render={({ field }) => (
+            <FormItem>
+              <FormLabel>{preview.auth_method === "basic"
+                ? translateUi("Credential (username:password)") : translateUi("Credential")}</FormLabel>
+              <FormControl>
+                <Input {...field} type="password" autoComplete="off" disabled={pending} maxLength={16384} />
+              </FormControl>
+            </FormItem>
+          )} />
+        )}
+        <Button className="w-full" type="submit" variant="primary" disabled={!valid || pending} isLoading={pending}>
+          {translateUi("Approve connection")}
+          <ButtonIcon variant="primary"><ArrowRight /></ButtonIcon>
+        </Button>
+      </form>
+    </Form>
   );
 }
 
@@ -1068,9 +1148,23 @@ export function RequestDetails({
       <div className="space-y-1">
         <ConnectLinkDetailRow
           label={translateUi("Requested by")}
-          value={preview.requested_by ?? "Your NyxID account"}
+          value={preview.requested_by ?? translateUi("Your NyxID account")}
         />
-        {preview.label ? (
+        {preview.connect_method === "custom" && (
+          <>
+            {preview.requesting_app_id && (
+              <ConnectLinkDetailRow
+                label={translateUi("Application")}
+                value={[preview.requesting_app_name, preview.requesting_app_id].filter(Boolean).join(" · ")}
+              />
+            )}
+            <ConnectLinkDetailRow label={translateUi("Authentication")}
+              value={[preview.auth_method, preview.auth_key_name].filter(Boolean).join(" · ")} />
+            <ConnectLinkDetailRow label={translateUi("Expires")}
+              value={new Date(preview.expires_at).toLocaleString(getFormattingLocale())} />
+          </>
+        )}
+        {preview.connect_method !== "custom" && preview.label ? (
           <ConnectLinkDetailRow label={translateUi("Connection name")} value={preview.label} />
         ) : null}
         {preview.scopes.length > 0 ? (

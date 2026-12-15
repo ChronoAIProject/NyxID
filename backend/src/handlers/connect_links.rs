@@ -37,6 +37,40 @@ pub struct CreateConnectLinkRequest {
     pub expires_in: Option<i64>,
 }
 
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustomHttpConnection {
+    pub name: String,
+    pub endpoint_url: String,
+    /// bearer, basic, header, query or none
+    pub auth_method: String,
+    /// Required only for header and query.
+    pub auth_key_name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCustomLinkRequest {
+    pub custom: CustomHttpConnection,
+    /// Accepted only so a body naming both shapes is refused instead of
+    /// being read as a catalog request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub service_slug: Option<String>,
+    pub requested_by: Option<String>,
+    pub callback_url: Option<String>,
+    pub expires_in: Option<i64>,
+}
+
+/// The custom shape is tried first: the catalog shape ignores unknown
+/// fields, so it would otherwise accept a body that also names `custom`.
+#[derive(Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum HostedLinkRequest {
+    Custom(CreateCustomLinkRequest),
+    Catalog(CreateConnectLinkRequest),
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct CreateConnectLinkResponse {
     pub id: String,
@@ -57,8 +91,14 @@ impl std::fmt::Debug for PreviewConnectLinkRequest {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct PreviewConnectLinkResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requesting_app_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requesting_app_name: Option<String>,
     pub assistant_intent_locked: bool,
     pub service_name: String,
     pub service_slug: String,
@@ -89,7 +129,7 @@ pub struct ConnectedServiceResponse {
     pub slug: String,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub struct ConnectLinkStatusResponse {
     /// Present on hosted decline responses when this request's transition is known.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +171,8 @@ impl std::fmt::Debug for CancelHostedConnectLinkRequest {
 
 #[derive(Deserialize, ToSchema)]
 pub struct CompleteConnectLinkRequest {
+    /// Optional edited display name for a custom connection.
+    pub name: Option<String>,
     pub token: String,
     #[serde(default)]
     pub credential: Option<String>,
@@ -200,10 +242,76 @@ pub struct CompleteConnectLinkResponse {
 #[utoipa::path(
     post,
     path = "/api/v1/connect-links",
-    request_body = CreateConnectLinkRequest,
-    responses((status = 200, body = CreateConnectLinkResponse)),
+    request_body = HostedLinkRequest,
+    params(("Idempotency-Key" = Option<String>, Header, description = "Reuse for retries of one custom connection request")),
+    responses((status = 200, body = CreateConnectLinkResponse),
+        (status = 400, description = "Invalid catalog or custom connection request"),
+        (status = 422, description = "Body matches neither the catalog nor the custom shape"),
+        (status = 409, description = "Idempotency-Key reused with a different custom request")),
     tag = "Connect Links"
 )]
+pub async fn create_hosted_link(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    headers: HeaderMap,
+    Json(request): Json<HostedLinkRequest>,
+) -> AppResult<Json<CreateConnectLinkResponse>> {
+    let body = match request {
+        HostedLinkRequest::Catalog(body) => {
+            return create_connect_link(State(state), auth_user, Json(body)).await;
+        }
+        HostedLinkRequest::Custom(body) => body,
+    };
+    if body.service_slug.is_some() {
+        return Err(AppError::ValidationError(
+            "Choose either service_slug or custom".into(),
+        ));
+    }
+    let request_digest = crate::crypto::token::hash_token(
+        &serde_json::to_string(&body)
+            .map_err(|_| AppError::ValidationError("Invalid connection request".into()))?,
+    );
+    check_create_limit(&state, &auth_user).await?;
+    let mut keys = headers.get_all("idempotency-key").iter();
+    let key = keys
+        .next()
+        .map(|h| h.to_str())
+        .transpose()
+        .map_err(|_| AppError::ValidationError("Invalid Idempotency-Key".into()))?;
+    if keys.next().is_some() {
+        return Err(AppError::ValidationError(
+            "Supply only one Idempotency-Key".into(),
+        ));
+    }
+    let created = connect_link_service::create_custom(
+        &state.db,
+        connect_link_service::CreateInput {
+            user_id: auth_user.user_id.to_string(),
+            service_slug: String::new(),
+            use_platform_key: None,
+            assistant_intent_locked: false,
+            scopes: vec![],
+            label: Some(body.custom.name),
+            endpoint_url: Some(body.custom.endpoint_url),
+            requested_by: auth_user.api_key_name.clone().or(body.requested_by),
+            callback_url: body.callback_url,
+            ttl_secs: body.expires_in,
+            oauth_client_id: auth_user.oauth_client_id.clone(),
+        },
+        connect_link_service::CustomInput {
+            auth_method: body.custom.auth_method,
+            auth_key_name: body.custom.auth_key_name,
+            request_digest,
+        },
+        state.config.is_production(),
+        key,
+        auth_user.api_key_id.as_deref(),
+        state.cli_pairing_hmac_key.as_slice(),
+    )
+    .await?;
+    created_response(&state, &auth_user, created)
+}
+
 pub async fn create_connect_link(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -220,17 +328,7 @@ pub async fn create_connect_link(
             crate::services::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
         )
         .await?;
-    let rate_key = auth_user
-        .api_key_id
-        .as_deref()
-        .map_or_else(|| format!("user:{actor_id}"), |id| format!("api-key:{id}"));
-    if !state
-        .connect_link_create_limiter
-        .check_shared(&rate_key)
-        .await?
-    {
-        return Err(AppError::ConnectLinkRateLimited);
-    }
+    check_create_limit(&state, &auth_user).await?;
 
     let created = connect_link_service::create(
         &state.db,
@@ -253,23 +351,49 @@ pub async fn create_connect_link(
         },
     )
     .await?;
+    created_response(&state, &auth_user, created)
+}
+
+async fn check_create_limit(state: &AppState, auth_user: &AuthUser) -> AppResult<()> {
+    let rate_key = auth_user.api_key_id.as_deref().map_or_else(
+        || format!("user:{}", auth_user.user_id),
+        |id| format!("api-key:{id}"),
+    );
+    if !state
+        .connect_link_create_limiter
+        .check_shared(&rate_key)
+        .await?
+    {
+        return Err(AppError::ConnectLinkRateLimited);
+    }
+    Ok(())
+}
+
+fn created_response(
+    state: &AppState,
+    auth_user: &AuthUser,
+    created: connect_link_service::CreatedLink,
+) -> AppResult<Json<CreateConnectLinkResponse>> {
     let connect_url =
         connect_link_service::build_connect_url(&state.config.frontend_url, &created.raw_token)?;
 
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth_user,
-        "connect_link_created",
-        Some(serde_json::json!({
-            "connect_link_id": &created.link.id,
-            "service_id": &created.link.service_id,
-            "service_slug": &created.link.service_slug,
-            "scopes": &created.link.scopes,
-            "expires_at": created.link.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "has_callback_url": created.link.callback_url.is_some(),
-        })),
-    );
-
+    if !created.replayed {
+        audit_service::log_for_user(
+            state.db.clone(),
+            auth_user,
+            "connect_link_created",
+            Some(serde_json::json!({
+                "host": endpoint_host(&created.link),
+                "auth_method": created.link.custom.as_ref().map(|c| &c.auth_method),
+                "connect_link_id": &created.link.id,
+                "service_id": &created.link.service_id,
+                "service_slug": &created.link.service_slug,
+                "scopes": &created.link.scopes,
+                "expires_at": created.link.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                "has_callback_url": created.link.callback_url.is_some(),
+            })),
+        );
+    }
     Ok(Json(CreateConnectLinkResponse {
         id: created.link.id,
         connect_url,
@@ -379,8 +503,17 @@ pub async fn preview_connect_link(
     )
     .await;
     let callback_url = connect_link_service::terminal_callback_url(&view.link)?;
-    let connect_method = view.service.connect_method().to_string();
+    let custom = view.link.custom.as_ref();
+    let connect_method = if custom.is_some() {
+        "custom"
+    } else {
+        view.service.connect_method()
+    }
+    .to_string();
     Ok(Json(PreviewConnectLinkResponse {
+        auth_method: custom.map(|c| c.auth_method.clone()),
+        requesting_app_id: custom.and(view.link.requesting_app_id),
+        requesting_app_name: custom.and(view.link.requesting_app_name),
         assistant_intent_locked: view.link.assistant_intent_locked,
         service_name: view.service.service_name,
         service_slug: view.service.service_slug,
@@ -505,6 +638,7 @@ pub async fn complete_connect_link(
         &actor_id,
         &body.token,
         connect_link_service::CompleteInput {
+            name: body.name.as_deref(),
             credential: body.credential.as_deref(),
             use_platform_key: body.use_platform_key,
             endpoint_url: body.endpoint_url.as_deref(),
@@ -674,12 +808,22 @@ pub async fn complete_connect_link(
     }
 }
 
+fn endpoint_host(link: &crate::models::connect_link::ConnectLink) -> Option<String> {
+    link.custom.as_ref()?;
+    url::Url::parse(link.endpoint_url.as_deref()?)
+        .ok()?
+        .host_str()
+        .map(str::to_owned)
+}
+
 fn audit_completed(state: &AppState, auth_user: &AuthUser, view: &connect_link_service::LinkView) {
     audit_service::log_for_user(
         state.db.clone(),
         auth_user,
         "connect_link_completed",
         Some(serde_json::json!({
+            "host": endpoint_host(&view.link),
+            "auth_method": view.link.custom.as_ref().map(|c| &c.auth_method),
             "connect_link_id": &view.link.id,
             "service_id": &view.link.service_id,
             "service_slug": &view.link.service_slug,
@@ -771,6 +915,9 @@ fn resolve_client_ip(headers: &HeaderMap, addr: SocketAddr, state: &AppState) ->
 }
 
 #[cfg(test)]
+mod custom_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::handlers::credential_record_fixtures::set_catalog_credential;
@@ -786,6 +933,7 @@ mod tests {
     #[test]
     fn completion_request_debug_redacts_all_secret_inputs() {
         let request = CompleteConnectLinkRequest {
+            name: None,
             token: "nyx_clk_secret".to_string(),
             credential: Some("api-secret".to_string()),
             use_platform_key: None,
@@ -1097,6 +1245,7 @@ mod tests {
             ConnectInfo("127.0.0.1:43129".parse().unwrap()),
             HeaderMap::new(),
             Json(CompleteConnectLinkRequest {
+                name: None,
                 token: raw_token,
                 credential: Some("test-secret".to_string()),
                 use_platform_key: None,
@@ -1243,6 +1392,7 @@ mod tests {
             ConnectInfo("127.0.0.1:43124".parse().unwrap()),
             HeaderMap::new(),
             Json(CompleteConnectLinkRequest {
+                name: None,
                 token: created.raw_token.clone(),
                 credential: Some("test-secret".to_string()),
                 use_platform_key: None,
@@ -1261,6 +1411,7 @@ mod tests {
             ConnectInfo("127.0.0.1:43125".parse().unwrap()),
             HeaderMap::new(),
             Json(CompleteConnectLinkRequest {
+                name: None,
                 token: created.raw_token.clone(),
                 credential: Some("test-secret".to_string()),
                 use_platform_key: None,
@@ -1287,6 +1438,7 @@ mod tests {
             ConnectInfo("127.0.0.1:43126".parse().unwrap()),
             HeaderMap::new(),
             Json(CompleteConnectLinkRequest {
+                name: None,
                 token: created.raw_token,
                 credential: Some("test-secret".to_string()),
                 use_platform_key: None,
