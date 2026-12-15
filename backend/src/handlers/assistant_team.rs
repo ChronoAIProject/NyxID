@@ -190,7 +190,7 @@ pub(crate) async fn team_pool_limit(state: &AppState, owner: &str) -> u32 {
         .unwrap_or(crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32)
 }
 
-fn event_turn(conversation_id: &str) -> TurnStart {
+pub(crate) fn event_turn(conversation_id: &str) -> TurnStart {
     TurnStart {
         title_language: None,
         automation_work: None,

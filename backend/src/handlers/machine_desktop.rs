@@ -38,7 +38,9 @@ mod startup_tests;
 #[cfg(test)]
 use authority::live_session;
 use authority::{AUTHORITY_INTERVAL, DesktopAuthority};
+use desktop::handoff::{self, Note, Outcome};
 use relay::{relay, send_json};
+mod task_note;
 
 #[derive(Deserialize)]
 pub struct DesktopQuery {
@@ -356,6 +358,7 @@ pub async fn upgrade(
     DesktopAuthority::new(&state, &owner, auth.session_id, &row)
         .check()
         .await?;
+    let conversation = query.conversation_id;
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
@@ -364,8 +367,8 @@ pub async fn upgrade(
                 state,
                 node,
                 row,
-                owner,
-                auth.session_id,
+                auth,
+                conversation,
                 zeroize::Zeroizing::new(secret.to_vec()),
                 socket,
             )
@@ -426,10 +429,20 @@ fn audit(state: &AppState, row: &MachineDesktop, outcome: &str) {
     );
 }
 
+#[cfg(test)]
 pub async fn watch(
     state: &AppState,
     row: &MachineDesktop,
     provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+) -> AppResult<()> {
+    watch_source(state, row, provenance, None).await
+}
+
+async fn watch_source(
+    state: &AppState,
+    row: &MachineDesktop,
+    provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+    source_turn_id: Option<&str>,
 ) -> AppResult<()> {
     use mongodb::bson::{self, doc};
     if let Some(conversation) = &row.conversation_id {
@@ -438,6 +451,9 @@ pub async fn watch(
             "user_id":&row.user_id,
             "kind":"machine_control",
             "connect_link_id":&row.id,
+            "desktop_session_id":&row.session_id,
+            "desktop_control_revision":row.revision,
+            "source_turn_id":source_turn_id,
             "conversation_id":conversation,
             "status":"pending",
             "created_at":bson::DateTime::now(),
@@ -447,6 +463,23 @@ pub async fn watch(
         crate::services::nyxbot_watch_service::upsert(&state.db,&row.user_id,provenance.invocation_id.as_deref(),
             doc!{"user_id":&row.user_id,"kind":"machine_control","connect_link_id":&row.id,"conversation_id":conversation,"status":"pending"},doc!{"$setOnInsert":insert}).await?;
     }
+    Ok(())
+}
+
+async fn bind_requested_watch(state: &AppState, row: &MachineDesktop) -> AppResult<()> {
+    use mongodb::bson::{Document, doc};
+    state
+        .db
+        .collection::<Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+        .update_one(
+            doc! {
+                "user_id":&row.user_id, "kind":"machine_control", "connect_link_id":&row.id,
+                "conversation_id":&row.conversation_id, "status":"pending",
+                "desktop_session_id":&row.session_id, "desktop_control_revision":row.revision - 1,
+            },
+            doc! {"$set":{"desktop_control_revision":row.revision}},
+        )
+        .await?;
     Ok(())
 }
 
@@ -495,10 +528,13 @@ pub async fn request_control(
         &secret,
     )
     .await?;
-    watch(
+    watch_source(
         state,
         &row,
         &crate::services::nyxbot_watch_service::ReportProvenance::from_chat(chat),
+        chat.turn_id
+            .as_deref()
+            .filter(|_| chat.turn_live && !chat.turn_stopped),
     )
     .await?;
     let link = AssistantPage::MachineDesktop {
