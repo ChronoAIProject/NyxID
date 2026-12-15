@@ -115,7 +115,11 @@ pub async fn scope_from_resolution(
     let config = serde_json::to_vec(&serde_json::json!({
         "authority": crate::services::execution_authority::digest(&projection),
         "method": method, "native_path": native_path, "target_id": target_id,
-        "inference": resolution.target.service.inference,
+        // Keep the transport fingerprint stable across NyxBot personal key policy edits.
+        "inference": resolution.target.service.inference.as_ref().map(|i| serde_json::json!({
+            "wire_protocol": i.wire_protocol, "model_list": i.model_list,
+            "realtime": i.realtime, "voice": i.voice,
+        })),
         "catalog_transport": resolution.catalog_service_slug,
     }))
     .map_err(|error| AppError::Internal(error.to_string()))?;

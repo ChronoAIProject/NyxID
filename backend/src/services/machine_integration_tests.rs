@@ -624,6 +624,7 @@ async fn machine_catalog_discovery_projects_one_batch_of_referenced_and_allowed_
     let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
     catalog.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+        accepts_own_keys: true,
         model_list: false,
         realtime: false,
         voice: None,

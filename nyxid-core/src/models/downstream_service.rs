@@ -42,6 +42,9 @@ pub enum InferenceWireProtocol {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct ServiceInference {
     pub wire_protocol: InferenceWireProtocol,
+    /// Whether NyxBot can use a personal model key for this service.
+    #[serde(default = "default_true")]
+    pub accepts_own_keys: bool,
     #[serde(default)]
     pub model_list: bool,
     #[serde(default)]
