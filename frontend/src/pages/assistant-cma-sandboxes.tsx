@@ -217,6 +217,9 @@ export function CmaSandboxCard({
     sandbox.occupies_account_slot &&
     !sandbox.retire_requested_at &&
     !retired;
+  const loginUrl = recoveryAvailable && status === "creating"
+    ? sandbox.setup_requirement?.login_url
+    : undefined;
   const retirementRetry =
     !linked &&
     Boolean(sandbox.cma_sandbox_id && sandbox.retire_requested_at) &&
@@ -266,7 +269,7 @@ export function CmaSandboxCard({
                         : "text-text-tertiary",
                   )}
                 >
-                  {statusLabels[status] ?? translateUi("Not confirmed")}
+                  {loginUrl ? translateUi("Sign in required") : statusLabels[status] ?? translateUi("Not confirmed")}
                 </span>
                 <span className="rounded-full border border-hairline bg-overlay px-2 py-0.5 type-badge text-text-tertiary">
                   {linked
@@ -294,7 +297,19 @@ export function CmaSandboxCard({
         {(pending || unknown) && (
           <div className="mx-5 mb-5 sm:mx-6">
             <Notice>
-              {linked
+              {loginUrl ? (
+                <>
+                  <a
+                    href={loginUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block w-fit type-action-link text-primary-text underline underline-offset-2"
+                  >
+                    {translateUi("Sign in to CMA once")}
+                  </a>
+                  {translateUi("Then press Recover creation.")}
+                </>
+              ) : linked
                 ? unknown
                   ? translateUi("We haven’t confirmed this Sandbox’s live state.")
                   : status === "retiring"
@@ -460,11 +475,15 @@ function SandboxActionDialog({
             : action === "retire"
               ? await retire.mutateAsync(identity)
               : await command.mutateAsync({ ...identity, command: action });
-        toast.success(
-          translateUi(result.pending
-            ? "Request accepted. Waiting for CMA confirmation."
-            : "CMA resource status updated."),
-        );
+        if (result.pending && result.sandbox.setup_requirement) {
+          toast.info(translateUi("Sign in required"));
+        } else {
+          toast.success(
+            translateUi(result.pending
+              ? "Request accepted. Waiting for CMA confirmation."
+              : "CMA resource status updated."),
+          );
+        }
       }
       onClose();
     } catch (failure) {

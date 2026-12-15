@@ -617,6 +617,19 @@ The inspector reports these distinctions and guidance. Checked against CMA
 creation identity/absence contract is tracked in ChronoAIProject/cma#2354;
 NyxID cannot safely force-release these rows.
 
+When the exact Agent creation operation reports `waiting_for_connection`
+and `connection.services` includes `cma-credentials`, the held, still-creating
+Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`
+in the owner list, detail and pending `recover_creation` result (`sandbox`).
+NyxID derives the link from the matching configured deployment, including its
+base path, using the same rule as `sandbox_credential_setup_required`.
+The creation journal retains only a flag from the latest exact observation.
+Existing bounded recovery reads refresh it. Other services and later states
+omit the field, as do older replicas and deployments that no longer match.
+The page asks the owner to sign in to CMA once, then press **Recover creation**.
+`nyxid__list_cma_resources` also offers to recover the original creation through
+NyxBot after sign-in. The wait grants no cancellation or release authority.
+
 ## Refusal reference
 
 NyxID's own CMA refusals use the standard error envelope

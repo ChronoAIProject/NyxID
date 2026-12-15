@@ -9847,6 +9847,8 @@ treat an omitted field as false. List pages use one batched local creation
 lookup, and an unavailable upstream observation retains local eligibility in
 the unknown projection. No covered key or recovery material is returned.
 Commands revalidate current durable authority and generation before execution.
+For the optional `setup_requirement` on a pending creation, see
+[automatic reservation reconciliation](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
 
 | Method | Path | Behavior |
 | --- | --- | --- |

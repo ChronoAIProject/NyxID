@@ -182,6 +182,173 @@ async fn cma_recovery_operation_status_never_proves_absence_or_replays() {
 }
 
 #[tokio::test]
+async fn cma_signin_tracks_only_the_exact_credential_wait_across_recovery_reads() {
+    let (f, c) = setup(
+        "/api/v1/agents",
+        Some(CreationReceipt::Lifecycle("op_1".into())),
+    )
+    .await;
+    let waiting = json!({
+        "id":"op_1", "status":"waiting_for_connection", "phase":"sandbox_ready",
+        "connection":{"services":["other","cma-credentials"],"login_url":"https://untrusted.test"},
+        "detail":"private provider details"
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent-lifecycle/op_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&waiting))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    let gateway = f.gateway();
+    let list = sandboxes::list_live(&f.db, &gateway, &f.owner, None)
+        .await
+        .unwrap();
+    let detail = sandboxes::detail_live(&f.db, &gateway, &f.owner, &c.sandbox_ref_id)
+        .await
+        .unwrap();
+    for dto in [&list.sandboxes[0], &detail] {
+        let value = json!(dto);
+        assert_eq!(
+            value["setup_requirement"],
+            json!({
+                "kind":"cma_credentials", "login_url":format!("{}/auth/login", f.server.uri())
+            })
+        );
+        assert_eq!(value["cancel_creation_available"], false);
+        assert_eq!(value["admission_state"], "creating");
+        assert_eq!(value["status"], "unknown");
+        for private in ["untrusted.test", "private provider details", "op_1"] {
+            assert!(!value.to_string().contains(private));
+        }
+    }
+    let observe = async |value: &Value| {
+        record_creation_observation(&f.db, &gateway, &f.owner, &c.cma_service_id, "op_1", value)
+            .await
+    };
+    assert!(
+        observe(&json!({"id":"op_other","status":"failed"}))
+            .await
+            .is_err()
+    );
+    for (status, services) in [
+        ("waiting_for_connection", json!(["other"])),
+        ("waiting_for_connection", json!("cma-credentials")),
+        ("succeeded", json!(["cma-credentials"])),
+        ("failed", json!(["cma-credentials"])),
+    ] {
+        observe(&waiting).await.unwrap();
+        observe(&json!({"id":"op_1","status":status,"connection":{"services":services}}))
+            .await
+            .unwrap();
+        let dto = sandboxes::owner_dto(&f.db, &parent(&f, &c).await)
+            .await
+            .unwrap();
+        assert!(json!(dto).get("setup_requirement").is_none());
+        assert!(dto.occupies_account_slot);
+    }
+    observe(&waiting).await.unwrap();
+    f.db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&c.cma_service_id},
+            doc! {"$set":{"base_url":"https://moved.example"}},
+        )
+        .await
+        .unwrap();
+    let page = sandboxes::list(&f.db, &f.owner, None).await.unwrap();
+    assert!(page.sandboxes[0].setup_requirement.is_none());
+    all_gets(&f).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cma_signin_pending_recovery_keeps_the_request_until_the_agent_is_ready() {
+    let f = Fixture::new().await;
+    let route = "/api/v1/agents";
+    let body = br#"{"name":"Recovery fixture"}"#;
+    let permit = f.admit(&f.target, route, "original", body).await.unwrap();
+    permit
+        .before_send(&f.request(route, "original", body))
+        .await
+        .unwrap();
+    let c = change_creation(
+        &f.db,
+        permit.creation.as_ref().unwrap(),
+        CreationChange::Receipt(CreationReceipt::Lifecycle("op_1".into())),
+    )
+    .await
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent-lifecycle/op_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":"op_1","status":"waiting_for_connection",
+            "connection":{"services":["cma-credentials"]}
+        })))
+        .up_to_n_times(1)
+        .mount(&f.server)
+        .await;
+    let gateway = f.gateway();
+    let recover = || {
+        recover_creation(
+            &f.db,
+            &f.keys,
+            &gateway,
+            &f.owner,
+            &c.sandbox_ref_id,
+            c.sandbox_generation,
+        )
+    };
+    let pending = recover().await.unwrap();
+    assert!(pending.pending);
+    assert_eq!(
+        json!(pending.sandbox)["setup_requirement"]["login_url"],
+        format!("{}/auth/login", f.server.uri())
+    );
+    assert!(f.saved(&c.id).await.request_ciphertext.is_some());
+    f.observations().await;
+    let ready = recover().await.unwrap();
+    assert!(!ready.pending);
+    assert!(json!(ready.sandbox).get("setup_requirement").is_none());
+    assert_eq!(ready.sandbox.cma_sandbox_id.as_deref(), Some("sandbox_1"));
+    all_gets(&f).await;
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cma_signin_covered_recovery_keeps_existing_cancellation_eligibility() {
+    let (f, c) = covered_setup("/api/v1/agents", None).await;
+    let op = "1".repeat(32);
+    let c = change_creation(
+        &f.db,
+        &c,
+        CreationChange::Receipt(CreationReceipt::Lifecycle(op.clone())),
+    )
+    .await
+    .unwrap();
+    let gateway = f.gateway();
+    record_creation_observation(&f.db, &gateway, &f.owner, &c.cma_service_id, &op,
+        &json!({"id":op, "status":"waiting_for_connection", "connection":{"services":["cma-credentials"]}}))
+        .await.unwrap();
+    covered_reply(&f, &c, json!({"kind":"in_progress","operation_id":op})).await;
+    let result = recover_creation(
+        &f.db,
+        &f.keys,
+        &gateway,
+        &f.owner,
+        &c.sandbox_ref_id,
+        c.sandbox_generation,
+    )
+    .await
+    .unwrap();
+    assert!(result.pending);
+    assert_cancellation_availability(&result.sandbox, &c, true);
+    assert_eq!(
+        json!(result.sandbox)["setup_requirement"]["login_url"],
+        format!("{}/auth/login", f.server.uri())
+    );
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn cma_recovery_no_receipt_and_external_rows_are_unchanged() {
     let (f, c) = setup("/api/v1/sandboxes", None).await;
     let before = parent(&f, &c).await;
@@ -828,7 +995,7 @@ async fn covered_cancellation_dto_requires_the_exact_unassociated_creation() {
                 .unwrap()
         {
             assert_cancellation_availability(
-                &sandboxes::dto_with_creation(&current_parent, &current),
+                &sandboxes::dto_with_creation(&f.db, &current_parent, &current).await,
                 &creation,
                 expected,
             );
@@ -893,7 +1060,10 @@ async fn covered_cancellation_list_batches_conflicting_slot_candidates() {
     assert_eq!(queries.len(), 1);
     assert_eq!(
         queries[0].get_document("projection").unwrap(),
-        &doc! {"_id":0,"sandbox_ref_id":1}
+        &doc! {
+            "_id": 0, "sandbox_ref_id": 1, "operation_id": 1, "deployment_fingerprint": 1,
+            "waiting_for_cma_credentials": 1, "cancellable":{"$eq":[{"$type":"$covered_key"},"string"]},
+        }
     );
     for dto in &page.sandboxes {
         assert_cancellation_availability(dto, &creation, dto.cancel_creation_available);
