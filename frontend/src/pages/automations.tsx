@@ -1,3 +1,4 @@
+import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { useNotificationSettings, usePushDevices } from "@/hooks/use-approvals";
 import { automationExecutionStatus, automationRunStatus, automationPushStatus, automationPushMessage } from "@/lib/automation-status";
@@ -1020,11 +1021,12 @@ export function AutomationEditor({
   return (
     <GroupedDialog
       open
+      retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
         if (!open && !busy) onClose();
       }}
     >
-      <GroupedDialogContent scrollMode="body" className="md:max-w-xl">
+      <GroupedDialogContent data-retains-account-panels="" scrollMode="body" className="md:max-w-xl">
         <DialogHeader className="shrink-0 pr-6">
           <DialogTitle>
             {row ? translateUi("Edit automation") : translateUi("Create automation")}

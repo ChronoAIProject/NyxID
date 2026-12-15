@@ -13,6 +13,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   search: vi.fn(),
+  router: vi.fn(),
   setup: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
@@ -31,7 +32,7 @@ const mocks = vi.hoisted(() => ({
   openPanel: vi.fn(),
 }));
 vi.mock("@tanstack/react-router", () => ({
-  useRouter: () => undefined,
+  useRouter: () => mocks.router(),
   useSearch: () => mocks.search(),
   Link: ({
     to,
@@ -108,6 +109,8 @@ const trigger: TriggerResponse = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.router.mockReset();
+  mocks.openPanel.mockReset();
   mocks.notificationSettings.mockReturnValue({ data: { push_enabled: true } });
   mocks.pushDevices.mockReturnValue({ data: { devices: [{ id: "phone" }] } });
   mocks.search.mockReturnValue({});
@@ -1048,4 +1051,27 @@ it.each(["loading", "error", "ready"])("shows push readiness honestly while %s",
   chooseOption("Send result to", "Mobile push");
   if (state === "ready") expect(screen.queryByRole("status")).not.toBeInTheDocument();
   else expect(screen.getByRole("status")).toHaveTextContent(state === "loading" ? "Checking mobile push setup…" : "Could not check mobile push setup.");
+});
+
+
+it("retains the dirty editor across account-panel navigation and still guards closing", async () => {
+  const { createMemoryHistory } = await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
+  const history = createMemoryHistory({ initialEntries: ["/assistant/automations"] });
+  mocks.router.mockReturnValue({ history });
+  mocks.notificationSettings.mockReturnValue({ data: { push_enabled: false } });
+  mocks.openPanel.mockImplementation(() => history.push("/assistant/automations?panel=settings&panelTab=notifications"));
+  try {
+    render(<AutomationEditor onClose={vi.fn()} onSecrets={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Keep this draft" } });
+    chooseOption("Send result to", "Mobile push");
+    await userEvent.click(screen.getByRole("button", { name: "Notification settings" }));
+    await waitFor(() => expect(history.location.search).toBe("?panel=settings&panelTab=notifications"));
+    expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    await act(async () => history.push("/assistant/automations"));
+    expect(screen.getByLabelText("Label")).toHaveValue("Keep this draft");
+    await userEvent.click(screen.getByRole("button", { name: "Cancel", exact: true }));
+    expect(await screen.findByRole("dialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+  } finally {
+    history.destroy();
+  }
 });
