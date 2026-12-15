@@ -23,22 +23,13 @@ use nyxid_core::models::sandbox_usage::{
 };
 use serde_json::{Value, json};
 
+mod fleet_assertions;
+use fleet_assertions::{assert_held, make_fact_due, wallet_document};
+
 async fn activate_test_fleet(db: &Database) {
     ready_test_replica(db).await;
     stop_test_replica(db).await;
     fleet::require_raw_financial_fleet(db).await.unwrap();
-}
-
-async fn retry_due(f: &Fixture) {
-    f.db.collection::<Document>(EVENTS)
-        .update_many(
-            doc! {},
-            doc! {"$set":{
-                "next_attempt_at": bson::DateTime::from_millis(0),
-            }},
-        )
-        .await
-        .unwrap();
 }
 
 async fn age_deliveries(f: &Fixture) {
@@ -236,6 +227,17 @@ async fn custody_with_policy(
             .await
             .unwrap()
     );
+    assert!(
+        f.db.collection::<Document>(EVENTS)
+            .find_one(doc! {
+                "stream_id": &stream, "sequence": 1_i64,
+                "validation_status": "validated", "financial_status": "shadow",
+            })
+            .await
+            .unwrap()
+            .is_some(),
+        "the schema-1 opening is already shadow before settlement"
+    );
 
     let mut event = header(&f.owner, &stream, 2, Some(opening_digest));
     event["schema_version"] = json!(2);
@@ -265,16 +267,16 @@ async fn custody_with_policy(
 async fn raw_mixed_fleet_holds_application_until_strict_readiness_and_activation() {
     let f = fixture("raw_mixed_fleet_holds_application").await;
     let (producer, billing) = raw_billing(&f).await;
-    let _ = custody_with_policy(&f, &producer).await;
+    let (event, _, _) = custody_with_policy(&f, &producer).await;
+    let event_id = event["event_id"].as_str().unwrap();
     activate_test_fleet(&f.db).await;
-    assert!(billing.apply_sandbox_usage().await.unwrap()); // opening record
     let replicas = f.db.collection::<Document>(REPLICAS);
     let local = replicas
         .find_one(doc! {"_id":"test-process"})
         .await
         .unwrap()
         .unwrap();
-    let initial = wallet(&f).await;
+    let initial = wallet_document(&f).await;
     let applications = f.db.collection::<Document>(APPLICATIONS);
     let defects = [
         ("stale", doc! {"observed_at":bson::DateTime::from_millis(0)}),
@@ -297,7 +299,7 @@ async fn raw_mixed_fleet_holds_application_until_strict_readiness_and_activation
             .update_one(doc! {"_id":"test-process"}, doc! {"$set":defect})
             .await
             .unwrap();
-        assert_held(&f, &billing, &initial, label).await;
+        assert_held(&f, &billing, event_id, &initial, label).await;
         replicas
             .replace_one(doc! {"_id":"test-process"}, &local)
             .await
@@ -307,7 +309,14 @@ async fn raw_mixed_fleet_holds_application_until_strict_readiness_and_activation
         .delete_one(doc! {"_id":"test-process"})
         .await
         .unwrap();
-    assert_held(&f, &billing, &initial, "missing executing process").await;
+    assert_held(
+        &f,
+        &billing,
+        event_id,
+        &initial,
+        "missing executing process",
+    )
+    .await;
     replicas.insert_one(&local).await.unwrap();
 
     for name in ["test-backend", "undeclared-compatible", "balance-only-dev"] {
@@ -319,40 +328,20 @@ async fn raw_mixed_fleet_holds_application_until_strict_readiness_and_activation
             old.insert("capabilities", Vec::<String>::new());
         }
         replicas.insert_one(old).await.unwrap();
-        assert_held(&f, &billing, &initial, name).await;
+        assert_held(&f, &billing, event_id, &initial, name).await;
         replicas.delete_one(doc! {"_id":"old-dev"}).await.unwrap();
     }
     let rollout = f.db.collection::<Document>("security_rollouts");
     let filter = doc! {"capability":fleet::CAPABILITY};
     let activation = rollout.find_one_and_delete(filter).await.unwrap().unwrap();
     assert!(report(&f.db, fleet::CAPABILITY).await.unwrap().ready);
-    assert_held(&f, &billing, &initial, "activation missing").await;
+    assert_held(&f, &billing, event_id, &initial, "activation missing").await;
     rollout.insert_one(activation).await.unwrap();
-    retry_due(&f).await;
+    make_fact_due(&f, event_id).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(applications.count_documents(doc! {}).await.unwrap(), 3);
     assert!(application_floor(&f.db).await.is_some());
     f.db.drop().await.unwrap();
-}
-
-async fn assert_held(f: &Fixture, billing: &BillingService, initial: &BillingWallet, label: &str) {
-    retry_due(f).await;
-    assert!(billing.apply_sandbox_usage().await.is_err(), "{label}");
-    assert_eq!(
-        f.db.collection::<Document>(APPLICATIONS)
-            .count_documents(doc! {})
-            .await
-            .unwrap(),
-        0,
-        "{label}"
-    );
-    assert!(old_dev_delivery_batch(&f.db).await.is_empty(), "{label}");
-    assert_eq!(
-        wallet(f).await.pending_lago_debits,
-        initial.pending_lago_debits,
-        "{label}"
-    );
-    assert!(application_floor(&f.db).await.is_none(), "{label}");
 }
 
 #[tokio::test]
@@ -361,7 +350,6 @@ async fn raw_charge_crash_control_runs_pinned_dev_delivery_and_snapshot_predicat
     let (producer, billing) = raw_billing(&f).await;
     let _ = custody_with_policy(&f, &producer).await;
     activate_test_fleet(&f.db).await;
-    assert!(billing.apply_sandbox_usage().await.unwrap());
     let initial = wallet(&f).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
     age_deliveries(&f).await;
@@ -413,7 +401,6 @@ async fn raw_mixed_version_signed_recovery_preserves_transactions_and_wallet_exp
         let (producer, billing) = raw_billing(&f).await;
         let (mut event, event_bytes, completion) = custody_with_policy(&f, &producer).await;
         activate_test_fleet(&f.db).await;
-        assert!(billing.apply_sandbox_usage().await.unwrap());
         assert!(billing.apply_sandbox_usage().await.unwrap());
         let before_correction = wallet(&f).await;
         let floor = application_floor(&f.db).await.unwrap();
