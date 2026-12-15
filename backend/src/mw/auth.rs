@@ -149,6 +149,17 @@ fn extract_request_user_agent(parts: &Parts) -> Option<String> {
         .map(String::from)
 }
 
+fn is_conversation_detail_read(method: &Method, path: &str) -> bool {
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    *method == Method::GET
+        && path
+            .strip_prefix('/')
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(resource, id)| {
+                matches!(resource, "keys" | "catalog") && !id.is_empty() && !id.contains('/')
+            })
+}
+
 impl AuthUser {
     pub async fn ensure_live_assistant_turn(
         &self,
@@ -210,7 +221,12 @@ impl AuthUser {
         {
             return Ok(());
         }
-        self.ensure_conversation_key_route_with_method(method, path)
+        self.ensure_conversation_key_route_with_method(method, path)?;
+        if is_conversation_detail_read(method, path) {
+            self.ensure_live_assistant_turn(db, "conversation.detail_read")
+                .await?;
+        }
+        Ok(())
     }
 
     pub fn ensure_conversation_key_route_with_method(
@@ -223,10 +239,12 @@ impl AuthUser {
         }
         // Nested Axum routers may expose either the full request path or the
         // path after `/api/v1` has been stripped at this extractor boundary.
+        let detail_read = is_conversation_detail_read(method, path);
         let path = path.strip_prefix("/api/v1").unwrap_or(path);
         let execution_route = path.starts_with("/proxy")
             || path.starts_with("/llm/")
             || (matches!(path, "/keys" | "/users/me") && *method == Method::GET)
+            || detail_read
             || path == "/monitoring/invocation-diagnostics"
             || matches!(path, "/mcp" | "/mcp/config")
             || path.starts_with("/oracle/pools/")
@@ -4663,6 +4681,39 @@ mod tests {
                 "management/channel route must reject conversation keys: {path}"
             );
         }
+    }
+
+    #[test]
+    fn conversation_detail_reads_match_only_get_with_one_route_segment() {
+        for prefix in ["", "/api/v1"] {
+            for resource in ["keys", "catalog"] {
+                let detail = format!("{prefix}/{resource}/entry");
+                assert!(is_conversation_detail_read(&Method::GET, &detail));
+                for method in [
+                    Method::HEAD,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                    Method::TRACE,
+                    Method::CONNECT,
+                ] {
+                    assert!(!is_conversation_detail_read(&method, &detail));
+                }
+                for tail in ["", "/", "/entry/", "/entry/child", "/entry/child/deeper"] {
+                    assert!(!is_conversation_detail_read(
+                        &Method::GET,
+                        &format!("{prefix}/{resource}{tail}"),
+                    ));
+                }
+            }
+        }
+        assert!(!is_conversation_detail_read(&Method::GET, "/keysets/entry"));
+        assert!(!is_conversation_detail_read(
+            &Method::GET,
+            "/api/v1/api/v1/catalog/entry",
+        ));
     }
 
     #[test]

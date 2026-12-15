@@ -15,6 +15,17 @@ selection and organization model consent cannot be borrowed by an idle request.
 An admission captured in a live turn always retains its same-turn and Stop
 fence through final dispatch, independently of the rollout flag.
 
+While the live-turn gate applies, a conversation Agent Key can read one
+connection with `GET /api/v1/keys/{id}` and one catalog template with
+`GET /api/v1/catalog/{slug}`. Each route requires a live, non-stopped turn and
+one non-empty path segment after the collection name. The connection read
+requires the key's effective service grant. Catalog visibility applies to the
+template, and public templates are readable without a connection grant.
+HEAD, writes, catalog listing, connection authorization, catalog endpoint
+listing, trailing slashes, and deeper paths remain outside these exceptions.
+See the [connection detail](API.md#get-apiv1keysid) and
+[catalog detail](API.md#get-apiv1catalogslug) contracts.
+
 ## Login Credentials Bound to a Key
 
 `nyxid login --agent-key` enrolls a CLI profile through explicit human approval in the web console or the mobile app's QR flow. The operator chooses an existing eligible personal/org key or creates a limited key. Each login receives its own `api_key_credentials` child secret; the parent key's primary secret is never recovered, displayed, or silently rotated. New keys also use child credentials, with their undisclosed primary secret discarded.

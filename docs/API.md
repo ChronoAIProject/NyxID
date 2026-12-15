@@ -3817,6 +3817,12 @@ List all user's keys (combined endpoint + key + service view) for existing human
 
 Get a single key's combined view for existing human/API-key/delegated callers. Service accounts receive a smaller nonsecret metadata response. CatalogEditor must use a catalog UUID returned by its `/keys` list; General/Curation must use an exact UserService UUID.
 
+For a [gated conversation Agent Key](AGENT_ISOLATION.md), the exact single-segment
+GET requires a live, non-stopped turn. The response is 200 when the key has the
+connection grant, 403 with `error_code: 9000` when the owner can read the
+connection but the key lacks the grant, and 404 when the connection is missing
+or invisible to the owner. The exception covers only the detail GET.
+
 **CatalogEditor auth:** platform-admin scope grant plus token/live `catalog:skills:read`. Existing role-based editors additionally require token/live `user-services:read` and global role permission `nyxid:catalog:skills:read` until an admin saves catalog scopes. The response contains `resource_type: "catalog_service"`. See [Platform catalog editors](SERVICE_ACCOUNTS.md#platform-catalog-editors) for scope setup and compatibility.
 
 **General/Curation SA auth:** `user-services:read` in both the token and live account scopes, an unexpired exact key read grant, and current SA-owner access. Curation accounts also require their live Curation grant. Slug access, HEAD, upgrades, and key writes are not included.
@@ -4329,6 +4335,12 @@ List available service templates from the admin-managed catalog. See
 #### GET /api/v1/catalog/{slug}
 
 Get a specific catalog template by slug.
+
+For a [gated conversation Agent Key](AGENT_ISOLATION.md), the exact single-segment
+GET requires a live, non-stopped turn. A visible template returns 200 and an
+invisible private template returns 404. Public templates are readable without a
+connection grant. Catalog listing, endpoint listing, and HEAD remain outside
+this exception.
 
 **Auth:** Session cookie, human access token, general `nyx_` or scoped/platform `nyxid_ag_` API key (via `X-API-Key` or `Authorization: Bearer`; no proxy scope required). Scheduled-invocation keys, service accounts, and relay tokens are rejected. Delegated tokens retain the existing exact `account:read` GET exception.
 
