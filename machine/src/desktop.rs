@@ -55,6 +55,13 @@ pub enum DesktopControlWait {
     Unavailable,
 }
 
+/// A viewer's request ID is distinct from the signed machine envelope ID.
+pub fn takeover_id(value: &serde_json::Value) -> Option<&str> {
+    let id = value.as_str().filter(|id| id.len() == 36)?;
+    let parsed = uuid::Uuid::try_parse(id).ok()?;
+    (parsed.get_version_num() == 4 && parsed.get_variant() == uuid::Variant::RFC4122).then_some(id)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Display {

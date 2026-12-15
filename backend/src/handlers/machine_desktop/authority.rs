@@ -140,12 +140,30 @@ impl<'a> DesktopAuthority<'a> {
         secret: &[u8],
     ) -> AppResult<Option<DesktopInputRecoveryV1>> {
         self.fresh().await?;
+        let takeover = if ready.takeover_correlation && operation == Operation::DesktopControl {
+            parameters["takeover_id"]
+                .as_str()
+                .map(|id| (id.to_owned(), parameters["revision"].as_i64()))
+        } else {
+            None
+        };
         let request = signed(&self.identity.node_id, operation, parameters, secret);
         let result = self
             .state
             .node_dispatch
             .desktop_command_on(ready, request)
             .await?;
+        if let Some((id, revision)) = takeover
+            && result.result.get("error").is_none()
+            && (result.result["takeover_id"] != id
+                || result.result["controller"] != "owner"
+                || result.result["grant_id"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    != revision)
+        {
+            return Err(AppError::MachineBrowserUnavailable);
+        }
         super::recovery::command_result(
             operation,
             result.result,

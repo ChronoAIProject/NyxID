@@ -15,9 +15,10 @@ fn state_message(
     row: &MachineDesktop,
     viewer: &str,
     controls: bool,
+    correlated: bool,
     snapshot: Option<DesktopInputRecoveryV1>,
 ) -> Value {
-    attach_snapshot(
+    let mut state = attach_snapshot(
         json!({
             "type": "state",
             "controller": row.status,
@@ -26,7 +27,11 @@ fn state_message(
             "control_wait": desktop::control_wait(row, viewer, Utc::now()),
         }),
         snapshot,
-    )
+    );
+    if correlated && row.status == "owner" {
+        state["grant_id"] = json!(row.revision.to_string());
+    }
+    state
 }
 
 pub(super) async fn relay(
@@ -91,6 +96,7 @@ pub(super) async fn relay(
             "display":row.display,"session_id":row.session_id,
             "controller":row.status,
             "owner_paste_chunks":ready.owner_paste_chunks,
+            "takeover_correlation":ready.takeover_correlation,
             "reason":row.reason,
             "control_wait":desktop::control_wait(&row, &viewer, Utc::now()),
         }), input_recovery),
@@ -144,7 +150,7 @@ pub(super) async fn relay(
                 };
                 if !send_view_json(&mut writer,
                     &mut socket,
-                    state_message(&row, &viewer, controls, snapshot),
+                    state_message(&row, &viewer, controls, ready.takeover_correlation, snapshot),
                 )
                 .await
                 {
@@ -230,6 +236,11 @@ pub(super) async fn relay(
                         let Ok(input) = serde_json::from_str::<Value>(&text) else {
                             break;
                         };
+                        let takeover_id = if input["type"] == "take_control" {
+                            nyxid_machine::desktop::takeover_id(&input["takeover_id"])
+                        } else {
+                            None
+                        };
                         let result: AppResult<Option<DesktopInputRecoveryV1>> = async {
                             authorized_message(
                                 &state,
@@ -262,24 +273,28 @@ pub(super) async fn relay(
                                     }
                                 }
                                 Some("take_control") => {
+                                    if input.get("takeover_id").is_some() && takeover_id.is_none() {
+                                        return Err(AppError::ValidationError("Invalid takeover ID".into()));
+                                    }
                                     row = desktop::take(&state.db, &row, &viewer).await?;
                                     controls = false;
                                     if let Some(id) = &row.conversation_id {
                                         let conversation = engine::get(&state.db, &row.user_id, id).await?;
                                         engine::machine_handoff(&state.db, &conversation, &node.name, false).await?;
                                     }
+                                    let mut parameters = json!({
+                                        "display":row.display,"session_id":row.session_id,
+                                        "context_id":row.context_id,
+                                        "owner":true,
+                                        "viewer_id":viewer,
+                                        "revision":row.revision
+                                    });
+                                    if let Some(id) = takeover_id {
+                                        parameters["takeover_id"] = json!(id);
+                                    }
                                     authority.command(
-                                        ready, Operation::DesktopControl,
-                                        json!({
-                                            "display":row.display,"session_id":row.session_id,
-                                            "context_id":row.context_id,
-                                            "owner":true,
-                                            "viewer_id":viewer,
-                                            "revision":row.revision
-                                        }),
-                                        &secret,
-                                    )
-                                    .await?;
+                                        ready, Operation::DesktopControl, parameters, &secret,
+                                    ).await?;
                                     row = desktop::controlled(&state.db, &row, &viewer).await?;
                                     // The owner took control: no causing agent turn.
                                     watch(
@@ -324,8 +339,8 @@ pub(super) async fn relay(
                             Ok(None)
                         }
                         .await;
-                        let value = match result {
-                            Ok(snapshot) => state_message(&row, &viewer, controls, snapshot),
+                        let mut value = match result {
+                            Ok(snapshot) => state_message(&row, &viewer, controls, ready.takeover_correlation, snapshot),
                             Err(AppError::ValidationError(message)) => json!({
                                 "type":"error", "message":message
                             }),
@@ -338,6 +353,9 @@ pub(super) async fn relay(
                                 "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
                             })),
                         };
+                        if let Some(id) = takeover_id {
+                            value["takeover_id"] = json!(id);
+                        }
                         if !send_view_json(&mut writer, &mut socket, value).await {
                             break;
                         }

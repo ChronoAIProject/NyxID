@@ -156,7 +156,8 @@ export function MachineDesktopPanel({
   const sequence = useRef(0n);
   const fieldTracker = useRef(new OwnerFieldTracker());
   const granted = useRef(false);
-  const controlIntent = useRef(false);
+  const takeoverCorrelation = useRef(false);
+  const controlIntent = useRef<{ takeover_id?: string } | null>(null);
   const returningControl = useRef(false);
   const send = useRef<(value: string | ArrayBuffer) => boolean>(() => false);
   const pressedKeys = useRef(new Set<string>());
@@ -198,7 +199,7 @@ export function MachineDesktopPanel({
     if (allowed && !granted.current) canvas.current?.blur();
     granted.current = allowed;
     if (!allowed) {
-      controlIntent.current = false;
+      controlIntent.current = null;
       returningControl.current = false;
       setHandBack("idle");
       setInputNotice(undefined);
@@ -281,8 +282,10 @@ export function MachineDesktopPanel({
     if (type === "take_control") {
       if (!drawn || connectionError || controlIntent.current || returningControl.current ||
         waitingForLease() || !requestPrivacyResume(resume)) return;
-      controlIntent.current = true;
+      controlIntent.current = takeoverCorrelation.current ? { takeover_id: crypto.randomUUID() } : {};
       setControlState("requesting");
+      send.current(JSON.stringify({ type, ...controlIntent.current }));
+      return;
     }
     if (type === "hand_back") {
       if (connectionError || !canChangeControl()) return;
@@ -364,6 +367,8 @@ export function MachineDesktopPanel({
           updateControls(false);
         }
       };
+      // Keep the revision after hand-back so it cannot satisfy a later request.
+      let lastGrant = 0n;
       const disconnect = (label: string, terminal = false, retryEarly = false) => {
         if (disposed) return;
         cleanupSocket?.();
@@ -530,6 +535,7 @@ export function MachineDesktopPanel({
               observe("admission", message.input_recovery);
               updateWait(message.control_wait);
               ownerPasteChunks.current = message.owner_paste_chunks === true;
+              takeoverCorrelation.current = message.takeover_correlation === true;
               sequence.current = 0n;
               fieldTracker.current.reset();
               established = true;
@@ -561,14 +567,27 @@ export function MachineDesktopPanel({
             ) {
               watchStatus();
               if (drawnAt !== undefined && performance.now() - drawnAt >= LIVENESS_MS) retry = 0;
+              observe("status", message.input_recovery);
+              // A delayed grant also carries the lease status from that older revision.
+              if (takeoverCorrelation.current && message.controls) {
+                const id = controlIntent.current?.takeover_id;
+                if (!id || message.controller !== "owner" || typeof message.grant_id !== "string" ||
+                  !/^[1-9]\d{0,18}$/.test(message.grant_id)) return;
+                const revision = BigInt(message.grant_id);
+                if (granted.current) {
+                  if (revision !== lastGrant) return;
+                } else {
+                  if (message.takeover_id !== id || revision <= lastGrant) return;
+                  lastGrant = revision;
+                }
+              }
               if (message.controller !== "agent") {
                 activity = undefined;
                 setAction("");
                 schedulePaint();
               }
-              observe("status", message.input_recovery);
               if (updateWait(message.control_wait)?.kind === "lease_active") setControlError(undefined);
-              const allowed = canChangeControl() && !waitingForLease() && controlIntent.current && !returningControl.current &&
+              const allowed = canChangeControl() && !waitingForLease() && controlIntent.current !== null && !returningControl.current &&
                 drawnAt !== undefined &&
                 message.controls && message.controller === "owner";
               if (allowed || (message.controller === "agent" && !message.controls)) {
@@ -581,10 +600,7 @@ export function MachineDesktopPanel({
               else if (granted.current || waitingForLease() || (returningControl.current && !message.controls)) {
                 updateControls(false);
               }
-              setController(
-                // Owner heartbeats and control replies have the same wire shape.
-                returningControl.current ? "returning" : message.controller,
-              );
+              setController(returningControl.current ? "returning" : message.controller);
               setRequestReason(message.controller === "requested" && typeof message.reason === "string" ? message.reason : null);
             }
             if (message.type === "error") {
@@ -605,6 +621,14 @@ export function MachineDesktopPanel({
                   observe("refusal", message.input_recovery);
                   setControlError(undefined);
                   return;
+                }
+                if (takeoverCorrelation.current) {
+                  const pending = granted.current ? undefined : controlIntent.current?.takeover_id;
+                  if (message.takeover_id !== undefined && message.takeover_id !== pending) return;
+                  if (pending && message.takeover_id === undefined) {
+                    setControlError(label);
+                    return;
+                  }
                 }
                 if (refusal === "desktop_control_lease_active") {
                   updateControls(false);
