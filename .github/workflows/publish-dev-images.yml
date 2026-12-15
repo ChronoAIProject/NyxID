@@ -45,6 +45,8 @@ jobs:
       group: deploy-nyxid-staging
       queue: max
     timeout-minutes: 35
+    env:
+      NYXID_DEPLOY_NOTICES: ${{ secrets.NYXID_DEPLOY_LARK_URL != '' }}
     outputs:
       deployed: ${{ steps.rollout.outputs.deployed }}
       previous: ${{ steps.rollout.outputs.previous }}
@@ -111,6 +113,18 @@ jobs:
           path: ${{ runner.temp }}/release-acceptance.json
           retention-days: 90
           if-no-files-found: error
+
+      - name: Notify the deployment group
+        if: ${{ !cancelled() && env.NYXID_DEPLOY_NOTICES == 'true' && failure() }}
+        continue-on-error: true
+        env:
+          NYXID_DEPLOY_LARK_URL: ${{ secrets.NYXID_DEPLOY_LARK_URL }}
+          NYXID_CHECK_ALERT_URL: ${{ secrets.NYXID_CHECK_ALERT_URL }}
+          ROLLOUT_RESULT: ${{ steps.rollout.outcome }}
+          ROLLOUT_STAGE: ${{ steps.rollout.outputs.failure_stage }}
+          DEPLOY_STARTED: ${{ steps.rollout.outputs.started_at }}
+          CHECK_RESULT: ${{ steps.nyxbot.outcome }}
+        run: python3 .github/scripts/deploy_notices.py staging
 
   board-status:
     needs: deploy-staging
