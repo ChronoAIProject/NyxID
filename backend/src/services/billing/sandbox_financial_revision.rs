@@ -10,7 +10,10 @@ use crate::{
         credits::Credits,
         sandbox_usage::ProviderTarget,
     },
-    services::billing::sandbox_runtime::eligibility::require_paid_wallet,
+    services::billing::{
+        sandbox_runtime::eligibility::require_paid_wallet,
+        sandbox_usage::hold::{Hold, Reason},
+    },
 };
 
 pub(super) const REVISION_FIELD: &str = "sandbox_financial_revision";
@@ -42,7 +45,16 @@ pub(super) async fn apply_pending_in_session(
         .ok_or_else(|| {
             AppError::Conflict("Sandbox wallet changed during financial application".into())
         })?;
-    let pending = pending_after_adjustment(&current, adjustment, prepaid_buffer)?;
+    let pending = pending_after_adjustment(&current, adjustment, prepaid_buffer);
+    let reason = match &pending {
+        Err(
+            AppError::WalletSuspended
+            | AppError::InsufficientCredits
+            | AppError::BillingProviderUnavailable(_),
+        ) => Reason::DebitIneligible,
+        _ => Reason::InternalRetry,
+    };
+    let pending = pending.hold(reason)?;
     let result = db
         .collection::<Document>(COLLECTION_NAME)
         .update_one(

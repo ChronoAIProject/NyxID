@@ -20,6 +20,7 @@ mod facts;
 pub(crate) mod fleet;
 #[cfg(test)]
 pub(in crate::services::billing) mod golden_tests;
+pub(super) mod hold;
 mod pricing;
 pub(super) mod provider;
 pub(crate) mod schema;
