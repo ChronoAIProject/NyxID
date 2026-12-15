@@ -51,67 +51,6 @@ pub(super) fn start(
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::{
-        assistant_authority_tests::orchestrator_fixture, nyxbot_watch_service::ReportProvenance,
-    };
-
-    #[tokio::test]
-    async fn desktop_note_unclaimed_window_wakes_only_its_return_immediately() {
-        let f = orchestrator_fixture("desktop_note_ordinary_wake").await;
-        let db = &f.state.db;
-        let desktop = super::super::desktop::open(db, &f.owner, "machine", Some(&f.row.id))
-            .await
-            .unwrap();
-        let take = super::super::desktop::take(db, &desktop, "viewer")
-            .await
-            .unwrap();
-        let owned = super::super::desktop::controlled(db, &take, "viewer")
-            .await
-            .unwrap();
-        super::super::watch_source(&f.state, &owned, &ReportProvenance::LEGACY, None)
-            .await
-            .unwrap();
-        let released = super::super::desktop::release_with_note_window(
-            db,
-            &owned,
-            "viewer",
-            "",
-            Some(chrono::Utc::now() + chrono::Duration::minutes(2)),
-        )
-        .await
-        .unwrap();
-        let returned = super::super::desktop::returned(db, &released)
-            .await
-            .unwrap();
-        let mut stale = returned.clone();
-        stale.revision -= 1;
-        wake_if_note_window_cleared(&f.state, &stale).await;
-        assert!(
-            engine::get(db, &f.owner, &f.row.id)
-                .await
-                .unwrap()
-                .pending_events
-                .is_empty()
-        );
-
-        // The mailbox wake comes from the exact release, without running the
-        // sweep. Repeated completion or a concurrent caller cannot duplicate it.
-        tokio::join!(
-            wake_if_note_window_cleared(&f.state, &returned),
-            wake_if_note_window_cleared(&f.state, &returned),
-        );
-        let conversation = engine::get(db, &f.owner, &f.row.id).await.unwrap();
-        assert_eq!(conversation.pending_events.len(), 1);
-        let event = &conversation.pending_events[0];
-        assert_eq!(event.kind, "machine_control_returned");
-        assert!(event.text.ends_with("Owner note: "));
-        db.drop().await.unwrap();
-    }
-}
-
 async fn wake_if_note_window_cleared(state: &AppState, desktop: &MachineDesktop) {
     // Admission clears this window and consumes its watch in one transaction.
     // A receipt or timeout can describe another revision or an uncertain commit.
@@ -249,5 +188,66 @@ async fn deliver(
             Err(AppError::RateLimited) => Outcome::Failed,
             _ => Outcome::Unconfirmed,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::{
+        assistant_authority_tests::orchestrator_fixture, nyxbot_watch_service::ReportProvenance,
+    };
+
+    #[tokio::test]
+    async fn desktop_note_unclaimed_window_wakes_only_its_return_immediately() {
+        let f = orchestrator_fixture("desktop_note_ordinary_wake").await;
+        let db = &f.state.db;
+        let desktop = super::super::desktop::open(db, &f.owner, "machine", Some(&f.row.id))
+            .await
+            .unwrap();
+        let take = super::super::desktop::take(db, &desktop, "viewer")
+            .await
+            .unwrap();
+        let owned = super::super::desktop::controlled(db, &take, "viewer")
+            .await
+            .unwrap();
+        super::super::watch_source(&f.state, &owned, &ReportProvenance::LEGACY, None)
+            .await
+            .unwrap();
+        let released = super::super::desktop::release_with_note_window(
+            db,
+            &owned,
+            "viewer",
+            "",
+            Some(chrono::Utc::now() + chrono::Duration::minutes(2)),
+        )
+        .await
+        .unwrap();
+        let returned = super::super::desktop::returned(db, &released)
+            .await
+            .unwrap();
+        let mut stale = returned.clone();
+        stale.revision -= 1;
+        wake_if_note_window_cleared(&f.state, &stale).await;
+        assert!(
+            engine::get(db, &f.owner, &f.row.id)
+                .await
+                .unwrap()
+                .pending_events
+                .is_empty()
+        );
+
+        // The mailbox wake comes from the exact release, without running the
+        // sweep. Repeated completion or a concurrent caller cannot duplicate it.
+        tokio::join!(
+            wake_if_note_window_cleared(&f.state, &returned),
+            wake_if_note_window_cleared(&f.state, &returned),
+        );
+        let conversation = engine::get(db, &f.owner, &f.row.id).await.unwrap();
+        assert_eq!(conversation.pending_events.len(), 1);
+        let event = &conversation.pending_events[0];
+        assert_eq!(event.kind, "machine_control_returned");
+        assert!(event.text.ends_with("Owner note: "));
+        db.drop().await.unwrap();
     }
 }
