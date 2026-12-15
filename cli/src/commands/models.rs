@@ -249,8 +249,35 @@ fn render(value: &Value) -> String {
     if value.get("retail_prices").is_some() {
         return render_model(value);
     }
-    // Admin output preserves exact strings and unknown future units.
-    serde_json::to_string_pretty(value).unwrap_or_default()
+    // Preserve the admin manifest and add equivalents only to human output.
+    let mut output = serde_json::to_string_pretty(value).unwrap_or_default();
+    let billing = value["billing"].get("service").unwrap_or(&value["billing"]);
+    for tariff in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(value))
+        .chain(
+            billing["effective"]["model_prices"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+    {
+        for component in tariff["components"].as_array().into_iter().flatten() {
+            if let (Some(metric), Some(raw)) = (
+                component["metric"].as_str(),
+                component["credits_per_unit"].as_str(),
+            ) && let Some(quote) = super::billing_units::token_quote(metric, raw)
+            {
+                output.push_str(&format!(
+                    "\n{metric} {}: {raw} credits / unit ({quote})",
+                    component["selector"]
+                ));
+            }
+        }
+    }
+    output
 }
 fn render_model(row: &Value) -> String {
     let mut lines = vec![format!(
@@ -286,7 +313,10 @@ fn render_model(row: &Value) -> String {
             let rate = if c["explicit_free"] == true {
                 "Free".into()
             } else {
-                format!("{} credits / unit", support::text(&c["credits_per_unit"]))
+                let raw = support::text(&c["credits_per_unit"]);
+                let metric = c["metric"].as_str().unwrap_or("unit");
+                super::billing_units::token_quote(metric, &raw)
+                    .unwrap_or_else(|| super::billing_units::display_price(metric, &raw))
             };
             lines.push(format!(
                 "  {} {}: {rate}",

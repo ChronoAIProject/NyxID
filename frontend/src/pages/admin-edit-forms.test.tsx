@@ -598,6 +598,34 @@ it("ignores service pricing synchronization and viewer metadata during an unrela
   expect(screen.getByLabelText("Service Name")).toHaveValue("Local");
 });
 
+it.each([undefined, false])(
+  "edits personal model key eligibility from %s without changing other capabilities",
+  async (acceptsOwnKeys) => {
+    const user = userEvent.setup({ delay: null });
+    const inference = {
+      wire_protocol: "openai_responses" as const,
+      model_list: true,
+      realtime: false,
+      accepts_own_keys: acceptsOwnKeys,
+    };
+    mock.service.data = { ...mock.service.data!, inference };
+    render(<ServiceEditPage />);
+    const toggle = screen.getByRole("switch", {
+      name: "Allow personal model keys in NyxBot",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", String(acceptsOwnKeys ?? true));
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() =>
+      expect(mock.updateService).toHaveBeenCalledExactlyOnceWith({
+        serviceId: "service-1",
+        data: { inference: { ...inference, accepts_own_keys: acceptsOwnKeys === false } },
+      }),
+    );
+  },
+);
+
 it("preserves implicit platform access on rename and sends explicit inference/lane clears", () => {
   const service = {
     ...mock.service.data!,

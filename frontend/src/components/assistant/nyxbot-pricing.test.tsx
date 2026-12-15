@@ -44,7 +44,7 @@ beforeEach(() => {
 it("shows public variant component prices next to the chosen model", async () => {
   mount();
   expect(
-    await screen.findByText("0.000000000001 credits / input token"),
+    await screen.findByText("0.000001 credits / 1M tokens"),
   ).toBeInTheDocument();
   expect(screen.getByText("quality: standard")).toBeInTheDocument();
   expect(
@@ -99,7 +99,7 @@ it("validates only the selected model when other inventory rows are minimal", ()
     pageParams: [""],
   });
   render(<QueryClientProvider client={client}><NyxBotPricing modelId={pricingModel.id} expanded /></QueryClientProvider>);
-  expect(screen.getByText("0.000000000001 credits / input token")).toBeInTheDocument();
+  expect(screen.getByText("0.000001 credits / 1M tokens")).toBeInTheDocument();
   expect(screen.getByText("quality: standard")).toBeInTheDocument();
   expect(mock.get).not.toHaveBeenCalled();
 });

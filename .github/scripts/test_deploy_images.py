@@ -229,7 +229,7 @@ class StagingDeployTests(unittest.TestCase):
         self.errors = io.StringIO()
         self.enterContext(redirect_stderr(self.errors))
         self.enterContext(redirect_stdout(self.output))
-        self.enterContext(patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}))
+        self.enterContext(patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "NYXID_DEPLOY_LARK_URL": ""}))
 
     def configure(self, config, public_values=()):
         self.config = config
@@ -571,6 +571,28 @@ class StagingDeployTests(unittest.TestCase):
                     target, send=s.send, sleep=s.sleep, clock=lambda: s.now)):
                 main()
         self.assertEqual(self.writes(), [self.backend, self.frontend])
+
+    def test_start_notice_only_on_first_forward_update(self):
+        url = "https://open.larksuite.com/private-test-path"
+        env = {"GITHUB_SHA": self.sha, "NYXID_DEPLOY_LARK_URL": url,
+               self.credential_prefix + "_SECRET": SECRET}
+        with patch.dict(os.environ, env), patch("deploy_images.subprocess", wraps=subprocess) as processes:
+            processes.Popen.side_effect = OSError(url)
+            self.assertEqual(self.deploy(), self.old)
+            self.assertEqual(self.deploy(), "")  # both apps already current
+            self.restore()
+            self.assertEqual(self.writes(), [self.backend, self.frontend] * 2)
+            if self.name == "staging":
+                processes.Popen.assert_not_called()
+            else:
+                processes.Popen.assert_called_once()
+                args, kwargs = processes.Popen.call_args
+                self.assertEqual(args[0][-3:], ["production", "--start", self.old])
+                self.assertNotIn(url, str(args))
+                self.assertEqual(kwargs["env"]["NYXID_DEPLOY_LARK_URL"], url)
+                self.assertNotIn(self.credential_prefix + "_SECRET", kwargs["env"])
+                self.assertIn("::warning::", self.output.getvalue())
+            self.assertNotIn(url, self.output.getvalue() + self.errors.getvalue())
 
     def test_cli_emits_superseded_outputs_when_newer_commit_is_live(self):
         s = self.server

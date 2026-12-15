@@ -537,9 +537,6 @@ pub async fn register_observed_reference(
     if gateway.service_id(&watch.user_id).await? != service_id {
         return Ok(false);
     }
-    let Some(agent) = cma.agent_id.as_deref() else {
-        return Ok(false);
-    };
     let operation = watch
         .operation_id
         .as_deref()
@@ -557,6 +554,9 @@ pub async fn register_observed_reference(
         )
         .await?;
     }
+    let Some(agent) = cma.agent_id.as_deref() else {
+        return Ok(false);
+    };
     let response = if cma.kind == Presentation::Response {
         let Some(id) = operation else {
             return Ok(false);

@@ -1,5 +1,5 @@
 import { translateUi } from "@/i18n/use-ui-translation";
-import { metricLabel } from "@/schemas/billing-metrics";
+import { formatBillingPrice } from "./billing-price";
 import type {
   ServiceBillingExplanation,
   ServiceCaller,
@@ -82,7 +82,7 @@ export function rateLabel(billing: ServiceBillingExplanation): string {
       billing.rates.length === 1
         ? rate.credits_per_unit == null
           ? translateUi("Plan rate not reported")
-          : translateUi("{{rate}} credits / {{metric}} · configured", { rate: rate.credits_per_unit, metric: metricLabel(rate.metric, 1) })
+          : translateUi("{{rate}} · configured", { rate: formatBillingPrice(rate.metric, rate.credits_per_unit) })
         : translateUi("{{count}} configured rates", { count: billing.rates.length });
     return `${label}${pending ? translateUi(" · sync unconfirmed") : ""}`;
   }
@@ -90,7 +90,7 @@ export function rateLabel(billing: ServiceBillingExplanation): string {
   const rate = billing.rates[0]!;
   return rate.credits_per_unit == null
     ? translateUi("Rate set at execution")
-    : translateUi("{{rate}} credits / {{metric}}", { rate: rate.credits_per_unit, metric: metricLabel(rate.metric, 1) });
+    : formatBillingPrice(rate.metric, rate.credits_per_unit);
 }
 
 export function callerKindLabel(kind: string): string {

@@ -39,6 +39,7 @@ pub async fn upload(
 pub async fn serve(State(state): State<AppState>, Path(id): Path<String>) -> AppResult<Response> {
     let svg = catalog_icon_service::load(&state.db, &id).await?;
     Ok((
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
         [
             (header::CONTENT_TYPE, "image/svg+xml"),
             (

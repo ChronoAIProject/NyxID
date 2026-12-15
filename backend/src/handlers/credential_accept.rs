@@ -194,6 +194,7 @@ pub async fn asset(State(state): State<AppState>, AxumPath(file): AxumPath<Strin
 
     (
         StatusCode::OK,
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
         [
             (header::CONTENT_TYPE, artifact.content_type.as_str()),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
@@ -374,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn asset_route_serves_only_manifest_listed_script() {
         let (_tmp, dist_dir) = fixture();
-        let app = app(dist_dir).await;
+        let app = crate::mw::security_headers::with_response_headers(app(dist_dir).await);
         let response = app
             .clone()
             .oneshot(
@@ -389,6 +390,12 @@ mod tests {
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL).unwrap(),
             "public, max-age=31536000, immutable"
+        );
+        assert!(!response.headers().contains_key("cdn-cache-control"));
+        assert!(
+            !response
+                .headers()
+                .contains_key("cloudflare-cdn-cache-control")
         );
 
         let missing = app

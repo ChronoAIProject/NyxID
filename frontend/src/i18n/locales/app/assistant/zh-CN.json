@@ -1381,8 +1381,6 @@
   "{{label}} on {{platform}}, {{count}} chats{{status}}": "{{platform}} 上的 {{label}}，{{count}} 个聊天{{status}}",
   "{{label}} on {{platform}}, {{count}} chats{{status}}_one": "{{platform}} 上的 {{label}}，{{count}} 个聊天{{status}}",
   "{{label}} on {{platform}}, {{count}} chats{{status}}_other": "{{platform}} 上的 {{label}}，{{count}} 个聊天{{status}}",
-  "{{metric}}: {{amount}} per reported token": "{{metric}}：每上报一个 Token 计 {{amount}}",
-  "{{metric}}: {{amount}} per token": "{{metric}}：每 Token {{amount}}",
   "{{model}} is unavailable. Auto chose the model for this turn.": "{{model}} 不可用。此轮对话已自动选择模型。",
   "{{name}} channel": "{{name}} 频道",
   "{{name}} chat": "{{name}} 聊天",

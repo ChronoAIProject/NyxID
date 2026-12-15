@@ -655,14 +655,19 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. Both relay hops share `nyxid-machine`'s end-to-end response-header
+  buffered. For a catalog CMA `GET` with an opaque request stream, the gateway
+  verifies the stream is empty before [CMA admission](chat/12-cma-sessions.md#proxy-creation-and-responses-v2-journey).
+  This lets a download resume with `Range` while keeping streamed uploads
+  blocked. The gateway relays the upstream's `206` or full `200` response.
+  Both relay hops share `nyxid-machine`'s end-to-end response-header
   allowlist (`content-type`, `content-encoding`, `content-length`,
   `content-language`, `content-disposition`, `cache-control`, `etag`,
   `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
   `retry-after`, `location`, `operation-location`, `content-location`), keeping
   `Content-Encoding` and `Content-Length` together on compressed SDK and git
   responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
-  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Bodyless
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Both hops
+  apply the [proxy cache policy](SECURITY.md#header-allowlists) after filtering. Bodyless
   responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
   (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
   `Operation-Location` and `Content-Location` resolve against the service base
@@ -805,6 +810,14 @@ logging to a website and then hand back the control to nyxbot".
     remain visible. If reconnect attempts are exhausted while a restart is
     required, the manual recovery action is **Reload page after restarting the
     node**.
+  - On mobile, a machine action card that identifies a conversation, its exact
+    turn and the live desktop session offers **Add task note** when the owner
+    has control. **Hand back** returns control without a note. **Hand back and
+    send note** attempts to deliver the note after the node confirms the
+    transfer. The viewer shows delivery separately and offers **Back to
+    original chat**. A reconnect can check the same request's receipt.
+    Management and deep-link entry points without an exact task keep the
+    regular hand-back action.
   - **Stop** stops the agent's turn (existing Stop).
 
 When a control change is paused while the node checks text delivery, the
@@ -836,6 +849,25 @@ acknowledgement after the node confirms delivery.
   still completes. An interrupted upstream session requires a recap on wake.
   An unconfirmed background cancellation retains the credential replacement
   safeguard. An explicit Stop still wins before settlement.
+- **Task notes on mobile.** The relay advertises `task_handoff_note` on
+  `connected`. An opted-in `hand_back` carries
+  `task_note: {request_id, turn_id, desktop_session_id, text}` with UUID
+  identifiers and nonblank text up to 1,000 UTF-8 bytes. The server associates
+  the wait with the originating conversation, turn, desktop session and
+  controller revision. A running turn uses its exact steering target. A turn
+  finishing its machine hand-off can settle before the note is delivered.
+  Once settled, the turn can continue only while it is the latest original
+  task and still has the matching machine-control wait. Its
+  continuation, consumed wait and chat receipt commit in the same transaction.
+  An ordinary approval, a legacy unbound wait or a replacement turn cannot
+  receive the note. The existing approval and event-admission rules apply.
+  The separate `hand_back_note` result identifies the request and reports
+  whether guidance applied, continuation was accepted, delivery was refused,
+  or delivery could not be confirmed. `hand_back_note_status` reads the
+  result without resending. The scoped note is never added to the
+  conversation's general event queue. Clearing an unclaimed note window
+  immediately attempts the matching desktop's ordinary wake. The release
+  revision and pending watch are checked in its settlement transaction.
 
 **While the owner is in control**
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any

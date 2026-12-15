@@ -1509,6 +1509,7 @@ mod tests {
         });
         service.inference = Some(ServiceInference {
             wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+            accepts_own_keys: true,
             model_list: true,
             realtime: false,
             voice: None,

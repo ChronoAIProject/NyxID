@@ -188,6 +188,15 @@ async fn rate_change_caps_coverage_and_preserves_delayed_usage_at_accepted_price
     )
     .await
     .unwrap();
+    flags::set_platform_override(
+        &f.db,
+        CMA_SANDBOX_RATE_SYNC_FLAG_KEY,
+        &FlagTarget::Global,
+        false,
+        &f.owner,
+    )
+    .await
+    .unwrap();
     assert_eq!(f.billing.retry_sandbox_rate_cards().await.unwrap(), 0);
     flags::set_platform_override(
         &f.db,

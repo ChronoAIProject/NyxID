@@ -26,7 +26,8 @@ import {
 } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
 import { useAppForm } from "@/components/ui/form";
-import { metricLabel, PRICE_FRACTIONAL_DIGITS } from "@/schemas/billing-metrics";
+import { PRICE_FRACTIONAL_DIGITS } from "@/schemas/billing-metrics";
+import { formatBillingPrice } from "@/lib/billing-price";
 import { api } from "@/lib/api-client";
 import { formatCreditAmount } from "@/lib/credits";
 import { useAuthStore } from "@/stores/auth-store";
@@ -82,15 +83,13 @@ function voiceRateText(
   price: { metric: string; credits_per_unit: string },
   reported?: boolean,
 ): string {
-  const amount = formatCreditAmount(price.credits_per_unit, PRICE_FRACTIONAL_DIGITS);
-  if (price.metric === "voice_seconds")
-    return translateUi("Call duration: {{amount}} per second", { amount });
-  if (price.metric === "requests")
-    return translateUi("Call start: {{amount}} per start", { amount });
-  const metric = metricLabel(price.metric, 1);
-  return reported
-    ? translateUi("{{metric}}: {{amount}} per reported token", { amount, metric })
-    : translateUi("{{metric}}: {{amount}} per token", { amount, metric });
+  if (price.metric === "voice_seconds" || price.metric === "requests") {
+    const amount = formatCreditAmount(price.credits_per_unit, PRICE_FRACTIONAL_DIGITS);
+    return price.metric === "voice_seconds"
+      ? translateUi("Call duration: {{amount}} per second", { amount })
+      : translateUi("Call start: {{amount}} per start", { amount });
+  }
+  return formatBillingPrice(price.metric, price.credits_per_unit, reported ? "reported" : "inline");
 }
 
 function VoiceCreditUsage({ option }: { option: VoiceOption }) {

@@ -136,6 +136,7 @@ fn model() -> DownstreamService {
     s.offering_kind = OfferingKind::AiService;
     s.inference = Some(ServiceInference {
         wire_protocol: InferenceWireProtocol::OpenaiResponses,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,

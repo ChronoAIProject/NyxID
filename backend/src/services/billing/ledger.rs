@@ -253,6 +253,7 @@ pub fn validate_postings(entry: &BillingLedgerEntry) -> AppResult<()> {
                 | "stripe_purchase"
                 | "model_writeoff_capped"
                 | "model_writeoff_uncapped"
+                | "model_writeoff_reviewed"
         )
     {
         return Ok(());

@@ -26,7 +26,7 @@ pub async fn public_list(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
-) -> AppResult<(HeaderMap, Json<Vec<catalog::PublicCardView>>)> {
+) -> AppResult<impl axum::response::IntoResponse> {
     // Share the existing public-request IP budget and trusted-proxy attribution.
     crate::mw::rate_limit::enforce_public_ip_rate_limit(
         &state.public_proxy_limiter,
@@ -36,13 +36,14 @@ pub async fn public_list(
         "/api/v1/public/skill-templates",
     )
     .await?;
-    let cards = catalog::list(&state.db)
+    let cards: Vec<catalog::PublicCardView> = catalog::list(&state.db)
         .await?
         .into_iter()
         .map(Into::into)
         .collect();
     Ok((
-        HeaderMap::from_iter([(header::CACHE_CONTROL, "public, max-age=60".parse().unwrap())]),
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
+        [(header::CACHE_CONTROL, "public, max-age=60")],
         Json(cards),
     ))
 }

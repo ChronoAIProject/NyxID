@@ -584,6 +584,7 @@ async fn two_accounts_keep_real_credentials_memory_tools_payers_and_web_continui
     model.offering_kind = crate::models::downstream_service::OfferingKind::AiService;
     model.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiResponses,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,

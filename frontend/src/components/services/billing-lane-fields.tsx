@@ -3,6 +3,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { useFormContext } from "react-hook-form";
 import { useEndpoints } from "@/hooks/use-endpoints";
 import { SERVICE_BILLING_METRICS, metricLabel } from "@/schemas/billing-metrics";
+import { TokenPricePreview } from "@/components/admin-billing/token-price-preview";
 import type { SharedServiceFormData } from "@/schemas/services";
 import type { DownstreamService } from "@/types/api";
 import { Badge } from "@/components/ui/badge";
@@ -152,6 +153,7 @@ export function BillingLaneFields({
                         <FormControl>
                           <Input {...input} inputMode="decimal" />
                         </FormControl>
+                        <TokenPricePreview metric={lane.metric} value={input.value} />
                         <FormMessage />
                       </FormItem>
                     )}
@@ -236,6 +238,7 @@ export function BillingLaneFields({
                                   aria-label={translateUi("Component {{value1}} price", { value1: index + 1 })}
                                 />
                               </FormControl>
+                              <TokenPricePreview metric={component.metric} value={input.value} />
                               <FormMessage />
                             </FormItem>
                           )}
