@@ -134,6 +134,13 @@ A fact crossing a later policy cutoff keeps its start epoch and buffer.
 Tariffs can still split the priced interval. Held retries repeat selection for
 the original start.
 
+Source revisions are contiguous between allocated, non-correction events.
+Include each revision without usage in the next usage event's `source_refs`,
+and include only revisions with usage in the completeness timeline. If the
+next event skips source revisions, the stream stays at `source_gap`. The first
+usage event may repeat the opening's revision and part when the source ID and
+digest match.
+
 Every new epoch must list all streams for the account and service whose usage
 should be billed. Usage under an epoch that omits its stream stays held.
 [#3667](https://github.com/ChronoAIProject/NyxID/issues/3667) tracks the operational
