@@ -80,7 +80,8 @@ pub(super) async fn select(
         }
         let mut filter = timeline;
         filter.insert("policy_epoch", pinned.ok_or(Error::Unavailable)?);
-        let query = db.collection::<PolicyEpoch>(POLICY_EPOCHS).find_one(filter);
+        let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
+        let query = epochs.find_one(filter);
         match session.as_deref_mut() {
             Some(session) => query.session(session).await?,
             None => query.await?,
@@ -97,8 +98,8 @@ pub(super) async fn select(
         .find(|fence| fence.stream_id == row.stream_id)
         .ok_or(Error::Unavailable)?;
     if fence.sequence > 0 {
-        let event = db
-            .collection::<Document>(EVENTS)
+        let events = db.collection::<Document>(EVENTS);
+        let event = events
             .find_one(doc! {
                 "stream_id":&row.stream_id,"sequence":fence.sequence,"payload_digest":&fence.digest,
                 "validation_status":"validated",
@@ -170,10 +171,8 @@ async fn find_epoch(
     sort: Document,
     session: Option<&mut ClientSession>,
 ) -> Result<Option<PolicyEpoch>, Error> {
-    let query = db
-        .collection::<PolicyEpoch>(POLICY_EPOCHS)
-        .find_one(filter)
-        .sort(sort);
+    let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
+    let query = epochs.find_one(filter).sort(sort);
     Ok(match session {
         Some(session) => query.session(session).await?,
         None => query.await?,
@@ -207,7 +206,8 @@ async fn predecessor(
     metric: BillingMetric,
     mut session: Option<&mut ClientSession>,
 ) -> Result<(FactHead, Application), Error> {
-    let head = db.collection::<FactHead>(FACT_HEADS).find_one(doc! {
+    let heads = db.collection::<FactHead>(FACT_HEADS);
+    let head = heads.find_one(doc! {
         "producer_namespace":namespace,"fact_id":fact.id(),"metric":metric.as_str(),
         "owner_id":owner,"service_id":service_id,
         "start_ms":fact.start_ms.bson(),"end_ms":fact.end_ms.bson(),
@@ -218,7 +218,8 @@ async fn predecessor(
         None => head.await?,
     }
     .ok_or(Error::Unavailable)?;
-    let prior = db.collection::<Application>(APPLICATIONS).find_one(doc! {
+    let applications = db.collection::<Application>(APPLICATIONS);
+    let prior = applications.find_one(doc! {
         "_id":&head.application_id,"producer_namespace":namespace,"fact_id":fact.id(),
         "metric":metric.as_str(),"owner_id":owner,"service_id":service_id,
         "evidence_revision":head.evidence_revision,
