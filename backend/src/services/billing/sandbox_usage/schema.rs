@@ -8,12 +8,17 @@ use super::Error;
 use crate::{
     db::SCHEMA_MIGRATIONS,
     models::sandbox_usage::{
-        APPLICATIONS, COMPLETENESS, EVENTS, FACT_HEADS, POLICY_EPOCHS, STREAMS,
+        application::COLLECTION_NAME as APPLICATIONS,
+        completeness::COLLECTION_NAME as COMPLETENESS, event::COLLECTION_NAME as EVENTS,
+        fact_head::COLLECTION_NAME as FACT_HEADS, policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+        stream::COLLECTION_NAME as STREAMS,
     },
     services::transaction_service::durable_database,
 };
 
-const VERSION: &str = "sandbox_raw_usage_custody_v1";
+mod owner_backfill;
+
+pub(in crate::services::billing) const VERSION: &str = "sandbox_raw_usage_custody_v2";
 
 fn index(name: &str, keys: Document, unique: bool) -> IndexModel {
     IndexModel::builder()
@@ -59,11 +64,14 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
         ),
         (
             db.collection::<Document>(STREAMS),
-            vec![index(
-                "pending_validation",
-                doc! {"validation_due":1,"next_attempt_at":1,"_id":1},
-                false,
-            )],
+            vec![
+                index(
+                    "pending_validation",
+                    doc! {"validation_due":1,"next_attempt_at":1,"_id":1},
+                    false,
+                ),
+                index("stream_owner", doc! {"owner_id":1}, false),
+            ],
         ),
         (
             db.collection::<Document>(COMPLETENESS),
@@ -152,6 +160,7 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                 .build(),
         )
         .await?;
+    owner_backfill::run(&db).await?;
     db.collection::<Document>(SCHEMA_MIGRATIONS)
         .update_one(
             doc! {"_id":VERSION},
