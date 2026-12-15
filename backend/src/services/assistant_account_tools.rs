@@ -574,7 +574,7 @@ fn error_result_inner(
 ) -> ToolResult {
     let body = error.response_body();
     let message = match error {
-        AppError::AssistantMissingAccess(value) => {
+        AppError::AssistantMissingAccess(value) | AppError::AssistantActionRefusal(value) => {
             return ToolResult {
                 permission_request: None,
                 is_error: true,
