@@ -4,20 +4,23 @@ use super::{
 };
 use crate::{
     db::SCHEMA_MIGRATIONS,
-    models::{
-        sandbox_usage::{APPLICATIONS, EVENTS, POLICY_EPOCHS, PREPAID_POLICIES},
-        security_replica::COLLECTION_NAME as REPLICAS,
-        usage_meter::UsageMeterRow,
-    },
+    models::{security_replica::COLLECTION_NAME as REPLICAS, usage_meter::UsageMeterRow},
     services::{
         billing::{
             reconcile::mark_lago_acked,
+            sandbox_financial_revision::REVISION_FIELD,
             sandbox_usage::{self, Config, contract::digest, fleet},
+            webhook,
         },
         security_readiness_service::{ready_test_replica, report, stop_test_replica},
     },
 };
 use futures::TryStreamExt;
+use nyxid_core::models::sandbox_usage::{
+    application::COLLECTION_NAME as APPLICATIONS, event::COLLECTION_NAME as EVENTS,
+    policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
+    prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
+};
 use serde_json::{Value, json};
 
 async fn activate_test_fleet(db: &Database) {
@@ -378,16 +381,26 @@ async fn raw_charge_crash_control_runs_pinned_dev_delivery_and_snapshot_predicat
         assert!(old_dev_locally_acks(&row));
         mark_lago_acked(&f.db, &row.id).await.unwrap();
     }
-    let pending = old_dev_snapshot_pending(&f, &wallet(&f).await).await;
-    assert_eq!(pending, Credits::ZERO);
+    let snapshot = wallet(&f).await;
+    assert_eq!(old_dev_snapshot_pending(&f, &snapshot).await, Credits::ZERO);
+    // Dev never consulted the revision marker. Exercise its preserved ordinary
+    // publication path with the provider's unchanged balance.
+    f.db.collection::<Document>(WALLETS)
+        .update_one(
+            doc! {"_id": &snapshot.id},
+            doc! {"$unset": {REVISION_FIELD: ""}},
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        wallet(&f)
+        webhook::refresh_wallet_balance(&f.db, &snapshot, initial.balance_credits)
             .await
-            .balance_credits
-            .checked_sub(pending)
-            .unwrap(),
-        initial.balance_credits
+            .unwrap()
+            .unwrap()
+            .balance_credits,
+        initial.balance_credits,
     );
+    assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
     assert_eq!(f.provider.attempts.load(Ordering::SeqCst), 0);
     assert!(!billing.apply_sandbox_usage().await.unwrap());
     f.db.drop().await.unwrap();
