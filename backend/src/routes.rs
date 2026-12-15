@@ -1674,6 +1674,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::admin_billing::rederive_fx),
         )
         .route(
+            "/billing/model-attempts",
+            get(handlers::admin_billing::list_model_attempts),
+        )
+        .route(
+            "/billing/model-attempts/{id}/write-off",
+            post(handlers::admin_billing::write_off_model_attempt),
+        )
+        .route(
             "/billing/profiles/{owner_id}/release-tax-guard",
             post(handlers::admin_billing::release_profile_tax_guard),
         )

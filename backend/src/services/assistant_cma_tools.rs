@@ -690,7 +690,15 @@ fn tool_sandbox_summary(sandbox: &sandboxes::SandboxDto) -> Value {
             "updated_at": sandbox.updated_at,
         })
     } else {
-        json!(sandbox)
+        let mut summary = json!(sandbox);
+        if let Some(sandboxes::SandboxSetupRequirement::CmaCredentials { login_url }) =
+            &sandbox.setup_requirement
+        {
+            summary["message"] = json!(format!(
+                "Sign in to CMA once at {login_url}, then ask NyxBot to recover the original creation or press Recover creation on the Sandboxes page."
+            ));
+        }
+        summary
     }
 }
 
@@ -1068,14 +1076,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn list_cma_resources_worst_case_page_fits_within_64_kib_and_marks_truncation() {
+    fn tracked_dto(idx: usize) -> sandboxes::SandboxDto {
         use crate::models::assistant_cma_sandbox::{
             SandboxAdmissionState, SandboxCapacitySource, SandboxObservationState,
         };
         let now = chrono::Utc::now();
-        let long_label = "L".repeat(120);
-        let tracked_dto = |idx: usize| sandboxes::SandboxDto {
+        sandboxes::SandboxDto {
             id: uuid::Uuid::new_v4().to_string(),
             label: format!("{}{idx:02}", "T".repeat(118)),
             cma_sandbox_id: Some(format!("sbx_{idx:032x}")),
@@ -1083,6 +1089,7 @@ mod tests {
             occupies_account_slot: idx == 0,
             created_via: sandboxes::SandboxOrigin::Nyxid,
             cancel_creation_available: false,
+            setup_requirement: None,
             admission_state: SandboxAdmissionState::Associated,
             status: SandboxObservationState::Ready,
             observation_state: SandboxObservationState::Ready,
@@ -1108,7 +1115,32 @@ mod tests {
                 currency: None,
                 note: "Resource charges are managed by CMA. Pausing an environment or deleting an Agent does not confirm that all charges have stopped.",
             },
+        }
+    }
+
+    #[test]
+    fn cma_signin_tool_guidance_names_the_original_creation_and_recovery_action() {
+        let mut sandbox = tracked_dto(0);
+        assert!(tool_sandbox_summary(&sandbox).get("message").is_none());
+        sandbox.cma_sandbox_id = None;
+        sandbox.admission_state =
+            crate::models::assistant_cma_sandbox::SandboxAdmissionState::Creating;
+        sandbox.setup_requirement = Some(sandboxes::SandboxSetupRequirement::CmaCredentials {
+            login_url: "https://cma.example/base/auth/login".into(),
+        });
+        assert_eq!(
+            tool_sandbox_summary(&sandbox)["message"],
+            "Sign in to CMA once at https://cma.example/base/auth/login, then ask NyxBot to recover the original creation or press Recover creation on the Sandboxes page."
+        );
+    }
+
+    #[test]
+    fn list_cma_resources_worst_case_page_fits_within_64_kib_and_marks_truncation() {
+        use crate::models::assistant_cma_sandbox::{
+            SandboxCapacitySource, SandboxObservationState,
         };
+        let now = chrono::Utc::now();
+        let long_label = "L".repeat(120);
         let linked_dto = |id: String| {
             let remote = super::super::assistant_cma_gateway::CmaSandbox {
                 id,

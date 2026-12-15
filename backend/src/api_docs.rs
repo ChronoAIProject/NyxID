@@ -161,6 +161,8 @@
         crate::handlers::billing::get_turn_usage,
         crate::handlers::billing::work_export::export,
         crate::handlers::admin_billing::release_profile_tax_guard,
+        crate::handlers::admin_billing::list_model_attempts,
+        crate::handlers::admin_billing::write_off_model_attempt,
         crate::handlers::admin_billing::reverify_country_tax,
         crate::handlers::admin_billing::list_fx_rates,
         crate::handlers::admin_billing::create_fx_rate,
