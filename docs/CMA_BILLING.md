@@ -200,7 +200,7 @@ the event finishes. Each process logs the first hold and then at most one
 warning per reason every five minutes. Logs include the reason, fact index
 and any canonical stream and event IDs. Each reconciliation worker warns on
 the first application sweep failure and again if its text changes or five
-minutes elapse. A successful application pass resets that warning limit.
+minutes elapse. The warning limit persists across successful application passes.
 Failed maintenance passes always warn. Public receipts expose financial status.
 
 Count held events once each. Inspect pending or rejected evidence separately

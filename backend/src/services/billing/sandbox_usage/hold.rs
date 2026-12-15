@@ -238,24 +238,36 @@ mod tests {
         let changed = AppError::Internal("changed application failure".into());
         let second = Duration::from_secs(1);
         tracing::dispatcher::with_default(&dispatch, || {
-            for (elapsed, application_due, error) in [
-                (Duration::ZERO, true, Some(&first)),
-                (second, true, Some(&first)),
-                (second * 2, true, Some(&changed)),
-                (second * 3, false, Some(&first)),
-                (second * 4, false, Some(&first)),
-                (second * 5, true, Some(&changed)),
-                (second * 6, true, None),
-                (second * 7, true, Some(&changed)),
-                (WARNING_INTERVAL + second * 6, true, Some(&changed)),
-                (WARNING_INTERVAL + second * 7, true, Some(&changed)),
+            for (elapsed, application_due, error, warnings) in [
+                (Duration::ZERO, true, Some(&first), 1),
+                (second, true, None, 1),
+                (second * 2, true, None, 1),
+                (second * 3, true, None, 1),
+                (second * 4, true, None, 1),
+                (second * 5, true, Some(&first), 1),
+                (WARNING_INTERVAL - second, true, Some(&first), 1),
+                (WARNING_INTERVAL, true, Some(&first), 2),
+                (WARNING_INTERVAL + second, true, Some(&changed), 3),
+                (WARNING_INTERVAL + second * 2, false, Some(&first), 4),
+                (WARNING_INTERVAL + second * 3, false, Some(&first), 5),
+                (WARNING_INTERVAL + second * 4, true, Some(&changed), 5),
             ] {
-                warn_reconcile_failure(
-                    &mut last_application_warning,
-                    application_due,
-                    error,
-                    now + elapsed,
-                );
+                if let Some(error) = error {
+                    warn_reconcile_failure(
+                        &mut last_application_warning,
+                        application_due,
+                        error,
+                        now + elapsed,
+                    );
+                }
+                let lines = output
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count();
+                assert_eq!(lines, 4 + warnings, "at {elapsed:?}");
             }
         });
         let lines: Vec<serde_json::Value> = std::str::from_utf8(&output.0.lock().unwrap())
@@ -263,14 +275,13 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 9);
         for (line, (application_due, error)) in lines[4..].iter().zip([
+            (true, &first),
             (true, &first),
             (true, &changed),
             (false, &first),
             (false, &first),
-            (true, &changed),
-            (true, &changed),
         ]) {
             assert_eq!(
                 line["fields"],
