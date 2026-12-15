@@ -148,15 +148,7 @@ async fn run_main() {
             std::process::exit(readiness.exit_code);
         }
         eprintln!("{}", error_format::render_error(&e, json_output_from_argv));
-        // 3: a human must log in again; 4: renewal outcome unknown, retry later.
-        let code = if e.downcast_ref::<auth::ReauthRequired>().is_some() {
-            3
-        } else if e.downcast_ref::<auth::RefreshUnavailable>().is_some() {
-            4
-        } else {
-            1
-        };
-        std::process::exit(code);
+        std::process::exit(error_format::exit_code(&e));
     }
 }
 

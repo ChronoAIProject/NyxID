@@ -739,6 +739,8 @@ Set `SMTP_HOST` and `SMTP_FROM_ADDRESS` to enable password signup verification m
 
 ## Proxy (Optional)
 
+AWS SigV4 response caching is process-local. `CLOUD_RESPONSE_CACHE_TTL_SECS` defaults to `0`, which skips cache key computation and response capture. With a positive TTL, only complete 2xx responses up to `CLOUD_RESPONSE_CACHE_MAX_ENTRY_BYTES` (default 1 MiB) are cached. Known larger bodies bypass capture. If a body crosses the limit while reading, the proxy forwards the prefix and streams the remainder uncached. `CLOUD_RESPONSE_CACHE_MAX_ENTRIES` defaults to 256.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROXY_MAX_BODY_SIZE` | `104857600` | Maximum request body size for authenticated proxy, MCP and channel-event routes in bytes (100 MiB). Direct and node-routed proxy requests share this raw-body cap; upgraded node agents advertise their capacity, while legacy agents are limited to 11 MiB because their WebSocket frame cap predates capacity negotiation. |
@@ -747,7 +749,7 @@ Set `SMTP_HOST` and `SMTP_FROM_ADDRESS` to enable password signup verification m
 | `PUBLIC_PROXY_RATE_LIMIT_PER_MINUTE` | `60` | Dedicated per-IP rate limit for `/public/s/{slug}/{path}` anonymous proxy requests. Honors `TRUSTED_PROXY_IPS` before trusting forwarded client IP headers. |
 | `PUBLIC_MCP_RATE_LIMIT_PER_MINUTE` | `30` | Dedicated per-IP rate limit for `POST /public/mcp` anonymous MCP discovery requests. Honors `TRUSTED_PROXY_IPS` before trusting forwarded client IP headers. |
 | `NYXID_PROXY_ALLOW_DEV_LOOPBACK` | `false` | Allow direct proxy connections to loopback for local development. Startup rejects this setting in production. |
-| `PROXY_STREAM_IDLE_TIMEOUT_SECS` | `60` | Terminate a streamed proxy response if no chunk arrives within N seconds |
+| `PROXY_STREAM_IDLE_TIMEOUT_SECS` | `60` | Terminate a streamed proxy response if no chunk arrives within N seconds. For public HTTP proxy requests the same budget applies separately to forwarding through receipt of headers (504 on timeout) and to each pending upstream read. |
 | `WS_PASSTHROUGH_MAX_CONNECTIONS` | `200` | Maximum concurrent WebSocket passthrough connections across the cluster. MongoDB capacity slots enforce the global cap. |
 
 Direct HTTP requests reuse pooled connections. Each new HTTP or WebSocket connection resolves

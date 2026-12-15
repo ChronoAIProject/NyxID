@@ -23,6 +23,7 @@ use serde::Deserialize;
 
 use crate::errors::{AppError, AppResult};
 use crate::models::audit_log::{AuditLog, COLLECTION_NAME as AUDIT_LOG};
+use crate::services::admin_usage_service::query_error;
 
 pub(crate) async fn ensure_turn_trace_index(db: &mongodb::Database) -> mongodb::error::Result<()> {
     db.collection::<Document>(AUDIT_LOG)
@@ -164,8 +165,11 @@ async fn count_filtered_entries(
     filter: &Document,
 ) -> AppResult<u64> {
     let collection = db.collection::<AuditLog>(AUDIT_LOG);
-    Ok(if filter.is_empty() {
-        collection.estimated_document_count().await?
+    if filter.is_empty() {
+        collection
+            .estimated_document_count()
+            .await
+            .map_err(query_error)
     } else {
         collection
             .count_documents(filter.clone())
@@ -175,8 +179,9 @@ async fn count_filtered_entries(
                     .max_time(params.turn_id.map(|_| Duration::from_secs(3)))
                     .build(),
             )
-            .await?
-    })
+            .await
+            .map_err(query_error)
+    }
 }
 
 /// List audit entries using bounded, server-side admin-table controls.
@@ -225,16 +230,20 @@ pub async fn list_entries(
             .with_options(
                 mongodb::options::FindOptions::builder()
                     .hint(page_hint)
+                    // A deep page can retain up to skip + limit full audit rows
+                    // when sorting the turn by a nonchronological column.
+                    .allow_disk_use(params.turn_id.map(|_| true))
                     .max_time(params.turn_id.map(|_| Duration::from_secs(3)))
                     .build(),
             )
             .sort(sort)
             .skip(offset)
             .limit(limit + i64::from(!include_total))
-            .await?
+            .await
+            .map_err(query_error)?
             .try_collect::<Vec<AuditLog>>()
             .await
-            .map_err(AppError::from)
+            .map_err(query_error)
     };
     let (total, mut entries) = tokio::try_join!(count, page)?;
     let has_more = match total {
@@ -326,7 +335,8 @@ pub async fn distinct_event_types(db: &mongodb::Database) -> AppResult<Vec<Strin
     let values = db
         .collection::<AuditLog>(AUDIT_LOG)
         .distinct("event_type", doc! {})
-        .await?;
+        .await
+        .map_err(query_error)?;
 
     let mut event_types: Vec<String> = values
         .into_iter()
@@ -352,7 +362,9 @@ pub(super) fn admin_audit_filter(params: &AdminAuditLogListParams<'_>) -> AppRes
         }
         .filter(|id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122)
         .ok_or_else(|| AppError::ValidationError("turn_id must be a turn UUID".into()))?;
-        clauses.push(doc! {"event_data.turn_id": id.to_string()});
+        // MongoDB 8 needs the partial predicate explicitly. Equality alone
+        // can scan every key in the hinted index and sort after fetching.
+        clauses.push(doc! {"event_data.turn_id": {"$eq": id.to_string(), "$type": "string"}});
     }
 
     if let Some(search) = params
@@ -932,7 +944,7 @@ mod tests {
         p.turn_id = Some(&compact);
         assert_eq!(
             admin_audit_filter(&p).unwrap(),
-            doc! {"event_data.turn_id": id.to_string()}
+            doc! {"event_data.turn_id": {"$eq": id.to_string(), "$type": "string"}}
         );
         for bad in [
             "",
@@ -974,16 +986,6 @@ mod tests {
         let mut p = params();
         p.turn_id = Some(&id);
         assert_eq!(count_entries(&db, p).await.unwrap(), 3);
-        let explain = db.run_command(doc! {"explain": {"find":AUDIT_LOG,
-            "filter":{"event_data.turn_id":&id},"sort":{"created_at":-1,"_id":-1},"hint":"audit_log_turn_trace"},
-            "verbosity":"executionStats"}).await.unwrap();
-        let stats = explain.get_document("executionStats").unwrap();
-        assert_eq!(stats.get_i32("nReturned").unwrap(), 3);
-        assert!(stats.get_i32("totalDocsExamined").unwrap() <= 3);
-        assert!(
-            format!("{:?}", explain.get_document("queryPlanner").unwrap())
-                .contains("audit_log_turn_trace")
-        );
         for (page, per_page) in [(1000, 50), (5001, 2), (143, 70)] {
             let mut p = params();
             p.turn_id = Some(&id);
@@ -996,6 +998,141 @@ mod tests {
         p.page = 5000;
         p.per_page = 2;
         assert!(list_entries(&db, p).await.unwrap().entries.is_empty());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_trace_plans_bound_every_sort_and_cover_the_count() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+
+        // Explain the commands sent by list_entries, including the driver's count pipeline.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && matches!(event.command_name.as_str(), "find" | "aggregate")
+                && event.command.get_str(&event.command_name) == Ok(AUDIT_LOG)
+            {
+                tx.send(event.command).unwrap();
+            }
+        });
+        let db = crate::test_utils::connect_test_database_with_command_handler(
+            "turn_trace_plans",
+            handler,
+        )
+        .await
+        .unwrap();
+        ensure_turn_trace_index(&db).await.unwrap();
+        let turn = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        db.collection::<Document>(AUDIT_LOG)
+            .insert_many((0..1000).map(|i| {
+                doc! {
+                    "_id": format!("row-{i:04}"), "created_at": bson::DateTime::now(),
+                    "event_type": format!("event-{}", i % 3),
+                    "event_data": { "turn_id": if i % 10 == 0 { &turn } else { &other },
+                                    "response_status": 200 + i % 7 },
+                }
+            }))
+            .await
+            .unwrap();
+
+        for &sort in ADMIN_SORT_OPTIONS {
+            let p = AdminAuditLogListParams {
+                turn_id: Some(&turn),
+                sort,
+                ..params()
+            };
+            let page = list_entries(&db, p).await.unwrap();
+            assert_eq!(page.total, Some(100));
+            assert_eq!(page.entries.len(), 25);
+            for _ in 0..2 {
+                let mut command = rx.try_recv().unwrap();
+                let count = command.contains_key("aggregate");
+                if !count {
+                    assert_eq!(command.get_bool("allowDiskUse"), Ok(true));
+                }
+                for key in [
+                    "$db",
+                    "$clusterTime",
+                    "lsid",
+                    "$readPreference",
+                    "readConcern",
+                ] {
+                    command.remove(key);
+                }
+                let explain = db
+                    .run_command(doc! { "explain": command, "verbosity": "executionStats" })
+                    .await
+                    .unwrap();
+                let result = serde_json::to_value(explain).unwrap();
+                let cursor = result.pointer("/stages/0/$cursor").unwrap_or(&result);
+                let stats = &cursor["executionStats"];
+                let plan = &cursor["queryPlanner"]["winningPlan"];
+                let mut stage = plan.get("queryPlan").unwrap_or(plan);
+                while let Some(input) = stage.get("inputStage") {
+                    if count || sort.trim_start_matches('-') == "created_at" {
+                        assert_ne!(stage["stage"], "SORT", "{sort}: {plan}");
+                    }
+                    stage = input;
+                }
+                assert_eq!(stage["indexName"], "audit_log_turn_trace", "{sort}: {plan}");
+                let keys = stats["totalKeysExamined"].as_u64().unwrap();
+                let docs = stats["totalDocsExamined"].as_u64().unwrap();
+                assert!(keys <= 100 && docs <= 100, "{sort}: {stats}");
+                if count {
+                    assert_eq!(docs, 0, "{sort}: {plan}");
+                } else if sort.trim_start_matches('-') == "created_at" {
+                    assert_eq!((keys, docs), (25, 25), "{sort}: {plan}");
+                }
+            }
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_read_time_limits_are_retryable() {
+        let _guard = crate::tests::BROKER_FAILPOINT.lock().await;
+        let fixture = crate::test_utils::connect_test_database("audit_timeout")
+            .await
+            .unwrap();
+        let mut options =
+            mongodb::options::ClientOptions::parse(crate::test_utils::selected_test_database_uri())
+                .await
+                .unwrap();
+        options.app_name = Some(fixture.name().to_owned());
+        let db = mongodb::Client::with_options(options)
+            .unwrap()
+            .database(fixture.name());
+        let admin = fixture.client().database("admin");
+        ensure_turn_trace_index(&db).await.unwrap();
+        let turn = uuid::Uuid::new_v4().to_string();
+        for command in ["find", "aggregate", "count", "distinct"] {
+            admin
+                .run_command(doc! {
+                    "configureFailPoint": "failCommand", "mode": {"times": 1},
+                    "data": {"failCommands": [command], "appName": fixture.name(), "errorCode": 50},
+                })
+                .await
+                .unwrap();
+            let p = AdminAuditLogListParams {
+                turn_id: Some(&turn),
+                include_total: false,
+                ..params()
+            };
+            let error = match command {
+                "find" => list_entries(&db, p).await.err(),
+                "aggregate" => count_entries(&db, p).await.err(),
+                "count" => count_entries(&db, params()).await.err(),
+                _ => distinct_event_types(&db).await.err(),
+            };
+            admin
+                .run_command(doc! {"configureFailPoint":"failCommand","mode":"off"})
+                .await
+                .unwrap();
+            let error = error.expect(command);
+            assert_eq!(error.status_code(), 503, "{command}: {error}");
+            assert_eq!(error.error_code(), 12200);
+        }
         db.drop().await.unwrap();
     }
 

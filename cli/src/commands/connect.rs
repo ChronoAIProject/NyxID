@@ -8,7 +8,7 @@ use tokio::time::{Instant, sleep};
 use crate::api::ApiClient;
 use crate::cli::{ConnectArgs, OutputFormat};
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct CreateConnectLinkRequest<'a> {
     service_slug: &'a str,
     label: Option<&'a str>,
@@ -16,6 +16,15 @@ struct CreateConnectLinkRequest<'a> {
     endpoint_url: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     scopes: &'a [String],
+}
+
+#[derive(Serialize)]
+struct CustomConnection<'a> {
+    name: &'a str,
+    endpoint_url: &'a str,
+    auth_method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_key_name: Option<&'a str>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -61,24 +70,58 @@ struct ConnectOutput<'a> {
 pub async fn run(args: ConnectArgs) -> Result<()> {
     let scopes = super::normalize_oauth_scopes(&args.scopes);
     let mut api = ApiClient::from_auth_checked(&args.auth).await?;
-    let created: CreateConnectLinkResponse = api
-        .post(
-            "/connect-links",
-            &CreateConnectLinkRequest {
-                service_slug: &args.service_slug,
-                label: args.label.as_deref(),
-                endpoint_url: args.endpoint_url.as_deref(),
-                scopes: &scopes,
-            },
-        )
-        .await?;
+    let (display, created): (&str, CreateConnectLinkResponse) =
+        if let Some(slug) = args.service_slug.as_deref() {
+            (
+                slug,
+                api.post(
+                    "/connect-links",
+                    &CreateConnectLinkRequest {
+                        service_slug: slug,
+                        label: args.label.as_deref(),
+                        endpoint_url: args.endpoint_url.as_deref(),
+                        scopes: &scopes,
+                    },
+                )
+                .await?,
+            )
+        } else {
+            let (Some(name), Some(endpoint_url), Some(auth_method)) = (
+                args.name.as_deref(),
+                args.endpoint.as_deref(),
+                args.custom_auth.as_deref(),
+            ) else {
+                bail!("--custom requires --name, --endpoint and --auth");
+            };
+            if matches!(auth_method, "header" | "query") != args.auth_key_name.is_some() {
+                bail!("Supply --auth-key-name only for header or query authentication");
+            }
+            let custom = CustomConnection {
+                name,
+                endpoint_url,
+                auth_method,
+                auth_key_name: args.auth_key_name.as_deref(),
+            };
+            let mut headers = reqwest::header::HeaderMap::new();
+            let key = args
+                .idempotency_key
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            headers.insert("Idempotency-Key", key.parse()?);
+            let body = serde_json::json!({ "custom": custom });
+            (
+                name,
+                api.post_with_headers("/connect-links", &body, headers)
+                    .await?,
+            )
+        };
 
     if scopes.is_empty() {
-        eprintln!("Connect {} in your browser:", args.service_slug);
+        eprintln!("Connect {display} in your browser:");
     } else {
         eprintln!(
             "Connect {} in your browser (requested scopes: {}):",
-            args.service_slug,
+            display,
             scopes.join(", ")
         );
     }
@@ -209,6 +252,83 @@ mod tests {
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const CUSTOM: &[&str] = &[
+        "nyxid",
+        "connect",
+        "--custom",
+        "--name",
+        "Orders",
+        "--endpoint",
+        "https://orders.example.test/v1",
+        "--auth",
+        "header",
+        "--auth-key-name",
+        "X-API-Key",
+        "--idempotency-key",
+        "orders-attempt",
+    ];
+
+    #[test]
+    fn custom_flags_require_one_target_and_header_name() {
+        for args in [
+            &CUSTOM[..2],
+            &CUSTOM[..7],
+            &CUSTOM[..9],
+            &[CUSTOM, &["github"]].concat(),
+            &[CUSTOM, &["--scope", "read"]].concat(),
+            &[CUSTOM, &["--endpoint-url", "https://other.test"]].concat(),
+        ] {
+            assert!(crate::cli::Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_connect_polls_on_success_and_propagates_denial() {
+        for denied in [false, true] {
+            let server = MockServer::start().await;
+            let crate::cli::Commands::Connect(mut args) =
+                crate::cli::Cli::parse_from(CUSTOM).command
+            else {
+                panic!("expected connect command");
+            };
+            args.auth = mock_auth_with_output(server.uri(), OutputFormat::Json);
+            let response = if denied {
+                ResponseTemplate::new(403)
+                    .set_body_json(serde_json::json!({"error":"forbidden","message":"Forbidden"}))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "link", "connect_url":"https://app.example.test/connect/test",
+                    "expires_at":"2026-08-05T10:15:00Z"
+                }))
+            };
+            Mock::given(method("POST"))
+                .and(path("/api/v1/connect-links"))
+                .and(wiremock::matchers::header(
+                    "idempotency-key",
+                    "orders-attempt",
+                ))
+                .and(body_json(serde_json::json!({"custom":{
+                    "name":"Orders", "endpoint_url":"https://orders.example.test/v1",
+                    "auth_method":"header","auth_key_name":"X-API-Key"
+                }})))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/v1/connect-links/link"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id":"link", "status":"completed", "service_name":"Orders",
+                    "service_slug":"custom:link", "expires_at":"2026-08-05T10:15:00Z",
+                    "connected_service":{"id":"service","slug":"orders"}
+                })))
+                .expect(if denied { 0 } else { 1 })
+                .mount(&server)
+                .await;
+            assert_eq!(run(args).await.is_err(), denied);
+        }
+    }
+
     #[test]
     fn connect_command_parses_dx_flags() {
         let cli = crate::cli::Cli::parse_from([
@@ -226,7 +346,7 @@ mod tests {
         let crate::cli::Commands::Connect(args) = cli.command else {
             panic!("expected connect command");
         };
-        assert_eq!(args.service_slug, "github");
+        assert_eq!(args.service_slug.as_deref(), Some("github"));
         assert_eq!(args.label.as_deref(), Some("Agent connection"));
         assert!(args.no_wait);
         assert_eq!(args.timeout, 120);
@@ -299,7 +419,13 @@ mod tests {
             .mount(&server)
             .await;
         run(ConnectArgs {
-            service_slug: "github".to_string(),
+            service_slug: Some("github".to_string()),
+            custom: false,
+            name: None,
+            endpoint: None,
+            custom_auth: None,
+            auth_key_name: None,
+            idempotency_key: None,
             label: None,
             endpoint_url: None,
             scopes: vec![
@@ -370,7 +496,13 @@ mod tests {
             .await;
 
         run(ConnectArgs {
-            service_slug: "github".to_string(),
+            service_slug: Some("github".to_string()),
+            custom: false,
+            name: None,
+            endpoint: None,
+            custom_auth: None,
+            auth_key_name: None,
+            idempotency_key: None,
             scopes: Vec::new(),
             label: Some("Coding agent".to_string()),
             endpoint_url: None,
@@ -415,7 +547,13 @@ mod tests {
             .await;
 
         run(ConnectArgs {
-            service_slug: "github".to_string(),
+            service_slug: Some("github".to_string()),
+            custom: false,
+            name: None,
+            endpoint: None,
+            custom_auth: None,
+            auth_key_name: None,
+            idempotency_key: None,
             scopes: Vec::new(),
             label: None,
             endpoint_url: None,

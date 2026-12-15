@@ -23,13 +23,13 @@ use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 
 /// AI-services (and future) onboarding flags exposed to the frontend.
 /// Timestamps are rfc3339 strings; `None` means the flow is not done.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct OnboardingStateResponse {
     pub ai_services_completed_at: Option<String>,
 }
 
 /// User-scoped config / preferences surfaced on `GET /users/me`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ProfileConfigResponse {
     pub analytics: AnalyticsPreferencesResponse,
     pub security: SecurityPreferencesResponse,
@@ -39,12 +39,12 @@ pub struct ProfileConfigResponse {
 }
 
 /// Prompt acknowledgement only; event admission still reads live consent.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, utoipa::ToSchema)]
 pub struct AnalyticsPreferencesResponse {
     pub prompt_seen: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SecurityPreferencesResponse {
     pub skip_mfa_for_approved_sign_ins: bool,
 }
@@ -379,7 +379,7 @@ pub struct SaveServiceViewRequest {
     pub show_auto_connected: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ServiceViewResponse {
     pub organization_ids: Vec<String>,
     pub service_group_ids: Vec<String>,
@@ -449,14 +449,14 @@ pub struct SaveServiceViewsRequest {
     pub default_id: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SavedServiceViewResponse {
     pub id: String,
     pub name: String,
     pub filters: ServiceViewResponse,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ServiceViewsResponse {
     pub views: Vec<SavedServiceViewResponse>,
     pub default_id: Option<String>,
@@ -626,7 +626,7 @@ pub async fn reset_quick_access(
     Ok(Json(quick_access_response(None)))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UserCapabilitiesResponse {
     pub billing_available: bool,
     /// Whether the caller may issue and revoke one-off credit grants
@@ -649,7 +649,7 @@ pub struct UserCapabilitiesResponse {
     pub enabled_features: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UserProfileResponse {
     /// Authoritative subject type for downstream organization ownership.
     pub user_type: crate::models::user::UserType,

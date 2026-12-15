@@ -306,6 +306,14 @@ API-key scopes are enforced by authentication middleware: REST proxy access requ
 
 ---
 
+The [Agent Key self-read](API.md#get-apiv1usersme) exposes its owner subject,
+parent key ID, live scope and service grants, and the outcome of authentication.
+The owner subject is a stable pseudonymous ID for identity matching. Resource
+access still requires its usual authorization checks. The response is
+non-cacheable, omits profile and security-posture information, and uses the
+existing per-agent limit when configured. Downstream identity propagation
+continues to require the appropriate audience-bound signed assertion.
+
 ## Identity Propagation Security
 
 ### CRLF Injection Prevention (SEC-M1)
@@ -585,6 +593,11 @@ Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/r
 ### Account Read Parity
 
 A service-issued delegated token with the exact, case-sensitive `account:read` scope can read the user's existing management resources through their normal endpoints. The request must use `GET`, must not be a WebSocket upgrade, and remains subject to each handler's existing personal and organization ACLs. Writes are never enabled by this scope.
+
+An eligible [profile GET](API.md#get-apiv1usersme) returns the existing full
+account profile for a delegated `account:read` token. The minimal identity
+projection applies to Agent Keys. Delegated HEAD, PUT and DELETE on the
+profile path remain forbidden.
 
 The read path denies `admin/**`, `ssh/**`, `assistant/**`, `auth/**`, `devices/**`, `cli-pairings/**`, `services/**`, `mcp/**`, `webhooks/**`, `integrations/**`, `billing/**`, `oracle/**`, `channel-bots/**`, and `channel-conversations/**`. It also denies `nodes/ws`, node pending-credential protocol routes, provider OAuth initiation/callback routes, and `orgs/{org_id}/invites` because org invite responses carry redeemable bearer nonces. Ordinary organization list, detail, member, role-scope, and feature-flag reads remain available. Native delegated routes under `llm`, `delegation`, `proxy`, `demo`, `channel-relay`, and `channel-events`, plus exact approval-status polling, retain their existing behavior. Proxy handlers validate the original encoded URI before Axum wildcard decoding, so percent-encoded path separators still return `400 Invalid proxy path` on native proxy routes.
 

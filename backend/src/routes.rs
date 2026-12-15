@@ -733,7 +733,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/security",
             put(handlers::users::save_security_preferences),
         )
-        .route("/me", get(handlers::users::get_me))
         .route("/me", put(handlers::users::update_me))
         .route("/me", delete(handlers::users::delete_me))
         .route(
@@ -2211,7 +2210,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let connect_link_routes = Router::new()
-        .route("/", post(handlers::connect_links::create_connect_link))
+        .route("/", post(handlers::connect_links::create_hosted_link))
         .route("/{id}", get(handlers::connect_links::get_connect_link))
         .route(
             "/{id}/cancel",
@@ -4198,6 +4197,13 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_service_account_tokens))
         .layer(middleware::from_fn(reject_relay_tokens));
 
+    let current_identity = Router::new()
+        .route("/users/me", get(handlers::current_identity::get_me))
+        .route_layer(axum::Extension(crate::mw::auth::AccountManagementRoute))
+        .route_layer(middleware::from_fn(reject_delegated_tokens))
+        .route_layer(middleware::from_fn(reject_service_account_tokens))
+        .route_layer(middleware::from_fn(reject_relay_tokens));
+
     let api_v1 = api_v1_public
         .route(
             "/billing/credit-status",
@@ -4214,6 +4220,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .merge(api_v1_delegated)
         .merge(api_v1_shared)
         .merge(api_v1_human_only)
+        .merge(current_identity)
         .merge(key_update_routes)
         .merge(service_preference_writes)
         .merge(ownership_routes);
@@ -4570,3 +4577,6 @@ mod quick_access_tests;
 
 #[cfg(test)]
 mod authenticated_get_tests;
+
+#[cfg(test)]
+mod current_identity_tests;

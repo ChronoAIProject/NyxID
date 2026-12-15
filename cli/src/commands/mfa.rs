@@ -1,7 +1,8 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde_json::Value;
 
 use crate::api::ApiClient;
+use crate::auth::agent_key::is_agent_key_identity;
 use crate::cli::{MfaCommands, OutputFormat};
 
 pub async fn run(command: MfaCommands) -> Result<()> {
@@ -95,6 +96,10 @@ pub async fn run(command: MfaCommands) -> Result<()> {
         MfaCommands::Status { auth } => {
             let mut api = ApiClient::from_auth_checked(&auth).await?;
             let user: Value = api.get("/users/me").await?;
+            ensure!(
+                !is_agent_key_identity(&user),
+                "An Agent Key cannot read the account's MFA status."
+            );
 
             match auth.output {
                 OutputFormat::Json => {

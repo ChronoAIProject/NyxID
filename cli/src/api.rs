@@ -198,6 +198,7 @@ pub struct ApiClient {
     refresh_disabled: bool,
     write_refresh_disabled: bool,
     agent_key_auth: bool,
+    api_key_environment: bool,
     login_generation: Option<String>,
 }
 
@@ -225,6 +226,7 @@ impl ApiClient {
             refresh_disabled: agent_key_auth,
             write_refresh_disabled: false,
             agent_key_auth,
+            api_key_environment: false,
             login_generation,
         })
     }
@@ -240,6 +242,8 @@ impl ApiClient {
                 refresh_disabled: true,
                 write_refresh_disabled: false,
                 agent_key_auth: false,
+                api_key_environment: resolved.source
+                    == crate::auth::AccessTokenSource::ApiKeyEnvironment,
                 login_generation: None,
             });
         }
@@ -334,6 +338,14 @@ impl ApiClient {
 
     pub fn is_agent_key_auth(&self) -> bool {
         self.agent_key_auth
+    }
+
+    pub(crate) fn uses_agent_key_for_diagnostics(&self) -> bool {
+        self.agent_key_auth
+            || self.api_key_environment
+            || (self.refresh_disabled
+                && (self.access_token.starts_with("nyxid_")
+                    || self.access_token.starts_with("nyx_")))
     }
 
     fn reject_agent_key_unauthorized(&self, response: &reqwest::Response) -> Result<()> {
@@ -492,10 +504,21 @@ impl ApiClient {
         path: &str,
         body: &B,
     ) -> Result<T> {
+        self.post_with_headers(path, body, reqwest::header::HeaderMap::new())
+            .await
+    }
+
+    pub(crate) async fn post_with_headers<T: DeserializeOwned, B: Serialize>(
+        &mut self,
+        path: &str,
+        body: &B,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
         let resp = self
             .client
             .post(&url)
+            .headers(headers.clone())
             .bearer_auth(&self.access_token)
             .headers(crate::telemetry::account_binding::device_headers(
                 self.profile.as_deref(),
@@ -515,6 +538,7 @@ impl ApiClient {
             let resp = self
                 .client
                 .post(&url)
+                .headers(headers)
                 .bearer_auth(&self.access_token)
                 .headers(crate::telemetry::account_binding::device_headers(
                     self.profile.as_deref(),

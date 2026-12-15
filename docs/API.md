@@ -78,6 +78,12 @@ Endpoints marked **Auth: Required** require one of the above, subject to the rou
 Endpoints marked **Auth: Admin** require an authenticated user with `is_admin = true`.
 Endpoints marked **Auth: None** may still require a grant-specific credential in the request body, such as a refresh token.
 
+General-purpose Agent Keys can authenticate to [GET /api/v1/users/me](#get-apiv1usersme)
+with `Authorization: Bearer <key>` or `X-API-Key: <key>`. This self-read
+has a dedicated minimal response. Delegated `account:read` GETs receive the
+existing account profile under the delegated-read policy. Other methods and
+subroutes under `/users/me` retain their own credential restrictions.
+
 **Service accounts** authenticate via OAuth2 Client Credentials Grant at `POST /oauth/token` and receive a Bearer token. Service account tokens include an `sa: true` claim and are restricted to proxy, LLM gateway, connections, providers, and delegation endpoints.
 
 ### Registered apps and account management
@@ -1304,11 +1310,20 @@ new personal-data collection is required.
 
 #### GET /api/v1/users/me
 
-Returns the profile of the currently authenticated user.
+Returns the identity of the authenticated caller.
 
-**Auth:** Required
+**Auth:** Human session, permitted access token, delegated token with the exact
+`account:read` scope, or general-purpose Agent Key.
 
-**Response (200):**
+Allowed session and access-token requests, including delegated `account:read`
+GETs, receive the same full account profile. The delegated scope applies only
+to eligible non-upgrade GETs. A missing scope returns HTTP 403 with
+`details.reason: insufficient_scope`. Delegated HEAD, PUT and DELETE on this
+path return HTTP 403 with `details.reason: credential_type_unsupported`.
+When an account credential authenticates and `X-API-Key` is also present,
+the endpoint returns the existing HTTP 403 API-key credential refusal.
+
+**Account profile response (200), excerpt:**
 
 ```json
 {
@@ -1333,6 +1348,35 @@ independently of any linked social provider. Password hashes are never returned.
 curl http://localhost:3001/api/v1/users/me \
   -H "Authorization: Bearer <access_token>"
 ```
+
+**Agent Key response (200, `Cache-Control: private, no-store`):**
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "credential_type": "agent_key",
+  "agent_key_id": "c6209c2b-13d8-4d1d-924a-af4f1ecfb230",
+  "scopes": ["proxy"],
+  "allow_all_services": false,
+  "allowed_service_ids": ["dc709071-a65e-428f-870e-9fd0e4aa29cc"],
+  "status": "active"
+}
+```
+
+The seven fields are required. `id` is the parent key's owner subject,
+including the organization subject for organization-owned keys.
+`agent_key_id` identifies the parent even when a login child authenticates.
+`scopes` and restricted `allowed_service_ids` summarize the live grants in
+sorted, deduplicated arrays. An unrestricted key returns
+`allow_all_services: true` with an empty ID array. This summary leaves the
+operation, approval and live-turn requirements in force. `active` describes
+admission for the current request.
+
+Invalid, expired or revoked credentials receive HTTP 401. Credential-purpose
+and live-authority restrictions still apply. A configured per-agent rate limit
+uses the parent bucket for both parent and child credentials and returns HTTP
+429 when exhausted. Agent Key PUT, DELETE and profile subroutes retain their
+existing denials.
 
 ---
 
@@ -4044,7 +4088,7 @@ Deactivate a service binding.
 ### Third-party Connector Integration
 
 Service connect links are single use. `connect_links` stores string UUIDs
-and SHA-256 hashes of link tokens. Raw tokens appear once in the hosted URL
+and SHA-256 hashes of link tokens. Raw tokens appear only in the hosted URL
 and stay out of audit and logs. `expires_in` defaults to 900 seconds and is
 clamped to 60–3,600 seconds. Preview is public, rate-limited and read-only.
 Completion requires a human session with write authority for the link's owner. Provision through `unified_key_service` and serialize
@@ -4090,6 +4134,57 @@ Content-Type: application/json
 ```
 
 Treat `connect_url` as a single-use secret and hand it only to the browser. The authenticated app ID and display name are recorded on the link; a request-body `requested_by` value cannot override that identity.
+
+**Custom HTTP connections**
+
+Sessions, Agent Keys with `write` or `admin` scope and developer-app user tokens can supply exactly one of
+`service_slug` and `custom`. Delegated, relay and service-account tokens cannot
+create links. For a service outside the catalog, send a request like this.
+
+```http
+POST /api/v1/connect-links
+Authorization: Bearer <agent-key>
+Content-Type: application/json
+Idempotency-Key: 25a25f81-62a4-4308-a4ec-97c433a89c55
+
+{"custom":{"name":"Orders","endpoint_url":"https://api.example.com/v1","auth_method":"header","auth_key_name":"X-API-Key"}}
+```
+
+`name` is a nonempty display name up to 200 bytes. The endpoint follows the
+direct HTTP `POST /keys` destination policy, including DNS checks, and must be
+an absolute HTTP(S) URL without credentials, query or fragment. Use `bearer`,
+`basic`, `header`, `query` or `none`. Only `header` and `query` require and accept
+`auth_key_name`. The only other request fields are `requested_by`, `callback_url`
+and `expires_in`. Keep secrets out of this request. SSH, node routing and
+OpenAPI setup are available in Studio.
+
+Supply a unique `Idempotency-Key` for each custom attempt (1–128 visible ASCII
+characters). Reuse it with the same JSON on a lost response. NyxID derives
+the same token for that owner and calling key or app, stores only its hash and
+a body digest, and returns the original URL, ID and expiry even after a race.
+Changing the body returns 409. A replay never reopens a terminal link.
+Without the header each request starts an independent attempt.
+
+```sh
+nyxid connect --custom --name Orders --endpoint https://api.example.com/v1 \
+  --auth header --auth-key-name X-API-Key --idempotency-key 25a25f81-62a4-4308-a4ec-97c433a89c55
+```
+
+The CLI prints the hosted URL and waits unless given `--no-wait`. It generates
+a fresh key if omitted. Custom previews have `connect_method: "custom"`,
+`service_name`, `endpoint_url`, `auth_method`, `auth_key_name`, requester and app
+attribution and expiry. Treat all supplied text as untrusted. Review the host
+before submitting a credential. The human calls `POST /api/v1/connect-links/complete`
+with `token`, optional edited `name` and `credential` (omit for `none`). A different
+endpoint or auth method requires another link. Decline with
+`POST /api/v1/connect-links/cancel` and `token`. Only a human with write access to
+the original personal or organization owner can complete or decline.
+
+Custom links use `custom:<link-id>` in the catalog ID and slug slots, including
+lifecycle events. Use the completed `connected_service.id` and `.slug` for the
+actual connection. Creating a link grants no access. To authorize a restricted
+key, edit its allowed services in Studio and add the connection, preserving
+existing selections in `allowed_service_ids`.
 
 `scopes` is an optional array of additional OAuth scopes (default `[]`). Each entry may contain comma- or whitespace-separated scopes; NyxID trims and deduplicates them in order, preserving case. The shared OAuth scope limits apply across the entire request: at most 16 KiB before trimming or deduplication (including the spaces inserted between array entries), at most 256 bytes per scope, and only `[A-Za-z0-9._:/~+*=-]` characters. There is no scope-count cap. Scopes supplement the provider defaults for OAuth and RFC 8628 device-code flows; they do not replace defaults, and the provider decides which permissions to grant. Stored scopes survive provider denial and retry. OAuth initiation uses query parameters; proxy request-line limits and upstream authorization-URL limits can reject large scope lists below the parser's byte bound.
 
@@ -6886,8 +6981,14 @@ Unfiltered lists include MongoDB's estimated total. Filtered lists use
 `has_more` and may omit a total. Set `include_total=true` to request an exact
 filtered count alongside the page, or use `GET /api/v1/admin/audit-log/count`.
 Global-search-only counts use one collection pass and the page uses the
-existing sort index. Narrowed queries retain normal index selection. The
-30-second process-local cache holds event-type display options.
+existing sort index. Exact turn queries scan only that turn in the same
+partial index for every sort. MongoDB sorts nonchronological results in
+memory and can spill to disk. Other narrowed queries retain normal index
+selection. The 30-second process-local cache holds event-type display options.
+
+If MongoDB reaches the query time limit, the list and count endpoints return
+HTTP 503 with `admin_usage_query_timeout` (12200). Retry the affected request.
+A separate count timeout leaves the displayed page available.
 
 **Auth:** Admin or operator
 
@@ -6909,6 +7010,7 @@ existing sort index. Narrowed queries retain normal index selection. The
 | `created_to`     | string  | --            | Inclusive `YYYY-MM-DD` upper bound (UTC)                                                          |
 | `user_id`        | string  | --            | Legacy exact-match filter on the acting user ID                                                   |
 | `api_key_id`     | string  | --            | Legacy exact-match filter on the agent API key ID                                                 |
+| `turn_id`        | string  | --            | Exact [turn UUID](TURN_TRACE.md) for the list and count. All sort options apply to the list. |
 
 **Response (200):**
 

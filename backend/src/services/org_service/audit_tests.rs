@@ -805,12 +805,14 @@ async fn org_hot_owner_resolution_has_no_audit_commands() {
         .await
         .unwrap();
     assert!(matches!(org, super::OwnerAccess::AsOrgAdmin { .. }));
-    let commands = f.monitor.lock().unwrap().commands.clone();
+    let mut commands = f.monitor.lock().unwrap().commands.clone();
+    // Owner and membership reads can start in either order.
+    commands.sort_unstable();
     assert_eq!(
         commands,
         [
-            ("find".into(), "users".into()),
-            ("find".into(), "org_memberships".into())
+            ("find".into(), "org_memberships".into()),
+            ("find".into(), "users".into())
         ]
     );
     println!("ORG_HOT_COMMANDS direct=0 org_override=2 added=0");

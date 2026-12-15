@@ -1,6 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
+import { ApiError } from "@/lib/api-error";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useAdminAuditLog } from "@/hooks/use-admin";
@@ -209,6 +210,12 @@ function statusVariant(
   if (status >= 400) return "secondary";
   if (status >= 200) return "default";
   return "secondary";
+}
+
+function auditTimeoutMessage(error: unknown) {
+  return error instanceof ApiError && error.errorCode === 12200
+    ? translateUi("This request timed out. Try again.")
+    : undefined;
 }
 
 export function AdminAuditLogPage() {
@@ -781,7 +788,7 @@ export function AdminAuditLogPage() {
           >
             <div className="flex items-center gap-2 text-destructive">
               <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{translateUi("Results may be out of date because the refresh failed.")}</span>
+              <span>{auditTimeoutMessage(error) ?? translateUi("Results may be out of date because the refresh failed.")}</span>
             </div>
             <Button
               type="button"
@@ -818,7 +825,7 @@ export function AdminAuditLogPage() {
               className="h-8 w-8 text-destructive"
               aria-hidden="true"
             />
-            <p className="type-row-title text-destructive">{translateUi("Failed to load audit log")}</p>
+            <p className="type-row-title text-destructive">{auditTimeoutMessage(error) ?? translateUi("Failed to load audit log")}</p>
             <Button
               type="button"
               variant="outline"
@@ -921,7 +928,9 @@ export function AdminAuditLogPage() {
                   : translateUi(" of {{value1}} events", { value1: String(total) })}
                 {total === undefined && (
                   <span role="status" className="ml-2">
-                    {totalError ? translateUi("Total unavailable.") : translateUi("Counting total…")}
+                    {totalError
+                      ? auditTimeoutMessage(totalError) ?? translateUi("Total unavailable.")
+                      : translateUi("Counting total…")}
                     {totalError && (
                       <Button
                         type="button"

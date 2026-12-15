@@ -325,9 +325,17 @@ pub async fn list_configured_binding_node_ids(
     service_id: &str,
 ) -> AppResult<Vec<String>> {
     let owner_user_id = effective_service_owner_id(db, user_id, service_id).await?;
+    configured_nodes_for_owner(db, &owner_user_id, service_id).await
+}
+
+pub(super) async fn configured_nodes_for_owner(
+    db: &mongodb::Database,
+    owner_user_id: &str,
+    service_id: &str,
+) -> AppResult<Vec<String>> {
     Ok(collect_ordered_node_ids(
         None,
-        load_configured_bindings(db, &owner_user_id, Some(service_id)).await?,
+        load_configured_bindings(db, owner_user_id, Some(service_id)).await?,
     ))
 }
 

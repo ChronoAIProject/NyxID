@@ -4,7 +4,10 @@ use axum::{
     http::{HeaderMap, Request, Response, StatusCode},
 };
 use bytes::Bytes;
+use futures::StreamExt;
 use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
@@ -105,7 +108,8 @@ async fn execute_public_proxy(
     let body_bytes = read_public_body(request, state.config.public_proxy_max_body_size).await?;
 
     let target = public_proxy_target(matched.service.clone());
-    let response = proxy_service::forward_request(
+    let idle = Duration::from_secs(state.config.proxy_stream_idle_timeout_secs);
+    let forward = proxy_service::forward_request(
         proxy_service::Redirects::SameOrigin,
         &target,
         reqwest::Method::from_bytes(method.as_str().as_bytes()).map_err(|_| {
@@ -125,29 +129,37 @@ async fn execute_public_proxy(
         &state.token_exchange_cache,
         &state.cloud_response_cache,
         billing_egress_permit,
-    )
-    .await?;
+    );
 
+    let Ok(response) = timeout(idle, forward).await else {
+        tracing::warn!("Public proxy upstream response headers timed out");
+        return Ok(axum::response::IntoResponse::into_response(
+            StatusCode::GATEWAY_TIMEOUT,
+        ));
+    };
+    let response = response?;
     let status = response.status();
-    let sanitized = sanitize_public_response(response).await?;
+    let sanitized = sanitize_public_response(response, idle)?;
+    let mut event = anonymous_endpoint_service::public_audit_json(
+        anonymous_endpoint_service::bounded_public_audit_event(
+            &matched.service,
+            &matched.rule,
+            anonymous_endpoint_service::PublicAuditInput {
+                method: &method_str,
+                path: &normalized_path,
+                response_status: Some(status.as_u16()),
+                client_ip,
+                user_agent: user_agent.as_deref(),
+                quota_used: Some(quota_used),
+            },
+        ),
+    );
+    event["phase"] = "response_headers".into();
     audit_service::log_async(
         state.db.clone(),
         None,
         "public_proxy_request".to_string(),
-        Some(anonymous_endpoint_service::public_audit_json(
-            anonymous_endpoint_service::bounded_public_audit_event(
-                &matched.service,
-                &matched.rule,
-                anonymous_endpoint_service::PublicAuditInput {
-                    method: &method_str,
-                    path: &normalized_path,
-                    response_status: Some(status.as_u16()),
-                    client_ip,
-                    user_agent: user_agent.as_deref(),
-                    quota_used: Some(quota_used),
-                },
-            ),
-        )),
+        Some(event),
         client_ip.map(|ip| ip.to_string()),
         user_agent,
         None,
@@ -230,7 +242,10 @@ fn is_safe_public_request_header(name: &str) -> bool {
     ) && !lower.starts_with("x-nyxid-")
 }
 
-async fn sanitize_public_response(response: reqwest::Response) -> AppResult<Response<Body>> {
+fn sanitize_public_response(
+    response: reqwest::Response,
+    idle: Duration,
+) -> AppResult<Response<Body>> {
     let status = response.status();
     let mut builder = Response::builder().status(
         StatusCode::from_u16(status.as_u16())
@@ -243,12 +258,28 @@ async fn sanitize_public_response(response: reqwest::Response) -> AppResult<Resp
         }
     }
 
-    let body = response.bytes().await.map_err(|e| {
-        tracing::error!("Failed to read public proxy response: {e}");
-        AppError::Internal("Failed to read downstream response".to_string())
-    })?;
-
-    builder.body(Body::from(body)).map_err(|e| {
+    // The response body owns the upstream so a slow or disconnected
+    // reader cannot leave an independent producer running.
+    let mut upstream = response.bytes_stream();
+    let stream = async_stream::stream! {
+        loop {
+            match timeout(idle, upstream.next()).await {
+                Ok(Some(Ok(chunk))) => yield Ok(chunk),
+                Ok(None) => break,
+                Ok(Some(Err(_))) => {
+                    tracing::warn!("Public proxy upstream response failed");
+                    yield Err(std::io::Error::other("Upstream response failed"));
+                    break;
+                }
+                Err(_) => {
+                    tracing::warn!("Public proxy upstream response idle timeout");
+                    yield Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+                    break;
+                }
+            }
+        }
+    };
+    builder.body(Body::from_stream(stream)).map_err(|e| {
         tracing::error!("Failed to build public proxy response: {e}");
         AppError::Internal("Failed to build public proxy response".to_string())
     })
@@ -274,6 +305,71 @@ mod tests {
     use axum::response::IntoResponse;
     use chrono::Utc;
     use http::HeaderValue;
+
+    fn streaming_response() -> (
+        tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+        Response<Body>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let body =
+            reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(receiver));
+        let response = http::Response::builder()
+            .status(206)
+            .header("content-type", "application/octet-stream")
+            .header("set-cookie", "private")
+            .header("x-nyxid-test", "private")
+            .body(body)
+            .unwrap();
+        (
+            sender,
+            sanitize_public_response(response.into(), Duration::from_secs(1)).unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwards_before_eof_filters_headers_and_releases_upstream_on_drop() {
+        let (sender, response) = streaming_response();
+        assert_eq!(response.status(), 206);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        assert!(!response.headers().contains_key("set-cookie"));
+        assert!(!response.headers().contains_key("x-nyxid-test"));
+        let mut stream = response.into_body().into_data_stream();
+        sender.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sender
+            .send(Ok(Bytes::from_static(b"second")))
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "second");
+        drop(stream);
+        assert!(sender.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_or_broken_upstream_is_not_clean_eof() {
+        for stalled in [true, false] {
+            let (sender, response) = streaming_response();
+            let mut stream = response.into_body().into_data_stream();
+            sender
+                .send(Ok(Bytes::from_static(b"partial")))
+                .await
+                .unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap(), "partial");
+            if !stalled {
+                sender
+                    .send(Err(std::io::Error::other("private")))
+                    .await
+                    .unwrap();
+            }
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(!error.to_string().contains("private"));
+            assert!(stream.next().await.is_none());
+        }
+    }
 
     #[tokio::test]
     async fn public_proxy_body_reader_returns_structured_413() {

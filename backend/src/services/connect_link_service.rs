@@ -8,7 +8,7 @@ use crate::crypto::aes::EncryptionKeys;
 use crate::crypto::token::{generate_random_token, hash_token};
 use crate::errors::{AppError, AppResult};
 use crate::models::connect_link::{
-    COLLECTION_NAME as CONNECT_LINKS, ConnectLink, ConnectLinkStatus,
+    COLLECTION_NAME as CONNECT_LINKS, ConnectLink, ConnectLinkStatus, CustomConnection,
 };
 use crate::models::downstream_service::{
     COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
@@ -23,6 +23,9 @@ use crate::services::{
 };
 
 pub const CONNECT_LINK_PREFIX: &str = "nyx_clk_";
+// Old readers accept exactly 64 hex digits after nyx_clk_. Reject custom
+// tokens there before any catalog lookup, including on an older completer.
+const CUSTOM_PREFIX: &str = "nyx_clk_custom_";
 pub const DEFAULT_TTL_SECS: i64 = 15 * 60;
 pub const MIN_TTL_SECS: i64 = 60;
 pub const MAX_TTL_SECS: i64 = 60 * 60;
@@ -52,6 +55,7 @@ pub struct CreateInput {
 }
 
 pub struct CreatedLink {
+    pub replayed: bool,
     pub link: ConnectLink,
     pub raw_token: String,
 }
@@ -106,6 +110,7 @@ pub struct LinkView {
 
 #[derive(Default)]
 pub struct CompleteInput<'a> {
+    pub name: Option<&'a str>,
     pub credential: Option<&'a str>,
     pub use_platform_key: Option<bool>,
     pub endpoint_url: Option<&'a str>,
@@ -170,7 +175,31 @@ pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<Cre
     }
     let scopes = normalize_scopes(&input.scopes)?;
     validate_scopes(db, &service, &scopes).await?;
-    if service.service_slug.trim().is_empty() {
+    insert_link(
+        db,
+        input,
+        Some((service.service_id, service.service_slug)),
+        scopes,
+        None,
+        format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+    )
+    .await
+}
+
+async fn insert_link(
+    db: &mongodb::Database,
+    input: CreateInput,
+    catalog: Option<(String, String)>,
+    scopes: Vec<String>,
+    custom: Option<CustomConnection>,
+    raw_token: String,
+) -> AppResult<CreatedLink> {
+    let id = Uuid::new_v4().to_string();
+    let (service_id, service_slug) = catalog.unwrap_or_else(|| {
+        let marker = format!("custom:{id}");
+        (marker.clone(), marker)
+    });
+    if service_slug.trim().is_empty() {
         return Err(AppError::ValidationError(
             "service_slug must not be empty".to_string(),
         ));
@@ -210,15 +239,15 @@ pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<Cre
         .unwrap_or(DEFAULT_TTL_SECS)
         .clamp(MIN_TTL_SECS, MAX_TTL_SECS);
 
-    let raw_token = format!("{CONNECT_LINK_PREFIX}{}", generate_random_token());
     let now = Utc::now();
     let link = ConnectLink {
-        id: Uuid::new_v4().to_string(),
+        id,
         user_id: input.user_id,
-        service_slug: service.service_slug.clone(),
+        service_slug,
         use_platform_key: input.use_platform_key,
         assistant_intent_locked: input.assistant_intent_locked,
-        service_id: service.service_id.clone(),
+        service_id,
+        custom,
         scopes,
         label,
         endpoint_url,
@@ -245,9 +274,142 @@ pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<Cre
         webhook_event_delivered_at: None,
     };
 
-    super::erasure_admission::insert_owned(db, CONNECT_LINKS, &link.user_id, &link).await?;
+    if let Err(error) =
+        super::erasure_admission::insert_owned(db, CONNECT_LINKS, &link.user_id, &link).await
+    {
+        // Concurrent callers race the existing unique token_hash index.
+        if let Some(digest) = link
+            .custom
+            .as_ref()
+            .and_then(|c| c.request_digest.as_deref())
+            && let Some(winner) = replay(db, &raw_token, digest).await?
+        {
+            return Ok(winner);
+        }
+        return Err(error);
+    }
 
-    Ok(CreatedLink { link, raw_token })
+    Ok(CreatedLink {
+        link,
+        raw_token,
+        replayed: false,
+    })
+}
+
+pub struct CustomInput {
+    pub auth_method: String,
+    pub auth_key_name: Option<String>,
+    pub request_digest: String,
+}
+
+pub async fn create_custom(
+    db: &mongodb::Database,
+    input: CreateInput,
+    custom: CustomInput,
+    hosted_mode: bool,
+    idempotency_key: Option<&str>,
+    agent_key_id: Option<&str>,
+    signing_key: &[u8],
+) -> AppResult<CreatedLink> {
+    use hmac::{Hmac, Mac};
+    let request_digest = idempotency_key.map(|_| custom.request_digest);
+    let raw_token = if let Some(key) = idempotency_key {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(AppError::ValidationError("Invalid Idempotency-Key".into()));
+        }
+        // Bind to the authenticated principal, never a supplied label. The
+        // stable keyset lets a second replica reproduce the same secret.
+        let mut mac =
+            Hmac::<sha2::Sha256>::new_from_slice(signing_key).expect("HMAC accepts any key length");
+        mac.update(b"nyxid:custom-connect-link:v1\0");
+        mac.update(
+            serde_json::json!([input.user_id, agent_key_id, input.oauth_client_id, key])
+                .to_string()
+                .as_bytes(),
+        );
+        format!(
+            "{CUSTOM_PREFIX}{}",
+            hex::encode(mac.finalize().into_bytes())
+        )
+    } else {
+        format!("{CUSTOM_PREFIX}{}", generate_random_token())
+    };
+    if let Some(digest) = &request_digest
+        && let Some(existing) = replay(db, &raw_token, digest).await?
+    {
+        return Ok(existing);
+    }
+    let endpoint = input.endpoint_url.as_deref().unwrap_or_default();
+    super::url_validation::validate_user_endpoint_url(endpoint, hosted_mode, "endpoint_url")
+        .await?;
+    super::user_endpoint_service::validate_endpoint_url(endpoint)?;
+    validate_custom_name(input.label.as_deref().unwrap_or_default())?;
+    match (custom.auth_method.as_str(), custom.auth_key_name.as_deref()) {
+        ("header" | "query", Some(name))
+            if name.len() <= 200
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b)) => {}
+        ("bearer" | "basic" | "none", None) => {}
+        _ => {
+            return Err(AppError::ValidationError(
+                "Invalid custom auth_method or auth_key_name".into(),
+            ));
+        }
+    }
+    insert_link(
+        db,
+        input,
+        None,
+        vec![],
+        Some(CustomConnection {
+            auth_method: custom.auth_method,
+            auth_key_name: custom.auth_key_name,
+            request_digest,
+        }),
+        raw_token,
+    )
+    .await
+}
+
+fn validate_custom_name(name: &str) -> AppResult<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > MAX_LABEL_LEN || name.contains(char::is_control) {
+        return Err(AppError::ValidationError(
+            "name must contain 1 to 200 bytes".into(),
+        ));
+    }
+    Ok(name)
+}
+
+async fn replay(
+    db: &mongodb::Database,
+    token: &str,
+    digest: &str,
+) -> AppResult<Option<CreatedLink>> {
+    let Some(link) = db
+        .collection::<ConnectLink>(CONNECT_LINKS)
+        .find_one(doc! { "token_hash": hash_token(token) })
+        .await?
+    else {
+        return Ok(None);
+    };
+    if link
+        .custom
+        .as_ref()
+        .and_then(|c| c.request_digest.as_deref())
+        != Some(digest)
+    {
+        return Err(AppError::Conflict(
+            "Idempotency-Key already used with another request".into(),
+        ));
+    }
+    Ok(Some(CreatedLink {
+        link,
+        raw_token: token.to_owned(),
+        replayed: true,
+    }))
 }
 
 fn normalize_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
@@ -417,7 +579,7 @@ pub async fn complete(
             "This assistant connection link has a fixed credential intent".into(),
         ));
     }
-    let catalog = load_catalog_info_by_id(db, &current.service_id, &current.user_id).await?;
+    let catalog = link_info(db, &current).await?;
 
     if let Some(service_id) = current.completed_user_service_id.clone() {
         return resume_existing_completion(db, current, catalog, &service_id).await;
@@ -433,9 +595,8 @@ pub async fn complete(
     };
     claim_filter.extend(claim_available_filter(claim_at));
 
-    // A stale takeover can duplicate provisioning if the prior process created
-    // a service and died before pinning its id. Re-provisioning is intentional:
-    // takeover is allowed only while completed_user_service_id remains null.
+    // A catalog takeover can re-provision if the old process died before
+    // pinning its service. Custom provisioning commits with the claim below.
     let claimed = db
         .collection::<ConnectLink>(CONNECT_LINKS)
         .find_one_and_update(
@@ -451,6 +612,22 @@ pub async fn complete(
         return Err(completion_conflict_error(db, &current.id).await?);
     };
 
+    if let Some(custom) = &claimed.custom {
+        let result = complete_custom(
+            db,
+            encryption_keys,
+            actor_user_id,
+            &claimed,
+            custom,
+            &input,
+            hosted_mode,
+        )
+        .await;
+        if result.is_err() {
+            release_claim(db, &claimed.id, &claim_id).await;
+        }
+        return result;
+    }
     if claimed.assistant_intent_locked
         && input
             .use_platform_key
@@ -621,6 +798,63 @@ pub async fn complete(
     let completed = finish_claim(db, &claimed.id, &claim_id, &service_id).await?;
     Ok(CompleteResult::Completed(
         view_for_link(db, completed).await?,
+    ))
+}
+
+async fn complete_custom(
+    db: &mongodb::Database,
+    keys: &EncryptionKeys,
+    actor: &str,
+    link: &ConnectLink,
+    custom: &CustomConnection,
+    input: &CompleteInput<'_>,
+    hosted_mode: bool,
+) -> AppResult<CompleteResult> {
+    if input.endpoint_url.is_some()
+        || input.use_platform_key.is_some()
+        || input.oauth_client_id.is_some()
+        || input.oauth_client_secret.is_some()
+    {
+        return Err(AppError::ValidationError(
+            "Custom connection settings are fixed".into(),
+        ));
+    }
+    let name = validate_custom_name(input.name.or(link.label.as_deref()).unwrap_or_default())?;
+    let secret = input.credential.unwrap_or_default();
+    if (custom.auth_method == "none" && input.credential.is_some())
+        || (custom.auth_method != "none" && secret.trim().is_empty())
+        || (custom.auth_method == "basic" && !secret.contains(':'))
+    {
+        return Err(AppError::ValidationError(
+            "Invalid credential for this authentication method".into(),
+        ));
+    }
+    Box::pin(unified_key_service::create_key_inner(
+        db,
+        keys,
+        &link.user_id,
+        actor,
+        None,
+        link.endpoint_url.as_deref(),
+        secret,
+        name,
+        None,
+        Some(&custom.auth_method),
+        custom.auth_key_name.as_deref(),
+        None,
+        None,
+        None,
+        unified_key_service::OpenApiSpecUrlInput::Inherit,
+        None,
+        false,
+        unified_key_service::OauthClientCredentialsInput::None,
+        hosted_mode,
+        None,
+        Some(link),
+    ))
+    .await?;
+    Ok(CompleteResult::Completed(
+        get_for_actor(db, actor, &link.id).await?,
     ))
 }
 
@@ -835,6 +1069,57 @@ async fn store_provisioned_service(
         .ok_or(AppError::ConnectLinkAlreadyCompleted)
 }
 
+// Only commit a new custom service if its original pending claim still wins.
+pub(super) async fn finish_custom_claim(
+    db: &mongodb::Database,
+    tx: &mut super::service_history::transaction::Transaction,
+    link: &ConnectLink,
+    service_id: &str,
+) -> mongodb::error::Result<()> {
+    let claim = link.completion_claim_id.as_deref().ok_or_else(|| {
+        super::api_key_mutation_service::abort_transaction(
+            AppError::ConnectLinkCompletionInProgress,
+        )
+    })?;
+    let now = bson::DateTime::now();
+    let filter = doc! {
+        "_id": &link.id, "user_id": &link.user_id, "status": "pending",
+        "custom": { "$type": "object" }, "completion_claim_id": claim,
+        "completed_user_service_id": null, "expires_at": { "$gt": now },
+    };
+    let result = db
+        .collection::<ConnectLink>(CONNECT_LINKS)
+        .update_one(filter, completion_update(service_id, now))
+        .session(tx)
+        .await?;
+    if result.matched_count == 0 {
+        return Err(super::api_key_mutation_service::abort_transaction(
+            if link.expires_at <= Utc::now() {
+                AppError::ConnectLinkExpired
+            } else {
+                AppError::ConnectLinkCompletionInProgress
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn completion_update(service_id: &str, now: bson::DateTime) -> bson::Document {
+    doc! {
+        "$set": {
+            "status": "completed",
+            "completed_at": now,
+            "completed_user_service_id": service_id,
+        },
+        "$unset": {
+            "completion_claim_id": "",
+            "completion_claim_at": "",
+            "last_error": "",
+            "last_error_at": "",
+        },
+    }
+}
+
 async fn finish_claim(
     db: &mongodb::Database,
     link_id: &str,
@@ -844,19 +1129,7 @@ async fn finish_claim(
     db.collection::<ConnectLink>(CONNECT_LINKS)
         .find_one_and_update(
             doc! { "_id": link_id, "status": "pending", "completion_claim_id": claim_id },
-            doc! {
-                "$set": {
-                    "status": "completed",
-                    "completed_at": bson::DateTime::from_chrono(Utc::now()),
-                    "completed_user_service_id": service_id,
-                },
-                "$unset": {
-                    "completion_claim_id": "",
-                    "completion_claim_at": "",
-                    "last_error": "",
-                    "last_error_at": "",
-                },
-            },
+            completion_update(service_id, bson::DateTime::now()),
         )
         .return_document(ReturnDocument::After)
         .await?
@@ -1314,8 +1587,31 @@ pub async fn dispatch_terminal_webhook_by_token_if_needed(
     dispatch_terminal_webhook_if_needed(db, dispatcher, &link.id).await;
 }
 
+async fn link_info(db: &mongodb::Database, link: &ConnectLink) -> AppResult<CatalogConnectInfo> {
+    let Some(custom) = &link.custom else {
+        return load_catalog_info_by_id(db, &link.service_id, &link.user_id).await;
+    };
+    Ok(CatalogConnectInfo {
+        service_id: link.service_id.clone(),
+        service_slug: link.service_slug.clone(),
+        service_name: link.label.clone().ok_or(AppError::ConnectLinkNotFound)?,
+        auth_method: custom.auth_method.clone(),
+        auth_key_name: custom.auth_key_name.clone().unwrap_or_default(),
+        token_exchange_credential_fields: None,
+        provider_id: None,
+        provider_type: None,
+        credential_mode: None,
+        has_platform_oauth_credentials: false,
+        has_oauth_endpoints: false,
+        supports_oauth_scopes: false,
+        requires_gateway_url: false,
+        api_key_url: None,
+        api_key_instructions: None,
+    })
+}
+
 async fn view_for_link(db: &mongodb::Database, link: ConnectLink) -> AppResult<LinkView> {
-    let service = load_catalog_info_by_id(db, &link.service_id, &link.user_id).await?;
+    let service = link_info(db, &link).await?;
     let completed_service_slug = match link.completed_user_service_id.as_deref() {
         Some(id) if link.status == ConnectLinkStatus::Completed => {
             crate::services::service_history::collection::<UserService>(db, USER_SERVICES)
@@ -1563,7 +1859,10 @@ pub fn terminal_callback_url(link: &ConnectLink) -> AppResult<Option<String>> {
 }
 
 fn validate_raw_token(raw_token: &str) -> AppResult<()> {
-    let Some(secret) = raw_token.strip_prefix(CONNECT_LINK_PREFIX) else {
+    let Some(secret) = raw_token
+        .strip_prefix(CUSTOM_PREFIX)
+        .or_else(|| raw_token.strip_prefix(CONNECT_LINK_PREFIX))
+    else {
         return Err(AppError::ConnectLinkNotFound);
     };
     if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1591,6 +1890,73 @@ mod tests {
             .await
             .expect("insert catalog service");
         service
+    }
+
+    #[tokio::test]
+    async fn custom_stale_claim_cannot_publish_resources() {
+        let db = crate::test_utils::connect_transaction_test_database("custom_claim").await;
+        let owner = Uuid::new_v4().to_string();
+        let state = crate::test_utils::test_app_state(db.clone());
+        let input = CreateInput {
+            user_id: owner.clone(),
+            service_slug: String::new(),
+            use_platform_key: None,
+            assistant_intent_locked: false,
+            scopes: vec![],
+            label: Some("Orders".into()),
+            endpoint_url: Some("https://93.184.216.34/v1".into()),
+            requested_by: None,
+            callback_url: None,
+            ttl_secs: None,
+            oauth_client_id: None,
+        };
+        let mut created = create_custom(
+            &db,
+            input,
+            CustomInput {
+                auth_method: "bearer".into(),
+                auth_key_name: None,
+                request_digest: String::new(),
+            },
+            false,
+            None,
+            None,
+            state.cli_pairing_hmac_key.as_slice(),
+        )
+        .await
+        .unwrap();
+        created.link.completion_claim_id = Some(Uuid::new_v4().to_string());
+        let input = CompleteInput {
+            credential: Some("private-value"),
+            ..Default::default()
+        };
+        assert!(matches!(
+            complete_custom(
+                &db,
+                &state.encryption_keys,
+                &owner,
+                &created.link,
+                created.link.custom.as_ref().unwrap(),
+                &input,
+                false
+            )
+            .await,
+            Err(AppError::ConnectLinkCompletionInProgress)
+        ));
+        for collection in [
+            crate::models::user_endpoint::COLLECTION_NAME,
+            USER_API_KEYS,
+            USER_SERVICES,
+        ] {
+            assert_eq!(
+                db.collection::<bson::Document>(collection)
+                    .count_documents(doc! {})
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2172,6 +2538,7 @@ mod tests {
                         ConnectInfo("127.0.0.1:43210".parse().unwrap()),
                         HeaderMap::new(),
                         Json(handlers::CompleteConnectLinkRequest {
+                            name: None,
                             token: raw_token.clone(),
                             credential: None,
                             use_platform_key: None,
@@ -2984,6 +3351,7 @@ mod tests {
     #[test]
     fn secret_bearing_service_inputs_redact_debug_output() {
         let input = CompleteInput {
+            name: None,
             credential: Some("api-secret"),
             use_platform_key: None,
             endpoint_url: Some("https://gateway.example.test"),

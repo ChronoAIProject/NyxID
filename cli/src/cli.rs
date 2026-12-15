@@ -253,7 +253,26 @@ pub enum MonitoringCommands {
 #[derive(Args, Clone)]
 pub struct ConnectArgs {
     /// Catalog service slug to connect
-    pub service_slug: String,
+    #[arg(required_unless_present = "custom", conflicts_with = "custom")]
+    pub service_slug: Option<String>,
+    /// Request a custom HTTP connection for human review
+    #[arg(long, requires_all = ["name", "endpoint", "custom_auth"], conflicts_with_all = ["label", "endpoint_url", "scopes"])]
+    pub custom: bool,
+    /// Suggested display name for the custom connection
+    #[arg(long, requires = "custom")]
+    pub name: Option<String>,
+    /// Fixed HTTP(S) destination for the custom connection
+    #[arg(long, requires = "custom")]
+    pub endpoint: Option<String>,
+    /// Authentication method. Enter credentials only on the hosted page.
+    #[arg(long = "auth", requires = "custom", value_parser = ["bearer", "basic", "header", "query", "none"])]
+    pub custom_auth: Option<String>,
+    /// Header or query parameter name
+    #[arg(long, requires = "custom", required_if_eq_any = [("custom_auth", "header"), ("custom_auth", "query")])]
+    pub auth_key_name: Option<String>,
+    /// Reuse this key when retrying the same custom request
+    #[arg(long, requires = "custom")]
+    pub idempotency_key: Option<String>,
     /// Human-readable label shown on the hosted connection page
     #[arg(long)]
     pub label: Option<String>,
