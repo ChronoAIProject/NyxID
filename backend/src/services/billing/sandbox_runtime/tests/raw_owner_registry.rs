@@ -2,6 +2,7 @@ use futures::TryStreamExt;
 
 use super::{
     raw_custody::{ISSUER, NAMESPACE, header, opening_event, usage_fact},
+    raw_finance::{allocated_v2, completeness_statement},
     *,
 };
 use crate::{
@@ -238,30 +239,99 @@ async fn raw_stream_registry_finds_only_validated_resolved_owners() {
 async fn raw_stream_validation_refuses_to_replace_a_conflicting_owner() {
     let f = fixture("sandbox_raw_owner_conflict").await;
     let writer = writer(&f).await;
+    let healthy = Uuid::new_v4().to_string();
+    let opening = accept_opening(&f.db, &writer, &f.owner, &healthy).await;
+    assert!(validation::process(&f.db, ISSUER).await.unwrap());
+
     let stream_id = Uuid::new_v4().to_string();
     accept_opening(&f.db, &writer, &f.owner, &stream_id).await;
-    let conflicting_owner = Uuid::new_v4().to_string();
-    f.db.collection::<Document>(STREAMS)
+    let usage = allocated_v2(
+        &f.owner,
+        &healthy,
+        sandbox_usage::contract::digest(&opening),
+    );
+    let bytes = serde_json::to_vec(&usage).unwrap();
+    assert!(custody::accept(&f.db, &writer, &bytes).await.unwrap().0);
+    let statement = completeness_statement(&usage, &bytes);
+    let statement_bytes = serde_json::to_vec(&statement).unwrap();
+    assert!(
+        sandbox_usage::completeness::accept(&f.db, &writer, &statement_bytes)
+            .await
+            .unwrap()
+            .0
+    );
+    let statements = f.db.collection::<Document>(COMPLETENESS);
+    let statement_key = doc! {"statement_id": statement["statement_id"].as_str().unwrap()};
+    let earliest = bson::DateTime::from_millis(0);
+    statements
         .update_one(
-            doc! {"_id": &stream_id},
-            doc! {"$set": {"owner_id": &conflicting_owner}},
+            statement_key.clone(),
+            doc! {"$set": {"next_attempt_at": earliest}},
         )
         .await
         .unwrap();
-    let before = stream(&f.db, &stream_id).await;
-    assert!(matches!(
-        validation::process(&f.db, ISSUER).await,
-        Err(Error::Unavailable)
-    ));
-    assert_eq!(stream(&f.db, &stream_id).await, before);
-    let event =
-        f.db.collection::<Document>(EVENTS)
-            .find_one(doc! {"stream_id": &stream_id})
-            .await
-            .unwrap()
-            .unwrap();
+
+    let conflicting_owner = Uuid::new_v4().to_string();
+    let streams = f.db.collection::<Document>(STREAMS);
+    streams
+        .update_one(
+            doc! {"_id": &stream_id},
+            doc! {"$set": {"owner_id": &conflicting_owner, "next_attempt_at": earliest}},
+        )
+        .await
+        .unwrap();
+    streams
+        .update_one(
+            doc! {"_id": &healthy},
+            doc! {"$set": {"next_attempt_at": bson::DateTime::from_millis(1)}},
+        )
+        .await
+        .unwrap();
+    let mut before = stream(&f.db, &stream_id).await;
+    let events = f.db.collection::<Document>(EVENTS);
+    let event_key = doc! {"stream_id": &stream_id};
+    let event = events.find_one(event_key.clone()).await.unwrap().unwrap();
     assert_eq!(event.get_str("validation_status"), Ok("pending"));
     assert!(matches!(event.get("owner_id"), Some(bson::Bson::Null)));
+
+    assert!(validation::process(&f.db, ISSUER).await.unwrap());
+    let deferred = stream(&f.db, &stream_id).await;
+    assert!(*deferred.get_datetime("next_attempt_at").unwrap() > earliest);
+    assert_eq!(stream(&f.db, &healthy).await.get_i64("validated"), Ok(1));
+    let pending = statements
+        .find_one(statement_key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.get_str("status"), Ok("pending"));
+    assert!(*pending.get_datetime("next_attempt_at").unwrap() > earliest);
+
+    statements
+        .update_one(
+            statement_key.clone(),
+            doc! {"$set": {"next_attempt_at": earliest}},
+        )
+        .await
+        .unwrap();
+    assert!(validation::process(&f.db, ISSUER).await.unwrap());
+    assert_eq!(stream(&f.db, &healthy).await.get_i64("validated"), Ok(2));
+    let validated = statements.find_one(statement_key).await.unwrap().unwrap();
+    assert_eq!(validated.get_str("status"), Ok("validated"));
+
+    streams
+        .update_one(
+            doc! {"_id": &stream_id},
+            doc! {"$set": {"next_attempt_at": earliest}},
+        )
+        .await
+        .unwrap();
+    assert!(validation::process(&f.db, ISSUER).await.unwrap());
+    let after = stream(&f.db, &stream_id).await;
+    let retry = *after.get_datetime("next_attempt_at").unwrap();
+    assert!(retry > earliest);
+    before.insert("next_attempt_at", retry);
+    assert_eq!(after, before);
+    assert_eq!(events.find_one(event_key).await.unwrap(), Some(event));
     f.db.drop().await.unwrap();
 }
 

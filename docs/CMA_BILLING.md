@@ -162,10 +162,10 @@ owners from validated receipts whose stream identity and owner fingerprint
 match. Ordinary startup leaves the schema and historical owner attribution
 untouched. A stream's owner fingerprint continues to bind its evidence.
 Successful owner resolution and validation record the resolved account UUID
-as `owner_id`. Unresolved streams remain eligible for validation retries,
-and a conflicting owner binding fails validation or prevents the migration
-from publishing readiness. Debit requires a positive billing reconciliation
-interval.
+as `owner_id`. Unresolved streams remain eligible for validation retries.
+A conflicting owner binding postpones that stream's validation while other
+streams and completeness statements continue, and prevents migration readiness.
+Debit requires a positive billing reconciliation interval.
 See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ## Producer API
