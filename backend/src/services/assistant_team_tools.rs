@@ -824,8 +824,9 @@ pub(crate) fn description(name: &str) -> &'static str {
         "spawn_subagent" => {
             "Create a new agent: a persistent specialist with its own keys, memory and \
             threads. Use it whenever the user asks you to create, make or set up an agent, \
-            assistant or bot for a job. List exactly the services the job needs in \
-            services. Put its \
+            assistant or bot for a job. Its keys can use only the services listed in \
+            services (plus the platform model chosen for it) and nothing else, so list \
+            exactly the services the job needs. Put its \
             role and scope in description, tone and style in persona; repeatable procedures, \
             checklists, references, templates and workflows belong in Ornn skills. Search, \
             preview and propose attaching existing skills with set_agent_skills first. Never package \
