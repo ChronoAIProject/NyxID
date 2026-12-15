@@ -269,7 +269,22 @@ fn services() -> Value {
         "description": "Service slugs or IDs from nyx__list_connected_services / nyx__search_tools"})
 }
 
+pub(crate) fn skill_read_schema(guest: bool) -> Value {
+    let mut properties = json!({
+        "skill":string(256),"dependency":string(256),"path":string(256),
+        "offset":{"type":"integer","minimum":0,"maximum":8388608},
+        "source_fingerprint":{"type":"string","minLength":64,"maxLength":64,"pattern":"^[a-f0-9]{64}$"}
+    });
+    if !guest {
+        properties["acknowledgement_id"] = string(64);
+    }
+    json!({"type":"object","properties":properties,"required":["skill"],"additionalProperties":false})
+}
+
 pub fn schema(name: &str) -> Value {
+    if name == "skill_read" {
+        return skill_read_schema(false);
+    }
     if name == "skillset_read" {
         return json!({"type":"object","properties":{
             "skillset":string(256),"member":string(256),"path":string(1024),
@@ -436,10 +451,6 @@ pub fn schema(name: &str) -> Value {
         "get_agent_skills" => (
             json!({"agent":subagent,"skill_id":string(36)}),
             vec!["agent"],
-        ),
-        "skill_read" => (
-            json!({"skill":string(256),"dependency":string(256),"path":string(256),"offset":{"type":"integer","minimum":0,"maximum":8388608},"source_fingerprint":{"type":"string","minLength":64,"maxLength":64,"pattern":"^[a-f0-9]{64}$"}}),
-            vec!["skill"],
         ),
         "request_agent_skills" => (
             json!({"agent":subagent,"skill":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Za-z0-9_-]+$"},"version":string(32),"selection":{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"skills":{"type":"array","maxItems":16,"items":skill_reference_schema()}},"required":["expected_revision","skills"],"additionalProperties":false}}),
@@ -1623,6 +1634,15 @@ mod tests {
             let args = json!({"area": area, "section": section});
             assert!(validate("settings_link", &args).is_err(), "{args}");
         }
+    }
+
+    #[test]
+    fn skill_read_card_id_is_owner_only() {
+        let args = json!({"skill":"root","acknowledgement_id":"card"});
+        assert!(validate("skill_read", &args).is_ok());
+        let guest = skill_read_schema(true);
+        assert!(validate_against("skill_read", &args, &guest).is_err());
+        assert!(validate_against("skill_read", &json!({"skill":"root"}), &guest).is_ok());
     }
 
     #[test]

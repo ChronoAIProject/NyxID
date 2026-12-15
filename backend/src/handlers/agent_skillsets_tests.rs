@@ -235,7 +235,7 @@ async fn native_skillset_read_reaches_real_proxy_and_egress_with_exact_query() {
                 http::Method::GET,
                 &bad,
                 Vec::new(),
-                Some(OrnnSkillRead::skillset(&f.chat.agent_id, pin.clone())),
+                Some(BoundDownload::skillset(&f.chat.agent_id, pin.clone())),
                 None,
                 None,
             )
@@ -255,7 +255,7 @@ async fn native_skillset_read_reaches_real_proxy_and_egress_with_exact_query() {
             http::Method::GET,
             &format!("/api/v1/skillsets/{ID}/closure?version=1.0"),
             Vec::new(),
-            Some(OrnnSkillRead::skillset(&f.chat.agent_id, pin)),
+            Some(BoundDownload::skillset(&f.chat.agent_id, pin)),
             None,
             None,
         )

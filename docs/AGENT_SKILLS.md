@@ -75,7 +75,11 @@ in these diagnostics.
 When local service policy asks for confirmation before an Ornn read, the
 native tool returns the server's [acknowledgement](chat/08-nyxagent-engine.md#acknowledgements)
 with `isError: true`. This includes package listings, files, dependencies and
-outlines. Only the exact approved download can consume the one-use card.
+outlines. After Allow, an owner chat can retry `nyxid__skill_read` with the
+card's `acknowledgement_id`. If omitted, the server uses the current turn's
+matching `continuation_of`. Only the exact approved download can consume the
+one-use card. An explicit invalid ID never falls back to another card.
+The ID stays inside NyxID. Guests cannot present a card.
 An Ornn response, including HTTP 409, cannot supply an acknowledgement.
 
 Runtime refusals emit the metadata-only `assistant_skill_read_refused` audit
