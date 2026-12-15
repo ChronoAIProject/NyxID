@@ -2653,6 +2653,7 @@ async fn proxy_request_by_selected_member(
                 resolved.target.service.inference =
                     Some(crate::models::downstream_service::ServiceInference {
                         wire_protocol: own.bound.declaration.protocol,
+                        accepts_own_keys: true,
                         model_list: false,
                         realtime: false,
                         voice: None,
@@ -5067,7 +5068,10 @@ async fn execute_resolved_proxy_inner<'a>(
         };
         let (body, meter) =
             crate::services::machine_gateway_service::stream_upload(request, limit)?;
-        (bytes::Bytes::new(), None, Some(body), Some(meter))
+        let upload =
+            crate::services::service_dispatch_registry::machine_upload(&target, &method, body)
+                .await?;
+        (bytes::Bytes::new(), None, upload, Some(meter))
     } else {
         let bytes =
             read_proxy_request_body(request, state.config.proxy_max_body_size, Some(auth_user))
@@ -13771,6 +13775,9 @@ pub(crate) mod proxy_resolution_integration_tests {
     include!("proxy_shutdown_tests.rs");
     include!("proxy_concurrency_tests.rs");
     include!("proxy_precondition_tests.rs");
+    mod cache_tests {
+        include!("proxy_cache_tests.rs");
+    }
     include!("proxy_refusal_parity_tests.rs");
     use super::{
         enforce_node_route_scope, execute_admin_proxy, proxy_request_by_slug_inner,

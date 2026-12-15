@@ -3,12 +3,13 @@ import { useLocalizedState } from "../../../i18n/useLocalizedState";
 import { useAppLanguage } from '../../../i18n/LanguageProvider';
 import { translateApp } from '../../../i18n/appTranslation';
 import { useEffect, useRef, useState } from 'react';
+import { randomUUID } from 'expo-crypto';
 import { Alert, AppState, Keyboard, KeyboardAvoidingView, Platform, StatusBar, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import NetInfo from '@react-native-community/netinfo';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
-import { ActionButton, Notice } from '../../../components/workspace/WorkspaceUI';
+import { ActionButton, Field, Notice } from '../../../components/workspace/WorkspaceUI';
 import { useTheme } from '../../../theme/ThemeContext';
 import { createDesktopOrientation } from '../../../lib/desktopOrientation';
 import { getAuthEpoch } from '../../../lib/auth/authEpoch';
@@ -19,7 +20,7 @@ import { getApiBaseUrl } from '../../../lib/api/baseUrl';
 import { canvasDocument } from './canvasDocument';
 import { createCompositor } from './compositor';
 import { desktopSocketUrl, type MachineDesktopParams } from './desktopRoutes';
-import { createDesktopViewer, refusalLabel, type ViewerState, type ViewSocket } from './viewer';
+import { createDesktopViewer, refusalLabel, type NoteOutcome, type TaskNote, type ViewerState, type ViewSocket } from './viewer';
 
 export type { MachineDesktopParams } from './desktopRoutes';
 export type MachineDesktopScreenProps = {
@@ -29,6 +30,19 @@ export type MachineDesktopScreenProps = {
   privacyProtected?: boolean;
 };
 const documentSource = { html: canvasDocument(), baseUrl: 'about:blank' };
+const NOTE_TIMEOUT_MS = 40_000;
+
+function noteMessage(status: NoteOutcome | 'checking') {
+  switch (status) {
+    case 'checking': return translateApp('Checking task note delivery…');
+    case 'applied': return translateApp('Task note applied. View it in the original chat.');
+    case 'accepted': return translateApp('Task note accepted. View it in the original chat.');
+    case 'unavailable': return translateApp('The original task can no longer receive this note.');
+    case 'unconfirmed': return translateApp('Task note delivery could not be confirmed.');
+    case 'conflict':
+    case 'failed': return translateApp('The task note could not be sent.');
+  }
+}
 const { lockDesktopLandscape, restorePortrait } = createDesktopOrientation(
   undefined,
   () => Platform.OS === 'ios' && Platform.isPad,
@@ -41,7 +55,7 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
   const focused = useIsFocused();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const { nodeId, conversationId, contextId, display = 'secure' } = route.params;
+  const { nodeId, conversationId, contextId, display = 'secure', task } = route.params;
   const webView = useRef<WebView>(null);
   const privacyCover = useRef<View>(null);
   const [foreground, setForeground] = useState(AppState.currentState === 'active');
@@ -54,6 +68,11 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
   const [keyboard, setKeyboard] = useState(false);
   const [draft, setDraft] = useState('');
   const [inputError, setInputError] = useLocalizedState<string>();
+  const [noteSession, setNoteSession] = useState<string>();
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteStatus, setNoteStatus] = useState<NoteOutcome | 'checking'>();
+  const noteRequest = useRef<TaskNote>(undefined);
   const viewerEpoch = useRef(getAuthEpoch());
   const rendererVersion = useRef(0);
   const version = rendererVersion.current;
@@ -79,6 +98,11 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
     setOverlay(true); clearTimeout(overlayTimer.current);
     overlayTimer.current = setTimeout(() => setOverlay(false), 4500);
   };
+  useEffect(() => {
+    if (noteStatus !== 'checking') return;
+    const timeout = setTimeout(() => setNoteStatus('unconfirmed'), NOTE_TIMEOUT_MS);
+    return () => clearTimeout(timeout);
+  }, [noteStatus]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', next => {
@@ -129,6 +153,12 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
         webView.current?.injectJavaScript(`window.nyxDesktop?.control(${value.controls === true},${rendererGeneration.current});true;`);
         if (!value.controls) { setKeyboard(false); setDraft(''); setInputError(undefined); Keyboard.dismiss(); }
         revealOverlay();
+      },
+      noteSupport: sessionId => {
+        if (current()) setNoteSession(sessionId);
+      },
+      noteResult: (requestId, outcome) => {
+        if (current() && noteRequest.current?.request_id === requestId) setNoteStatus(outcome);
       },
       invalidated: () => {
         if (mounted && getAuthEpoch() !== epoch) {
@@ -195,8 +225,38 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
       { text: translateApp('Stop task'), style: 'destructive', onPress: () => viewer.current?.stopTask() },
     ]);
   };
+  const canAddNote = !!task && task.desktopSessionId === noteSession && !!state.controls;
+  const sendNote = () => {
+    const text = noteDraft.trim();
+    if (!task || !canAddNote || !text || noteRequest.current) return;
+    const note = {
+      request_id: randomUUID(),
+      turn_id: task.turnId,
+      desktop_session_id: task.desktopSessionId,
+      text,
+    };
+    noteRequest.current = note;
+    setNoteStatus(viewer.current?.handBackWithNote(note) ? 'checking' : 'unconfirmed');
+    setNoteOpen(false);
+    setNoteDraft('');
+    Keyboard.dismiss();
+  };
+  const checkNote = () => {
+    if (noteRequest.current && viewer.current?.checkNote(noteRequest.current))
+      setNoteStatus('checking');
+  };
+  const handBack = () => {
+    setNoteOpen(false);
+    setNoteDraft('');
+    viewer.current?.handBack();
+  };
+  const cancelNote = () => {
+    setNoteOpen(false);
+    setNoteDraft('');
+    Keyboard.dismiss();
+  };
   const unavailable = !privacyProtected || state.phase === 'unavailable';
-  const visible = overlay || keyboard || unavailable || !hasPixels || state.taking;
+  const visible = overlay || keyboard || noteOpen || unavailable || !hasPixels || state.taking;
   return <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined} onAccessibilityEscape={close}>
     <StatusBar hidden />
     {focused && foreground && <WebView key={version} ref={webView} source={documentSource} style={styles.webView}
@@ -238,15 +298,21 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
       style={[StyleSheet.absoluteFillObject, styles.cover, { opacity: hasPixels && focused && foreground ? 0 : 1 }]} />
     {visible && <View style={[styles.overlay, { top: Math.max(8, insets.top), left: Math.max(8, insets.left), right: Math.max(8, insets.right) }]}>
       {button(translateApp('Close'), close)}
-      {button(state.controls ? translateApp('Hand back') : state.taking ? translateApp('Taking control…') : translateApp('Take control'), () => state.controls ? viewer.current?.handBack() : viewer.current?.takeControl(), unavailable || !hasPixels || state.taking, controlOptions)}
-      {button(translateApp('Keyboard'), () => setKeyboard(value => !value), !state.controls)}
+      {button(state.controls ? translateApp('Hand back') : state.taking ? translateApp('Taking control…') : translateApp('Take control'), () => state.controls ? handBack() : viewer.current?.takeControl(), unavailable || !hasPixels || state.taking || noteStatus === 'checking', controlOptions)}
+      {canAddNote && !noteOpen && button(translateApp('Add task note'), () => {
+        setKeyboard(false);
+        noteRequest.current = undefined;
+        setNoteStatus(undefined);
+        setNoteOpen(true);
+      })}
+      {button(translateApp('Keyboard'), () => setKeyboard(value => !value), !state.controls || noteOpen)}
       {button(translateApp('Refresh'), () => viewer.current?.refresh(), unavailable)}
     </View>}
     {(unavailable || !hasPixels || state.phase === 'attention') && <View pointerEvents="box-none" style={styles.messageWrap}>
       <Text accessibilityLiveRegion="polite" style={styles.message}>{privacyProtected ? state.label : translateApp('Desktop snapshot protection is unavailable on this device.')}</Text>
       {unavailable && <View style={styles.retryRow}>{button(translateApp('Retry'), () => { rendererVersion.current++; stop(); setReady(false); setState({ phase: 'connecting', label: translateApp('Connecting to the desktop…') }); setRetry(value => value + 1); })}{button(translateApp('Close desktop'), close)}</View>}
     </View>}
-    {keyboard && state.controls && <View style={[styles.keyboard, { backgroundColor: colors.card, bottom: Math.max(8, insets.bottom), left: Math.max(8, insets.left), right: Math.max(8, insets.right) }]}>
+    {keyboard && !noteOpen && state.controls && <View style={[styles.keyboard, { backgroundColor: colors.card, bottom: Math.max(8, insets.bottom), left: Math.max(8, insets.left), right: Math.max(8, insets.right) }]}>
       {inputError && <Notice message={inputError} tone="error" />}
       <View style={styles.keyRow}>
         {(['ENTER', 'TAB', 'BACKSPACE', 'ESC'] as const).map(key => button(key === 'BACKSPACE' ? '⌫' : key, () => viewer.current?.input({ tool: 'press_key', arguments: { key } })))}
@@ -256,6 +322,39 @@ export function MachineDesktopScreen({ route, navigation, privacyProtected = fal
         accessibilityLabel={translateApp("Desktop text to send")} placeholder={translateApp("Type text, then Send")} placeholderTextColor="#a1a1aa" style={styles.textInput}
         autoCorrect={false} autoCapitalize="none" secureTextEntry onSubmitEditing={sendText} />{button(translateApp('Send'), sendText, !draft)}</View>
     </View>}
+    {focused && foreground && (noteOpen || noteStatus) && (
+      <View style={[styles.keyboard, {
+        backgroundColor: colors.card, bottom: Math.max(8, insets.bottom),
+        left: Math.max(8, insets.left), right: Math.max(8, insets.right),
+      }]}>
+        {noteStatus && (
+          <>
+            <Notice message={noteMessage(noteStatus)} tone={noteStatus === 'checking' ? 'info' : noteStatus === 'applied' || noteStatus === 'accepted' ? 'success' : 'error'} />
+            <View style={styles.keyRow}>
+              {noteStatus === 'unconfirmed' && noteSession === task?.desktopSessionId &&
+                button(translateApp('Check note status'), checkNote, state.controls || state.taking)}
+              {button(translateApp('Back to original chat'), close)}
+            </View>
+          </>
+        )}
+        {noteOpen && canAddNote && (
+          <>
+            <Field label={translateApp('Task note')} value={noteDraft} onChangeText={setNoteDraft}
+              maxLength={240} autoCapitalize="sentences" returnKeyType="done" autoFocus />
+            <View style={styles.keyRow}>
+              {button(translateApp('Cancel'), cancelNote)}
+              <ActionButton label={translateApp('Hand back and send note')} onPress={sendNote} disabled={!noteDraft.trim()} />
+            </View>
+          </>
+        )}
+        {noteOpen && !canAddNote && (
+          <>
+            <Notice message={translateApp('Desktop control ended before the note was sent.')} tone="error" />
+            {button(translateApp('Back to original chat'), close)}
+          </>
+        )}
+      </View>
+    )}
     {!visible && <View style={styles.reveal}><ActionButton label="•••" accessibilityLabel={translateApp("Show desktop controls")} variant="secondary" onPress={revealOverlay} /></View>}
   </KeyboardAvoidingView>;
 }

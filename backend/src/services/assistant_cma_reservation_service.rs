@@ -844,6 +844,7 @@ mod tests {
             released_by_inventory: false,
             submission_state: submission_state.into(),
             operation_id: Some("operation".into()),
+            waiting_for_cma_credentials: false,
             cma_agent_id: None,
             cma_sandbox_id: None,
             revision: 4,

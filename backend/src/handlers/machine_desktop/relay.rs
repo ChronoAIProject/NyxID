@@ -38,11 +38,12 @@ pub(super) async fn relay(
     state: AppState,
     node: Node,
     mut row: MachineDesktop,
-    requester: String,
-    session_id: Option<uuid::Uuid>,
+    auth: AuthUser,
+    conversation: Option<String>,
     secret: zeroize::Zeroizing<Vec<u8>>,
     mut socket: WebSocket,
 ) {
+    let requester = auth.user_id.to_string();
     let viewer = uuid::Uuid::new_v4().to_string();
     let mut started = false;
     let mut node_exchange_ended = false;
@@ -50,7 +51,8 @@ pub(super) async fn relay(
     let mut relay_failure = None;
     let mut writer = DesktopWriter::default();
     let mut admitted = None;
-    let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
+    let authority = DesktopAuthority::new(&state, &requester, auth.session_id, &row);
+    let mut note_result: Option<(Note, Outcome)> = None;
     // Resource/session checks stay independent of every setup and I/O await.
     let authority_ended = async {
         let mut interval = tokio::time::interval_at(
@@ -91,6 +93,7 @@ pub(super) async fn relay(
         &mut socket,
         attach_snapshot(json!({
             "type":"connected",
+            "task_handoff_note":true,
             "name":node.name,
             "viewer_id":viewer,
             "display":row.display,"session_id":row.session_id,
@@ -111,8 +114,18 @@ pub(super) async fn relay(
     let mut last_input = 0u64;
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut quota = (Instant::now(), 0usize);
+    let (note_ready, mut note_replies) = tokio::sync::mpsc::channel::<(Note, Outcome)>(1);
     loop {
         tokio::select! {
+            Some((note, outcome)) = note_replies.recv() => {
+                let request_id = note.request_id;
+                note_result = Some((note, outcome));
+                if !send_view_json(&mut writer, &mut socket, json!({
+                    "type":"hand_back_note", "request_id":request_id, "outcome":outcome,
+                })).await {
+                    break;
+                }
+            },
             _ = heartbeat.tick() => {
                 if authority.check().await.is_err() {
                     break;
@@ -236,6 +249,9 @@ pub(super) async fn relay(
                         let Ok(input) = serde_json::from_str::<Value>(&text) else {
                             break;
                         };
+                        let incoming_note = input.get("task_note")
+                            .and_then(|note| serde_json::from_value::<Note>(note.clone()).ok());
+                        let mut reply_note = None;
                         let takeover_id = if input["type"] == "take_control" {
                             nyxid_machine::desktop::takeover_id(&input["takeover_id"])
                         } else {
@@ -278,10 +294,12 @@ pub(super) async fn relay(
                                     }
                                     row = desktop::take(&state.db, &row, &viewer).await?;
                                     controls = false;
-                                    if let Some(id) = &row.conversation_id {
-                                        let conversation = engine::get(&state.db, &row.user_id, id).await?;
-                                        engine::machine_handoff(&state.db, &conversation, &node.name, false).await?;
-                                    }
+                                    let source_turn = if let Some(id) = &row.conversation_id {
+                                        let current = engine::get(&state.db, &row.user_id, id).await?;
+                                        let source = handoff::source_turn(&current, &row);
+                                        engine::machine_handoff(&state.db, &current, &node.name, false).await?;
+                                        source
+                                    } else { None };
                                     let mut parameters = json!({
                                         "display":row.display,"session_id":row.session_id,
                                         "context_id":row.context_id,
@@ -296,24 +314,37 @@ pub(super) async fn relay(
                                         ready, Operation::DesktopControl, parameters, &secret,
                                     ).await?;
                                     row = desktop::controlled(&state.db, &row, &viewer).await?;
-                                    // The owner took control: no causing agent turn.
-                                    watch(
+                                    watch_source(
                                         &state,
                                         &row,
                                         &crate::services::nyxbot_watch_service::ReportProvenance::LEGACY,
+                                        source_turn.as_deref(),
                                     )
                                     .await?;
+                                    // Match the immediately preceding request even if it
+                                    // arrived between the viewer's last heartbeat and takeover.
+                                    let _ = bind_requested_watch(&state, &row).await;
                                     controls = true;
                                     audit(&state, &row, "owner_control");
                                 }
                                 Some("hand_back") if controls => {
-                                    row = desktop::release(
-                                        &state.db,
-                                        &row,
-                                        &viewer,
-                                        input["note"].as_str().unwrap_or_default(),
-                                    )
-                                    .await?;
+                                    let task_note = input.get("task_note");
+                                    let note = incoming_note.as_ref();
+                                    let valid = note.is_some_and(|note| note.valid() && note.desktop_session_id.to_string() == row.session_id)
+                                        && conversation.is_some()
+                                        && conversation == row.conversation_id
+                                        && requester == row.user_id;
+                                    row = if task_note.is_some() {
+                                        desktop::release_with_note_window(
+                                            &state.db, &row, &viewer, "",
+                                            valid.then(|| Utc::now() + chrono::Duration::seconds(45)),
+                                        ).await?
+                                    } else {
+                                        desktop::release(
+                                            &state.db, &row, &viewer,
+                                            input["note"].as_str().unwrap_or_default(),
+                                        ).await?
+                                    };
                                     controls = false;
                                     authority.command(
                                         ready, Operation::DesktopControl,
@@ -329,7 +360,39 @@ pub(super) async fn relay(
                                     .await?;
                                     row = desktop::returned(&state.db, &row).await?;
                                     audit(&state, &row, "agent_control");
-                                    super::super::nyxbot::process_watches(&state).await?;
+                                    if let Some(note) = note {
+                                        // Delivery survives a closed socket or a failed state reply.
+                                        task_note::start(&state, &auth, &row, note.clone(), valid, note_ready.clone());
+                                    } else {
+                                        super::super::nyxbot::process_watches(&state).await?;
+                                    }
+                                }
+                                Some("hand_back_note_status") | Some("hand_back") if input.get("task_note").is_some() => {
+                                    let Some(note) = incoming_note.as_ref() else {
+                                        return Err(AppError::MachineNotAllowed);
+                                    };
+                                    if requester != row.user_id || conversation.is_none()
+                                        || conversation != row.conversation_id
+                                        || note.desktop_session_id.to_string() != row.session_id
+                                    {
+                                        return Err(AppError::MachineNotAllowed);
+                                    }
+                                    engine::get_public(&state.db, &requester, conversation.as_deref()
+                                        .ok_or(AppError::MachineNotAllowed)?).await?;
+                                    let outcome = if let Some((previous, outcome)) = note_result.as_ref()
+                                        .filter(|(previous, _)| previous.request_id == note.request_id)
+                                    {
+                                        if previous != note {
+                                            Outcome::Conflict
+                                        } else if matches!(outcome, Outcome::Unconfirmed) {
+                                            task_note::recorded(&state, &row, note.clone()).await
+                                        } else {
+                                            *outcome
+                                        }
+                                    } else {
+                                        task_note::recorded(&state, &row, note.clone()).await
+                                    };
+                                    reply_note = Some((note.request_id, outcome));
                                 }
                                 Some("stop") => {
                                     stop(&state, &row).await?;
@@ -339,6 +402,11 @@ pub(super) async fn relay(
                             Ok(None)
                         }
                         .await;
+                        if result.is_err() && input["type"].as_str() == Some("hand_back")
+                            && let Some(note) = incoming_note
+                        {
+                            reply_note = Some((note.request_id, Outcome::Failed));
+                        }
                         let mut value = match result {
                             Ok(snapshot) => state_message(&row, &viewer, controls, ready.takeover_correlation, snapshot),
                             Err(AppError::ValidationError(message)) => json!({
@@ -357,6 +425,15 @@ pub(super) async fn relay(
                             value["takeover_id"] = json!(id);
                         }
                         if !send_view_json(&mut writer, &mut socket, value).await {
+                            break;
+                        }
+                        if let Some((request_id, outcome)) = reply_note
+                            && !send_view_json(&mut writer, &mut socket, json!({
+                                "type":"hand_back_note",
+                                "request_id":request_id,
+                                "outcome":outcome
+                            })).await
+                        {
                             break;
                         }
                     }

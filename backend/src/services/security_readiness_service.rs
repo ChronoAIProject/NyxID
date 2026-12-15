@@ -181,6 +181,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::platform_model_execution::images::READINESS,
     super::platform_model_execution::certification::READINESS,
     super::billing::model_resolution::READINESS,
+    super::billing::model_resolution::REVIEW_READINESS,
     super::billing::model_tariffs::READINESS,
     "assistant:generated-artifacts",
     "assistant:org-agents",

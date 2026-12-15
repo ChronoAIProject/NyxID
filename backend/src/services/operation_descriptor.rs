@@ -492,6 +492,7 @@ mod tests {
                 inference.then_some(crate::models::downstream_service::ServiceInference {
                     wire_protocol:
                         crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+                    accepts_own_keys: true,
                     model_list: true,
                     realtime: false,
                     voice: None,

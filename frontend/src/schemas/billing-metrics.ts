@@ -86,8 +86,9 @@ export const BILLING_UNITS: Record<
   images: { get label() { return translateUi("images"); }, get singular() { return translateUi("image"); }, tokenFamily: false },
 };
 export function metricLabel(metric: string, quantity?: number): string {
+  if (!Object.hasOwn(BILLING_UNITS, metric)) return metric;
   const unit = BILLING_UNITS[metric as keyof typeof BILLING_UNITS];
-  return unit ? (quantity === 1 ? unit.singular : unit.label) : metric;
+  return quantity === 1 ? unit.singular : unit.label;
 }
 export const PRICE_FRACTIONAL_DIGITS = 12;
 export const PRICE_PATTERN = new RegExp(

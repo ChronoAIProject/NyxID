@@ -138,6 +138,7 @@ const failureReasonSchema = z.object({
   nyxid_error_code: z.number().int().nullish(),
 });
 const turnMetadataSchema = z.object({
+  desktop_handoff_turn_id: z.string().uuid().optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
   failure_reason: failureReasonSchema.nullish(),

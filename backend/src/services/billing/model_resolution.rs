@@ -17,11 +17,14 @@ use mongodb::{ClientSession, Database, options::ReturnDocument};
 use std::collections::BTreeSet;
 
 pub(crate) const READINESS: &str = "billing:model-resolution-v1";
+pub(crate) const REVIEW_READINESS: &str = "billing:model-review-v1";
 const ATTEMPTS: &str = "platform_model_attempts";
 const STATE: &str = "billing_stuck_request_recovery";
 const ID: &str = "platform_models";
 const CAPPED: &str = "model_writeoff_capped";
 const UNCAPPED: &str = "model_writeoff_uncapped";
+const REVIEWED: &str = "model_writeoff_reviewed";
+const DAILY_CREDITS: Credits = Credits::from_whole(5);
 const HOURLY_LIMIT: u64 = 50;
 
 fn hourly_filter(now: bson::DateTime) -> Document {
@@ -197,22 +200,31 @@ async fn uncapped(db: &Database, session: &mut ClientSession, row: &Document) ->
         .is_some())
 }
 
+fn utc_day(now: bson::DateTime) -> bson::DateTime {
+    bson::DateTime::from_chrono(
+        now.to_chrono()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc(),
+    )
+}
+
 async fn within_budget(
     db: &Database,
     session: &mut ClientSession,
     owner: &str,
-    now: bson::DateTime,
+    start: bson::DateTime,
     held: Credits,
 ) -> AppResult<bool> {
-    let start = now
-        .to_chrono()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
-    let mut cursor = db.collection::<BillingLedgerEntry>("billing_ledger").find(doc!{
-        "movement":CAPPED,"owner_id":owner,"created_at":{"$gte":bson::DateTime::from_chrono(start)}
-    }).limit(3).session(&mut *session).await?;
+    let mut cursor = db
+        .collection::<BillingLedgerEntry>("billing_ledger")
+        .find(doc! {
+            "movement":CAPPED,"owner_id":owner,"created_at":{"$gte":start}
+        })
+        .limit(3)
+        .session(&mut *session)
+        .await?;
     let previous: Vec<_> = cursor.stream(session).try_collect().await?;
     if previous.len() >= 3 {
         return Ok(false);
@@ -224,19 +236,53 @@ async fn within_budget(
             sum = sum.checked_add(posting.amount)?;
         }
     }
-    Ok(sum <= Credits::from_whole(5))
+    Ok(sum <= DAILY_CREDITS)
 }
 
-async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppResult<bool> {
+struct Decision<'a> {
+    actor: &'a audit_service::AuditActor,
+    key: &'a [u8],
+    reason: &'a str,
+}
+
+fn conflict() -> AppError {
+    AppError::Conflict(
+        "Model attempt is no longer pending or has evidence or settlement activity".into(),
+    )
+}
+
+async fn resolve(
+    db: &Database,
+    session: &mut ClientSession,
+    id: &str,
+    decision: Option<&Decision<'_>>,
+) -> AppResult<Option<Credits>> {
     let attempts = db.collection::<Document>(ATTEMPTS);
-    let filter = doc! {"_id":id,"state":"pending_review","manual_review":{"$ne":true}};
+    let filter = doc! {"_id":id,"state":"pending_review"};
     let Some(attempt) = attempts
-        .find_one(filter.clone())
+        .find_one(doc! {"_id":id})
         .session(&mut *session)
         .await?
     else {
-        return Ok(false);
+        return if decision.is_some() {
+            Err(AppError::NotFound("Model attempt not found".into()))
+        } else {
+            Ok(None)
+        };
     };
+    if attempt.get_str("state") != Ok("pending_review") {
+        if decision.is_some()
+            && attempt.get_str("state") == Ok("written_off")
+            && attempt.get_str("writeoff_category") == Ok("reviewed")
+        {
+            let stored = attempt.get("held_credits").ok_or_else(invalid)?;
+            return Ok(Some(Credits::from_bson(stored.clone(), 1)?));
+        }
+        return Ok(None);
+    }
+    if decision.is_none() && attempt.get_bool("over_daily_cap") == Ok(true) {
+        return Ok(None);
+    }
     let mut cursor = db
         .collection::<UsageMeterRow>("usage_meter")
         .find(doc! {"billing_request_id":id})
@@ -245,7 +291,7 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
         .await?;
     let rows: Vec<_> = cursor.stream(&mut *session).try_collect().await?;
     let Some(first) = rows.first() else {
-        return Ok(false);
+        return Ok(None);
     };
     if rows.len() > 128 {
         return Err(invalid());
@@ -262,7 +308,7 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
             )
             .session(&mut *session)
             .await?;
-        return Ok(false);
+        return Ok(None);
     }
     if rows.iter().any(|r| {
         r.status != UsageStatus::Forwarded
@@ -274,7 +320,7 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
             || r.model_tariff.as_ref().is_none_or(|m| m.evidence.is_some())
             || r.usage_checkpoint.as_ref().is_some_and(|c| c.final_report)
     }) {
-        return Ok(false);
+        return Ok(None);
     }
     let tariff_id = &first.model_tariff.as_ref().ok_or_else(invalid)?.tariff_id;
     let tariff = db
@@ -285,9 +331,6 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
         .ok_or_else(invalid)?;
     let held = amount(&rows, &tariff)?;
     let owner = &first.billing_owner_id;
-    let exempt = uncapped(db, session, &attempt).await?;
-    let category = if exempt { "uncapped" } else { "capped" };
-    let movement = if exempt { UNCAPPED } else { CAPPED };
 
     // All workers write the same fence before reading rolling and daily
     // totals. A conflicting snapshot restarts with the winner's ledger entry.
@@ -302,25 +345,41 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
         .await?
         .ok_or_else(invalid)?;
     let now = *clock.get_datetime("observed_at").map_err(|_| invalid())?;
-    let recent = db
-        .collection::<Document>("billing_ledger")
-        .count_documents(hourly_filter(now))
-        .limit(HOURLY_LIMIT + 1)
-        .session(&mut *session)
-        .await?;
-    if recent > HOURLY_LIMIT {
-        return Ok(false);
-    }
-    if !exempt && !within_budget(db, session, owner, now, held).await? {
-        attempts
-            .update_one(
-                filter,
-                doc! {"$set":{"manual_review":true,"updated_at":now}},
-            )
+    let (category, movement) = if decision.is_some() {
+        ("reviewed", REVIEWED)
+    } else {
+        let day = utc_day(now);
+        if attempt
+            .get_datetime("manual_review_day")
+            .is_ok_and(|held_day| *held_day >= day)
+        {
+            return Ok(None);
+        }
+        let recent = db
+            .collection::<Document>("billing_ledger")
+            .count_documents(hourly_filter(now))
+            .limit(HOURLY_LIMIT + 1)
             .session(&mut *session)
             .await?;
-        return Ok(false);
-    }
+        if recent > HOURLY_LIMIT {
+            return Ok(None);
+        }
+        if uncapped(db, session, &attempt).await? {
+            ("uncapped", UNCAPPED)
+        } else if held > DAILY_CREDITS || !within_budget(db, session, owner, day, held).await? {
+            let mut fields = doc! {"manual_review":true,"manual_review_at":now,"manual_review_day":day,"updated_at":now};
+            if held > DAILY_CREDITS {
+                fields.insert("over_daily_cap", true);
+            }
+            attempts
+                .update_one(filter, doc! {"$set":fields})
+                .session(&mut *session)
+                .await?;
+            return Ok(None);
+        } else {
+            ("capped", CAPPED)
+        }
+    };
     // Evidence persistence writes the coordinator. Updating every component
     // here rules out a concurrent checkpoint, intent or partial release.
     let result=db.collection::<Document>("usage_meter").update_many(
@@ -348,14 +407,30 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
     );
     entry.created_at = now.to_chrono();
     ledger::append_in_session(db, session, entry).await?;
-    audit_service::log_system_event_in_session(
-        db,
-        session,
-        audit_service::audit_chain_hmac_key().ok_or_else(invalid)?,
-        "platform_model_usage_written_off",
-        serde_json::json!({"attempt_id":id,"category":category,"held_credits":held.to_string()}),
-    )
-    .await?;
+    let event = "platform_model_usage_written_off";
+    let mut metadata =
+        serde_json::json!({"attempt_id":id,"category":category,"held_credits":held.to_string()});
+    if let Some(review) = decision {
+        metadata["reason"] = review.reason.into();
+        audit_service::log_actor_event_in_session(
+            db,
+            session,
+            review.key,
+            review.actor,
+            event,
+            metadata,
+        )
+        .await?;
+    } else {
+        audit_service::log_system_event_in_session(
+            db,
+            session,
+            audit_service::audit_chain_hmac_key().ok_or_else(invalid)?,
+            event,
+            metadata,
+        )
+        .await?;
+    }
     let updated=attempts.update_one(filter,doc!{"$set":{"state":"written_off","updated_at":now,"writeoff_category":category,"held_credits":held}})
         .session(&mut *session).await?;
     if updated.modified_count != 1 {
@@ -368,15 +443,55 @@ async fn resolve(db: &Database, session: &mut ClientSession, id: &str) -> AppRes
         .update_one(doc! {"_id":ID}, doc! {"$inc":inc})
         .session(session)
         .await?;
-    Ok(true)
+    Ok(Some(held))
+}
+
+async fn ensure_state(db: &Database) -> AppResult<()> {
+    db.collection::<Document>(STATE)
+        .update_one(doc! {"_id":ID}, doc! {"$setOnInsert":{"revision":0_i64}})
+        .upsert(true)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn write_off(
+    db: &Database,
+    id: &str,
+    reason: &str,
+    actor: &audit_service::AuditActor,
+    key: &[u8],
+) -> AppResult<Credits> {
+    if uuid::Uuid::parse_str(id).is_err()
+        || reason.trim().is_empty()
+        || reason.chars().count() > 256
+        || reason.chars().any(char::is_control)
+    {
+        return Err(AppError::ValidationError(
+            "A valid attempt ID and single-line reason of 1 to 256 characters are required".into(),
+        ));
+    }
+    readiness::require_serving(db, READINESS).await?;
+    readiness::require_serving(db, REVIEW_READINESS).await?;
+    ensure_state(db).await?;
+    let decision = Decision {
+        actor,
+        key,
+        reason: reason.trim(),
+    };
+    transaction_service::run_db_only(db, &(db, id, decision), |session, (db, id, decision)| {
+        Box::pin(resolve(db, session, id, Some(decision)))
+    })
+    .await?
+    .ok_or_else(conflict)
 }
 
 async fn resolve_one(db: &Database, id: &str) -> AppResult<bool> {
     super::usage_checkpoint::recover_request(db, id, None).await?;
     transaction_service::run_db_only(db, &(db, id), |session, (db, id)| {
-        Box::pin(resolve(db, session, id))
+        Box::pin(resolve(db, session, id, None))
     })
     .await
+    .map(|amount| amount.is_some())
 }
 
 pub(crate) async fn sweep(db: &Database) -> AppResult<u64> {
@@ -384,8 +499,12 @@ pub(crate) async fn sweep(db: &Database) -> AppResult<u64> {
         return Ok(0);
     }
     let attempts = db.collection::<Document>(ATTEMPTS);
+    // Missing day includes both unreviewed attempts and legacy daily holds.
+    let day = utc_day(bson::DateTime::now());
+    let eligible = doc! {"state":"pending_review","over_daily_cap":null,
+    "$or":[{"manual_review_day":null},{"manual_review_day":{"$lt":day}}]};
     let rows: Vec<_> = attempts
-        .find(doc! {"state":"pending_review","manual_review":{"$ne":true}})
+        .find(eligible.clone())
         .sort(doc! {"last_review_at":1,"_id":1})
         .projection(doc! {"_id":1})
         .limit(super::recovery_batch::limit(100))
@@ -395,10 +514,7 @@ pub(crate) async fn sweep(db: &Database) -> AppResult<u64> {
     if rows.is_empty() {
         return Ok(0);
     }
-    db.collection::<Document>(STATE)
-        .update_one(doc! {"_id":ID}, doc! {"$setOnInsert":{"revision":0_i64}})
-        .upsert(true)
-        .await?;
+    ensure_state(db).await?;
     let mut n = 0;
     let mut failures = super::recovery_batch::Failures::default();
     for row in rows {
@@ -409,12 +525,14 @@ pub(crate) async fn sweep(db: &Database) -> AppResult<u64> {
             .unit(async {
                 let id = row.get_str("_id").map_err(|_| invalid())?;
                 uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
-                attempts
-                    .update_one(
-                        doc! {"_id":id,"state":"pending_review"},
-                        doc! {"$currentDate":{"last_review_at":true}},
-                    )
+                let mut claim = eligible.clone();
+                claim.insert("_id", id);
+                let result = attempts
+                    .update_one(claim, doc! {"$currentDate":{"last_review_at":true}})
                     .await?;
+                if result.matched_count == 0 {
+                    return Ok(false);
+                }
                 resolve_one(db, id).await
             })
             .await;
@@ -435,7 +553,7 @@ pub(super) async fn diagnostics(db: &Database) -> AppResult<Vec<BillingStartupDi
     };
     let mut lines = Vec::new();
     let mut count = 0;
-    for category in ["capped", "uncapped"] {
+    for category in ["capped", "uncapped", "reviewed"] {
         let n = row.get_i64(format!("{category}_count")).unwrap_or_default();
         count += n;
         let credits = row
@@ -451,7 +569,7 @@ pub(super) async fn diagnostics(db: &Database) -> AppResult<Vec<BillingStartupDi
         code: "platform_model_usage_written_off".into(),
         severity: DiagnosticSeverity::Info,
         summary: "Platform model write-offs".into(),
-        detail: format!("{count} automatic write-offs"),
+        detail: format!("{count} platform model write-offs"),
         technical_details: Some(lines.join("\n")),
         remediation: "Review the category totals and the billing ledger.".into(),
         detected_at: Utc::now(),

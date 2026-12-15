@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SandboxBillingSettings } from "./sandbox-billing-settings";
 const serviceId = "11111111-1111-4111-8111-111111111111";
 const producerId = "22222222-2222-4222-8222-222222222222";
+const rawProducerId = "33333333-3333-4333-8333-333333333333";
 const mock = vi.hoisted(() => ({
   save: vi.fn(),
   settings: {
@@ -32,9 +33,43 @@ vi.mock("@/hooks/use-service-accounts", () => ({
         {
           id: "22222222-2222-4222-8222-222222222222",
           name: "CMA producer",
-          purpose: "general",
           is_active: true,
           allowed_scopes: "proxy billing:sandbox:write",
+        },
+        {
+          id: "33333333-3333-4333-8333-333333333333",
+          name: "Raw producer",
+          purpose: "general",
+          is_active: true,
+          allowed_scopes: " billing:sandbox-usage:read\t\n billing:sandbox-usage:write ",
+        },
+        {
+          id: "raw-read-only",
+          name: "Raw reader",
+          purpose: "general",
+          is_active: true,
+          allowed_scopes: "billing:sandbox-usage:read",
+        },
+        {
+          id: "raw-write-only",
+          name: "Raw writer",
+          purpose: "general",
+          is_active: true,
+          allowed_scopes: "billing:sandbox-usage:write",
+        },
+        {
+          id: "similar-scope",
+          name: "Similar scope",
+          purpose: "general",
+          is_active: true,
+          allowed_scopes: "billing:sandbox-usage:read billing:sandbox-usage:write-other",
+        },
+        {
+          id: "wildcard-scope",
+          name: "Wildcard scope",
+          purpose: "general",
+          is_active: true,
+          allowed_scopes: "billing:sandbox-usage:*",
         },
         {
           id: "inactive",
@@ -102,6 +137,32 @@ describe("Sandbox billing producer settings", () => {
     expect(
       screen.getByRole("link", { name: /Billing Settings/ }),
     ).toHaveAttribute("href", "/admin/billing?tab=settings");
+  });
+  it("saves a raw-only producer with both scopes and the loaded revision", async () => {
+    const user = userEvent.setup();
+    mock.settings = { ...mock.settings, revision: 7 };
+    mock.save.mockResolvedValue({
+      ...mock.settings,
+      revision: 8,
+      authorized_producer_service_account_id: rawProducerId,
+    });
+    render(<SandboxBillingSettings serviceId={serviceId} />);
+    expect(screen.getByRole("option", { name: /CMA producer/ })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Raw producer/ })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: /Raw reader|Raw writer|Similar scope|Wildcard scope/ }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(
+      screen.getByLabelText("Authorized producer service account"),
+      rawProducerId,
+    );
+    await user.click(screen.getByRole("button", { name: "Save Sandbox producer" }));
+    await waitFor(() =>
+      expect(mock.save).toHaveBeenCalledWith({
+        authorized_producer_service_account_id: rawProducerId,
+        expected_revision: 7,
+      }),
+    );
   });
   it("clears explicitly and displays a retained-window refusal", async () => {
     mock.settings = {

@@ -1297,7 +1297,10 @@ pub(crate) fn event_notice_text(event: &AgentEvent) -> String {
 
 /// Queued owner messages keep more text than status notices.
 pub fn event_text_limit(event: &AgentEvent) -> usize {
-    if event.kind == "channel_bot_linked" {
+    if event.kind == super::machine_desktop_service::handoff::EVENT_KIND {
+        // A 1,000-byte note can expand to 6,000 characters when JSON-quoted.
+        6200
+    } else if event.kind == "channel_bot_linked" {
         4800
     } else if matches!(
         event.kind.as_str(),
@@ -2962,6 +2965,38 @@ pub(crate) async fn begin_owner_turn_in_session(
     voice_request_id: Option<&str>,
     metadata: Option<&RestartMetadata>,
 ) -> AppResult<OwnerTurnAdmission> {
+    Box::pin(begin_owner_turn_with_handoff(
+        db,
+        session,
+        keys,
+        user_id,
+        start,
+        ids,
+        agent,
+        learning_epoch,
+        platform,
+        voice_request_id,
+        metadata,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn begin_owner_turn_with_handoff(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    keys: &crate::crypto::aes::EncryptionKeys,
+    user_id: &str,
+    start: &TurnStart,
+    ids: &OwnerTurnIds,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    learning_epoch: Option<i64>,
+    platform: Option<&crate::models::assistant_conversation::PlatformTurnOrigin>,
+    voice_request_id: Option<&str>,
+    metadata: Option<&RestartMetadata>,
+    handoff: Option<&super::machine_desktop_service::handoff::Continuation>,
+) -> AppResult<OwnerTurnAdmission> {
     super::erasure_admission::fence_in_session(db, user_id, session).await?;
     if let Some(ack) = &start.acknowledgement_id
         && db
@@ -3408,7 +3443,7 @@ pub(crate) async fn begin_owner_turn_in_session(
             )
             .session(&mut *session)
             .await?;
-        if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+        if start.origin == TurnOrigin::Event && row.pending_events.is_empty() && handoff.is_none() {
             return Ok(OwnerTurnAdmission::Drained);
         }
     }
@@ -3429,7 +3464,10 @@ pub(crate) async fn begin_owner_turn_in_session(
         .await?;
         if row.pending_events.len() != before {
             collection.update_one(owner_filter(user_id,&id)?,doc!{"$set":{"pending_events":bson::to_bson(&row.pending_events).map_err(|_|AppError::Internal("Invalid events".into()))?}}).session(&mut *session).await?;
-            if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+            if start.origin == TurnOrigin::Event
+                && row.pending_events.is_empty()
+                && handoff.is_none()
+            {
                 return Ok(OwnerTurnAdmission::Drained);
             }
         }
@@ -3466,7 +3504,10 @@ pub(crate) async fn begin_owner_turn_in_session(
             {
                 return Err(AppError::Conflict("Conversation admission changed".into()));
             }
-            if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+            if start.origin == TurnOrigin::Event
+                && row.pending_events.is_empty()
+                && handoff.is_none()
+            {
                 return Ok(OwnerTurnAdmission::Drained);
             }
         }
@@ -3486,14 +3527,17 @@ pub(crate) async fn begin_owner_turn_in_session(
         .await?;
         if row.pending_events.len() != before {
             collection.update_one(owner_filter(user_id,&id)?,doc! {"$set":{"pending_events":bson::to_bson(&row.pending_events).map_err(|_| AppError::Internal("Invalid events".into()))?}}).session(&mut *session).await?;
-            if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+            if start.origin == TurnOrigin::Event
+                && row.pending_events.is_empty()
+                && handoff.is_none()
+            {
                 return Ok(OwnerTurnAdmission::Drained);
             }
         }
     }
     // Every turn drains queued events: an event turn renders them as
     // its message; other turns carry them in their input context.
-    if start.origin == TurnOrigin::Event && row.pending_events.is_empty() {
+    if start.origin == TurnOrigin::Event && row.pending_events.is_empty() && handoff.is_none() {
         return Err(AppError::Conflict("No pending events".into()));
     }
     // Queued events are the owner's (guests' messages are never
@@ -3504,7 +3548,16 @@ pub(crate) async fn begin_owner_turn_in_session(
         .pending_events
         .iter()
         .any(|event| !event.media_event_ids.is_empty());
-    let events = if gallery_opening {
+    let events = if let Some(handoff) = handoff {
+        if start.origin != TurnOrigin::Event
+            || gallery_opening
+            || (!row.is_subagent()
+                && row.event_streak >= super::assistant_team_service::MAX_EVENT_STREAK)
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        vec![handoff.admit(db, session, &row).await?]
+    } else if gallery_opening {
         // The explicit start opens exactly one workflow. Ordinary events
         // stay queued for their own metered autonomous turn.
         let (opening, remaining) = std::mem::take(&mut row.pending_events)
@@ -4895,6 +4948,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                desktop_handoff_turn_id: handoff.map(|handoff| handoff.note.turn_id.to_string()),
                 model_policy_reason: row.policy_reason.clone(),
                 model_policy_notice: row
                     .model_choice
@@ -4960,7 +5014,7 @@ pub(crate) async fn begin_owner_turn_in_session(
         seq: row.message_count,
         turn_id: turn_id.clone(),
         role: role.into(),
-        text: text.clone(),
+        text: handoff.map_or_else(|| text.clone(), |handoff| handoff.note.text.clone()),
         status: "completed".into(),
         error_code: None,
         upstream_error_code: None,
@@ -5051,6 +5105,7 @@ pub async fn begin_turn_with_voice(
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn claim_turn(
     db: &Database,
     user_id: &str,
@@ -5058,6 +5113,27 @@ pub(crate) async fn claim_turn(
     keys: &std::sync::Arc<crate::crypto::aes::EncryptionKeys>,
     voice_request_id: Option<&str>,
     metadata: Option<RestartMetadata>,
+) -> AppResult<OwnerTurnClaim> {
+    Box::pin(claim_turn_with_handoff(
+        db,
+        user_id,
+        start,
+        keys,
+        voice_request_id,
+        metadata,
+        None,
+    ))
+    .await
+}
+
+pub(crate) async fn claim_turn_with_handoff(
+    db: &Database,
+    user_id: &str,
+    start: impl Into<TurnStart>,
+    keys: &std::sync::Arc<crate::crypto::aes::EncryptionKeys>,
+    voice_request_id: Option<&str>,
+    metadata: Option<RestartMetadata>,
+    handoff: Option<super::machine_desktop_service::handoff::Continuation>,
 ) -> AppResult<OwnerTurnClaim> {
     let voice_request_id = voice_request_id.map(str::to_owned);
     let start: TurnStart = start.into();
@@ -5070,7 +5146,10 @@ pub(crate) async fn claim_turn(
         artifact_budget: Default::default(),
         conversation_id: id,
         turn_id: Uuid::new_v4().to_string(),
-        message_id: Uuid::new_v4().to_string(),
+        message_id: handoff.as_ref().map_or_else(
+            || Uuid::new_v4().to_string(),
+            |handoff| handoff.receipt_id(),
+        ),
     };
     // Every thread belongs to an agent: the requested one for a new thread,
     // otherwise the owner's NyxBot (which also adopts legacy rows).
@@ -5134,6 +5213,7 @@ pub(crate) async fn claim_turn(
     let metadata = metadata.map(std::sync::Arc::new);
     let claim = loop {
         let metadata = metadata.clone();
+        let handoff = handoff.clone();
         let (db, user_id, keys, start, ids, new_agent, voice_request_id) = (
             db.clone(),
             user_id.clone(),
@@ -5152,7 +5232,7 @@ pub(crate) async fn claim_turn(
                 // MongoDB's retry driver stores and polls this callback through
                 // several frames. Keep the turn/message/upload transaction on the heap.
                 let operation: AppResult<_> = Box::pin(async {
-                    let admission = Box::pin(begin_owner_turn_in_session(
+                    let admission = Box::pin(begin_owner_turn_with_handoff(
                         db,
                         session,
                         &keys,
@@ -5164,6 +5244,7 @@ pub(crate) async fn claim_turn(
                         None,
                         voice_request_id.as_deref(),
                         metadata.as_deref(),
+                        handoff.as_ref(),
                     ))
                     .await?;
                     if start.origin == TurnOrigin::Event
@@ -6248,6 +6329,7 @@ pub(crate) async fn finish_turn_inner(
                                 error.response_id = detail.response_id.clone().map(String::into_boxed_str);
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
+                                desktop_handoff_turn_id: None,
                                 channel_credit_notice: saved.turn_metadata.as_ref().and_then(|m| m.channel_credit_notice.clone()),
                                 machine_handoff: None,
                                 model_policy_reason: saved.turn_metadata.as_ref().and_then(|m| m.model_policy_reason.clone()),

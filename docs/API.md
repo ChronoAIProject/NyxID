@@ -9847,6 +9847,8 @@ treat an omitted field as false. List pages use one batched local creation
 lookup, and an unavailable upstream observation retains local eligibility in
 the unknown projection. No covered key or recovery material is returned.
 Commands revalidate current durable authority and generation before execution.
+For the optional `setup_requirement` on a pending creation, see
+[automatic reservation reconciliation](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
 
 | Method | Path | Behavior |
 | --- | --- | --- |
@@ -10149,7 +10151,7 @@ Tool service writes and publication require platform admin authority in Phase 1.
 
 Tools updates distinguish omission from JSON `null` for `supplier` and `import_source`: omit to retain, null to clear. `GET /api/v1/keys?include_tool_bindings=true` includes otherwise-hidden platform Tool bindings with the existing KeyResponse shape; default listing still hides them and includes BYOK rows. Owner, membership, restricted API-key and delegated read semantics are unchanged. Tools `limits` is null when `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND=0`, otherwise `{ rate_limit_per_second, burst }`.
 
-CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output formats prices as `Free` or `<credits> credits / <metric>`, limits as `<n>/s, burst <b>` or `none`, and topics as a comma-separated list. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
+CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output follows the [price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices), formats limits as `<n>/s, burst <b>` or `none`, and lists topics separated by commas. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
 
 ## Oracle pool lifecycle (unreleased)
 

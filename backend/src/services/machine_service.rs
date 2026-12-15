@@ -5,6 +5,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
+        machine_desktop::{COLLECTION_NAME as DESKTOPS, MachineDesktop},
         machine_job::{COLLECTION_NAME as JOBS, MachineJob},
         node::{COLLECTION_NAME as NODES, Node, NodeStatus},
     },
@@ -39,14 +40,35 @@ pub async fn settle_watch_event(
     event: crate::models::assistant_conversation::AgentEvent,
     error: Option<&str>,
 ) -> AppResult<bool> {
+    settle_watch_event_for_release(db, watch, event, error, None).await
+}
+
+pub(crate) async fn settle_returned_desktop_watch(
+    db: &Database,
+    watch: &crate::models::nyxbot_channel::NyxbotWatch,
+    desktop: &MachineDesktop,
+    text: String,
+) -> AppResult<bool> {
+    let event = super::nyxbot_watch_service::watch_event(watch, "machine_control_returned", text);
+    settle_watch_event_for_release(db, watch, event, None, Some(desktop)).await
+}
+
+async fn settle_watch_event_for_release(
+    db: &Database,
+    watch: &crate::models::nyxbot_channel::NyxbotWatch,
+    event: crate::models::assistant_conversation::AgentEvent,
+    error: Option<&str>,
+    desktop: Option<&MachineDesktop>,
+) -> AppResult<bool> {
     use super::api_key_mutation_service as transactions;
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let watch = watch.clone();
     let error = error.map(str::to_owned);
+    let desktop = desktop.cloned();
     session
         .start_transaction()
-        .and_run((db, watch, error, event), |session, (db, watch, error, event)| Box::pin(async move {
+        .and_run((db, watch, error, event, desktop), |session, (db, watch, error, event, desktop)| Box::pin(async move {
             let result: AppResult<bool> = async {
                 if !super::assistant_invocation_service::fence_in_session(
                     db,
@@ -57,6 +79,21 @@ pub async fn settle_watch_event(
                 .await?
                 {
                     return Ok(false);
+                }
+                if let Some(desktop) = desktop {
+                    let mut filter = super::machine_desktop_service::returned_control_filter(desktop);
+                    filter.insert("task_note_until", bson::Bson::Null);
+                    // Write inside the watch transaction to fence a concurrent
+                    // takeover. Monotonic time also fences same-millisecond writes.
+                    let updated = db.collection::<MachineDesktop>(DESKTOPS)
+                        .update_one(filter, vec![doc! {"$set": {
+                            "updated_at": {"$max": ["$$NOW", {"$add": ["$updated_at", 1]}]},
+                        }}])
+                        .session(&mut *session)
+                        .await?;
+                    if updated.matched_count != 1 {
+                        return Ok(false);
+                    }
                 }
                 let update = db
                     .collection::<bson::Document>(

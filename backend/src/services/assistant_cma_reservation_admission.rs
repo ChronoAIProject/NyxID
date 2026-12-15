@@ -248,14 +248,7 @@ pub(crate) async fn recover_receipt(
     verify_creation(gateway, creation).await?;
     let creation = change_creation(db, creation, CreationChange::Checked).await?;
     if let Some(operation) = &creation.operation_id {
-        let value = gateway.get_lifecycle(&creation.user_id, operation).await?;
-        if let Some(agent) = lifecycle_agent(operation, &value)? {
-            finish_agent(db, gateway, &creation, agent).await?;
-        } else {
-            return Ok(
-                super::super::assistant_cma_reservation_service::operation_without_resource(&value),
-            );
-        }
+        return observe_creation_operation(db, gateway, &creation, operation).await;
     } else if let Some(agent) = &creation.cma_agent_id {
         finish_agent(db, gateway, &creation, agent).await?;
     } else if let Some(sandbox) = &creation.cma_sandbox_id {

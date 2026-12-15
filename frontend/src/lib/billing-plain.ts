@@ -1,5 +1,6 @@
 import { translateUi } from "@/i18n/use-ui-translation";
 import { metricLabel } from "@/schemas/billing-metrics";
+import { formatBillingPrice, isTokenMetric } from "./billing-price";
 import type {
   ConfiguredCatalogEntry,
   ServiceBillingExplanation,
@@ -141,14 +142,18 @@ export function plainBilling(
           .map((rate) =>
             rate.credits_per_unit == null
               ? translateUi("Plan price per {{value0}}", { value0: unit(rate.metric) })
-              : `${rate.credits_per_unit} credits per ${unit(rate.metric)}`,
+              : isTokenMetric(rate.metric)
+                ? formatBillingPrice(rate.metric, rate.credits_per_unit)
+                : `${rate.credits_per_unit} credits per ${unit(rate.metric)}`,
           )
           .join(" + ")
       : translateUi("Not confirmed");
-  const shortPrice =
-    rates.length === 1 && rates[0]!.credits_per_unit != null
-      ? `${rates[0]!.credits_per_unit} credits/${unit(rates[0]!.metric)}`
-      : translateUi("NyxID credits");
+  const single = rates.length === 1 && rates[0]!.credits_per_unit != null ? rates[0]! : null;
+  const shortPrice = !single
+    ? translateUi("NyxID credits")
+    : isTokenMetric(single.metric)
+      ? price
+      : `${single.credits_per_unit} credits/${unit(single.metric)}`;
 
   if (free) {
     const detail =
@@ -202,10 +207,14 @@ export function plainBilling(
       : org
         ? `${org} pays`
         : translateUi("You pay");
-  const each =
-    rates.length === 1 && rates[0]!.credits_per_unit != null
-      ? translateUi("Each {{value0}} costs {{value1}} NyxID credits", { value0: unit(rates[0]!.metric), value1: rates[0]!.credits_per_unit })
-      : translateUi("Usage costs NyxID credits");
+  const each = !single
+    ? translateUi("Usage costs NyxID credits")
+    : isTokenMetric(single.metric)
+      ? price
+      : translateUi("Each {{value0}} costs {{value1}} NyxID credits", {
+          value0: unit(single.metric),
+          value1: single.credits_per_unit,
+        });
   const payerPhrase =
     payer.startsWith("You") || payer.startsWith("Whoever")
       ? payer.charAt(0).toLowerCase() + payer.slice(1)

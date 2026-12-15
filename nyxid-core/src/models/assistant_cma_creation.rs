@@ -28,6 +28,8 @@ pub struct AssistantCmaCreation {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released_by_inventory: bool,
     pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_cma_credentials: bool,
     pub cma_agent_id: Option<String>,
     #[serde(default)]
     pub cma_sandbox_id: Option<String>,
@@ -81,6 +83,7 @@ mod tests {
             released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
+            waiting_for_cma_credentials: false,
             cma_agent_id: None,
             cma_sandbox_id: None,
             revision: 0,

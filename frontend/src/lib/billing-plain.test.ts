@@ -126,9 +126,9 @@ describe("plainBilling", () => {
       verdict: "charged",
       headline: "Uses NyxID credits",
       detail:
-        "Each token costs 0.000001 NyxID credits, paid by whoever makes the call, from their personal credits.",
-      price: "0.000001 credits per token",
-      short: "Caller pays · 0.000001 credits/token",
+        "1 credit / 1M tokens, paid by whoever makes the call, from their personal credits.",
+      price: "1 credit / 1M tokens",
+      short: "Caller pays · 1 credit / 1M tokens",
     });
     expect(plain.tips[0]).toMatch(/free allowances first/);
   });

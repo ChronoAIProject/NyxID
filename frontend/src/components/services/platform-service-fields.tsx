@@ -75,6 +75,7 @@ export function PlatformServiceFields({
                 : {
                     wire_protocol: value as InferenceMetadata["wire_protocol"],
                     model_list: inference?.model_list ?? false,
+                    accepts_own_keys: inference?.accepts_own_keys ?? true,
                     realtime:
                       !!inference?.voice || (inference?.realtime ?? false),
                     voice: inference?.voice,
@@ -100,22 +101,22 @@ export function PlatformServiceFields({
           </SelectContent>
         </Select>
         {inference &&
-          (["model_list", "realtime"] as const).map((field) => (
+          ([
+            ["model_list", translateUi("Model list at /models"), false],
+            ["realtime", translateUi("Realtime WebSocket at /realtime"), false],
+            ["accepts_own_keys", translateUi("Allow personal model keys in NyxBot"), true],
+          ] as const).map(([field, label, fallback]) => (
             <div
               key={field}
               className="flex items-center justify-between text-13"
             >
-              <Label htmlFor={`inference-${field}`}>
-                {field === "model_list"
-                  ? translateUi("Model list at /models")
-                  : translateUi("Realtime WebSocket at /realtime")}
-              </Label>
+              <Label htmlFor={`inference-${field}`}>{label}</Label>
               <Switch
                 id={`inference-${field}`}
                 checked={
                   field === "realtime" && inference.voice
                     ? true
-                    : (inference[field] ?? false)
+                    : (inference[field] ?? fallback)
                 }
                 disabled={field === "realtime" && !!inference.voice}
                 onCheckedChange={(value) =>

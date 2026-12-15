@@ -175,7 +175,7 @@ async fn public_list_table_preserves_prices_and_encodes_cursor_as_one_parameter(
     for expected in [
         PUBLIC,
         "Public description",
-        "0.000000000001 credits / unit",
+        "0.000001 credits / 1M tokens",
         "Free",
         "Next cursor",
         "context_tokens",
@@ -225,7 +225,7 @@ async fn public_show_dispatches_both_formats_and_follows_authorized_pages() {
         } else {
             let shown = table(&result);
             assert!(shown.contains(PUBLIC));
-            assert!(shown.contains("0.000000000001"));
+            assert!(shown.contains("0.000001 credits / 1M tokens"));
             assert!(!shown.contains("PRIVATE_"));
         }
         assert_eq!(f.server.received_requests().await.unwrap().len(), 2);

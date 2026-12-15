@@ -10,6 +10,10 @@ use axum::{
 #[derive(Clone, Copy)]
 struct HttpsBoundary(bool);
 
+/// Response-only opt-in for public resources authored by NyxID.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedCacheAllowed;
+
 /// Middleware that adds security-related HTTP headers to every response.
 ///
 /// Headers added:
@@ -26,6 +30,9 @@ pub async fn security_headers_middleware(request: Request<Body>, next: Next) -> 
         .get::<HttpsBoundary>()
         .is_some_and(|p| p.0);
     let mut response = next.run(request).await;
+    if response.extensions().get::<SharedCacheAllowed>().is_none() {
+        nyxid_service_adapters::response_cache::prevent_shared_caching(response.headers_mut());
+    }
     let headers = response.headers_mut();
 
     if https {
@@ -74,13 +81,6 @@ pub async fn security_headers_middleware(request: Request<Body>, next: Next) -> 
         "1; mode=block".parse().unwrap(),
     );
 
-    // Prevent caching of API responses (SEC-6: protects credential endpoints)
-    if !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(
-            header::CACHE_CONTROL,
-            "no-store, no-cache, must-revalidate".parse().unwrap(),
-        );
-    }
     headers.insert(header::PRAGMA, "no-cache".parse().unwrap());
 
     // Keep SSE unbuffered end to end.

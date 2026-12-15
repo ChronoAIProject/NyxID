@@ -1,15 +1,16 @@
 //! Human-only billing configuration, exact price inspection and readiness.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
-use super::{billing_support as support, managed_billing};
+use super::{billing_support as support, billing_units::admin_price, managed_billing};
 use crate::api::ApiClient;
 use crate::cli::{
     AdminBillingCommands, BillingConfigCommands, BillingLedgerCommands, BillingServiceCommands,
-    OutputFormat,
+    ModelAttemptCommands, OutputFormat,
 };
 
 pub async fn run(command: AdminBillingCommands) -> Result<()> {
@@ -48,8 +49,17 @@ pub async fn run(command: AdminBillingCommands) -> Result<()> {
                             .is_some_and(|code| codes.contains(code))
                     })
             });
+            // The cache alone has no unit. An unavailable overview must not hide the raw rates.
+            let overview = if matches!(auth.output, OutputFormat::Table) && !rows.is_empty() {
+                api.get::<Vec<Value>>("/admin/billing/overview")
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let result = json!(rows);
             support::print(&result, auth.output, || {
+                let metrics = rate_metrics(&overview);
                 support::table(
                     &[
                         "Metric code",
@@ -60,23 +70,127 @@ pub async fn run(command: AdminBillingCommands) -> Result<()> {
                         "Retired",
                     ],
                     rows.iter().map(|row| {
-                        [
-                            "lago_metric_code",
-                            "model",
-                            "credits_per_unit",
-                            "synced_at",
-                            "stale",
-                            "retired_at",
+                        let code = support::text(&row["lago_metric_code"]);
+                        let raw = support::text(&row["credits_per_unit"]);
+                        let rate = match metrics.get(code.as_str()) {
+                            Some(Some(metric)) if row["retired_at"].is_null() => {
+                                admin_price(metric, &raw)
+                            }
+                            _ => raw,
+                        };
+                        vec![
+                            code,
+                            support::text(&row["model"]),
+                            rate,
+                            support::text(&row["synced_at"]),
+                            support::text(&row["stale"]),
+                            support::text(&row["retired_at"]),
                         ]
-                        .iter()
-                        .map(|key| support::text(&row[*key]))
-                        .collect()
                     }),
                 )
             })
         }
         AdminBillingCommands::Service { command } => run_service(command).await,
         AdminBillingCommands::Ledger { command } => run_ledger(command).await,
+        AdminBillingCommands::ModelAttempts { command } => run_model_attempts(command).await,
+    }
+}
+
+fn confirm_write_off(id: &str, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    write!(
+        output,
+        "Write off model attempt {id} and release its reservation permanently? [y/N] "
+    )?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        bail!("Write-off cancelled");
+    }
+    Ok(())
+}
+
+async fn run_model_attempts(command: ModelAttemptCommands) -> Result<()> {
+    const PATH: &str = "/admin/billing/model-attempts";
+    match command {
+        ModelAttemptCommands::List {
+            limit,
+            cursor,
+            auth,
+        } => {
+            let mut api = support::human_api(&auth).await?;
+            let mut url = format!("{PATH}?limit={limit}");
+            if let Some(cursor) = cursor {
+                url.push_str(&format!("&cursor={}", urlencoding::encode(&cursor)));
+            }
+            let page: Value = api.get(&url).await?;
+            let items = page["items"].as_array().context("Missing model attempts")?;
+            support::print(&page, auth.output, || {
+                let mut output = support::table(
+                    &[
+                        "Attempt",
+                        "Status",
+                        "Reason",
+                        "Model",
+                        "HTTP",
+                        "Age (s)",
+                        "Held credits",
+                    ],
+                    items.iter().map(|item| {
+                        [
+                            "attempt_id",
+                            "status",
+                            "reason",
+                            "public_model",
+                            "provider_status",
+                            "age_seconds",
+                            "held_credits",
+                        ]
+                        .iter()
+                        .map(|field| support::text(&item[*field]))
+                        .collect()
+                    }),
+                );
+                if let Some(next) = page["next_cursor"].as_str() {
+                    output.push_str(&format!("\nNext cursor: {next}"));
+                }
+                output
+            })
+        }
+        ModelAttemptCommands::WriteOff {
+            id,
+            reason,
+            yes,
+            auth,
+        } => {
+            support::require_human(&auth)?;
+            let id = support::uuid(&id)?;
+            if reason.trim().is_empty()
+                || reason.chars().count() > 256
+                || reason.chars().any(char::is_control)
+            {
+                bail!("Supply a single-line reason of 1 to 256 characters");
+            }
+            if !yes {
+                if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                    bail!("Pass --yes to confirm a non-interactive write-off");
+                }
+                confirm_write_off(&id, std::io::stdin().lock(), std::io::stderr().lock())?;
+            }
+            let mut api = support::human_api(&auth).await?;
+            let result: Value = api
+                .post(
+                    &format!("{PATH}/{id}/write-off"),
+                    &json!({"reason":reason.trim()}),
+                )
+                .await?;
+            support::print(&result, auth.output, || {
+                format!(
+                    "Wrote off model attempt {id} ({} credits)",
+                    support::text(&result["held_credits"])
+                )
+            })
+        }
     }
 }
 
@@ -159,6 +273,29 @@ fn metric_codes(billing: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn rate_metrics(overview: &[Value]) -> BTreeMap<&str, Option<&str>> {
+    let mut metrics = BTreeMap::new();
+    for service in overview {
+        for group in service["effective"]["classes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            for row in group["prices"].as_array().into_iter().flatten() {
+                if let (Some(code), Some(unit)) =
+                    (row["lago_metric_code"].as_str(), row["metric"].as_str())
+                {
+                    let known = metrics.entry(code).or_insert(Some(unit));
+                    if *known != Some(unit) {
+                        *known = None;
+                    }
+                }
+            }
+        }
+    }
+    metrics
+}
+
 fn effective_table(row: &Value) -> String {
     let mut output = format!(
         "Service: {} ({})\n",
@@ -187,14 +324,18 @@ fn effective_table(row: &Value) -> String {
     for class in row["effective"]["classes"].as_array().into_iter().flatten() {
         for kind in ["prices", "pending"] {
             for price in class[kind].as_array().into_iter().flatten() {
+                let metric = price["metric"].as_str().unwrap_or_default();
                 prices.push(vec![
                     support::text(&class["lane"]),
                     kind.into(),
                     support::text(&price["metric"]),
-                    support::text(&price["credits_per_unit"]),
+                    admin_price(metric, &support::text(&price["credits_per_unit"])),
                     support::text(&price["sync_status"]),
                     support::text(&price["sync_error"]),
-                    support::text(&price["cached_rate"]["credits_per_unit"]),
+                    admin_price(
+                        metric,
+                        &support::text(&price["cached_rate"]["credits_per_unit"]),
+                    ),
                     support::text(&price["cached_rate"]["stale"]),
                     support::text(&price["cached_rate"]["retired"]),
                 ]);
@@ -260,6 +401,12 @@ fn configured_pricing_table(configuration: &Value) -> String {
         configured_rows(configuration)
             .into_iter()
             .map(|(name, row)| {
+                let metric = if name == "platform_pricing" {
+                    configuration["platform_metric"].as_str()
+                } else {
+                    row["metric"].as_str()
+                }
+                .unwrap_or_default();
                 let mut cells = vec![name];
                 cells.extend(
                     [
@@ -271,7 +418,14 @@ fn configured_pricing_table(configuration: &Value) -> String {
                         "lago_metric_code",
                     ]
                     .into_iter()
-                    .map(|key| support::text(&row[key])),
+                    .map(|key| {
+                        let value = support::text(&row[key]);
+                        if key == "credits_per_unit" {
+                            admin_price(metric, &value)
+                        } else {
+                            value
+                        }
+                    }),
                 );
                 cells
             }),
@@ -660,7 +814,22 @@ async fn update(
         let merged = merged_billing(&raw["billing"], &patch);
         let diff = field_diff(&raw["billing"], &merged);
         let report = json!({"dry_run":true, "body":{"billing":merged}, "diff":diff});
-        support::print(&report, output, || support::fields(&report))
+        support::print(&report, output, || {
+            let mut text = support::fields(&report);
+            for (name, row) in configured_rows(&merged) {
+                let metric = if name == "platform_pricing" {
+                    merged["platform_metric"].as_str()
+                } else {
+                    row["metric"].as_str()
+                };
+                if let (Some(metric), Some(raw)) = (metric, row["credits_per_unit"].as_str())
+                    && let Some(quote) = super::billing_units::token_quote(metric, raw)
+                {
+                    text.push_str(&format!("\n{name} {metric}: {raw} ({quote})"));
+                }
+            }
+            text
+        })
     } else {
         let body = json!({"billing":patch});
         let result: Value = api

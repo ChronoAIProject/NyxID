@@ -25,8 +25,10 @@ Zero-price trials stay outside paid admission.
 The unique active catalog service with slug `cma` owns Sandbox entitlements,
 funding and producer settings. No CMA-specific environment configuration is
 required. On the CMA service edit page, a platform admin selects **Sandbox
-billing → Authorized producer service account**. The account must be active,
-General-purpose and have `billing:sandbox:write` scope. The selector saves through
+billing → Authorized producer service account**. An active General-purpose
+account qualifies with `billing:sandbox:write` for paid windows or with both
+`billing:sandbox-usage:read` and `billing:sandbox-usage:write` for raw evidence.
+Either scope set is sufficient to select the account. The selector saves through
 `PUT /api/v1/admin/billing/services/{service_id}/sandbox`; reads allow
 admin/operator, and writes require platform admin. Unset or ambiguous producer
 settings, or a missing/ambiguous active CMA service, refuse new paid admission.
@@ -34,8 +36,10 @@ settings, or a missing/ambiguous active CMA service, refuse new paid admission.
 The service-owned `sandbox_billing_settings` row stores the selected account and
 revision. Its update and chained audit commit together. Saving also marks the
 account platform-protected, so organization admins cannot manage its credentials.
-The issued JWT and live account both need `billing:sandbox:write`. AuthUser
-verifies the JWT/token row; each money/evidence transaction rechecks the settings
+Paid-window operations require `billing:sandbox:write` on both the issued JWT
+and the live account. Raw-only producers use the route-specific scopes described
+in [Raw usage evidence](#raw-usage-evidence).
+AuthUser verifies the JWT/token row. Each money/evidence transaction rechecks the settings
 revision and fences account activity, purpose, scope, credential generation,
 token expiry and revocation. Human, delegated, relay and API-key authentication
 is rejected. Producer authentication reads authority settings independently of

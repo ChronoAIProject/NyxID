@@ -1381,8 +1381,6 @@
   "{{label}} on {{platform}}, {{count}} chats{{status}}": "{{label}} on {{platform}}, {{count}} chats{{status}}",
   "{{label}} on {{platform}}, {{count}} chats{{status}}_one": "{{label}} on {{platform}}, {{count}} chat{{status}}",
   "{{label}} on {{platform}}, {{count}} chats{{status}}_other": "{{label}} on {{platform}}, {{count}} chats{{status}}",
-  "{{metric}}: {{amount}} per reported token": "{{metric}}: {{amount}} per reported token",
-  "{{metric}}: {{amount}} per token": "{{metric}}: {{amount}} per token",
   "{{model}} is unavailable. Auto chose the model for this turn.": "{{model}} is unavailable. Auto chose the model for this turn.",
   "{{name}} channel": "{{name}} channel",
   "{{name}} chat": "{{name}} chat",
