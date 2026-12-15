@@ -16,7 +16,9 @@ use crate::{
     services::billing::ledger,
 };
 
-use super::{Error, contract::Event, facts::Fact, fingerprint, pricing, sandbox_runtime::METRICS};
+use super::{
+    Error, contract::Event, delivery, facts::Fact, fingerprint, pricing, sandbox_runtime::METRICS,
+};
 
 #[cfg(test)]
 use crate::{
@@ -26,8 +28,6 @@ use crate::{
 
 mod plan;
 use plan::{MetricPlan, plan_metric};
-
-pub(super) use super::delivery::RAW_ORIGIN;
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplicationContext<'a> {
@@ -278,7 +278,7 @@ fn new_meter_row(
         service_slug: Some(super::super::sandbox_settings::CMA_SLUG.into()),
         metric: application.metric,
         lago_metric_code: priced.price.lago_metric_code.clone(),
-        operation: Some(RAW_ORIGIN.into()),
+        operation: Some(delivery::RAW_ORIGIN.into()),
         funding: Some(funding),
         quantity: Some(quantity),
         status: UsageStatus::Finalized,

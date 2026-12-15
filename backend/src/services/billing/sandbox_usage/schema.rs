@@ -152,9 +152,7 @@ pub(crate) async fn migrate(db: &Database) -> Result<(), Error> {
                 .options(
                     IndexOptions::builder()
                         .name("raw_sandbox_wallet_delivery".to_owned())
-                        .partial_filter_expression(
-                            doc! {"operation":super::application::RAW_ORIGIN},
-                        )
+                        .partial_filter_expression(doc! {"operation":super::delivery::RAW_ORIGIN})
                         .build(),
                 )
                 .build(),

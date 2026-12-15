@@ -16,13 +16,5 @@ pub use prepaid_policy::PrepaidPolicy;
 pub use stream::StreamRecord;
 pub use types::*;
 
-pub use crate::models::sandbox_usage::application::COLLECTION_NAME as APPLICATIONS;
-pub use crate::models::sandbox_usage::completeness::COLLECTION_NAME as COMPLETENESS;
-pub use crate::models::sandbox_usage::event::COLLECTION_NAME as EVENTS;
-pub use crate::models::sandbox_usage::fact_head::COLLECTION_NAME as FACT_HEADS;
-pub use crate::models::sandbox_usage::policy_epoch::COLLECTION_NAME as POLICY_EPOCHS;
-pub use crate::models::sandbox_usage::prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES;
-pub use crate::models::sandbox_usage::stream::COLLECTION_NAME as STREAMS;
-
 #[cfg(test)]
 mod tests;
