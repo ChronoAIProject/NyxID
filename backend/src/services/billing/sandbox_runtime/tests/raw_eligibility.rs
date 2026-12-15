@@ -1,24 +1,25 @@
 use crate::services::billing::sandbox_runtime::tests::{
     raw_custody::{ISSUER, opening_event},
     raw_finance::{
-        allocated_v2, completeness_statement, retry_raw_event, setup_authority, setup_epoch,
+        allocated_v2, completeness_statement, raw_event_status, retry_raw_event,
+        settlement_assertions::{HALF_QUANTITIES, Outcome, SettlementState, assert_settled},
+        setup_authority, setup_epoch,
     },
     *,
 };
 use crate::{
-    db::SCHEMA_MIGRATIONS,
     models::{
         sandbox_usage::{
             FinancialStatus,
             application::COLLECTION_NAME as APPLICATIONS,
-            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            event::COLLECTION_NAME as EVENTS,
             policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
             prepaid_policy::COLLECTION_NAME as PREPAID_POLICIES,
         },
         security_replica::COLLECTION_NAME as REPLICAS,
     },
     services::{
-        billing::sandbox_usage::{self, Error, contract::digest, fleet::FINANCIAL_FLOOR},
+        billing::sandbox_usage::{self, Error, contract::digest},
         feature_flag_service::{
             BILLING_FLAG_KEY, CMA_SANDBOX_BILLING_FLAG_KEY, FlagTarget, set_platform_override,
         },
@@ -193,11 +194,8 @@ async fn accept_statement(
 }
 
 async fn raw_status(f: &Fixture, event_id: &str) -> FinancialStatus {
-    f.db.collection::<EventRecord>(EVENTS)
-        .find_one(doc! {"event_id":event_id})
+    raw_event_status(&f.db.collection(EVENTS), event_id)
         .await
-        .unwrap()
-        .unwrap()
         .financial_status
 }
 
@@ -242,31 +240,23 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
             .update_one(doc! {"_id":"test-process"}, doc! {"$set":{"drained":true}})
             .await
             .unwrap();
-        let probe = EntitlementProbe::new(&f, entitlement);
+        let probe = EntitlementProbe::new(&f, entitlement.clone());
         let worker =
             BillingService::new_with_lago(f.db.clone(), billing.config.clone(), probe.clone());
         retry_raw_event(&f, event_id).await;
+        let mut before = SettlementState::capture(&f).await;
+        let prior = raw_event_status(&f.db.collection(EVENTS), event_id).await;
         assert!(matches!(
             worker.apply_sandbox_usage().await,
             Err(Error::Unavailable)
         ));
-        assert_eq!(raw_status(&f, event_id).await, FinancialStatus::Held);
+        let held = raw_event_status(&f.db.collection(EVENTS), event_id).await;
+        SettlementState::assert_receipt_held(&prior, &held);
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(wallet(&f).await.pending_lago_debits, Credits::ZERO);
-        assert_eq!(
-            f.db.collection::<Document>(APPLICATIONS)
-                .count_documents(doc! {})
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(
-            f.db.collection::<Document>(SCHEMA_MIGRATIONS)
-                .find_one(doc! {"_id":FINANCIAL_FLOOR})
-                .await
-                .unwrap()
-                .is_none()
-        );
+        if matches!(entitlement, EntitlementProof::SuspendBeforeCommit) {
+            before.wallet.insert("suspended", true);
+        }
+        before.assert_unchanged(&f).await;
         if let EntitlementProof::DisableRollout(flag) = entitlement {
             set_rollout(&f, flag, true).await;
         }
@@ -286,30 +276,37 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
         .await
         .unwrap();
     retry_raw_event(&f, event_id).await;
+    let before = SettlementState::capture(&f).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(raw_status(&f, event_id).await, FinancialStatus::Applied);
-    assert!(
-        f.db.collection::<Document>(SCHEMA_MIGRATIONS)
-            .find_one(doc! {"_id":FINANCIAL_FLOOR})
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert_settled(
+        &f,
+        &before,
+        &event,
+        0,
+        "fixture-epoch",
+        Outcome::Applied(HALF_QUANTITIES),
+    )
+    .await;
     f.db.drop().await.unwrap();
 }
 
-#[derive(Clone, Copy)]
-enum EntitlementProof {
+#[derive(Clone)]
+pub(super) enum EntitlementProof {
     Missing,
     TimedOut,
     FleetUndrained,
     DisableRollout(&'static str),
     ReplacePrepaidPolicy,
     InsertApplicableEpoch,
+    ChangeLineage {
+        application_id: String,
+        digest: String,
+    },
     SuspendBeforeCommit,
 }
 
-struct EntitlementProbe {
+pub(super) struct EntitlementProbe {
     provider: Arc<Provider>,
     calls: AtomicUsize,
     db: Database,
@@ -317,7 +314,7 @@ struct EntitlementProbe {
 }
 
 impl EntitlementProbe {
-    fn new(f: &Fixture, entitlement: EntitlementProof) -> Arc<Self> {
+    pub(super) fn new(f: &Fixture, entitlement: EntitlementProof) -> Arc<Self> {
         Arc::new(Self {
             provider: f.provider.clone(),
             calls: AtomicUsize::new(0),
@@ -375,7 +372,7 @@ impl LagoApi for EntitlementProbe {
 
     async fn entitlements(&self, subscription: &str) -> AppResult<Vec<Entitlement>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        match self.entitlement {
+        match &self.entitlement {
             EntitlementProof::Missing => Ok(Vec::new()),
             EntitlementProof::TimedOut => std::future::pending().await,
             EntitlementProof::FleetUndrained => {
@@ -424,6 +421,22 @@ impl LagoApi for EntitlementProbe {
                 epoch.insert("effective_at_ms", 0_i64);
                 epoch.insert("policy_epoch", "concurrent-epoch");
                 epochs.insert_one(epoch).await?;
+                Ok(entitlement)
+            }
+            EntitlementProof::ChangeLineage {
+                application_id,
+                digest,
+            } => {
+                let entitlement = self.provider.entitlements(subscription).await?;
+                let changed = self
+                    .db
+                    .collection::<Document>(APPLICATIONS)
+                    .update_one(
+                        doc! {"_id":application_id},
+                        doc! {"$set":{"completeness_digest":digest}},
+                    )
+                    .await?;
+                assert_eq!(changed.modified_count, 1);
                 Ok(entitlement)
             }
             EntitlementProof::SuspendBeforeCommit => {

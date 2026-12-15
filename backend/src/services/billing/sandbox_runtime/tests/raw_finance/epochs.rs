@@ -1,10 +1,15 @@
-use super::*;
-use crate::models::{
-    billing_ledger::COLLECTION_NAME as LEDGER,
-    sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
-    sandbox_usage::{
-        FactApplicationStatus, application::Application, fact_head::COLLECTION_NAME as FACT_HEADS,
+use super::{
+    *,
+    settlement_assertions::{
+        FULL_QUANTITIES, HALF_QUANTITIES, Outcome, SettlementState, assert_settled,
     },
+};
+use crate::{
+    models::{
+        sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
+        sandbox_usage::{application::Application, fact_head::COLLECTION_NAME as FACT_HEADS},
+    },
+    services::billing::sandbox_runtime::tests::raw_eligibility::{EntitlementProbe, EntitlementProof},
 };
 use futures::TryStreamExt;
 
@@ -18,6 +23,7 @@ const FULL_CHARGE: i128 = 25_120_000;
 
 struct Stream {
     id: String,
+    sandbox_id: String,
     opening_digest: String,
     producer: sandbox_usage::Producer,
     billing: BillingService,
@@ -27,10 +33,13 @@ impl Stream {
     async fn open(f: &Fixture) -> Self {
         let (producer, billing) = setup_authority(f).await;
         let id = Uuid::new_v4().to_string();
-        let opening = opening_event(&f.owner, &id);
+        let sandbox_id = format!("sandbox-{id}");
+        let mut opening = opening_event(&f.owner, &id);
+        opening["sandbox_id"] = json!(sandbox_id);
         let bytes = submit_event(f, &producer, &opening).await;
         Self {
             id,
+            sandbox_id,
             opening_digest: digest(&bytes),
             producer,
             billing,
@@ -66,6 +75,7 @@ impl Stream {
 
     fn fact(&self, f: &Fixture, start: i64) -> Value {
         let mut event = allocated_v2(&f.owner, &self.id, self.opening_digest.clone());
+        event["sandbox_id"] = json!(self.sandbox_id);
         let end = start + 2_000;
         event["facts"][0]["bucket_start_ms"] = number(start.div_euclid(60_000) * 60_000);
         event["facts"][0]["start_ms"] = number(start);
@@ -161,58 +171,15 @@ async fn set_balance(f: &Fixture, balance: Credits) {
         .unwrap();
 }
 
-#[derive(Debug, PartialEq)]
-struct FinancialState {
-    meter: Vec<Document>,
-    ledger: Vec<Document>,
-    wallet: Document,
-    floor: Option<Document>,
-}
-
-impl FinancialState {
-    async fn capture(f: &Fixture) -> Self {
-        async fn documents(f: &Fixture, collection: &str) -> Vec<Document> {
-            f.db.collection::<Document>(collection)
-                .find(doc! {})
-                .sort(doc! {"_id":1})
-                .await
-                .unwrap()
-                .try_collect()
-                .await
-                .unwrap()
-        }
-        Self {
-            meter: documents(f, USAGE).await,
-            ledger: documents(f, LEDGER).await,
-            wallet: f
-                .db
-                .collection::<Document>(WALLETS)
-                .find_one(doc! {"owner_id":&f.owner})
-                .await
-                .unwrap()
-                .unwrap(),
-            floor: f
-                .db
-                .collection::<Document>(crate::db::SCHEMA_MIGRATIONS)
-                .find_one(doc! {"_id":sandbox_usage::fleet::FINANCIAL_FLOOR})
-                .await
-                .unwrap(),
-        }
-    }
-}
-
 async fn assert_held(f: &Fixture, stream: &Stream, event: &Value) {
-    let before = FinancialState::capture(f).await;
+    let before = SettlementState::capture(f).await;
     let prior = event_row(f, event).await;
     assert!(matches!(
         stream.billing.apply_sandbox_usage().await,
         Err(Error::Unavailable)
     ));
-    let after = event_row(f, event).await;
-    assert_eq!(after.financial_status, FinancialStatus::Held);
-    assert_eq!(after.next_application_fact, prior.next_application_fact);
-    assert_eq!(after.payload_digest, prior.payload_digest);
-    assert_eq!(FinancialState::capture(f).await, before);
+    SettlementState::assert_receipt_held(&prior, &event_row(f, event).await);
+    before.assert_unchanged(f).await;
     assert!(applications(f, event).await.is_empty());
 }
 
@@ -230,15 +197,6 @@ async fn applications(f: &Fixture, event: &Value) -> Vec<Application> {
         .unwrap()
 }
 
-async fn assert_epoch(f: &Fixture, event: &Value, epoch: &str, status: FactApplicationStatus) {
-    let rows = applications(f, event).await;
-    assert_eq!(rows.len(), 3);
-    for row in rows {
-        assert_eq!(row.policy_epoch, epoch);
-        assert_eq!(row.status, status);
-    }
-}
-
 #[tokio::test]
 async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
     let f = fixture("sandbox_new_policy_buffer").await;
@@ -250,7 +208,6 @@ async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
     let mut predecessor = stream.opening_digest.clone();
     for (sequence, start) in [(2, BOUNDARY), (3, 120_000)] {
         let pending = Credits::from_whole(sequence - 2);
-        let before = FinancialState::capture(&f).await;
         set_balance(&f, pending).await;
         let mut event = stream.fact(&f, start);
         event["sequence"] = number(sequence);
@@ -265,15 +222,21 @@ async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
 
         set_balance(&f, Credits::from_whole(sequence - 1)).await;
         retry_raw_event(&f, event["event_id"].as_str().unwrap()).await;
+        let before = SettlementState::capture(&f).await;
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-        assert_epoch(&f, &event, SECOND_EPOCH, FactApplicationStatus::Applied).await;
+        let applied = assert_settled(
+            &f,
+            &before,
+            &event,
+            0,
+            SECOND_EPOCH,
+            Outcome::Applied([99_999_488, 512, 0]),
+        )
+        .await;
         assert_eq!(
             wallet(&f).await.pending_lago_debits,
             Credits::from_whole(sequence - 1)
         );
-        let applied = FinancialState::capture(&f).await;
-        assert_eq!(applied.meter.len(), before.meter.len() + 2);
-        assert_eq!(applied.ledger.len(), before.ledger.len() + 2);
         let replay = serde_json::to_vec(&event).unwrap();
         assert!(
             !sandbox_usage::custody::accept(&f.db, &stream.producer, &replay)
@@ -282,7 +245,7 @@ async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
                 .0
         );
         assert!(!stream.billing.apply_sandbox_usage().await.unwrap());
-        assert_eq!(FinancialState::capture(&f).await, applied);
+        applied.assert_unchanged(&f).await;
         f.db.collection::<Document>(USAGE)
             .update_many(
                 doc! {"lago_acked":false},
@@ -294,8 +257,14 @@ async fn new_raw_fact_uses_reduced_buffer_at_and_after_the_epoch_boundary() {
         assert_eq!(reconcile.push_usage_for_test().await.unwrap().pushed, 2);
         assert_eq!(reconcile.push_usage_for_test().await.unwrap().pushed, 0);
         assert_eq!(f.provider.events.lock().unwrap().len(), applied.meter.len());
-        assert_eq!(FinancialState::capture(&f).await.ledger, applied.ledger);
+        assert_eq!(SettlementState::capture(&f).await.ledger, applied.ledger);
     }
+    f.provider.balance_readback.store(true, Ordering::SeqCst);
+    let reconciled = stream.billing.reconciler().run_once().await.unwrap();
+    assert_eq!(reconciled.wallet_balance_refreshes, 1);
+    let refreshed = wallet(&f).await;
+    assert_eq!(refreshed.pending_lago_debits, Credits::ZERO);
+    assert_eq!(refreshed.balance_credits, Credits::from_whole(8));
     f.db.drop().await.unwrap();
 }
 
@@ -317,8 +286,17 @@ async fn late_and_straddling_raw_facts_keep_the_epoch_at_fact_start() {
     submit_fact(&f, &stream, &straddling, None).await;
     for (event, charge) in [(&late, FULL_CHARGE), (&straddling, 2 * FULL_CHARGE)] {
         retry_raw_event(&f, event["event_id"].as_str().unwrap()).await;
+        let before = SettlementState::capture(&f).await;
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-        assert_epoch(&f, event, FIRST_EPOCH, FactApplicationStatus::Applied).await;
+        assert_settled(
+            &f,
+            &before,
+            event,
+            0,
+            FIRST_EPOCH,
+            Outcome::Applied(FULL_QUANTITIES),
+        )
+        .await;
         assert_eq!(wallet(&f).await.pending_lago_debits.pico(), charge);
     }
     f.db.drop().await.unwrap();
@@ -331,8 +309,17 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
     stream.first_epoch(&f).await;
     let event = stream.fact(&f, BOUNDARY);
     let (mut prior_event, mut prior_statement) = submit_fact(&f, &stream, &event, None).await;
+    let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_epoch(&f, &event, FIRST_EPOCH, FactApplicationStatus::Applied).await;
+    assert_settled(
+        &f,
+        &before,
+        &event,
+        0,
+        FIRST_EPOCH,
+        Outcome::Applied(FULL_QUANTITIES),
+    )
+    .await;
     let mut later_card =
         f.db.collection::<SandboxRateCard>(RATES)
             .find_one(doc! {"version":1_i64})
@@ -355,7 +342,7 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
         .await;
 
     set_balance(&f, Credits::from_pico(FULL_CHARGE).unwrap()).await;
-    for (revision, cpu, adjustment) in [(2, 1_100, 2_000_000), (3, 900, -4_000_000)] {
+    for (revision, cpu, delta) in [(2, 1_100, 200), (3, 900, -400)] {
         let mut correction = event.clone();
         correction["event_id"] = json!(Uuid::new_v4().to_string());
         correction["sequence"] = number(revision + 1);
@@ -363,7 +350,6 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
         correction["facts"][0]["evidence_revision"] = number(revision);
         correction["facts"][0]["allocation"]["cpu_millis"] = number(cpu);
         correction["facts"][0]["quantities"]["sandbox_cpu_millis_seconds"] = number(cpu * 2);
-        let pending = wallet(&f).await.pending_lago_debits.pico();
         (prior_event, prior_statement) =
             submit_fact(&f, &stream, &correction, Some(prior_statement)).await;
         if revision == 2 {
@@ -384,12 +370,24 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
             let id = correction["event_id"].as_str().unwrap();
             retry_raw_event(&f, id).await;
             assert_held(&f, &stream, &correction).await;
-            apps.update_one(application, doc! {"$set":{"policy_epoch":FIRST_EPOCH}})
+            apps.update_one(application.clone(), doc! {"$set":{"policy_epoch":FIRST_EPOCH}})
                 .await
                 .unwrap();
             retry_raw_event(&f, id).await;
+            assert_lineage_drift_holds(&f, &stream, &correction, &application).await;
+            retry_raw_event(&f, id).await;
         }
+        let before = SettlementState::capture(&f).await;
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
+        assert_settled(
+            &f,
+            &before,
+            &correction,
+            0,
+            FIRST_EPOCH,
+            Outcome::Applied([delta, 0, 0]),
+        )
+        .await;
         let rows = applications(&f, &correction).await;
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| row.policy_epoch == FIRST_EPOCH));
@@ -401,10 +399,50 @@ async fn raw_corrections_keep_the_original_epoch_prices_and_prepaid_limit() {
             rows.iter().map(|row| row.deliveries.len()).sum::<usize>(),
             1
         );
-        assert_eq!(
-            wallet(&f).await.pending_lago_debits.pico(),
-            pending + adjustment
-        );
     }
     f.db.drop().await.unwrap();
+}
+
+async fn assert_lineage_drift_holds(
+    f: &Fixture,
+    stream: &Stream,
+    event: &Value,
+    application: &Document,
+) {
+    let application_id = application.get_str("_id").unwrap();
+    let mut before = SettlementState::capture(f).await;
+    let prior = event_row(f, event).await;
+    let injected_digest = "c".repeat(64);
+    let probe = EntitlementProbe::new(
+        f,
+        EntitlementProof::ChangeLineage {
+            application_id: application_id.to_owned(),
+            digest: injected_digest.clone(),
+        },
+    );
+    let worker = BillingService::new_with_lago(f.db.clone(), stream.billing.config.clone(), probe);
+    assert!(matches!(
+        worker.apply_sandbox_usage().await,
+        Err(Error::Unavailable)
+    ));
+    SettlementState::assert_receipt_held(&prior, &event_row(f, event).await);
+    let predecessor = before
+        .applications
+        .iter_mut()
+        .find(|row| row.get_str("_id").unwrap() == application_id)
+        .unwrap();
+    let original_digest = predecessor
+        .insert("completeness_digest", injected_digest)
+        .unwrap();
+    before.assert_unchanged(f).await;
+    let restored = f
+        .db
+        .collection::<Document>(APPLICATIONS)
+        .update_one(
+            application.clone(),
+            doc! {"$set":{"completeness_digest":original_digest}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.modified_count, 1);
 }

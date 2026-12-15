@@ -1,4 +1,4 @@
-use super::*;
+use super::{raw_finance::settlement_assertions::SettlementState, *};
 use crate::{
     models::sandbox_usage::{
         policy_epoch::COLLECTION_NAME as POLICY_EPOCHS,
@@ -38,9 +38,11 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
     let lago = Arc::new(LagoClient::new(server.uri(), Uuid::new_v4().to_string()).unwrap());
     let mut config = (*f.billing.config).clone();
     config.sandbox_usage = Config::test_ingest("fixture-producer");
+    let original = SettlementState::capture(&f).await;
     let disabled =
         BillingService::new_with_lago(f.db.clone(), Arc::new(config.clone()), lago.clone());
     disabled.prepare_sandbox_usage_debit().await.unwrap();
+    original.assert_unchanged(&f).await;
 
     config.sandbox_usage.debit = true;
     let enabled = BillingService::new_with_lago(f.db.clone(), Arc::new(config), lago);
@@ -49,6 +51,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         Err(Error::Unavailable)
     ));
     assert!(server.received_requests().await.unwrap().is_empty());
+    original.assert_unchanged(&f).await;
 
     f.db.collection::<Document>(POLICY_EPOCHS)
         .insert_one(doc! {
@@ -88,6 +91,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         Err(Error::Unavailable)
     ));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    original.assert_unchanged(&f).await;
     drop(wrong_currency);
     Mock::given(method("GET"))
         .and(path("/api/v1/wallets"))
@@ -144,6 +148,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         .mount_as_scoped(&server)
         .await;
     enabled.prepare_sandbox_usage_debit().await.unwrap();
+    original.assert_unchanged(&f).await;
     drop(exact);
 
     charges[0]["properties"]["amount"] = json!("1");
@@ -157,6 +162,7 @@ async fn raw_debit_readiness_requires_policy_and_exact_provider_readback() {
         enabled.prepare_sandbox_usage_debit().await,
         Err(Error::Unavailable)
     ));
+    original.assert_unchanged(&f).await;
     let changed_card = super::super::super::sandbox_rates::effective(&f.db, Utc::now())
         .await
         .unwrap();

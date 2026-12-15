@@ -6,17 +6,35 @@ const FUTURE: i64 = 4_102_444_800_000;
 async fn selected_raw_epoch_without_matching_authority_holds_without_fallback() {
     let f = fixture("sandbox_epoch_authority").await;
     let stream = Stream::open(&f).await;
+    let other_stream = Stream::open(&f).await;
     stream.first_epoch(&f).await;
     stream
-        .epoch(&f, BOUNDARY, NAMESPACE, vec![stream.opening_fence()])
+        .epoch(&f, BOUNDARY, NAMESPACE, vec![other_stream.opening_fence()])
         .await;
     let event = stream.fact(&f, BOUNDARY);
     submit_fact(&f, &stream, &event, None).await;
+    assert_held(&f, &stream, &event).await;
+    let omitted = event_row(&f, &event).await;
+
+    let later = other_stream.fact(&f, BOUNDARY + 2_000);
+    submit_fact(&f, &other_stream, &later, None).await;
+    retry_raw_event(&f, later["event_id"].as_str().unwrap()).await;
+    let before = SettlementState::capture(&f).await;
+    assert!(stream.billing.apply_sandbox_usage().await.unwrap());
+    assert_settled(
+        &f,
+        &before,
+        &later,
+        0,
+        SECOND_EPOCH,
+        Outcome::Applied(FULL_QUANTITIES),
+    )
+    .await;
+    SettlementState::assert_receipt_held(&omitted, &event_row(&f, &event).await);
+
     let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
-    let other_fence = doc! {"stream_id":Uuid::new_v4().to_string(),"sequence":FIRST_FENCE,"digest":&stream.opening_digest};
     let bad_fence = doc! {"stream_id":&stream.id,"sequence":FIRST_FENCE,"digest":"b".repeat(64)};
     for (namespace, fences) in [
-        (NAMESPACE, vec![other_fence]),
         ("another-producer", vec![stream.opening_fence()]),
         (NAMESPACE, vec![bad_fence]),
         (
@@ -57,8 +75,21 @@ async fn raw_first_cutoff_prices_only_the_suffix_and_selected_fence_can_shadow()
     stream.first_epoch(&f).await;
     let earlier = stream.fact(&f, 0);
     let (previous, _) = submit_fact(&f, &stream, &earlier, None).await;
+    let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_epoch(&f, &earlier, FIRST_EPOCH, FactApplicationStatus::Applied).await;
+    assert_settled(
+        &f,
+        &before,
+        &earlier,
+        0,
+        FIRST_EPOCH,
+        Outcome::Applied(HALF_QUANTITIES),
+    )
+    .await;
+    for row in applications(&f, &earlier).await {
+        let slice = &row.cumulative[0].price;
+        assert_eq!((slice.start_ms, slice.end_ms), (1_000, 2_000));
+    }
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), FULL_CHARGE / 2);
 
     let mut fenced = stream.fact(&f, BOUNDARY);
@@ -76,14 +107,14 @@ async fn raw_first_cutoff_prices_only_the_suffix_and_selected_fence_can_shadow()
             }],
         )
         .await;
-    let before = FinancialState::capture(&f).await;
+    let before = SettlementState::capture(&f).await;
+    assert!(before.floor.is_some());
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_epoch(&f, &fenced, SECOND_EPOCH, FactApplicationStatus::Shadow).await;
+    assert_settled(&f, &before, &fenced, 0, SECOND_EPOCH, Outcome::Shadow).await;
     assert_eq!(
         event_row(&f, &fenced).await.financial_status,
         FinancialStatus::Shadow
     );
-    assert_eq!(FinancialState::capture(&f).await, before);
     f.db.drop().await.unwrap();
 }
 
@@ -112,14 +143,23 @@ async fn held_raw_fact_retries_against_its_start_epoch_after_rotation() {
         .await
         .unwrap();
     retry_raw_event(&f, event["event_id"].as_str().unwrap()).await;
+    let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_epoch(&f, &event, FIRST_EPOCH, FactApplicationStatus::Applied).await;
+    assert_settled(
+        &f,
+        &before,
+        &event,
+        0,
+        FIRST_EPOCH,
+        Outcome::Applied(FULL_QUANTITIES),
+    )
+    .await;
     assert_eq!(wallet(&f).await.pending_lago_debits.pico(), FULL_CHARGE);
     f.db.drop().await.unwrap();
 }
 
 #[tokio::test]
-async fn raw_worker_holds_ambiguous_epoch_and_prepaid_cutoffs() {
+async fn duplicate_epoch_cutoff_is_rejected_and_raw_worker_holds_ambiguous_prepaid_cutoff() {
     let f = fixture("sandbox_epoch_ties").await;
     let stream = Stream::open(&f).await;
     stream.first_epoch(&f).await;
@@ -137,11 +177,11 @@ async fn raw_worker_holds_ambiguous_epoch_and_prepaid_cutoffs() {
         .unwrap();
     duplicate.remove("_id");
     duplicate.insert("policy_epoch", "duplicate-cutoff");
-    assert!(epochs.insert_one(duplicate.clone()).await.is_err());
-    epochs.drop_index("account_effective").await.unwrap();
-    let duplicate_id = epochs.insert_one(duplicate).await.unwrap().inserted_id;
-    assert_held(&f, &stream, &event).await;
-    epochs.delete_one(doc! {"_id":duplicate_id}).await.unwrap();
+    let error = epochs.insert_one(duplicate).await.unwrap_err();
+    assert!(
+        crate::services::billing::ledger::is_duplicate_key_error(&error),
+        "{error}"
+    );
 
     let policies = f.db.collection::<Document>(PREPAID_POLICIES);
     let mut duplicate = policies
@@ -159,8 +199,17 @@ async fn raw_worker_holds_ambiguous_epoch_and_prepaid_cutoffs() {
         .await
         .unwrap();
     retry_raw_event(&f, event["event_id"].as_str().unwrap()).await;
+    let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_epoch(&f, &event, SECOND_EPOCH, FactApplicationStatus::Applied).await;
+    assert_settled(
+        &f,
+        &before,
+        &event,
+        0,
+        SECOND_EPOCH,
+        Outcome::Applied(FULL_QUANTITIES),
+    )
+    .await;
     f.db.drop().await.unwrap();
 }
 
@@ -169,34 +218,39 @@ async fn raw_debit_startup_samples_the_latest_effective_epoch_and_prepaid_policy
     let f = fixture("sandbox_epoch_startup").await;
     let stream = Stream::open(&f).await;
     stream.first_epoch(&f).await;
+    let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
+    let account_without_wallet = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+    assert!(f.owner.as_str() < account_without_wallet);
+    for (label, effective) in [("tie", BOUNDARY), ("future", FUTURE)] {
+        epochs
+            .insert_one(doc! {
+                "account_ref":account_without_wallet,"service_id":&f.service.id,
+                "producer_namespace":NAMESPACE,"policy_epoch":label,
+                "effective_at_ms":effective,"stream_fences":[stream.opening_fence()],
+            })
+            .await
+            .unwrap();
+    }
     stream
         .epoch(&f, BOUNDARY, NAMESPACE, vec![stream.opening_fence()])
         .await;
-    let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
-    let mut future = epochs
-        .find_one(doc! {"policy_epoch":SECOND_EPOCH})
-        .await
-        .unwrap()
-        .unwrap();
-    future.remove("_id");
-    future.insert("policy_epoch", "future");
-    future.insert("effective_at_ms", FUTURE);
-    future.insert("account_ref", "missing-future-wallet");
-    epochs.insert_one(future).await.unwrap();
     let policies = f.db.collection::<Document>(PREPAID_POLICIES);
     let modern = doc! {"revision":2_i64};
     policies
         .update_one(modern.clone(), doc! {"$set":{"schema_version":2_i32}})
         .await
         .unwrap();
+    let before = SettlementState::capture(&f).await;
     assert!(matches!(
         stream.billing.prepare_sandbox_usage_debit().await,
         Err(Error::Unavailable)
     ));
+    before.assert_unchanged(&f).await;
     policies
         .update_one(modern, doc! {"$set":{"schema_version":1_i32}})
         .await
         .unwrap();
     stream.billing.prepare_sandbox_usage_debit().await.unwrap();
+    before.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();
 }

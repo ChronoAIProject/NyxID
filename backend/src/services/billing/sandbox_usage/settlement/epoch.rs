@@ -80,22 +80,17 @@ pub(super) async fn select(
         }
         let mut filter = timeline;
         filter.insert("policy_epoch", pinned.ok_or(Error::Unavailable)?);
-        let epoch = find_epoch(
-            db,
-            filter.clone(),
-            doc! {"effective_at_ms":-1},
-            session.as_deref_mut(),
-        )
-        .await?
-        .ok_or(Error::Unavailable)?;
-        require_unique(db, filter, session.as_deref_mut()).await?;
-        epoch
+        let query = db.collection::<PolicyEpoch>(POLICY_EPOCHS).find_one(filter);
+        match session.as_deref_mut() {
+            Some(session) => query.session(session).await?,
+            None => query.await?,
+        }
+        .ok_or(Error::Unavailable)?
     };
     if epoch.effective_at_ms > now || &epoch.producer_namespace != namespace || !valid_epoch(&epoch)
     {
         return Err(Error::Unavailable);
     }
-    require_unique_time(db, &epoch, session.as_deref_mut()).await?;
     let fence = epoch
         .stream_fences
         .iter()
@@ -155,7 +150,7 @@ pub(super) async fn latest_readiness_sample(
     service_id: &str,
     namespace: &str,
 ) -> Result<PolicyEpoch, Error> {
-    let epoch = find_epoch(
+    find_epoch(
         db,
         doc! {
             "service_id":service_id,"producer_namespace":namespace,
@@ -166,9 +161,7 @@ pub(super) async fn latest_readiness_sample(
     )
     .await?
     .filter(valid_epoch)
-    .ok_or(Error::Unavailable)?;
-    require_unique_time(db, &epoch, None).await?;
-    Ok(epoch)
+    .ok_or(Error::Unavailable)
 }
 
 async fn find_epoch(
@@ -185,42 +178,6 @@ async fn find_epoch(
         Some(session) => query.session(session).await?,
         None => query.await?,
     })
-}
-
-async fn require_unique_time(
-    db: &Database,
-    epoch: &PolicyEpoch,
-    session: Option<&mut ClientSession>,
-) -> Result<(), Error> {
-    require_unique(
-        db,
-        doc! {
-            "account_ref":&epoch.account_ref,"service_id":&epoch.service_id,
-            "effective_at_ms":epoch.effective_at_ms,
-        },
-        session,
-    )
-    .await
-}
-
-async fn require_unique(
-    db: &Database,
-    filter: Document,
-    session: Option<&mut ClientSession>,
-) -> Result<(), Error> {
-    let query = db
-        .collection::<Document>(POLICY_EPOCHS)
-        .count_documents(filter)
-        .limit(2);
-    let count = match session {
-        Some(session) => query.session(session).await?,
-        None => query.await?,
-    };
-    if count == 1 {
-        Ok(())
-    } else {
-        Err(Error::Unavailable)
-    }
 }
 
 fn valid_epoch(epoch: &PolicyEpoch) -> bool {

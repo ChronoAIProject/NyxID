@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 mod cadence;
 mod epochs;
 mod fixtures;
+pub(super) mod settlement_assertions;
 pub(super) use fixtures::setup_authority;
 
 pub(super) fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
@@ -462,7 +463,7 @@ pub(super) async fn retry_raw_event(f: &Fixture, event_id: &str) {
         .unwrap();
 }
 
-async fn raw_event_status(
+pub(super) async fn raw_event_status(
     events: &mongodb::Collection<EventRecord>,
     event_id: &str,
 ) -> EventRecord {
