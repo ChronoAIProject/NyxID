@@ -16,7 +16,7 @@ pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
     if let (Some(identity), OutputFormat::Table) = (&identity, output) {
         eprintln!("{}\n", format_identity(identity));
     }
-    let user = section(api, "/users/me").await?;
+    let user = account_section(api).await?;
     let services_resp = section(api, "/keys").await?;
     let api_keys_resp = section(api, "/api-keys").await?;
     let nodes_resp = section(api, "/nodes").await?;
@@ -58,6 +58,33 @@ pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn account_section(api: &mut ApiClient) -> Result<Value> {
+    let account = section(api, "/users/me").await?;
+    if account["credential_type"].as_str() != Some("agent_key") {
+        return Ok(account);
+    }
+    if api.is_agent_key_auth() {
+        return Ok(Value::Null);
+    }
+    Err(ApiError::new(
+        "/users/me",
+        reqwest::StatusCode::FORBIDDEN,
+        serde_json::json!({
+            "error": "forbidden",
+            "error_code": 1002,
+            "message": "Forbidden: API keys cannot access this endpoint",
+            "details": {
+                "reason": "credential_type_unsupported",
+                "credential_type": "api_key",
+                "accepted": ["user_session"],
+                "hint": "Ask a human to run `nyxid login` and choose account access, or use an existing human account profile. Do not switch identity automatically."
+            }
+        })
+        .to_string(),
+    )
+    .into())
 }
 
 async fn section(api: &mut ApiClient, path: &str) -> Result<Value> {

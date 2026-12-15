@@ -276,11 +276,24 @@ async fn whoami_status_and_rejected_credentials_never_refresh_or_prompt() {
     let home = tempfile::tempdir().unwrap();
     seed_profile(home.path(), &server);
     mount_sections(&server, 200).await;
+    let minimal = json!({
+        "id": "owner-id", "credential_type": "agent_key", "agent_key_id": "key-id",
+        "scopes": ["proxy", "read"], "allow_all_services": false,
+        "allowed_service_ids": ["service-id"], "status": "active"
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .and(header("Authorization", format!("Bearer {SECRET}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&minimal))
+        .with_priority(1)
+        .expect(3)
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/auth/agent-key/self"))
         .and(header("Authorization", format!("Bearer {SECRET}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(identity()))
-        .expect(3)
+        .expect(1)
         .mount(&server)
         .await;
     for command in ["whoami", "status"] {
@@ -298,13 +311,18 @@ async fn whoami_status_and_rejected_credentials_never_refresh_or_prompt() {
         assert!(output.status.success(), "{}", output_text(&output));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Authentication: Agent Key"));
-        assert!(stderr.contains("workstation \u{00b7} home-agent"));
         assert!(output.stdout.is_empty());
         if command == "status" {
+            assert!(stderr.contains("workstation \u{00b7} home-agent"));
+            assert!(stderr.contains("Account: unavailable with this key's scope"));
             for section in ["Account:", "AI Services (1)", "API Keys (1)", "Nodes (1)"] {
                 assert!(stderr.contains(section), "{stderr}");
             }
             assert!(stderr.find("Authentication:").unwrap() < stderr.find("Account:").unwrap());
+        } else {
+            assert!(stderr.contains("Subject ID: owner-id"));
+            assert!(stderr.contains("Agent Key ID: key-id"));
+            assert!(!stderr.contains("workstation"));
         }
         assert!(!output_text(&output).contains(SECRET));
     }
@@ -327,11 +345,9 @@ async fn whoami_status_and_rejected_credentials_never_refresh_or_prompt() {
         output_text(&json_output)
     );
     assert!(!String::from_utf8_lossy(&json_output.stderr).contains("Authentication:"));
-    let mut expected_auth = identity();
-    expected_auth["kind"] = json!("agent_key");
     assert_eq!(
-        serde_json::from_slice::<Value>(&json_output.stdout).unwrap()["auth"],
-        expected_auth
+        serde_json::from_slice::<Value>(&json_output.stdout).unwrap(),
+        minimal
     );
     server.verify().await;
     server.reset().await;
@@ -341,7 +357,7 @@ async fn whoami_status_and_rejected_credentials_never_refresh_or_prompt() {
     )
     .unwrap();
     Mock::given(method("GET"))
-        .and(path("/api/v1/auth/agent-key/self"))
+        .and(path("/api/v1/users/me"))
         .respond_with(ResponseTemplate::new(401).set_body_json(
             json!({"error_code": 1001, "error": "unauthorized", "message": "revoked"}),
         ))

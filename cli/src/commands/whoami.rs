@@ -1,15 +1,21 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::ApiClient;
 use crate::cli::OutputFormat;
 
 pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
-    if api.is_agent_key_auth() {
-        return crate::auth::agent_key::show_identity(api, output).await;
-    }
     let user: Value = api.get("/users/me").await?;
-
+    if user.get("credential_type").is_some()
+        || user.get("agent_key_id").is_some()
+        || user.get("allow_all_services").is_some()
+        || user.get("allowed_service_ids").is_some()
+    {
+        let identity: AgentKeyIdentity = serde_json::from_value(user)
+            .map_err(|_| anyhow!("The server returned an invalid Agent Key identity"))?;
+        return identity.render(output);
+    }
     match output {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&user)?);
@@ -49,6 +55,66 @@ pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentKeyCredentialType {
+    AgentKey,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IdentityStatus {
+    Active,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AgentKeyIdentity {
+    id: String,
+    credential_type: AgentKeyCredentialType,
+    agent_key_id: String,
+    scopes: Vec<String>,
+    allow_all_services: bool,
+    allowed_service_ids: Vec<String>,
+    status: IdentityStatus,
+}
+
+impl AgentKeyIdentity {
+    fn render(self, output: OutputFormat) -> Result<()> {
+        ensure!(
+            !self.allow_all_services || self.allowed_service_ids.is_empty(),
+            "The server returned an invalid Agent Key service grant"
+        );
+        match output {
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&self)?),
+            OutputFormat::Table => {
+                let services = if self.allow_all_services {
+                    "All services; execution restrictions still apply".to_owned()
+                } else {
+                    grant_list(&self.allowed_service_ids)
+                };
+                let status = match self.status {
+                    IdentityStatus::Active => "active",
+                };
+                eprintln!("Authentication: Agent Key");
+                eprintln!("Subject ID: {}", self.id);
+                eprintln!("Agent Key ID: {}", self.agent_key_id);
+                eprintln!("Scopes: {}", grant_list(&self.scopes));
+                eprintln!("Services: {services}");
+                eprintln!("Status: {status}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn grant_list(grants: &[String]) -> String {
+    if grants.is_empty() {
+        "None".to_owned()
+    } else {
+        grants.join(", ")
+    }
 }
 
 #[cfg(test)]

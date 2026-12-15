@@ -76,6 +76,7 @@ pub mod credential_accept;
 #[cfg(test)]
 pub(crate) mod credential_record_fixtures;
 pub mod credential_verification;
+pub(crate) mod current_identity;
 pub mod delegation;
 pub mod demo;
 pub mod developer_apps;

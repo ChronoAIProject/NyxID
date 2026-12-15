@@ -19,6 +19,9 @@ use crate::models::service_account_token::{COLLECTION_NAME as SA_TOKENS, Service
 use crate::models::session::{COLLECTION_NAME as SESSIONS, Session};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 
+mod current_identity;
+pub(crate) use current_identity::CurrentIdentity;
+
 /// Internal chat acknowledgement capability. Never accepted by the public key
 /// scope registry, and never grants management access on human-only REST routes.
 pub const ASSISTANT_ACCOUNT_SCOPE: &str = "assistant:account";
@@ -223,7 +226,7 @@ impl AuthUser {
         let path = path.strip_prefix("/api/v1").unwrap_or(path);
         let execution_route = path.starts_with("/proxy")
             || path.starts_with("/llm/")
-            || (path == "/keys" && *method == Method::GET)
+            || (matches!(path, "/keys" | "/users/me") && *method == Method::GET)
             || path == "/monitoring/invocation-diagnostics"
             || matches!(path, "/mcp" | "/mcp/config")
             || path.starts_with("/oracle/pools/")
@@ -4456,15 +4459,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
+        assert!(
             auth.ensure_conversation_key_route_if_enabled_with_method(
                 &db,
                 &Method::GET,
                 "/api/v1/users/me",
             )
-            .await,
-            Err(AppError::Forbidden(_))
-        ));
+            .await
+            .is_ok()
+        );
         assert!(
             auth.ensure_conversation_key_route_if_enabled_with_method(
                 &db,
@@ -4615,6 +4618,8 @@ mod tests {
             "/api/v1/proxy/service/path",
             "/api/v1/llm/provider",
             "/api/v1/keys",
+            "/api/v1/users/me",
+            "/users/me",
             "/api/v1/monitoring/invocation-diagnostics",
             "/api/v1/oracle/pools/pool/tasks",
             "/api/v1/approvals/exact-service/requests/request/redeem",
@@ -4638,8 +4643,15 @@ mod tests {
             user.ensure_conversation_key_route_with_method(&Method::POST, "/api/v1/keys")
                 .is_err()
         );
+        for method in [Method::HEAD, Method::POST, Method::PUT, Method::DELETE] {
+            assert!(
+                user.ensure_conversation_key_route_with_method(&method, "/api/v1/users/me")
+                    .is_err(),
+                "only GET can use conversation-key current identity"
+            );
+        }
         for path in [
-            "/api/v1/users/me",
+            "/api/v1/users/me/quick-access",
             "/api/v1/assistant/agents",
             "/api/v1/channel-relay/conversations",
             "/api/v1/channel-relay/reply",

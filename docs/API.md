@@ -78,6 +78,11 @@ Endpoints marked **Auth: Required** require one of the above, subject to the rou
 Endpoints marked **Auth: Admin** require an authenticated user with `is_admin = true`.
 Endpoints marked **Auth: None** may still require a grant-specific credential in the request body, such as a refresh token.
 
+General-purpose Agent Keys can authenticate to [GET /api/v1/users/me](#get-apiv1usersme)
+with `Authorization: Bearer <key>` or `X-API-Key: <key>`. This self-read
+has a dedicated minimal response. The account-management routes, including
+other methods and subroutes under `/users/me`, retain their credential restrictions.
+
 **Service accounts** authenticate via OAuth2 Client Credentials Grant at `POST /oauth/token` and receive a Bearer token. Service account tokens include an `sa: true` claim and are restricted to proxy, LLM gateway, connections, providers, and delegation endpoints.
 
 ### Registered apps and account management
@@ -1304,11 +1309,11 @@ new personal-data collection is required.
 
 #### GET /api/v1/users/me
 
-Returns the profile of the currently authenticated user.
+Returns the identity of the authenticated caller.
 
-**Auth:** Required
+**Auth:** Human session or permitted access token, or a general-purpose Agent Key.
 
-**Response (200):**
+**Human profile response (200), excerpt:**
 
 ```json
 {
@@ -1333,6 +1338,35 @@ independently of any linked social provider. Password hashes are never returned.
 curl http://localhost:3001/api/v1/users/me \
   -H "Authorization: Bearer <access_token>"
 ```
+
+**Agent Key response (200, `Cache-Control: private, no-store`):**
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "credential_type": "agent_key",
+  "agent_key_id": "c6209c2b-13d8-4d1d-924a-af4f1ecfb230",
+  "scopes": ["proxy"],
+  "allow_all_services": false,
+  "allowed_service_ids": ["dc709071-a65e-428f-870e-9fd0e4aa29cc"],
+  "status": "active"
+}
+```
+
+The seven fields are required. `id` is the parent key's owner subject,
+including the organization subject for organization-owned keys.
+`agent_key_id` identifies the parent even when a login child authenticates.
+`scopes` and restricted `allowed_service_ids` summarize the live grants in
+sorted, deduplicated arrays. An unrestricted key returns
+`allow_all_services: true` with an empty ID array. This summary leaves the
+operation, approval and live-turn requirements in force. `active` describes
+admission for the current request.
+
+Invalid, expired or revoked credentials receive HTTP 401. Credential-purpose
+and live-authority restrictions still apply. A configured per-agent rate limit
+uses the parent bucket for both parent and child credentials and returns HTTP
+429 when exhausted. Agent Key PUT, DELETE and profile subroutes retain their
+existing denials.
 
 ---
 

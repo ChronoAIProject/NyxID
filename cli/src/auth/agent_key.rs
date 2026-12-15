@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::api::ApiClient;
-
 pub const TOKEN_FILE: &str = "token";
 const AUTH_KIND_FILE: &str = "auth_kind";
 const METADATA_FILE: &str = "agent_key.json";
@@ -142,20 +140,6 @@ pub fn format_identity(identity: &Identity) -> String {
         key.rate_limit_burst
             .map_or_else(|| "Default".into(), |v| v.to_string())
     )
-}
-
-pub async fn show_identity(api: &mut ApiClient, output: crate::cli::OutputFormat) -> Result<()> {
-    let identity: Identity = api.get("/auth/agent-key/self").await?;
-    match output {
-        crate::cli::OutputFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &serde_json::json!({"auth": {"kind": "agent_key", "api_key": identity.key, "credential_id": identity.login_id, "credential_expires_at": identity.login_expires_at, "label": identity.label}})
-            )?
-        ),
-        crate::cli::OutputFormat::Table => eprintln!("{}", format_identity(&identity)),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

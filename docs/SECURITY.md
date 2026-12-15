@@ -306,6 +306,14 @@ API-key scopes are enforced by authentication middleware: REST proxy access requ
 
 ---
 
+The [Agent Key self-read](API.md#get-apiv1usersme) exposes its owner subject,
+parent key ID, live scope and service grants, and the outcome of authentication.
+The owner subject is a stable pseudonymous ID for identity matching. Resource
+access still requires its usual authorization checks. The response is
+non-cacheable, omits profile and security-posture information, and uses the
+existing per-agent limit when configured. Downstream identity propagation
+continues to require the appropriate audience-bound signed assertion.
+
 ## Identity Propagation Security
 
 ### CRLF Injection Prevention (SEC-M1)
