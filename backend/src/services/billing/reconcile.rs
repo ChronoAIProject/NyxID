@@ -22,7 +22,8 @@ use super::lago_client::{LagoApi, LagoError, LagoErrorKind, LagoEvent};
 use super::reconcile_status::Pass;
 use super::reservation;
 use super::sandbox_usage::{delivery, fleet};
-use super::webhook;
+
+mod wallet_refresh;
 
 pub(crate) const RECONCILE_LEASE: &str = "billing:reconcile";
 
@@ -59,7 +60,6 @@ tokio::task_local! {
 
 const PUSH_GRACE_SECS: i64 = 30;
 const MAX_RECONCILE_PUSH_BATCH: i64 = 100;
-const MAX_WALLET_REFRESH_BATCH: i64 = 100;
 pub(crate) const ACKED_RETENTION_DAYS: i64 = 30;
 
 #[derive(Clone)]
@@ -775,61 +775,6 @@ impl BillingReconciler {
                 plan_code = %self.config.lago_plan_code,
                 "Billing rate cache refresh found no standard charges; keeping existing rates"
             );
-        }
-        failures.finish(())
-    }
-
-    /// Pull wallet balances from Lago into the local cache. Webhooks are the
-    /// primary balance signal, but deployments Lago cannot reach (or missed
-    /// deliveries) would otherwise never converge.
-    pub(super) async fn refresh_wallet_balances(
-        &self,
-        lago: &dyn LagoApi,
-        stats: &mut ReconcileStats,
-    ) -> AppResult<()> {
-        let wallets: Vec<Document> = self
-            .db
-            .collection::<Document>(BILLING_WALLET)
-            .find(doc! {})
-            .sort(doc! { "balance_synced_at": 1 })
-            .limit(MAX_WALLET_REFRESH_BATCH)
-            .await?
-            .try_collect()
-            .await?;
-
-        let mut failures = super::recovery_batch::Failures::default();
-        for raw in wallets {
-            if !continue_reconcile() {
-                break;
-            }
-            failures
-                .unit(async {
-                    let wallet: BillingWallet = super::recovery_batch::decode(&raw)?;
-                    match webhook::provider_effective_balance(lago, &wallet).await {
-                        Ok(balance_credits) => {
-                            // No write has begun; a lost pass can discard this read.
-                            if !continue_reconcile() {
-                                return Ok(());
-                            }
-                            if webhook::refresh_wallet_balance(&self.db, &wallet, balance_credits)
-                                .await?
-                                .is_some()
-                            {
-                                stats.wallet_balance_refreshes += 1;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                owner_id = %wallet.owner_id,
-                                error = %error,
-                                "Billing wallet balance refresh from Lago failed"
-                            );
-                            return Err(error);
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
         }
         failures.finish(())
     }
