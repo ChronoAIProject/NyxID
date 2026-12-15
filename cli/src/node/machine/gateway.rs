@@ -87,6 +87,14 @@ impl Gateway {
         });
         let router = axum::Router::new()
             .fallback(forward)
+            .layer(axum::middleware::map_response(
+                |mut response: axum::response::Response| async move {
+                    nyxid_service_adapters::response_cache::prevent_shared_caching(
+                        response.headers_mut(),
+                    );
+                    response
+                },
+            ))
             .with_state(Arc::downgrade(&gateway));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -1231,6 +1239,12 @@ mod tests {
             .await;
         let response = call.await.unwrap();
         assert_eq!(response.status(), 304);
+        assert_eq!(response.headers()["cache-control"], "private, max-age=60");
+        assert_eq!(response.headers()["cdn-cache-control"], "no-store");
+        assert_eq!(
+            response.headers()["cloudflare-cdn-cache-control"],
+            "no-store"
+        );
         assert_eq!(response.headers()["etag"], "\"ticket77-v1\"");
         assert_eq!(response.headers()["vary"], "Accept-Encoding");
         assert_eq!(response.bytes().await.unwrap().as_ref(), b"");

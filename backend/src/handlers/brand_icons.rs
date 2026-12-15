@@ -17,6 +17,7 @@ static ICON_PNG: &[u8] = include_bytes!("../../assets/icon-512.png");
 fn icon_response(content_type: &'static str, bytes: &'static [u8]) -> Response {
     (
         StatusCode::OK,
+        axum::Extension(crate::mw::security_headers::SharedCacheAllowed),
         [
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=86400"),
