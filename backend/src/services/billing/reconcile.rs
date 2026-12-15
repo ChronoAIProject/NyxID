@@ -663,11 +663,8 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        report.record(
-            "wallet_balances",
-            self.refresh_wallet_balances(lago.as_ref(), &mut stats)
-                .await,
-        );
+        self.refresh_wallet_balances_step(lago.as_ref(), &mut stats, report)
+            .await;
         if !continue_reconcile() {
             return Ok(stats);
         }
