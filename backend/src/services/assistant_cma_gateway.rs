@@ -1750,6 +1750,29 @@ mod native_policy_tests {
     }
 }
 
+pub(super) fn credential_login_url(mut base: Url) -> String {
+    if let Ok(mut segments) = base.path_segments_mut() {
+        segments.pop_if_empty().extend(["auth", "login"]);
+    }
+    base.to_string()
+}
+
+/// Resolve once for a page of waiting reservations. A catalog move invalidates
+/// the saved fingerprint even when the service ID did not change.
+pub(super) async fn credential_setup_deployment(
+    db: &mongodb::Database,
+    owner: &str,
+) -> Option<(String, String)> {
+    let service = super::catalog_service::get_downstream_service_by_slug(db, CMA_SLUG, owner)
+        .await
+        .ok()?;
+    let base = validated_base(&service.base_url).ok()?;
+    Some((
+        catalog_execution_fingerprint(&service),
+        credential_login_url(base),
+    ))
+}
+
 fn map_status(status: u16, body: Option<&Value>, base: &Url) -> CmaGatewayError {
     let code = body
         .and_then(|body| body.get("code").or_else(|| body.get("error")))
@@ -1759,12 +1782,8 @@ fn map_status(status: u16, body: Option<&Value>, base: &Url) -> CmaGatewayError 
                 .or_else(|| value.get("code").and_then(Value::as_str))
         });
     if status == 409 && code == Some("sandbox_credential_setup_required") {
-        let mut login = base.clone();
-        if let Ok(mut segments) = login.path_segments_mut() {
-            segments.pop_if_empty().extend(["auth", "login"]);
-        }
         return CmaGatewayError::CredentialSetupRequired {
-            login_url: login.to_string(),
+            login_url: credential_login_url(base.clone()),
         };
     }
     match (status, code) {

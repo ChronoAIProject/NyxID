@@ -18,8 +18,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::assistant_cma_gateway::{
-    CmaEventSnapshot, CmaGateway, CmaGatewayError, CmaSandbox, validate_idempotency_key,
-    validate_remote_id,
+    CmaEventSnapshot, CmaGateway, CmaGatewayError, CmaSandbox, credential_setup_deployment,
+    validate_idempotency_key, validate_remote_id,
 };
 use crate::{
     crypto::{
@@ -1023,6 +1023,12 @@ pub enum SandboxOrigin {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SandboxSetupRequirement {
+    CmaCredentials { login_url: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct SandboxDto {
     pub id: String,
     pub label: String,
@@ -1031,6 +1037,8 @@ pub struct SandboxDto {
     pub occupies_account_slot: bool,
     pub created_via: SandboxOrigin,
     pub cancel_creation_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_requirement: Option<SandboxSetupRequirement>,
     pub admission_state: SandboxAdmissionState,
     pub status: SandboxObservationState,
     pub observation_state: SandboxObservationState,
@@ -1058,6 +1066,7 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             occupies_account_slot: row.occupies_account_slot,
             created_via: SandboxOrigin::Nyxid,
             cancel_creation_available: false,
+            setup_requirement: None,
             admission_state: row.admission_state,
             status: row.observation_state,
             observation_state: row.observation_state,
@@ -1109,6 +1118,7 @@ impl SandboxDto {
             occupies_account_slot: false,
             created_via: SandboxOrigin::Cma,
             cancel_creation_available: false,
+            setup_requirement: None,
             admission_state,
             status: remote.state,
             observation_state: remote.state,
@@ -1144,7 +1154,7 @@ impl SandboxDto {
     }
 }
 
-fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
+fn creation_candidate(row: &AssistantCmaSandbox) -> bool {
     row.occupies_account_slot
         && row.cma_sandbox_id.is_none()
         && !matches!(
@@ -1154,20 +1164,51 @@ fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
         && row.idempotency_key.is_some()
 }
 
-/// Reuse an already loaded journal row without changing recovery's database footprint.
-pub(crate) fn dto_with_creation(
+#[derive(serde::Deserialize)]
+struct CreationHints {
+    sandbox_ref_id: String,
+    cancellable: bool,
+    operation_id: Option<String>,
+    #[serde(default)]
+    waiting_for_cma_credentials: bool,
+    deployment_fingerprint: String,
+}
+
+fn project_creation(
+    row: &AssistantCmaSandbox,
+    hints: Option<&CreationHints>,
+    deployment: Option<&(String, String)>,
+) -> SandboxDto {
+    let mut dto = SandboxDto::from(row);
+    if let Some(hints) = hints {
+        dto.cancel_creation_available = hints.cancellable;
+        if hints.waiting_for_cma_credentials
+            && row.admission_state == SandboxAdmissionState::Creating
+            && row.operation_id.is_some()
+            && row.operation_id == hints.operation_id
+            && let Some((fingerprint, login_url)) = deployment
+            && *fingerprint == hints.deployment_fingerprint
+        {
+            dto.setup_requirement = Some(SandboxSetupRequirement::CmaCredentials {
+                login_url: login_url.clone(),
+            });
+        }
+    }
+    dto
+}
+
+pub(crate) async fn dto_with_creation(
+    db: &Database,
     row: &AssistantCmaSandbox,
     creation: &AssistantCmaCreation,
 ) -> SandboxDto {
-    let mut dto = SandboxDto::from(row);
-    dto.cancel_creation_available = cancellation_candidate(row)
+    let matches = creation_candidate(row)
         && creation.user_id == row.user_id
         && creation.cma_service_id == row.cma_service_id
         && creation.sandbox_ref_id == row.id
         && creation.sandbox_generation == row.generation
         && creation.creates_sandbox
         && row.idempotency_key.as_deref() == Some(creation.idempotency_key.as_str())
-        && creation.covered_key.is_some()
         && creation.path == "/api/v1/agents"
         && creation.cma_sandbox_id.is_none()
         && creation.cma_agent_id.is_none()
@@ -1175,50 +1216,68 @@ pub(crate) fn dto_with_creation(
             creation.submission_state.as_str(),
             "confirmed" | "confirmed_not_created"
         );
-    dto
+    if !matches {
+        return SandboxDto::from(row);
+    }
+    let hints = CreationHints {
+        sandbox_ref_id: row.id.clone(),
+        cancellable: creation.covered_key.is_some(),
+        operation_id: creation.operation_id.clone(),
+        waiting_for_cma_credentials: creation.waiting_for_cma_credentials,
+        deployment_fingerprint: creation.deployment_fingerprint.clone(),
+    };
+    let deployment = if hints.waiting_for_cma_credentials {
+        credential_setup_deployment(db, &row.user_id).await
+    } else {
+        None
+    };
+    project_creation(row, Some(&hints), deployment.as_ref())
 }
 
-/// Only local reference IDs leave this bounded lookup; no recovery material is projected.
-async fn cancellable_creations(
-    db: &Database,
-    rows: &[AssistantCmaSandbox],
-) -> AppResult<HashSet<String>> {
+/// One local journal projection per page, without keys or recovery material.
+async fn owner_dtos(db: &Database, rows: &[AssistantCmaSandbox]) -> AppResult<Vec<SandboxDto>> {
     let candidates: Vec<Document> = rows
         .iter()
-        .filter(|row| cancellation_candidate(row))
+        .filter(|row| creation_candidate(row))
         .map(|row| {
             doc! {
                 "user_id": &row.user_id, "cma_service_id": &row.cma_service_id,
                 "sandbox_ref_id": &row.id, "sandbox_generation": row.generation,
                 "creates_sandbox": true, "idempotency_key": row.idempotency_key.as_deref(),
-                "covered_key": {"$type": "string"}, "path": "/api/v1/agents",
+                "path": "/api/v1/agents",
+                "$or": [{"covered_key": {"$type":"string"}}, {"waiting_for_cma_credentials":true}],
                 "cma_sandbox_id": Bson::Null, "cma_agent_id": Bson::Null,
                 "submission_state": {"$nin": ["confirmed", "confirmed_not_created"]},
             }
         })
         .collect();
     if candidates.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(rows.iter().map(SandboxDto::from).collect());
     }
-    let creations: Vec<Document> = db
+    let creations: Vec<CreationHints> = db
         .collection(assistant_cma_creation::COLLECTION_NAME)
         .find(doc! {"$or": candidates})
-        .projection(doc! {"_id": 0, "sandbox_ref_id": 1})
+        .projection(doc! {
+            "_id": 0, "sandbox_ref_id": 1, "operation_id": 1, "deployment_fingerprint": 1,
+            "waiting_for_cma_credentials": 1, "cancellable":{"$eq":[{"$type":"$covered_key"},"string"]},
+        })
         .await?
         .try_collect()
         .await?;
-    Ok(creations
-        .into_iter()
-        .filter_map(|row| row.get_str("sandbox_ref_id").ok().map(str::to_owned))
+    let deployment = if creations.iter().any(|c| c.waiting_for_cma_credentials) {
+        credential_setup_deployment(db, &rows[0].user_id).await
+    } else {
+        None
+    };
+    let hints: BTreeMap<_, _> = creations.iter().map(|c| (&c.sandbox_ref_id, c)).collect();
+    Ok(rows
+        .iter()
+        .map(|row| project_creation(row, hints.get(&row.id).copied(), deployment.as_ref()))
         .collect())
 }
 
 pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {
-    let mut dto = SandboxDto::from(row);
-    dto.cancel_creation_available = cancellable_creations(db, std::slice::from_ref(row))
-        .await?
-        .contains(&row.id);
-    Ok(dto)
+    Ok(owner_dtos(db, std::slice::from_ref(row)).await?.remove(0))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1265,16 +1324,8 @@ pub async fn list(
             "occupies_account_slot": true,
         })
         .await? as usize;
-    let cancellable = cancellable_creations(db, &rows).await?;
     Ok(SandboxListDto {
-        sandboxes: rows
-            .iter()
-            .map(|row| {
-                let mut dto = SandboxDto::from(row);
-                dto.cancel_creation_available = cancellable.contains(&row.id);
-                dto
-            })
-            .collect(),
+        sandboxes: owner_dtos(db, &rows).await?,
         next_cursor,
         occupied,
         limit: 1,
