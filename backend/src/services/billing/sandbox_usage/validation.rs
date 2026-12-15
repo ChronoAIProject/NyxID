@@ -11,8 +11,9 @@ use crate::{
     config::AppConfig,
     models::{
         sandbox_usage::{
-            EVENTS, EventRecord, FinancialStatus, OwnerStatus, STREAMS, StreamRecord,
-            ValidationReason, ValidationStatus,
+            FinancialStatus, OwnerStatus, ValidationReason, ValidationStatus,
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            stream::{COLLECTION_NAME as STREAMS, StreamRecord},
         },
         user::{COLLECTION_NAME as USERS, UserType},
     },
@@ -136,6 +137,8 @@ async fn advance_in_session(
     next.owner_id = (owner == OwnerResolution::Resolved)
         .then(|| account_subject(&event.owner_ref).into_owned());
     next.validation_reason = reason;
+    let mut stream_filter = doc! {"_id": &stream.stream_id, "revision": stream.revision};
+    let mut stream_fields = doc! {};
     if reason.is_some() || owner == OwnerResolution::Rejected {
         next.validation_status = if reason == Some(ValidationReason::SourceGap) {
             ValidationStatus::Pending
@@ -145,7 +148,20 @@ async fn advance_in_session(
         if next.financial_status != FinancialStatus::Shadow {
             next.financial_status = FinancialStatus::Held;
         }
-    } else if owner == OwnerResolution::Resolved {
+    } else if let Some(owner_id) = &next.owner_id {
+        if stream
+            .owner_id
+            .as_ref()
+            .is_some_and(|bound| bound != owner_id)
+        {
+            tracing::warn!("Sandbox usage validation found a conflicting stream owner binding");
+            return Err(Error::Unavailable);
+        }
+        stream_filter.insert(
+            "$or",
+            vec![doc! {"owner_id": null}, doc! {"owner_id": owner_id}],
+        );
+        stream_fields.insert("owner_id", owner_id);
         next.validation_status = ValidationStatus::Validated;
         stream.validated = sequence;
         stream.validated_digest = Some(next.payload_digest.clone());
@@ -160,15 +176,23 @@ async fn advance_in_session(
         DateTime::from_millis(now.timestamp_millis() + RETRY_MS)
     };
     next.next_attempt_at = stream.next_attempt_at;
+    stream_fields.insert("validated", stream.validated);
+    stream_fields.insert("validated_digest", stream.validated_digest.as_deref());
+    stream_fields.insert("revision", stream.revision);
+    stream_fields.insert("validation_due", stream.validation_due);
+    stream_fields.insert("next_attempt_at", stream.next_attempt_at);
 
     events
         .replace_one(doc! {"_id":&next.receipt_id}, &next)
         .session(&mut *session)
         .await?;
-    streams
-        .replace_one(doc! {"_id":&stream.stream_id}, &stream)
+    let outcome = streams
+        .update_one(stream_filter, doc! {"$set": stream_fields})
         .session(&mut *session)
         .await?;
+    if outcome.matched_count != 1 {
+        return Err(Error::Unavailable);
+    }
     Ok(true)
 }
 

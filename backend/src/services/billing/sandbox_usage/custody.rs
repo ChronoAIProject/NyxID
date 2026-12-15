@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use crate::{
     models::sandbox_usage::{
-        EVENTS, EventRecord, FinancialStatus, OwnerStatus, STREAMS, StreamRecord, ValidationReason,
-        ValidationStatus,
+        FinancialStatus, OwnerStatus, ValidationReason, ValidationStatus,
+        event::{COLLECTION_NAME as EVENTS, EventRecord},
+        stream::{COLLECTION_NAME as STREAMS, StreamRecord},
     },
     services::transaction_service::durable_database,
 };
@@ -129,6 +130,7 @@ async fn accept_in_session(
         source_epoch: event.source_epoch.clone(),
         basis: event.basis.as_str().into(),
         owner_fingerprint: owner_fingerprint.clone(),
+        owner_id: None,
         highest: 0,
         custody: 0,
         custody_digest: None,
@@ -217,16 +219,30 @@ async fn accept_in_session(
             stream.custody_digest = Some(next.payload_digest);
         }
     }
-    stream.revision = stream.revision.checked_add(1).ok_or(Error::Unavailable)?;
+    let previous_revision = stream.revision;
+    stream.revision = previous_revision.checked_add(1).ok_or(Error::Unavailable)?;
     stream.validation_due = stream.validated < stream.custody;
     stream.next_attempt_at = super::now();
     if new_stream {
         streams.insert_one(&stream).session(&mut *session).await?;
     } else {
-        streams
-            .replace_one(doc! {"_id": &stream.stream_id}, &stream)
+        let outcome = streams
+            .update_one(
+                doc! {"_id": &stream.stream_id, "revision": previous_revision},
+                doc! {"$set": {
+                    "highest": stream.highest,
+                    "custody": stream.custody,
+                    "custody_digest": stream.custody_digest.as_deref(),
+                    "revision": stream.revision,
+                    "validation_due": stream.validation_due,
+                    "next_attempt_at": stream.next_attempt_at,
+                }},
+            )
             .session(&mut *session)
             .await?;
+        if outcome.matched_count != 1 {
+            return Err(Error::Unavailable);
+        }
     }
     Ok((true, row.try_into()?))
 }
