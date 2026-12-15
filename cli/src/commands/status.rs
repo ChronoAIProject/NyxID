@@ -3,7 +3,7 @@ use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use serde_json::Value;
 
 use crate::api::{ApiClient, ApiError};
-use crate::auth::agent_key::{Identity, format_identity};
+use crate::auth::agent_key::{Identity, format_identity, is_agent_key_identity};
 use crate::cli::OutputFormat;
 use crate::commands::api_key::service_scope_display;
 
@@ -62,7 +62,7 @@ pub async fn run(api: &mut ApiClient, output: OutputFormat) -> Result<()> {
 
 async fn account_section(api: &mut ApiClient) -> Result<Value> {
     let account = section(api, "/users/me").await?;
-    if account["credential_type"].as_str() != Some("agent_key") {
+    if !is_agent_key_identity(&account) {
         return Ok(account);
     }
     if api.is_agent_key_auth() {

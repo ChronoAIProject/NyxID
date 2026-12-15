@@ -114,6 +114,9 @@ nyxid mfa verify --code <CODE>
 nyxid mfa status
 ```
 
+Use an account session to read MFA status. Agent Key identity does not include
+account MFA settings, so `nyxid mfa status` exits with an error for an Agent Key.
+
 ## session
 
 ```bash

@@ -6,6 +6,10 @@ const AUTH_KIND_FILE: &str = "auth_kind";
 const METADATA_FILE: &str = "agent_key.json";
 pub const REJECTED_MESSAGE: &str = "Your Agent Key credential was rejected (revoked, expired, or the key was deleted). Run `nyxid login --agent-key` to authorize again.";
 
+pub(crate) fn is_agent_key_identity(response: &serde_json::Value) -> bool {
+    response["credential_type"].as_str() == Some("agent_key")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct KeyMetadata {
     pub id: String,

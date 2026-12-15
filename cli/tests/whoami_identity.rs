@@ -8,6 +8,9 @@ use wiremock::{
     matchers::{header, method, path},
 };
 
+#[path = "whoami_identity/mfa.rs"]
+mod mfa;
+
 const ME: &str = "/api/v1/users/me";
 
 fn identity() -> Value {
@@ -88,7 +91,8 @@ impl Fixture {
             .env_remove("NYXID_3654_CUSTOM")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
-            .args([name, "--base-url", &self.server.uri(), "--output", output]);
+            .args(name.split_ascii_whitespace())
+            .args(["--base-url", &self.server.uri(), "--output", output]);
         command
     }
 
