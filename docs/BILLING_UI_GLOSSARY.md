@@ -663,8 +663,10 @@ timeouts return HTTP 503 and the client does not automatically retry.
 ## 6. Top-up history card
 
 Backed by `GET /api/v1/billing/topups?page=&per_page=&period=` (`handlers/billing.rs:429-558`),
-newest first, 10 per page, with its own period selector and server pagination. Loading
-failures show a retry action rather than an empty history. On phones, the same fields
+newest first, 10 per page, with its own period selector and server pagination. The
+results are marked busy while a request is pending, including on retry. The period
+selector stays available outside the results. Loading failures show a retry
+action rather than an empty history. On phones, the same fields
 stack into purchase rows. For an enrolled wallet the purchase row records Stripe's
 confirmed untaxed prepayment amount, with no purchase-tax line. The Credits column shows the quantity ordered.
 After payment clears, **Paid, credits pending** becomes **Credits available**
