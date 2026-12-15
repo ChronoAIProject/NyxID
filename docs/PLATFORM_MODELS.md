@@ -1008,9 +1008,13 @@ enforces every readiness gate; database failures remain errors.
 
 Thread changes, specialist defaults and turn admissions use the same live
 entitlement and offering-grant validator. Invocation admissions use that same
-turn path. Specialists explicitly grant logical offerings using their public
-`nyxid/…` names in the existing service editor; choosing a model does not add a
-grant. Internal provider routes cannot be granted as tools. An org admin's
+turn path. The service editor grants logical offerings by public `nyxid/…`
+name. The model setting alone requires the grant to exist.
+[NyxBot's personal specialist tools](chat/09-nyxbot-orchestrator.md#7-native-tools)
+combine the offering grant and selection under one owner action. Their
+roster uses the owner's NyxBot picker policy, entitlement, serving and
+paired bridge readiness, capabilities and available base price. Unavailable
+rows are omitted. Internal provider routes cannot be granted as tools. An org admin's
 selection confers no entitlement or funding on a different executing person.
 
 ### Exact turn binding and paired protocol

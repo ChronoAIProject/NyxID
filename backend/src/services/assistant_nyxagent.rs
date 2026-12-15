@@ -452,8 +452,23 @@ pub(crate) fn specialist_handoff_capability(row: &AssistantConversation) -> &'st
     }
 }
 
-/// Card text can contain a provider's model name, but never a routing ID.
-pub(crate) fn card_model_label(model: &str) -> &str {
+/// Resolve only public metadata for the acting person. The card is not a
+/// selection permit and a failed lookup must never expose the routing ID.
+pub(crate) async fn card_model_label(db: &mongodb::Database, actor: &str, model: &str) -> String {
+    if super::assistant_platform_model::valid_id(model)
+        && !super::assistant_platform_model::own::is_own(model)
+        && let Ok(public) = super::platform_model_service::authorized_model(db, actor, model).await
+        && super::assistant_model_policy::check_pick(db, actor, actor, model)
+            .await
+            .is_ok()
+        && let Some(label) = bot_display_label(&public.display_name)
+    {
+        return label;
+    }
+    fallback_model_label(model).to_owned()
+}
+
+pub(crate) fn fallback_model_label(model: &str) -> &str {
     match model {
         DEFAULT_MODEL => "Default model",
         super::assistant_model_policy::AUTO => "Auto",

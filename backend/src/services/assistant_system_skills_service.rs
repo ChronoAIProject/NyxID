@@ -73,7 +73,7 @@ pub async fn guidance_flags(
         &[
             super::assistant_agent_learning::FLAG_KEY,
             super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY,
-            super::assistant_platform_model::own::FLAG,
+            super::platform_model_service::FLAG,
         ],
     )
     .await?;
@@ -83,7 +83,7 @@ pub async fn guidance_flags(
         keys.iter()
             .any(|key| key == super::feature_flag_service::SYSTEM_SKILLS_FLAG_KEY),
         keys.iter()
-            .any(|key| key == super::assistant_platform_model::own::FLAG),
+            .any(|key| key == super::platform_model_service::FLAG),
     ))
 }
 

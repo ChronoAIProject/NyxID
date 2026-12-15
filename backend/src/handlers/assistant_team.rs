@@ -1418,7 +1418,7 @@ async fn channel_connect_preview(
 /// The owner-facing description of a native team tool call for its action
 /// card: what it does and the identifiers it names, bounded and free of
 /// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value, personal_model: Option<&str>) -> String {
+fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
     let what = match name {
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
@@ -1485,7 +1485,7 @@ fn action_summary(name: &str, args: &Value, personal_model: Option<&str>) -> Str
         }
     }
     if let Some(model) = args["model"].as_str() {
-        let label = engine::card_model_label(personal_model.unwrap_or(model));
+        let label = model_label.unwrap_or_else(|| engine::fallback_model_label(model));
         details.push(format!("model {label}"));
     }
     if matches!(name, "update_channel_access" | "update_channel_chat")
@@ -1779,19 +1779,22 @@ async fn execute_authorized_tool_impl(
         let channel_preview = Box::pin(channel_connect_preview(state, &chat.user_id, name, args)).await?;
         // Personal IDs contain a digest. Only the owner's matching declaration
         // can supply a name. Execution validates the original ID independently.
-        let personal_model = if matches!(name, "spawn_subagent" | "update_subagent")
+        let model_label = if matches!(name, "spawn_subagent" | "update_subagent")
             && let Some(model) = args["model"].as_str()
-            && own::is_own(model)
             && engine::valid_model(model)
         {
-            Box::pin(own::resolve(&state.db, &chat.user_id, model))
-                .await
-                .ok()
-                .map(|bound| bound.native)
+            if own::is_own(model) {
+                Box::pin(own::resolve(&state.db, &chat.user_id, model))
+                    .await
+                    .ok()
+                    .map(|bound| engine::fallback_model_label(&bound.native).to_owned())
+            } else {
+                Some(Box::pin(engine::card_model_label(&state.db, &chat.user_id, model)).await)
+            }
         } else {
             None
         };
-        let describe = || action_summary(name, args, personal_model.as_deref());
+        let describe = || action_summary(name, args, model_label.as_deref());
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -2184,6 +2187,44 @@ fn dispatch<'a>(
     }
 }
 
+fn personal_model_choices(chat: &ChatAuthority, args: &Value) -> bool {
+    chat.is_orchestrator()
+        && !chat.guest
+        && !chat.invocation_controlled
+        && chat.org_agent_access.is_none()
+        && args.get("org").is_none()
+}
+
+async fn specialist_offering(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+) -> AppResult<Option<String>> {
+    let Some(model) = args["model"].as_str() else {
+        return Ok(None);
+    };
+    let selected = super::assistant_nyxagent::require_available_model(
+        state,
+        &owner_auth(&chat.user_id)?,
+        model,
+    )
+    .await;
+    if !personal_model_choices(chat, args) {
+        return selected.map(|_| None);
+    }
+    match selected {
+        Err(
+            AppError::NotFound(_)
+            | AppError::Forbidden(_)
+            | AppError::SecurityReadinessUnavailable
+            | AppError::BillingProviderUnavailable(_),
+        ) if model.starts_with("nyxid/") && !own::is_own(model) => {
+            Err(AppError::AssistantModelUnavailable)
+        }
+        result => result,
+    }
+}
+
 async fn dispatch_specialists(
     state: &AppState,
     chat: &ChatAuthority,
@@ -2278,22 +2319,27 @@ async fn dispatch_specialists(
         "spawn_subagent" => {
             let resource_owner = args["org"].as_str().unwrap_or(owner);
             let model = args["model"].as_str();
-            if let Some(model) = model {
-                Box::pin(super::assistant_nyxagent::require_available_model(
-                    state,
-                    &owner_auth(owner)?,
-                    model,
-                ))
-                .await?;
+            let offering = Box::pin(specialist_offering(state, chat, args)).await?;
+            let mut services = string_list(args, "services");
+            if let (Some(model), Some(offering)) = (model, &offering) {
+                services.retain(|s| s.trim() != model && s.trim() != offering);
+                if services.len() >= team::MAX_GRANT_TARGETS
+                    || services.iter().any(|s| s.trim().starts_with("nyxid/"))
+                {
+                    return Err(AppError::AssistantModelUnavailable);
+                }
             }
-            let targets = Box::pin(team::resolve_targets(
+            let mut targets = Box::pin(team::resolve_targets(
                 db,
                 state.node_ws_manager.as_ref(),
                 owner,
                 resource_owner,
-                &string_list(args, "services"),
+                &services,
             ))
             .await?;
+            if let (Some(model), Some(offering)) = (model, offering) {
+                targets.add_model(model, offering);
+            }
             let request = team::CreateRequest {
                 machines: args.get("machines").map(|_| string_list(args, "machines")),
                 logins: args.get("logins").map(|_| string_list(args, "logins")),
@@ -2406,20 +2452,14 @@ async fn dispatch_specialists(
                 })
                 .collect();
             let mut result = json!({"subagents": rows});
-            if args["include_models"] == true
-                && args.get("org").is_none()
-                && !chat.invocation_controlled
-                && chat.org_agent_access.is_none()
-                && let Some(choices) = Box::pin(
-                    crate::services::assistant_platform_model::own::specialist_choices(
-                        db,
-                        owner,
-                        &team::agent(db, owner, &chat.agent_id).await?,
-                    ),
-                )
-                .await?
-            {
-                result["personal_models"] = choices;
+            if args["include_models"] == true && personal_model_choices(chat, args) {
+                Box::pin(super::assistant_platform_models::specialist_choices(
+                    state,
+                    owner,
+                    &team::agent(db, owner, &chat.agent_id).await?,
+                    &mut result,
+                ))
+                .await?;
             }
             (result, false)
         }
@@ -2972,24 +3012,14 @@ async fn dispatch_agent_settings(
             }
             // A model change follows the owner's access mode like any other
             // sensitive change: execute_tool has already required the card.
-            if let Some(model) = args["model"].as_str() {
-                super::assistant_nyxagent::require_available_model(
-                    state,
-                    &owner_auth(owner)?,
-                    model,
-                )
-                .await?;
-            }
-            let agent = team::patch_agent(
+            let offering = Box::pin(specialist_offering(state, chat, args))
+                .await?
+                .filter(|_| !agent.is_nyxbot() && agent.user_id == owner);
+            let agent = team::patch_subagent(
                 db,
-                &crate::services::audit_service::AuditActor {
-                    user_id: owner.into(),
-                    ip_address: None,
-                    user_agent: None,
-                    api_key_id: Some(chat.api_key_id.clone()),
-                    api_key_name: None,
-                },
+                &team_audit_actor(chat),
                 &agent.id,
+                offering,
                 team::AgentPatch {
                     name: args["name"].as_str(),
                     description: args["description"].as_str(),

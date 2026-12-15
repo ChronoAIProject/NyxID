@@ -438,19 +438,12 @@ pub(crate) async fn specialist_choices(
     db: &Database,
     actor: &str,
     agent: &AssistantAgent,
+    allowed: Option<&[String]>,
 ) -> AppResult<Option<serde_json::Value>> {
     if !agent.is_nyxbot() || agent.user_id != actor {
         return Ok(None);
     }
-    let allowed = if assistant_model_policy::active(db, actor).await? {
-        assistant_model_policy::for_agent(db, actor, actor)
-            .await?
-            .into_iter()
-            .find_map(|row| row.allowed_models)
-    } else {
-        None
-    };
-    let Some(providers) = list(db, actor, agent, allowed.as_deref()).await? else {
+    let Some(providers) = list(db, actor, agent, allowed).await? else {
         return Ok(None);
     };
     let connections = providers
