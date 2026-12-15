@@ -6,7 +6,7 @@ use crate::{
     },
     services::{
         assistant_agent_credential_service, assistant_team_service, consent_service,
-        oauth_client_service, service_account_service,
+        oauth_client_service, security_readiness_service, service_account_service,
     },
     test_utils::test_membership,
 };
@@ -16,14 +16,14 @@ async fn bind_conversation(
     parent: &str,
     agent: &assistant_agent::AssistantAgent,
 ) -> String {
-    let id = Uuid::new_v4().to_string();
+    let id = format!("nyxa-{}", Uuid::new_v4().simple());
     let now = DateTime::now();
-    let member_use = mongodb::bson::to_bson(&agent.member_use(0)).unwrap();
     f.db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
         .insert_one(doc! {
             "_id": &id, "user_id": &f.owner.id, "model": "nyxagent/default",
             "title": "Identity fixture", "message_count": 0i64, "credential_api_key_id": parent,
-            "agent_id": &agent.id, "agent_owner_id": &agent.user_id, "member_use": member_use,
+            "agent_id": &agent.id, "agent_owner_id": &agent.user_id,
+            "org_use_revision": agent.member_use(0).org_use_revision,
             "created_at": now, "updated_at": now,
             "active_turn": {"turn_id": Uuid::new_v4().to_string(), "started_at": now},
         })
@@ -59,6 +59,7 @@ async fn me_identity_cma_conversation_get_is_admitted() {
     f.get(&agent.full_key).await.identity(expected.clone());
 
     let flag = feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY;
+    security_readiness_service::ready_test_replica(&f.db).await;
     f.flag(flag, true).await;
     f.get(&agent.full_key).await.identity(expected.clone());
     f.send(Method::HEAD, ME, Credential::Bearer(&agent.full_key))
@@ -88,6 +89,7 @@ async fn me_identity_preserves_live_authority_refusal() {
     let id = bind_conversation(&f, &agent.id, &nyxbot).await;
     let conversations =
         f.db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+    security_readiness_service::ready_test_replica(&f.db).await;
     f.flag(
         feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
         true,

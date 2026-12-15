@@ -350,21 +350,33 @@ async fn me_identity_invalid_revoked_and_expired_are_unauthorized() {
 async fn me_identity_human_cookie_and_bearer_preserve_profile() {
     let f = Fixture::new().await;
     let owner = Uuid::parse_str(&f.owner.id).unwrap();
+    let session = token_service::create_session_with_transaction_and_assurance(
+        &f.db,
+        &f.owner.id,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
     let bearer = jwt::generate_access_token(
         &f.state.jwt_keys,
         &f.state.config,
         &owner,
         "openid",
-        None,
+        Some(&jwt::RbacClaimData {
+            roles: None,
+            groups: None,
+            permissions: None,
+            sid: Some(session.session_id),
+        }),
         None,
         None,
         None,
         None,
     )
     .unwrap();
-    let session = token_service::create_session(&f.db, &f.owner.id, None, None)
-        .await
-        .unwrap();
     let stored =
         f.db.collection::<user::User>(user::COLLECTION_NAME)
             .find_one(doc! {"_id": &f.owner.id})
