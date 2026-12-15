@@ -44,6 +44,7 @@
   "Agent order saved for {{name}}": "已保存 {{name}} 的智能体排序",
   "All authenticated users": "所有经过身份验证的用户",
   "All registered applications": "所有已注册的应用程序",
+  "Allow personal model keys in NyxBot": "允许在 NyxBot 中使用个人模型密钥",
   "An Admin must restore the credential.": "必须由管理员恢复凭据。",
   "Anonymous endpoint created": "已创建匿名端点",
   "Anonymous endpoint deleted": "匿名端点已删除",

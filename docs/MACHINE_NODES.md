@@ -666,7 +666,8 @@ calls, and revoking a connection works immediately.
   `retry-after`, `location`, `operation-location`, `content-location`), keeping
   `Content-Encoding` and `Content-Length` together on compressed SDK and git
   responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
-  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Bodyless
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Both hops
+  apply the [proxy cache policy](SECURITY.md#header-allowlists) after filtering. Bodyless
   responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
   (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
   `Operation-Location` and `Content-Location` resolve against the service base

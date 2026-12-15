@@ -3384,6 +3384,7 @@ mod tests {
         service.id = uuid::Uuid::new_v4().to_string();
         service.inference = Some(ServiceInference {
             wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+            accepts_own_keys: true,
             model_list: true,
             realtime: false,
             voice: None,

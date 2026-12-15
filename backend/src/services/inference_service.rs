@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct InferenceView {
     pub wire_protocol: InferenceWireProtocol,
+    pub accepts_own_keys: bool,
     pub model_list: bool,
     pub binding: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,6 +83,7 @@ pub fn view(
 ) -> Option<InferenceView> {
     service.inference.as_ref().map(|inference| InferenceView {
         wire_protocol: inference.wire_protocol,
+        accepts_own_keys: inference.accepts_own_keys,
         model_list: inference.model_list,
         realtime: inference.realtime || inference.voice.is_some(),
         voice: inference.voice.clone(),
@@ -92,17 +94,17 @@ pub fn view(
 
 pub fn default_inference(slug: &str) -> Option<ServiceInference> {
     use InferenceWireProtocol::*;
-    let (wire_protocol, realtime) = match slug {
-        "llm-openai" => (OpenaiResponses, true),
-        "llm-anthropic" => (AnthropicMessages, false),
-        "llm-xai" => (OpenaiCompletions, true),
-        "llm-deepseek" | "llm-mistral" | "llm-openrouter" | "chrono-llm" | "chrono-llm-public" => {
-            (OpenaiCompletions, false)
-        }
+    let (wire_protocol, realtime, accepts_own_keys) = match slug {
+        "llm-openai" => (OpenaiResponses, true, true),
+        "llm-anthropic" => (AnthropicMessages, false, true),
+        "llm-xai" => (OpenaiCompletions, true, true),
+        "llm-deepseek" | "llm-mistral" | "llm-openrouter" => (OpenaiCompletions, false, true),
+        "chrono-llm" | "chrono-llm-public" => (OpenaiCompletions, false, false),
         _ => return None,
     };
     Some(ServiceInference {
         wire_protocol,
+        accepts_own_keys,
         model_list: true,
         realtime,
         voice: super::inference_voice::default_voice(slug),
@@ -138,11 +140,27 @@ pub async fn backfill(db: &mongodb::Database) -> AppResult<()> {
         "chrono-llm",
         "chrono-llm-public",
     ] {
-        db.collection::<DownstreamService>(COLLECTION_NAME).update_many(
+        let defaults = default_inference(slug).expect("known inference service");
+        let services = db.collection::<DownstreamService>(COLLECTION_NAME);
+        services.update_many(
             doc! { "slug": slug, "inference": bson::Bson::Null, "inference_admin_modified": { "$ne": true } },
-            doc! { "$set": { "inference": bson::to_bson(&default_inference(slug)).expect("inference serialization") } },
+            doc! { "$set": { "inference": bson::to_bson(&defaults).expect("inference serialization") } },
         ).await?;
-        if let Some(voice) = super::inference_voice::default_voice(slug) {
+        if !defaults.accepts_own_keys {
+            services
+                .update_many(
+                    doc! {
+                        "slug": slug,
+                        "inference": { "$type": "object" },
+                        // The field is new, so its absence is never an admin
+                        // choice; explicit values and cleared blocks stay.
+                        "inference.accepts_own_keys": { "$exists": false },
+                    },
+                    doc! { "$set": { "inference.accepts_own_keys": false } },
+                )
+                .await?;
+        }
+        if let Some(voice) = defaults.voice {
             if slug == "llm-openai" {
                 // Additive only: append the seed's new choices to the exact
                 // historical array (labels/order included), so a concurrent

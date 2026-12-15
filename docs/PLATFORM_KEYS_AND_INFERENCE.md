@@ -12,7 +12,10 @@ the credential used for execution.
 
 - `DownstreamService.inference` is optional. Its `wire_protocol` enum is
   `anthropic_messages`, `openai_responses`, or `openai_completions`; `model_list` and
-  `realtime` are defaulted booleans. The additive, defaulted `voice` block describes
+  `realtime` are defaulted booleans. `accepts_own_keys` defaults to true and
+  governs [personal model keys](PLATFORM_MODELS.md#personal-model-keys) in NyxBot.
+  It leaves ordinary connection and platform credential access unchanged.
+  The additive, defaulted `voice` block describes
   voice protocol, catalog models/voices, usage source and billing units; its presence
   makes the compatibility `realtime` response true. Unknown text protocols fail validation.
   The defaulted `inference_admin_modified` marker records explicit edits, including
@@ -481,6 +484,14 @@ Startup fills only absent/null inference blocks whose `inference_admin_modified`
 marker is absent/false, including admin-created Chrono rows. It never replaces an
 admin-authored block or an explicit null clear.
 
+The defaults for `chrono-llm` and `chrono-llm-public` set `accepts_own_keys`
+to false. Startup also sets just this field to false on existing inference
+blocks for those two services where it is missing, including admin-modified
+blocks, because no earlier release could have chosen it. An explicit value and
+a cleared (null) inference block are never changed. Other services default to
+true. Older replicas ignore the field.
+Complete the rollout before editing inference or relying on this restriction.
+
 | Catalog slug                              | Protocol           | Model list | Realtime |
 | ----------------------------------------- | ------------------ | ---------- | -------- |
 | llm-openai                                | openai_responses   | true       | true     |
@@ -499,7 +510,8 @@ OpenAI uses cumulative `session.usage.updated` seconds and final `session.closed
 xAI measures duration on the server and records `response.done` tokens separately.
 
 Existing inference blocks receive a separate null-guarded update of only
-`inference.voice`; every seed/backfill checks `inference_admin_modified`.
+`inference.voice`; every seed/backfill except the missing `accepts_own_keys`
+fill above checks `inference_admin_modified`.
 Admin null clears survive restart. Seeded voice lists are append-only: a voice
 ID once seeded is never removed, because call admission, live revalidation,
 recovery and dictation all recheck the saved voice against the live catalog.
@@ -579,8 +591,9 @@ Admin catalog flags select catalog administration; `--catalog-admin` also permit
 credential-only or name/URL edits. Without catalog flags, add/update retain their
 existing user-connection routes. Owner arguments accept person/org UUIDs and the
 existing org slug/display-name resolver; the admin UI reuses the people/org picker.
-Admin inference flags are `--inference-protocol`, `--inference-model-list`, and
-`--inference-realtime`; `--inference-protocol none` clears metadata. Lane flags are
+Admin inference flags are `--inference-protocol`, `--inference-model-list`,
+`--inference-realtime` and `--inference-accepts-own-keys`.
+`--inference-protocol none` clears metadata. Lane flags are
 `--byok-metric`, `--byok-price`, `--byok-free`, `--platform-key-metric`,
 `--platform-key-price`, and `--platform-key-free`. Repeat `--byok-component <metric>=<price>` or
 `--platform-key-component <metric>=<price>` to add/update individual components.

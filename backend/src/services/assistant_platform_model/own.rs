@@ -91,7 +91,7 @@ impl Declaration {
     }
 }
 
-// Presets are suggestions only. Any public inference service can use a declaration.
+// Presets are suggestions only. Eligible services can use a declaration.
 fn presets(slug: &str, protocol: Wire) -> Declaration {
     let ids: &[&str] = match slug {
         "llm-openai" => &["gpt-6.1-sol", "gpt-6-astra"],
@@ -137,8 +137,13 @@ fn eligible(s: &UserService, actor: &str) -> bool {
 }
 
 fn catalog_filter() -> Document {
-    doc! {"is_active":true, "visibility":"public", "inference.wire_protocol":{"$exists":true},
-    "platform_key.purpose":{"$nin":["model_route","model_offering"]}}
+    doc! {
+        "is_active": true,
+        "visibility": "public",
+        "inference.wire_protocol": {"$exists": true},
+        "inference.accepts_own_keys": {"$ne": false},
+        "platform_key.purpose": {"$nin": ["model_route", "model_offering"]},
+    }
 }
 
 pub async fn save(db: &Database, actor: &str, id: &str, declaration: Declaration) -> AppResult<()> {
@@ -310,8 +315,9 @@ impl Bound {
             || r.target.service.identity_propagation_mode != "none"
             || !r.target.service.destination_targets.is_empty()
             || (self.catalog.is_some()
-                && r.target.service.inference.as_ref().map(|i| i.wire_protocol)
-                    != Some(self.declaration.protocol))
+                && !r.target.service.inference.as_ref().is_some_and(|i| {
+                    i.accepts_own_keys && i.wire_protocol == self.declaration.protocol
+                }))
         {
             return Err(unavailable());
         }

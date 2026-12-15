@@ -97,6 +97,7 @@ export const inferenceMetadataSchema = z.object({
     "openai_completions",
   ]),
   model_list: z.boolean(),
+  accepts_own_keys: z.boolean().optional(),
   realtime: z.boolean().optional(),
   voice: voiceMetadataSchema.nullish(),
 });

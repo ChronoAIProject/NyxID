@@ -44,6 +44,7 @@
   "Agent order saved for {{name}}": "Agent order saved for {{name}}",
   "All authenticated users": "All authenticated users",
   "All registered applications": "All registered applications",
+  "Allow personal model keys in NyxBot": "Allow personal model keys in NyxBot",
   "An Admin must restore the credential.": "An Admin must restore the credential.",
   "Anonymous endpoint created": "Anonymous endpoint created",
   "Anonymous endpoint deleted": "Anonymous endpoint deleted",

@@ -336,6 +336,7 @@ async fn service_pool_same_api_contract_is_enforced_by_writes_and_live_planning(
             } else {
                 InferenceWireProtocol::OpenaiCompletions
             },
+            accepts_own_keys: true,
             model_list: false,
             realtime: false,
             voice: None,

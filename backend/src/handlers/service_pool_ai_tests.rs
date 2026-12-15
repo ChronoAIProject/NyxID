@@ -92,6 +92,7 @@ async fn fixture(label: &str, backup: ResponseTemplate) -> Fixture {
         ]);
         catalog.inference = Some(ServiceInference {
             wire_protocol: protocol,
+            accepts_own_keys: true,
             model_list: false,
             realtime: false,
             voice: None,

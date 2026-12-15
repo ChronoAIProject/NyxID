@@ -1381,6 +1381,9 @@ pub struct CatalogServiceArgs {
     pub inference_protocol: Option<String>,
     #[arg(long)]
     pub inference_model_list: Option<bool>,
+    /// Allow personal model keys in NyxBot for this catalog service
+    #[arg(long)]
+    pub inference_accepts_own_keys: Option<bool>,
     #[arg(long)]
     pub inference_realtime: Option<bool>,
     #[arg(long)]

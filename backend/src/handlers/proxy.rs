@@ -2653,6 +2653,7 @@ async fn proxy_request_by_selected_member(
                 resolved.target.service.inference =
                     Some(crate::models::downstream_service::ServiceInference {
                         wire_protocol: own.bound.declaration.protocol,
+                        accepts_own_keys: true,
                         model_list: false,
                         realtime: false,
                         voice: None,
@@ -13774,6 +13775,9 @@ pub(crate) mod proxy_resolution_integration_tests {
     include!("proxy_shutdown_tests.rs");
     include!("proxy_concurrency_tests.rs");
     include!("proxy_precondition_tests.rs");
+    mod cache_tests {
+        include!("proxy_cache_tests.rs");
+    }
     include!("proxy_refusal_parity_tests.rs");
     use super::{
         enforce_node_route_scope, execute_admin_proxy, proxy_request_by_slug_inner,
