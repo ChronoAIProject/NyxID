@@ -18,7 +18,13 @@ impl FromRequestParts<AppState> for CurrentIdentity {
         let mut account = None;
         let auth = AuthUser::authenticate(parts, state, Some(&mut account)).await?;
         let unsupported = match auth.auth_method {
-            AuthMethod::Session | AuthMethod::AccessToken => {
+            AuthMethod::Session | AuthMethod::AccessToken | AuthMethod::Delegated => {
+                if parts.headers.contains_key("x-api-key") {
+                    return Err(AppError::unsupported_credential(
+                        "API keys cannot access this endpoint",
+                        CredentialType::ApiKey,
+                    ));
+                }
                 let account = match account {
                     Some(user) => ProfileAccount(user),
                     None => ProfileAccount::load(state, &auth).await?,
@@ -28,7 +34,6 @@ impl FromRequestParts<AppState> for CurrentIdentity {
             AuthMethod::ApiKey => return Ok(Self::AgentKey(Box::new(auth))),
             AuthMethod::Relay => CredentialType::Relay,
             AuthMethod::ServiceAccount => CredentialType::ServiceAccount,
-            AuthMethod::Delegated => CredentialType::Delegated,
         };
         Err(AppError::unsupported_credential(
             "This credential cannot access the current identity endpoint",

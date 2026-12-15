@@ -594,6 +594,11 @@ Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/r
 
 A service-issued delegated token with the exact, case-sensitive `account:read` scope can read the user's existing management resources through their normal endpoints. The request must use `GET`, must not be a WebSocket upgrade, and remains subject to each handler's existing personal and organization ACLs. Writes are never enabled by this scope.
 
+An eligible [profile GET](API.md#get-apiv1usersme) returns the existing full
+account profile for a delegated `account:read` token. The minimal identity
+projection applies to Agent Keys. Delegated HEAD, PUT and DELETE on the
+profile path remain forbidden.
+
 The read path denies `admin/**`, `ssh/**`, `assistant/**`, `auth/**`, `devices/**`, `cli-pairings/**`, `services/**`, `mcp/**`, `webhooks/**`, `integrations/**`, `billing/**`, `oracle/**`, `channel-bots/**`, and `channel-conversations/**`. It also denies `nodes/ws`, node pending-credential protocol routes, provider OAuth initiation/callback routes, and `orgs/{org_id}/invites` because org invite responses carry redeemable bearer nonces. Ordinary organization list, detail, member, role-scope, and feature-flag reads remain available. Native delegated routes under `llm`, `delegation`, `proxy`, `demo`, `channel-relay`, and `channel-events`, plus exact approval-status polling, retain their existing behavior. Proxy handlers validate the original encoded URI before Axum wildcard decoding, so percent-encoded path separators still return `400 Invalid proxy path` on native proxy routes.
 
 The `AuthUser` extractor applies the authoritative decision only after verifying the JWT signature and requiring `delegated: true` and `act` to be present together. `reject_delegated_tokens` performs the same decision using an unverified claim peek only as a fail-fast optimization. Accepted management reads emit metadata-only `delegated_account_read` tracing events; they do not create tamper-evident audit-chain rows.

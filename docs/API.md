@@ -80,8 +80,9 @@ Endpoints marked **Auth: None** may still require a grant-specific credential in
 
 General-purpose Agent Keys can authenticate to [GET /api/v1/users/me](#get-apiv1usersme)
 with `Authorization: Bearer <key>` or `X-API-Key: <key>`. This self-read
-has a dedicated minimal response. The account-management routes, including
-other methods and subroutes under `/users/me`, retain their credential restrictions.
+has a dedicated minimal response. Delegated `account:read` GETs receive the
+existing account profile under the delegated-read policy. Other methods and
+subroutes under `/users/me` retain their own credential restrictions.
 
 **Service accounts** authenticate via OAuth2 Client Credentials Grant at `POST /oauth/token` and receive a Bearer token. Service account tokens include an `sa: true` claim and are restricted to proxy, LLM gateway, connections, providers, and delegation endpoints.
 
@@ -1311,9 +1312,18 @@ new personal-data collection is required.
 
 Returns the identity of the authenticated caller.
 
-**Auth:** Human session or permitted access token, or a general-purpose Agent Key.
+**Auth:** Human session, permitted access token, delegated token with the exact
+`account:read` scope, or general-purpose Agent Key.
 
-**Human profile response (200), excerpt:**
+Allowed session and access-token requests, including delegated `account:read`
+GETs, receive the same full account profile. The delegated scope applies only
+to eligible non-upgrade GETs. A missing scope returns HTTP 403 with
+`details.reason: insufficient_scope`. Delegated HEAD, PUT and DELETE on this
+path return HTTP 403 with `details.reason: credential_type_unsupported`.
+When an account credential authenticates and `X-API-Key` is also present,
+the endpoint returns the existing HTTP 403 API-key credential refusal.
+
+**Account profile response (200), excerpt:**
 
 ```json
 {
