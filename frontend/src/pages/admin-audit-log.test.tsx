@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api-error";
 import type { AdminAuditLogListResponse } from "@/types/admin";
 
 const { mockNavigate, mockRefetch, mockUseAdminAuditLog, auditResponse, routeSearch } =
@@ -400,6 +401,29 @@ describe("AdminAuditLogPage", () => {
       screen.getByRole("button", { name: "Clear search and filters" }),
     );
     expect(resolveLastNavigationSearch({ status: "5xx" })).toEqual({});
+  });
+
+  it.each(["load", "refresh", "total"])("retries a timed out %s", async (request) => {
+    const user = userEvent.setup();
+    const timeout = new ApiError(503, {
+      error: "admin_usage_query_timeout",
+      error_code: 12200,
+      message: "Usage query timed out",
+    });
+    const refetchTotal = vi.fn();
+    mockUseAdminAuditLog.mockReturnValue({
+      data: request === "load" ? undefined : { ...auditResponse, total: undefined },
+      error: request === "total" ? null : timeout,
+      totalError: request === "total" ? timeout : null,
+      refetch: mockRefetch,
+      refetchTotal,
+    });
+    render(<AdminAuditLogPage />);
+
+    expect(screen.getByText("This request timed out. Try again.")).toBeInTheDocument();
+    const name = request === "total" ? "Retry total" : "Retry";
+    await user.click(screen.getByRole("button", { name }));
+    expect(request === "total" ? refetchTotal : mockRefetch).toHaveBeenCalledTimes(1);
   });
 
   it("retries after a failed load", async () => {

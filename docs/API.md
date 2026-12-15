@@ -6886,8 +6886,14 @@ Unfiltered lists include MongoDB's estimated total. Filtered lists use
 `has_more` and may omit a total. Set `include_total=true` to request an exact
 filtered count alongside the page, or use `GET /api/v1/admin/audit-log/count`.
 Global-search-only counts use one collection pass and the page uses the
-existing sort index. Narrowed queries retain normal index selection. The
-30-second process-local cache holds event-type display options.
+existing sort index. Exact turn queries scan only that turn in the same
+partial index for every sort. MongoDB sorts nonchronological results in
+memory and can spill to disk. Other narrowed queries retain normal index
+selection. The 30-second process-local cache holds event-type display options.
+
+If MongoDB reaches the query time limit, the list and count endpoints return
+HTTP 503 with `admin_usage_query_timeout` (12200). Retry the affected request.
+A separate count timeout leaves the displayed page available.
 
 **Auth:** Admin or operator
 
@@ -6909,6 +6915,7 @@ existing sort index. Narrowed queries retain normal index selection. The
 | `created_to`     | string  | --            | Inclusive `YYYY-MM-DD` upper bound (UTC)                                                          |
 | `user_id`        | string  | --            | Legacy exact-match filter on the acting user ID                                                   |
 | `api_key_id`     | string  | --            | Legacy exact-match filter on the agent API key ID                                                 |
+| `turn_id`        | string  | --            | Exact [turn UUID](TURN_TRACE.md) for the list and count. All sort options apply to the list. |
 
 **Response (200):**
 
