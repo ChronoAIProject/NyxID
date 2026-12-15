@@ -173,9 +173,6 @@ pub async fn steer(
     request: Request<Body>,
 ) -> AppResult<Response> {
     super::super::login_client_context::require_first_party_human(&auth)?;
-    let owner = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &owner).await?;
-    let row = engine::get_public(&state.db, &owner, &id).await?;
     let policy = request.extensions().get::<BillingRoutePolicy>().copied();
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), engine::MAX_REQUEST_BYTES).await
     else {
@@ -184,6 +181,21 @@ pub async fn steer(
     let Ok(body) = serde_json::from_slice::<SteerRequest>(&bytes) else {
         return Ok(refusal("invalid_request"));
     };
+    steer_exact(&state, &auth, &id, body, policy, None).await
+}
+
+async fn steer_exact(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+    body: SteerRequest,
+    policy: Option<BillingRoutePolicy>,
+    desktop: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+) -> AppResult<Response> {
+    super::super::login_client_context::require_first_party_human(auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &owner).await?;
+    let row = engine::get_public(&state.db, &owner, id).await?;
     if body.text.trim().is_empty()
         || body.text.chars().count() > steering::MAX_CHARS
         || body.client_request_id.is_empty()
@@ -195,14 +207,14 @@ pub async fn steer(
     }
     // Do not provision, replace or rotate a key while steering an existing turn.
     let Some(credential) =
-        credentials::load_for_conversation(&state.db, &state.encryption_keys, &owner, &id).await?
+        credentials::load_for_conversation(&state.db, &state.encryption_keys, &owner, id).await?
     else {
         return Ok(refusal("steer_unavailable"));
     };
     let cap = steering::OwnerControl::Capabilities
         .send(
             &owner,
-            upstream_capabilities(&state, &auth, &row, &credential, policy),
+            upstream_capabilities(state, auth, &row, &credential, policy),
         )
         .await;
     let Some(cap) = steer_capability(&cap) else {
@@ -212,13 +224,14 @@ pub async fn steer(
         return Ok(refusal("invalid_request"));
     }
     // Reserve rechecks Stop/liveness in the same transaction that appends the row.
-    let message = match Box::pin(steering::reserve(
+    let message = match Box::pin(steering::reserve_with_desktop(
         &state.db,
         &owner,
-        &id,
+        id,
         &body.turn_id,
         &body.client_request_id,
         &body.text,
+        desktop,
     ))
     .await?
     {
@@ -231,7 +244,7 @@ pub async fn steer(
         Admission::Dispatch(message) => message,
     };
     let receipt = message.steering.as_ref().unwrap();
-    let current = engine::get(&state.db, &owner, &id).await?;
+    let current = engine::get(&state.db, &owner, id).await?;
     let local_refusal = steering::unavailable(&current, &body.turn_id).or_else(|| {
         (current.credential_api_key_id != credential.api_key_id
             || row.credential_api_key_id != credential.api_key_id)
@@ -246,8 +259,8 @@ pub async fn steer(
                 .send(
                     &owner,
                     Box::pin(proxy(
-                        &state,
-                        &auth,
+                        state,
+                        auth,
                         &credential,
                         "POST",
                         &path,
@@ -295,4 +308,26 @@ pub async fn steer(
     receipt.code = outcome.1.map(str::to_owned);
     receipt.http_status = outcome.2;
     Ok(receipt_response(&message))
+}
+
+pub(in crate::handlers) async fn steer_desktop(
+    state: &AppState,
+    auth: &AuthUser,
+    conversation: &str,
+    desktop: crate::services::machine_desktop_service::handoff::Continuation,
+) -> AppResult<Response> {
+    let body = SteerRequest {
+        text: desktop.note.text.clone(),
+        turn_id: desktop.note.turn_id.to_string(),
+        client_request_id: desktop.receipt_id(),
+    };
+    steer_exact(
+        state,
+        auth,
+        conversation,
+        body,
+        Some(SERVER_TURN_POLICY),
+        Some(desktop),
+    )
+    .await
 }

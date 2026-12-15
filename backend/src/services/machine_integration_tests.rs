@@ -1339,6 +1339,38 @@ async fn machine_owner_takeover_blocks_tools_and_handback_wakes_with_note() {
     assert_eq!(events.as_array().unwrap().len(), 1);
     assert!(events.to_string().contains("machine_control_returned"));
     assert!(events.to_string().contains("signed in; continue the draft"));
+    let row = desktop::get(&f.state.db, &node.id).await.unwrap().unwrap();
+    let row = desktop::take(&f.state.db, &row, "owner-tab").await.unwrap();
+    let row = desktop::controlled(&f.state.db, &row, "owner-tab")
+        .await
+        .unwrap();
+    crate::handlers::machine_desktop::watch(
+        &f.state,
+        &row,
+        &super::nyxbot_watch_service::ReportProvenance::LEGACY,
+    )
+    .await
+    .unwrap();
+    let row = desktop::release(&f.state.db, &row, "owner-tab", "")
+        .await
+        .unwrap();
+    desktop::returned(&f.state.db, &row).await.unwrap();
+    crate::handlers::nyxbot::process_watches(&f.state)
+        .await
+        .unwrap();
+    let conversation = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert_eq!(conversation.pending_events.len(), 2);
+    assert_eq!(
+        conversation.pending_events[1].kind,
+        "machine_control_returned"
+    );
+    assert!(
+        conversation.pending_events[1]
+            .text
+            .ends_with("Owner note: ")
+    );
     desktop::agent_allowed(&f.state.db, &node.id).await.unwrap();
     f.state.db.drop().await.unwrap();
 }

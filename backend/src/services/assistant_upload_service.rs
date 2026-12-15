@@ -346,10 +346,8 @@ async fn store_authorized(
             "data_encrypted": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: super::assistant_record_service::encrypt_chunk(keys,&chunk_id,user,&row.id,index as i64,chunk).await?},
         });
     }
-    // Every owned write by this person updates their erasure fence row, and every
-    // upload updates its parent. Two concurrent uploads therefore abort one
-    // transaction with a write conflict before anything is written, so run it
-    // again after a short jittered pause.
+    // A concurrent owner or parent write can invalidate the snapshot during
+    // insertion. Retry an aborted transaction with the same encrypted documents.
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -431,6 +429,12 @@ async fn commit_attempt(
     documents: &[bson::Document],
     session: &mut mongodb::ClientSession,
 ) -> AppResult<()> {
+    // Transfer the large, private rows before taking either shared write fence.
+    // They remain invisible and roll back if erasure or parent deletion wins.
+    db.collection::<bson::Document>(COLLECTION_NAME)
+        .insert_many(documents)
+        .session(&mut *session)
+        .await?;
     super::erasure_admission::fence_in_session(db, user, &mut *session).await?;
     // Writing the parent fences concurrent deletion; no orphan payload is committed.
     let parent = if row.group_id.is_some() {
@@ -458,15 +462,11 @@ async fn commit_attempt(
     let present = db
         .collection::<bson::Document>(parent)
         .update_one(parent_filter, doc! {"$inc": {"upload_generation": 1}})
-        .session(&mut *session)
+        .session(session)
         .await?;
     if present.matched_count != 1 {
         return Err(missing());
     }
-    db.collection::<bson::Document>(COLLECTION_NAME)
-        .insert_many(documents)
-        .session(&mut *session)
-        .await?;
     Ok(())
 }
 
@@ -2453,13 +2453,17 @@ mod integration_tests {
             .await
             .unwrap();
         let state = test_app_state(db);
-        let agent = team::ensure_nyxbot(&state.db, &user).await.unwrap();
+        let id = create_draft(&state, &user).await;
+        (state, user, id)
+    }
+    async fn create_draft(state: &crate::AppState, user: &str) -> String {
+        let agent = team::ensure_nyxbot(&state.db, user).await.unwrap();
         let mut session = state.db.client().start_session().await.unwrap();
         session.start_transaction().await.unwrap();
         let row = team::create_thread_for(
             &state.db,
             &state.encryption_keys,
-            &user,
+            user,
             &agent,
             "uploads",
             &mut session,
@@ -2467,7 +2471,7 @@ mod integration_tests {
         .await
         .unwrap();
         session.commit_transaction().await.unwrap();
-        (state, user, row.id)
+        row.id
     }
     pub(super) fn request(id: &str, attachments: Vec<String>) -> engine::TurnRequest {
         engine::TurnRequest {
@@ -3268,6 +3272,94 @@ mod integration_tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn assistant_uploads_parallel_large_drafts_share_one_owner() {
+        use crate::test_utils::connect_transaction_test_database_with_command_handler;
+        use mongodb::event::{EventHandler, command::CommandEvent};
+
+        let _budget_guard = byte_budget::test_guard().await;
+        let inserting = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = inserting.clone();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("insert") == Ok(COLLECTION_NAME)
+            {
+                signal.notify_one();
+            }
+        });
+        let db = connect_transaction_test_database_with_command_handler("uploads", handler).await;
+        let (state, user, first) = fixture_with_database(db).await;
+        let second = create_draft(&state, &user).await;
+        let third = create_draft(&state, &user).await;
+        let (app, token) = upload_router(&state, &user);
+        let paths = [&first, &second, &third]
+            .map(|id| format!("/api/v1/assistant/nyxagent/conversations/{id}/attachments"));
+        let bytes = sized_docx(5 * 1024 * 1024);
+
+        // Suspend the first request mid-insert until both peers have finished.
+        // This models a slow transfer without relying on host speed or sleeps.
+        let held = post_upload(&app, &token, &paths[0], bytes.clone());
+        tokio::pin!(held);
+        tokio::select! {
+            biased;
+            _ = inserting.notified() => {}
+            _ = &mut held => panic!("upload finished before the attachment insert"),
+        }
+        let (peer, other) = tokio::join!(
+            post_upload(&app, &token, &paths[1], bytes.clone()),
+            post_upload(&app, &token, &paths[2], bytes.clone()),
+        );
+        for (id, (status, item)) in
+            [first, second, third]
+                .into_iter()
+                .zip([held.await, peer, other])
+        {
+            assert_eq!(status, axum::http::StatusCode::CREATED, "{item}");
+            let (_, stored) = owner_read(
+                &state.db,
+                &state.encryption_keys,
+                &user,
+                &id,
+                item["id"].as_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(stored.as_slice() == bytes);
+        }
+        state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn assistant_uploads_erasure_after_scope_check_leaves_no_chunks() {
+        let (state, user, id) = fixture().await;
+        let db = &state.db;
+        let access = owner_scope(db, &user, &id).await.unwrap();
+        let mut tx = db.client().start_session().await.unwrap();
+        tx.start_transaction().await.unwrap();
+        crate::services::erasure_admission::close_in_session(db, &user, &mut tx)
+            .await
+            .unwrap();
+        tx.commit_transaction().await.unwrap();
+
+        let result = upload_authorized(
+            db,
+            &state.encryption_keys,
+            &user,
+            &id,
+            "fixture.docx",
+            sized_docx(CHUNK + 1),
+            access,
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+        let rows = db.collection::<bson::Document>(COLLECTION_NAME);
+        assert_eq!(
+            rows.count_documents(doc! {"user_id": &user}).await.unwrap(),
+            0
+        );
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

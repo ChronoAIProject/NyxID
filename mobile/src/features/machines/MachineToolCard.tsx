@@ -40,7 +40,7 @@ export function MachineToolCard({
   conversationId?: string;
   groupId?: string;
   attachments?: AssistantAttachment[];
-  onOpenDesktop?: (params: MachineDesktopParams) => void;
+  onOpenDesktop?: (params: MachineDesktopParams, sessionId?: string) => void;
 }) {
   useAppLanguage();
   const runtime = useMachineRuntime();

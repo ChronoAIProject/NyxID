@@ -2,6 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { SandboxBillingSettings } from "@/components/services/sandbox-billing-settings";
+import { TokenPricePreview } from "@/components/admin-billing/token-price-preview";
 import { ToolManagerEditor } from "@/components/services/tool-manager-editor";
 import { canManageCatalog, canWriteTool } from "@/types/api";
 import { ServiceToolFields } from "@/components/services/service-tool-fields";
@@ -1019,6 +1020,12 @@ function ServiceEditForm({ source }: { readonly source: DownstreamService }) {
                                     placeholder={translateUi("Uses Lago plan rate")}
                                   />
                                 </FormControl>
+                                <TokenPricePreview
+                                  metric={form.watch("platform_metric") === "auto"
+                                    ? service.billing?.platform_metric ? null : service.effective_platform_metric
+                                    : form.watch("platform_metric")}
+                                  value={field.value}
+                                />
                                 <FormMessage />
                               </FormItem>
                             )}

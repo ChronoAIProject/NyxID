@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { priceLabel } from "@/lib/billing-price";
+import { translateUi } from "@/i18n/use-ui-translation";
 
 export const modelCapabilitiesSchema = z.object({
   protocols: z.array(z.string()),
@@ -303,28 +305,16 @@ export function modelPayload(form: ModelForm, revision?: number) {
 export function componentLabel(
   component: Pick<RetailComponent, "metric" | "selector">,
 ) {
-  const labels: Record<string, string> = {
-    input: "Input tokens",
-    output: "Output tokens",
-    reasoning: "Reasoning tokens",
-    cache_read: "Cache read tokens",
-    cache_write: "Cache write tokens",
-    image_input: "Image input tokens",
-    image_output: "Image output tokens",
-    audio_input: "Audio input tokens",
-    audio_output: "Audio output tokens",
-    images: "Images",
-    requests: "Requests",
-    cached_modality: "Cached tokens",
-  };
   const ttl: Record<string, string> = {
-    five_minutes: "5 minutes",
-    one_hour: "1 hour",
-    thirty_minutes: "30 minutes",
-    twelve_hours: "12 hours",
+    five_minutes: translateUi("5 minutes"),
+    one_hour: translateUi("1 hour"),
+    thirty_minutes: translateUi("30 minutes"),
+    twelve_hours: translateUi("12 hours"),
   };
   return [
-    labels[component.selector.kind] ?? component.metric.replaceAll("_", " "),
+    component.selector.kind === "cached_modality"
+      ? translateUi("Cached tokens")
+      : priceLabel(component.metric),
     component.selector.ttl
       ? (ttl[component.selector.ttl] ?? component.selector.ttl)
       : undefined,

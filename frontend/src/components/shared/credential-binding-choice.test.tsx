@@ -16,7 +16,7 @@ it("shows both lane prices and allows choosing your own key", async () => {
     />,
   );
   expect(screen.getByRole("radio", { name: /Use NyxID's key/ })).toBeChecked();
-  expect(screen.getByText("0.25 credits / token")).toBeInTheDocument();
+  expect(screen.getByText("250,000 credits / 1M tokens")).toBeInTheDocument();
   await userEvent.click(
     screen.getByRole("radio", { name: /Use your own key/ }),
   );

@@ -250,7 +250,7 @@ it("starts with a catalog-added model and voice and keeps payer and tariff in Cr
   fireEvent.click(screen.getByText("Credit usage"));
   expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
     "Call duration: 0.01 credits per second",
-    "input token: 0.00002 credits per token",
+    "Input: 20 credits / 1M tokens",
   ]);
   expect(screen.getByText("Paid by the organization.")).toBeVisible();
   expect(screen.getByText(/Charges are recorded/)).toHaveTextContent(
@@ -274,14 +274,14 @@ it("starts with a catalog-added model and voice and keeps payer and tariff in Cr
 
 it.each([
   ["en", "Credit usage", "Call duration: 0.00084 credits per second",
-    "input token: 0.000000000001 credits per token", "Call start: 1,234.5 credits per start",
-    "cache-read token: 0 credits per token", "Paid by you."],
+    "Input: 0.000001 credits / 1M tokens", "Call start: 1,234.5 credits per start",
+    "Cache read: Free", "Paid by you."],
   ["zh-CN", "额度用量", "通话时长：每秒 0.00084 额度",
-    "输入 Token：每 Token 0.000000000001 额度", "通话启动：每次 1,234.5 额度",
-    "缓存读取 Token：每 Token 0 额度", "付款方：你。"],
+    "输入：每 100 万 Token 0.000001 额度", "通话启动：每次 1,234.5 额度",
+    "缓存读取：免费", "付款方：你。"],
   ["zh-TW", "額度用量", "通話時長：每秒 0.00084 額度",
-    "輸入 Token：每 Token 0.000000000001 額度", "通話啟動：每次 1,234.5 額度",
-    "快取讀取 Token：每 Token 0 額度", "付款方：你。"],
+    "輸入：每 100 萬 Token 0.000001 額度", "通話啟動：每次 1,234.5 額度",
+    "快取讀取：免費", "付款方：你。"],
 ])("localizes duration and applicable voice rates in %s", async (
   language, summary, duration, input, start, cache, payer,
 ) => {
@@ -409,7 +409,7 @@ it("labels Grok PTT, gates automatic mode, and discloses tokens when seconds are
   fireEvent.click(screen.getByText("Credit usage"));
   expect(screen.getByText(/No NyxID duration charge/)).toBeVisible();
   expect(screen.getByRole("listitem")).toHaveTextContent(
-    "input token: 0.0001 credits per reported token",
+    "Input: 100 credits / 1M reported tokens",
   );
   fireEvent.click(screen.getByRole("button", { name: "Start voice" }));
   await waitFor(() =>
@@ -461,7 +461,7 @@ it("discloses configured Grok token prices even when catalog summary omits token
   fireEvent.click(screen.getByText("Credit usage"));
   expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
     "Call duration: 0.02 credits per second",
-    "input token: 0.0001 credits per token",
+    "Input: 100 credits / 1M tokens",
   ]);
 });
 

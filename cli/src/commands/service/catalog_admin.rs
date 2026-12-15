@@ -358,13 +358,15 @@ pub(crate) fn lane_price_label(value: Option<&Value>) -> String {
     let Some(amount) = value["credits_per_unit"].as_str() else {
         return "free".into();
     };
-    let unit =
-        crate::commands::billing_units::label(value["metric"].as_str().unwrap_or("unit"), true);
+    let rate = crate::commands::billing_units::display_price(
+        value["metric"].as_str().unwrap_or("unit"),
+        amount,
+    );
     let status = match value["sync_status"].as_str() {
         Some("synced") | None => "",
         _ => " (price pending; current billing applies)",
     };
-    let mut prices = vec![format!("{amount} credits / {unit}{status}")];
+    let mut prices = vec![format!("{rate}{status}")];
     if let Some(components) = value["components"].as_array() {
         prices.extend(
             components
@@ -573,7 +575,7 @@ mod tests {
             json!({"metric": "cache_read_tokens", "credits_per_unit": "0.000000000002"})
         );
         assert!(lane.get("sync_status").is_none());
-        assert!(lane_price_label(Some(lane)).contains("0.000000250001 credits / output token"));
+        assert!(lane_price_label(Some(lane)).contains("output: 0.250001 credits / 1M tokens"));
         assert_eq!(body["billing"]["resale_billable"], true);
         let mut cleared = json!({});
         parse(&["--byok-clear-components"])
@@ -798,7 +800,7 @@ mod review_tests {
             lane_price_label(Some(
                 &json!({"metric":"tokens","credits_per_unit":"0.01","sync_status":"synced"})
             )),
-            "0.01 credits / token"
+            "10,000 credits / 1M tokens"
         );
         for status in ["pending", "failed"] {
             assert_eq!(

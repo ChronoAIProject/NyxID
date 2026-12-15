@@ -57,7 +57,7 @@ enum Operation {
 fn invalid() -> AppError {
     AppError::BadRequest("Invalid CMA execution request".into())
 }
-fn unsupported() -> AppError {
+pub(super) fn unsupported() -> AppError {
     AppError::Forbidden(
         "cma_operation_not_supported: use the published personal Agent and Sandbox operations"
             .into(),

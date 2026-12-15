@@ -192,7 +192,14 @@ export function AssistantSystemMessage({
       </View>
     );
   const automation = message.origin === "trigger" || !!message.automation;
-  const notices = automation
+  const notices = message.turn_metadata?.desktop_handoff_turn_id
+    ? [{
+      kind: "message" as const,
+      tone: "success" as const,
+      summary: translateApp("Desktop hand-back note"),
+      detail: message.text,
+    }]
+    : automation
     ? [
         {
           kind: "notice" as const,

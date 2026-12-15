@@ -42,14 +42,14 @@ describe("platform service contracts", () => {
     ).toBe(false);
   });
   it("represents free and pending lane prices without exposing Lago identifiers", () => {
-    expect(lanePriceLabel(null)).toBe("free");
+    expect(lanePriceLabel(null)).toBe("Free");
     expect(
       lanePriceLabel({
         metric: "tokens",
         credits_per_unit: "0.125",
         sync_status: "synced",
       }),
-    ).toBe("0.125 credits / token");
+    ).toBe("125,000 credits / 1M tokens");
     expect(
       lanePriceLabel({
         metric: "requests",
@@ -81,7 +81,7 @@ describe("platform service contracts", () => {
     };
     expect(lanePricingInputSchema.safeParse(lane).success).toBe(true);
     expect(lanePriceLabel(lane)).toBe(
-      "0.000000250001 credits / input token + 0.000001000001 credits / output token + 0.25 credits / image",
+      "Input: 0.250001 credits / 1M tokens + Output: 1.000001 credits / 1M tokens + 0.25 credits / image",
     );
     expect(
       lanePricingInputSchema.safeParse({

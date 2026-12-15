@@ -11,6 +11,7 @@ use mongodb::{
 };
 use nyxid_machine::desktop::Display;
 
+pub(crate) mod handoff;
 mod lease;
 pub(crate) use lease::{control_wait, refresh, take};
 
@@ -188,6 +189,7 @@ pub async fn open_display_for_context(
         controller: None,
         reason: None,
         handback_note: None,
+        task_note_until: None,
         updated_at: Utc::now(),
         controller_expires_at: None,
     };
@@ -377,6 +379,16 @@ pub async fn release(
     viewer: &str,
     note: &str,
 ) -> AppResult<MachineDesktop> {
+    release_with_note_window(db, row, viewer, note, None).await
+}
+
+pub(crate) async fn release_with_note_window(
+    db: &Database,
+    row: &MachineDesktop,
+    viewer: &str,
+    note: &str,
+    task_note_until: Option<chrono::DateTime<Utc>>,
+) -> AppResult<MachineDesktop> {
     if note.len() > 2000 {
         return Err(AppError::ValidationError(
             "Hand-back note is too long".into(),
@@ -386,9 +398,30 @@ pub async fn release(
         db,
         row,
         doc! {"status":"owner","controller":viewer},
-        doc! {"status":"returning","handback_note":note,"reason":bson::Bson::Null},
+        doc! {
+            "status":"returning",
+            "handback_note":note,
+            "reason":bson::Bson::Null,
+            "task_note_until":task_note_until.map(bson::DateTime::from_chrono)
+        },
     )
     .await
+}
+
+pub(crate) async fn clear_note_window(db: &Database, row: &MachineDesktop) -> AppResult<bool> {
+    let result = db
+        .collection::<MachineDesktop>(COLLECTION_NAME)
+        .update_one(
+            returned_control_filter(row),
+            doc! {"$unset":{"task_note_until":""}},
+        )
+        .await?;
+    Ok(result.modified_count == 1)
+}
+
+pub(crate) fn returned_control_filter(row: &MachineDesktop) -> bson::Document {
+    doc! {"_id": &row.id, "user_id": &row.user_id, "conversation_id": &row.conversation_id,
+    "session_id": &row.session_id, "revision": row.revision, "status": "agent"}
 }
 
 pub async fn returned(db: &Database, row: &MachineDesktop) -> AppResult<MachineDesktop> {

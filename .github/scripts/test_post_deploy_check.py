@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import uuid
 
 import deploy_acceptance as acceptance
+import deploy_notices as notices
 import post_deploy_check as check
 from deploy_images import RestoreError, load_target
 from test_deploy_images import DIGESTS, fake_config, private_values
@@ -276,6 +277,32 @@ class CheckTests(unittest.TestCase):
         self.assertEqual((row["stage"], row["rollback"], row["notification"]), ("model_reply", "restored", "sent"))
         self.restore.assert_called_once()
         self.assertNotIn(("POST", "/api/v1/channel-relay/send"), self.calls)
+
+    def test_lark_check_alert_checks_code_and_hides_provider_diagnostics(self):
+        url = "https://open.feishu.cn/demo-private-hook"
+        os.environ["NYXID_CHECK_ALERT_URL"] = url
+        self.alert.return_value = {"code": 19001, "msg": url}
+        self.channel = {}
+        self.assertEqual(check.main(), 1)
+        self.restore.assert_called_once()
+        self.alert.assert_called_once()
+        args, kwargs = self.alert.call_args
+        self.assertEqual(args[:2], ("POST", url))
+        self.assertEqual(args[2]["msg_type"], "text")
+        self.assertIn("Rollback restored", args[2]["content"]["text"])
+        self.assertTrue(kwargs["json_response"])
+        self.assertIn("::warning::", self.output.getvalue())
+        self.assertNotIn(url, self.output.getvalue())
+        for path in self.files.iterdir():
+            self.assertNotIn(url, path.read_text())
+        row = json.loads((self.files / "nyxbot-deploy.json").read_text())
+        self.assertEqual(row["notification"], "failed")
+
+    def test_non_lark_check_alert_keeps_plain_text(self):
+        self.channel = {}
+        self.execute(1)
+        self.assertEqual(set(self.alert.call_args.args[2]), {"text"})
+        self.assertFalse(self.alert.call_args.kwargs["json_response"])
 
     def test_admission_timeout_cancels_exact_invocation_without_retry(self):
         self.uncertain = TimeoutError("private-diagnostic")
@@ -1105,6 +1132,123 @@ class AssetFetchTests(unittest.TestCase):
             next(results)
 
 
+class DeployNoticeTests(unittest.TestCase):
+    def setUp(self):
+        self.files = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.url = "https://open.larksuite.com/demo-private-hook"
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": "example/repo", "GITHUB_RUN_ID": "7",
+            "NYXID_DEPLOY_LARK_URL": self.url, "RUNNER_TEMP": str(self.files),
+            "DEPLOY_STARTED": "100", "ROLLOUT_RESULT": "success", "CHECK_RESULT": "success",
+        }, clear=True))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.request = self.enterContext(patch.object(check, "http_request", return_value={"code": 0}))
+
+    def invoke(self, name="production", *args):
+        self.request.reset_mock()
+        with patch("sys.argv", ["deploy_notices.py", name, *args]):
+            notices.main()
+        self.assertNotIn(self.url, self.output.getvalue())
+
+    def result(self, outcome, **fields):
+        path = self.files / "nyxbot-deploy.json"
+        path.write_text(json.dumps({"commit": SHA, "outcome": outcome, **fields}))
+        os.utime(path, (145, 145))
+        os.environ["CHECK_RESULT"] = "failure" if outcome == "failed" else "success"
+
+    def assert_notice(self, line):
+        body = {"msg_type": "text", "content": {"text": line + " https://github.com/example/repo/actions/runs/7"}}
+        self.request.assert_called_once_with("POST", self.url, body, json_response=True)
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_production_start_and_success(self):
+        with patch.object(notices, "candidate_version", return_value=" v1.2.3"):
+            self.invoke("production", "--start", PREVIOUS[:12])
+        self.assert_notice("NyxID production 111111111111 v1.2.3 rollout started. Previous 222222222222.")
+        for outcome in ("passed", "skipped"):
+            self.result(outcome)
+            self.invoke()
+            self.assert_notice(f"NyxID production 111111111111 deployed in 45s. Check {outcome}.")
+
+    def test_staging_has_no_start_or_success(self):
+        self.invoke("staging", "--start", PREVIOUS[:12])
+        self.request.assert_not_called()
+        for outcome in ("passed", "skipped"):
+            self.result(outcome)
+            self.invoke("staging")
+            self.request.assert_not_called()
+
+    def test_rollout_and_check_failures_in_both_environments(self):
+        for name in ("production", "staging"):
+            with patch.dict(os.environ, ROLLOUT_RESULT="failure", ROLLOUT_STAGE="backend", DEPLOY_STARTED=""):
+                self.invoke(name)
+                self.assert_notice(f"NyxID {name} 111111111111 rollout failed at backend. Rollback none.")
+            for rollback, stage, expected in (("none", None, "none"), ("restored", None, "restored"),
+                                              ("failed", "frontend", "failed at frontend"),
+                                              ("blocked_compatibility", None, "none (blocked_compatibility)")):
+                self.result("failed", environment=name, stage="channel", rollback=rollback, rollback_stage=stage)
+                self.invoke(name)
+                self.assert_notice(f"NyxID {name} 111111111111 check failed at channel. Rollback {expected}.")
+
+    def test_check_alert_to_same_group_is_not_repeated(self):
+        for status in ("sent", "failed"):
+            self.result("failed", environment="production", stage="model_reply", rollback="restored", notification=status)
+            os.environ["NYXID_CHECK_ALERT_URL"] = self.url
+            self.invoke()
+            self.request.assert_not_called()
+            os.environ["NYXID_CHECK_ALERT_URL"] = WEBHOOK
+            self.invoke()
+            self.assert_notice("NyxID production 111111111111 check failed at model_reply. Rollback restored.")
+
+    def test_failed_check_step_cannot_announce_success(self):
+        os.environ["CHECK_RESULT"] = "failure"
+        self.invoke()
+        self.assert_notice("NyxID production 111111111111 check failed at post-deploy. Rollback unknown.")
+        self.result("passed", rollback="none")
+        os.environ["CHECK_RESULT"] = "failure"
+        self.invoke()
+        self.assert_notice("NyxID production 111111111111 check failed at post-deploy. Rollback none.")
+
+    def test_quiet_when_disabled_already_current_or_superseded(self):
+        self.result("superseded")
+        self.invoke()
+        self.request.assert_not_called()
+        self.result("passed")
+        with patch.dict(os.environ, DEPLOY_STARTED=""):
+            self.invoke()
+            self.request.assert_not_called()
+        for value in ("", None):
+            if value is None:
+                del os.environ["NYXID_DEPLOY_LARK_URL"]
+            else:
+                os.environ["NYXID_DEPLOY_LARK_URL"] = value
+            self.invoke()
+            self.request.assert_not_called()
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_invalid_url_and_timeout_only_warn(self):
+        self.result("passed")
+        with patch.dict(os.environ, NYXID_DEPLOY_LARK_URL=self.url + "?bad"):
+            self.invoke()
+            self.request.assert_not_called()
+        self.request.side_effect = TimeoutError(self.url)
+        self.invoke()
+        self.request.assert_called_once()
+        self.assertEqual(self.output.getvalue().count("::warning::"), 2)
+
+    def test_mask_before_request_and_distinguish_hosts(self):
+        os.environ["GITHUB_ACTIONS"] = "true"
+        for host, lark in (("custom.larksuite.com", True), ("open.larksuite.com.invalid", False),
+                           ("notlarksuite.com", False), ("other.feishu.cn", False)):
+            url = f"https://{host}/hook"
+            def reply(*args, **kwargs):
+                self.assertIn("::add-mask::" + url, self.output.getvalue())
+                return {"code": 0}
+            self.request.side_effect = reply
+            self.assertTrue(check.send_notice(url, "test"))
+            self.assertEqual(self.request.call_args.kwargs["json_response"], lark)
+
+
 class WorkflowContractTests(unittest.TestCase):
     def test_publish_workflows_wire_acceptance_permissions_checkout_and_artifacts(self):
         cases = (
@@ -1125,12 +1269,23 @@ class WorkflowContractTests(unittest.TestCase):
                 by_id = {step.get("id"): step for step in job["steps"] if step.get("id")}
                 self.assertEqual(by_id["nyxbot"]["env"]["NYXID_DEFER_ACCEPTANCE_SUMMARY"], "true")
 
+                notice = job["steps"][-1]
+                self.assertTrue(notice["continue-on-error"])
+                self.assertIn("!cancelled()", notice["if"])
+                self.assertIn(f"deploy_notices.py {env}", notice["run"])
+                secret = "${{ secrets.NYXID_DEPLOY_LARK_URL }}"
+                self.assertEqual(notice["env"]["NYXID_DEPLOY_LARK_URL"], secret)
+                if env == "production":
+                    self.assertEqual(by_id["rollout"]["env"]["NYXID_DEPLOY_LARK_URL"], secret)
+                self.assertNotIn("NYXID_DEPLOY_LARK_URL", by_id["nyxbot"]["env"])
+
                 acceptance_step = by_id["acceptance"]
                 self.assertEqual(acceptance_step["if"], "${{ !cancelled() }}")
                 self.assertNotIn("${{", acceptance_step["run"])
                 self.assertIn(f"deploy_acceptance.py summarize {env}", acceptance_step["run"])
                 self.assertNotIn("NYXID_CHECK_ACCOUNT", acceptance_step["env"])
                 self.assertNotIn("NYXID_CHECK_ALERT_URL", acceptance_step["env"])
+                self.assertNotIn("NYXID_DEPLOY_LARK_URL", acceptance_step["env"])
                 self.assertEqual(
                     acceptance_step["env"]["NYXID_CHECK_SECRETS_CONFIGURED"],
                     "${{ secrets.NYXID_CHECK_ACCOUNT != '' && secrets.NYXID_CHECK_ALERT_URL != '' }}",

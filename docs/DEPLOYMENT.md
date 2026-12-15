@@ -244,7 +244,8 @@ owner invocations for this owner after the fleet supports them. See
 | Environment setting | Value |
 | --- | --- |
 | Secret `NYXID_CHECK_ACCOUNT` | JSON object with string fields `email`, `password`, `owner_id` (UUID returned by first-party CLI login), `conversation_id` (private specialist thread) and `channel_id` (channel conversation UUID). |
-| Secret `NYXID_CHECK_ALERT_URL` | HTTPS incoming webhook accepting a Slack-style JSON `text` field. Use an independent release on-call destination. |
+| Secret `NYXID_CHECK_ALERT_URL` | HTTPS webhook for check failures. Configure this alongside `NYXID_CHECK_ACCOUNT` to enable the private check. |
+| Secret `NYXID_DEPLOY_LARK_URL` | Optional HTTPS custom bot webhook for the deployment group. An empty or missing value disables group notices. It has no effect on check eligibility, acceptance or rollback. |
 | Variable `NYXID_ROLLBACK_PAIR` | Optional compatibility approval in the form `<previous full SHA>..<candidate full SHA>`. An empty or stale value permits checks and blocks automatic restoration. |
 
 When check credentials are configured and both apps need updating, the job
@@ -294,6 +295,21 @@ error in the smoke runner or the supersession comparison records the SM-01
 checks as `BLOCKED` (`check_error`), and an error in summarization logs a
 warning naming only the error type; neither fails the deploy job. Use the
 failed run's artifacts and summary for incident history.
+
+Production posts a start notice at the first image update with the candidate's
+12-character commit, version when available, previous commit and Actions run
+link. A passed or skipped check produces a success notice with elapsed time.
+Staging posts only failures. In both environments a rollout or check failure
+includes the stage, rollback outcome (`restored`, `failed` or `none`) and run
+link. Already-current and superseded runs send no group notice. If a newer
+commit appears after an update starts, the start notice stands alone.
+
+Both webhooks use Lark text messages on `*.larksuite.com` (including
+`open.larksuite.com`) and `open.feishu.cn`, and a JSON `text` field on other
+hosts. Use an HTTPS URL without credentials, query or fragment. Setting both
+secrets to the same webhook sends each check failure once. Delivery has a
+ten-second deadline. A delivery error, including a nonzero Lark response
+code, produces a warning without the webhook address or provider response.
 
 Before arming a pair, review **every** intervening release and the environment's
 actual migrations, feature activations, workers and external writers against

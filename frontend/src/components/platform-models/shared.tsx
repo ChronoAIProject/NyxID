@@ -1,4 +1,4 @@
-import { metricLabel } from "@/schemas/billing-metrics";
+import { formatBillingPrice } from "@/lib/billing-price";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useFormState } from "react-hook-form";
@@ -59,8 +59,10 @@ export function SaveError({
 }
 export function PriceRows({
   components,
+  admin = false,
 }: {
   readonly components: RetailComponent[];
+  readonly admin?: boolean;
 }) {
   useUiTranslation();
   return (
@@ -76,7 +78,7 @@ export function PriceRows({
           <dd className="type-body tabular-nums">
             {component.explicit_free
               ? translateUi("Free")
-              : translateUi("{{amount}} credits / {{unit}}", { amount: component.credits_per_unit, unit: metricLabel(component.metric, 1) })}
+              : formatBillingPrice(component.metric, component.credits_per_unit, admin ? "admin" : "row")}
           </dd>
         </div>
       ))}

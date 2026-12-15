@@ -32,12 +32,17 @@ export function desktopRouteParams(
     params.contextId !== params.context_id
   )
     throw localizedError("Conflicting desktop context selectors.");
-  return routeSchema.parse({
+  const desktop = routeSchema.parse({
     nodeId: params.nodeId,
     conversationId: params.conversationId ?? params.conversation_id,
     contextId: params.contextId ?? params.context_id,
     display: params.display,
   });
+  const task = z.object({
+    turnId: z.string().uuid(),
+    desktopSessionId: z.string().uuid(),
+  }).safeParse(params.task);
+  return desktop.conversationId && task.success ? { ...desktop, task: task.data } : desktop;
 }
 export const desktopMetadataSchema = z.object({
   node_id: z.string(),
