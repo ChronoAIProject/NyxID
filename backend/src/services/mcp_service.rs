@@ -1042,9 +1042,10 @@ async fn load_operation_catalog_inner(
     authorization_targets: Option<&[String]>,
 ) -> AppResult<McpOperationCatalog> {
     let node_scope_restricted = matches!(node_scope, NodeScope::Allowed(_));
-    let grants =
-        crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id).await?;
-    let providers = crate::services::platform_key_service::load_providers(db).await?;
+    let (grants, providers) = tokio::try_join!(
+        crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id),
+        crate::services::platform_key_service::load_providers(db),
+    )?;
     let options = UserToolLoadOptions {
         providers: &providers,
         service_scope,
@@ -1064,32 +1065,45 @@ async fn load_operation_catalog_inner(
     // A boolean reason is safe for services already visible through service
     // authorization, while counts or IDs would disclose node topology. The
     // unrestricted comparison is internal and uses the same canonical loader.
-    let node_scope_excluded_service_ids: HashSet<String> = if node_scope_restricted {
-        let scoped_execution: HashMap<String, bool> = visible
+    // Removing the node filter cannot add an executable ID when every
+    // connection in the exact service allowlist already executes.
+    let all_allowed_executable = if let ServiceScope::Allowed(ids) = service_scope {
+        let executable: HashSet<_> = visible
             .iter()
-            .map(|service| (service.service_id.clone(), service.executable))
+            .filter(|s| s.executable)
+            .map(|s| s.service_id.as_str())
             .collect();
-        let (before_node_scope, _) = load_user_tools_with_grants(
-            db,
-            node_ws_manager,
-            user_id,
-            true,
-            NodeScope::Unrestricted,
-            &grants,
-            &options,
-        )
-        .await?;
-        before_node_scope
-            .iter()
-            .filter(|service| {
-                service.executable
-                    && scoped_execution.get(&service.service_id).copied() != Some(true)
-            })
-            .map(|service| service.service_id.clone())
-            .collect()
+        ids.iter().all(|id| executable.contains(id.as_str()))
     } else {
-        HashSet::new()
+        false
     };
+    let node_scope_excluded_service_ids: HashSet<String> =
+        if node_scope_restricted && !all_allowed_executable {
+            let scoped_execution: HashMap<String, bool> = visible
+                .iter()
+                .map(|service| (service.service_id.clone(), service.executable))
+                .collect();
+            let (before_node_scope, _) = load_user_tools_with_grants(
+                db,
+                node_ws_manager,
+                user_id,
+                true,
+                NodeScope::Unrestricted,
+                &grants,
+                &options,
+            )
+            .await?;
+            before_node_scope
+                .iter()
+                .filter(|service| {
+                    service.executable
+                        && scoped_execution.get(&service.service_id).copied() != Some(true)
+                })
+                .map(|service| service.service_id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
     let node_scope_exclusions_present = !node_scope_excluded_service_ids.is_empty();
 
     let no_visible_connections = visible.is_empty() && !node_scope_exclusions_present;

@@ -208,11 +208,51 @@ pub async fn select_slug_metadata(
             Err(error) => return Err(error),
         };
     let mut role_denied = false;
+    // Keep the one-owner shortcut. For multiple memberships, fetch candidates
+    // once and apply the original primary-org order and per-member ACLs below.
+    let mut candidates = if memberships.len() > 1 {
+        use crate::models::{service_pool, user_service};
+        let owners: Vec<_> = memberships.iter().map(|m| &m.org_user_id).collect();
+        let filter = doc! {"user_id": {"$in": owners}, "slug": slug, "is_active": true};
+        let services = async {
+            super::service_history::collection::<user_service::UserService>(
+                db,
+                user_service::COLLECTION_NAME,
+            )
+            .find(filter.clone())
+            .await?
+            .try_collect::<Vec<_>>()
+            .await
+        };
+        let pools = async {
+            db.collection::<service_pool::ServicePool>(service_pool::COLLECTION_NAME)
+                .find(filter.clone())
+                .await?
+                .try_collect::<Vec<_>>()
+                .await
+        };
+        let (services, pools) = tokio::try_join!(services, pools)?;
+        Some((
+            services
+                .into_iter()
+                .map(|s| (s.user_id.clone(), s))
+                .collect::<std::collections::HashMap<_, _>>(),
+            pools
+                .into_iter()
+                .map(|p| (p.user_id.clone(), p))
+                .collect::<std::collections::HashMap<_, _>>(),
+        ))
+    } else {
+        None
+    };
     for membership in memberships {
-        if let Some(service) =
+        let service = if let Some((services, _)) = &mut candidates {
+            services.remove(&membership.org_user_id)
+        } else {
             crate::services::user_service_service::find_by_slug(db, &membership.org_user_id, slug)
                 .await?
-        {
+        };
+        if let Some(service) = service {
             if !crate::services::user_service_service::role_can_proxy_service(
                 membership.role,
                 &service,
@@ -231,9 +271,12 @@ pub async fn select_slug_metadata(
             }
             return Ok(SlugMetadataRoute::Service(service.id));
         }
-        let Some(pool) =
+        let pool = if let Some((_, pools)) = &mut candidates {
+            pools.remove(&membership.org_user_id)
+        } else {
             service_pool_service::find_pool_by_slug(db, &membership.org_user_id, slug).await?
-        else {
+        };
+        let Some(pool) = pool else {
             continue;
         };
         if !membership.role.can_proxy() {
