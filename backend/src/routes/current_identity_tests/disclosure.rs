@@ -14,7 +14,7 @@ async fn me_identity_json_has_only_allowlisted_fields() {
     f.parent_update(&agent.id, doc! {"allowed_service_ids": ["granted"]})
         .await;
     let path = format!(
-        "{ME}?include=email,profile_config,capabilities,services&user_id={}",
+        "{IDENTITY}&include=email,profile_config,capabilities,services&user_id={}",
         Uuid::new_v4()
     );
     f.db.collection::<Document>(user_service::COLLECTION_NAME)
@@ -161,6 +161,14 @@ async fn me_identity_has_no_new_account_or_grant_writes() {
 fn me_identity_openapi_describes_both_response_shapes() {
     use utoipa::OpenApi;
     let document = serde_json::to_value(crate::api_docs::ApiDoc::openapi()).unwrap();
+    let view = document["paths"][ME]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "view")
+        .unwrap();
+    assert_eq!(view["in"], "query");
+    assert_eq!(view["required"], false);
     let response = &document["paths"][ME]["get"]["responses"]["200"];
     assert_eq!(
         response["content"]["application/json"]["schema"]["$ref"],

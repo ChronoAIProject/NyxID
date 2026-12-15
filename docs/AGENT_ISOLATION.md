@@ -38,10 +38,11 @@ Login credential labels combine the sanitized client hostname and requested prof
 
 ### Agent Key self identity
 
-`GET /users/me` accepts authenticated general-purpose Agent Keys and their
-login children. The [minimal response](API.md#get-apiv1usersme) identifies the
-parent and its owning subject. It reports the effective grants of that key
-only. Allow-all mode omits service IDs, and the scope and service lists remain
+`GET /users/me?view=identity` accepts authenticated general-purpose Agent Keys
+and their login children. Plain `GET /users/me` and other `view` values return
+HTTP 403 for Agent Keys. The [minimal response](API.md#get-apiv1usersme)
+identifies the parent and its owning subject. It reports the effective grants
+of that key only. Allow-all mode omits service IDs, and the scope and service lists remain
 ceilings on execution. The exact GET exception for conversation keys still
 requires the applicable organization and live-turn authority.
 

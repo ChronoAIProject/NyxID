@@ -169,7 +169,8 @@ configured limit.
 
 ### Agent Key identity
 
-`GET /api/v1/users/me` with an Agent Key returns `id`, `credential_type`
+`nyxid whoami` uses `GET /api/v1/users/me?view=identity` with an Agent Key.
+The response contains `id`, `credential_type`
 (`agent_key`), `agent_key_id`, `scopes`, `allow_all_services`,
 `allowed_service_ids`, and `status`. See the
 [API reference](https://github.com/ChronoAIProject/NyxID/blob/dev/docs/API.md#get-apiv1usersme)
