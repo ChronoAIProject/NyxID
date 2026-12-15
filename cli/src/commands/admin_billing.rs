@@ -1,5 +1,6 @@
 //! Human-only billing configuration, exact price inspection and readiness.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, bail};
 use chrono::{Duration, Utc};
@@ -9,7 +10,7 @@ use super::{billing_support as support, managed_billing};
 use crate::api::ApiClient;
 use crate::cli::{
     AdminBillingCommands, BillingConfigCommands, BillingLedgerCommands, BillingServiceCommands,
-    OutputFormat,
+    ModelAttemptCommands, OutputFormat,
 };
 
 pub async fn run(command: AdminBillingCommands) -> Result<()> {
@@ -77,6 +78,105 @@ pub async fn run(command: AdminBillingCommands) -> Result<()> {
         }
         AdminBillingCommands::Service { command } => run_service(command).await,
         AdminBillingCommands::Ledger { command } => run_ledger(command).await,
+        AdminBillingCommands::ModelAttempts { command } => run_model_attempts(command).await,
+    }
+}
+
+fn confirm_write_off(id: &str, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    write!(
+        output,
+        "Write off model attempt {id} and release its reservation permanently? [y/N] "
+    )?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes" | "YES") {
+        bail!("Write-off cancelled");
+    }
+    Ok(())
+}
+
+async fn run_model_attempts(command: ModelAttemptCommands) -> Result<()> {
+    const PATH: &str = "/admin/billing/model-attempts";
+    match command {
+        ModelAttemptCommands::List {
+            limit,
+            cursor,
+            auth,
+        } => {
+            let mut api = support::human_api(&auth).await?;
+            let mut url = format!("{PATH}?limit={limit}");
+            if let Some(cursor) = cursor {
+                url.push_str(&format!("&cursor={}", urlencoding::encode(&cursor)));
+            }
+            let page: Value = api.get(&url).await?;
+            let items = page["items"].as_array().context("Missing model attempts")?;
+            support::print(&page, auth.output, || {
+                let mut output = support::table(
+                    &[
+                        "Attempt",
+                        "Status",
+                        "Reason",
+                        "Model",
+                        "HTTP",
+                        "Age (s)",
+                        "Held credits",
+                    ],
+                    items.iter().map(|item| {
+                        [
+                            "attempt_id",
+                            "status",
+                            "reason",
+                            "public_model",
+                            "provider_status",
+                            "age_seconds",
+                            "held_credits",
+                        ]
+                        .iter()
+                        .map(|field| support::text(&item[*field]))
+                        .collect()
+                    }),
+                );
+                if let Some(next) = page["next_cursor"].as_str() {
+                    output.push_str(&format!("\nNext cursor: {next}"));
+                }
+                output
+            })
+        }
+        ModelAttemptCommands::WriteOff {
+            id,
+            reason,
+            yes,
+            auth,
+        } => {
+            support::require_human(&auth)?;
+            let id = support::uuid(&id)?;
+            if reason.trim().is_empty()
+                || reason.chars().count() > 256
+                || reason.chars().any(char::is_control)
+            {
+                bail!("Supply a single-line reason of 1 to 256 characters");
+            }
+            if !yes {
+                if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                    bail!("Pass --yes to confirm a non-interactive write-off");
+                }
+                confirm_write_off(&id, std::io::stdin().lock(), std::io::stderr().lock())?;
+            }
+            let mut api = support::human_api(&auth).await?;
+            let result: Value = api
+                .post(
+                    &format!("{PATH}/{id}/write-off"),
+                    &json!({"reason":reason.trim()}),
+                )
+                .await?;
+            support::print(&result, auth.output, || {
+                format!(
+                    "Wrote off model attempt {id} ({} credits)",
+                    support::text(&result["held_credits"])
+                )
+            })
+        }
     }
 }
 

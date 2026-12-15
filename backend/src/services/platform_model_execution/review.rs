@@ -62,9 +62,26 @@ struct Review {
     streaming: Option<bool>,
     provider_status: Option<u16>,
     created_at: Option<bson::DateTime>,
+    manual_review: bool,
+    over_daily_cap: bool,
 }
 
 impl Review {
+    fn review_status(&self) -> &'static str {
+        if self.over_daily_cap {
+            "over_cap"
+        } else if self.manual_review {
+            "daily_cap"
+        } else {
+            "waiting"
+        }
+    }
+
+    fn age(&self, now: chrono::DateTime<Utc>) -> Option<i64> {
+        self.created_at
+            .map(|created| (now - created.to_chrono()).num_seconds().max(0))
+    }
+
     fn id(&self) -> &str {
         if uuid::Uuid::parse_str(&self.id).is_ok() {
             &self.id
@@ -111,6 +128,109 @@ impl Review {
     }
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PendingPage {
+    pub items: Vec<PendingAttempt>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PendingAttempt {
+    pub attempt_id: String,
+    pub reason: String,
+    pub public_model: String,
+    pub provider_status: Option<u16>,
+    pub age_seconds: Option<i64>,
+    pub held_credits: Option<String>,
+    pub allowance_units: BTreeMap<String, String>,
+    pub status: String,
+}
+
+pub(crate) async fn list_pending(
+    db: &mongodb::Database,
+    limit: u32,
+    cursor: Option<&str>,
+) -> AppResult<PendingPage> {
+    if !(1..=SAMPLE as u32).contains(&limit) {
+        return Err(AppError::ValidationError(
+            "Limit must be between 1 and 20".into(),
+        ));
+    }
+    let mut filter = doc! {"state":"pending_review"};
+    if let Some(cursor) = cursor {
+        let invalid = || AppError::ValidationError("Invalid model attempt cursor".into());
+        let (time, id) = cursor.split_once(':').ok_or_else(invalid)?;
+        uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
+        let time = if time.is_empty() {
+            bson::Bson::Null
+        } else {
+            bson::Bson::DateTime(bson::DateTime::from_millis(
+                time.parse().map_err(|_| invalid())?,
+            ))
+        };
+        let later = if time == bson::Bson::Null {
+            doc! {"$type":"date"}
+        } else {
+            doc! {"$gt":&time}
+        };
+        filter.insert(
+            "$or",
+            vec![
+                doc! {"created_at":later},
+                doc! {"created_at":time,"_id":{"$gt":id}},
+            ],
+        );
+    }
+    let mut rows: Vec<Review> = db.collection::<Review>(ATTEMPTS)
+        .find(filter)
+        .projection(doc! {"created_at":1,"reason":1,"public_model":1,"provider_status":1,"manual_review":1,"over_daily_cap":1})
+        .sort(doc! {"created_at":1,"_id":1})
+        .limit(i64::from(limit)+1).await?.try_collect().await?;
+    let next_cursor = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last().map(|r| {
+            format!(
+                "{}:{}",
+                r.created_at
+                    .map(|d| d.timestamp_millis().to_string())
+                    .unwrap_or_default(),
+                r.id()
+            )
+        })
+    } else {
+        None
+    };
+    let ids = rows.iter().map(Review::id).collect::<Vec<_>>();
+    let mut holds = if ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        billing::stuck_requests::sample_holds(db, &ids).await
+    };
+    let now = Utc::now();
+    let items = rows
+        .iter()
+        .map(|r| {
+            let mut units = holds.remove(r.id()).unwrap_or_default();
+            PendingAttempt {
+                attempt_id: r.id().into(),
+                reason: r
+                    .reason
+                    .as_deref()
+                    .filter(|reason| REASONS.contains(reason))
+                    .unwrap_or(UNKNOWN)
+                    .into(),
+                public_model: r.model().into(),
+                provider_status: r.provider_status.filter(|s| (100..=599).contains(s)),
+                age_seconds: r.age(now),
+                held_credits: units.remove("credits").map(|v| v.to_string()),
+                allowance_units: units.into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+                status: r.review_status().into(),
+            }
+        })
+        .collect();
+    Ok(PendingPage { items, next_cursor })
+}
+
 pub(super) async fn transition(
     db: &mongodb::Database,
     filter: Document,
@@ -147,6 +267,7 @@ struct ReasonCount {
     reason: String,
     count: i64,
     manual_review: i64,
+    over_daily_cap: i64,
     oldest: Option<bson::DateTime>,
     newest: Option<bson::DateTime>,
 }
@@ -160,11 +281,12 @@ pub(crate) async fn diagnostics(
         .collection::<Document>(ATTEMPTS)
         .aggregate([
             doc! {"$match":{"state":"pending_review"}},
-            doc! {"$project":{"public_model":1,"provider_status":1,"created_at":1,"manual_review":1,
+            doc! {"$project":{"public_model":1,"provider_status":1,"created_at":1,"manual_review":1,"over_daily_cap":1,
             "reason":{"$cond":[{"$in":["$reason",REASONS.to_vec()]},"$reason",UNKNOWN]}}},
             doc! {"$facet":{
                 "counts":[{"$group":{"_id":"$reason","count":{"$sum":1},
                     "manual_review":{"$sum":{"$cond":[{"$eq":["$manual_review",true]},1,0]}},
+                    "over_daily_cap":{"$sum":{"$cond":[{"$eq":["$over_daily_cap",true]},1,0]}},
                     "oldest":{"$min":"$created_at"},"newest":{"$max":"$created_at"}}}],
                 "sample":[{"$sort":{"created_at":1,"_id":1}},{"$limit":SAMPLE}],
             }},
@@ -188,8 +310,10 @@ pub(crate) async fn diagnostics(
     let total: i64 = counts.iter().map(|c| c.count).sum();
     let manual: i64 = counts.iter().map(|c| c.manual_review).sum();
     let waiting = total - manual;
+    let over: i64 = counts.iter().map(|c| c.over_daily_cap).sum();
+    let daily = manual - over;
     let mut detail = format!(
-        "Pending attempts: {total}. Held for manual review due to the owner's daily cap: {manual}. Still waiting: {waiting}."
+        "Pending attempts: {total}. Above five credits: {over}. Awaiting daily budget: {daily}. Still waiting: {waiting}."
     );
     if let Some(count) = paused {
         detail.push_str(&format!(
@@ -224,10 +348,9 @@ pub(crate) async fn diagnostics(
         ),
     ];
     for row in &sample {
-        let age = row.created_at.map_or_else(
-            || UNKNOWN.into(),
-            |created| (now - created.to_chrono()).num_seconds().max(0).to_string(),
-        );
+        let age = row
+            .age(now)
+            .map_or_else(|| UNKNOWN.into(), |s| s.to_string());
         let held = holds.get(row.id()).map_or_else(
             || "held_credits=unknown".into(),
             |units| {
@@ -239,11 +362,12 @@ pub(crate) async fn diagnostics(
             },
         );
         lines.push(format!(
-            "attempt_id={} reason={} public_model={} provider_status={} age_seconds={age} {held}",
+            "attempt_id={} reason={} public_model={} provider_status={} age_seconds={age} {held} status={}",
             row.id(),
             row.reason.as_deref().unwrap_or(UNKNOWN),
             row.model(),
-            row.status()
+            row.status(),
+            row.review_status()
         ));
     }
     Ok(vec![billing::BillingStartupDiagnostic {
@@ -252,7 +376,7 @@ pub(crate) async fn diagnostics(
         code: "platform_model_usage_pending".into(),
         summary: "Platform model consumption needs review".into(),
         detail,
-        remediation: "Recover authoritative evidence or make an explicitly reviewed write-off. Never release unknown consumption or charge reservation estimates.".into(),
+        remediation: "Daily budget holds retry on a later UTC day. For holds above five credits, recover authoritative evidence or have an admin review the write-off.".into(),
         detected_at: now,
     }])
 }

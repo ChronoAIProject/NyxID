@@ -291,7 +291,7 @@ credit the source. The asset accounts are debit-normal.
 | `writeoff:grant_expired` | Expired grant credits                              |
 | `writeoff:grant_revoked` | Revoked grant credits                              |
 | `writeoff:topup_expired` | Expired purchased credits                          |
-| `writeoff:model_usage` | [Platform model review](PLATFORM_MODELS.md#pr-3-execution-contract) releases, offset by `platform:model_reservations` |
+| `writeoff:model_usage` | [Platform model review](PLATFORM_MODELS.md#pr-3-execution-contract) releases (`model_writeoff_capped`, `model_writeoff_uncapped`, `model_writeoff_reviewed`), offset by `platform:model_reservations` |
 | `opening_balance`        | Cutover balances and absorbed legacy deltas only   |
 
 Reservations do not move account balances. Model write-offs transfer the exact

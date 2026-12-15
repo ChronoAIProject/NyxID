@@ -4,7 +4,7 @@ pub(crate) mod adapters;
 pub(crate) mod certification;
 mod contract_usage;
 mod review;
-pub(crate) use review::diagnostics;
+pub(crate) use review::{PendingPage, diagnostics, list_pending};
 pub(crate) mod images;
 pub(crate) mod signatures;
 mod stream;
@@ -989,11 +989,11 @@ pub(crate) async fn consume(
 pub async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
     signatures::ensure_indexes(db).await?;
     db.collection::<Document>(ATTEMPTS)
-        .create_index(
-            mongodb::IndexModel::builder()
-                .keys(doc! {"state":1,"lease_until":1})
-                .build(),
-        )
+        .create_indexes([
+            doc! {"state":1,"lease_until":1},
+            doc! {"state":1,"created_at":1,"_id":1},
+            doc! {"state":1,"over_daily_cap":1,"last_review_at":1,"_id":1,"manual_review_day":1},
+        ].map(|keys| mongodb::IndexModel::builder().keys(keys).build()))
         .await?;
     Ok(())
 }

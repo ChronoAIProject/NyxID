@@ -20,6 +20,7 @@ import type {
 } from "@/schemas/admin-chain-verification";
 import { useAuthStore } from "@/stores/auth-store";
 import { canAdminWrite } from "@/types/api";
+import { ModelAttemptActions } from "./model-attempt-actions";
 
 const CHAIN_LABELS: Record<ChainVerifyStatus["chain"], string> = {
   get audit_log() { return translateUi("Audit Log Chain"); },
@@ -138,6 +139,7 @@ function DiagnosticEntry({
   readonly action?: boolean;
 }) {
   useUiTranslation();
+  const canWrite = canAdminWrite(useAuthStore((s) => s.user));
   return (
     <div className={action ? "space-y-2 text-14" : "space-y-2 text-14 text-muted-foreground"}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -150,6 +152,7 @@ function DiagnosticEntry({
       </div>
       <p className="text-muted-foreground">{diagnostic.detail}</p>
       <p>{diagnostic.remediation}</p>
+      {canWrite && diagnostic.code === "platform_model_usage_pending" ? <ModelAttemptActions /> : null}
       {diagnostic.technical_details ? (
         <details>
           <summary className="cursor-pointer">{translateUi("Details")}</summary>
