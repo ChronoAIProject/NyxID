@@ -3,13 +3,13 @@
 // macro recursion limit during test expansion.
 #![recursion_limit = "1024"]
 
-use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw};
+use axum::middleware as axum_mw;
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
-use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod api_docs;
+mod app_router;
 mod cleanup_cli;
 mod config;
 mod crypto;
@@ -1582,19 +1582,6 @@ async fn server_run(cli: Cli) {
         }
     });
 
-    // Create rate limiters
-    let global_rate_limiter = mw::rate_limit::create_rate_limiter(
-        state.db.clone(),
-        config.rate_limit_per_second,
-        config.rate_limit_burst,
-    );
-    let per_ip_rate_limiter = mw::rate_limit::create_per_ip_rate_limiter(
-        state.db.clone(),
-        "global_ip",
-        config.rate_limit_burst, // per-IP max requests per window
-        1,                       // 1-second window
-    );
-
     // NyxBot: destroy idle subagents and retry deferred team wake-ups.
     handlers::assistant_team::spawn_sweeps(state.clone());
     services::call_channels::coordinator::spawn_sweep(state.clone());
@@ -2137,87 +2124,12 @@ async fn server_run(cli: Cli) {
         }
     });
 
-    let allowed_origins = configured_cors_origins(&config);
-    tracing::info!(
-        origins = ?allowed_origins.iter().map(|h| h.to_str().unwrap_or("?")).collect::<Vec<_>>(),
-        "CORS allowed origins"
-    );
-
-    let cors = private_cors(allowed_origins);
-
-    // Build router — public OAuth routes get open CORS (per RFC 9207),
-    // private API routes get restricted CORS (FRONTEND_URL only).
     services::service_history::relay::start(state.db.clone());
     services::security_effect_service::start(state.db.clone(), state.encryption_keys.clone());
 
-    let (public_oauth, private_api) = routes::build_router_with_state(state.clone());
-
-    let csrf_state = state.clone();
-    let private_api = private_api.layer(cors).layer(axum_mw::from_fn_with_state(
-        csrf_state,
-        mw::csrf::browser_csrf_middleware,
-    ));
-    let device_code_rate_limiters = mw::rate_limit::DeviceCodeRateLimiters {
-        per_ip: state.device_code_ip_limiter.clone(),
-        per_pubkey: state.device_code_pubkey_limiter.clone(),
-        db: Some(state.db.clone()),
-        trusted_proxies: Arc::new(state.config.trusted_proxy_ips.clone()),
-    };
-    let trusted_proxy_ranges = Arc::new(state.config.trusted_proxy_ips.clone());
-    let rate_limit_exempt_ips =
-        mw::rate_limit::RateLimitExemptIps(Arc::new(state.config.rate_limit_exempt_ips.clone()));
-
-    // Global response-header policy (security headers + the SSE
-    // anti-buffering mark) wraps the FULLY MERGED router, so every route
-    // inherits it — public OAuth, `/api/v1`, proxy, LLM gateway, `/mcp`.
-    // Applying it to one branch, or merging a router after it, would
-    // silently exempt those routes.
     let internal_node_dispatch = state.node_dispatch.clone();
-    let public_backend_url = state.config.base_url.clone();
     let shutdown_state = state.clone();
-    let app = public_oauth
-        .merge(private_api)
-        .with_state(state)
-        .layer(DefaultBodyLimit::max(1_048_576))
-        .layer(axum_mw::from_fn_with_state::<
-            _,
-            _,
-            (
-                axum::extract::State<mw::rate_limit::DeviceCodeRateLimiters>,
-                axum::http::Request<axum::body::Body>,
-            ),
-        >(
-            device_code_rate_limiters,
-            mw::rate_limit::device_code_rate_limit_middleware,
-        ))
-        .layer(axum_mw::from_fn(mw::rate_limit::rate_limit_middleware))
-        // Derive `TelemetryContext` from the `X-NyxID-Client` headers on
-        // every request and stash it in request extensions so handlers
-        // can read it when they emit events. Header-only; the
-        // `surface="agent"` override for api-key auth happens at emit
-        // time in `emit_event` (see `docs/TELEMETRY.md` §5.1).
-        .layer(axum_mw::from_fn(mw::telemetry::telemetry_mw))
-        .layer(Extension(per_ip_rate_limiter))
-        .layer(Extension(global_rate_limiter))
-        .layer(Extension(trusted_proxy_ranges))
-        .layer(Extension(rate_limit_exempt_ips));
-    let app = mw::request_metrics::with_request_trace(
-        app,
-        config
-            .metrics_bind_addr
-            .as_ref()
-            .map(|_| shutdown_state.jobs.requests.clone()),
-    );
-    let app = app.layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
-    // Wrap last so early middleware errors (including rate limits) receive
-    // the same deployment-controlled policy as handler responses.
-    let app = mw::security_headers::with_response_headers_for_origin(app, &public_backend_url)
-        .expect("BASE_URL must be a valid public HTTP(S) URL without credentials")
-        .layer(axum_mw::from_fn_with_state(
-            shutdown_state.shutdown.clone(),
-            mw::shutdown::track,
-        ))
-        .layer(axum_mw::map_request(handlers::proxy::ingress::stamp));
+    let app = app_router::build(state);
 
     // Bind all listeners before serving. Internal routes never enter the
     // public router and therefore cannot be exposed by an ingress path rule.
@@ -2709,69 +2621,6 @@ async fn run_promote_admin(db: &mongodb::Database, email: &str) {
     }
 }
 
-fn configured_cors_origins(
-    config: &AppConfig,
-) -> std::collections::HashSet<axum::http::HeaderValue> {
-    // Build set of allowed CORS origins: frontend_url + any extra from CORS_ALLOWED_ORIGINS
-    let mut allowed_origins: std::collections::HashSet<axum::http::HeaderValue> =
-        std::collections::HashSet::new();
-    allowed_origins.insert(config.frontend_url.parse().expect("Invalid FRONTEND_URL"));
-    for origin in config
-        .cors_allowed_origins
-        .iter()
-        .chain(&config.domain_aliases.frontend_urls)
-    {
-        if let Ok(hv) = origin.parse() {
-            allowed_origins.insert(hv);
-        } else {
-            tracing::warn!(origin, "Ignoring invalid CORS_ALLOWED_ORIGINS entry");
-        }
-    }
-    allowed_origins
-}
-
-fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderValue>) -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin, _| {
-            allowed_origins.contains(origin)
-        }))
-        .allow_methods(AllowMethods::list([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::PUT,
-            axum::http::Method::DELETE,
-            axum::http::Method::PATCH,
-            axum::http::Method::OPTIONS,
-        ]))
-        .allow_headers(AllowHeaders::list([
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::AUTHORIZATION,
-            axum::http::header::ACCEPT,
-            axum::http::header::ORIGIN,
-            axum::http::header::COOKIE,
-            "DPoP".parse().unwrap(),
-            "X-User-Email".parse().unwrap(),
-            "X-User-Display-Name".parse().unwrap(),
-            "X-API-Key".parse().unwrap(),
-            "X-NyxID-Client".parse().unwrap(),
-            "X-NyxID-Client-Version".parse().unwrap(),
-            "X-NyxID-Chat-Capabilities".parse().unwrap(),
-            "X-NyxID-Analytics".parse().unwrap(),
-            "X-NyxID-Analytics-Account".parse().unwrap(),
-            "DNT".parse().unwrap(),
-            "X-NyxID-Account-Deletion-Policy".parse().unwrap(),
-        ]))
-        .expose_headers([
-            axum::http::HeaderName::from_static(mw::assistant_trace::TRACE_HEADER),
-            axum::http::HeaderName::from_static(handlers::invocation_diagnostics::HANDLE_HEADER),
-            axum::http::HeaderName::from_static(handlers::invocation_diagnostics::EXPIRES_HEADER),
-            axum::http::HeaderName::from_static(turn_trace::REQUEST_HEADER),
-        ])
-        .allow_credentials(AllowCredentials::predicate(|_, request| {
-            request.uri.path() != "/api/v1/public/skill-templates"
-        }))
-}
-
 #[cfg(test)]
 mod tests {
     //! Tests for startup-time helpers that sit in `main.rs`.
@@ -2785,6 +2634,7 @@ mod tests {
     //! time.
 
     use super::*;
+    use crate::app_router::{configured_cors_origins, private_cors};
 
     #[tokio::test]
     async fn round2_broker_background_refresh_starts_immediately() {
