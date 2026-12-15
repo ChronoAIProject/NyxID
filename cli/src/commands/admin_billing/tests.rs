@@ -8,6 +8,69 @@ use wiremock::{
 };
 
 const ID: &str = "00000000-0000-4000-8000-000000000001";
+
+#[test]
+fn model_attempt_requires_reason_and_affirmative_confirmation() {
+    let args = [
+        "nyxid",
+        "admin",
+        "billing",
+        "model-attempts",
+        "write-off",
+        ID,
+    ];
+    assert!(Cli::try_parse_from(args).is_err());
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--reason", "verified", "--yes"])).is_ok());
+    for answer in ["", "\n", "no\n"] {
+        assert!(confirm_write_off(ID, answer.as_bytes(), Vec::new()).is_err());
+    }
+    let mut prompt = Vec::new();
+    confirm_write_off(ID, &b"yes\n"[..], &mut prompt).unwrap();
+    assert!(String::from_utf8(prompt).unwrap().contains(ID));
+}
+
+#[tokio::test]
+async fn model_attempt_commands_page_and_write_off() {
+    let server = MockServer::start().await;
+    let url = "/api/v1/admin/billing/model-attempts";
+    Mock::given(method("GET"))
+        .and(path(url))
+        .and(query_param("limit", "2"))
+        .and(query_param("cursor", "a:b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"items":[{"attempt_id":ID,"held_credits":"5.818"}],"next_cursor":null}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{url}/{ID}/write-off")))
+        .and(body_json(json!({"reason":"verified"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"attempt_id":ID,"held_credits":"5.818"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    for command in [
+        ModelAttemptCommands::List {
+            limit: 2,
+            cursor: Some("a:b".into()),
+            auth: mock_auth(server.uri()),
+        },
+        ModelAttemptCommands::WriteOff {
+            id: ID.into(),
+            reason: "verified".into(),
+            yes: true,
+            auth: mock_auth(server.uri()),
+        },
+    ] {
+        run(AdminBillingCommands::ModelAttempts { command })
+            .await
+            .unwrap();
+    }
+}
 fn fixture(name: &str) -> Value {
     let raw = match name {
         "config" => include_str!("../../../tests/fixtures/billing/config.json"),
