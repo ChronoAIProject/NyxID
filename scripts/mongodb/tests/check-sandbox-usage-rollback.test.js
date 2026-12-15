@@ -67,8 +67,8 @@ test("rollback preflight on a local replica set", async (suite) => {
 
   const meterStates = [
     ["outstanding", { lago_acked: false }],
-    ["dead-lettered", { lago_acked: false, lago_dead_letter: "fixture" }],
-    ["accepted without acknowledgement", { lago_acked: false, lago_push_attempts: 1 }],
+    ["dead-lettered", { lago_acked: false, status: "dead_letter", last_error: "fixture" }],
+    ["accepted without acknowledgement", { lago_acked: false, attempt: 1 }],
     ["partially delivered", { lago_acked: true }],
     ["fully delivered before refresh", { lago_acked: true }],
   ];
