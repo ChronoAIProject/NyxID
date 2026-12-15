@@ -11,6 +11,8 @@ use crate::{
     test_utils::test_membership,
 };
 
+mod conversation_detail_reads;
+
 async fn bind_conversation(
     f: &Fixture,
     parent: &str,
