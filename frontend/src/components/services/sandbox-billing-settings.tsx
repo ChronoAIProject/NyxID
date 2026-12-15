@@ -39,7 +39,7 @@ export function SandboxBillingSettings({
   return (
     <section className="mt-6 space-y-3 rounded-lg border border-border p-4">
       <h2 className="type-row-title">{translateUi("Sandbox billing")}</h2>
-      <p className="text-13 text-muted-foreground">{translateUi("Choose the trusted account that requests prepaid Sandbox windows and submits usage evidence. Admission follows the CMA Sandbox billing feature flag.")}</p>
+      <p className="text-13 text-muted-foreground">{translateUi("Choose the trusted account for prepaid Sandbox windows or raw usage evidence. Admission follows the CMA Sandbox billing feature flag.")}</p>
       {query.isPending ? (
         <p className="text-13">{translateUi("Loading Sandbox settings…")}</p>
       ) : query.isError ? (
@@ -74,12 +74,19 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
     },
   });
   const selected = form.watch("producer");
-  const eligible = (accounts.data?.service_accounts ?? []).filter(
-    (account) =>
+  const eligible = (accounts.data?.service_accounts ?? []).filter((account) => {
+    const scopes = account.allowed_scopes.split(/\s+/);
+    const paidWindows = scopes.includes("billing:sandbox:write");
+    const rawEvidence =
+      scopes.includes("billing:sandbox-usage:read") &&
+      scopes.includes("billing:sandbox-usage:write");
+
+    return (
       account.is_active &&
       (account.purpose ?? "general") === "general" &&
-      account.allowed_scopes.split(/\s+/).includes("billing:sandbox:write"),
-  );
+      (paidWindows || rawEvidence)
+    );
+  });
   const stale = revision !== settings.revision;
   async function save(value: SandboxProducerForm) {
     try {
@@ -158,7 +165,7 @@ function ProducerEditor({ settings }: { readonly settings: Settings }) {
             >{translateUi("Retry")}</Button>
           </p>
         )}
-        <p className="text-13 text-muted-foreground">{translateUi("Only active General accounts with billing:sandbox:write are eligible. Saving restricts account and credential management to platform admins. When unset, Sandbox billing requests are refused. Submit evidence for funded windows before replacing the producer; rotate its credentials to keep the same identity.")}</p>
+        <p className="text-13 text-muted-foreground">{translateUi("Active General accounts qualify with billing:sandbox:write for paid windows or with both billing:sandbox-usage:read and billing:sandbox-usage:write for raw evidence. Each API requires its own scope on the token and live account. Saving restricts account and credential management to platform admins. When unset, Sandbox billing requests are refused. Submit evidence for funded windows before replacing the producer. Rotate its credentials to keep the same identity.")}</p>
         {form.formState.errors.root && (
           <p role="alert" className="text-13 text-destructive">
             {form.formState.errors.root.message}

@@ -85,6 +85,66 @@ async fn producer_settings_are_audited_protected_and_revision_fenced() {
 }
 
 #[tokio::test]
+async fn producer_settings_require_paid_window_scope_or_both_raw_scopes() {
+    use crate::services::billing::sandbox_usage;
+
+    let f = fixture("sandbox_settings_scope_options").await;
+    let accounts = f.db.collection::<Document>("service_accounts");
+    let cleared = set_producer(&f, None, 1).await.unwrap();
+    let raw_scopes = format!(
+        "{}\t\n {}",
+        sandbox_usage::READ_SCOPE,
+        sandbox_usage::WRITE_SCOPE
+    );
+    for (scopes, purpose, active) in [
+        (sandbox_usage::READ_SCOPE, "general", true),
+        (sandbox_usage::WRITE_SCOPE, "general", true),
+        ("proxy", "general", true),
+        ("billing:*", "general", true),
+        (raw_scopes.as_str(), "general", false),
+        (raw_scopes.as_str(), "curation", true),
+    ] {
+        accounts
+            .update_one(
+                doc! {"_id": &f.producer.id},
+                doc! {"$set": {"allowed_scopes": scopes, "purpose": purpose, "is_active": active}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                set_producer(&f, Some(&f.producer.id), cleared.revision).await,
+                Err(AppError::ValidationError(_))
+            ),
+            "unexpected acceptance for {scopes:?}, {purpose}, active={active}"
+        );
+    }
+    let mut revision = cleared.revision;
+    for scopes in [WRITE_SCOPE, raw_scopes.as_str()] {
+        accounts
+            .update_one(
+                doc! {"_id": &f.producer.id},
+                doc! {"$set": {"allowed_scopes": scopes, "purpose": "general", "is_active": true}},
+            )
+            .await
+            .unwrap();
+        let saved = set_producer(&f, Some(&f.producer.id), revision)
+            .await
+            .unwrap();
+        assert_eq!(saved.revision, revision + 1);
+        assert_eq!(
+            saved.authorized_producer_service_account_id.as_deref(),
+            Some(f.producer.id.as_str())
+        );
+        revision = set_producer(&f, None, saved.revision)
+            .await
+            .unwrap()
+            .revision;
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn producer_changes_preserve_unreported_windows_and_existing_fences() {
     let f = fixture("sandbox_settings_liability").await;
     let input = request(&f, 2).await;
