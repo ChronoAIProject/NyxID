@@ -213,6 +213,45 @@ async fn me_identity_delegated_account_read_preserves_profile() {
 }
 
 #[tokio::test]
+async fn me_identity_rejects_mixed_account_and_api_key_credentials() {
+    let f = Fixture::new().await;
+    let (session, bearer) = f.assured_credentials().await;
+    let delegated = jwt::generate_delegated_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &Uuid::parse_str(&f.owner.id).unwrap(),
+        "account:read",
+        "identity-client",
+        60,
+        None,
+    )
+    .unwrap();
+    let agent = f.key("proxy", false).await;
+    let invalid = format!("nyxid_ag_{}", Uuid::new_v4().simple());
+    for key in [agent.full_key.as_str(), invalid.as_str()] {
+        for credential in [
+            Credential::CookieAndHeader(&session, key),
+            Credential::BearerAndHeader(&bearer, key),
+            Credential::BearerAndHeader(&delegated, key),
+        ] {
+            let reply = f.send(Method::GET, ME, credential).await;
+            reply.refused(StatusCode::FORBIDDEN);
+            let denial = reply.json();
+            assert_eq!(
+                denial["message"],
+                "Forbidden: API keys cannot access this endpoint"
+            );
+            assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
+            assert_eq!(denial["details"]["credential_type"], "api_key");
+        }
+    }
+    f.send(Method::GET, ME, Credential::Header(&agent.full_key))
+        .await
+        .identity(minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn me_identity_other_credential_types_remain_denied() {
     let f = Fixture::new().await;
     let owner = Uuid::parse_str(&f.owner.id).unwrap();

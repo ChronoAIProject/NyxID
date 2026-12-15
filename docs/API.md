@@ -1320,6 +1320,8 @@ GETs, receive the same full account profile. The delegated scope applies only
 to eligible non-upgrade GETs. A missing scope returns HTTP 403 with
 `details.reason: insufficient_scope`. Delegated HEAD, PUT and DELETE on this
 path return HTTP 403 with `details.reason: credential_type_unsupported`.
+When an account credential authenticates and `X-API-Key` is also present,
+the endpoint returns the existing HTTP 403 API-key credential refusal.
 
 **Account profile response (200), excerpt:**
 

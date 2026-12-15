@@ -150,6 +150,12 @@ impl Fixture {
             Credential::Cookie(value) => {
                 request.header(header::COOKIE, format!("nyx_session={value}"))
             }
+            Credential::BearerAndHeader(bearer, key) => request
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("x-api-key", key),
+            Credential::CookieAndHeader(cookie, key) => request
+                .header(header::COOKIE, format!("nyx_session={cookie}"))
+                .header("x-api-key", key),
             Credential::Absent => request,
         };
         let response = self
@@ -167,6 +173,38 @@ impl Fixture {
 
     async fn get(&self, value: &str) -> Reply {
         self.send(Method::GET, ME, Credential::Bearer(value)).await
+    }
+
+    async fn assured_credentials(&self) -> (String, String) {
+        let owner = Uuid::parse_str(&self.owner.id).unwrap();
+        let session = token_service::create_session_with_transaction_and_assurance(
+            &self.db,
+            &self.owner.id,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let bearer = jwt::generate_access_token(
+            &self.state.jwt_keys,
+            &self.state.config,
+            &owner,
+            "openid",
+            Some(&jwt::RbacClaimData {
+                roles: None,
+                groups: None,
+                permissions: None,
+                sid: Some(session.session_id),
+            }),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        (session.session_token, bearer)
     }
 
     async fn account_profile(&self) -> Reply {
@@ -212,6 +250,8 @@ enum Credential<'a> {
     Bearer(&'a str),
     Header(&'a str),
     Cookie(&'a str),
+    BearerAndHeader(&'a str, &'a str),
+    CookieAndHeader(&'a str, &'a str),
     Absent,
 }
 
@@ -375,43 +415,13 @@ async fn me_identity_invalid_revoked_and_expired_are_unauthorized() {
 #[tokio::test]
 async fn me_identity_human_cookie_and_bearer_preserve_profile() {
     let f = Fixture::new().await;
-    let owner = Uuid::parse_str(&f.owner.id).unwrap();
-    let session = token_service::create_session_with_transaction_and_assurance(
-        &f.db,
-        &f.owner.id,
-        None,
-        None,
-        None,
-        true,
-    )
-    .await
-    .unwrap();
-    let bearer = jwt::generate_access_token(
-        &f.state.jwt_keys,
-        &f.state.config,
-        &owner,
-        "openid",
-        Some(&jwt::RbacClaimData {
-            roles: None,
-            groups: None,
-            permissions: None,
-            sid: Some(session.session_id),
-        }),
-        None,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let (session, bearer) = f.assured_credentials().await;
     let legacy = f.account_profile().await;
     let body = legacy.json();
     assert_eq!(body["role"], "admin");
     assert_eq!(body["capabilities"]["manage_catalog"], true);
     assert!(body.get("credential_type").is_none());
-    for credential in [
-        Credential::Cookie(&session.session_token),
-        Credential::Bearer(&bearer),
-    ] {
+    for credential in [Credential::Cookie(&session), Credential::Bearer(&bearer)] {
         let reply = f.send(Method::GET, ME, credential).await;
         assert_eq!(reply.status, legacy.status);
         assert_eq!(reply.headers, legacy.headers);
