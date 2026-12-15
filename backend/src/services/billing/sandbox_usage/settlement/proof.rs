@@ -89,7 +89,9 @@ impl BillingService {
             && row.sequence > selection.fence_sequence
             && start < fact.end_ms.bson()
         {
-            cards = cards_for_interval(db, start, fact.end_ms.bson(), None).await?;
+            cards = cards_for_interval(db, start, fact.end_ms.bson(), None)
+                .await
+                .hold(Reason::ProviderUnproven)?;
         }
         async {
             for (metric, previous) in selection.prior {

@@ -122,10 +122,19 @@ async fn hold_reasons_cover_proof_and_commit() {
     check_hold(&f, &stream, &event, Reason::DebitIneligible).await;
 
     set_balance(&f, Credits::from_whole(10)).await;
+    let rates = f.db.collection::<Document>(RATES);
+    let card = rates
+        .find_one_and_delete(doc! {"version":1_i64})
+        .await
+        .unwrap()
+        .unwrap();
+    check_hold(&f, &stream, &event, Reason::ProviderUnproven).await;
+    rates.insert_one(card).await.unwrap();
+
     retry_raw_event(&f, event["event_id"].as_str().unwrap()).await;
     let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    assert_settled(
+    let settled = assert_settled(
         &f,
         &before,
         &event,
@@ -134,6 +143,12 @@ async fn hold_reasons_cover_proof_and_commit() {
         Outcome::Applied(FULL_QUANTITIES),
     )
     .await;
+    assert_eq!(
+        event_row(&f, &event).await.financial_status,
+        FinancialStatus::Applied
+    );
+    assert!(!stream.billing.apply_sandbox_usage().await.unwrap());
+    settled.assert_unchanged(&f).await;
 
     let mut correction = event.clone();
     correction["event_id"] = json!(Uuid::new_v4().to_string());
