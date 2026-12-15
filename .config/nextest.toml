@@ -140,6 +140,7 @@ threads-required = "num-cpus"
 [[profile.ci.overrides]]
 filter = """
 test(db::index_tests::races::) |
+test(=services::admin_audit_service::tests::audit_read_time_limits_are_retryable) |
 test(::causal::decisions_see_the_pending_approval_during_a_concurrent_insert) |
 test(handlers::oauth::tests::round3_) |
 test(=tests::round2_stale_permissive_broker_read_failure_is_retryable) |

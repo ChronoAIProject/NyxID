@@ -413,6 +413,120 @@ async fn personal_specialist_platform_models_use_live_picker_authority_and_exact
 }
 
 #[tokio::test]
+async fn own_models_respect_live_catalog_key_eligibility() {
+    use crate::models::downstream_service::{
+        PlatformKeyAudience, PlatformKeyConfig, test_helpers::dummy_service,
+    };
+    use crate::services::{inference_service, platform_key_service};
+
+    let (state, _, _, _) = setup().await;
+    enable(&state).await;
+    let db = &state.db;
+    let agent = team::ensure_nyxbot(db, PERSON).await.unwrap();
+    let catalog = db.collection::<DownstreamService>("downstream_services");
+    let mut provider = dummy_service();
+    provider.slug = "llm-openai".into();
+    provider.auth_method = "bearer".into();
+    provider.credential_encrypted = uuid::Uuid::new_v4().as_bytes().to_vec();
+    provider.platform_key = Some(PlatformKeyConfig {
+        enabled: true,
+        audience: PlatformKeyAudience::Public,
+        ..Default::default()
+    });
+    provider.inference = inference_service::default_inference(&provider.slug);
+    assert!(
+        platform_key_service::available(db, &provider, PERSON)
+            .await
+            .unwrap()
+    );
+    catalog.insert_one(&provider).await.unwrap();
+
+    let mut ordinary = dummy_service();
+    ordinary.id = "ordinary".into();
+    ordinary.slug = "llm-anthropic".into();
+    let mut legacy = bson::to_document(&ordinary).unwrap();
+    legacy.insert("inference", doc! {"wire_protocol":"anthropic_messages"});
+    db.collection::<Document>("downstream_services")
+        .insert_one(legacy)
+        .await
+        .unwrap();
+    let mut operated = provider.clone();
+    operated.id = "operated".into();
+    operated.slug = "operator-model".into();
+    operated.inference = inference_service::default_inference("llm-deepseek");
+    catalog.insert_one(&operated).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut connection = test_utils::test_user_service(
+        &id,
+        PERSON,
+        "model-key",
+        "endpoint",
+        Some(&operated.id),
+        Some("node"),
+    );
+    connection.api_key_id = Some("key".into());
+    connection.auth_method = "bearer".into();
+    db.collection::<Document>("user_api_keys")
+        .insert_one(doc! {"_id":"key","user_id":PERSON,"status":"active"})
+        .await
+        .unwrap();
+    db.collection("user_endpoints")
+        .insert_one(test_utils::test_user_endpoint(
+            "endpoint",
+            PERSON,
+            "Model",
+            "https://model.example.test",
+            None,
+            Some(&operated.id),
+        ))
+        .await
+        .unwrap();
+    db.collection("user_services")
+        .insert_one(connection)
+        .await
+        .unwrap();
+    let declaration: own::Declaration = serde_json::from_value(json!({
+        "protocol":"openai_completions","models":["team/model-A"]
+    }))
+    .unwrap();
+    own::save(db, PERSON, &id, declaration.clone())
+        .await
+        .unwrap();
+    let list = serde_json::to_value(own::list(db, PERSON, &agent, None).await.unwrap()).unwrap();
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == operated.slug)
+        .unwrap();
+    let model = entry["connections"][0]["models"][0]["id"].as_str().unwrap();
+    own::resolve(db, PERSON, model).await.unwrap();
+
+    catalog
+        .update_one(
+            doc! {"_id":&operated.id},
+            doc! {"$set":{"inference.accepts_own_keys":false}},
+        )
+        .await
+        .unwrap();
+    let list = serde_json::to_value(own::list(db, PERSON, &agent, None).await.unwrap()).unwrap();
+    let providers = list.as_array().unwrap();
+    assert!(providers.iter().any(|p| p["slug"] == ordinary.slug));
+    assert!(providers.iter().any(|p| p["slug"] == provider.slug));
+    assert!(providers.last().unwrap()["slug"].is_null());
+    assert!(!providers.iter().any(|p| p["slug"] == operated.slug));
+    assert!(matches!(
+        own::resolve(db, PERSON, model).await,
+        Err(AppError::AssistantModelUnavailable)
+    ));
+    assert!(matches!(
+        own::save(db, PERSON, &id, declaration).await,
+        Err(AppError::AssistantModelUnavailable)
+    ));
+    cleanup(&state).await;
+}
+
+#[tokio::test]
 async fn own_models_flag_off_catalog_protocol_and_excluded_lanes() {
     let (state, _, _, _) = setup().await;
     let mut agent = team::ensure_nyxbot(&state.db, PERSON).await.unwrap();

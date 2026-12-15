@@ -299,12 +299,16 @@ fn execute_service_response<'a>(
             Err(_) => AppError::NodeProxyTimeout.into_response(),
         };
         let status = response.status().as_u16();
-        let headers: Vec<_> = response
-            .headers()
+        // Machine calls execute the proxy directly, outside the public router.
+        let mut forwarded = axum::http::HeaderMap::new();
+        for (name, value) in response.headers() {
+            if nyxid_machine::gateway::should_forward_response_header(name.as_str(), status) {
+                forwarded.append(name.clone(), value.clone());
+            }
+        }
+        nyxid_service_adapters::response_cache::prevent_shared_caching(&mut forwarded);
+        let headers: Vec<_> = forwarded
             .iter()
-            .filter(|(k, _)| {
-                nyxid_machine::gateway::should_forward_response_header(k.as_str(), status)
-            })
             .filter_map(|(k, v)| {
                 v.to_str()
                     .ok()

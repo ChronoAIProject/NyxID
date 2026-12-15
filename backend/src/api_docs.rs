@@ -86,7 +86,7 @@
         crate::handlers::channel_connect_links::telegram_start,
         crate::handlers::channel_connect_links::retry,
         // Hosted Connect Links
-        crate::handlers::connect_links::create_connect_link,
+        crate::handlers::connect_links::create_hosted_link,
         crate::handlers::connect_links::get_connect_link,
         crate::handlers::connect_links::cancel_connect_link,
         crate::handlers::connect_links::preview_connect_link,
@@ -161,6 +161,8 @@
         crate::handlers::billing::get_turn_usage,
         crate::handlers::billing::work_export::export,
         crate::handlers::admin_billing::release_profile_tax_guard,
+        crate::handlers::admin_billing::list_model_attempts,
+        crate::handlers::admin_billing::write_off_model_attempt,
         crate::handlers::admin_billing::reverify_country_tax,
         crate::handlers::admin_billing::list_fx_rates,
         crate::handlers::admin_billing::create_fx_rate,
@@ -299,6 +301,9 @@
             crate::handlers::keys::DeleteKeyResponse,
             // Hosted Connect Links
             crate::handlers::connect_links::CreateConnectLinkRequest,
+            crate::handlers::connect_links::HostedLinkRequest,
+            crate::handlers::connect_links::CreateCustomLinkRequest,
+            crate::handlers::connect_links::CustomHttpConnection,
             crate::handlers::connect_links::CreateConnectLinkResponse,
             crate::handlers::connect_links::PreviewConnectLinkRequest,
             crate::handlers::connect_links::PreviewConnectLinkResponse,

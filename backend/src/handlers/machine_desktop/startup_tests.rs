@@ -175,11 +175,14 @@ async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
         )
         .await,
     );
-    let node = machines::node(&f, &f.owner).await;
+    let mut node = machines::node(&f, &f.owner).await;
+    node.machine.as_mut().unwrap().takeover_correlation = true;
     let (peer, mut requests) = machines::peer(&f, &node, json!({"streaming":true})).await;
     let (mut socket, server, _) = upgrade_client(&mut f, &node).await;
     let connected: Value =
         serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(connected["task_handoff_note"], true);
+    assert_eq!(connected["takeover_correlation"], true);
     let id = Uuid::parse_str(connected["session_id"].as_str().unwrap()).unwrap();
     socket
         .send(ClientMessage::Text(
@@ -194,6 +197,7 @@ async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
                 assert_eq!(request.parameters["viewer_id"], connected["viewer_id"]);
                 assert_eq!(request.parameters["session_id"], connected["session_id"]);
                 assert_eq!(request.parameters["owner"], true);
+                assert!(request.parameters.get("takeover_id").is_none());
                 break;
             }
         }
@@ -210,6 +214,8 @@ async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
                 }
                 if state["type"] == "state" && state["controls"] == true {
                     assert_eq!(state["controller"], "owner");
+                    assert_eq!(state["grant_id"], "1");
+                    assert!(state.get("takeover_id").is_none());
                     break;
                 }
             }
@@ -253,6 +259,35 @@ async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
     })
     .await
     .unwrap();
+    let request_id = Uuid::new_v4();
+    socket
+        .send(ClientMessage::Text(
+            json!({
+                "type": "hand_back",
+                "task_note": {
+                    "request_id": request_id, "turn_id": Uuid::new_v4(),
+                    "desktop_session_id": id, "text": "Selected the folder.",
+                },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let message = next(&mut socket).await;
+        let response: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_ne!(response["type"], "error");
+        if response["type"] == "hand_back_note" {
+            assert_eq!(response["request_id"], request_id.to_string());
+            assert_eq!(response["outcome"], "unavailable");
+            assert!(response.get("takeover_id").is_none());
+            break;
+        }
+    }
+    let desktop = desktop::get(&f.state.db, &node.id).await.unwrap().unwrap();
+    assert_eq!(desktop.status, "agent");
+    assert!(desktop.task_note_until.is_none());
     server.abort();
     peer.abort();
     f.state.db.drop().await.unwrap();

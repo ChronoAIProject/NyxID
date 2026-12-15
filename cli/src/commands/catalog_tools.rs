@@ -254,10 +254,9 @@ fn format_price(price: &Value) -> String {
     if price == "free" || price.is_null() {
         return "Free".into();
     }
-    format!(
-        "{} credits / {}",
+    super::billing_units::display_price(
+        price["metric"].as_str().unwrap_or("requests"),
         price["credits_per_unit"].as_str().unwrap_or("?"),
-        price["metric"].as_str().unwrap_or("request")
     )
 }
 /// Effective platform price of one operation: its synced price, else the base.
@@ -437,7 +436,7 @@ mod tests {
         assert_eq!(format_price(&json!("free")), "Free");
         assert_eq!(
             format_price(&json!({"credits_per_unit":"0.012","metric":"requests"})),
-            "0.012 credits / requests"
+            "0.012 credits / request"
         );
         let tool = json!({
             "pricing": {"platform": {"metric": "requests", "credits_per_unit": "0.1", "operations": [

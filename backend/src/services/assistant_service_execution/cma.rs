@@ -18,7 +18,7 @@ pub(crate) fn credential_setup_result(
     if code != Some("sandbox_credential_setup_required") {
         return None;
     }
-    let mut url = url::Url::parse(&service.base_url).ok()?;
+    let url = url::Url::parse(&service.base_url).ok()?;
     if !matches!(url.scheme(), "https" | "http")
         || url.host_str().is_none()
         || !url.username().is_empty()
@@ -28,11 +28,8 @@ pub(crate) fn credential_setup_result(
     {
         return None;
     }
-    url.path_segments_mut()
-        .ok()?
-        .pop_if_empty()
-        .extend(["auth", "login"]);
-    Some(serde_json::json!({"error":"sandbox_credential_setup_required","login_url":url.as_str(),"message":format!("Sign in once at {url}, then retry the original request with the same Idempotency-Key."),"instructions":"Keep the exact original request body and Idempotency-Key. Do not silently create a new request or change its parent. If CMA rejects the same-key recovery after login, report the compatibility error."}).to_string())
+    let url = crate::services::assistant_cma_gateway::credential_login_url(url);
+    Some(serde_json::json!({"error":"sandbox_credential_setup_required","login_url":url,"message":format!("Sign in once at {url}, then retry the original request with the same Idempotency-Key."),"instructions":"Keep the exact original request body and Idempotency-Key. Do not silently create a new request or change its parent. If CMA rejects the same-key recovery after login, report the compatibility error."}).to_string())
 }
 #[cfg(test)]
 mod tests {

@@ -304,6 +304,7 @@ pub async fn services(
             if pool.member_contract == crate::models::service_pool::PoolMemberContract::AiChat {
                 Some(ServiceInference {
                     wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+                    accepts_own_keys: true,
                     model_list: false,
                     realtime: false,
                     voice: None,
@@ -868,6 +869,7 @@ mod tests {
             slug: "custom-company-model".into(),
             inference: Some(ServiceInference {
                 wire_protocol: InferenceWireProtocol::AnthropicMessages,
+                accepts_own_keys: true,
                 model_list: false,
                 realtime: false,
                 voice: None,

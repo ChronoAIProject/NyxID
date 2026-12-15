@@ -865,6 +865,7 @@ pub async fn create_key(
         oauth_client_credentials,
         hosted_mode,
         None,
+        None,
     )
     .await
 }
@@ -916,12 +917,13 @@ pub async fn create_key_with_service_id(
         oauth_client_credentials,
         hosted_mode,
         Some(service_id),
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_key_inner(
+pub(super) async fn create_key_inner(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
@@ -942,6 +944,7 @@ async fn create_key_inner(
     oauth_client_credentials: OauthClientCredentialsInput<'_>,
     hosted_mode: bool,
     reserved_service_id: Option<&str>,
+    hosted_link: Option<&crate::models::connect_link::ConnectLink>,
 ) -> AppResult<CreateKeyResult> {
     let node_id = node_id.filter(|nid| !nid.is_empty());
     if let Some(rules) = ws_frame_injections {
@@ -1436,6 +1439,7 @@ async fn create_key_inner(
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                None,
             )
             .await
             {
@@ -1676,6 +1680,7 @@ async fn create_key_inner(
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                None,
             )
             .await
             {
@@ -1753,15 +1758,13 @@ async fn create_key_inner(
         // Custom HTTP path: no catalog default exists, so the resolver
         // collapses Inherit/Clear to None and only a Set is stored.
         let custom_spec_url = resolve_openapi_spec_url(&openapi_spec_url, false, None);
-        let endpoint = user_endpoint_service::create_endpoint(
-            db,
+        let endpoint = user_endpoint_service::build_endpoint(
             user_id,
             label,
             ep_url,
             None,
             custom_spec_url.as_deref(),
-        )
-        .await?;
+        )?;
 
         // Skip api key creation for no-auth custom endpoints
         let api_key = if is_no_auth {
@@ -1774,8 +1777,7 @@ async fn create_key_inner(
             };
 
             Some(
-                user_api_key_service::create_api_key(
-                    db,
+                user_api_key_service::build_api_key(
                     encryption_keys,
                     user_id,
                     user_api_key_service::CreateApiKeyParams {
@@ -1799,6 +1801,22 @@ async fn create_key_inner(
             )
         };
 
+        // A hosted link must commit the backing rows and terminal claim together.
+        // Ordinary setup retains its existing independent writes.
+        if hosted_link.is_none() {
+            super::service_history::collection::<UserEndpoint>(
+                db,
+                crate::models::user_endpoint::COLLECTION_NAME,
+            )
+            .insert_one(&endpoint)
+            .await?;
+            if let Some(key) = &api_key {
+                super::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
+                    .insert_one(key)
+                    .await
+                    .map_err(super::api_key_mutation_service::map_transaction_error)?;
+            }
+        }
         let custom_identity = identity.unwrap_or_else(user_service_service::IdentityConfig::none);
         let endpoint_id = endpoint.id.clone();
         let api_key_id = api_key.as_ref().map(|k| k.id.clone());
@@ -1822,13 +1840,22 @@ async fn create_key_inner(
                 0,
                 "http",
                 SshAuthMode::ProxyOnly,
-                None,
-                None,
-                None,
+                hosted_link
+                    .and_then(|l| l.requesting_app_id.as_ref())
+                    .map(|_| "connect_link"),
+                hosted_link
+                    .filter(|l| l.requesting_app_id.is_some())
+                    .map(|l| l.id.as_str()),
+                hosted_link.and_then(|l| l.requesting_app_id.as_deref()),
                 &custom_identity,
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                hosted_link.map(|link| user_service_service::HostedResources {
+                    link,
+                    endpoint: &endpoint,
+                    key: api_key.as_ref(),
+                }),
             )
             .await
             {

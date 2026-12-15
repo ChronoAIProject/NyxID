@@ -2051,6 +2051,50 @@ pub(crate) async fn chat_for_key_version(
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
 ) -> AppResult<Option<ChatAuthority>> {
+    Ok(Box::pin(chat_with_override(db, user, key, version, access))
+        .await?
+        .map(|(chat, _)| chat))
+}
+
+/// Resolve the mode with the agent read for this binding. Shared agents
+/// always use the recipient's preference.
+pub(super) async fn binding_access_mode(
+    db: &Database,
+    key: &crate::models::api_key::ApiKey,
+) -> AppResult<crate::models::assistant_settings::AccessMode> {
+    if let Some((chat, Some(mode))) = Box::pin(chat_with_override(
+        db,
+        &key.user_id,
+        Some(&key.id),
+        key.state_version,
+        None,
+    ))
+    .await?
+        && !chat.agent_id.is_empty()
+        && !chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.shared().is_some())
+    {
+        return Ok(mode);
+    }
+    Ok(super::assistant_settings_service::get(db, &key.user_id)
+        .await?
+        .access_mode)
+}
+
+async fn chat_with_override(
+    db: &Database,
+    user: &str,
+    key: Option<&str>,
+    version: i64,
+    access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+) -> AppResult<
+    Option<(
+        ChatAuthority,
+        Option<crate::models::assistant_settings::AccessMode>,
+    )>,
+> {
     let Some(key) = key else { return Ok(None) };
     let Some((conversation, agent)) =
         Box::pin(bound_thread_for_key(db, user, key, version, access)).await?
@@ -2125,7 +2169,7 @@ pub(crate) async fn chat_for_key_version(
     let (report_to, with_nyxbot) = live
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
-    Ok(Some(ChatAuthority {
+    let chat = ChatAuthority {
         key_version: version,
         turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
@@ -2207,7 +2251,8 @@ pub(crate) async fn chat_for_key_version(
         agent_name: agent.name,
         guest: conversation.guest_turn,
         confirmation_policy,
-    }))
+    };
+    Ok(Some((chat, agent.access_mode_override)))
 }
 
 fn not_found() -> AppError {

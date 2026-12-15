@@ -365,6 +365,8 @@ Two changes combined: switch data chunks to binary frames (eliminates 33% base64
 
 ## Timeout Strategy
 
+The direct HTTP relay without an SSE usage observer finishes usage settlement before signalling an idle timeout as a body error. This preserves a detectable interruption for streamed cache bypasses and oversized responses without a declared length.
+
 The public HTTP proxy streams filtered responses on demand. Dropping the body releases the upstream stream. The [proxy idle timeout](ENV.md#proxy-optional) resets on each read. After headers, an upstream failure or timeout aborts the body with an error. The `public_proxy_request` audit records upstream status at `phase=response_headers` and makes no claim about delivery of the body.
 
 | Scenario | Connect | Response | Stream Idle | Max Duration |

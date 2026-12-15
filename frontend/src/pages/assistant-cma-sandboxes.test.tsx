@@ -95,6 +95,49 @@ beforeEach(() => {
   mocks.command.mockResolvedValue({ sandbox: row, pending: true });
 });
 
+it("shows one-time CMA sign-in and recovery only for the waiting creation", () => {
+  const login = "https://cma.example/base/auth/login";
+  const waiting = cmaSandboxSchema.parse({
+    ...row,
+    cma_sandbox_id: null,
+    admission_state: "creating",
+    observation_state: "unknown",
+    setup_requirement: { kind: "cma_credentials", login_url: login },
+  });
+  const { rerender } = render(<CmaSandboxCard sandbox={waiting} />);
+  const link = screen.getByRole("link", { name: "Sign in to CMA once" });
+  expect(link).toHaveAttribute("href", login);
+  expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.getByRole("status")).toHaveTextContent("Then press Recover creation.");
+  expect(screen.getByRole("button", { name: "Recover creation" })).toBeEnabled();
+  expect(screen.queryByText("Cancel creation")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Preparing your environment/)).not.toBeInTheDocument();
+  expect(mocks.command).not.toHaveBeenCalled();
+
+  rerender(<CmaSandboxCard sandbox={row} />);
+  expect(screen.queryByText(/Sign in to CMA/)).not.toBeInTheDocument();
+});
+
+it.each([
+  { kind: "cma_credentials", login_url: "javascript:alert(1)" },
+  { kind: "cma_credentials", login_url: "https://cma.example/auth/login?x=1" },
+  { kind: "cma_credentials", login_url: "https://cma.example/other" },
+  { kind: "other", login_url: "https://cma.example/auth/login" },
+])("keeps ordinary recovery for unsupported setup guidance %j", (requirement) => {
+  const sandbox = cmaSandboxSchema.parse({
+    ...row,
+    cma_sandbox_id: null,
+    admission_state: "creating",
+    observation_state: "unknown",
+    setup_requirement: requirement,
+  });
+  render(<CmaSandboxCard sandbox={sandbox} detail />);
+  expect(screen.queryByText(/Sign in to CMA/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Preparing your environment/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Recover creation" })).toBeEnabled();
+});
+
 it("explicitly recovers an unknown creation using only its local identity and generation", async () => {
   render(
     <CmaSandboxCard

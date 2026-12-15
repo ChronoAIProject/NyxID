@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   requiresGatewayUrl: false,
   authKeyName: "Authorization",
   connectMethod: "api_key",
+  customAuth: undefined as string | undefined,
   catalogUnavailable: false,
   fields: null as { name: string; label: string; secret: boolean }[] | null,
 }));
@@ -67,6 +68,9 @@ vi.mock("@/hooks/use-connect-links", () => ({
       requested_by: "cli",
       expires_at: "2099-01-01T00:00:00Z",
       connect_method: mocks.connectMethod,
+      auth_method: mocks.customAuth,
+      requesting_app_id: mocks.customAuth ? "orders-client" : undefined,
+      requesting_app_name: mocks.customAuth ? "<b>Orders</b>" : undefined,
       auth_key_name: mocks.authKeyName,
       token_exchange_credential_fields: mocks.catalogUnavailable
         ? mocks.fields
@@ -118,6 +122,7 @@ beforeEach(() => {
   mocks.requiresGatewayUrl = false;
   mocks.authKeyName = "Authorization";
   mocks.connectMethod = "api_key";
+  mocks.customAuth = undefined;
   mocks.fields = null;
   mocks.catalogUnavailable = false;
   sessionStorage.clear();
@@ -130,6 +135,47 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("reviews a custom destination and sends only the edited name and secret", async () => {
+  mocks.connectMethod = "custom";
+  mocks.customAuth = "header";
+  mocks.authKeyName = "X-API-Key";
+  mocks.endpointUrl = "https://orders.example.test:8443/v1";
+  render(<ConnectLinkPage />);
+  expect(screen.getByText("orders.example.test:8443")).toBeVisible();
+  expect(screen.getByText(mocks.endpointUrl)).toBeVisible();
+  expect(screen.queryByDisplayValue(mocks.endpointUrl)).toBeNull();
+  expect(screen.getByText("header · X-API-Key")).toBeVisible();
+  expect(screen.getByText("<b>Orders</b> · orders-client")).toBeVisible();
+  expect(screen.getByText("Expires")).toBeVisible();
+  const approve = screen.getByRole("button", { name: /Approve connection/ });
+  expect(approve).toBeDisabled();
+  const name = screen.getByLabelText("Connection name");
+  expect(name).toHaveValue("xAI");
+  fireEvent.change(name, { target: { value: "Work" } });
+  const secret = screen.getByLabelText("Credential");
+  expect(secret).toHaveAttribute("type", "password");
+  fireEvent.change(secret, { target: { value: "human-entry" } });
+  await userEvent.click(approve);
+  expect(mocks.complete).toHaveBeenCalledWith({
+    token: mocks.token, values: { name: "Work", credential: "human-entry" },
+  });
+  expect(await screen.findByText("Connection completed")).toBeVisible();
+  expect(screen.queryByDisplayValue("human-entry")).toBeNull();
+});
+
+it("requires explicit approval without credentials for a no-auth custom link", async () => {
+  mocks.connectMethod = "custom";
+  mocks.customAuth = "none";
+  mocks.authKeyName = "";
+  mocks.endpointUrl = "http://orders.example.test/v1";
+  render(<ConnectLinkPage />);
+  expect(screen.getByText("HTTP sends data without encryption.")).toBeVisible();
+  expect(screen.queryByLabelText("Credential")).toBeNull();
+  expect(mocks.complete).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: /Approve connection/ }));
+  expect(mocks.complete).toHaveBeenCalledWith({ token: mocks.token, values: { name: "xAI" } });
 });
 it.each(["another-person", undefined])(
   "clears entered credentials and refreshes the preview when the account becomes %s",

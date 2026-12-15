@@ -1,5 +1,25 @@
 import { z } from "zod";
 
+const modelAttemptSchema = z.object({
+  attempt_id: z.string(),
+  reason: z.string(),
+  public_model: z.string(),
+  provider_status: z.number().int().nullable(),
+  age_seconds: z.number().int().nonnegative().nullable(),
+  held_credits: z.string().nullable(),
+  status: z.enum(["waiting", "daily_cap", "over_cap"]),
+});
+
+export type ModelAttempt = z.infer<typeof modelAttemptSchema>;
+export const modelAttemptPageSchema = z.object({
+  items: z.array(modelAttemptSchema),
+  next_cursor: z.string().nullable(),
+});
+
+export const writeOffReasonSchema = z.string().refine(
+  (value) => value.trim().length > 0 && Array.from(value).length <= 256 && !/\p{Cc}/u.test(value),
+);
+
 export const chainVerifyOutcomeSchema = z.enum(["ok", "broken"]);
 
 export const chainVerifyStatusSchema = z.object({

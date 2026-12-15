@@ -5,6 +5,11 @@
 use crate::services::billing::config::{
     self, BillingConfigSource, EffectiveServiceBilling, GlobalBillingPatch, ResolverEnv,
 };
+use crate::services::{
+    audit_service::AuditActor,
+    billing::model_resolution,
+    platform_model_execution::{self, PendingPage},
+};
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -13,10 +18,69 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct ModelAttemptQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[utoipa::path(get,path="/api/v1/admin/billing/model-attempts",tag="Admin",params(ModelAttemptQuery),responses((status=200,body=PendingPage)),security(("bearer_auth"=[])))]
+pub async fn list_model_attempts(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ModelAttemptQuery>,
+) -> AppResult<Json<PendingPage>> {
+    crate::handlers::login_client_context::require_first_party_human(&auth)?;
+    require_admin_or_operator(&state, &auth, "admin.billing.model_attempts.read").await?;
+    Ok(Json(
+        platform_model_execution::list_pending(
+            &state.db,
+            query.limit.unwrap_or(20),
+            query.cursor.as_deref(),
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteOffModelAttempt {
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ModelWriteOffResponse {
+    pub attempt_id: String,
+    pub held_credits: String,
+}
+
+#[utoipa::path(post,path="/api/v1/admin/billing/model-attempts/{id}/write-off",tag="Admin",params(("id"=String,Path)),request_body=WriteOffModelAttempt,responses((status=200,body=ModelWriteOffResponse),(status=409,description="Attempt no longer eligible")),security(("bearer_auth"=[])))]
+pub async fn write_off_model_attempt(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<WriteOffModelAttempt>,
+) -> AppResult<Json<ModelWriteOffResponse>> {
+    crate::handlers::login_client_context::require_first_party_human(&auth)?;
+    require_admin(&state, &auth).await?;
+    let held = model_resolution::write_off(
+        &state.db,
+        &id,
+        &body.reason,
+        &AuditActor::from_auth_user(&auth),
+        state.audit_chain_hmac_key.as_slice(),
+    )
+    .await?;
+    Ok(Json(ModelWriteOffResponse {
+        attempt_id: id,
+        held_credits: held.to_string(),
+    }))
+}
 
 #[derive(Debug, Serialize)]
 pub struct OverdraftCapResponse {

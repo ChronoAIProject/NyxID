@@ -34,6 +34,39 @@ pub enum AdminBillingCommands {
         #[command(subcommand)]
         command: BillingLedgerCommands,
     },
+    /// Inspect pending platform model consumption and release reviewed reservations
+    ModelAttempts {
+        #[command(subcommand)]
+        command: ModelAttemptCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ModelAttemptCommands {
+    /// List one page, oldest first
+    List {
+        /// Number of attempts to return, from 1 to 20
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(1..=20))]
+        limit: u8,
+        /// Continue from the previous page's next cursor
+        #[arg(long)]
+        cursor: Option<String>,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
+    /// Release a pending reservation after review
+    WriteOff {
+        /// Pending model attempt UUID
+        id: String,
+        /// Administrative reason for the audit log, without sensitive content
+        #[arg(long)]
+        reason: String,
+        /// Skip interactive confirmation
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
 }
 
 #[derive(Subcommand)]

@@ -175,13 +175,26 @@ pub enum Admission {
 /// The write before dispatch is also an at-most-once barrier. If this process
 /// dies after reserving, retries report uncertainty instead of sending again.
 /// This is stricter than upstream's turn-local idempotency and survives restarts.
-pub async fn reserve(
+#[cfg(test)]
+pub(crate) async fn reserve(
     db: &Database,
     owner: &str,
     id: &str,
     turn_id: &str,
     client_id: &str,
     text: &str,
+) -> AppResult<Admission> {
+    reserve_with_desktop(db, owner, id, turn_id, client_id, text, None).await
+}
+
+pub(crate) async fn reserve_with_desktop(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    turn_id: &str,
+    client_id: &str,
+    text: &str,
+    desktop: Option<super::machine_desktop_service::handoff::Continuation>,
 ) -> AppResult<Admission> {
     let db = db.clone();
     let (owner, id, turn_id, client_id, text) = (
@@ -205,6 +218,12 @@ pub async fn reserve(
                 return Ok(Admission::Refused("not_found"));
             };
             if let Some(reason) = unavailable(&row, &turn_id) { return Ok(Admission::Refused(reason)); }
+            if let Some(desktop) = &desktop {
+                if super::machine_desktop_service::handoff::source_turn(&row, &desktop.desktop).as_deref() != Some(turn_id.as_str()) {
+                    return Err(AppError::AssistantTurnRequired);
+                }
+                desktop.claim_watch(&db, session).await?;
+            }
             let response = row.active_turn.as_ref().unwrap().running_response.as_ref().unwrap();
             let now = Utc::now();
             let message = AssistantMessage {

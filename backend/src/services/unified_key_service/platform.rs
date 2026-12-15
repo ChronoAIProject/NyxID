@@ -76,6 +76,7 @@ pub async fn create_platform_key(
         None,
         admin_only,
         reserved_id,
+        None,
     )
     .await;
     let service = match result {

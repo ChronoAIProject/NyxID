@@ -9,6 +9,7 @@ export const connectLinkStatusSchema = z.enum([
 ]);
 
 export const connectMethodSchema = z.enum([
+  "custom",
   "api_key",
   "oauth",
   "device_code",
@@ -23,6 +24,9 @@ export const connectLinkPreviewSchema = z.object({
   service_slug: z.string().min(1),
   label: z.string().nullable(),
   requested_by: z.string().nullable(),
+  requesting_app_id: z.string().nullish(),
+  requesting_app_name: z.string().nullish(),
+  auth_method: z.enum(["bearer", "header", "query", "basic", "none"]).optional(),
   created_at: z.string().datetime({ offset: true }),
   expires_at: z.string().datetime({ offset: true }),
   status: connectLinkStatusSchema,
@@ -45,7 +49,9 @@ export const connectLinkPreviewSchema = z.object({
   api_key_url: z.string().url().nullable(),
   api_key_instructions: z.string().nullable(),
   callback_url: z.string().url().nullable().optional(),
-});
+}).refine(
+  (link) => link.connect_method !== "custom" || !!(link.endpoint_url && link.auth_method),
+);
 
 export const connectCredentialFormSchema = z.object({
   credential: z.string().trim().min(1, "Credential is required").max(16_384),
@@ -111,6 +117,7 @@ export type ConnectLinkPreview = z.infer<typeof connectLinkPreviewSchema>;
 export type ConnectCredentialForm = z.infer<typeof connectCredentialFormSchema>;
 export type ConnectOAuthForm = z.infer<typeof connectOAuthFormSchema>;
 export interface CompleteConnectLinkInput {
+  readonly name?: string;
   readonly use_platform_key?: boolean;
   readonly credential?: string;
   readonly endpoint_url?: string;

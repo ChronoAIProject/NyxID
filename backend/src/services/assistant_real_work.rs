@@ -218,6 +218,7 @@ mod tests {
         svc.inference = Some(crate::models::downstream_service::ServiceInference {
             wire_protocol:
                 crate::models::downstream_service::InferenceWireProtocol::OpenaiResponses,
+            accepts_own_keys: true,
             model_list: false,
             realtime: false,
             voice: None,

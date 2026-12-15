@@ -653,6 +653,8 @@ pub struct MachineHandoffResponse {
 #[derive(Serialize)]
 pub struct TurnMetadataResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_handoff_turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     machine_handoff: Option<MachineHandoffResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_policy_reason: Option<String>,
@@ -896,6 +898,7 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                desktop_handoff_turn_id: data.desktop_handoff_turn_id,
                 machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
                     machine: handoff.machine,
                     requested: handoff.requested,
@@ -3303,6 +3306,27 @@ pub(crate) async fn start_turn_with_voice(
     permit: DirectChatPermit,
     voice_request_id: Option<&str>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
+    Box::pin(start_turn_with_handoff(
+        state,
+        auth,
+        start,
+        policy,
+        permit,
+        voice_request_id,
+        None,
+    ))
+    .await
+}
+
+pub(crate) async fn start_turn_with_handoff(
+    state: &AppState,
+    auth: AuthUser,
+    start: &engine::TurnStart,
+    policy: Option<BillingRoutePolicy>,
+    permit: DirectChatPermit,
+    voice_request_id: Option<&str>,
+    handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
     let user_id = auth.user_id.to_string();
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
@@ -3347,13 +3371,14 @@ pub(crate) async fn start_turn_with_voice(
             .policy_snapshot = Some(snapshot);
     }
     let claim = box_nyxagent_future(|| {
-        engine::claim_turn(
+        engine::claim_turn_with_handoff(
             &state.db,
             &user_id,
             &admitted,
             &state.encryption_keys,
             voice_request_id,
             metadata,
+            handoff,
         )
     })
     .await?;
@@ -3762,7 +3787,7 @@ pub(crate) async fn run_turn(
 mod tests;
 
 #[path = "assistant_nyxagent_steering.rs"]
-mod steering;
+pub(super) mod steering;
 pub use steering::{capabilities, steer};
 
 #[cfg(test)]

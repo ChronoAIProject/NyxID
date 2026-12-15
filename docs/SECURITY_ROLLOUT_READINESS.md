@@ -446,6 +446,10 @@ Upgrade all executors, reconcilers and ledger readers before activation.
 Unsupported live replicas pause new automatic releases. Existing intent and
 terminal reservation recovery continue. Retain compatible ledger readers on rollback.
 
+Reviewed write-offs also require serving readiness for `billing:model-review-v1`.
+All ledger readers must recognize zero-credit reviewed memos before activation
+and on rollback. Older replicas can continue automatic resolution during rollout.
+
 PRs 1–3 advertise `inference:platform-model-registry-v1` for registry/entitlements,
 `billing:model-prices-v1` for exact tariffs and `inference:platform-models-v1` for
 the bounded stateless Chat executor. They do not advertise the paired NyxAgent

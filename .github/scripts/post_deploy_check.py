@@ -27,7 +27,7 @@ from deploy_acceptance import (
     sm01_get,
     time_limit,
 )
-from deploy_images import DIGEST, DeployError, RestoreError, Rollout, TARGETS, https_url, load_target, resolve_commit
+from deploy_images import DIGEST, DeployError, RestoreError, Rollout, TARGETS, https_url, load_target, mask, resolve_commit
 
 
 INVOCATIONS = "/api/v1/assistant/nyxagent/invocations"
@@ -309,20 +309,40 @@ def rollback(target, sha, observed, record):
     return "restored"
 
 
-def notify(record, webhook):
-    run_url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+def run_url():
+    return f"https://github.com/{os.getenv('GITHUB_REPOSITORY', '')}/actions/runs/{os.getenv('GITHUB_RUN_ID', '')}"
+
+
+def failure_message(record):
     disposition = record["rollback"]
+    if disposition.startswith("blocked_"):
+        disposition = f"none ({disposition})"
     if record.get("rollback_stage"):
         disposition += " at " + record["rollback_stage"]
-    message = (f"NyxID {record['environment']} {record['commit'][:12]} failed at {record['stage']}. "
-               f"Rollback {disposition}. {run_url}")
+    return (f"NyxID {record['environment']} {record['commit'][:12]} check failed at {record['stage']}. "
+            f"Rollback {disposition}. {run_url()}")
+
+
+def send_notice(webhook, message):
+    """Keep even malformed replies and transport diagnostics out of the job log."""
     try:
+        https_url(webhook, "webhook")
+        mask(webhook)
+        host = urlsplit(webhook).hostname.rstrip(".")
+        lark = host.endswith(".larksuite.com") or host == "open.feishu.cn"
+        body = {"msg_type": "text", "content": {"text": message}} if lark else {"text": message}
         with time_limit(10):
-            http_request("POST", webhook, {"text": message}, json_response=False)
-        record["notification"] = "sent"
-    except (OSError, CheckError, http.client.HTTPException, ValueError):
-        record["notification"] = "failed"
-        print("::error::NyxBot deploy alert delivery failed.")
+            reply = http_request("POST", webhook, body, json_response=lark)
+        if lark and (type(reply.get("code")) is not int or reply["code"] != 0):
+            raise CheckError
+        return True
+    except Exception:  # A failed POST may already have delivered the message.
+        print("::warning::Deployment notice delivery failed.")
+        return False
+
+
+def notify(record, webhook):
+    record["notification"] = "sent" if send_notice(webhook, failure_message(record)) else "failed"
 
 
 def _build_check_report(

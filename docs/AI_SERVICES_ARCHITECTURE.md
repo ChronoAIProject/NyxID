@@ -767,6 +767,8 @@ for false/absent flags.
 
 ## Adding a Service: User Flows
 
+Agent Keys can request a [hosted custom HTTP connection](API.md#third-party-connector-integration). Only a human can approve provisioning. The key's existing service permissions apply.
+
 ```mermaid
 flowchart TD
     START["User wants to add an AI service"]

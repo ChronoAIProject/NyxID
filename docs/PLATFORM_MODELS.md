@@ -656,6 +656,8 @@ separately; it neither impersonates that person nor calls a model.
 
 Price revisions show exact decimal-string credits per base unit, explicit free
 components, TTL-qualified cache units, sync errors and active/pending readiness.
+Admin previews and customer quotes follow the shared
+[price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices).
 A new revision takes an administrator-supplied certified usage contract, fixture
 digest and request bounds (advanced JSON fields), verification source, finite
 public price variant, and editable components. No certification is invented by
@@ -847,7 +849,7 @@ resolution. It gives durable final evidence priority and never repeats inference
 or invents a usage quantity. It checks the complete forwarded component set
 and serializes resolution with the evidence writer. A write-off releases the
 reservation, records the exact wallet and grant credits in a platform write-off
-ledger movement, and appends one metadata-only chained system audit. Allowance
+ledger movement, and appends one metadata-only chained audit. Allowance
 units return separately. Integrity reports counts and credits by category.
 Final usage persisted first follows ordinary funded settlement. If a validated
 final report arrives after a committed write-off, the coordinator retains the
@@ -860,13 +862,37 @@ the executor withholds delivery and a conflicting report cannot replace it.
   output. A missing marker or an expired lease alone cannot establish this case.
 * All other uncertainty, including missing final evidence after disconnect,
   uses the paying owner's shared cap of three releases and five held credits per
-  UTC day. Either limit can be reached exactly. Excess attempts stay in review.
+  UTC day. Either limit can be reached exactly. A hold records the database
+  timestamp and UTC day. The indexed sweep rechecks up to 100 eligible attempts
+  in last-review and UUID order. It retries daily holds on a later UTC day,
+  including legacy holds without a recorded day. A single hold above five
+  credits stays in review across days.
 * After more than 50 uncapped releases in a rolling hour, both categories pause
   until the window contains at most 50. The `platform_model_usage_pending`
   Action diagnostic reports the pause and the uncapped count in that hour,
-  even when the queue is empty. It counts attempts held for manual review
-  under the daily cap separately from those still waiting, without identifying
-  owners. No elapsed time by itself releases a reservation.
+  even when the queue is empty. It separates holds awaiting another day's
+  budget, holds above five credits and other waiting attempts, without
+  identifying owners. No elapsed time by itself releases a reservation.
+
+First-party human admins and operators can page pending attempts with
+`GET /api/v1/admin/billing/model-attempts?limit=20&cursor=...` (1–20, oldest
+first, UUID tie-breaker). The response contains `items` with the same public
+fields as Integrity, exact held credits, separate allowance units and status
+(`waiting`, `daily_cap` or `over_cap`), plus a nullable `next_cursor`.
+Integrity offers **Write off** on held rows to admins only.
+
+`POST /api/v1/admin/billing/model-attempts/{id}/write-off` requires a first-party
+human admin and a JSON `reason` (nonblank, at most 256 characters, no control
+characters). With [fleet support](SECURITY_ROLLOUT_READINESS.md#platform-model-foundation),
+it resolves a pending attempt through the same evidence and reservation checks.
+The reviewed release bypasses both automatic limits and consumes neither.
+The chained `platform_model_usage_written_off` audit records the admin,
+reviewed category, attempt ID, exact credits and decision reason. Supply only
+administrative metadata. A repeat returns the recorded attempt ID and exact
+held credits. Evidence or settlement winning first returns HTTP 409.
+The CLI provides `nyxid admin billing model-attempts list [--cursor ...] [--limit N]`
+and `nyxid admin billing model-attempts write-off <ID> --reason <text>`.
+The latter prompts for confirmation unless given `--yes`.
 
 Prompts, completions and raw provider errors are never retained in recovery rows.
 
@@ -1111,8 +1137,13 @@ visible grants and saves an explicit choice through the agent model setting.
 
 The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
 picks. The digest binds destination, protocol, limits and native model.
-Active public catalog services qualify by `inference.wire_protocol`. Server
-presets supply known model IDs. People can declare IDs for any qualifying
+The picker, declaration saves and live resolution require an active public
+catalog service with `inference.wire_protocol` and
+[`inference.accepts_own_keys`](PLATFORM_KEYS_AND_INFERENCE.md#inference-defaults-and-transports)
+enabled. Private model routes and offerings remain excluded. An ordinary
+platform key can coexist with personal keys. Disabling personal keys leaves
+saved declarations in place. Their threads show **Check your model key**.
+Server presets supply known model IDs. People can declare IDs for any qualifying
 connection. Custom HTTP services use `POST /keys` with a base URL, bearer
 or x-api-key credential or no authentication, then save the model declaration
 through the first-party `PUT /assistant/nyxagent/own-models/{connection_id}`.

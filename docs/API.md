@@ -4044,7 +4044,7 @@ Deactivate a service binding.
 ### Third-party Connector Integration
 
 Service connect links are single use. `connect_links` stores string UUIDs
-and SHA-256 hashes of link tokens. Raw tokens appear once in the hosted URL
+and SHA-256 hashes of link tokens. Raw tokens appear only in the hosted URL
 and stay out of audit and logs. `expires_in` defaults to 900 seconds and is
 clamped to 60–3,600 seconds. Preview is public, rate-limited and read-only.
 Completion requires a human session with write authority for the link's owner. Provision through `unified_key_service` and serialize
@@ -4090,6 +4090,57 @@ Content-Type: application/json
 ```
 
 Treat `connect_url` as a single-use secret and hand it only to the browser. The authenticated app ID and display name are recorded on the link; a request-body `requested_by` value cannot override that identity.
+
+**Custom HTTP connections**
+
+Sessions, Agent Keys with `write` or `admin` scope and developer-app user tokens can supply exactly one of
+`service_slug` and `custom`. Delegated, relay and service-account tokens cannot
+create links. For a service outside the catalog, send a request like this.
+
+```http
+POST /api/v1/connect-links
+Authorization: Bearer <agent-key>
+Content-Type: application/json
+Idempotency-Key: 25a25f81-62a4-4308-a4ec-97c433a89c55
+
+{"custom":{"name":"Orders","endpoint_url":"https://api.example.com/v1","auth_method":"header","auth_key_name":"X-API-Key"}}
+```
+
+`name` is a nonempty display name up to 200 bytes. The endpoint follows the
+direct HTTP `POST /keys` destination policy, including DNS checks, and must be
+an absolute HTTP(S) URL without credentials, query or fragment. Use `bearer`,
+`basic`, `header`, `query` or `none`. Only `header` and `query` require and accept
+`auth_key_name`. The only other request fields are `requested_by`, `callback_url`
+and `expires_in`. Keep secrets out of this request. SSH, node routing and
+OpenAPI setup are available in Studio.
+
+Supply a unique `Idempotency-Key` for each custom attempt (1–128 visible ASCII
+characters). Reuse it with the same JSON on a lost response. NyxID derives
+the same token for that owner and calling key or app, stores only its hash and
+a body digest, and returns the original URL, ID and expiry even after a race.
+Changing the body returns 409. A replay never reopens a terminal link.
+Without the header each request starts an independent attempt.
+
+```sh
+nyxid connect --custom --name Orders --endpoint https://api.example.com/v1 \
+  --auth header --auth-key-name X-API-Key --idempotency-key 25a25f81-62a4-4308-a4ec-97c433a89c55
+```
+
+The CLI prints the hosted URL and waits unless given `--no-wait`. It generates
+a fresh key if omitted. Custom previews have `connect_method: "custom"`,
+`service_name`, `endpoint_url`, `auth_method`, `auth_key_name`, requester and app
+attribution and expiry. Treat all supplied text as untrusted. Review the host
+before submitting a credential. The human calls `POST /api/v1/connect-links/complete`
+with `token`, optional edited `name` and `credential` (omit for `none`). A different
+endpoint or auth method requires another link. Decline with
+`POST /api/v1/connect-links/cancel` and `token`. Only a human with write access to
+the original personal or organization owner can complete or decline.
+
+Custom links use `custom:<link-id>` in the catalog ID and slug slots, including
+lifecycle events. Use the completed `connected_service.id` and `.slug` for the
+actual connection. Creating a link grants no access. To authorize a restricted
+key, edit its allowed services in Studio and add the connection, preserving
+existing selections in `allowed_service_ids`.
 
 `scopes` is an optional array of additional OAuth scopes (default `[]`). Each entry may contain comma- or whitespace-separated scopes; NyxID trims and deduplicates them in order, preserving case. The shared OAuth scope limits apply across the entire request: at most 16 KiB before trimming or deduplication (including the spaces inserted between array entries), at most 256 bytes per scope, and only `[A-Za-z0-9._:/~+*=-]` characters. There is no scope-count cap. Scopes supplement the provider defaults for OAuth and RFC 8628 device-code flows; they do not replace defaults, and the provider decides which permissions to grant. Stored scopes survive provider denial and retry. OAuth initiation uses query parameters; proxy request-line limits and upstream authorization-URL limits can reject large scope lists below the parser's byte bound.
 
@@ -6886,8 +6937,14 @@ Unfiltered lists include MongoDB's estimated total. Filtered lists use
 `has_more` and may omit a total. Set `include_total=true` to request an exact
 filtered count alongside the page, or use `GET /api/v1/admin/audit-log/count`.
 Global-search-only counts use one collection pass and the page uses the
-existing sort index. Narrowed queries retain normal index selection. The
-30-second process-local cache holds event-type display options.
+existing sort index. Exact turn queries scan only that turn in the same
+partial index for every sort. MongoDB sorts nonchronological results in
+memory and can spill to disk. Other narrowed queries retain normal index
+selection. The 30-second process-local cache holds event-type display options.
+
+If MongoDB reaches the query time limit, the list and count endpoints return
+HTTP 503 with `admin_usage_query_timeout` (12200). Retry the affected request.
+A separate count timeout leaves the displayed page available.
 
 **Auth:** Admin or operator
 
@@ -6909,6 +6966,7 @@ existing sort index. Narrowed queries retain normal index selection. The
 | `created_to`     | string  | --            | Inclusive `YYYY-MM-DD` upper bound (UTC)                                                          |
 | `user_id`        | string  | --            | Legacy exact-match filter on the acting user ID                                                   |
 | `api_key_id`     | string  | --            | Legacy exact-match filter on the agent API key ID                                                 |
+| `turn_id`        | string  | --            | Exact [turn UUID](TURN_TRACE.md) for the list and count. All sort options apply to the list. |
 
 **Response (200):**
 
@@ -9847,6 +9905,8 @@ treat an omitted field as false. List pages use one batched local creation
 lookup, and an unavailable upstream observation retains local eligibility in
 the unknown projection. No covered key or recovery material is returned.
 Commands revalidate current durable authority and generation before execution.
+For the optional `setup_requirement` on a pending creation, see
+[automatic reservation reconciliation](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
 
 | Method | Path | Behavior |
 | --- | --- | --- |
@@ -10149,7 +10209,7 @@ Tool service writes and publication require platform admin authority in Phase 1.
 
 Tools updates distinguish omission from JSON `null` for `supplier` and `import_source`: omit to retain, null to clear. `GET /api/v1/keys?include_tool_bindings=true` includes otherwise-hidden platform Tool bindings with the existing KeyResponse shape; default listing still hides them and includes BYOK rows. Owner, membership, restricted API-key and delegated read semantics are unchanged. Tools `limits` is null when `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND=0`, otherwise `{ rate_limit_per_second, burst }`.
 
-CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output formats prices as `Free` or `<credits> credits / <metric>`, limits as `<n>/s, burst <b>` or `none`, and topics as a comma-separated list. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
+CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output follows the [price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices), formats limits as `<n>/s, burst <b>` or `none`, and lists topics separated by commas. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
 
 ## Oracle pool lifecycle (unreleased)
 

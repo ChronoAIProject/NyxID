@@ -253,7 +253,20 @@ async fn reauthorization_request_command_counts() {
         "REAUTHORITY_REQUEST count={} commands={commands:?}",
         commands.len()
     );
-    assert_eq!(commands.len(), 41, "one intent insert and commit per unit");
+    assert_eq!(commands.len(), 30, "one pass over the scoped catalog");
+    for (command, collection) in [
+        ("insert", "security_effect_intents"),
+        ("commitTransaction", ""),
+    ] {
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|(c, name)| c == command && name == collection)
+                .count(),
+            2,
+            "one {command} per unit"
+        );
+    }
     cleanup(&f.state.db).await;
 }
 
