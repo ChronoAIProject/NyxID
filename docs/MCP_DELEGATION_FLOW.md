@@ -480,6 +480,7 @@ User authenticates to NyxID via MCP client
 
 - **Short-lived tokens:** 5-minute TTL limits blast radius of token leakage
 - **Scoped access:** Delegation tokens are constrained to configured scopes (e.g., `llm:proxy` only)
+- **Account funding observations:** the separate [account credit status contract](USAGE_BILLING_LAGO_SPEC.md#account-credit-status) defines the explicit delegation capability and owner boundary for balance reads.
 - **No credential exposure:** User's LLM provider API keys are never sent to the downstream service; NyxID injects them server-side
 - **No chained delegation:** A delegation token cannot be exchanged for another delegation token
 - **Active user check:** Every request with a delegation token re-verifies the user is active

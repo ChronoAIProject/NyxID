@@ -360,7 +360,7 @@ pub async fn list_active_for_user(
         .map_err(Into::into)
 }
 
-pub(super) fn active_for_user_filter(user_id: &str, now: DateTime<Utc>) -> Document {
+pub(crate) fn active_for_user_filter(user_id: &str, now: DateTime<Utc>) -> Document {
     doc! {
             "recipient_user_id": user_id,
             "status": "active",

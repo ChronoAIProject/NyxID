@@ -11,7 +11,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAppForm } from "@/components/ui/form";
-import { useMachineContexts } from "@/hooks/use-machine-access";
+import { useMachineAccess, useMachineContexts } from "@/hooks/use-machine-access";
 import { conversationDesktopKey, type MachineDesktopMetadata } from "@/hooks/use-machines";
 import { useNodes } from "@/hooks/use-nodes";
 import { useAuthStore } from "@/stores/auth-store";
@@ -28,10 +28,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  DESKTOP_INPUT_MAX_BYTES,
-  DESKTOP_OWNER_FIELD_MAX_BYTES,
-  DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES,
-  LEGACY_PASTE_MAX_SLOW_CHARS,
   OwnerFieldTracker,
   desktopFrame,
   desktopInput,
@@ -43,114 +39,12 @@ import {
   desktopActivity,
   planDesktopPaste,
   type DesktopActivity,
-  type DesktopInputErrorReason,
   type DesktopPointerStart,
 } from "@/lib/machine-desktop";
-import { getFormattingLocale } from "@/lib/formatting-locale";
-
-type InputNotice =
-  | {
-      readonly kind: "paste_too_large";
-      readonly bytes: number;
-      readonly limitBytes: number;
-    }
-  | {
-      readonly kind: "paste_field_remaining";
-      readonly bytes: number;
-      readonly remainingBytes: number;
-      readonly limitBytes: number;
-    }
-  | { readonly kind: "legacy_limit" }
-  | { readonly kind: "socket_busy" }
-  | {
-      readonly kind: "node_refused";
-      readonly inputTool: string;
-      readonly reason: DesktopInputErrorReason;
-      readonly limitBytes?: number;
-    };
-
-function formatInputNotice(notice: InputNotice): string {
-  const locale = getFormattingLocale();
-  const formatBytes = (value: number) => value.toLocaleString(locale);
-  switch (notice.kind) {
-    case "legacy_limit":
-      return translateUi(
-        "This machine runs an older NyxID version. Each paste must fit in one input frame (up to {{limit}} UTF-8 bytes and {{count}} characters above U+00FF, such as Chinese characters or emoji). Try a smaller paste or update the machine to allow long pastes.",
-        { limit: formatBytes(DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES), count: LEGACY_PASTE_MAX_SLOW_CHARS },
-      );
-    case "paste_too_large":
-      return translateUi(
-        "Paste is too large ({{bytes}} bytes; limit is {{limit}} bytes). Nothing was sent. Paste the text in smaller parts.",
-        {
-          bytes: formatBytes(notice.bytes),
-          limit: formatBytes(notice.limitBytes),
-        },
-      );
-    case "paste_field_remaining":
-      return translateUi(
-        "Paste is too large for the current field ({{bytes}} bytes; {{remaining}} of {{limit}} bytes left). Nothing was sent. Click the field or press a key, or paste in smaller parts.",
-        {
-          bytes: formatBytes(notice.bytes),
-          remaining: formatBytes(notice.remainingBytes),
-          limit: formatBytes(notice.limitBytes),
-        },
-      );
-    case "socket_busy":
-      return translateUi(
-        "The desktop connection is busy. Nothing was sent. Wait a moment and paste again.",
-      );
-    case "node_refused": {
-      if (notice.reason === "field_limit_exceeded") {
-        return translateUi(
-          "The machine refused text input because the current field reached its {{limit}}-byte limit. Check what was entered, then click the field or press a key before pasting the rest.",
-          {
-            limit: formatBytes(
-              notice.limitBytes ?? DESKTOP_OWNER_FIELD_MAX_BYTES,
-            ),
-          },
-        );
-      }
-      if (
-        notice.reason === "text_limit_exceeded" ||
-        notice.reason === "input_limit_exceeded"
-      ) {
-        const fallback =
-          notice.reason === "text_limit_exceeded"
-            ? DESKTOP_TYPE_TEXT_MAX_CHUNK_BYTES
-            : DESKTOP_INPUT_MAX_BYTES;
-        return translateUi(
-          "The machine refused text input because it exceeded the {{limit}}-byte frame limit. Check what was entered and paste the rest in smaller parts.",
-          {
-            limit: formatBytes(notice.limitBytes ?? fallback),
-          },
-        );
-      }
-      if (notice.reason === "redactor_full") {
-        return translateUi(
-          "The machine has reached its limit for hiding typed text from the agent. Restart the NyxID node on this machine to clear the limit. The agent may then see text typed before the restart.",
-        );
-      }
-      if (notice.reason === "input_queue_full") {
-        return translateUi(
-          "The machine's input queue is full and refused an input event. Wait a moment, check the remote field, and retry.",
-        );
-      }
-      if (notice.reason === "paste_not_accepted") {
-        return translateUi(
-          "The focused remote window did not accept pasted text. Click into the text field, check for partial text, and try again.",
-        );
-      }
-      if (notice.inputTool === "type_text") {
-        return translateUi(
-          "The machine refused text input. Check the remote field before submitting so partial text is not sent.",
-        );
-      }
-      return translateUi(
-        "The machine refused an input event. Check the remote screen before continuing.",
-      );
-    }
-  }
-}
+import { useDesktopControlWait, useMachineDesktopPrivacyPause } from "./use-machine-desktop-privacy-pause";
+import { controlRefusal, readDeliverySnapshot, readRefusalRecovery } from "./machine-desktop-recovery-state";
+import { MachineDesktopRecoveryNotice } from "./machine-desktop-recovery-notice";
+import { MachineDesktopInputNotice, MachineDesktopPrivacyNotice, type InputNotice } from "./machine-desktop-input-notice";
 
 /** Live (green), needs attention or connecting (amber), disconnected (red). */
 export type DesktopStatus = "live" | "attention" | "offline";
@@ -173,6 +67,12 @@ const CURSOR_MOVE_INTERVAL_MS = 40;
 const CONTROLLERS = ["agent", "owner", "requested", "taking", "returning"];
 const DESKTOP_REFUSALS = [8000, 12400, 12401, 12408, 12409, 12413, 12415, 12416, 12419, 12420, 12421];
 const UNAVAILABLE_COPY = "Desktop unavailable. Check that the machine is online and computer permissions are enabled.";
+const FRAME_FAILURE_COPY = "The desktop frame could not be displayed.";
+const INVALID_MESSAGE_COPY = "The desktop connection returned an invalid message.";
+const RECOVERY_TRANSPORT_COPY = [
+  NODE_OFFLINE_COPY, INTERRUPTED_COPY, UNAVAILABLE_COPY, FRAME_FAILURE_COPY,
+  INVALID_MESSAGE_COPY, "Desktop permission or runtime unavailable.",
+];
 
 function StatusDot({ status, label, pulse = false }: { readonly status: DesktopStatus; readonly label: string; readonly pulse?: boolean }) {
   useUiTranslation();
@@ -256,7 +156,8 @@ export function MachineDesktopPanel({
   const sequence = useRef(0n);
   const fieldTracker = useRef(new OwnerFieldTracker());
   const granted = useRef(false);
-  const controlIntent = useRef(false);
+  const takeoverCorrelation = useRef(false);
+  const controlIntent = useRef<{ takeover_id?: string } | null>(null);
   const returningControl = useRef(false);
   const send = useRef<(value: string | ArrayBuffer) => boolean>(() => false);
   const pressedKeys = useRef(new Set<string>());
@@ -298,7 +199,7 @@ export function MachineDesktopPanel({
     if (allowed && !granted.current) canvas.current?.blur();
     granted.current = allowed;
     if (!allowed) {
-      controlIntent.current = false;
+      controlIntent.current = null;
       returningControl.current = false;
       setHandBack("idle");
       setInputNotice(undefined);
@@ -312,11 +213,25 @@ export function MachineDesktopPanel({
     setControlState(allowed ? "granted" : "watching");
   }, [cancelPendingMove]);
   const [controller, setController] = useState("agent");
+  const [requestReason, setRequestReason] = useState(reason);
   const [action, setAction] = useState("");
-  const [connectionError, setConnectionError] = useState<string>();
+  const [connectionFailure, setConnectionFailure] = useState<{
+    kind: "pending" | "stopped";
+    label: string;
+  }>();
+  const connectionError = connectionFailure?.label;
   const [controlError, setControlError] = useState<string>();
-  const error = connectionError ?? controlError;
   const [inputNotice, setInputNotice] = useState<InputNotice>();
+  const {
+    pause: privacyPause, delivery, blocked: privacyBlocked, canChangeControl,
+    observeDelivery, record: recordPrivacyRefusal,
+    request: requestPrivacyResume, confirm: confirmPrivacyResume, cancel: cancelPrivacyResume,
+  } = useMachineDesktopPrivacyPause(JSON.stringify([accountId, nodeId, display, contextId]));
+  const [reportsDelivery, setReportsDelivery] = useState(false);
+  const { wait, seconds, updateWait, clearWait, waitingForLease } = useDesktopControlWait();
+  const leaseWait = seconds > 0 || wait?.kind === "unavailable";
+  const error = connectionError ?? (!delivery && !leaseWait ? controlError : undefined);
+  const privacyControlBlocked = Boolean(delivery);
   const [stalled, setStalled] = useState(false);
   useEffect(() => {
     if (connected) return;
@@ -340,7 +255,7 @@ export function MachineDesktopPanel({
     ? error
       ? "offline"
       : "attention"
-    : error || reason || controller === "requested" || controller === "owner"
+    : error || delivery || leaseWait || controller === "requested" || controller === "owner"
       ? "attention"
       : "live";
   const statusText = !connected || !drawn
@@ -351,28 +266,37 @@ export function MachineDesktopPanel({
       ? "You are in control"
       : controller === "owner"
         ? "Owner in control in another tab"
-        : reason || controller === "requested"
+        : controller === "requested"
           ? "Needs you"
           : "Watching the agent";
   useEffect(() => {
     onStatus?.(status);
   }, [onStatus, status]);
   const contexts = useMachineContexts(nodeId);
-  const control = useCallback((type: string, note?: string) => {
+  const agentId = contexts.data?.find(context => context.context_id === contextId)?.agent_id;
+  const access = useMachineAccess(agentId ?? "", Boolean(agentId));
+  const showDev = !contextId || display === "dev" ||
+    access.data?.some(machine => machine.node_id === nodeId && machine.capabilities.developer_browser);
+  const control = useCallback((type: string, note?: string, resume = false) => {
     if (!session.current || socket.current?.readyState !== WebSocket.OPEN) return;
     if (type === "take_control") {
-      if (!drawn || controlIntent.current || returningControl.current) return;
-      controlIntent.current = true;
+      if (!drawn || connectionError || controlIntent.current || returningControl.current ||
+        waitingForLease() || !requestPrivacyResume(resume)) return;
+      controlIntent.current = takeoverCorrelation.current ? { takeover_id: crypto.randomUUID() } : {};
       setControlState("requesting");
+      send.current(JSON.stringify({ type, ...controlIntent.current }));
+      return;
     }
     if (type === "hand_back") {
+      if (connectionError || !canChangeControl()) return;
       updateControls(false);
       returningControl.current = true;
       setHandBack("pending");
       setController("returning");
     }
     send.current(JSON.stringify({ type, note }));
-  }, [drawn, updateControls]);
+  }, [drawn, connectionError, updateControls, canChangeControl, requestPrivacyResume, waitingForLease]);
+  const reconnect = () => setAttempt((value) => value + 1);
   useEffect(() => {
     const target = canvas.current;
     const startup = beginStartup();
@@ -382,7 +306,7 @@ export function MachineDesktopPanel({
     setRecovery(0);
     setInterruption(undefined);
     setWaitingNetwork(false);
-    setConnectionError(undefined);
+    setConnectionFailure(undefined);
     setControlError(undefined);
     setInputNotice(undefined);
     setStalled(false);
@@ -396,11 +320,11 @@ export function MachineDesktopPanel({
       if (next === "stop") {
         setRecovery(0);
         setWaitingNetwork(false);
-        setConnectionError(label);
+        setConnectionFailure({ kind: "stopped", label });
         return;
       }
       setInterruption(label);
-      setConnectionError(undefined);
+      setConnectionFailure(undefined);
       setControlError(undefined);
       if (next === "wait") {
         setWaitingNetwork(true);
@@ -429,6 +353,22 @@ export function MachineDesktopPanel({
       let firstFrameTimer: number | undefined;
       let errorTimer: number | undefined;
       let drawnAt: number | undefined;
+      let runtimeId: string | undefined;
+      const observe = (kind: "admission" | "status" | "refusal", value: unknown) => {
+        const snapshot = readDeliverySnapshot(value, session.current, runtimeId);
+        if (snapshot) {
+          runtimeId = snapshot.runtime_id;
+          setReportsDelivery(true);
+        }
+        if (kind === "refusal") observeDelivery({ kind, snapshot, runtimeId });
+        else if (snapshot) observeDelivery({ kind, snapshot });
+        if (kind === "refusal" || !canChangeControl()) {
+          target?.blur();
+          updateControls(false);
+        }
+      };
+      // Keep the revision after hand-back so it cannot satisfy a later request.
+      let lastGrant = 0n;
       const disconnect = (label: string, terminal = false, retryEarly = false) => {
         if (disposed) return;
         cleanupSocket?.();
@@ -437,6 +377,7 @@ export function MachineDesktopPanel({
         setStalled(false);
         setAction("");
         setController("agent");
+        setRequestReason(null);
         retryConnection(label, terminal, retryEarly);
       };
       lostConnection = disconnect;
@@ -485,7 +426,7 @@ export function MachineDesktopPanel({
           window.clearTimeout(firstFrameTimer);
           setDrawn(true);
           setRecovery(0);
-          setConnectionError(undefined);
+          setConnectionFailure(undefined);
         }
         if (activity?.cursor) {
           const x = activity.cursor.x * target.width,
@@ -505,12 +446,14 @@ export function MachineDesktopPanel({
         }
       };
       ws.onmessage = (event) => {
-        if (disposed) return;
+        if (disposed || socket.current !== ws) return;
         if (event.data instanceof ArrayBuffer) {
           if (!session.current) return;
           const refusal = desktopInputError(event.data, session.current);
           if (refusal) {
-            if (granted.current) {
+            if (refusal.reason === "input_delivery_uncertain") {
+              observe("refusal", readRefusalRecovery(event.data));
+            } else if (!recordPrivacyRefusal(refusal, granted.current) && granted.current) {
               setInputNotice({
                 kind: "node_refused",
                 inputTool: refusal.inputTool,
@@ -589,7 +532,10 @@ export function MachineDesktopPanel({
             ) {
               if (typeof message.name === "string") setMachineName(message.name);
               session.current = message.session_id;
+              observe("admission", message.input_recovery);
+              updateWait(message.control_wait);
               ownerPasteChunks.current = message.owner_paste_chunks === true;
+              takeoverCorrelation.current = message.takeover_correlation === true;
               sequence.current = 0n;
               fieldTracker.current.reset();
               established = true;
@@ -599,7 +545,7 @@ export function MachineDesktopPanel({
               startup.connected();
               updateControls(false);
               setStalled(false);
-              setConnectionError(undefined);
+              setConnectionFailure(undefined);
               setControlError(undefined);
               setInputNotice(undefined);
               setInterruption(undefined);
@@ -607,11 +553,12 @@ export function MachineDesktopPanel({
                 if (disposed) return;
                 refresh();
                 if (!disposed) firstFrameTimer = window.setTimeout(
-                  () => disconnect("The desktop frame could not be displayed."),
+                  () => disconnect(FRAME_FAILURE_COPY),
                   FIRST_FRAME_MS,
                 );
               }, FIRST_FRAME_MS);
               if (typeof message.controller === "string") setController(message.controller);
+              setRequestReason(message.controller === "requested" && typeof message.reason === "string" ? message.reason : null);
             }
             if (
               session.current && message.type === "state" &&
@@ -620,25 +567,41 @@ export function MachineDesktopPanel({
             ) {
               watchStatus();
               if (drawnAt !== undefined && performance.now() - drawnAt >= LIVENESS_MS) retry = 0;
+              observe("status", message.input_recovery);
+              // A delayed grant also carries the lease status from that older revision.
+              if (takeoverCorrelation.current && message.controls) {
+                const id = controlIntent.current?.takeover_id;
+                if (!id || message.controller !== "owner" || typeof message.grant_id !== "string" ||
+                  !/^[1-9]\d{0,18}$/.test(message.grant_id)) return;
+                const revision = BigInt(message.grant_id);
+                if (granted.current) {
+                  if (revision !== lastGrant) return;
+                } else {
+                  if (message.takeover_id !== id || revision <= lastGrant) return;
+                  lastGrant = revision;
+                }
+              }
               if (message.controller !== "agent") {
                 activity = undefined;
                 setAction("");
                 schedulePaint();
               }
-              const allowed = controlIntent.current && !returningControl.current &&
+              if (updateWait(message.control_wait)?.kind === "lease_active") setControlError(undefined);
+              const allowed = canChangeControl() && !waitingForLease() && controlIntent.current !== null && !returningControl.current &&
                 drawnAt !== undefined &&
                 message.controls && message.controller === "owner";
               if (allowed || (message.controller === "agent" && !message.controls)) {
                 setControlError(undefined);
               }
-              if (allowed) updateControls(true);
-              else if (granted.current || (returningControl.current && !message.controls)) {
+              if (allowed) {
+                confirmPrivacyResume();
+                updateControls(true);
+              }
+              else if (granted.current || waitingForLease() || (returningControl.current && !message.controls)) {
                 updateControls(false);
               }
-              setController(
-                // Owner heartbeats and control replies have the same wire shape.
-                returningControl.current ? "returning" : message.controller,
-              );
+              setController(returningControl.current ? "returning" : message.controller);
+              setRequestReason(message.controller === "requested" && typeof message.reason === "string" ? message.reason : null);
             }
             if (message.type === "error") {
               if (message.code === "node_offline") {
@@ -653,6 +616,26 @@ export function MachineDesktopPanel({
                 [401, 403].includes(Number(message.statusCode))
               ) disconnect(label, true);
               else {
+                const refusal = session.current ? controlRefusal(message) : undefined;
+                if (refusal === "input_delivery_uncertain") {
+                  observe("refusal", message.input_recovery);
+                  setControlError(undefined);
+                  return;
+                }
+                if (takeoverCorrelation.current) {
+                  const pending = granted.current ? undefined : controlIntent.current?.takeover_id;
+                  if (message.takeover_id !== undefined && message.takeover_id !== pending) return;
+                  if (pending && message.takeover_id === undefined) {
+                    setControlError(label);
+                    return;
+                  }
+                }
+                if (refusal === "desktop_control_lease_active") {
+                  updateControls(false);
+                  updateWait(message.control_wait, true);
+                  setControlError(undefined);
+                  return;
+                }
                 const awaitingHandBack = returningControl.current;
                 updateControls(false);
                 returningControl.current = awaitingHandBack;
@@ -661,14 +644,16 @@ export function MachineDesktopPanel({
               }
             }
           } catch {
-            setConnectionError("The desktop connection returned an invalid message.");
+            disconnect(INVALID_MESSAGE_COPY, true);
           }
         }
       };
       ws.onclose = (event) => startup.close(event, Boolean(session.current), disconnect);
       ws.onerror = () => {
         if (disposed) return;
-        if (!established) setConnectionError(UNAVAILABLE_COPY);
+        updateControls(false);
+        clearWait();
+        if (!established) setConnectionFailure({ kind: "pending", label: UNAVAILABLE_COPY });
         // Browsers dispatch a close after an error, which supplies the policy code.
         window.clearTimeout(errorTimer);
         errorTimer = window.setTimeout(() => disconnect(established ? INTERRUPTED_COPY : UNAVAILABLE_COPY), 1000);
@@ -680,6 +665,9 @@ export function MachineDesktopPanel({
         window.clearTimeout(liveTimer);
         window.clearTimeout(firstFrameTimer);
         window.clearTimeout(errorTimer);
+        cancelPrivacyResume();
+        clearWait();
+        setReportsDelivery(false);
         updateControls(false);
         startup.resetSocket();
         session.current = "";
@@ -721,9 +709,12 @@ export function MachineDesktopPanel({
       cleanupSocket?.();
       cancelPendingMove();
     };
-  }, [accountId, nodeId, conversationId, attempt, display, contextId, beginStartup, cancelPendingMove, updateControls]);
+  }, [accountId, nodeId, conversationId, attempt, display, contextId, beginStartup, cancelPendingMove,
+    updateControls, recordPrivacyRefusal, confirmPrivacyResume, cancelPrivacyResume,
+    canChangeControl, observeDelivery, updateWait, clearWait, waitingForLease]);
   const input = useCallback(
     (tool: string, args: Record<string, unknown>) => {
+      if (privacyBlocked()) return false;
       const ws = socket.current;
       if (
         !granted.current ||
@@ -757,11 +748,11 @@ export function MachineDesktopPanel({
       }
       return true;
     },
-    [],
+    [privacyBlocked],
   );
   const sendText = useCallback(
     (text: string) => {
-      if (!granted.current) return;
+      if (!granted.current || privacyBlocked()) return;
       const plan = planDesktopPaste(text, fieldTracker.current.bytes, ownerPasteChunks.current);
       if (plan.kind === "empty") return;
       if (plan.kind === "legacy_limit") {
@@ -812,7 +803,7 @@ export function MachineDesktopPanel({
       }
       setInputNotice(undefined);
     },
-    [],
+    [privacyBlocked],
   );
   const flushCursorMove = useCallback(function flushCursorMove() {
     moveTimer.current = null;
@@ -872,6 +863,14 @@ export function MachineDesktopPanel({
     target.addEventListener("wheel", wheel, { passive: false });
     return () => target.removeEventListener("wheel", wheel);
   }, [controls, input]);
+  let recoverTransport: (() => void) | undefined;
+  if (!connected) {
+    if (delivery?.kind === "restart" && connectionError) {
+      recoverTransport = () => window.location.reload();
+    } else if (delivery?.kind === "checking" && connectionFailure?.kind === "stopped") {
+      recoverTransport = reconnect;
+    }
+  }
   return (
     <section
       ref={panel}
@@ -905,7 +904,7 @@ export function MachineDesktopPanel({
           title={controls ? translateUi("Hand back to switch displays") : undefined}
           className="flex shrink-0 rounded-lg border border-hairline p-0.5"
         >
-          {(["secure", "dev"] as const).map((value) => (
+          {(["secure", "dev"] as const).filter(value => value === "secure" || showDev).map((value) => (
             <Button
               key={value}
               size="sm"
@@ -1008,7 +1007,7 @@ export function MachineDesktopPanel({
           ref={canvas}
           width={1280}
           height={800}
-          tabIndex={controls ? 0 : -1}
+          tabIndex={controls && !privacyPause ? 0 : -1}
           aria-label={translateUi("Machine screen. Take control to use mouse and keyboard.")}
           className={`block ${pane ? "" : "max-h-[65vh] "}w-full rounded-xl bg-background object-contain focus:outline-none focus:ring-1 focus:ring-primary ${controls ? "cursor-crosshair touch-none select-none" : "cursor-default"}`}
           onPointerMove={(event) => {
@@ -1123,8 +1122,9 @@ export function MachineDesktopPanel({
           }}
           onKeyUp={(event) => pressedKeys.current.delete(event.code || event.key)}
         />
-        {/* What is wrong, or what is needed, shows on the screen itself. */}
-        {!drawn || error ? (
+        {delivery ? (
+          <div aria-hidden="true" className="absolute inset-0 rounded-xl bg-background/80 backdrop-blur-md" />
+        ) : !drawn || error ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl bg-background/70 p-4 text-center backdrop-blur-[2px] dark:bg-black/60">
             {error ? (
               <>
@@ -1143,32 +1143,49 @@ export function MachineDesktopPanel({
               </p>
             )}
             {error || (!waitingNetwork && !recovery && !connected && stalled) ? (
-              <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>{translateUi("Reconnect")}</Button>
+              <Button size="sm" onClick={reconnect}>{translateUi("Reconnect")}</Button>
             ) : null}
-            {reason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{reason}</p> : null}
+            {requestReason ? <p role="status" className="max-w-sm text-warning">{translateUi("NyxBot needs you on this machine: ")}{requestReason}</p> : null}
           </div>
         ) : null}
-        {drawn && !error && (reason || controller === "requested") && !controls ? (
-          <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{reason ?? translateUi("Please take control.")}
+        {drawn && !delivery && !error && controller === "requested" && !controls ? (
+          <p role="status" className="absolute inset-x-3 top-3 rounded-lg bg-warning/15 px-3 py-2 text-warning backdrop-blur-sm light:bg-warning light:text-white">{translateUi("NyxBot needs you on this machine: ")}{requestReason ?? translateUi("Please take control.")}
           </p>
         ) : null}
       </div>
-      {!collapsed && inputNotice && connected && !error ? (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-destructive"
-        >
-          <p className="min-w-0 flex-1">{formatInputNotice(inputNotice)}</p>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-6 shrink-0 px-2 text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={() => setInputNotice(undefined)}
-          >
-            {translateUi("Dismiss")}
-          </Button>
-        </div>
+      <MachineDesktopRecoveryNotice
+        delivery={delivery}
+        wait={wait}
+        seconds={seconds}
+        legacyGuidance={connected && !reportsDelivery && (
+          Boolean(controlError) || wait?.kind === "lease_active" || wait?.kind === "unavailable" ||
+          (!controls && ["owner", "taking", "returning"].includes(controller))
+        )}
+        transportStatus={delivery && connectionError
+          ? translateUi(RECOVERY_TRANSPORT_COPY.includes(connectionError) ? connectionError : "Disconnected")
+          : delivery && waitingNetwork
+            ? translateUi("Waiting for network…")
+            : delivery && recovery
+              ? translateUi("Reconnecting to the desktop… ({{attempt}}/{{limit}})", { attempt: recovery, limit: MAX_RETRIES })
+              : undefined}
+        recoverTransport={recoverTransport}
+      />
+      {privacyPause && !delivery ? (
+        <MachineDesktopPrivacyNotice
+          pause={privacyPause}
+          collapsed={collapsed}
+          connected={connected}
+          drawn={drawn && seconds === 0}
+          holdsControl={controls}
+          controller={controller}
+          handBackPending={handBack === "pending"}
+          controlRequested={controlState === "requesting"}
+          handBack={() => control("hand_back")}
+          takeControl={() => control("take_control", undefined, true)}
+        />
+      ) : null}
+      {!collapsed && !privacyPause && !delivery && inputNotice && connected && !error ? (
+        <MachineDesktopInputNotice notice={inputNotice} dismiss={() => setInputNotice(undefined)} />
       ) : null}
       {!collapsed && action && !controls && controller === "agent" ? (
         <p className="text-muted-foreground" aria-live="polite">{translateUi("Agent action: ")}{action}
@@ -1179,10 +1196,12 @@ export function MachineDesktopPanel({
       )}
       <DesktopControls
         connected={connected}
-        drawn={drawn}
+        drawn={drawn && !connectionError}
         controls={controls}
-        controller={controller}
+        controlRequested={controlState === "requesting"}
         handBack={handBack}
+        controlBlocked={privacyControlBlocked}
+        leaseActive={seconds > 0}
         control={control}
       />
       {controls ? (
@@ -1195,15 +1214,19 @@ function DesktopControls({
   connected,
   drawn,
   controls,
-  controller,
+  controlRequested,
   handBack,
+  controlBlocked,
+  leaseActive,
   control,
 }: {
   readonly connected: boolean;
   readonly drawn: boolean;
   readonly controls: boolean;
-  readonly controller: string;
+  readonly controlRequested: boolean;
   readonly handBack: "idle" | "pending" | "failed";
+  readonly controlBlocked: boolean;
+  readonly leaseActive: boolean;
   readonly control: (type: string, note?: string) => void;
 }) {
   useUiTranslation();
@@ -1219,11 +1242,11 @@ function DesktopControls({
           size="sm"
           className="shrink-0"
           variant="primary"
-          disabled={!drawn || controller === "taking" || handBack !== "idle"}
+          disabled={controlBlocked || leaseActive || !drawn || controlRequested || handBack !== "idle"}
           onClick={() => control("take_control")}
         >{translateUi("Take control")}</Button>
       ) : null}
-      {controls || handBack === "failed" ? (
+      {controls || handBack === "failed" || controlBlocked ? (
         <form
           className="flex min-w-0 flex-1 gap-2"
           onSubmit={form.handleSubmit(({ note }) => {
@@ -1235,9 +1258,10 @@ function DesktopControls({
             aria-label={translateUi("Hand-back note")}
             placeholder={translateUi("Optional note, e.g. logged in")}
             maxLength={2000}
+            disabled={controlBlocked}
             {...form.register("note")}
           />
-          <Button type="submit" size="sm" className="shrink-0" variant="primary">{translateUi("Hand back")}</Button>
+          <Button type="submit" size="sm" className="shrink-0" variant="primary" disabled={controlBlocked}>{translateUi("Hand back")}</Button>
         </form>
       ) : null}
       <Button
@@ -1307,7 +1331,7 @@ function MachineDesktopSwitcher({
             <span className="truncate">{label(desktop)}</span>
             {active ? (
               <StatusDot status={shownStatus} label={STATUS_LABEL[shownStatus]} pulse={shownStatus === "live" && live} />
-            ) : desktop.reason ? (
+            ) : desktop.status === "requested" ? (
               <StatusDot status="attention" label={translateUi("Needs you")} />
             ) : live ? (
               <StatusDot status="live" label={translateUi("Agent working")} pulse />
@@ -1327,7 +1351,7 @@ function MachineDesktopSwitcher({
           nodeId={shown.node_id}
           name={nodeName(shown.node_id)}
           conversationId={conversationId}
-          reason={shown.reason}
+          reason={shown.status === "requested" ? shown.reason : null}
           initialDisplay={shown.display}
           initialContextId={shown.context_id}
           turnActive={turnActive}

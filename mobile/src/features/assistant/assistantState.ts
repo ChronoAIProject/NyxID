@@ -31,6 +31,8 @@ export function mergeAssistantHistory(
     active = prior && !findTurnReply(rows, prior.turn_id, prior.reply?.message_id) ? prior : null;
   }
   if (active && prior?.turn_id === active.turn_id &&
+      (!active.reply || (prior.reply?.message_id === active.reply.message_id &&
+        prior.reply.block_id === active.reply.block_id)) &&
       (prior.reply?.cursor ?? 0) > (active.reply?.cursor ?? 0)) {
     active = { ...active, reply: prior.reply };
   }

@@ -358,6 +358,12 @@ describe("OAuthConsentPage", () => {
     });
     render(<OAuthConsentPage />);
     expect(
+      within(screen.getByRole("radiogroup", { name: "My OpenAI" })).getByRole(
+        "radio",
+        { name: "Allow", checked: true },
+      ),
+    ).toBeInTheDocument();
+    expect(
       hiddenInputs("allowed_service_ids").map((input) => input.value),
     ).toEqual(["svc-openai"]);
     await userEvent.click(
@@ -752,15 +758,34 @@ describe("OAuthConsentPage", () => {
     ]);
   });
 
-  it("shows unmatched app defaults as informational rows", () => {
+  it("shows unmatched proxy defaults and how to connect them with All services off", () => {
+    state.userServices = [];
+    setSearch({
+      ...VALID,
+      scope: "openid proxy",
+      unmatched_defaults: ["Chrono LLM (public)", "Lark Bot"],
+    });
+
+    render(<OAuthConsentPage />);
+
+    expect(screen.getByText("Chrono LLM (public)")).toBeVisible();
+    expect(screen.getByText("Lark Bot")).toBeVisible();
+    expect(screen.getByText(/not connected or unavailable/i)).toBeVisible();
+    expect(screen.getByText(/AI Services.*sign in again/i)).toBeVisible();
+    expect(hiddenInput("allow_all_services")).toHaveValue("false");
+    expect(hiddenInputs("allowed_service_ids")).toHaveLength(0);
+  });
+
+  it("keeps unmatched defaults visible while customizing service access", async () => {
     setSearch({ ...VALID, unmatched_defaults: ["Lark Bot"] });
 
     render(<OAuthConsentPage />);
 
     expect(screen.getByText("Lark Bot")).toBeInTheDocument();
-    expect(
-      screen.getByText(/no matching service in your account/i),
-    ).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Customize" }));
+    expect(screen.getByText("Lark Bot")).toBeVisible();
+    expect(screen.getByText(/not connected or unavailable/i)).toBeVisible();
+    expect(screen.getByText(/AI Services.*sign in again/i)).toBeVisible();
     expect(hiddenInput("allowed_service_ids")).toBeNull();
   });
 

@@ -580,8 +580,8 @@ async fn shutdown_public_catalog_listing_parity() {
             crate::test_utils::test_auth_user(&reader),
             TelemetryContext::default(),
             axum::extract::Query(crate::handlers::catalog::CatalogListQuery {
-                offering_kind: None,
                 include_all: true,
+                ..Default::default()
             }),
         )
         .await

@@ -17,11 +17,12 @@ const assistantButtonVariants = cva(
   {
     variants: {
       variant: {
-        tint: "gap-[7px] rounded-full border border-tint-edge bg-tint text-tint-foreground shadow-tint hover:bg-tint-hover dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]",
-        quiet: "gap-1.5 rounded-full border border-quiet-edge bg-quiet text-foreground shadow-quiet hover:bg-quiet-hover dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]",
-        deny: "gap-1.5 rounded-full border border-quiet-edge bg-quiet text-foreground shadow-quiet hover:bg-stop-soft hover:text-stop dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]",
+        tint: "gap-[7px] rounded-full border border-tint-edge bg-tint text-tint-foreground shadow-tint hover:bg-tint-hover",
+        quiet: "gap-1.5 rounded-full border border-quiet-edge bg-quiet text-foreground shadow-quiet hover:bg-quiet-hover",
+        deny: "gap-1.5 rounded-full border border-quiet-edge bg-quiet text-foreground shadow-quiet hover:bg-stop-soft hover:text-stop",
         text: "gap-1.5 rounded-[8px] text-muted-foreground hover:bg-overlay hover:text-foreground",
       },
+      solid: { true: "", false: "" },
       size: {
         default: "h-[34px] px-[15px] type-body-strong",
         sm: "h-[30px] px-3 type-secondary-strong",
@@ -30,7 +31,12 @@ const assistantButtonVariants = cva(
         icon: "size-8 rounded-lg",
       },
     },
-    defaultVariants: { variant: "tint" },
+    compoundVariants: [{
+      variant: ["tint", "quiet", "deny"],
+      solid: false,
+      className: "dark:backdrop-blur-[12px] dark:backdrop-saturate-[1.4]",
+    }],
+    defaultVariants: { variant: "tint", solid: false },
   },
 );
 
@@ -42,7 +48,7 @@ export interface AssistantButtonProps
 }
 
 export const AssistantButton = React.forwardRef<HTMLButtonElement, AssistantButtonProps>(
-  ({ className, variant, size, asChild = false, isLoading = false, disabled, children, type, ...props }, ref) => {
+  ({ className, variant, size, solid, asChild = false, isLoading = false, disabled, children, type, ...props }, ref) => {
     const Comp = asChild ? Slot : "button";
     // Each variant has its own natural size; `size` overrides it.
     const resolvedSize = size ?? (variant === "quiet" || variant === "deny" ? "quiet" : variant === "text" ? "text" : "default");
@@ -51,7 +57,7 @@ export const AssistantButton = React.forwardRef<HTMLButtonElement, AssistantButt
         ref={ref}
         // A plain <button> inside a form would submit it; callers opt in.
         type={asChild ? undefined : (type ?? "button")}
-        className={cn(assistantButtonVariants({ variant, size: resolvedSize }), className)}
+        className={cn(assistantButtonVariants({ variant, solid, size: resolvedSize }), className)}
         disabled={disabled ?? isLoading}
         aria-busy={isLoading || undefined}
         data-icon-button={resolvedSize === "icon" ? "" : undefined}

@@ -1,12 +1,11 @@
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLink, KeyRound, Loader2, RefreshCw } from "lucide-react";
 import { AddKeyDialog } from "@/components/dashboard/add-key-dialog";
-import { ManageConnectionModal } from "@/components/assistant/manage-connection-modal";
 import { ServiceIcon } from "@/components/service-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -426,14 +425,18 @@ export function ConnectCard({
           });
         }}
       />
-      {managedKeyId && (
+      {managedKeyId && <Suspense fallback={null}>
         <ManageConnectionModal
           keyIds={[managedKeyId]}
           serviceName={serviceName}
           iconSlug={block.catalog_slug}
           onClose={() => setManagedKeyId(null)}
         />
-      )}
+      </Suspense>}
     </section>
   );
 }
+
+const ManageConnectionModal = lazy(async () => ({
+  default: (await import("@/components/assistant/manage-connection-modal")).ManageConnectionModal,
+}));

@@ -152,6 +152,7 @@ describe("feature flag catalog", () => {
       SHARED_AGENTS: "assistant:shared-agents",
       ASSISTANT_NOTIFICATIONS: "assistant:notifications",
       ASSISTANT_AVATARS: "assistant:avatars",
+      OWN_MODEL_KEYS: "assistant:own-model-keys",
       INFERENCE_PLATFORM_MODELS: "inference:platform-models",
       BILLING: "experimental:billing",
       CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",

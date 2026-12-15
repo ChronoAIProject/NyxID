@@ -5,6 +5,7 @@ import {
   longTranscriptPageSize, transcriptFixtureText,
 } from "../../../../shared/assistantStreamingFixtures";
 import { assistantLiveRow, savedReplyKeys, type ReplyRenderIdentity } from "./assistantLiveRow";
+import { applyAssistantEvent, type AssistantLiveReply } from "./assistantStream";
 import { AssistantTranscriptRow, type TranscriptMessage } from "./AssistantTranscriptRow";
 
 const conversationId = "nyxa-" + "a".repeat(32);
@@ -84,4 +85,75 @@ it("uses a newer checkpoint only when it belongs to the same live reply", () => 
   };
   expect(assistantLiveRow(conversationId, [], turn, live)?.message.text).toBe("Caught up");
   expect(assistantLiveRow(conversationId, [], { ...turn, reply: { ...turn.reply, message_id: "another" } }, live)?.message.text).toBe("Live");
+});
+
+describe("live reply cursor gaps", () => {
+  const prefix: AssistantLiveReply = {
+    conversationId, turnId: "turn", messageId: "live", cursor: 7, textCursor: 7,
+    blocks: [{ id: "b", index: 0, text: "I found " }],
+  };
+  const delta = (cursor: number, text: string) =>
+    ({ event: "block.delta", block_id: "b", cursor, text } as const);
+  const snapshot = (cursor: number, text: string) => ({
+    turn_id: "turn", started_at: now, activities: [], attachments: [],
+    reply: { message_id: "live", cursor, block_id: "b", text },
+  });
+  const visible = (live: AssistantLiveReply, turn?: ReturnType<typeof snapshot>) =>
+    assistantLiveRow(conversationId, [], turn, live)?.message.text;
+
+  it("repairs the missing word at the last received cursor", () => {
+    const live = applyAssistantEvent(prefix, delta(9, "issues."));
+    expect(visible(live, snapshot(9, "I found two issues."))).toBe("I found two issues.");
+  });
+
+  it("holds the prefix through stale, unrelated and duplicate events", () => {
+    const live = applyAssistantEvent(prefix, delta(9, "issues."));
+    const wrong = snapshot(10, "Unrelated");
+    expect(visible(live, snapshot(7, "Stale"))).toBe("I found ");
+    expect(visible(live, { ...wrong, turn_id: "other" })).toBe("I found ");
+    expect(visible(live, { ...wrong, reply: { ...wrong.reply, block_id: "other" } })).toBe("I found ");
+    expect(visible(live, { ...wrong, reply: { ...wrong.reply, message_id: "other" } })).toBe("I found ");
+    expect(applyAssistantEvent(live, delta(8, "two "))).toBe(live);
+    expect(applyAssistantEvent(live, delta(9, "issues."))).toBe(live);
+    expect(visible(live, snapshot(8, "I found two "))).toBe("I found two issues.");
+  });
+
+  it("counts notices and resumes from a full block while history lags", () => {
+    let live = applyAssistantEvent(prefix, { event: "turn.notice", cursor: 8, code: "retrying", message: "Retry" });
+    live = applyAssistantEvent(live, delta(9, "two "));
+    expect(visible(live)).toBe("I found two ");
+    live = applyAssistantEvent(live, delta(11, " today."));
+    expect(visible(live)).toBe("I found two ");
+    live = applyAssistantEvent(live, {
+      event: "block.completed", cursor: 12, block_id: "b",
+      block: { type: "text", block_id: "b", text: "I found two issues today." },
+    });
+    expect(visible(applyAssistantEvent(live, delta(13, " Fixed.")))).toBe("I found two issues today. Fixed.");
+  });
+
+  it("waits for the identified reply when the gap hides message.started", () => {
+    const start = applyAssistantEvent({ conversationId, turnId: "turn", cursor: 1, blocks: [] }, {
+      event: "block.started", message_id: "live", cursor: 3, block_id: "b", index: 0,
+      block: { type: "text", block_id: "b", text: "" },
+    });
+    const live = applyAssistantEvent(start, delta(4, "Here"));
+    const other = snapshot(4, "Different reply");
+    other.reply.message_id = "other";
+    expect(visible(live, other)).toBe("");
+    expect(visible(live, snapshot(2, "Earlier"))).toBe("");
+    expect(visible(live, snapshot(3, ""))).toBe("Here");
+    const earlier = { ...history[1]!, turn_id: "turn" };
+    expect(assistantLiveRow(conversationId, [earlier], null, live)).toBeDefined();
+    expect(assistantLiveRow(conversationId, [{ ...earlier, id: "live" }], null, live)).toBeUndefined();
+  });
+
+  it.each([
+    ["count", Array.from({ length: 513 }, (_, i) => delta(9 + i, "."))],
+    ["bytes", [delta(9, "x".repeat(128 * 1024)), delta(10, ".")]],
+  ] as const)("requires a covering checkpoint after exceeding the buffer %s limit", (_, withheld) => {
+    let live = prefix;
+    for (const event of withheld) live = applyAssistantEvent(live, event);
+    expect(visible(live, snapshot(live.cursor - 1, "Partial"))).toBe("I found ");
+    expect(visible(live, snapshot(live.cursor, "Complete"))).toBe("Complete");
+  });
 });

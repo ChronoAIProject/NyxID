@@ -105,6 +105,15 @@ function renderWith(node: React.ReactNode) {
   return userEvent.setup({ skipHover: true });
 }
 
+it.each(["Default model", "Research"])("shows the profile label %s verbatim on Home", async (label) => {
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => json(
+    endpoint.endsWith("/models") ? [{ id: "nyxagent/chat", label, available: true }] : settings,
+  );
+  renderWith(<div data-composer-inline=""><ComposerSettings model="nyxagent/chat" onDraftModelChange={vi.fn()} /></div>);
+  const trigger = await screen.findByRole("button", { name: new RegExp("Model and permissions: " + label) });
+  expect(trigger.textContent).toBe(label);
+});
+
 it("keeps a model NyxAgent no longer offers visible as unavailable", () => {
   const rows = modelOptions([{ id: "nyxagent/chat", label: "chat", available: true }], "nyxagent/old");
   expect(rows).toEqual([
