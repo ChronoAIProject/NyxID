@@ -21,6 +21,7 @@ use crate::services::coordination_service::{
 use super::lago_client::{LagoApi, LagoError, LagoErrorKind, LagoEvent};
 use super::reconcile_status::Pass;
 use super::reservation;
+use super::sandbox_usage::{delivery, fleet};
 use super::webhook;
 
 pub(crate) const RECONCILE_LEASE: &str = "billing:reconcile";
@@ -854,11 +855,17 @@ impl BillingReconciler {
             "quantity": { "$ne": null },
             "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
         };
-        if !self.config.sandbox_usage.debit_enabled() {
-            filter.insert(
-                "operation",
-                doc! {"$ne": super::sandbox_usage::application::RAW_ORIGIN},
-            );
+        let mut allow_raw = false;
+        if self.config.sandbox_usage.debit_enabled() {
+            match fleet::require_raw_financial_fleet(&self.db).await {
+                Ok(()) => allow_raw = true,
+                Err(error) => {
+                    tracing::warn!(%error, "Raw Sandbox delivery waits for fleet readiness")
+                }
+            }
+        }
+        if !allow_raw {
+            filter.insert("$nor", vec![delivery::raw_usage_filter()]);
         }
         let rows: Vec<Document> = self
             .db
@@ -886,7 +893,7 @@ impl BillingReconciler {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
-                            && !super::sandbox_usage::application::is_raw_origin(&row)
+                            && !delivery::is_raw_origin(&row)
                             && funding.lago_billable_quantity_micros.unwrap_or_default() <= 0
                     }) {
                         mark_lago_acked(&self.db, &row.id).await?;
