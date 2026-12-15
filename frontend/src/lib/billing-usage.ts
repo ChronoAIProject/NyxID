@@ -1,5 +1,5 @@
 import { translateUi } from "@/i18n/use-ui-translation";
-import type { BillingUsageRow } from "@/schemas/billing";
+import type { BillingUsageGroup, BillingUsageRow } from "@/schemas/billing";
 import { billingMetricLabel } from "@/lib/billing-units";
 import {
   knownTotal,
@@ -8,13 +8,7 @@ import {
   type BillingCatalog,
 } from "./billing-display";
 
-export type Dimension =
-  | "service"
-  | "operation"
-  | "model"
-  | "agent"
-  | "layer"
-  | "metric";
+export type Dimension = BillingUsageGroup;
 export const dimensions: Record<Dimension, string> = {
   get service() { return translateUi("Service"); },
   get operation() { return translateUi("Operation"); },

@@ -5,7 +5,7 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
 import { useAuthStore } from "@/stores/auth-store";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -69,14 +69,12 @@ export function BillingTopUpHistory({
           </SelectContent>
         </Select>
       </CardHeader>
-      <CardContent>
-        <TopUpHistoryRows
-          key={`${ownerId ?? "personal"}:${period}`}
-          period={period}
-          ownerId={ownerId}
-          presentation={presentation}
-        />
-      </CardContent>
+      <TopUpHistoryRows
+        key={`${ownerId ?? "personal"}:${period}`}
+        period={period}
+        ownerId={ownerId}
+        presentation={presentation}
+      />
     </Card>
   );
 }
@@ -94,6 +92,9 @@ function TopUpHistoryRows({
   const actorId = useAuthStore((state) => state.user?.id);
   const [page, setPage] = useState(1);
   const historyQuery = useTopUpHistory(page, 10, period, ownerId);
+  const results = (body: ReactNode) => (
+    <CardContent aria-busy={historyQuery.isFetching}>{body}</CardContent>
+  );
   const visible = historyQuery.data?.topups ?? [];
   const total = historyQuery.data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / 10));
@@ -111,9 +112,9 @@ function TopUpHistoryRows({
       );
     }
   }
-  if (historyQuery.isLoading) return <Skeleton className="h-[200px] w-full" />;
+  if (historyQuery.isLoading) return results(<Skeleton className="h-[200px] w-full" />);
   if (historyQuery.isError)
-    return (
+    return results(
       <ErrorBanner
         message={translateUi("Failed to load top-up history.")}
         onRetry={() => void historyQuery.refetch()}
@@ -208,7 +209,7 @@ function TopUpHistoryRows({
           )}
         </>;
   };
-  return (
+  return results(
       <>
         <div className="topup-desktop overflow-hidden rounded-lg border border-border">
           <Table>

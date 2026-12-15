@@ -125,10 +125,10 @@ export function useBillingProfileEditor(ownerId?: string) {
         form.setError(key, {
           message:
             key === "legal_name"
-              ? translateUi(issue.message)
+              ? issue.message
               : key === "country"
-                ? translateUi("Enter a two-letter country code, such as SG.")
-                : translateUi("Check the billing details and try again."),
+                ? "Enter a two-letter country code, such as SG."
+                : "Check the billing details and try again.",
         });
       }
       throw new Error("Check the billing details and try again.");
@@ -306,36 +306,37 @@ export function BillingProfileFields({
         )}
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
-        {items.map((item) => (
-          <div className="min-w-0 space-y-1" key={item.name}>
-            <Label htmlFor={`${id}-${item.name}`}>
-              {translateUi(item.label)}
-            </Label>
-            <Input
-              id={`${id}-${item.name}`}
-              // Native maxLength counts UTF-16 units. Allow two per scalar;
-              // the shared profile schema enforces the actual character cap.
-              maxLength={item.name === "country" ? item.max : item.max * 2}
-              autoComplete={item.autocomplete}
-              {...form.register(item.name)}
-              aria-invalid={Boolean(form.formState.errors[item.name])}
-              aria-describedby={
-                form.formState.errors[item.name]
-                  ? `${id}-${item.name}-error`
-                  : undefined
-              }
-            />
-            {form.formState.errors[item.name] && (
-              <p
-                id={`${id}-${item.name}-error`}
-                role="alert"
-                className="type-validation-error text-destructive"
-              >
-                {form.formState.errors[item.name]?.message}
-              </p>
-            )}
-          </div>
-        ))}
+        {items.map((item) => {
+          const error = form.formState.errors[item.name];
+          return (
+            <div className="min-w-0 space-y-1" key={item.name}>
+              <Label htmlFor={`${id}-${item.name}`}>
+                {translateUi(item.label)}
+              </Label>
+              <Input
+                id={`${id}-${item.name}`}
+                // Native maxLength counts UTF-16 units. Allow two per scalar;
+                // the shared profile schema enforces the actual character cap.
+                maxLength={item.name === "country" ? item.max : item.max * 2}
+                autoComplete={item.autocomplete}
+                {...form.register(item.name)}
+                aria-invalid={Boolean(error)}
+                aria-describedby={
+                  error ? `${id}-${item.name}-error` : undefined
+                }
+              />
+              {error && (
+                <p
+                  id={`${id}-${item.name}-error`}
+                  role="alert"
+                  className="type-validation-error text-destructive"
+                >
+                  {error.message && translateUi(error.message)}
+                </p>
+              )}
+            </div>
+          );
+        })}
       </div>
       <p className="type-secondary text-muted-foreground">
         {translateUi(

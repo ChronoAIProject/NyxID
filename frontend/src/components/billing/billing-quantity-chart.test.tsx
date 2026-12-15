@@ -17,6 +17,8 @@ it("localizes missing quantities in the accessible graph description when langua
     <TooltipProvider>
       <BillingUsageExplorer
         view="charts"
+        dimension="service"
+        onDimensionChange={() => {}}
         catalog={[]}
         rows={[
           billingRow({

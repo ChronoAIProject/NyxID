@@ -105,6 +105,15 @@ metric/category combinations are gaps, not inferred zeroes. Changing the period
 retains the chosen chart metrics, comparison dimension and explorer grouping.
 The chart plots selected metrics with measurements in the current period.
 
+The Usage explorer stores **Group by** as `usageGroup` on `/billing` and
+`panelUsageGroup` in the assistant Billing panel. The supported values are
+`service`, `operation`, `model`, `agent`, `layer`, and `metric`. Missing or
+invalid values display Service. A grouping change replaces the current
+history entry. Direct links, reloads, and Back or Forward restore the
+entry's grouping. Changing billing owner clears the grouping for the new
+owner. Closing the Billing panel removes its grouping and preserves the
+assistant's own URL state.
+
 The horizontal axis is categorical, not time. Up to eight categories appear per graph
 page, with a consistent vertical scale across pages and exact hover values. Clearing
 the selection keeps the graph frame and the comparison's available categories on the
@@ -351,8 +360,10 @@ keeps the disclosure open and never derives the headline from the loaded rows.
 Free usage groups by service. Only identical metrics, recurrence and period
 boundaries share a subtotal. Different units and windows retain separate balances.
 The Metrics selector and allowance gauges remain inside the breakdown. Escape
-and Done return focus to the Edit button that opened the picker. If the user
-removes that metric, focus returns to the main filter.
+and Done return focus to the Edit button that opened the current picker, or to
+the main filter if that button cannot receive focus. An outside dismissal keeps
+focus on the outside target. Reopening the picker gives focus to Search, and
+only the current opening can restore focus when it closes.
 Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
@@ -419,7 +430,7 @@ not "you have no wallet", since `GET /billing/wallet` auto-provisions when Lago 
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **"Add credits through hosted checkout."** | Enrolled wallets open Stripe for an untaxed prepayment; other wallets use Lago-managed checkout. NyxID never touches card data.                                                                                                                                                                                      |
 | **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. The exact decimal value must represent a whole credit before conversion to a JavaScript number. Fractional text is invalid even when floating-point conversion rounds it to a whole credit. Invalid input has no subtotal and cannot continue to payment. |
-| **Over-limit amount** | The field shows the maximum credit quantity for the current offer or wallet. |
+| **Over-limit amount** | The field preserves the entered amount and exposes an invalid state at either the global or offer maximum. Its accessible description gives the current maximum. A valid edit, preset or restored offer clears the correction and restores the subtotal description. |
 | **Continue to payment**                    | `POST /billing/topup` with a fresh browser-generated UUID as `idempotency_key`, then **navigates the current tab** to the hosted `checkout_url` (`openExternal` = `window.location.assign`, `lib/navigation.ts:4-6`). Clicking it does not mean payment succeeded. |
 
 | Concept                     | Meaning                                                                                                                                                                                                |
@@ -661,8 +672,10 @@ timeouts return HTTP 503 and the client does not automatically retry.
 ## 6. Top-up history card
 
 Backed by `GET /api/v1/billing/topups?page=&per_page=&period=` (`handlers/billing.rs:429-558`),
-newest first, 10 per page, with its own period selector and server pagination. Loading
-failures show a retry action rather than an empty history. On phones, the same fields
+newest first, 10 per page, with its own period selector and server pagination. The
+results are marked busy while a request is pending, including on retry. The period
+selector stays available outside the results. Loading failures show a retry
+action rather than an empty history. On phones, the same fields
 stack into purchase rows. For an enrolled wallet the purchase row records Stripe's
 confirmed untaxed prepayment amount, with no purchase-tax line. The Credits column shows the quantity ordered.
 After payment clears, **Paid, credits pending** becomes **Credits available**

@@ -106,19 +106,22 @@ export function AddCreditsForm({
             value={credits}
             onChange={(event) => setCredits(event.target.value)}
             disabled={busy}
-            aria-describedby="topup-total"
+            aria-invalid={exceedsMaximum || undefined}
+            aria-describedby={exceedsMaximum ? "topup-limit" : "topup-total"}
           />
-          <p
-            id="topup-total"
-            className="min-w-0 break-all type-body tabular-nums text-muted-foreground"
-          >
-            {amount !== null ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
-              quantity: formatNumber(amount),
-              amount: formatUsd((amount * unitMinor) / 100),
-            }) : exceedsMaximum
-              ? translateUi("Maximum purchase: {{maximum}} credits.", { maximum: formatNumber(maximum) })
-              : "—"}
-          </p>
+          <div className="min-w-0 break-all type-body tabular-nums text-muted-foreground">
+            <p id="topup-total">
+              {amount !== null ? translateUi("{{quantity}} credits · Subtotal: {{amount}}", {
+                quantity: formatNumber(amount),
+                amount: formatUsd((amount * unitMinor) / 100),
+              }) : exceedsMaximum ? null : "—"}
+            </p>
+            {exceedsMaximum && (
+              <p id="topup-limit">
+                {translateUi("Maximum purchase: {{maximum}} credits.", { maximum: formatNumber(maximum) })}
+              </p>
+            )}
+          </div>
         </div>
         <details open={detailsOpen} onToggle={event => setDetailsOpen(event.currentTarget.open)} className="space-y-3 rounded-lg border border-border p-3">
           <summary className="type-button cursor-pointer">{translateUi("Company / invoice details (optional)")}</summary>

@@ -1,7 +1,7 @@
-import "@/i18n";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { appI18n } from "@/i18n";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BillingProfileCard } from "./billing-profile-card";
 const mocks = vi.hoisted(() => ({
   profile: vi.fn(),
@@ -50,6 +50,7 @@ beforeEach(() => {
     lago_synced_version: 3,
   }));
 });
+afterEach(async () => { await act(() => appI18n.changeLanguage("en")); });
 describe("persistent billing details", () => {
   it("edits and clears optional fields with full-replace semantics for either payment flow", async () => {
     render(<BillingProfileCard ownerId="org" />);
@@ -144,4 +145,40 @@ it("validates the scalar cap when the native UTF-16 ceiling permits more BMP tex
   const name = screen.getByLabelText("Legal / company name");
   expect(name).toHaveAttribute("aria-invalid", "true");
   expect(name).toHaveAccessibleDescription(/200 characters/);
+});
+
+it("translates an existing legal-name error and lets the corrected draft save", async () => {
+  render(<BillingProfileCard />);
+  const name = screen.getByLabelText("Legal / company name");
+  const save = screen.getByRole("button", { name: "Save billing details" });
+  const overlong = "🚀".repeat(201);
+  fireEvent.change(name, { target: { value: overlong } });
+  await userEvent.click(save);
+  expect(name).toHaveAccessibleDescription("Use 200 characters or fewer for the legal name.");
+  name.focus();
+  const descriptionId = name.getAttribute("aria-describedby");
+
+  for (const [language, description] of [
+    ["zh-CN", "公司法定名称最多可输入 200 个字符。"],
+    ["zh-TW", "公司法定名稱最多可輸入 200 個字元。"],
+  ]) {
+    await act(() => appI18n.changeLanguage(language));
+    expect(name).toHaveValue(overlong);
+    expect(name).toHaveFocus();
+    expect(name).toHaveAttribute("aria-invalid", "true");
+    expect(name).toHaveAttribute("aria-describedby", descriptionId);
+    expect(name).toHaveAccessibleDescription(description);
+  }
+
+  fireEvent.change(name, { target: { value: " " } });
+  await userEvent.click(save);
+  expect(name).toHaveAccessibleDescription("請輸入公司法定名稱。");
+  expect(mocks.update).not.toHaveBeenCalled();
+  expect(mocks.sync).not.toHaveBeenCalled();
+  expect(mocks.provision).not.toHaveBeenCalled();
+  const corrected = "🚀".repeat(200);
+  fireEvent.change(name, { target: { value: corrected } });
+  await userEvent.click(save);
+  expect(mocks.update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ legal_name: corrected }));
+  expect(name).toHaveAttribute("aria-invalid", "false");
 });
