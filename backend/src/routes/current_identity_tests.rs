@@ -28,6 +28,7 @@ use crate::{
 
 mod authority;
 mod disclosure;
+mod request_variants;
 
 const ME: &str = "/api/v1/users/me";
 const IDENTITY: &str = "/api/v1/users/me?view=identity";
@@ -148,6 +149,9 @@ impl Fixture {
             Credential::Bearer(value) => {
                 request.header(header::AUTHORIZATION, format!("Bearer {value}"))
             }
+            Credential::TwoBearers(first, second) => request
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::AUTHORIZATION, format!("Bearer {second}")),
             Credential::Header(value) => request.header("x-api-key", value),
             Credential::Cookie(value) => {
                 request.header(header::COOKIE, format!("nyx_session={value}"))
@@ -187,16 +191,9 @@ impl Fixture {
             OTHER_VIEW,
             "/api/v1/users/me?view=identity&view=identity",
         ] {
-            let reply = self.send(Method::GET, path, credential).await;
-            reply.refused(StatusCode::FORBIDDEN);
-            let denial = reply.json();
-            assert_eq!(denial["error_code"], 1002);
-            assert_eq!(
-                denial["message"],
-                "Forbidden: API keys cannot access this endpoint"
-            );
-            assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
-            assert_eq!(denial["details"]["credential_type"], "api_key");
+            self.send(Method::GET, path, credential)
+                .await
+                .agent_key_refused();
         }
     }
 
@@ -274,6 +271,7 @@ impl Fixture {
 #[derive(Clone, Copy)]
 enum Credential<'a> {
     Bearer(&'a str),
+    TwoBearers(&'a str, &'a str),
     Header(&'a str),
     Cookie(&'a str),
     BearerAndHeader(&'a str, &'a str),
@@ -307,6 +305,18 @@ impl Reply {
             assert!(body.get("id").is_none());
             assert!(body.get("credential_type").is_none());
         }
+    }
+
+    fn agent_key_refused(&self) {
+        self.refused(StatusCode::FORBIDDEN);
+        let denial = self.json();
+        assert_eq!(denial["error_code"], 1002);
+        assert_eq!(
+            denial["message"],
+            "Forbidden: API keys cannot access this endpoint"
+        );
+        assert_eq!(denial["details"]["reason"], "credential_type_unsupported");
+        assert_eq!(denial["details"]["credential_type"], "api_key");
     }
 }
 

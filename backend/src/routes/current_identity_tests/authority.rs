@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     models::{
         assistant_agent, assistant_agent_credential, assistant_conversation, oauth_client,
-        org_membership,
+        org_membership, session,
     },
     services::{
         assistant_agent_credential_service, assistant_team_service, consent_service,
@@ -160,6 +160,51 @@ async fn me_identity_preserves_live_authority_refusal() {
     f.get(&org_agent.full_key)
         .await
         .refused(StatusCode::FORBIDDEN);
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn me_identity_rejects_revoked_session_beside_gated_key() {
+    let f = Fixture::new().await;
+    let agent = f.key("proxy", false).await;
+    let nyxbot = assistant_team_service::ensure_nyxbot(&f.db, &f.owner.id)
+        .await
+        .unwrap();
+    bind_conversation(&f, &agent.id, &nyxbot).await;
+    security_readiness_service::ready_test_replica(&f.db).await;
+    f.flag(
+        feature_flag_service::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY,
+        true,
+    )
+    .await;
+    let (cookie, _) = f.assured_credentials().await;
+    let revoked =
+        f.db.collection::<Document>(session::COLLECTION_NAME)
+            .update_one(
+                doc! {"user_id": &f.owner.id, "revoked": false},
+                doc! {"$set": {"revoked": true}},
+            )
+            .await
+            .unwrap();
+    assert_eq!(revoked.modified_count, 1);
+
+    f.send(Method::GET, IDENTITY, Credential::Header(&agent.full_key))
+        .await
+        .identity(minimal(&f.owner.id, &agent.id, &["proxy"], false, &[]));
+    for path in [ME, IDENTITY] {
+        f.send(Method::GET, path, Credential::Cookie(&cookie))
+            .await
+            .refused(StatusCode::UNAUTHORIZED);
+        f.send(
+            Method::GET,
+            path,
+            Credential::CookieAndHeader(&cookie, &agent.full_key),
+        )
+        .await
+        .agent_key_refused();
+    }
+
+    security_readiness_service::stop_test_replica(&f.db).await;
     f.db.drop().await.unwrap();
 }
 
