@@ -322,14 +322,10 @@ async fn custom_org_completion_requires_admin_and_keeps_owner() {
     let mut agent = test_auth_user(&org.id);
     agent.auth_method = crate::mw::auth::AuthMethod::ApiKey;
     agent.api_key_id = Some(Uuid::new_v4().to_string());
-    let Json(created) = create_hosted_link(
-        State(state.clone()),
-        agent,
-        HeaderMap::new(),
-        request(),
-    )
-    .await
-    .unwrap();
+    let Json(created) =
+        create_hosted_link(State(state.clone()), agent, HeaderMap::new(), request())
+            .await
+            .unwrap();
     let raw = created.connect_url.rsplit('/').next().unwrap();
     let complete = |actor, endpoint_url| {
         connect_link_service::complete(
