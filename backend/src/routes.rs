@@ -2210,7 +2210,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let connect_link_routes = Router::new()
-        .route("/", post(handlers::connect_links::create_connect_link))
+        .route("/", post(handlers::connect_links::create_hosted_link))
         .route("/{id}", get(handlers::connect_links::get_connect_link))
         .route(
             "/{id}/cancel",

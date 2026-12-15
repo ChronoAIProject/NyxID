@@ -13,46 +13,59 @@ fn connection_projection<'a>(
                 .find_one(doc! {"_id": id, "is_active": true})
                 .await?
                 .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
-        let endpoint =
+        let endpoint = async {
             crate::services::service_history::collection::<UserEndpoint>(db, "user_endpoints")
                 .find_one(doc! {"_id": &service.endpoint_id, "user_id": &service.user_id})
                 .await?
-                .ok_or_else(|| AppError::NotFound("Service destination unavailable".into()))?;
+                .ok_or_else(|| AppError::NotFound("Service destination unavailable".into()))
+        };
         // Switching to a platform key deliberately retains the saved BYOK key.
         // That inactive credential must not block or invalidate the selected
         // platform route when it is subsequently deleted or rotated.
         let platform = crate::services::platform_key_service::binding(&service) == "platform";
-        let credential = if let Some(key) = service.api_key_id.as_ref().filter(|_| !platform) {
-            let key = db
-                .collection::<UserApiKey>("user_api_keys")
-                .find_one(doc! {"_id": key, "user_id": &service.user_id})
-                .await?
-                .ok_or_else(|| AppError::NotFound("Service credential unavailable".into()))?;
-            json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
+        let credential = async {
+            Ok::<_, AppError>(
+                if let Some(key) = service.api_key_id.as_ref().filter(|_| !platform) {
+                    let key = db
+                        .collection::<UserApiKey>("user_api_keys")
+                        .find_one(doc! {"_id": key, "user_id": &service.user_id})
+                        .await?
+                        .ok_or_else(|| {
+                            AppError::NotFound("Service credential unavailable".into())
+                        })?;
+                    json!({"id": key.id, "owner": key.user_id, "epoch": key.credential_epoch,
             "provider": key.provider_config_id, "connection": key.connection_id, "source": key.credential_source})
-        } else {
-            Value::Null
+                } else {
+                    Value::Null
+                },
+            )
         };
+        let (endpoint, credential) = tokio::try_join!(endpoint, credential)?;
         // Catalog updates, including destination/policy/publication/credential changes,
         // invalidate pending consent. Lazy OAuth refresh is intentionally absent.
-        let catalog = if let Some(id) = &service.catalog_service_id {
-            db.collection::<Document>("downstream_services")
-                .find_one(doc! {"_id": id, "is_active": true})
-                // The coordinator writes this transaction lock on every
-                // admitted effect. It is not a change to execution authority.
-                .projection(doc! {"execution_dispatch_fence": 0})
-                .await?
-                .ok_or_else(|| AppError::NotFound("Catalog service unavailable".into()))?
-        } else {
-            Document::new()
-        };
-        let agent_binding = db
-            .collection::<Document>("agent_service_bindings")
-            .find_one(doc! {
-                "api_key_id": api_key_id, "user_service_id": id,
+        let catalog = async {
+            Ok::<_, AppError>(if let Some(id) = &service.catalog_service_id {
+                db.collection::<Document>("downstream_services")
+                    .find_one(doc! {"_id": id, "is_active": true})
+                    // The coordinator writes this transaction lock on every
+                    // admitted effect. It is not a change to execution authority.
+                    .projection(doc! {"execution_dispatch_fence": 0})
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Catalog service unavailable".into()))?
+            } else {
+                Document::new()
             })
-            .projection(doc! {"execution_dispatch_fence": 0})
-            .await?;
+        };
+        let agent_binding = async {
+            db.collection::<Document>("agent_service_bindings")
+                .find_one(doc! {
+                    "api_key_id": api_key_id, "user_service_id": id,
+                })
+                .projection(doc! {"execution_dispatch_fence": 0})
+                .await
+                .map_err(AppError::from)
+        };
+        let (catalog, agent_binding) = tokio::try_join!(catalog, agent_binding)?;
         let override_key = if let Some(key) = agent_binding
             .as_ref()
             .and_then(|row| row.get_str("user_api_key_id").ok())
@@ -63,13 +76,23 @@ fn connection_projection<'a>(
         } else {
             None
         };
-        let configured_nodes =
+        // For a linked service the active row above already proves the first
+        // (same owner) branch of find_effective_service_owner.
+        let configured_nodes = if let Some(catalog_id) = &service.catalog_service_id {
+            crate::services::node_routing_service::configured_nodes_for_owner(
+                db,
+                &service.user_id,
+                catalog_id,
+            )
+            .await?
+        } else {
             crate::services::node_routing_service::list_configured_binding_node_ids(
                 db,
                 &service.user_id,
-                service.catalog_service_id.as_deref().unwrap_or(id),
+                id,
             )
-            .await?;
+            .await?
+        };
         let key = db
             .collection::<ApiKey>("api_keys")
             .find_one(doc! {"_id":api_key_id,"is_active":true})
@@ -88,13 +111,7 @@ fn connection_projection<'a>(
         .await?;
         let nodes =
             crate::services::org_agent_service::key_nodes(db, &key, access.as_deref()).await?;
-        let mode = if let Some(chat) = acks::chat_for_authenticated_key(db, &key, None).await? {
-            acks::effective_access_mode(db, &chat).await?
-        } else {
-            crate::services::assistant_settings_service::get(db, &key.user_id)
-                .await?
-                .access_mode
-        };
+        let mode = acks::binding_access_mode(db, &key).await?;
         let shared_policy = if access.as_ref().is_some_and(|a| a.shared().is_some()) {
             let approval: Vec<Document> = db.collection("service_approval_configs")
                 .find(doc! {"user_id": {"$in": [&service.user_id, &key.user_id]}, "service_id": {"$in": [Some(service.id.as_str()), service.catalog_service_id.as_deref()]}})

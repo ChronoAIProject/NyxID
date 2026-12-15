@@ -504,10 +504,21 @@ impl ApiClient {
         path: &str,
         body: &B,
     ) -> Result<T> {
+        self.post_with_headers(path, body, reqwest::header::HeaderMap::new())
+            .await
+    }
+
+    pub(crate) async fn post_with_headers<T: DeserializeOwned, B: Serialize>(
+        &mut self,
+        path: &str,
+        body: &B,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
         let resp = self
             .client
             .post(&url)
+            .headers(headers.clone())
             .bearer_auth(&self.access_token)
             .headers(crate::telemetry::account_binding::device_headers(
                 self.profile.as_deref(),
@@ -527,6 +538,7 @@ impl ApiClient {
             let resp = self
                 .client
                 .post(&url)
+                .headers(headers)
                 .bearer_auth(&self.access_token)
                 .headers(crate::telemetry::account_binding::device_headers(
                     self.profile.as_deref(),

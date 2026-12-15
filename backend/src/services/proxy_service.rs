@@ -3425,30 +3425,37 @@ async fn finish_resolution(
     let header_source = user_service.default_request_headers.clone();
     let header_record = user_service.id.clone();
     let header_owner = user_service.user_id.clone();
-    let header_catalog = user_service.catalog_service_id.clone();
-    let mut resolution = box_resolution_future(|| async move {
-
     let defer_org = if let Some(chat) = credential_resolution.assistant_chat {
         super::assistant_service_execution::instruction::covered(db, chat, &user_service).await?
-    } else { false };
+    } else {
+        false
+    };
+    box_resolution_future(|| {
+        verify_auto_provision_eligibility(db, &user_service, effective_owner_id)
+    })
+    .await?;
+
+    // One live catalog row per resolution. Keep the encrypted header sources
+    // until the credential and verification gates below have succeeded.
+    let endpoint = async {
+        crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
+            .find_one(doc! { "_id": &user_service.endpoint_id })
+            .await?
+            .ok_or_else(|| {
+                tracing::error!(
+                    endpoint_id = %user_service.endpoint_id,
+                    "UserService references missing endpoint"
+                );
+                AppError::Internal("Data integrity error: endpoint not found".to_string())
+            })
+    };
+    let (mut endpoint, catalog) =
+        tokio::try_join!(endpoint, load_linked_catalog(db, &user_service))?;
+    let apex_catalog = catalog.as_ref();
+    let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
     let connection_expiry_notifier = credential_resolution.connection_expiry_notifier;
     let platform_user_rate_limit = credential_resolution.platform_user_rate_limit;
-    // For auto-provisioned services, verify the catalog entry is still eligible
-    // before allowing the proxy request through.
-    box_resolution_future(|| verify_auto_provision_eligibility(db, &user_service, effective_owner_id)).await?;
-
-    // Load the endpoint
-    let mut endpoint = crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
-        .find_one(doc! { "_id": &user_service.endpoint_id })
-        .await?
-        .ok_or_else(|| {
-            tracing::error!(
-                endpoint_id = %user_service.endpoint_id,
-                "UserService references missing endpoint"
-            );
-            AppError::Internal("Data integrity error: endpoint not found".to_string())
-        })?;
 
     // Resolve default request headers from the catalog DownstreamService
     // once up-front; all branches below need them. Empty when the
@@ -3459,22 +3466,20 @@ async fn finish_resolution(
     // this bounded local decode and never provider credential effects.
     let catalog_default_headers = CatalogHeaders::default();
     let catalog_proxy_authorization =
-        box_resolution_future(|| load_catalog_proxy_authorization_for_user_service(db, &user_service, Some(&endpoint))).await?;
+        box_resolution_future(|| catalog_proxy_authorization(db, &user_service, Some(&endpoint), apex_catalog)).await?;
     if let Some((catalog_id, url, spec)) = &catalog_proxy_authorization.managed_target {
         super::catalog_endpoint_service::apply_live_target(&user_service, &mut endpoint, catalog_id, url, spec);
     }
     let catalog_billing = catalog_proxy_authorization.billing.clone();
     let catalog_service_slug = catalog_proxy_authorization.catalog_slug.clone();
-    let apex_catalog =
-        box_resolution_future(|| load_linked_catalog(db, &user_service)).await?;
     let effective_ws_frame_injections = if user_service.ws_frame_injections.is_empty() {
-        apex_catalog.as_ref().map(|catalog| catalog.ws_frame_injections.clone()).unwrap_or_default()
+        apex_catalog.map(|catalog| catalog.ws_frame_injections.clone()).unwrap_or_default()
     } else {
         user_service.ws_frame_injections.clone()
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
-    if let Some(catalog)=&apex_catalog
+    if let Some(catalog)=apex_catalog
         && let Some(provider_id)=&catalog.provider_config_id
         && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
         && provider.apex_profile.is_some() {
@@ -3486,9 +3491,11 @@ async fn finish_resolution(
         catalog_proxy_authorization.platform_key_configured,
         catalog_proxy_authorization.no_auth_platform_service)
     {
-        let catalog_service = box_resolution_future(|| load_catalog_service_for_user_service(db, &user_service)).await?;
-        let no_auth = super::platform_key_service::no_auth_platform_service(&catalog_service);
-        if !no_auth && !super::platform_key_service::has_platform_key(&catalog_service) {
+        let catalog_service = apex_catalog.ok_or_else(|| {
+            AppError::Internal("Data integrity error: catalog service missing".to_string())
+        })?;
+        let no_auth = super::platform_key_service::no_auth_platform_service(catalog_service);
+        if !no_auth && !super::platform_key_service::has_platform_key(catalog_service) {
             return Err(AppError::NotFound(
                 "Service is no longer available".to_string(),
             ));
@@ -3502,7 +3509,7 @@ async fn finish_resolution(
         let (auth_method, auth_key_name) = if no_auth {
             ("none".into(), String::new())
         } else {
-            box_resolution_future(|| super::platform_key_service::effective_auth(db, &catalog_service)).await?
+            box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
         };
         // Catalog material belongs to the exact connection owner. Sharing adds
         // the recipient's audience ceiling; neither principal can lend the
@@ -3514,21 +3521,21 @@ async fn finish_resolution(
         let actor = EffectiveActor::from_user_id(credential_actor);
         if credential_resolution.shared_access.is_some() && platform_actor != credential_actor {
             if no_auth {
-                box_resolution_future(|| super::platform_key_service::require(db, &catalog_service, platform_actor)).await?;
+                box_resolution_future(|| super::platform_key_service::require(db, catalog_service, platform_actor)).await?;
             } else {
                 let recipient = EffectiveActor::from_user_id(platform_actor);
-                box_resolution_future(|| authorize_master_credential(db, &catalog_service,
+                box_resolution_future(|| authorize_master_credential(db, catalog_service,
                     &recipient)).await?;
             }
         }
         let authorized = if no_auth {
             box_resolution_future(|| {
-                super::platform_key_service::require(db, &catalog_service, credential_actor)
+                super::platform_key_service::require(db, catalog_service, credential_actor)
             })
             .await?;
             None
         } else {
-            Some(box_resolution_future(|| authorize_master_credential(db, &catalog_service, &actor)).await?)
+            Some(box_resolution_future(|| authorize_master_credential(db, catalog_service, &actor)).await?)
         };
         let credential = if let Some(authorized) = authorized.filter(|_| materialize_credentials) {
             crate::mw::rate_limit::enforce_platform_user_limit(
@@ -3674,9 +3681,9 @@ async fn finish_resolution(
         })?;
 
     if pool_selection.is_some() || credential_resolution.pool {
-        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog.as_ref(), Some(&api_key))).await?;
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog, Some(&api_key))).await?;
     }
-    let apex_binding = if let Some(catalog)=&apex_catalog {
+    let apex_binding = if let Some(catalog)=apex_catalog {
         box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
     } else {
         if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
@@ -3849,12 +3856,10 @@ async fn finish_resolution(
     if !resolve_header_values {
         return Ok(resolution);
     }
-    resolution.target.catalog_default_headers = load_catalog_default_headers_for_user_service(
-        db,
-        encryption_keys,
-        header_catalog.as_deref(),
-    )
-    .await?;
+    if let Some(service) = &catalog {
+        resolution.target.catalog_default_headers =
+            CatalogHeaders::load(encryption_keys, service).await?;
+    }
     resolution.target.user_service_default_headers = super::default_header_service::decode(
         encryption_keys,
         crate::models::user_service::COLLECTION_NAME,
@@ -3864,31 +3869,6 @@ async fn finish_resolution(
     )
     .await?;
     Ok(resolution)
-}
-
-async fn load_catalog_service_for_user_service(
-    db: &mongodb::Database,
-    user_service: &crate::models::user_service::UserService,
-) -> AppResult<DownstreamService> {
-    let catalog_id = user_service.catalog_service_id.as_deref().ok_or_else(|| {
-        tracing::error!(
-            user_service_id = %user_service.id,
-            "Auto-provisioned platform service missing catalog_service_id"
-        );
-        AppError::Internal("Data integrity error: catalog service missing".to_string())
-    })?;
-
-    db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! { "_id": catalog_id })
-        .await?
-        .ok_or_else(|| {
-            tracing::error!(
-                user_service_id = %user_service.id,
-                catalog_service_id = %catalog_id,
-                "UserService references missing catalog DownstreamService"
-            );
-            AppError::Internal("Data integrity error: catalog service not found".to_string())
-        })
 }
 
 #[derive(Clone, Default)]
@@ -3925,37 +3905,42 @@ fn uses_catalog_platform_target(
         || (no_auth_platform_service && platform_key_configured)
 }
 
+#[cfg(test)]
 async fn load_catalog_proxy_authorization_for_user_service(
     db: &mongodb::Database,
     user_service: &crate::models::user_service::UserService,
     endpoint: Option<&UserEndpoint>,
 ) -> AppResult<CatalogProxyAuthorization> {
-    let Some(catalog_id) = user_service.catalog_service_id.as_deref() else {
+    let service = load_linked_catalog(db, user_service).await?;
+    catalog_proxy_authorization(db, user_service, endpoint, service.as_ref()).await
+}
+
+async fn catalog_proxy_authorization(
+    db: &mongodb::Database,
+    user_service: &UserService,
+    endpoint: Option<&UserEndpoint>,
+    service: Option<&DownstreamService>,
+) -> AppResult<CatalogProxyAuthorization> {
+    let Some(service) = service else {
         return Ok(CatalogProxyAuthorization::default());
     };
-    let service = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! { "_id": catalog_id })
-        .await?;
-    let service =
-        service.ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    super::catalog_service::require_connection_access(db, &user_service.user_id, &service).await?;
-    super::destination_routing::validate_credential_source(&service)?;
-    super::platform_key_service::require_ordinary_use(&service)?;
-    super::retired_service_service::require_available(&service)?;
+    super::catalog_service::require_connection_access(db, &user_service.user_id, service).await?;
+    super::destination_routing::validate_credential_source(service)?;
+    super::platform_key_service::require_ordinary_use(service)?;
+    super::retired_service_service::require_available(service)?;
     // Matching snapshots add no reads. Platform-key resolution already takes
     // the live catalog target and performs its own provider checks below;
     // never duplicate those checks for that branch, even on a mismatch.
     let platform_target = uses_catalog_platform_target(
         user_service,
         service.platform_key.is_some(),
-        super::platform_key_service::no_auth_platform_service(&service),
+        super::platform_key_service::no_auth_platform_service(service),
     );
     let managed_target = if endpoint.is_some_and(|endpoint| {
         endpoint.url != service.base_url || endpoint.openapi_spec_url != service.openapi_spec_url
     }) && !platform_target
         && super::catalog_endpoint_service::owned(user_service)
-        && super::catalog_endpoint_service::catalog_owns_url(db, &service).await?
+        && super::catalog_endpoint_service::catalog_owns_url(db, service).await?
     {
         Some((
             service.id.clone(),
@@ -3969,9 +3954,9 @@ async fn load_catalog_proxy_authorization_for_user_service(
         && service.approved_private_base_url.as_ref() == Some(&service.base_url)
         && (platform_target
             || endpoint.is_some_and(|endpoint| {
-                super::catalog_endpoint_service::linked(user_service, endpoint, &service)
+                super::catalog_endpoint_service::linked(user_service, endpoint, service)
             }))
-        && super::catalog_endpoint_service::catalog_owns_url(db, &service).await?
+        && super::catalog_endpoint_service::catalog_owns_url(db, service).await?
     {
         service.approved_private_base_url.clone()
     } else {
@@ -3982,21 +3967,21 @@ async fn load_catalog_proxy_authorization_for_user_service(
         managed_target,
         catalog_id: Some(service.id.clone()),
         catalog_slug: Some(service.slug.clone()),
-        catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
+        catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(service),
         billing: service.billing.clone(),
         auth_scheme: service.auth_scheme.clone(),
         platform_key: service.platform_key.clone(),
         platform_key_configured: service.platform_key.is_some(),
-        no_auth_platform_service: super::platform_key_service::no_auth_platform_service(&service),
+        no_auth_platform_service: super::platform_key_service::no_auth_platform_service(service),
         offering_kind: service.offering_kind,
         concurrency_policy: service.concurrency_policy.clone(),
         inference: service.inference.clone(),
         workspace_destinations_pending: super::destination_routing::workspace_destinations_pending(
-            &service,
+            service,
         ),
-        destination_targets: service.destination_targets,
-        policy: service.proxy_operation_policy,
-        service_category: Some(service.service_category),
+        destination_targets: service.destination_targets.clone(),
+        policy: service.proxy_operation_policy.clone(),
+        service_category: Some(service.service_category.clone()),
         requires_user_credential: Some(service.requires_user_credential),
     })
 }
@@ -4024,25 +4009,6 @@ fn apply_catalog_proxy_authorization(
     if let Some(requires_user_credential) = authorization.requires_user_credential {
         service.requires_user_credential = requires_user_credential;
     }
-}
-
-/// Load the authoritative catalog defaults. A custom endpoint has no catalog
-/// layer. A configured link that cannot be read must fail closed rather than
-/// execute without the administrator's required headers.
-async fn load_catalog_default_headers_for_user_service(
-    db: &mongodb::Database,
-    encryption_keys: Option<&EncryptionKeys>,
-    catalog_id: Option<&str>,
-) -> AppResult<CatalogHeaders> {
-    let Some(catalog_id) = catalog_id else {
-        return Ok(CatalogHeaders::default());
-    };
-    let service = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! {"_id":catalog_id})
-        .await?
-        .ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    CatalogHeaders::load(encryption_keys, &service).await
 }
 
 async fn load_linked_catalog(
@@ -5312,7 +5278,9 @@ async fn forward_request_with_egress_guard_inner(
     // but different `x-amz-target` headers don't replay each other
     // (BLOCKER 2).
     let cache_key: Option<SecretText> =
-        if cloud_response_cache::is_cacheable_auth_method(&target.auth_method) {
+        if !cloud_response_cache.ttl().is_zero()
+            && cloud_response_cache::is_cacheable_auth_method(&target.auth_method)
+        {
             let body_bytes_for_key: &[u8] = match &body {
                 ProxyBody::Buffered(Some(b)) => b.as_ref(),
                 ProxyBody::Buffered(None) => &[][..],

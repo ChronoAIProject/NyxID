@@ -144,9 +144,14 @@ these limits are reached. A missing cached ingress is reported explicitly.
 Admins/operators can also use **Admin → Audit log → Search field → Turn ID
 (exact)**, or `GET /api/v1/admin/audit-log?turn_id=<UUID>` and the matching
 `/count` route. Both use the same UUID validation and exact equality, reject
-invalid/empty values, and retain current RBAC. The page/count queries use the
-partial `audit_log_turn_trace` index on `(event_data.turn_id, created_at, _id)`
-for string turn IDs, a three-second query limit and a 10,000-row page window.
+invalid/empty values, and retain current RBAC. Both queries explicitly match
+the string type and UUID on `event_data.turn_id` to bound the scan to one
+turn. Counts and all page sorts use the single partial index
+`audit_log_turn_trace` on `(event_data.turn_id, created_at, _id)`.
+Chronological pages read in index order. MongoDB sorts other columns in
+memory over the matching rows and can spill to disk if needed. The page
+window is 10,000 rows and each query has a three-second limit. See the
+[audit API](API.md#get-apiv1adminaudit-log) for retry behavior.
 Audit history is supplementary: it is not a complete timing trace. Old audits
 without turn metadata remain unchanged and are not retroactively correlated.
 
@@ -212,8 +217,8 @@ twelve measured samples rotate baseline, healthy-writer and full-queue ordering.
 The healthy writer uses the production encoder; the benchmark excludes stdout
 I/O and measures median elapsed-time regression with the unchanged 1% limit.
 
-Deploy the new audit index before relying on the new filter. The UI offers the
-field only when the backend advertises it. List/count responses acknowledge the canonical `applied_turn_id`. The UI
+The turn filter requires the existing audit index. The UI offers the field
+only when the backend advertises it. List/count responses acknowledge the canonical `applied_turn_id`. The UI
 refuses rows/counts from an old replica that silently ignores the filter; retry
 after the rollout or pin admin requests to the upgraded pool. Roll out counterparts separately. No historical backfill, feature
 activation, external collector, or service deployment is performed by this PR.

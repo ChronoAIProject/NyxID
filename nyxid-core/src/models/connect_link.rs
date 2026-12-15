@@ -8,6 +8,16 @@ use crate::redaction::RedactedLen;
 
 pub const COLLECTION_NAME: &str = "connect_links";
 
+/// Name and destination use the existing label and endpoint_url fields.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CustomConnection {
+    pub auth_method: String,
+    #[serde(default)]
+    pub auth_key_name: Option<String>,
+    #[serde(default)]
+    pub request_digest: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnectLinkStatus {
@@ -32,6 +42,8 @@ pub struct ConnectLink {
     pub user_id: String,
     pub service_slug: String,
     pub service_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<CustomConnection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_platform_key: Option<bool>,
     #[serde(default)]
@@ -159,6 +171,7 @@ mod tests {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             service_slug: "api-github-pat".to_string(),
+            custom: None,
             use_platform_key: None,
             assistant_intent_locked: false,
             service_id: uuid::Uuid::new_v4().to_string(),

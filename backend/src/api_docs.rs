@@ -87,7 +87,7 @@
         crate::handlers::channel_connect_links::telegram_start,
         crate::handlers::channel_connect_links::retry,
         // Hosted Connect Links
-        crate::handlers::connect_links::create_connect_link,
+        crate::handlers::connect_links::create_hosted_link,
         crate::handlers::connect_links::get_connect_link,
         crate::handlers::connect_links::cancel_connect_link,
         crate::handlers::connect_links::preview_connect_link,
@@ -302,6 +302,9 @@
             crate::handlers::keys::DeleteKeyResponse,
             // Hosted Connect Links
             crate::handlers::connect_links::CreateConnectLinkRequest,
+            crate::handlers::connect_links::HostedLinkRequest,
+            crate::handlers::connect_links::CreateCustomLinkRequest,
+            crate::handlers::connect_links::CustomHttpConnection,
             crate::handlers::connect_links::CreateConnectLinkResponse,
             crate::handlers::connect_links::PreviewConnectLinkRequest,
             crate::handlers::connect_links::PreviewConnectLinkResponse,

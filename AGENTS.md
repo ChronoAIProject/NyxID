@@ -35,6 +35,7 @@ Agents can open each link with their file reader. Paths in Markdown links are re
 - For web work, follow the existing React, TanStack Query, Zustand, and UI patterns. Use `useAppForm` for forms and update all supported locales for new UI copy. See [frontend conventions](docs/DEVELOPER_GUIDE.md#frontend-conventions) and [localization](docs/MULTILINGUAL.md).
   Install dependencies with `npm ci` in `frontend/` and follow the [frontend lockfile policy](frontend/README.md#dependency-installation).
 - Legacy references such as `CLAUDE.md §6` point to the [former numbered rules](docs/ENGINEERING_INDEX.md#former-numbered-rules).
+- Keep [hosted custom connections](docs/API.md#third-party-connector-integration) human-approved and bound to the reviewed destination.
 
 <!-- consensus-rnd:foundational-invariants:start version=1 sha256=180aef50d385eb24f73e772f75753fa61a2adde8407539bbacd586878d7e2166 -->
 ## Consensus R&D Foundational Invariants (managed by consensus-rnd)

@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures::{StreamExt, stream};
+use reqwest::ResponseBuilderExt;
 use reqwest::header::{HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
 
@@ -192,18 +194,42 @@ impl CloudResponseCache {
         Some(synthesize_response(&entry))
     }
 
-    /// Buffer the response, decide whether to cache, and return a
-    /// replayable `reqwest::Response` built from the same bytes the
-    /// cache stored.
-    ///
-    /// The original response is consumed. Non-2xx responses, responses
-    /// larger than `max_entry_bytes`, and TTL=0 all skip storage —
-    /// callers always get a fresh replayed response.
+    /// Capture at most one entry. On overflow replay the captured prefix
+    /// and the crossing chunk, then let the caller pull the remaining body.
     pub async fn insert_and_replay(
         &self,
         key: SecretText,
-        response: reqwest::Response,
+        mut response: reqwest::Response,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        if self.ttl.is_zero()
+            || !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|n| n > self.max_entry_bytes as u64)
+        {
+            return Ok(response);
+        }
+
+        let mut captured = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > self.max_entry_bytes - captured.len() {
+                let mut builder = http::Response::builder()
+                    .status(response.status())
+                    .version(response.version())
+                    .url(response.url().clone());
+                *builder.headers_mut().expect("valid response metadata") =
+                    std::mem::take(response.headers_mut());
+                let prefix = [Bytes::from(captured), chunk];
+                let body = stream::iter(prefix.into_iter().filter(|b| !b.is_empty()).map(Ok))
+                    .chain(response.bytes_stream());
+                return Ok(builder
+                    .body(reqwest::Body::wrap_stream(body))
+                    .expect("valid response metadata")
+                    .into());
+            }
+            captured.extend_from_slice(&chunk);
+        }
+
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -213,47 +239,32 @@ impl CloudResponseCache {
                 Some((name.as_str().to_string(), value_str))
             })
             .collect();
-        let body = response.bytes().await?;
-
-        let should_cache = !self.ttl.is_zero()
-            && (200..300).contains(&status)
-            && body.len() <= self.max_entry_bytes;
-        if should_cache {
-            // Evict oldest first if we're at capacity. DashMap iteration
-            // is unordered, so we pick the entry with the smallest
-            // inserted_at. O(n) per eviction; fine at our `max_entries`
-            // sizing (defaults to 256).
-            if self.inner.len() >= self.max_entries {
-                let oldest_key = self
-                    .inner
-                    .iter()
-                    .min_by_key(|kv| kv.value().inserted_at)
-                    .map(|kv| kv.key().clone());
-                if let Some(k) = oldest_key {
-                    self.inner.remove(&k);
-                }
+        let body = Bytes::from(captured);
+        // Evict oldest first if we're at capacity. DashMap iteration
+        // is unordered, so we pick the entry with the smallest
+        // inserted_at. O(n) per eviction; fine at our `max_entries`
+        // sizing (defaults to 256).
+        if self.inner.len() >= self.max_entries {
+            let oldest_key = self
+                .inner
+                .iter()
+                .min_by_key(|kv| kv.value().inserted_at)
+                .map(|kv| kv.key().clone());
+            if let Some(k) = oldest_key {
+                self.inner.remove(&k);
             }
-            let now = Instant::now();
-            self.inner.insert(
-                key,
-                CachedEntry {
-                    status,
-                    headers: headers.clone(),
-                    body: body.clone(),
-                    expires_at: now + self.ttl,
-                    inserted_at: now,
-                },
-            );
         }
-
         let now = Instant::now();
-        Ok(synthesize_response(&CachedEntry {
+        let entry = CachedEntry {
             status,
             headers,
             body,
-            expires_at: now,
+            expires_at: now + self.ttl,
             inserted_at: now,
-        }))
+        };
+        let replay = synthesize_response(&entry);
+        self.inner.insert(key, entry);
+        Ok(replay)
     }
 
     /// Visible size for diagnostics + tests.
@@ -435,6 +446,68 @@ mod tests {
             f,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[tokio::test]
+    async fn bypass_never_polls_body() {
+        for (ttl, status) in [(0, 200), (60, 403)] {
+            let cache = CloudResponseCache::new(ttl);
+            let body = reqwest::Body::wrap_stream(stream::pending::<std::io::Result<Bytes>>());
+            let response = http::Response::builder().status(status).body(body).unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                cache.insert_and_replay("key".into(), response.into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.status().as_u16(), status);
+            assert_eq!(cache.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_length_replays_prefix_then_streams_tail() {
+        let cache = CloudResponseCache::with_bounds(60, 4, 1);
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(2);
+        tx.send(Ok(Bytes::from_static(b"abc"))).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"de"))).await.unwrap();
+        let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let response = http::Response::builder()
+            .status(206)
+            .header("x-test", "kept")
+            .body(body)
+            .unwrap();
+        let mut result = tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.insert_and_replay("key".into(), response.into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.status().as_u16(), 206);
+        assert_eq!(result.headers()["x-test"], "kept");
+        assert_eq!(result.chunk().await.unwrap().unwrap(), "abc");
+        assert_eq!(result.chunk().await.unwrap().unwrap(), "de");
+        tx.send(Ok(Bytes::from_static(b"fg"))).await.unwrap();
+        drop(tx);
+        assert_eq!(result.bytes().await.unwrap(), "fg");
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn exact_limit_requires_clean_eof() {
+        for fail in [true, false] {
+            let cache = CloudResponseCache::with_bounds(60, 4, 1);
+            let mut chunks = vec![Ok(Bytes::from_static(b"abcd"))];
+            if fail {
+                chunks.push(Err(std::io::Error::other("broken")));
+            }
+            let response = http::Response::new(reqwest::Body::wrap_stream(stream::iter(chunks)));
+            let result = cache.insert_and_replay("key".into(), response.into()).await;
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(cache.get("key").is_some(), !fail);
+        }
     }
 
     #[tokio::test]
