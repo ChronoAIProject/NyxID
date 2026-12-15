@@ -4279,7 +4279,8 @@ Read-only catalog of available service templates for users.
 
 #### GET /api/v1/catalog
 
-List all available service templates from the admin-managed catalog.
+List available service templates from the admin-managed catalog. See
+[catalog filters and pagination](API_DISCOVERY.md#catalog-endpoint-discovery).
 
 **Auth:** Session cookie, human access token, general `nyx_` or scoped/platform `nyxid_ag_` API key (via `X-API-Key` or `Authorization: Bearer`; no proxy scope required). Scheduled-invocation keys, service accounts, and relay tokens are rejected. Delegated tokens retain the existing exact `account:read` GET exception.
 

@@ -15,7 +15,9 @@ vi.mock("@/hooks/use-agent-skills", () => ({
 // The Skills tab is covered by plugins-view.skills.request.test.tsx.
 
 const mocks = vi.hoisted(() => ({
-  useCatalog: vi.fn(),
+  usePluginCatalog: vi.fn(),
+  useConnectedCatalog: vi.fn(),
+  useModelCatalog: vi.fn(),
   useCatalogEntry: vi.fn(),
   useKeys: vi.fn(),
   useKey: vi.fn(),
@@ -32,8 +34,13 @@ vi.mock("./assistant-link-modals", () => ({
     ? <div role="dialog" aria-label="Hosted connection" data-href={href} /> : null,
 }));
 
+vi.mock("@/hooks/use-plugin-catalog", () => ({
+  usePluginCatalog: mocks.usePluginCatalog,
+  useConnectedCatalog: mocks.useConnectedCatalog,
+  useModelCatalog: mocks.useModelCatalog,
+}));
+
 vi.mock("@/hooks/use-keys", () => ({
-  useCatalog: mocks.useCatalog,
   useCatalogEntry: mocks.useCatalogEntry,
   useKeys: mocks.useKeys,
   useKey: mocks.useKey,
@@ -143,12 +150,14 @@ function mockLoaded({
     error: null,
     refetch: vi.fn(),
   });
-  mocks.useCatalog.mockReturnValue({
-    data: catalogRows,
+  mocks.useConnectedCatalog.mockReturnValue({ data: catalogRows });
+  mocks.useModelCatalog.mockReturnValue({ data: catalogRows });
+  mocks.usePluginCatalog.mockImplementation((query: string) => ({
+    data: { pages: [{ entries: catalogRows.filter((row) => row.slug.includes(query)) }] },
     isLoading: false,
     error: null,
     refetch: vi.fn(),
-  });
+  }));
 }
 
 describe("PluginsView", () => {
@@ -273,8 +282,8 @@ describe("PluginsView", () => {
     // Conditional mount: no key detail is fetched before the card is clicked.
     expect(mocks.useKey).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Manage OpenAI" }));
-    expect(mocks.useKey).toHaveBeenCalledWith("key-1");
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(mocks.useKey).toHaveBeenCalledWith("key-1");
     const advanced = screen.getByRole("link", { name: /advanced settings/i });
     expect(advanced).toHaveAttribute("data-to", "/keys/$keyId");
     expect(advanced).toHaveAttribute("data-params", '{"keyId":"key-1"}');
@@ -513,7 +522,7 @@ describe("PluginsView", () => {
       error: new Error("boom"),
       refetch: refetchKeys,
     });
-    mocks.useCatalog.mockReturnValue({
+    mocks.usePluginCatalog.mockReturnValue({
       data: undefined,
       isLoading: false,
       error: null,
