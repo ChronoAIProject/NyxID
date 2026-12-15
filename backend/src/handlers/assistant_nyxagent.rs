@@ -645,7 +645,15 @@ struct ChannelBotNoticeResponse {
 }
 
 #[derive(Serialize)]
+pub struct MachineHandoffResponse {
+    machine: String,
+    requested: bool,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_handoff: Option<MachineHandoffResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_policy_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -888,6 +896,10 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
+                    machine: handoff.machine,
+                    requested: handoff.requested,
+                }),
                 model_policy_reason: data.model_policy_reason,
                 model_policy_notice: data.model_policy_notice.map(|model| {
                     if model.starts_with("nyxid/") {
@@ -1167,7 +1179,9 @@ pub async fn list(
     )
     .await?;
     for dto in &mut conversations {
-        if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
+        if crate::services::assistant_platform_model::own::is_own(&dto.model) {
+            dto.project_model(&state.db, &user_id).await?;
+        } else if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
             dto.model.clear();
             dto.model_unavailable = true;
         }
@@ -2544,14 +2558,14 @@ async fn live_model_info(
     .await
 }
 
-/// Validate a model selection against the live list. When NyxAgent's list is
-/// unreachable a well-formed model is accepted; a turn that NyxAgent then
-/// refuses reports `model_unavailable` with the same guidance.
+/// Return the logical offering for a validated platform selection. Only
+/// legacy profiles tolerate an unreachable NyxAgent model list.
 pub(crate) async fn require_available_model(
     state: &AppState,
     auth: &AuthUser,
     model: &str,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
+    use crate::services::assistant_platform_model as adapter;
     if crate::services::assistant_model_policy::automatic(model) {
         return if crate::services::assistant_model_policy::active(
             &state.db,
@@ -2559,7 +2573,7 @@ pub(crate) async fn require_available_model(
         )
         .await?
         {
-            Ok(())
+            Ok(None)
         } else {
             Err(AppError::AssistantModelUnavailable)
         };
@@ -2581,23 +2595,26 @@ pub(crate) async fn require_available_model(
             false,
         )
         .await?;
-        crate::services::assistant_platform_model::selection_plan(
-            state,
-            &auth.user_id.to_string(),
-            model,
-        )
-        .await?;
+        let person = auth.user_id.to_string();
+        let offering = if adapter::own::is_own(model) {
+            adapter::selected_manifest(state, &person, model).await?;
+            None
+        } else {
+            let plan = adapter::selection_plan(state, &person, model).await?;
+            adapter::manifest(&plan, state.config.llm_max_body_size)?;
+            Some(plan.offering.id)
+        };
         if !platform_bridge_ready(state, auth).await {
             return Err(AppError::AssistantModelUnavailable);
         }
-        return Ok(());
+        return Ok(offering);
     }
     // The same metered proxy classification as the models route itself.
     match live_models(state, auth, Some(SERVER_TURN_POLICY)).await {
         Some(rows) if !rows.iter().any(|row| row.id == model && row.available) => {
             Err(AppError::AssistantModelUnavailable)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 

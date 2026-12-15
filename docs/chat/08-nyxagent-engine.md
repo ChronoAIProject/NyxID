@@ -1848,11 +1848,12 @@ The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
 Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
-the browser requests that conversation's history and holds the intact reply
-text while it continues reading the stream. A checkpoint for the same turn
-and block replaces the text once its cursor reaches the first missing event.
-The browser appends newer withheld deltas in cursor order until the next gap,
-where it requests history again. Earlier checkpoints leave the visible text
+Web and React Native request that conversation's history and hold the intact
+reply text while they continue reading the stream. A checkpoint for the same
+turn, reply and block replaces the text once its cursor reaches the first
+missing event, including when it equals the last received cursor. Both clients
+append newer withheld deltas in cursor order until the next gap,
+where they request history again. Earlier checkpoints leave the visible text
 intact. Each recovering turn buffers up to 512 deltas and 256 KiB of UTF-16
 text and block IDs. Exceeding either limit discards the buffer and requires
 a checkpoint covering all missing events and withheld deltas. A full block
@@ -2929,6 +2930,21 @@ The owner's Details panel and copied diagnostic ID show the reason, and the
 failure audit/settlement log include the same metadata. Upstream error prose,
 request bodies, prompts, headers and key material are never copied. Reading the
 stored NyxAgent response or exposing its thread credential is unnecessary.
+
+### Personal credit notices
+
+The [credit notice rule](../BILLING_UI_GLOSSARY.md#nyxbot-credit-notices)
+applies only to the acting owner paying personally with billing enabled.
+Guest, shared, organization, personal-key and free model routes have no
+reminder. The web composer refreshes after settlement and top-up.
+An insufficient-credit refusal means the turn could not be funded. It
+offers the same actions without asserting a zero balance.
+
+Channel replies carry the reminder inside the saved reply plan at most
+once per person per 24 hours across channels. A refusal always includes
+the applicable remedies. Both use the billing top-up section and, when
+available, the NyxBot overview. NyxBot answers questions with these same
+settings links. The server supplies the reminder independently of model output.
 
 ### Capacity wait visibility and engine diagnostics
 

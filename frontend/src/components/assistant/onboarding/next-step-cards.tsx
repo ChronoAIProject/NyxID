@@ -2,6 +2,10 @@ import { onboardingText } from "../../../../../shared/onboardingCopy";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useState } from "react";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { useNyxAgentModels } from "@/hooks/use-nyxbot-agents";
+import { OwnModels } from "../own-models";
 import { NextStepConnect } from "./next-step-connect";
 import { ArrowRight } from "lucide-react";
 import { GroupedList, GroupedRow } from "@/components/ui/grouped-list";
@@ -31,12 +35,38 @@ export function NextStepCards({
    */
   readonly variant?: "cards" | "list" | "chips";
 }) {
+  const enabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  if (enabled) return <PersonalSteps steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
+  return <Cards steps={steps} onStart={onStart} disabled={disabled} className={className} variant={variant} />;
+}
+
+type Props = Parameters<typeof NextStepCards>[0];
+
+function PersonalSteps(props: Props) {
+  const { ownProviders } = useNyxAgentModels();
+  const [open,setOpen] = useState(false);
+  const { i18n } = useUiTranslation();
+  const names = ownProviders?.flatMap(p => p.slug ? [p.name] : [translateUi("Custom endpoint")]) ?? [];
+  const show = ownProviders && !ownProviders.some(p => p.connections.some(c => c.models.length));
+  const step: NextStep = {
+    id: "own-model-key",
+    icon: "key",
+    title: translateUi("Use your own model key"),
+    description: new Intl.ListFormat(i18n.resolvedLanguage, { type: "disjunction" }).format(names),
+    prompt: "",
+    connect: false,
+  };
+  const steps = show && props.steps.length ? [step,...props.steps.slice(0,-1)] : props.steps;
+  return <>
+    <Cards {...props} steps={steps} onStart={s => s.id === step.id ? setOpen(true) : props.onStart(s)} />
+    {ownProviders && <OwnModels providers={ownProviders} open={open} onClose={() => setOpen(false)} />}
+  </>;
+}
+
+function Cards({steps, onStart, disabled, className, variant}:Props) {
   const { i18n } = useUiTranslation();
   const text = (source: string) => onboardingText(i18n.resolvedLanguage, source);
-
   const [connecting, setConnecting] = useState<NextStep>();
-  // OAuth completion can remove this recommendation during a Home refresh.
-  // Retain the selected row until its hosted setup delivers the follow-up.
   const displayed = connecting && !steps.some((step) => step.id === connecting.id)
     ? [connecting, ...steps] : steps;
   if (variant === "chips") {

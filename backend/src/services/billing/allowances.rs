@@ -475,6 +475,14 @@ pub async fn list_current_for_user(
     Ok(balances)
 }
 
+/// Share benefit audience resolution with the account observation without materializing periods.
+pub(crate) async fn account_status_target_clauses(
+    db: &mongodb::Database,
+    owner: &str,
+) -> AppResult<Vec<bson::Document>> {
+    super::targets::allowance_clauses(db, owner).await
+}
+
 pub async fn applicable_allowances(
     db: &mongodb::Database,
     owner_user_id: &str,

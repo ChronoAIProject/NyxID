@@ -25,9 +25,26 @@ pub struct MachineDesktop {
     pub handback_note: Option<String>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,
-    #[serde(default, with = "crate::models::bson_datetime::optional")]
+    #[serde(
+        default,
+        serialize_with = "crate::models::bson_datetime::optional::serialize",
+        deserialize_with = "controller_expiry"
+    )]
     pub controller_expires_at: Option<DateTime<Utc>>,
 }
+
+fn controller_expiry<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let bson::Bson::DateTime(expiry) = bson::Bson::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        DateTime::from_timestamp_millis(expiry.timestamp_millis())
+            .unwrap_or(DateTime::<Utc>::MIN_UTC),
+    ))
+}
+
 impl std::fmt::Debug for MachineDesktop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MachineDesktop")

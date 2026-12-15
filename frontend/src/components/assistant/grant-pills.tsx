@@ -15,6 +15,7 @@ export interface GrantPill {
   readonly iconUrl?: string;
   /** Why it cannot run right now; shown under the pills. */
   readonly unavailable?: string;
+  readonly required?: boolean;
 }
 
 /** Pills shown before "More"; chosen pills always stay visible. */
@@ -106,7 +107,7 @@ export function GrantPills({
                   role="checkbox"
                   aria-checked={on}
                   aria-describedby={row.unavailable ? noteId : undefined}
-                  disabled={disabled}
+                  disabled={disabled || row.required}
                   title={[row.label, row.description, row.unavailable].filter(Boolean).join(": ")}
                   onClick={() =>
                     onChange(on ? value.filter((id) => id !== row.id) : [...value, row.id])

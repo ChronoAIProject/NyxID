@@ -1692,6 +1692,26 @@ async fn every_failed_turn_clears_binding_and_retains_partial_reply() {
 }
 
 #[test]
+fn credit_notice_excludes_guests_shared_and_organization_conversations() {
+    use crate::services::assistant_credit_notice::personal;
+    let mut row = stale_test_row(Utc::now());
+    row.agent_id = Some("agent".into());
+    row.agent_owner_id = Some(row.user_id.clone());
+    assert!(personal(&row));
+    row.guest_turn = true;
+    assert!(!personal(&row));
+    row.guest_turn = false;
+    row.guest_model_setup = true;
+    assert!(!personal(&row));
+    row.guest_model_setup = false;
+    row.shared_agent_thread = true;
+    assert!(!personal(&row));
+    row.shared_agent_thread = false;
+    row.agent_owner_id = Some("organization".into());
+    assert!(!personal(&row));
+}
+
+#[test]
 fn live_turn_expires_at_the_exact_ttl_boundary() {
     let now = Utc::now();
     let mut row = stale_test_row(now);
@@ -1818,6 +1838,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             origin: Default::default(),
             started_at: now - chrono::Duration::seconds(ACTIVE_TURN_TTL_SECS),
             stop_requested: false,
+            machine_handoff: None,
             events: Vec::new(),
             note: None,
             question_key: None,

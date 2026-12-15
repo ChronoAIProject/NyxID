@@ -160,6 +160,7 @@ jobs:
               - '.github/**'
               - 'frontend/scripts/machine-seccomp.ts'
               - 'frontend/src/lib/machine-desktop.ts'
+              - 'frontend/src/lib/machine-desktop-input-error.ts'
               - 'frontend/src/schemas/machines.ts'
               - 'cli/src/commands/update_attestation*'
               - 'cli/src/commands/update_attestation/**'

@@ -75,7 +75,8 @@ import { clearLoginResume, resolveLoginResume } from "@/lib/login-resume";
 import { useLoginApproval, approvalQuery } from "@/hooks/use-login-approval";
 import { LoginIdentityCard } from "./login-identity-card";
 import { LoginActions } from "./login-actions";
-import type { CreateApiKeyFormData } from "@/schemas/api-keys";
+import { newApiKeyDefaults, type CreateApiKeyFormData } from "@/schemas/api-keys";
+import { initialConsentScopes } from "@/lib/login-consent";
 
 type Terminal = "approved" | "denied" | "expired";
 
@@ -405,25 +406,19 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
     setCredentialExpiry("");
     if (!draft)
       setDraft({
+        ...newApiKeyDefaults(),
         name: hints.key_name || context?.client_label || "Agent Key",
-        scopes: requested.permissions.length
-          ? (requested.permissions as CreateApiKeyFormData["scopes"])
-          : ["read", "proxy"],
+        scopes: initialConsentScopes(requested),
         allowed_service_ids: exactConnectionDefaults(
           requested,
           inventory,
           user?.id ?? "",
         ),
-        allowed_node_ids: [],
-        allow_all_services: false,
-        allow_all_nodes: false,
-        never_expires: hints.expiry_days === "none",
-        expires_at:
-          hints.expiry_days === "none"
-            ? null
-            : new Date(Date.now() + Number(hints.expiry_days) * 86400000)
-                .toISOString()
-                .slice(0, 10),
+        ...(hints.expiry_days !== "none" && {
+          expires_at: new Date(Date.now() + Number(hints.expiry_days) * 86400000)
+            .toISOString()
+            .slice(0, 10),
+        }),
         platform: hints.platform,
       });
     setChoice("new");

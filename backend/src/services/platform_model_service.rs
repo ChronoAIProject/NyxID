@@ -101,7 +101,8 @@ pub fn validate_public_id(public_id: &str, family: ModelFamily) -> AppResult<()>
     let model = public_id
         .strip_prefix("nyxid/")
         .ok_or_else(|| invalid("Model IDs must start with nyxid/"))?;
-    if !identifier(model, 120)
+    if model.starts_with("own-")
+        || !identifier(model, 120)
         || !match family {
             ModelFamily::Gemini => model.starts_with("gemini-"),
             ModelFamily::Claude => model.starts_with("claude-"),

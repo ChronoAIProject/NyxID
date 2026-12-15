@@ -143,6 +143,45 @@ The catalog API exposes parsed OpenAPI endpoint metadata for any service that ha
 | `GET /api/v1/catalog/{slug}` | Full catalog entry with rich metadata |
 | `GET /api/v1/catalog/{slug}/endpoints` | Parsed API endpoints from the service's OpenAPI spec |
 
+The list returns `{"entries":[...]}` in ascending name and ID order. Omitting
+`limit` and `cursor` returns every match. To browse in pages, pass `limit`
+(1–60) and repeat the same filters with the opaque `next_cursor` as `cursor`.
+A cursor without a limit uses 24. The last page omits `next_cursor`. Each
+request checks live visibility and platform grants before counting rows.
+
+- `q` matches a literal substring of name, slug, service category (legacy
+  default `connection`) or description, ignoring case. Surrounding whitespace
+  is removed, blank searches match everything, and the maximum is 100 Unicode
+  characters after trimming. [Analytics](TELEMETRY.md#event-data-and-limits)
+  records only the filter kind `search` and page result count.
+- `slugs` selects up to 24 comma-separated exact catalog slugs. `models_only=true`
+  selects templates with inference metadata or the `chrono-llm` slug. These
+  filters narrow the same catalog as the ordinary list. The Plugins page
+  uses them for connected apps and the model picker independently of search.
+- Invalid limits, malformed cursors, oversized searches and invalid slug lists
+  return HTTP 400. `include_all=true` includes system services and tools.
+  Otherwise `offering_kind=tool` selects tools alone and the default excludes them.
+
+The catalog returns the stored `auth_method` string verbatim in
+`entries[].auth_method` unless it is exactly `"none"` and the catalog selects a
+service provider requirement. In that case, the catalog returns the selected
+requirement's stored `injection_method`.
+
+For a service with a stored `provider_config_id`, the catalog selects the first
+requirement for that service with the same `provider_config_id`. If none
+matches, the catalog selects no requirement. If the service has no stored
+`provider_config_id`, the catalog selects the first requirement returned for the
+service, when one exists. Requirement order is unspecified.
+
+The catalog fills `entries[].auth_key_name` independently. It uses the stored key
+name when nonempty, then the selected requirement's `injection_key` when present
+(even if empty), and otherwise `"Authorization"`.
+
+These fields describe the service template. A specific connection can resolve a
+different auth method or key name. Keep the stored method from
+`GET /api/v1/services` and the effective template method from
+`GET /api/v1/catalog` as separate facts for the same service.
+
 The `/endpoints` response includes structured endpoint data:
 
 ```json

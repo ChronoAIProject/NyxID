@@ -1,3 +1,7 @@
+import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
+import { useAccountPanel } from "@/hooks/use-account-panel";
+import { useNotificationSettings, usePushDevices } from "@/hooks/use-approvals";
+import { automationExecutionStatus, automationRunStatus, automationPushStatus, automationPushMessage } from "@/lib/automation-status";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -174,7 +178,7 @@ function nextRunText(row: TriggerResponse, status: TriggerStatus, zone: string) 
 
 function lastRunText(row: TriggerResponse) {
   return row.last_run?.outcome
-    ? translateUi("Last run: {{value1}}", { value1: translateUi(row.last_run.outcome.replaceAll("_", " ")) })
+    ? translateUi("Last run: {{value1}}", { value1: automationRunStatus(row.last_run) })
     : translateUi("Not run yet");
 }
 
@@ -255,9 +259,9 @@ function Warnings({ row }: { readonly row: TriggerResponse }) {
   useUiTranslation();
   return (
     <>
-      {row.last_run?.notification_delivery?.message && (
+      {row.last_run?.notification_delivery && automationPushMessage(row.last_run.notification_delivery) && (
         <span className="block type-body text-ask">
-          {row.last_run.execution_outcome === "completed" ? translateUi("Task completed. ") : ""}{row.last_run.notification_delivery.message}
+          {automationPushMessage(row.last_run.notification_delivery)}
         </span>
       )}
       {row.pause_reason && (
@@ -1017,11 +1021,12 @@ export function AutomationEditor({
   return (
     <GroupedDialog
       open
+      retainedSearchKeys={ACCOUNT_PANEL_KEYS}
       onOpenChange={(open) => {
         if (!open && !busy) onClose();
       }}
     >
-      <GroupedDialogContent scrollMode="body" className="md:max-w-xl">
+      <GroupedDialogContent data-retains-account-panels="" scrollMode="body" className="md:max-w-xl">
         <DialogHeader className="shrink-0 pr-6">
           <DialogTitle>
             {row ? translateUi("Edit automation") : translateUi("Create automation")}
@@ -1285,6 +1290,7 @@ export function AutomationEditor({
                       ["chat", "Channel chat"],
                       ["notification", "Mobile push"],
                     ])}
+                    {values.deliver_type === "notification" && <AutomationPushReadiness />}
                     {values.deliver_type === "chat" &&
                       select("chat_id", translateUi("Chat (posting must be allowed)"), [
                         ["", "Choose a chat…"],
@@ -1431,10 +1437,10 @@ function AutomationRuns({
                 aria-labelledby={`automation-run-${run.id}-title`}
                 className="flex gap-3 rounded-md py-[11px] outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
               >
-                <span aria-hidden className={cn("mt-[7px] size-2 shrink-0 rounded-full", RUN_DOT[run.outcome])} />
+                <span aria-hidden className={cn("mt-[7px] size-2 shrink-0 rounded-full", RUN_DOT[run.execution_outcome ?? run.outcome])} />
                 <div className="min-w-0 flex-1 type-body">
                   <h4 id={`automation-run-${run.id}-title`} className="type-body text-foreground first-letter:uppercase">
-                    {run.outcome.replaceAll("_", " ")}
+                    {automationRunStatus(run)}
                   </h4>
                   <div className="break-words text-faint">
                     {run.started_at && (
@@ -1448,7 +1454,7 @@ function AutomationRuns({
                       )}
                     {run.notification_delivery && (
                       <>
-                        {run.notification_delivery.message && <p>{run.notification_delivery.message}</p>}
+                        {automationPushMessage(run.notification_delivery) && <p>{automationPushMessage(run.notification_delivery)}</p>}
                         {run.notification_delivery.retry_at && <p>{translateUi("Next delivery attempt: ")}{formatAutomationTime(run.notification_delivery.retry_at, zone, true)}</p>}
                         <p>{run.notification_delivery.attempts}{translateUi(" push ")}{run.notification_delivery.attempts === 1 ? translateUi("attempt") : translateUi("attempts")}{run.notification_delivery.http_status != null ? translateUi(" · Provider HTTP {{value1}}", { value1: run.notification_delivery.http_status }) : ""}</p>
                       </>
@@ -1498,10 +1504,10 @@ function AutomationRuns({
                   </div>
                   {(run.execution_outcome || run.notification_delivery || (run.outcome === "waiting" && run.coordinator_deadline)) && (
                     <dl className="mt-1.5 space-y-0.5">
-                      {run.execution_outcome && <RunFact label={translateUi("Task execution")}>{run.execution_outcome}</RunFact>}
+                      {run.execution_outcome && <RunFact label={translateUi("Task execution")}>{automationExecutionStatus(run.execution_outcome)}</RunFact>}
                       {run.notification_delivery && (
                         <RunFact label={translateUi("Mobile push delivery")}>
-                          {run.notification_delivery.state === "accepted" ? translateUi("Accepted by push provider") : run.notification_delivery.state}
+                          {automationPushStatus(run.notification_delivery)}
                         </RunFact>
                       )}
                       {run.outcome === "waiting" && run.coordinator_deadline && (
@@ -1613,4 +1619,28 @@ function OverlapSkipDetails({ runId, scheduledAt, hasOlderRuns, retryOlderRuns, 
 function automationPauseReason(reason: string): string {
   if (["insufficient_credits", "wallet_suspended", "plan_entitlement_required", "credential_invalid", "credential_revoked", "model_unavailable", "model_not_configured"].includes(reason)) return storedError(reason);
   return reason.replaceAll("_", " ");
+}
+
+function AutomationPushReadiness() {
+  useUiTranslation();
+  const account = useAccountPanel();
+  const settings = useNotificationSettings();
+  const devices = usePushDevices();
+  const disabled = settings.data?.push_enabled === false;
+  const noDevices = devices.data?.devices.length === 0;
+  if (!disabled && !noDevices && settings.data && devices.data && !settings.error && !devices.error) return null;
+  return (
+    <GroupedFooter>
+      <div role="status" className="space-y-1 text-warning">
+        {disabled && <p>{automationPushMessage({ state: "failed", reason: "push_disabled", attempts: 0 })}</p>}
+        {noDevices && <p>{automationPushMessage({ state: "failed", reason: "push_no_devices", attempts: 0 })}</p>}
+        {settings.error || devices.error ? (
+          <p>{translateUi("Could not check mobile push setup. Check notification settings before relying on push delivery.")}</p>
+        ) : !settings.data || !devices.data ? (
+          <p>{translateUi("Checking mobile push setup…")}</p>
+        ) : null}
+        <button type="button" className={cn("rounded-sm underline", FOCUS)} onClick={(event) => void account.open("settings", { panelTab: "notifications" }, event.currentTarget)}>{translateUi("Notification settings")}</button>
+      </div>
+    </GroupedFooter>
+  );
 }

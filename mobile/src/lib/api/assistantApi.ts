@@ -218,7 +218,7 @@ export async function streamAssistantTurn(
   input: AssistantSendInput,
   onEvent: (event: AssistantTurnEvent) => void,
   controller: AbortController,
-  onAdmitted?: () => void,
+  onAdmitted?: (conversationId?: string) => void,
   onTimeout?: () => void,
 ): Promise<void> {
   const body = assistantTurnBody(input);
@@ -233,7 +233,13 @@ export async function streamAssistantTurn(
     controller,
     onTimeout,
   );
-  onAdmitted?.();
+  const responseId = response.headers.get("X-NyxID-Conversation-Id");
+  if (responseId && (!conversationIdSchema.safeParse(responseId).success ||
+      (input.conversationId && input.conversationId !== responseId))) {
+    controller.abort();
+    throw localizedError("Assistant conversation mismatch.");
+  }
+  onAdmitted?.(responseId ?? undefined);
   if (
     !response.headers.get("content-type")?.includes("text/event-stream") ||
     !response.body

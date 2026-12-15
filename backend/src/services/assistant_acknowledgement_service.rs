@@ -538,7 +538,7 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             | "update_schedule"
             | "machine_pair"
     ) || (name == "spawn_subagent"
-        && grants(&["services", "account_read", "machines", "logins"]))
+        && grants(&["services", "account_read", "machines", "logins", "model"]))
         || (name == "update_subagent" && grants(&["model"]))
         || (name == "decide_permission" && args["decision"].as_str() == Some("allow"))
     {
@@ -1254,6 +1254,11 @@ mod access_mode_tests {
             ("nyxid__list_agent_keys", none.clone(), Read),
             ("nyxid__grant_subagent", none.clone(), Sensitive),
             ("nyxid__spawn_subagent", json!({"name": "a"}), Change),
+            (
+                "nyxid__spawn_subagent",
+                json!({"model":"nyxagent/chat"}),
+                Sensitive,
+            ),
             (
                 "nyxid__spawn_subagent",
                 json!({"services": ["github"]}),

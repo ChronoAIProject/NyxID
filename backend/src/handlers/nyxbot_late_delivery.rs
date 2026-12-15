@@ -1329,6 +1329,14 @@ pub(super) async fn dispatch_occurrence(
 }
 
 fn settled_answer(message: &AssistantMessage, d: &ChannelTurnDelivery) -> String {
+    if !d.guest
+        && let Some(line) = message
+            .turn_metadata
+            .as_ref()
+            .and_then(|m| m.channel_credit_notice.as_deref())
+    {
+        return crate::services::assistant_credit_notice::append(&message.text, line);
+    }
     if let Some(code) = message.error_code.as_deref() {
         let failure = if d.origin.org_execution.as_ref().is_some_and(|e| e.guest) {
             Notice::org_guest_failure(Some(code))

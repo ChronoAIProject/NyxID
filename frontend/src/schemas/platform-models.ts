@@ -42,7 +42,21 @@ export const publicModelSchema = z.object({
     )
     .default([]),
 });
+const protocol = z.enum(["openai_completions","openai_responses","anthropic_messages"]);
+const declaration = z.object({
+  protocol, models: z.array(z.string()), tools:z.boolean(), images:z.boolean(), context:z.number(), output:z.number(),
+});
+const ownProvider = z.object({
+  name:z.string(), slug:z.string().nullable(), protocol:protocol.nullable(),
+  connections:z.array(z.object({
+    id:z.string(), label:z.string(), granted:z.boolean(), declaration:declaration.nullable(),
+    models:z.array(z.object({id:z.string(),name:z.string()})),
+  })),
+});
+export type OwnProvider = z.infer<typeof ownProvider>;
+export type OwnDeclaration = z.infer<typeof declaration>;
 export const publicModelListSchema = z.object({
+  own_key_providers:z.array(ownProvider).optional(),
   models: z.array(publicModelSchema),
   next_after: z.string().nullable(),
 });

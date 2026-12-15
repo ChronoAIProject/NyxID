@@ -8,6 +8,24 @@ import { HISTORY_UNAVAILABLE } from "../../features/assistant/assistantHistoryCo
 
 const fixture = JSON.parse(readFileSync(new URL("../../../../frontend/src/lib/assistant/__fixtures__/retry-duplicate-history.json", import.meta.url), "utf8"));
 
+test("a turn exposes the conversation header before SSE and refuses a mismatched header", async () => {
+  const id = fixture.conversation.id;
+  const order: string[] = [];
+  const h = hookHarness({
+    "./http": { requestAuthenticatedResponse: async () => new Response("", {
+      headers: { "Content-Type": "text/event-stream", "X-NyxID-Conversation-Id": id },
+    }) },
+    "../../features/assistant/assistantStreamReader": { readAssistantResponse: async () => order.push("read") },
+  });
+  const { streamAssistantTurn } = h.load(fileURLToPath(new URL("./assistantApi.ts", import.meta.url))) as unknown as typeof import("./assistantApi");
+  await streamAssistantTurn({ text: "Question" }, () => {}, new AbortController(), (value) => order.push(value!));
+  assert.deepEqual(order, [id, "read"]);
+  await assert.rejects(streamAssistantTurn(
+    { text: "Question", conversationId: `nyxa-${"2".repeat(32)}` }, () => {}, new AbortController(),
+  ), /conversation mismatch/);
+  assert.deepEqual(order, [id, "read"]);
+});
+
 test("2345 mobile history API sanitizes malformed history and recovers on GET without replay", async () => {
   let payload: unknown = { ...fixture, messages: [{ text: "private content" }] };
   const reads: string[] = [];

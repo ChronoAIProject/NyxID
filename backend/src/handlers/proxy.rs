@@ -2644,6 +2644,21 @@ async fn proxy_request_by_selected_member(
         ) {
             transfer.verify_resolution(&resolved)?;
         }
+        if let Some(own) = request
+            .extensions()
+            .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        {
+            own.bound.verify(&resolved)?;
+            if own.bound.catalog.is_none() {
+                resolved.target.service.inference =
+                    Some(crate::models::downstream_service::ServiceInference {
+                        wire_protocol: own.bound.declaration.protocol,
+                        model_list: false,
+                        realtime: false,
+                        voice: None,
+                    });
+            }
+        }
         if let Some(exact) = exact {
             let pool_id = exact.selection.pool_id.clone();
             resolved.pool_selection = Some(exact.selection);
@@ -3855,6 +3870,16 @@ async fn resolve_proxy_execution_inner(
         if let Some(transfer) = transfer {
             transfer.pin_node_route(node_route.as_mut())?;
         }
+        if let Some(own) = request
+            .extensions()
+            .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        {
+            match (&own.bound.node, node_route.as_mut()) {
+                (None, None) => {}
+                (Some(id), Some(route)) if id == &route.node_id => route.fallback_node_ids.clear(),
+                _ => return Err(AppError::AssistantModelUnavailable),
+            }
+        }
 
         if crate::services::credential_verification::checking() && node_route.is_some() {
             return Err(AppError::Conflict(
@@ -4392,6 +4417,10 @@ async fn execute_resolved_proxy_inner<'a>(
     >,
 ) -> AppResult<ProxyExecutionPhase<'a>> {
     let permission_ingress = request.extensions().get::<PermissionIngress>().cloned();
+    let personal_model = request
+        .extensions()
+        .get::<crate::services::assistant_platform_model::own::Dispatch>()
+        .cloned();
     let exact_transfer = request
         .extensions()
         .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
@@ -4532,14 +4561,11 @@ async fn execute_resolved_proxy_inner<'a>(
 
     // Dedicated skill reads must retain the person's signed Ornn identity and
     // must never dispatch with a shared catalog credential, even after fallback.
-    if (request
+    let ornn_identity_read = request
         .extensions()
-        .get::<super::agent_skills::OrnnSkillRead>()
-        .is_some()
-        || request
-            .extensions()
-            .get::<super::agent_skills::OrnnIdentityRead>()
-            .is_some())
+        .get::<super::agent_skills::OrnnIdentityRead>()
+        .is_some();
+    if (assistant_projection.skill_read.is_some() || ornn_identity_read)
         && (master_credential
             || proxy_service::uses_server_held_master(&target)
             || catalog_service_slug.as_deref() != Some("ornn-api")
@@ -4833,6 +4859,17 @@ async fn execute_resolved_proxy_inner<'a>(
         Some(_) => crate::services::billing::NodeIntent::Node,
         None => crate::services::billing::NodeIntent::Direct,
     };
+    if personal_model.is_some()
+        && (billing_owner.owner_id != user_id_str
+            || !matches!(
+                credential_class,
+                crate::models::usage_meter::CredentialClass::UserOwned
+                    | crate::models::usage_meter::CredentialClass::NodeManaged
+                    | crate::models::usage_meter::CredentialClass::NoAuth
+            ))
+    {
+        return Err(AppError::AssistantModelUnavailable);
+    }
     let mut billing_ctx = crate::services::billing::BillingRouteContext::new(
         if request.extensions().get::<PoolGatewayIngress>().is_some() {
             crate::services::billing::BillingIngress::LlmGateway
@@ -4853,7 +4890,9 @@ async fn execute_resolved_proxy_inner<'a>(
         // Verification records request metadata without catalog prices,
         // components, operation prices or resale funding. Ordinary calls keep
         // their original billing policy, including on this same connection.
-        target.service.billing.as_ref().filter(|_| !metering_only),
+        target.service.billing.as_ref().filter(|pricing| {
+            !metering_only && (personal_model.is_none() || pricing.byok_pricing.is_some())
+        }),
         state.billing.resale_enabled(),
     );
     if nyxagent_admission
@@ -5465,6 +5504,13 @@ async fn execute_resolved_proxy_inner<'a>(
             target.record(None);
         }
         request_audit.denied(axum::http::StatusCode::CONFLICT.as_u16());
+        // A native reader must distinguish this decision from an Ornn 409.
+        if ornn_identity_read
+            && method == axum::http::Method::GET
+            && auth_user.assistant_chat.is_some()
+        {
+            return Err(AppError::AssistantActionRefusal(Box::new(refusal.clone())));
+        }
         return Ok(ProxyExecutionPhase::Complete(
             (
                 axum::http::StatusCode::CONFLICT,
@@ -6146,6 +6192,9 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    if personal_model.is_some() && !delegated.is_empty() {
+        return Err(AppError::AssistantModelUnavailable);
+    }
     if exact_transfer.is_some() && !delegated.is_empty() {
         return Err(AppError::Forbidden(
             "Attachment transfers require the exact selected connection credentials".into(),
@@ -6299,8 +6348,8 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
 
-    let capture_usage =
-        exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric);
+    let capture_usage = personal_model.is_some()
+        || (exact_transfer.is_none() && should_capture_llm_usage(&target.service, platform_metric));
     let read_usage = capture_usage || model_request.is_some();
     let mut has_operation_headers = !extra_outbound_headers.is_empty();
     if read_usage && !is_pool_attempt && !is_ws && !shared_connect {
@@ -6350,6 +6399,12 @@ async fn execute_resolved_proxy_inner<'a>(
         .await?
     };
 
+    if personal_model.is_some() {
+        // Personal inference remains observable even on a billing-disabled instance.
+        // BillingService::open applies the rollout and configured BYOK price when enabled.
+        billing_ctx = billing_ctx.with_platform_metering(false);
+        billing_ctx.capture_tokens = true;
+    }
     let mut billing_ctx = if (billing_ctx.capture_tokens
         || billing_ctx
             .resale
@@ -6986,6 +7041,12 @@ async fn execute_resolved_proxy_inner<'a>(
                             .projected(&assistant_projection)
                             .routed(Some(node_route))
                     });
+                    let guard = HttpEgressGuard::with_personal_model(
+                        guard,
+                        personal_model.as_ref(),
+                        state,
+                        auth_user,
+                    );
                     let transfer_guard = HttpEgressGuard::with_zoho_lark_transfer(
                         guard,
                         exact_transfer.as_ref(),
@@ -8359,6 +8420,12 @@ async fn execute_resolved_proxy_inner<'a>(
                 channel_guest_chat,
                 channel_guest_sheets.as_ref(),
             );
+            let egress_guard = HttpEgressGuard::with_personal_model(
+                egress_guard,
+                personal_model.as_ref(),
+                state,
+                auth_user,
+            );
             let egress_guard = HttpEgressGuard::with_zoho_lark_transfer(
                 egress_guard,
                 exact_transfer.as_ref(),
@@ -8381,6 +8448,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 box_proxy_future(|| {
                     proxy_service::forward_request_with_resource_proof(
                         if exact_transfer.is_some()
+                            || personal_model.is_some()
                             || publication_dispatch.is_some()
                             || crate::services::credential_verification::checking()
                             || channel_guest_skill.is_some()

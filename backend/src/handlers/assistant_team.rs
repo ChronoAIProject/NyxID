@@ -36,6 +36,7 @@ use crate::{
         assistant_nyxagent::{
             self as engine, TurnError, TurnStart, excerpt, identifier, live_turn,
         },
+        assistant_platform_model::own,
         assistant_settings_service as settings,
         assistant_team_service::{self as team, TeamRefusal},
         assistant_team_tools,
@@ -1417,7 +1418,7 @@ async fn channel_connect_preview(
 /// The owner-facing description of a native team tool call for its action
 /// card: what it does and the identifiers it names, bounded and free of
 /// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value) -> String {
+fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
     let what = match name {
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
@@ -1475,7 +1476,6 @@ fn action_summary(name: &str, args: &Value) -> String {
         "note_id",
         "area",
         "decision",
-        "model",
     ] {
         if let Some(value) = args[field].as_str() {
             details.push(format!(
@@ -1483,6 +1483,10 @@ fn action_summary(name: &str, args: &Value) -> String {
                 crate::services::assistant_nyxagent::identifier(value)
             ));
         }
+    }
+    if let Some(model) = args["model"].as_str() {
+        let label = model_label.unwrap_or_else(|| engine::fallback_model_label(model));
+        details.push(format!("model {label}"));
     }
     if matches!(name, "update_channel_access" | "update_channel_chat")
         && let Some(value) = args.get("listen_only")
@@ -1773,6 +1777,24 @@ async fn execute_authorized_tool_impl(
         // updates, permission decisions) or are specialists' own permission
         // requests; never consume a second digest for them.
         let channel_preview = Box::pin(channel_connect_preview(state, &chat.user_id, name, args)).await?;
+        // Personal IDs contain a digest. Only the owner's matching declaration
+        // can supply a name. Execution validates the original ID independently.
+        let model_label = if matches!(name, "spawn_subagent" | "update_subagent")
+            && let Some(model) = args["model"].as_str()
+            && engine::valid_model(model)
+        {
+            if own::is_own(model) {
+                Box::pin(own::resolve(&state.db, &chat.user_id, model))
+                    .await
+                    .ok()
+                    .map(|bound| engine::fallback_model_label(&bound.native).to_owned())
+            } else {
+                Some(Box::pin(engine::card_model_label(&state.db, &chat.user_id, model)).await)
+            }
+        } else {
+            None
+        };
+        let describe = || action_summary(name, args, model_label.as_deref());
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -1858,7 +1880,7 @@ async fn execute_authorized_tool_impl(
                 .as_ref()
                 .filter(|preview| preview.widening)
                 .map(|preview| preview.summary.clone())
-                .unwrap_or_else(|| if group_delegation { format!("Enable guest access for agent {} in group {}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",text_arg(&args["change"],"agent_id"),text_arg(args,"group"),args["expected_revision"],args["change"]["guest_revision"]) } else {action_summary(name,args)});
+                .unwrap_or_else(|| if group_delegation { format!("Enable guest access for agent {} in group {}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",text_arg(&args["change"],"agent_id"),text_arg(args,"group"),args["expected_revision"],args["change"]["guest_revision"]) } else {describe()});
             if let Some(preview) = &channel_preview { summary.push('\n'); summary.push_str(&preview.summary()); }
             let audience_readiness = if name == "update_channel_access" && args["private_chats"] == "everyone" {
                 let facts = super::nyxbot::chats::audience_readiness(state, &chat.user_id, text_arg(args, "channel_agent_id")).await?;
@@ -1974,7 +1996,7 @@ async fn execute_authorized_tool_impl(
                 tool_name,
                 args,
                 &auto,
-                &channel_preview.as_ref().map(|p| format!("{}\n{}", action_summary(name,args), p.summary())).unwrap_or_else(|| action_summary(name,args)),
+                &channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe),
             )
             .await;
         }
@@ -2165,6 +2187,44 @@ fn dispatch<'a>(
     }
 }
 
+fn personal_model_choices(chat: &ChatAuthority, args: &Value) -> bool {
+    chat.is_orchestrator()
+        && !chat.guest
+        && !chat.invocation_controlled
+        && chat.org_agent_access.is_none()
+        && args.get("org").is_none()
+}
+
+async fn specialist_offering(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+) -> AppResult<Option<String>> {
+    let Some(model) = args["model"].as_str() else {
+        return Ok(None);
+    };
+    let selected = super::assistant_nyxagent::require_available_model(
+        state,
+        &owner_auth(&chat.user_id)?,
+        model,
+    )
+    .await;
+    if !personal_model_choices(chat, args) {
+        return selected.map(|_| None);
+    }
+    match selected {
+        Err(
+            AppError::NotFound(_)
+            | AppError::Forbidden(_)
+            | AppError::SecurityReadinessUnavailable
+            | AppError::BillingProviderUnavailable(_),
+        ) if model.starts_with("nyxid/") && !own::is_own(model) => {
+            Err(AppError::AssistantModelUnavailable)
+        }
+        result => result,
+    }
+}
+
 async fn dispatch_specialists(
     state: &AppState,
     chat: &ChatAuthority,
@@ -2258,14 +2318,28 @@ async fn dispatch_specialists(
         }
         "spawn_subagent" => {
             let resource_owner = args["org"].as_str().unwrap_or(owner);
-            let targets = Box::pin(team::resolve_targets(
+            let model = args["model"].as_str();
+            let offering = Box::pin(specialist_offering(state, chat, args)).await?;
+            let mut services = string_list(args, "services");
+            if let (Some(model), Some(offering)) = (model, &offering) {
+                services.retain(|s| s.trim() != model && s.trim() != offering);
+                if services.len() >= team::MAX_GRANT_TARGETS
+                    || services.iter().any(|s| s.trim().starts_with("nyxid/"))
+                {
+                    return Err(AppError::AssistantModelUnavailable);
+                }
+            }
+            let mut targets = Box::pin(team::resolve_targets(
                 db,
                 state.node_ws_manager.as_ref(),
                 owner,
                 resource_owner,
-                &string_list(args, "services"),
+                &services,
             ))
             .await?;
+            if let (Some(model), Some(offering)) = (model, offering) {
+                targets.add_model(model, offering);
+            }
             let request = team::CreateRequest {
                 machines: args.get("machines").map(|_| string_list(args, "machines")),
                 logins: args.get("logins").map(|_| string_list(args, "logins")),
@@ -2279,12 +2353,13 @@ async fn dispatch_specialists(
                 specialty: args["specialty"].as_str().map(str::to_owned),
                 created_by: "nyxbot",
             };
-            match Box::pin(team::create_specialist_for(
+            match Box::pin(team::spawn_specialist(
                 db,
                 &state.encryption_keys,
                 owner,
                 resource_owner,
                 request,
+                model,
             ))
             .await?
             {
@@ -2376,7 +2451,17 @@ async fn dispatch_specialists(
                     row
                 })
                 .collect();
-            (json!({"subagents": rows}), false)
+            let mut result = json!({"subagents": rows});
+            if args["include_models"] == true && personal_model_choices(chat, args) {
+                Box::pin(super::assistant_platform_models::specialist_choices(
+                    state,
+                    owner,
+                    &team::agent(db, owner, &chat.agent_id).await?,
+                    &mut result,
+                ))
+                .await?;
+            }
+            (result, false)
         }
         "read_subagent" => {
             let agent = team::delegable_specialist(db, owner, text_arg(args, "subagent")).await?;
@@ -2927,24 +3012,14 @@ async fn dispatch_agent_settings(
             }
             // A model change follows the owner's access mode like any other
             // sensitive change: execute_tool has already required the card.
-            if let Some(model) = args["model"].as_str() {
-                super::assistant_nyxagent::require_available_model(
-                    state,
-                    &owner_auth(owner)?,
-                    model,
-                )
-                .await?;
-            }
-            let agent = team::patch_agent(
+            let offering = Box::pin(specialist_offering(state, chat, args))
+                .await?
+                .filter(|_| !agent.is_nyxbot() && agent.user_id == owner);
+            let agent = team::patch_subagent(
                 db,
-                &crate::services::audit_service::AuditActor {
-                    user_id: owner.into(),
-                    ip_address: None,
-                    user_agent: None,
-                    api_key_id: Some(chat.api_key_id.clone()),
-                    api_key_name: None,
-                },
+                &team_audit_actor(chat),
                 &agent.id,
+                offering,
                 team::AgentPatch {
                     name: args["name"].as_str(),
                     description: args["description"].as_str(),
@@ -3027,7 +3102,7 @@ async fn dispatch_permission_decisions(
                     "nyxid__decide_permission",
                     args,
                     &need,
-                    &action_summary("decide_permission", args),
+                    &action_summary("decide_permission", args, None),
                 )
                 .await?
             {
@@ -3077,7 +3152,7 @@ async fn dispatch_permission_decisions(
                     "nyxid__decide_permission",
                     args,
                     &auto,
-                    &action_summary("decide_permission", args),
+                    &action_summary("decide_permission", args, None),
                 )
                 .await;
             }

@@ -1466,16 +1466,10 @@ async fn handle_node_connection(
         //   [36 bytes: request_id as ASCII UUID][remaining: raw data]
         if let Ok(Message::Binary(data)) = &msg {
             if nyxid_machine::binary::is_machine(data) {
-                if let Ok(frame) = nyxid_machine::binary::Frame::decode(data) {
-                    if matches!(
-                        frame.kind,
-                        nyxid_machine::binary::Kind::Desktop
-                            | nyxid_machine::binary::Kind::DesktopActivity
-                    ) {
-                        ws_manager.deliver_desktop_frame(&node_id_reader, &frame, data);
-                    } else {
-                        machine_gateway.receive(frame).await;
-                    }
+                if !ws_manager.deliver_desktop_packet(&node_id_reader, &connection_id, data)
+                    && let Ok(frame) = nyxid_machine::binary::Frame::decode(data)
+                {
+                    machine_gateway.receive(frame).await;
                 }
                 continue;
             }

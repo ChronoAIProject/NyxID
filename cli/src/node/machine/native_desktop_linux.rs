@@ -1,4 +1,4 @@
-use super::super::desktop::DesktopInputFailure;
+use super::super::desktop::{DesktopInputFailure, NativeInputError};
 use super::{Pixels, rgb_from_bgra};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -258,8 +258,27 @@ impl Input {
         msg.contains("desktop controller changed") || msg.contains("machine turn stopped")
     }
 
+    fn input_failure(err: &anyhow::Error) -> Option<DesktopInputFailure> {
+        err.downcast_ref::<DesktopInputFailure>()
+            .copied()
+            .or_else(|| {
+                err.downcast_ref::<NativeInputError>()
+                    .map(|err| err.failure)
+            })
+    }
+
+    /// Refuse a paste. Before any text has been served the page cannot have
+    /// inserted it, so the owner field stays confirmed and input continues.
+    fn paste_not_accepted(text_served: bool) -> anyhow::Error {
+        if text_served {
+            DesktopInputFailure::PasteNotAccepted.into()
+        } else {
+            NativeInputError::not_started(DesktopInputFailure::PasteNotAccepted).into()
+        }
+    }
+
     fn log_paste_x_error(op: &'static str, err: &anyhow::Error) {
-        if err.downcast_ref::<DesktopInputFailure>().is_none() && !Self::is_authority_loss(err) {
+        if Self::input_failure(err).is_none() && !Self::is_authority_loss(err) {
             tracing::warn!(
                 stage = "x_error",
                 op,
@@ -296,9 +315,7 @@ impl Input {
         let outcome = match &result {
             Ok(()) => "delivered",
             Err(err) if Self::is_authority_loss(err) => "authority_lost",
-            Err(err) => err
-                .downcast_ref::<DesktopInputFailure>()
-                .map_or("x_error", |failure| failure.reason()),
+            Err(err) => Self::input_failure(err).map_or("x_error", |failure| failure.reason()),
         };
         tracing::info!(
             requests = ?trace.requests,
@@ -393,7 +410,7 @@ impl Input {
                     actual_owner = current_owner,
                     "X11 clipboard paste could not claim CLIPBOARD ownership"
                 );
-                return Err(DesktopInputFailure::PasteNotAccepted.into());
+                return Err(Self::paste_not_accepted(false));
             }
             clipboard_conn
                 .flush()
@@ -463,7 +480,7 @@ impl Input {
                             text_served = wait.has_delivered(),
                             "X11 clipboard paste timed out"
                         );
-                        return Err(DesktopInputFailure::PasteNotAccepted.into());
+                        return Err(Self::paste_not_accepted(wait.has_delivered()));
                     }
                     super::clipboard::WaitDecision::Continue => {}
                 }
@@ -504,7 +521,7 @@ impl Input {
                                 let sent =
                                     send_notify(&req, if ok { property } else { x11rb::NONE });
                                 if !ok || !sent {
-                                    return Err(DesktopInputFailure::PasteNotAccepted.into());
+                                    return Err(Self::paste_not_accepted(wait.has_delivered()));
                                 }
                                 trace.targets_replies += 1;
                                 wait.note_targets(Instant::now(), req.requestor);
@@ -561,7 +578,7 @@ impl Input {
                             text_served = wait.has_delivered(),
                             "X11 clipboard paste lost ownership before reads settled"
                         );
-                        return Err(DesktopInputFailure::PasteNotAccepted.into());
+                        return Err(Self::paste_not_accepted(wait.has_delivered()));
                     }
                     Event::Error(err) => {
                         tracing::warn!(

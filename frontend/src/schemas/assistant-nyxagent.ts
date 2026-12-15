@@ -231,6 +231,7 @@ const channelBotNoticeSchema = z.object({
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
 const turnMetadataSchema = z.object({
+  machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
   model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),

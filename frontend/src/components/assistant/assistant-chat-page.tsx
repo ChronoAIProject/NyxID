@@ -90,6 +90,7 @@ import { Button } from "@/components/ui/button";
 import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
 import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { NyxAgentComposer } from "@/components/assistant/nyxagent-composer";
+import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
 import { ChatComposer } from "@/components/assistant/chat-composer";
 import { ChatMessageBubble, ChatMessageEntry, ChatMessageList, ReplyAvatarContext } from "@/components/assistant/chat-message";
 import { TallComposerContext } from "@/components/assistant/chat-composer";
@@ -1347,6 +1348,9 @@ function NyxAgentThreadPage() {
     </ThreadPanels>
   ) : null;
 
+  const creditAgent = !restricted && !destroyed && !selectedAgent?.share_role && selectedAgent?.owner_kind !== "org"
+    ? headerAgent?.id : undefined;
+  const credit = useCreditNotice(creditAgent, chat.conversation?.id, chat.conversation?.model, chat.isStreaming);
   if (restricted) return (
     <AssistantShell title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
@@ -1382,6 +1386,7 @@ function NyxAgentThreadPage() {
       sidebar={sidebar}
     >
       <ReviewCardNavigation selectionKey={`${user?.id}:${selectedId ?? "draft"}:${search.card ?? ""}`}>
+      <CreditContext value={credit.status}>
       <NyxBotHandoffContext value={{
         ownerUserId: user?.id,
         sourceConversationId: selectedId,
@@ -1683,6 +1688,8 @@ function NyxAgentThreadPage() {
           </CardLanguageContext.Provider>
           <TallComposerContext value={inlineHome}>
           <ThreadComposer
+            emptyChat={!home && !chat.isLoading && !chat.session.messages.length}
+            creditAgent={selectedId ? undefined : creditAgent}
             agentId={headerAgent?.id}
             onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? openVoiceSettings : undefined}
             onVoicePrepare={prepareVoice}
@@ -1746,6 +1753,7 @@ function NyxAgentThreadPage() {
         })()}
       </div>
       </NyxBotHandoffContext>
+      </CreditContext>
       </ReviewCardNavigation>
     </AssistantShell>
   );

@@ -131,7 +131,7 @@ function addedServiceItem(
 ): ConnectorCardItem {
   const first = group[0] as KeyInfo;
   const catalogEntry = catalogBySlug.get(slug);
-  const name = catalogEntry?.name ?? first.label;
+  const name = catalogEntry?.name ?? first.catalog_service_name ?? first.label;
   const verificationLabel = connectionVerificationLabel(group);
   const endpointDescription = credentialVerificationMeta(first)?.tooltip ?? (!first.auto_connected && first.endpoint_url
     ? `Connected through the NyxID proxy (${first.endpoint_url}).`

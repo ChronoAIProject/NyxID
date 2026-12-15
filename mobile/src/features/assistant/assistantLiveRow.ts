@@ -1,8 +1,13 @@
 import { findTurnReply, turnReplyKey } from "../../../../shared/assistantReplyIdentity";
-import { liveReplyText, type AssistantLiveReply } from "./assistantStream";
+import { applyAssistantCheckpoint, liveReplyText, type AssistantLiveReply } from "./assistantStream";
 import type { AssistantConversation, AssistantMessage } from "./assistantTypes";
 
 type ActiveTurn = NonNullable<AssistantConversation["active_turn"]>;
+
+export function savedLiveReply(history: readonly AssistantMessage[], live: AssistantLiveReply) {
+  const saved = findTurnReply(history, live.turnId, live.messageId);
+  return live.recovery?.missingStart && saved?.id !== live.messageId ? undefined : saved;
+}
 
 export function assistantLiveRow(
   conversationId: string | undefined,
@@ -10,17 +15,14 @@ export function assistantLiveRow(
   turn: ActiveTurn | null | undefined,
   live: AssistantLiveReply | undefined,
 ) {
-  const stream = live && (!live.conversationId || live.conversationId === conversationId) ? live : undefined;
-  if (stream?.turnId && turn && turn.turn_id !== stream.turnId &&
-      findTurnReply(history, stream.turnId, stream.messageId)) return undefined;
+  const stream = live && (!live.conversationId || live.conversationId === conversationId)
+    ? applyAssistantCheckpoint(live, turn) : undefined;
   const turnId = stream?.turnId ?? (!stream?.localReplyKey ? turn?.turn_id : undefined);
   if (!stream?.localReplyKey && (!conversationId || !turnId)) return undefined;
   const matchingTurn = turn && turn.turn_id === turnId ? turn : undefined;
   const checkpoint = matchingTurn?.reply;
   const replyId = stream?.messageId ?? checkpoint?.message_id;
-  if (findTurnReply(history, turnId, replyId)) return undefined;
-  const useCheckpoint = checkpoint && (!stream?.messageId || stream.messageId === checkpoint.message_id) &&
-    checkpoint.cursor > (stream?.textCursor ?? 0);
+  if (stream?.turnId ? savedLiveReply(history, stream) : findTurnReply(history, turnId, replyId)) return undefined;
   const renderKey = stream?.localReplyKey ? `assistant-reply:${stream.localReplyKey}` : turnReplyKey(conversationId!, turnId!);
   return {
     renderKey,
@@ -31,7 +33,7 @@ export function assistantLiveRow(
       seq: 0,
       turn_id: turnId ?? "",
       role: "assistant",
-      text: useCheckpoint ? checkpoint.text : stream ? liveReplyText(stream) : "",
+      text: stream ? liveReplyText(stream) : checkpoint?.text ?? "",
       status: "completed",
       error_code: null,
       created_at: matchingTurn?.started_at ?? stream?.status?.started_at ?? "",

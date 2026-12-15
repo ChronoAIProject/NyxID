@@ -272,6 +272,7 @@ export interface RevocationCapability {
 
 export interface CatalogListResponse {
   readonly entries: readonly CatalogEntry[];
+  readonly next_cursor?: string;
 }
 
 export interface UserEndpointInfo {

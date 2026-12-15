@@ -8,6 +8,14 @@
 export const ASSISTANT_BOX =
   "rounded-[14px] border border-transparent bg-box shadow-box dark:backdrop-blur-[18px] dark:backdrop-saturate-[1.4]";
 
+/** Composite the night box tint over the canvas without sampling the backdrop. */
+export const ASSISTANT_SOLID_BOX =
+  "border border-transparent bg-background bg-linear-to-b from-box to-box shadow-box";
+
+export const PLUGIN_GRID = "grid grid-cols-[repeat(auto-fill,minmax(min(100%,220px),1fr))] gap-3";
+export const PLUGIN_CARD =
+  `${ASSISTANT_SOLID_BOX} flex min-w-0 flex-col gap-2.5 rounded-2xl p-4 [content-visibility:auto] [contain-intrinsic-block-size:auto_140px]`;
+
 /** A list box: a box whose rows are separated by hairlines. */
 export const ASSISTANT_LIST = `${ASSISTANT_BOX} overflow-hidden [&>*+*]:border-t [&>*+*]:border-line`;
 

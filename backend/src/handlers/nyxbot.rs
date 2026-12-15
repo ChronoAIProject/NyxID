@@ -4521,6 +4521,12 @@ async fn final_reply(
                             .to_owned();
                     }
                     Some("turn.completed") => {
+                        if let Some(line) = event["turn_metadata"]["channel_credit_notice"].as_str()
+                        {
+                            return Ok(crate::services::assistant_credit_notice::append(
+                                &text, line,
+                            ));
+                        }
                         return if event["status"] == "completed" {
                             Ok(text)
                         } else if !text.trim().is_empty() {

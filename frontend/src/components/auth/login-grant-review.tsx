@@ -73,7 +73,10 @@ export function LoginGrantReview({
   useEffect(() => heading.current?.focus({ preventScroll: true }), [apiKey.id]);
   const expiry = credentialExpiresAt || apiKey.expires_at;
   return (
-    <section aria-label={t("Authorize access")} className="space-y-4">
+    <section
+      aria-label={t("Authorize access")}
+      className={kind === "new" ? "space-y-2" : "space-y-4"}
+    >
       <div className="flex items-start gap-3">
         <span className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/30">
           <KeyRound
@@ -111,10 +114,9 @@ export function LoginGrantReview({
         <p className="text-11 text-warning">
           {apiKey.allow_all_services
             ? t("All current and future services. ")
-            : apiKey.allow_auto_connected_services
-              ? t("Includes future platform services. ")
-              : ""}
-          {apiKey.allow_all_nodes && "All current and future nodes."}
+            : ""}
+          {apiKey.allow_auto_connected_services && t("Includes future platform services. ")}
+          {apiKey.allow_all_nodes && t("All current and future nodes.")}
         </p>
       )}
       <details className="group border-t border-border">
