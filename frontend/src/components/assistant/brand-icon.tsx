@@ -74,6 +74,8 @@ export function BrandIcon({
   if (!brand) return <ServiceIcon slug={slug} iconUrl={iconUrl} size={size} className={className} />;
   return (
     <img
+      loading="lazy"
+      decoding="async"
       src={`/assistant/brands/${brand.file}.svg`}
       alt=""
       aria-hidden="true"

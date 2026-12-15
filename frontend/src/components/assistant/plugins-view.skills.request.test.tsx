@@ -26,8 +26,13 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 vi.mock("@/hooks/use-keys", () => ({
-  useCatalog: () => ({ data: [], isLoading: false, error: null, refetch: vi.fn() }),
   useKeys: () => ({ data: [], isLoading: false, error: null, refetch: vi.fn() }),
+}));
+
+vi.mock("@/hooks/use-plugin-catalog", () => ({
+  usePluginCatalog: () => ({}),
+  useModelCatalog: () => ({}),
+  useConnectedCatalog: () => ({}),
 }));
 
 const root = "/api/v1/assistant/nyxagent";
@@ -60,6 +65,12 @@ beforeEach(() => {
       return json({ status: 200, body: { agent_id: skills[1], revision: 8, skills: sent.skills, metadata: {} } });
     }
     if (url === `${root}/skills/catalog?q=&page=1`) return json({ status: 200, body: { page: 1, total_pages: 1, items: [] } });
+    if (url === `${root}/skills/catalog?q=paged&page=1` || url === `${root}/skills/catalog?q=paged&page=2`) {
+      const page = Number(url.slice(-1));
+      return json({ status: 200, body: { page, total_pages: 2, items: [
+        { id: `skill-${page}`, name: `Skill ${page}`, description: "Example" },
+      ] } });
+    }
     if (url === `${root}/skills/catalog?q=writing&page=1`) {
       return json({ status: 200, body: { page: 1, total_pages: 1, items: [
         { id: "research", name: "research", description: "Research guide" },
@@ -91,6 +102,7 @@ async function openSkills() {
     <PluginsView />
   </QueryClientProvider>);
   await user.click(screen.getByRole("tab", { name: "Skills" }));
+  await screen.findByRole("searchbox");
   return user;
 }
 
@@ -167,4 +179,25 @@ it("browses the real empty catalog query and keeps the 16-skill cap", async () =
   await user.type(screen.getByPlaceholderText("Find a skill, like “weekly report”"), "writing");
   expect(await screen.findByRole("button", { name: "Attach style" })).toBeDisabled();
   expect(puts("nyxbot")).toEqual([]);
+});
+
+it("loads the next skill page on intersection and renders solid cards", async () => {
+  const user = await openSkills();
+  let showMore: () => void = () => { throw new Error("Missing sentinel"); };
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      showMore = () => callback([{ isIntersecting: true }]);
+    }
+    observe() {}
+    disconnect() {}
+  });
+  await user.type(screen.getByRole("searchbox"), "paged");
+  expect(await screen.findByText("Skill 1")).toBeVisible();
+  expect(screen.queryByText("Skill 2")).toBeNull();
+  showMore();
+  expect(await screen.findByText("Skill 2")).toBeVisible();
+  expect(screen.getByText("End of results")).toBeVisible();
+  for (const card of screen.getAllByRole("article")) {
+    expect(card.outerHTML).not.toContain("backdrop-blur");
+  }
 });

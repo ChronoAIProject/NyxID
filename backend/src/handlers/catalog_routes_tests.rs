@@ -168,6 +168,179 @@ impl Fixture {
         service
     }
 }
+
+fn browse_service(slug: &str, name: &str) -> DownstreamService {
+    let mut row = test_auto_connected_catalog_service();
+    row.slug = slug.to_string();
+    row.name = name.to_string();
+    row.requires_user_credential = true;
+    row
+}
+
+#[tokio::test]
+async fn catalog_cursor_walk_matches_legacy_shape_and_live_grants() {
+    let Some(f) = Fixture::new("catalog_cursor_walk").await else {
+        return;
+    };
+    let key = f.key(KeySpec::default()).await;
+    let auth = headers(&key.full_key, false);
+    let mut granted = browse_service("allowed", "Bravo");
+    granted.visibility = "private".into();
+    granted.created_by = Uuid::new_v4().to_string();
+    granted.credential_encrypted = vec![1];
+    granted.platform_key = Some(PlatformKeyConfig {
+        purpose: Default::default(),
+        enabled: true,
+        audience: PlatformKeyAudience::Restricted,
+        allowed_owner_ids: vec![f.owner.clone()],
+    });
+    let mut denied = granted.clone();
+    denied.id = Uuid::new_v4().to_string();
+    denied.slug = "hidden".into();
+    denied.name = "Aardvark".into();
+    denied
+        .platform_key
+        .as_mut()
+        .unwrap()
+        .allowed_owner_ids
+        .clear();
+    let mut a = browse_service("first", "Alpha");
+    let mut b = browse_service("second", "Alpha");
+    if a.id > b.id {
+        std::mem::swap(&mut a.id, &mut b.id);
+    }
+    let mut system = browse_service("system", "System");
+    system.requires_user_credential = false;
+    let mut tool = browse_service("tool", "Tool");
+    tool.offering_kind = crate::models::downstream_service::OfferingKind::Tool;
+    let collection = f.state.db.collection::<DownstreamService>(CATALOG);
+    collection
+        .insert_many([denied, b, a, granted.clone(), system, tool])
+        .await
+        .unwrap();
+
+    let (status, all) = get(&f, "/api/v1/catalog", &auth).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = all["entries"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["slug"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "second", "allowed"]
+    );
+    assert_eq!(rows[2]["platform_key"]["available"], true);
+    let legacy = crate::services::catalog_service::list_catalog(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|entry| entry.offering_kind != crate::models::downstream_service::OfferingKind::Tool)
+    .map(|entry| super::catalog_entry_response(&f.state.config, entry))
+    .collect::<Vec<_>>();
+    assert_eq!(all, json!({"entries":legacy}));
+
+    for suffix in ["", "&include_all=true", "&offering_kind=tool"] {
+        let (_, expected) = get(
+            &f,
+            &format!("/api/v1/catalog?{}", suffix.trim_start_matches('&')),
+            &auth,
+        )
+        .await;
+        let mut walked = Vec::new();
+        let mut path = format!("/api/v1/catalog?limit=1{suffix}");
+        loop {
+            let (status, page) = get(&f, &path, &auth).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+            walked.push(page["entries"][0].clone());
+            assert!(walked.len() <= 5);
+            let Some(cursor) = page.get("next_cursor") else {
+                break;
+            };
+            path = format!(
+                "/api/v1/catalog?limit=1{suffix}&cursor={}",
+                cursor.as_str().unwrap()
+            );
+        }
+        assert_eq!(json!({"entries":walked}), expected);
+    }
+    let (_, page) = get(&f, "/api/v1/catalog?limit=2", &auth).await;
+    let cursor = page["next_cursor"].as_str().unwrap();
+    collection
+        .update_one(
+            doc! {"_id":granted.id},
+            doc! {"$set":{"platform_key.allowed_owner_ids":[]}},
+        )
+        .await
+        .unwrap();
+    let (_, end) = get(&f, &format!("/api/v1/catalog?cursor={cursor}"), &auth).await;
+    assert_eq!(end, json!({"entries":[]}));
+}
+
+#[tokio::test]
+async fn catalog_search_literal_fields_and_picker_filters() {
+    let Some(f) = Fixture::new("catalog_search_literal").await else {
+        return;
+    };
+    let key = f.key(KeySpec::default()).await;
+    let auth = headers(&key.full_key, false);
+    let mut service = browse_service("mail-box", "Letters");
+    service.description = Some("Read [inbox]".into());
+    service.service_category = "internal".into();
+    let mut model = browse_service("model", "Model");
+    model.inference = crate::services::inference_service::default_inference("llm-openai");
+    f.state
+        .db
+        .collection::<DownstreamService>(CATALOG)
+        .insert_many([service, model, browse_service("chrono-llm", "Chrono")])
+        .await
+        .unwrap();
+    for param in [
+        "q=++ETteRS++",
+        "q=MaIL",
+        "q=INTERNAL",
+        "q=%5BinBOX%5D",
+        "slugs=mail-box",
+    ] {
+        let (status, page) = get(&f, &format!("/api/v1/catalog?limit=1&{param}"), &auth).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["entries"][0]["slug"], "mail-box", "{param}");
+        assert!(page.get("next_cursor").is_none());
+    }
+    let (_, empty) = get(&f, "/api/v1/catalog?q=.*", &auth).await;
+    assert_eq!(empty, json!({"entries":[]}));
+    let (_, models) = get(&f, "/api/v1/catalog?models_only=true", &auth).await;
+    assert_eq!(models["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(models["entries"][0]["slug"], "chrono-llm");
+    let (_, all) = get(&f, "/api/v1/catalog?q=++&limit=60", &auth).await;
+    assert_eq!(all["entries"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn catalog_browse_rejects_invalid_bounds_and_cursors() {
+    let Some(f) = Fixture::new("catalog_browse_bounds").await else {
+        return;
+    };
+    let key = f.key(KeySpec::default()).await;
+    let auth = headers(&key.full_key, false);
+    for query in [
+        "limit=0",
+        "limit=61",
+        "cursor=garbage",
+        "cursor=",
+        "q=%00",
+        "slugs=,",
+        &format!("q={}", "x".repeat(101)),
+        &format!("slugs={}x", "x,".repeat(24)),
+    ] {
+        let (status, _) = get(&f, &format!("/api/v1/catalog?{query}"), &auth).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+}
+
 fn headers(token: &str, bearer: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if bearer {
@@ -764,7 +937,7 @@ async fn catalog_discovery_issues_no_writes_beyond_api_key_authentication_bookke
         Default::default(),
         Query(super::CatalogListQuery {
             include_all: true,
-            offering_kind: None,
+            ..Default::default()
         }),
     )
     .await
