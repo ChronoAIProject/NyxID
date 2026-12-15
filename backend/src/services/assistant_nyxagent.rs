@@ -452,6 +452,24 @@ pub(crate) fn specialist_handoff_capability(row: &AssistantConversation) -> &'st
     }
 }
 
+/// Card text can contain a provider's model name, but never a routing ID.
+pub(crate) fn card_model_label(model: &str) -> &str {
+    match model {
+        DEFAULT_MODEL => "Default model",
+        super::assistant_model_policy::AUTO => "Auto",
+        super::assistant_model_policy::THINKING => "Thinking",
+        _ if super::assistant_platform_model::own::is_own(model) => "Your key",
+        _ if model.starts_with("nyxagent/") || model.starts_with("nyxid/") => "NyxID model",
+        _ if super::llm_usage_service::valid_model_identifier(model)
+            && model.as_bytes()[0].is_ascii_alphanumeric()
+            && !model.contains("://") =>
+        {
+            model
+        }
+        _ => "Model unavailable",
+    }
+}
+
 /// Identifier-safe rendering for names that enter instructions.
 pub fn identifier(value: &str) -> String {
     let cleaned: String = value

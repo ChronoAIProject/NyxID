@@ -184,6 +184,13 @@ grants before creation and the first task. Include the exact connection
 or platform offering in `services`. An unavailable choice fails with
 `model_unavailable`. Omitting the model preserves inheritance.
 
+For `spawn_subagent` and `update_subagent`, the action card and channel
+confirmation share the same model label. The default chat profile reads
+**Default model**, automatic choices read **Auto** or **Thinking**, and other
+NyxID profiles read **NyxID model**. A personal key shows the bounded model
+name from the owner's matching connection, or **Your key** when the name
+is unavailable. The confirmation binds the exact model argument.
+
 `spawn_subagent` and `update_subagent` also take `display_name` and `persona`
 (`update_subagent` with `nyxbot` sets NyxBot's own). Every agent: `remember`
 (optional `replace_id`) and `forget`. `remember` reports stable content-free

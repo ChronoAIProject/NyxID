@@ -668,7 +668,7 @@ async fn check_http_projected_inner(
         format!(
             "Use {} / {} for this turn",
             crate::services::assistant_nyxagent::identifier(&target.service.slug),
-            crate::services::assistant_nyxagent::identifier(
+            crate::services::assistant_nyxagent::card_model_label(
                 operation["model"].as_str().unwrap_or("model")
             )
         )

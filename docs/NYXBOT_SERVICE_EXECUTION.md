@@ -129,7 +129,10 @@ provider file, response-management or other resource routes.
 ## Model bootstrap and turn consent
 
 Raw stateless inference on a conversation key has one honest bounded contract:
-an organization card says **Use connection / model for this turn**. Allow consumes
+an organization card says **Use connection / model for this turn**. It uses
+the [NyxBot card labels](chat/09-nyxbot-orchestrator.md#7-native-tools) for
+NyxID profiles and preserves punctuation in bounded provider model names.
+Allow consumes
 the card once and installs a server-persisted grant for the current resumed turn,
 exact connection/owner/provider/model/endpoint, semantic headers, configuration,
 credential generation and original server-admitted input. Model/tool/model rounds

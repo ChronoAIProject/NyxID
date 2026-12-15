@@ -36,6 +36,7 @@ use crate::{
         assistant_nyxagent::{
             self as engine, TurnError, TurnStart, excerpt, identifier, live_turn,
         },
+        assistant_platform_model::own,
         assistant_settings_service as settings,
         assistant_team_service::{self as team, TeamRefusal},
         assistant_team_tools,
@@ -1417,7 +1418,7 @@ async fn channel_connect_preview(
 /// The owner-facing description of a native team tool call for its action
 /// card: what it does and the identifiers it names, bounded and free of
 /// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value) -> String {
+fn action_summary(name: &str, args: &Value, personal_model: Option<&str>) -> String {
     let what = match name {
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
@@ -1475,7 +1476,6 @@ fn action_summary(name: &str, args: &Value) -> String {
         "note_id",
         "area",
         "decision",
-        "model",
     ] {
         if let Some(value) = args[field].as_str() {
             details.push(format!(
@@ -1483,6 +1483,10 @@ fn action_summary(name: &str, args: &Value) -> String {
                 crate::services::assistant_nyxagent::identifier(value)
             ));
         }
+    }
+    if let Some(model) = args["model"].as_str() {
+        let label = engine::card_model_label(personal_model.unwrap_or(model));
+        details.push(format!("model {label}"));
     }
     if matches!(name, "update_channel_access" | "update_channel_chat")
         && let Some(value) = args.get("listen_only")
@@ -1773,6 +1777,21 @@ async fn execute_authorized_tool_impl(
         // updates, permission decisions) or are specialists' own permission
         // requests; never consume a second digest for them.
         let channel_preview = Box::pin(channel_connect_preview(state, &chat.user_id, name, args)).await?;
+        // Personal IDs contain a digest. Only the owner's matching declaration
+        // can supply a name. Execution validates the original ID independently.
+        let personal_model = if matches!(name, "spawn_subagent" | "update_subagent")
+            && let Some(model) = args["model"].as_str()
+            && own::is_own(model)
+            && engine::valid_model(model)
+        {
+            Box::pin(own::resolve(&state.db, &chat.user_id, model))
+                .await
+                .ok()
+                .map(|bound| bound.native)
+        } else {
+            None
+        };
+        let describe = || action_summary(name, args, personal_model.as_deref());
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -1858,7 +1877,7 @@ async fn execute_authorized_tool_impl(
                 .as_ref()
                 .filter(|preview| preview.widening)
                 .map(|preview| preview.summary.clone())
-                .unwrap_or_else(|| if group_delegation { format!("Enable guest access for agent {} in group {}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",text_arg(&args["change"],"agent_id"),text_arg(args,"group"),args["expected_revision"],args["change"]["guest_revision"]) } else {action_summary(name,args)});
+                .unwrap_or_else(|| if group_delegation { format!("Enable guest access for agent {} in group {}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",text_arg(&args["change"],"agent_id"),text_arg(args,"group"),args["expected_revision"],args["change"]["guest_revision"]) } else {describe()});
             if let Some(preview) = &channel_preview { summary.push('\n'); summary.push_str(&preview.summary()); }
             let audience_readiness = if name == "update_channel_access" && args["private_chats"] == "everyone" {
                 let facts = super::nyxbot::chats::audience_readiness(state, &chat.user_id, text_arg(args, "channel_agent_id")).await?;
@@ -1974,7 +1993,7 @@ async fn execute_authorized_tool_impl(
                 tool_name,
                 args,
                 &auto,
-                &channel_preview.as_ref().map(|p| format!("{}\n{}", action_summary(name,args), p.summary())).unwrap_or_else(|| action_summary(name,args)),
+                &channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe),
             )
             .await;
         }
@@ -3053,7 +3072,7 @@ async fn dispatch_permission_decisions(
                     "nyxid__decide_permission",
                     args,
                     &need,
-                    &action_summary("decide_permission", args),
+                    &action_summary("decide_permission", args, None),
                 )
                 .await?
             {
@@ -3103,7 +3122,7 @@ async fn dispatch_permission_decisions(
                     "nyxid__decide_permission",
                     args,
                     &auto,
-                    &action_summary("decide_permission", args),
+                    &action_summary("decide_permission", args, None),
                 )
                 .await;
             }
