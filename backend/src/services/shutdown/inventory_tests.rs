@@ -654,6 +654,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "handlers/public_proxy.rs",
+        "sanitize_public_response",
+        "body_stream",
+        1,
+        "The HTTP body owns the upstream stream and polls it on demand. Shutdown middleware tracks the body through completion or drop and cancels it at the drain cutoff.",
+    ),
+    (
         "handlers/service_pool_attempt.rs",
         "direct_response",
         "body_stream",
