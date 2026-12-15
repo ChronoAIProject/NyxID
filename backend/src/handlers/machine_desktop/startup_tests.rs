@@ -287,6 +287,129 @@ async fn machine_desktop_refusal_after_take_control_reaches_viewer_in_order() {
     f.state.db.drop().await.unwrap();
 }
 
+async fn takeover(socket: &mut Client, id: Value) -> Value {
+    socket
+        .send(ClientMessage::Text(
+            json!({"type":"take_control","takeover_id":id})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let value: Value = serde_json::from_str(next(socket).await.to_text().unwrap()).unwrap();
+        if value["type"] == "error" || value["controls"] == true {
+            return value;
+        }
+    }
+}
+
+#[tokio::test]
+async fn takeover_race_relays_only_the_winner_and_correlates_both_results() {
+    use crate::services::node_ws_manager::NodeOutboundMessage;
+    let mut f = Box::pin(
+        crate::services::assistant_authority_tests::orchestrator_fixture("machine_desktop_race")
+            .await,
+    );
+    let mut node = machines::node(&f, &f.owner).await;
+    node.machine.as_mut().unwrap().takeover_correlation = true;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    machines::register_ready_peer(&f.state, &node, tx).await;
+    let manager = f.state.node_ws_manager.clone();
+    let node_id = node.id.clone();
+    let (seen, mut controls) = tokio::sync::mpsc::channel(4);
+    let peer = tokio::spawn(async move {
+        while let Some(outbound) = rx.recv().await {
+            let NodeOutboundMessage::Text(text) = outbound else {
+                continue;
+            };
+            let request: Request = serde_json::from_str(&text).unwrap();
+            let params = request.parameters;
+            let result = if request.operation == Operation::DesktopControl {
+                seen.try_send(params.clone()).unwrap();
+                json!({"controller":"owner","takeover_id":params["takeover_id"],
+                    "grant_id":params["revision"].to_string()})
+            } else {
+                json!({"streaming":true})
+            };
+            manager.deliver_machine_result(
+                &node_id,
+                nyxid_machine::Response {
+                    request_id: request.request_id,
+                    result,
+                },
+            );
+        }
+    });
+    let (mut a, server_a, _) = upgrade_client(&mut f, &node).await;
+    let (mut b, server_b, _) = upgrade_client(&mut f, &node).await;
+    let left: Value = serde_json::from_str(next(&mut a).await.to_text().unwrap()).unwrap();
+    let right: Value = serde_json::from_str(next(&mut b).await.to_text().unwrap()).unwrap();
+    assert_eq!(left["takeover_correlation"], true);
+    assert_eq!(left["session_id"], right["session_id"]);
+    for bad in [
+        json!(null),
+        json!(42),
+        json!("bad"),
+        json!("a".repeat(1024)),
+    ] {
+        let refused = takeover(&mut a, bad).await;
+        assert_eq!(refused["type"], "error");
+        assert!(refused.get("takeover_id").is_none());
+    }
+    let id_a = json!(Uuid::new_v4().to_string().to_uppercase());
+    let id_b = json!(Uuid::new_v4());
+    let (first, second) = tokio::join!(
+        takeover(&mut a, id_a.clone()),
+        takeover(&mut b, id_b.clone())
+    );
+    assert_eq!(first["takeover_id"], id_a);
+    assert_eq!(second["takeover_id"], id_b);
+    let (grant, denied, connected) = if first["type"] == "state" {
+        (first, second, left)
+    } else {
+        (second, first, right)
+    };
+    let command = controls.try_recv().unwrap();
+    assert!(controls.try_recv().is_err());
+    assert_eq!(command["viewer_id"], connected["viewer_id"]);
+    assert_eq!(command["takeover_id"], grant["takeover_id"]);
+    assert_eq!(command["revision"], 1);
+    assert_eq!(grant["grant_id"], "1");
+    assert_eq!(grant["controls"], true);
+    assert_eq!(denied["type"], "error");
+    assert!(denied.get("grant_id").is_none());
+    server_a.abort();
+    server_b.abort();
+    peer.abort();
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn takeover_rejects_a_mismatched_node_confirmation() {
+    let mut f = Box::pin(
+        crate::services::assistant_authority_tests::orchestrator_fixture(
+            "machine_desktop_wrong_ack",
+        )
+        .await,
+    );
+    let mut node = machines::node(&f, &f.owner).await;
+    node.machine.as_mut().unwrap().takeover_correlation = true;
+    let (peer, _requests) = machines::peer(&f, &node,
+        json!({"streaming":true, "controller":"owner", "takeover_id":Uuid::new_v4(), "grant_id":"1"})
+    ).await;
+    let (mut socket, server, _) = upgrade_client(&mut f, &node).await;
+    next(&mut socket).await;
+    let id = json!(Uuid::new_v4());
+    let result = takeover(&mut socket, id.clone()).await;
+    assert_eq!(result["type"], "error");
+    assert_eq!(result["takeover_id"], id);
+    assert!(result.get("grant_id").is_none());
+    server.abort();
+    peer.abort();
+    f.state.db.drop().await.unwrap();
+}
+
 #[derive(Clone, Copy)]
 enum Resolution {
     Report,

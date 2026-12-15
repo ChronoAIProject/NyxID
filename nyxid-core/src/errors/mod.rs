@@ -154,6 +154,11 @@ pub enum AppError {
     #[error("Access is not granted and no request was created")]
     AssistantMissingAccess(Box<serde_json::Value>),
 
+    /// In-process service policy decision for a native assistant tool.
+    /// Only the tool projection may expose the server-authored refusal.
+    #[error("Assistant service policy refused the operation")]
+    AssistantActionRefusal(Box<serde_json::Value>),
+
     #[error("Not found: {0}")]
     NotFound(String),
 
@@ -1020,6 +1025,7 @@ impl AppError {
             Self::CrashReportConsentRequired => StatusCode::FORBIDDEN,
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1291,6 +1297,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_) => 1002,
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1609,6 +1616,7 @@ impl AppError {
             Self::AssistantMissingAccess(_) => "missing_access",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
+            | Self::AssistantActionRefusal(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)

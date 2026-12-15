@@ -802,6 +802,17 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
         Ok(response) => response,
         // The caller separately proves a refusal while the fence is still available.
         Err(_) if reviewed_write => return OrnnOutcome::ProxyError,
+        Err(AppError::AssistantActionRefusal(refusal)) => {
+            if bound_skill_read {
+                let reason = if refusal["error"] == "acknowledgement_required" {
+                    "acknowledgement_required"
+                } else {
+                    "policy_refused"
+                };
+                audit_skill_read_refusal(state, person, reason);
+            }
+            return OrnnOutcome::LocalError(AppError::AssistantActionRefusal(refusal));
+        }
         Err(error @ AppError::SkillRead(_)) => return OrnnOutcome::LocalError(error),
         Err(AppError::CredentialUnavailable(_) | AppError::NotFound(_)) if via.is_some() => {
             return OrnnOutcome::LocalError(AppError::SkillRead(

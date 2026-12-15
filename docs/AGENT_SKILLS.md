@@ -72,8 +72,16 @@ failures use validation_error. Upstream 5xx and transport failures do not claim
 a principal denial. No upstream prose, package content or credentials appear
 in these diagnostics.
 
+When local service policy asks for confirmation before an Ornn read, the
+native tool returns the server's [acknowledgement](chat/08-nyxagent-engine.md#acknowledgements)
+with `isError: true`. This includes package listings, files, dependencies and
+outlines. Only the exact approved download can consume the one-use card.
+An Ornn response, including HTTP 409, cannot supply an acknowledgement.
+
 Runtime refusals emit the metadata-only `assistant_skill_read_refused` audit
 event with `skill_not_bound`, `grant_refused`, or `operation_restriction`.
+Local policy refusals use `acknowledgement_required` for a pending card and
+`policy_refused` for other decisions.
 Catalog availability and transport failures use `service_unavailable`,
 `proxy_error`, or `upstream_error` rather than claiming a grant denial. Missing
 organization connections use `owner_connection_unavailable`.

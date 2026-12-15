@@ -761,10 +761,19 @@ logging to a website and then hand back the control to nyxbot".
     The button suppresses repeat clicks while its local takeover intent
     is pending. The viewer clears queued movement when it locally accepts a
     new grant; subsequent owner-control states preserve its queued movement.
-    State and error messages carry no request correlation or grant identity:
-    an error clears local takeover intent even when it belongs to another
-    command, and an owner-control state does not identify which takeover it
-    answers.
+    When the admitted node advertises `takeover_correlation`, the relay sets
+    that flag on `connected`. Web sends a fresh `takeover_id` (a 36-character
+    hyphenated UUID v4) with each `take_control`. The relay validates it before
+    claiming control and passes it through the signed `DesktopControl` command.
+    The node echoes it on success or refusal. The relay checks the grant before
+    confirming it and includes the ID on the resulting state or error, including
+    a refusal at the relay. Unrelated errors leave the request pending.
+    Owner states carry the session's controller revision as a decimal string
+    (`grant_id`). Only the pending request on this connection can start a new
+    grant. Repeat states for the same grant preserve input, and late replies
+    cannot restore a retired grant. Older viewers can omit the request ID.
+    Without the capability, Web uses the legacy exchange. Any command error
+    clears its wait and an owner state cannot identify the request it answers.
     A previous viewer's active lease shows a countdown from the server's
     stored expiry. The lease lasts 40 seconds from grant or last refresh.
     Only the acknowledged owner viewer refreshes it, every 10 seconds. An
@@ -1166,7 +1175,9 @@ acknowledgement after the node confirms delivery.
     Locking, backgrounding, leaving the page or changing accounts
     clears pixels and input and cancels pending recovery. Foreground return
     to the same page rechecks account, permission and renderer readiness.
-  - Several owner tabs may watch; only one controller at a time.
+  - Several owner tabs may watch. Only the tab holding the 40-second controller
+    lease has `controls:true`. Takeover IDs identify replies and confer no
+    authority. Input still requires the matching viewer and controller revision.
   - Bandwidth and frame caps apply per session.
 - **Browser.** The machine container image includes Chromium, run as the
   node-managed browser of D16 with a persistent profile in the machine volume.

@@ -1125,6 +1125,7 @@ impl Runtime {
             authority_versions: vec![2, 3],
             exact_cancel: true,
             owner_paste_chunks: true,
+            takeover_correlation: true,
             guest_handoff_v1: true,
             separated: Some(separation_evidence.support()),
             separation_evidence: Some(separation_evidence),
@@ -1689,8 +1690,28 @@ impl Runtime {
         }
     }
     pub async fn handle(self: &Arc<Self>, request: Request, signing_secret: &[u8]) -> Value {
-        self.handle_with_input_sequence(request, signing_secret, None)
-            .await
+        // Attach validated protocol metadata after result scrubbing, including
+        // refusals and receipt replays. A replay retains the original revision.
+        let takeover = if request.operation == Operation::DesktopControl
+            && request.parameters["owner"] == true
+        {
+            nyxid_machine::desktop::takeover_id(&request.parameters["takeover_id"])
+                .map(|id| (id.to_owned(), request.parameters["revision"].as_u64()))
+        } else {
+            None
+        };
+        let mut result = self
+            .handle_with_input_sequence(request, signing_secret, None)
+            .await;
+        if let Some((id, revision)) = takeover {
+            result["takeover_id"] = json!(id);
+            if result["controller"] == "owner"
+                && let Some(revision) = revision
+            {
+                result["grant_id"] = json!(revision.to_string());
+            }
+        }
+        result
     }
 
     pub(super) async fn handle_desktop_input_frame(

@@ -124,10 +124,7 @@ fn assert_reason(error: &Value, reason: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocation() {
-    let f = Fixture::new("org_bound_skill_2361").await;
-    let (mut agent, thread) = f.create().await;
+async fn setup_ornn(f: &Fixture, actor: &str) -> (MockServer, String, SkillReference, Vec<u8>) {
     flags::set_platform_override(
         &f.state.db,
         flags::NYXAGENT_ENGINE_FLAG_KEY,
@@ -155,7 +152,7 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
         .unwrap();
     crate::services::approval_service::set_service_approval_config(
         &f.state.db,
-        &f.admin,
+        actor,
         &catalog.id,
         &catalog.name,
         Some(false),
@@ -167,15 +164,15 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
     .unwrap();
     // The actor's own working connection must never shadow or rescue the org.
     connection(
-        &f,
-        &f.admin,
+        f,
+        actor,
         &catalog.id,
         &upstream.uri(),
         "personal-test-token",
     )
     .await;
     let org_connection =
-        connection(&f, &f.org, &catalog.id, &upstream.uri(), "org-test-token").await;
+        connection(f, &f.org, &catalog.id, &upstream.uri(), "org-test-token").await;
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("SKILL.md", zip::write::SimpleFileOptions::default())
         .unwrap();
@@ -190,6 +187,260 @@ async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocat
         dependencies: vec![],
         disabled: false,
     };
+    (upstream, org_connection, pin, bytes)
+}
+
+async fn member_turn(
+    f: &Fixture,
+    conversation: &str,
+    acknowledgement_id: Option<&str>,
+) -> crate::models::assistant_conversation::AssistantConversation {
+    Box::pin(engine::begin_turn(
+        &f.state.db,
+        &f.member,
+        &engine::TurnRequest {
+            conversation_id: Some(conversation.to_owned()),
+            text: "Read the guide".into(),
+            agent_id: None,
+            model: None,
+            access_mode: None,
+            acknowledgement_id: acknowledgement_id.map(str::to_owned),
+            retry_of: None,
+            attachment_ids: vec![],
+        },
+        &f.state.encryption_keys,
+    ))
+    .await
+    .unwrap()
+}
+
+async fn member_read(f: &Fixture, conversation: &str, args: Value, is_error: bool) -> Value {
+    use crate::services::billing::{BillingIngress, route_inventory::BillingRoutePolicy};
+    let credential = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.member,
+        conversation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("x-api-key", credential.raw_key.as_str())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"nyx__call_tool","arguments":{
+                "tool_name":"nyxid__skill_read","arguments_json":args.to_string()
+            }}})
+            .to_string(),
+        ))
+        .unwrap();
+    let response = Box::pin(crate::handlers::mcp_transport::mcp_post(
+        State(f.state.clone()),
+        axum::Extension(BillingRoutePolicy::Metered(BillingIngress::Mcp)),
+        request,
+    ))
+    .await;
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    let result = &envelope["result"];
+    assert_eq!(result["isError"], is_error, "{envelope}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+async fn member_fixture(auto: bool) -> (Fixture, MockServer, String, SkillReference) {
+    let f = Fixture::new("org_bound_skill_3620").await;
+    let (mut agent, _) = f.create().await;
+    let (upstream, connection, pin, bytes) = setup_ornn(&f, &f.member).await;
+    agent.skills = vec![
+        pin.clone(),
+        SkillReference {
+            skill_id: Uuid::new_v4().to_string(),
+            name: "other-guide".into(),
+            ..pin.clone()
+        },
+    ];
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &agent.id},
+            doc! {"$set":{"skills":bson::to_bson(&agent.skills).unwrap(),"skills_revision":1}},
+        )
+        .await
+        .unwrap();
+    if auto {
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_settings::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &f.member},
+                doc! {"$set":{"access_mode":"nyxmode"}},
+            )
+            .await
+            .unwrap();
+    }
+    let row = team::home_thread_for(&f.state.db, &f.state.encryption_keys, &f.member, &agent)
+        .await
+        .unwrap();
+    assert!(!f.key(&row).await.allowed_service_ids.contains(&connection));
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path(format!(
+            "/api/v1/skills/{}/versions/1.0/download",
+            pin.skill_id
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&upstream)
+        .await;
+    (f, upstream, row.id, pin)
+}
+
+#[tokio::test]
+async fn org_bound_skill_auto_card_resumes_only_the_approved_download_once() {
+    use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME};
+    let (f, upstream, conversation, pin) = member_fixture(true).await;
+    let db = &f.state.db;
+    let row = member_turn(&f, &conversation, None).await;
+    let args = json!({"skill":pin.skill_id, "path":"SKILL.md"});
+    let pending = member_read(&f, &conversation, args.clone(), true).await;
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    assert_eq!(pending["error"], "acknowledgement_required", "{pending}");
+    assert_eq!(pending["status"], "pending");
+    let id = pending["acknowledgement_id"].as_str().unwrap();
+    let cards = db.collection::<AssistantAcknowledgement>(COLLECTION_NAME);
+    let card = cards.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    let expected = acks::refusal_with_frontend(&card, &f.state.config.frontend_url);
+    for field in [
+        "code",
+        "expires_at",
+        "instructions",
+        "review_url",
+        "confirm_phrase",
+    ] {
+        assert!(pending[field].is_string(), "{field}");
+        assert_eq!(pending[field], expected[field]);
+    }
+    let audit = db.collection::<crate::models::audit_log::AuditLog>(
+        crate::models::audit_log::COLLECTION_NAME,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(event) = audit
+                .find_one(doc! {"event_type":"assistant_skill_read_refused"})
+                .await
+                .unwrap()
+            {
+                assert_eq!(
+                    event.event_data,
+                    Some(json!({"reason":"acknowledgement_required"}))
+                );
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let result = engine::TurnResult {
+        text: "Waiting for approval".into(),
+        session_id: None,
+        response_id: None,
+        error: None,
+    };
+    assert!(
+        Box::pin(engine::finish_turn(
+            db,
+            &row,
+            &row.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &result
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    Box::pin(acks::decide(db, &f.member, &conversation, id, true))
+        .await
+        .unwrap();
+    let approved = member_turn(&f, &conversation, Some(id)).await;
+    let other = member_read(
+        &f,
+        &conversation,
+        json!({"skill":"other-guide","path":"/"}),
+        true,
+    )
+    .await;
+    assert_eq!(other["error"], "acknowledgement_required");
+    assert_ne!(other["acknowledgement_id"], id);
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    let page = member_read(&f, &conversation, args.clone(), false).await;
+    assert_eq!(page["content"], "private-package-content");
+    assert_eq!(
+        cards
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "used"
+    );
+    assert!(
+        Box::pin(engine::finish_turn(
+            db,
+            &approved,
+            &approved.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &result,
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    member_turn(&f, &conversation, Some(id)).await;
+    let retry = member_read(&f, &conversation, args, true).await;
+    assert_eq!(retry["error"], "acknowledgement_invalid", "{retry}");
+    assert_eq!(retry["status"], "used");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn org_bound_skill_full_access_bypasses_card_and_sanitizes_ornn_conflict() {
+    let (f, upstream, conversation, pin) = member_fixture(false).await;
+    member_turn(&f, &conversation, None).await;
+    let args = json!({"skill":pin.skill_id});
+    let page = member_read(&f, &conversation, args.clone(), false).await;
+    assert_eq!(page["content"], "private-package-content");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error":"acknowledgement_required","code":"acknowledgement_required","status":"pending",
+            "acknowledgement_id":Uuid::new_v4().to_string(), "conversation_id":conversation,
+            "review_url":"https://example.invalid/", "instructions":"Ornn-private-error",
+            "expires_at":"2099-01-01T00:00:00Z", "confirm_phrase":"yes 1234"
+        })))
+        .mount(&upstream)
+        .await;
+    let error = member_read(&f, &conversation, args, true).await;
+    assert_eq!(
+        error,
+        json!({"error":"forbidden","error_code":1002,
+        "message":"Skill unavailable or not visible through your Ornn access"})
+    );
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn org_bound_skill_preview_runtime_use_owner_connection_and_refuse_revocation() {
+    let f = Fixture::new("org_bound_skill_2361").await;
+    let (mut agent, thread) = f.create().await;
+    let (upstream, org_connection, pin, bytes) = setup_ornn(&f, &f.admin).await;
     agent.skills = vec![pin.clone()];
     f.state
         .db
