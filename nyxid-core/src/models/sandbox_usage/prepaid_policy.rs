@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 pub const COLLECTION_NAME: &str = "sandbox_prepaid_policies_v1";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 pub struct PrepaidPolicy {
     pub schema_version: i32,
     pub policy_version: String,

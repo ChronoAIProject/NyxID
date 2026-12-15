@@ -80,6 +80,17 @@ fn custody_records_preserve_bson_shapes() {
 }
 
 #[test]
+fn stream_owner_decodes_from_new_and_legacy_rows() {
+    let mut stored = stream_document();
+    let legacy: stream::StreamRecord = bson::from_document(stored.clone()).unwrap();
+    assert!(legacy.owner_id.is_none());
+    stored.insert("owner_id", ID);
+    let bound: stream::StreamRecord = bson::from_document(stored.clone()).unwrap();
+    assert_eq!(bound.owner_id.as_deref(), Some(ID));
+    assert_eq!(bson::to_document(&bound).unwrap(), stored);
+}
+
+#[test]
 fn financial_records_preserve_bson_shapes() {
     let rate = Credits::from_pico(275).unwrap().decimal();
     let adjustment = Credits::from_pico(-275).unwrap().decimal();

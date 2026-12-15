@@ -13,6 +13,8 @@ pub struct StreamRecord {
     pub source_epoch: String,
     pub basis: String,
     pub owner_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
     pub highest: i64,
     pub custody: i64,
     pub custody_digest: Option<String>,

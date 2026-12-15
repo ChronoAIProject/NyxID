@@ -3156,11 +3156,11 @@ pub static ENTRIES: &[Entry] = &[
     },
     Entry {
         collection: "sandbox_usage_streams_v1",
-        owner: OwnerSelector::Fields(&["owner_fingerprint"]),
+        owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
-        why: "sandbox_usage_streams_v1 retains opaque stream bindings and the custody and validation positions.",
+        why: "sandbox_usage_streams_v1 retains validated owner bindings and the custody and validation positions.",
     },
     Entry {
         collection: "saved_login_create_receipts",
