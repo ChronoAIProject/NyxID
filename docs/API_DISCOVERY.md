@@ -162,6 +162,26 @@ request checks live visibility and platform grants before counting rows.
   return HTTP 400. `include_all=true` includes system services and tools.
   Otherwise `offering_kind=tool` selects tools alone and the default excludes them.
 
+The catalog returns the stored `auth_method` string verbatim in
+`entries[].auth_method` unless it is exactly `"none"` and the catalog selects a
+service provider requirement. In that case, the catalog returns the selected
+requirement's stored `injection_method`.
+
+For a service with a stored `provider_config_id`, the catalog selects the first
+requirement for that service with the same `provider_config_id`. If none
+matches, the catalog selects no requirement. If the service has no stored
+`provider_config_id`, the catalog selects the first requirement returned for the
+service, when one exists. Requirement order is unspecified.
+
+The catalog fills `entries[].auth_key_name` independently. It uses the stored key
+name when nonempty, then the selected requirement's `injection_key` when present
+(even if empty), and otherwise `"Authorization"`.
+
+These fields describe the service template. A specific connection can resolve a
+different auth method or key name. Keep the stored method from
+`GET /api/v1/services` and the effective template method from
+`GET /api/v1/catalog` as separate facts for the same service.
+
 The `/endpoints` response includes structured endpoint data:
 
 ```json
