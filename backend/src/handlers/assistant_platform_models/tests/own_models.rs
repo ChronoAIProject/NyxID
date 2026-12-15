@@ -147,6 +147,24 @@ async fn spawn_subagent_checks_live_models_and_grants_before_creating_the_home()
             .unwrap();
         assert_eq!(home.model, model);
         if name == "personal" {
+            let card = db
+                .collection::<Document>("assistant_acknowledgements")
+                .find_one(doc! {
+                    "conversation_id": &chat.conversation_id,
+                    "tool_name": "nyxid__spawn_subagent",
+                    "arguments_digest": acks::arguments_digest(&json!({
+                        "name": name, "description": "Research", "model": model, "services": [grant]
+                    })),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                card.get_str("summary").unwrap(),
+                format!(
+                    "Create a specialist: name personal; model team/model-A; services {connection}"
+                )
+            );
             assert_eq!(
                 agent.grants.service_ids.as_slice(),
                 std::slice::from_ref(&connection)
