@@ -686,15 +686,15 @@ error code and the pass continues with independent later steps. The caller still
 receives one failed-pass result listing failed steps. Integrity's
 `billing_reconcile_steps` diagnostic shows each step's consecutive failed passes
 and database-time first/last failure; a successful attempt clears that step,
-while a drain/configuration skip preserves it. Status uses the existing
-`billing:reconcile` lease checkpoint and is published once with its fenced release;
-a clean pass adds no database commands. Old lease holders ignore and retain the
-checkpoint and keep their earlier stop-on-error behavior, so counts cover passes
-observed by upgraded holders. No rolling-update action is required. A hard abort
-or lost lease cannot publish a completed pass; leaf recovery markers remain the
-authority for unfinished work. Per-document failures already handled inside a
-step retain their existing retry and diagnostic behavior. Same-schema failure
-entries with unknown step names are preserved and displayed. A newer checkpoint
+while a drain/configuration skip preserves it. Status publication uses the existing
+fenced release of the `billing:reconcile` lease and adds no database commands.
+Holders that predate reconcile status retain the checkpoint and keep their earlier
+stop-on-error behavior. Counts cover passes observed by holders that publish status.
+No rolling-update action is required. A hard abort or lost lease cannot publish
+a completed pass. Leaf recovery markers remain the authority for unfinished
+work. Per-document failures already handled inside a step retain their existing
+retry and diagnostic behavior. Same-schema failure entries with unknown step
+names are preserved and displayed. A newer checkpoint
 version is retained as `status_newer_version` without failing an otherwise healthy
 pass. Malformed or older formats are replaced with fresh status on release and
 reported once in that pass's aggregate log; they do not fail subsequent passes.
@@ -719,15 +719,16 @@ Rate publication retries a definitively rejected row's remaining chunk against t
 same captured epoch.
 
 The periodic wallet refresh visits up to 100 wallets in ascending internal `_id`
-order using MongoDB's built-in index. It starts after the last completed attempt
-and wraps through the original cursor when the first range is short. Completed
-attempts advance the cursor even when a wallet fails to decode, Lago is unavailable,
-or balance publication defers. A drain keeps the interrupted wallet eligible.
+order using MongoDB's built-in index. It starts after the last completed attempt.
+If the first range is short and a cursor exists, a second bounded wallet query
+wraps through the original cursor. Completed attempts advance the cursor even
+when a wallet fails to decode, Lago is unavailable, or balance publication defers.
+A drain keeps the interrupted wallet eligible.
 The holder publishes `wallet_after` with the existing fenced lease release.
 A lost lease or an older holder that clears the checkpoint can cause replay.
-With a stable wallet set, each run of ceil(wallet count / 100) full passes that
-publish their checkpoint visits every wallet. The rule also applies with raw
-billing off.
+Once all replicas are upgraded, `ceil(wallet count / 100)` consecutive full wallet
+scans visit every wallet in a stable set if each scan publishes its checkpoint
+and the cursor is retained between scans. The bound also applies with raw billing off.
 
 A permanently deferred wallet keeps its last real `balance_synced_at`, balance,
 pending exposure and holds. It is tried again on the next rotation. To investigate,
