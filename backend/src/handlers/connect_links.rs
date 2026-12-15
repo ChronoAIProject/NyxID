@@ -37,7 +37,7 @@ pub struct CreateConnectLinkRequest {
     pub expires_in: Option<i64>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CustomHttpConnection {
     pub name: String,
@@ -48,20 +48,27 @@ pub struct CustomHttpConnection {
     pub auth_key_name: Option<String>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCustomLinkRequest {
     pub custom: CustomHttpConnection,
+    /// Accepted only so a body naming both shapes is refused instead of
+    /// being read as a catalog request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub service_slug: Option<String>,
     pub requested_by: Option<String>,
     pub callback_url: Option<String>,
     pub expires_in: Option<i64>,
 }
 
+/// The custom shape is tried first: the catalog shape ignores unknown
+/// fields, so it would otherwise accept a body that also names `custom`.
 #[derive(Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum HostedLinkRequest {
-    Catalog(CreateConnectLinkRequest),
     Custom(CreateCustomLinkRequest),
+    Catalog(CreateConnectLinkRequest),
 }
 
 #[derive(Serialize, ToSchema)]
@@ -239,6 +246,7 @@ pub struct CompleteConnectLinkResponse {
     params(("Idempotency-Key" = Option<String>, Header, description = "Reuse for retries of one custom connection request")),
     responses((status = 200, body = CreateConnectLinkResponse),
         (status = 400, description = "Invalid catalog or custom connection request"),
+        (status = 422, description = "Body matches neither the catalog nor the custom shape"),
         (status = 409, description = "Idempotency-Key reused with a different custom request")),
     tag = "Connect Links"
 )]
@@ -246,23 +254,23 @@ pub async fn create_hosted_link(
     State(state): State<AppState>,
     auth_user: AuthUser,
     headers: HeaderMap,
-    Json(value): Json<serde_json::Value>,
+    Json(request): Json<HostedLinkRequest>,
 ) -> AppResult<Json<CreateConnectLinkResponse>> {
-    // Select before decoding: the legacy catalog shape ignores unknown fields.
-    if value.get("custom").is_some() && value.get("service_slug").is_some() {
-        return Err(AppError::ValidationError(
-            "Choose either service_slug or custom".into(),
-        ));
-    }
-    let request_digest = crate::crypto::token::hash_token(&value.to_string());
-    let body = match serde_json::from_value(value)
-        .map_err(|_| AppError::ValidationError("Invalid connection request".into()))?
-    {
+    let body = match request {
         HostedLinkRequest::Catalog(body) => {
             return create_connect_link(State(state), auth_user, Json(body)).await;
         }
         HostedLinkRequest::Custom(body) => body,
     };
+    if body.service_slug.is_some() {
+        return Err(AppError::ValidationError(
+            "Choose either service_slug or custom".into(),
+        ));
+    }
+    let request_digest = crate::crypto::token::hash_token(
+        &serde_json::to_string(&body)
+            .map_err(|_| AppError::ValidationError("Invalid connection request".into()))?,
+    );
     check_create_limit(&state, &auth_user).await?;
     let mut keys = headers.get_all("idempotency-key").iter();
     let key = keys

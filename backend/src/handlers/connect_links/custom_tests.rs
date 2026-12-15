@@ -31,6 +31,18 @@ fn request() -> Value {
     json!({"custom":{"name":"Orders","endpoint_url":URL,"auth_method":"header","auth_key_name":"X-Orders"}})
 }
 
+/// Decodes like the route's JSON extractor, then calls the handler.
+async fn create_hosted_link(
+    state: State<AppState>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    value: Value,
+) -> AppResult<Json<CreateConnectLinkResponse>> {
+    let request = serde_json::from_value(value)
+        .map_err(|_| AppError::ValidationError("Invalid connection request".into()))?;
+    super::create_hosted_link(state, auth, headers, Json(request)).await
+}
+
 async fn fixture() -> (AppState, String) {
     let db = connect_transaction_test_database("custom_connect").await;
     let id = Uuid::new_v4().to_string();
@@ -314,7 +326,7 @@ async fn custom_org_completion_requires_admin_and_keeps_owner() {
         State(state.clone()),
         agent,
         HeaderMap::new(),
-        Json(request()),
+        request(),
     )
     .await
     .unwrap();
@@ -364,7 +376,7 @@ async fn invalid_custom_requests_leave_no_resources() {
                 State(state.clone()),
                 test_auth_user(&owner),
                 HeaderMap::new(),
-                Json(body)
+                body
             )
             .await,
             Err(AppError::ValidationError(_) | AppError::BadRequest(_) | AppError::Forbidden(_))
@@ -382,7 +394,7 @@ async fn invalid_custom_requests_leave_no_resources() {
                 State(state.clone()),
                 test_auth_user(&Uuid::new_v4().to_string()),
                 HeaderMap::new(),
-                Json(value)
+                value
             )
             .await
             .is_err()
@@ -408,7 +420,7 @@ async fn terminal_links_leave_no_resources() {
             State(state.clone()),
             test_auth_user(&owner),
             HeaderMap::new(),
-            Json(request()),
+            request(),
         )
         .await
         .unwrap();
