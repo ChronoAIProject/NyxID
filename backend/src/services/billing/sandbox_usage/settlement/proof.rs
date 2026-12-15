@@ -14,18 +14,20 @@ use crate::{
         sandbox_billing_settings::{COLLECTION_NAME as SETTINGS, SandboxBillingSettings},
         sandbox_rate_card::{COLLECTION_NAME as RATES, SandboxRateCard},
         sandbox_usage::{
-            APPLICATIONS, Application, COMPLETENESS, EVENTS, EventRecord, FACT_HEADS, FactHead,
-            POLICY_EPOCHS, PREPAID_POLICIES, PolicyEpoch, PrepaidPolicy, ProviderTarget, STREAMS,
-            StatementRecord, StreamRecord,
+            ProviderTarget,
+            application::{Application, COLLECTION_NAME as APPLICATIONS},
+            completeness::{COLLECTION_NAME as COMPLETENESS, StatementRecord},
+            event::{COLLECTION_NAME as EVENTS, EventRecord},
+            fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
+            policy_epoch::{COLLECTION_NAME as POLICY_EPOCHS, PolicyEpoch},
+            stream::{COLLECTION_NAME as STREAMS, StreamRecord},
         },
+        user::{COLLECTION_NAME as USERS, User},
     },
-    services::{
-        billing::{
-            BillingService, sandbox_rates,
-            sandbox_runtime::{self, METRICS},
-            sandbox_settings, taxes,
-        },
-        feature_flag_service::{self, CMA_SANDBOX_BILLING_FLAG_KEY},
+    services::billing::{
+        BillingService, sandbox_rates,
+        sandbox_runtime::{self, METRICS},
+        sandbox_settings, taxes,
     },
 };
 
@@ -33,10 +35,14 @@ use crate::services::billing::sandbox_usage::{
     Error,
     contract::{ParsedEvent, digest, text, valid_digest},
     facts::Fact,
-    fingerprint, pricing, provider,
+    fingerprint,
+    fleet::require_raw_financial_fleet,
+    pricing, provider,
     statement::{self, Coverage, Dimension, Statement},
     validation::{OwnerResolution, account_subject, resolve_owner},
 };
+
+use super::prepaid::{PrepaidLimit, require_policy};
 
 impl BillingService {
     pub(super) async fn prove_sandbox_fact(
@@ -47,10 +53,7 @@ impl BillingService {
         fact: &Fact,
     ) -> Result<Proof, Error> {
         let owner = row.owner_id.as_deref().ok_or(Error::Unavailable)?;
-        if self.config.billing_fail_closed
-            || !feature_flag_service::personal_flag_enabled(db, owner, CMA_SANDBOX_BILLING_FLAG_KEY)
-                .await?
-        {
+        if !self.config.billing_enabled || self.config.billing_fail_closed {
             return Err(Error::Unavailable);
         }
         let service = sandbox_settings::resolve_service(db).await?;
@@ -73,13 +76,7 @@ impl BillingService {
                 "producer_namespace":&event.producer_namespace,"stream_fences.stream_id":&row.stream_id,"effective_at_ms":{"$lte":DateTime::now().timestamp_millis()}})
             .sort(doc! {"effective_at_ms":1})
             .await?.filter(valid_epoch).ok_or(Error::Unavailable)?;
-        require_policy(db, &service.id, epoch.effective_at_ms).await?;
-        let wallet = db
-            .collection::<BillingWallet>(WALLETS)
-            .find_one(doc! {"owner_id":owner})
-            .await?
-            .ok_or(Error::Unavailable)?;
-        let target = provider::target(&wallet, &self.config.lago_plan_code)?;
+        let prepaid = require_policy(db, &service.id, epoch.effective_at_ms, None).await?;
         let Some(fence) = epoch
             .stream_fences
             .iter()
@@ -90,8 +87,9 @@ impl BillingService {
         let start = fact.start_ms.bson().max(epoch.effective_at_ms);
         let shadow = row.sequence <= fence.sequence || start >= fact.end_ms.bson();
         let mut cards = BTreeMap::new();
+        let mut pinned_target = None;
         if !shadow && fact.evidence_revision.0 == 1 {
-            cards = cards_for_interval(db, start, fact.end_ms.bson()).await?;
+            cards = cards_for_interval(db, start, fact.end_ms.bson(), None).await?;
         }
         if fact.evidence_revision.0 > 1 {
             for metric in METRICS {
@@ -103,6 +101,18 @@ impl BillingService {
                     .find_one(doc! {"_id":head.application_id})
                     .await?
                     .ok_or(Error::Unavailable)?;
+                if let Some(target) = previous.target {
+                    if pinned_target
+                        .as_ref()
+                        .is_some_and(|pinned| pinned != &target)
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    pinned_target = Some(target);
+                }
+                if previous.policy_epoch != epoch.policy_epoch {
+                    return Err(Error::Unavailable);
+                }
                 for segment in previous.cumulative {
                     let card = db
                         .collection::<SandboxRateCard>(RATES)
@@ -114,28 +124,47 @@ impl BillingService {
                 }
             }
         }
-        let taxes = if cards.is_empty() || fact.evidence_revision.0 > 1 {
-            None
+        let (target, taxes) = if cards.is_empty() {
+            (None, None)
         } else {
-            let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
-            let profile =
-                taxes::ensure_fresh(db, lago, &wallet, self.config.billing_rate_cache_ttl_secs)
-                    .await?;
-            Some((taxes::begin_capture(db, &wallet).await?, profile))
+            require_raw_financial_fleet(db).await?;
+            let wallet = db
+                .collection::<BillingWallet>(WALLETS)
+                .find_one(doc! {"owner_id":owner})
+                .await?
+                .ok_or(Error::Unavailable)?;
+            let (target, taxes) = if fact.evidence_revision.0 == 1 {
+                let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
+                let target = provider::target(&wallet, &self.config.lago_plan_code)?;
+                let profile =
+                    taxes::ensure_fresh(db, lago, &wallet, self.config.billing_rate_cache_ttl_secs)
+                        .await?;
+                let capture = taxes::begin_capture(db, &wallet).await?;
+                (target, Some((capture, profile)))
+            } else {
+                let target = pinned_target.ok_or(Error::Unavailable)?;
+                if provider::target(&wallet, &target.plan_code)? != target {
+                    return Err(Error::Unavailable);
+                }
+                (target, None)
+            };
+            (Some(target), taxes)
         };
-        if !cards.is_empty() {
-            let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
-            provider::verify_wallet(lago, &target).await?;
-            for card in cards.values() {
-                provider::verify_card(db, lago, &target, card).await?;
-            }
-        }
+        let stream = db
+            .collection::<StreamRecord>(STREAMS)
+            .find_one(doc! {
+                "_id":&row.stream_id, "validated":{"$gte":row.sequence},
+            })
+            .await?
+            .ok_or(Error::Unavailable)?;
         Ok(Proof {
             service_id: service.id,
+            producer_id: stream.producer_id,
+            owner_id: owner.to_owned(),
             statement,
             coverage_digest,
             epoch,
-            wallet,
+            prepaid,
             target,
             cards,
             taxes,
@@ -146,38 +175,16 @@ impl BillingService {
 
 pub(super) struct Proof {
     pub(super) service_id: String,
+    pub(super) producer_id: String,
+    pub(super) owner_id: String,
     pub(super) statement: StatementRecord,
     pub(super) coverage_digest: String,
     pub(super) epoch: PolicyEpoch,
-    pub(super) wallet: BillingWallet,
-    pub(super) target: ProviderTarget,
+    pub(super) prepaid: PrepaidLimit,
+    pub(super) target: Option<ProviderTarget>,
     pub(super) cards: BTreeMap<i64, SandboxRateCard>,
     pub(super) taxes: Option<(taxes::TaxCapture, BillingTaxProfile)>,
     pub(super) start: i64,
-}
-
-pub(super) async fn require_policy(
-    db: &Database,
-    service_id: &str,
-    at_ms: i64,
-) -> Result<(), Error> {
-    let policy = db
-        .collection::<PrepaidPolicy>(PREPAID_POLICIES)
-        .find_one(doc! {"service_id":service_id,"effective_at_ms":{"$lte":at_ms}})
-        .sort(doc! {"effective_at_ms":-1})
-        .await?
-        .ok_or(Error::Unavailable)?;
-    if policy.schema_version != 1
-        || policy.currency != "USD"
-        || policy.buffer_credits < crate::models::credits::Credits::ZERO
-        || policy.effective_at_ms < 0
-        || policy.effective_at_ms % 1000 != 0
-        || policy.revision < 1
-        || !text(&policy.policy_version)
-    {
-        return Err(Error::Unavailable);
-    }
-    Ok(())
 }
 
 pub(super) fn valid_epoch(epoch: &PolicyEpoch) -> bool {
@@ -202,16 +209,32 @@ async fn cards_for_interval(
     db: &Database,
     start: i64,
     end: i64,
+    session: Option<&mut ClientSession>,
 ) -> Result<BTreeMap<i64, SandboxRateCard>, Error> {
-    let at = chrono::DateTime::from_timestamp_millis(start).ok_or(Error::Invalid)?;
-    let first = sandbox_rates::effective(db, at).await?;
-    let mut cards = db.collection::<SandboxRateCard>(RATES)
-        .find(doc! {"effective_from":{"$gt":DateTime::from_millis(start),"$lt":DateTime::from_millis(end)}})
-        .limit(61).await?.try_collect::<Vec<_>>().await?;
+    let rates = db.collection::<SandboxRateCard>(RATES);
+    let first = rates
+        .find_one(doc! {"effective_from":{"$lte":DateTime::from_millis(start)}})
+        .sort(doc! {"effective_from":-1});
+    let remainder = rates
+        .find(doc! {
+            "effective_from":{"$gt":DateTime::from_millis(start),"$lt":DateTime::from_millis(end)}
+        })
+        .limit(61);
+    let (first, mut cards) = match session {
+        Some(session) => {
+            let first = first.session(&mut *session).await?;
+            let mut cursor = remainder.session(&mut *session).await?;
+            (first, cursor.stream(session).try_collect::<Vec<_>>().await?)
+        }
+        None => (
+            first.await?,
+            remainder.await?.try_collect::<Vec<_>>().await?,
+        ),
+    };
     if cards.len() >= 61 {
         return Err(Error::Unavailable);
     }
-    cards.push(first);
+    cards.push(first.ok_or(Error::Unavailable)?);
     Ok(cards
         .into_iter()
         .map(|card| (card.effective_from.timestamp_millis(), card))
@@ -344,8 +367,9 @@ pub(super) async fn revalidate_proof(
     row: &EventRecord,
     parsed: &ParsedEvent,
     proof: &Proof,
+    fact: &Fact,
     issuer: &str,
-) -> Result<(), Error> {
+) -> Result<User, Error> {
     let catalog = db
         .collection::<Document>(SERVICES)
         .update_one(
@@ -355,7 +379,7 @@ pub(super) async fn revalidate_proof(
         .session(&mut *session)
         .await?;
     let stream = db.collection::<StreamRecord>(STREAMS).find_one(doc! {
-        "_id":&row.stream_id, "validated":{"$gte":row.sequence},
+        "_id":&row.stream_id, "validated":{"$gte":row.sequence}, "producer_id":&proof.producer_id,
         "producer_namespace":&parsed.event.producer_namespace, "sandbox_id":&parsed.event.sandbox_id,
         "source_epoch":&parsed.event.source_epoch, "basis":"allocated",
     }).session(&mut *session).await?.ok_or(Error::Unavailable)?;
@@ -375,7 +399,7 @@ pub(super) async fn revalidate_proof(
         || changed.matched_count != 1
         || resolve_owner(db, session, issuer, &parsed.event.owner_ref).await?
             != OwnerResolution::Resolved
-        || account_subject(&parsed.event.owner_ref) != proof.wallet.owner_id
+        || account_subject(&parsed.event.owner_ref) != proof.owner_id
     {
         return Err(Error::Unavailable);
     }
@@ -391,21 +415,22 @@ pub(super) async fn revalidate_proof(
     )
     .await?;
     let owner = db
-        .collection::<Document>(crate::models::user::COLLECTION_NAME)
-        .update_one(
-            doc! {"_id":&proof.wallet.owner_id,"is_active":true,"deletion_requested_at":Bson::Null},
+        .collection::<User>(USERS)
+        .find_one_and_update(
+            doc! {"_id":&proof.owner_id,"is_active":true,"deletion_requested_at":Bson::Null},
             doc! {"$inc":{"sandbox_billing_revision":1_i64}},
         )
         .session(&mut *session)
-        .await?;
-    if owner.matched_count != 1 {
-        return Err(Error::Unavailable);
-    }
+        .await?
+        .ok_or(Error::Unavailable)?;
 
     let epoch = db.collection::<PolicyEpoch>(POLICY_EPOCHS).find_one(doc! {
         "account_ref":&proof.epoch.account_ref,"service_id":&proof.service_id,"policy_epoch":&proof.epoch.policy_epoch,
     }).session(&mut *session).await?.ok_or(Error::Unavailable)?;
-    if epoch != proof.epoch {
+    if epoch != proof.epoch
+        || require_policy(db, &proof.service_id, epoch.effective_at_ms, Some(session)).await?
+            != proof.prepaid
+    {
         return Err(Error::Unavailable);
     }
     let fence = epoch
@@ -428,6 +453,17 @@ pub(super) async fn revalidate_proof(
     }
     if !proof.cards.is_empty() {
         sandbox_rates::fence(db, session).await?;
+        if fact.evidence_revision.0 == 1 {
+            let live_cards =
+                cards_for_interval(db, proof.start, fact.end_ms.bson(), Some(session)).await?;
+            if !live_cards
+                .values()
+                .map(|card| &card.id)
+                .eq(proof.cards.values().map(|card| &card.id))
+            {
+                return Err(Error::Unavailable);
+            }
+        }
         for card in proof.cards.values() {
             let live = db
                 .collection::<SandboxRateCard>(RATES)
@@ -449,5 +485,5 @@ pub(super) async fn revalidate_proof(
     {
         return Err(Error::Unavailable);
     }
-    Ok(())
+    Ok(owner)
 }

@@ -6,11 +6,14 @@ use mongodb::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::models::billing_wallet::BillingWallet;
+
 use super::BillingService;
 use crate::{
     errors::{AppError, AppResult},
     models::{
-        billing_wallet::{BillingWallet, COLLECTION_NAME as WALLETS},
+        billing_wallet::COLLECTION_NAME as WALLETS,
         credits::Credits,
         sandbox_billing::*,
         service_billing::{BillingMetric, PricingSyncStatus},
@@ -18,6 +21,7 @@ use crate::{
     },
 };
 
+pub(super) mod eligibility;
 mod evidence;
 mod prices;
 pub(super) use prices::verify_provider_prices;

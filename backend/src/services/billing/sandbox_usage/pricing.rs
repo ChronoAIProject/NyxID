@@ -2,14 +2,50 @@
 use crate::{
     errors::{AppError, AppResult},
     models::{
+        billing_tax_profile::BillingTaxProfile,
         credits::Credits,
+        sandbox_rate_card::SandboxRateCard,
         sandbox_usage::{PriceSegment, PricedQuantity},
         service_billing::BillingMetric,
     },
-    services::billing::taxes::tax_half_up,
+    services::billing::taxes::{self, tax_half_up},
 };
 
-use super::{contract::Event, facts::Fact, fingerprint, sandbox_runtime::METRICS};
+use super::{Error, contract::Event, facts::Fact, fingerprint, sandbox_runtime::METRICS};
+
+pub(super) fn segments_for<'a>(
+    fact: &Fact,
+    start: i64,
+    cards: impl Iterator<Item = &'a SandboxRateCard> + Clone,
+    profile: Option<&BillingTaxProfile>,
+) -> Result<[Vec<PriceSegment>; METRICS.len()], Error> {
+    let mut prices = METRICS.map(|_| Vec::new());
+    let Some(profile) = profile else {
+        return Ok(prices);
+    };
+    for (metric, segments) in METRICS.into_iter().zip(&mut prices) {
+        let mut cards = cards.clone().peekable();
+        while let Some(card) = cards.next() {
+            let price = card
+                .prices
+                .iter()
+                .find(|price| price.metric == metric)
+                .ok_or(Error::Unavailable)?;
+            segments.push(PriceSegment {
+                start_ms: start.max(card.effective_from.timestamp_millis()),
+                end_ms: cards.peek().map_or(fact.end_ms.bson(), |next| {
+                    next.effective_from.timestamp_millis()
+                }),
+                rate_card_id: card.id.clone(),
+                rate_card_version: card.version,
+                lago_metric_code: price.lago_metric_code.clone(),
+                rate: price.credits_per_unit,
+                tax: Some(taxes::snapshot(profile, &price.lago_metric_code)?),
+            });
+        }
+    }
+    Ok(prices)
+}
 
 pub(super) fn quantity(fact: &Fact, metric: BillingMetric) -> AppResult<i64> {
     let offset = METRICS
