@@ -630,7 +630,7 @@ async fn machine_gateway_session_rewrites_location_and_forwards_response_metadat
         .respond_with(
             ResponseTemplate::new(304)
                 .insert_header("etag", "\"ticket77-v1\"")
-                .insert_header("cache-control", "max-age=60")
+                .insert_header("cache-control", "public, max-age=60")
                 .insert_header("vary", "Accept-Encoding")
                 .insert_header("expires", "Thu, 01 Dec 2030 16:00:00 GMT"),
         )
@@ -886,6 +886,15 @@ async fn machine_gateway_session_rewrites_location_and_forwards_response_metadat
     let (status, headers, body) = caller.call("GET", "/s/tickets/not-modified").await;
     assert_eq!(status, 304);
     assert!(body.is_empty());
+    assert_eq!(
+        header_val(&headers, "cache-control"),
+        Some("private, max-age=60")
+    );
+    assert_eq!(header_val(&headers, "cdn-cache-control"), Some("no-store"));
+    assert_eq!(
+        header_val(&headers, "cloudflare-cdn-cache-control"),
+        Some("no-store")
+    );
     assert_eq!(header_val(&headers, "etag"), Some("\"ticket77-v1\""));
     assert_eq!(header_val(&headers, "vary"), Some("Accept-Encoding"));
 

@@ -13774,6 +13774,9 @@ pub(crate) mod proxy_resolution_integration_tests {
     include!("proxy_shutdown_tests.rs");
     include!("proxy_concurrency_tests.rs");
     include!("proxy_precondition_tests.rs");
+    mod cache_tests {
+        include!("proxy_cache_tests.rs");
+    }
     include!("proxy_refusal_parity_tests.rs");
     use super::{
         enforce_node_route_scope, execute_admin_proxy, proxy_request_by_slug_inner,
