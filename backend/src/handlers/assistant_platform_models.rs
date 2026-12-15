@@ -335,6 +335,16 @@ pub struct ListQuery {
     agent_id: Option<String>,
     conversation_id: Option<String>,
 }
+
+// Keep the grant target beside its public row until the caller projects it.
+// The human picker never serializes the billing binding.
+struct ModelPage {
+    rows: Vec<(super::platform_models::PublicModel, Option<String>)>,
+    next_after: Option<String>,
+    allowed_ids: Option<Vec<String>>,
+    paired: bool,
+}
+
 pub async fn list(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -382,6 +392,36 @@ pub async fn list(
     } else {
         crate::services::assistant_team_service::ensure_nyxbot(&state.db, &person).await?
     };
+    let page = model_page(
+        &state,
+        &auth,
+        &agent,
+        ready,
+        query.after.as_deref(),
+        query.limit.unwrap_or(50),
+    )
+    .await?;
+    let own_key_providers = if page.paired && query.after.is_none() {
+        adapter::own::list(&state.db, &person, &agent, page.allowed_ids.as_deref()).await?
+    } else {
+        None
+    };
+    Ok(Json(super::platform_models::PublicList {
+        own_key_providers,
+        models: page.rows.into_iter().map(|(model, _)| model).collect(),
+        next_after: page.next_after,
+    }))
+}
+
+async fn model_page(
+    state: &AppState,
+    auth: &AuthUser,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    ready: bool,
+    after: Option<&str>,
+    limit: u32,
+) -> AppResult<ModelPage> {
+    let person = auth.user_id.to_string();
     let snapshot = registry::EntitlementSnapshot::load(&state.db, &person).await?;
     let mut scope = agent
         .grants
@@ -391,7 +431,7 @@ pub async fn list(
         .collect::<std::collections::HashSet<_>>();
     if agent.user_id != person {
         let access =
-            crate::services::org_agent_service::resolve_agent_access(&state.db, &person, &agent)
+            crate::services::org_agent_service::resolve_agent_access(&state.db, &person, agent)
                 .await?;
         if let Some(shared) = access.as_ref().and_then(|a| a.shared()) {
             scope.retain(|id| shared.level(id).is_some());
@@ -406,7 +446,6 @@ pub async fn list(
             "/v1/chat/completions",
         )
     });
-    let limit = query.limit.unwrap_or(50);
     use crate::services::assistant_model_policy as policies;
     let allowed_ids = if policies::active(&state.db, &person).await? {
         policies::for_agent(&state.db, &person, &agent.user_id)
@@ -421,14 +460,14 @@ pub async fn list(
         &snapshot,
         (!agent.is_nyxbot()).then_some(&scope),
         allowed_ids.as_deref(),
-        query.after.as_deref(),
+        after,
         limit,
     )
     .await?;
     let more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let next_after = more.then(|| rows.last().unwrap().public_id.clone());
-    let paired = ready && super::assistant_nyxagent::platform_bridge_ready(&state, &auth).await;
+    let paired = ready && super::assistant_nyxagent::platform_bridge_ready(state, auth).await;
     let mut prices = registry::retail_explanations(
         &state.db,
         &rows,
@@ -467,19 +506,69 @@ pub async fn list(
             {
                 model.availability = "request_dependent";
             }
-            model
+            (model, row.billing_service_id.clone())
         })
         .collect();
-    let own_key_providers = if paired && query.after.is_none() {
-        adapter::own::list(&state.db, &person, &agent, allowed_ids.as_deref()).await?
-    } else {
-        None
-    };
-    Ok(Json(super::platform_models::PublicList {
-        own_key_providers,
-        models,
+    Ok(ModelPage {
+        rows: models,
         next_after,
-    }))
+        allowed_ids,
+        paired,
+    })
+}
+
+pub(super) async fn specialist_choices(
+    state: &AppState,
+    owner: &str,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    result: &mut Value,
+) -> AppResult<()> {
+    if !agent.is_nyxbot()
+        || agent.user_id != owner
+        || agent.destroyed_at.is_some()
+        || !crate::services::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            owner,
+            registry::FLAG,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    match adapter::require_ready(&state.db).await {
+        Ok(()) => {}
+        Err(AppError::SecurityReadinessUnavailable) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let auth = super::assistant_team::owner_auth(owner)?;
+    let page = model_page(state, &auth, agent, true, None, 20).await?;
+    if let Some(choices) =
+        adapter::own::specialist_choices(&state.db, owner, agent, page.allowed_ids.as_deref())
+            .await?
+    {
+        result["personal_models"] = choices;
+    }
+    let mut choices = Vec::new();
+    for (model, offering) in page.rows {
+        if model.availability == "request_dependent"
+            && let Some(offering) = offering
+            && crate::services::agent_operation_scope_service::route_visible(
+                &agent.operation_scopes,
+                &offering,
+                Some(&offering),
+                "POST",
+                "/v1/chat/completions",
+            )
+            && let Some(label) =
+                crate::services::assistant_nyxagent::bot_display_label(&model.display_name)
+        {
+            choices.push(json!({"id":model.id,"label":label,"billing_service_id":offering}));
+        }
+    }
+    if !choices.is_empty() {
+        result["platform_models"] = Value::Array(choices);
+    }
+    Ok(())
 }
 
 pub(super) mod personal;

@@ -173,21 +173,32 @@ the acting person. Read/wait accept the same ID and qualified-name selectors;
 they expose only that person's private thread. Existing organization execution
 enforcement is independent of the flag.
 
-When [personal model keys](../PLATFORM_MODELS.md#personal-model-keys) are
-available, NyxBot asks once before creating a personal specialist whether
-to use NyxID's model or the owner's key. It uses an answer already given
-in the conversation. The owner's NyxBot can request `list_subagents` with
-`include_models: true` to get `personal_models` with connection IDs,
-labels and selectable model IDs and names. The optional `spawn_subagent.model` is a sensitive
-action. It uses the agent model setting's live checks with the requested
-grants before creation and the first task. Include the exact connection
-or platform offering in `services`. An unavailable choice fails with
-`model_unavailable`. Omitting the model preserves inheritance.
+Before creating a personal specialist, NyxBot uses the owner's stated model
+choice or asks once when alternatives are available. It offers NyxID's
+default (`nyxagent/chat`), available platform models by name and the owner's
+[personal key](../PLATFORM_MODELS.md#personal-model-keys) when enabled.
+The owner's NyxBot requests `list_subagents` with `include_models: true`.
+`platform_models` lists up to 20 selectable models from
+[assistant discovery](../PLATFORM_MODELS.md#selection-and-public-discovery)
+with public `id`, `label` and `billing_service_id`. `personal_models` lists
+connection IDs, labels and selectable model IDs and names. Labels are data.
+Organization queries, invocation-controlled turns and organization-agent
+access omit both lists.
+
+An explicit `model` on `spawn_subagent` or `update_subagent` is a sensitive
+action. For a personal specialist, NyxID resolves the chosen platform ID
+and adds only its logical offering in the same action, preserving other
+grants. A personal key requires its exact connection grant in `services`
+at creation. Live checks apply before saving and before the first task.
+An unavailable model or offering fails with `model_unavailable` without
+substitution. Omitting the model at creation preserves inheritance.
 
 For `spawn_subagent` and `update_subagent`, the action card and channel
 confirmation share the same model label. The default chat profile reads
 **Default model**, automatic choices read **Auto** or **Thinking**, and other
-NyxID profiles read **NyxID model**. A personal key shows the bounded model
+NyxID profiles read **NyxID model**. An authorized platform model shows its
+bounded public registry name, with **NyxID model** as the fallback.
+A personal key shows the bounded model
 name from the owner's matching connection, or **Your key** when the name
 is unavailable. The confirmation binds the exact model argument.
 
