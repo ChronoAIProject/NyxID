@@ -1021,7 +1021,7 @@ fn configured_pricing_table_labels_contract_and_price_rows_in_stable_order() {
         assert!(index >= previous, "{label}");
         previous = index;
     }
-    assert!(output.contains("0.00000025"));
+    assert!(output.contains("0.00000025 (0.25 credits / 1M tokens)"));
     assert!(output.contains("synced"));
 }
 
@@ -1249,4 +1249,15 @@ fn billing_preview_matches_server_legacy_defaults_and_lane_preservation() {
     for key in current.as_object().unwrap().keys() {
         assert_eq!(lane[key], current[key], "{key}");
     }
+}
+#[test]
+fn cache_preview_requires_an_unambiguous_effective_metric() {
+    let overview = json!([{"effective":{"classes":[{"prices":[
+        {"metric":"input_tokens","lago_metric_code":"input"},
+        {"metric":"output_tokens","lago_metric_code":"shared"},
+        {"metric":"requests","lago_metric_code":"shared"}
+    ]}]}}]);
+    let metrics = rate_metrics(overview.as_array().unwrap());
+    assert_eq!(metrics["input"], Some("input_tokens"));
+    assert_eq!(metrics["shared"], None);
 }

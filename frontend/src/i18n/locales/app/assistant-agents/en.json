@@ -435,6 +435,7 @@
   "Message {{name}}. Type @ to ask one agent": "Message {{name}}. Type @ to ask one agent",
   "Messages go to the first agent": "Messages go to the first agent",
   "Messages go to {{agent}}": "Messages go to {{agent}}",
+  "Model usage billed to you": "Model usage billed to you",
   "More agents": "More agents",
   "More appearance options": "More appearance options",
   "More apps": "More apps",

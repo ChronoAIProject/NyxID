@@ -19,8 +19,9 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { NyxAgentModel } from "@/schemas/assistant-nyxagent";
-import { translateUi } from "@/i18n/use-ui-translation";
-import { componentLabel, type OwnProvider } from "@/schemas/platform-models";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { formatBillingPrice } from "@/lib/billing-price";
+import { componentLabel, type OwnProvider, type RetailComponent } from "@/schemas/platform-models";
 import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
@@ -473,6 +474,7 @@ export function useStopNyxBotChannelThread() {
 
 /** The models NyxAgent offers this owner. */
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
+  useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
   const ownEnabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
   const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
@@ -487,7 +489,7 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
   const platform = useQuery({
     queryKey: [...nyxBotQueryKeys.models(userId), "platform", context?.conversationId ?? null, context?.agentId ?? null],
     queryFn: async () => {
-      const rows: NyxAgentModel[] = [];
+      const rows: (NyxAgentModel & { components: RetailComponent[] })[] = [];
       let providers: OwnProvider[] | undefined;
       const seen = new Set<string>();
       let after: string | undefined;
@@ -502,8 +504,7 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
             id: model.id, label: model.display_name, policy_order: model.policy_order,
             available: model.availability !== "unavailable" && prices.length > 0,
             input_modalities: prices.some((price) => price.image_input) ? ["text", "image"] : ["text"],
-            description: ["Model usage billed to you", ...prices.flatMap((price) => price.components.map((part) =>
-              `${componentLabel(part)}: ${part.explicit_free ? "Free" : `${part.credits_per_unit} credits / unit`}`))].join(" · "),
+            components: prices.flatMap((price) => price.components),
           });
         }
         after = page.next_after ?? undefined;
@@ -524,7 +525,17 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
     id:m.id, label:[m.name,c.label,translateUi("Your key")].join(" · "),available:true,
     input_modalities:c.declaration?.images ? ["text","image"] : ["text"],
   })))) ?? [];
-  const data = legacy.data && [...legacy.data, ...(page?.rows ?? []), ...personal];
+  const models = page?.rows.map(({ components, ...model }) => ({
+    ...model,
+    description: [
+      translateUi("Model usage billed to you"),
+      ...components.map((part) => translateUi("{{metric}}: {{price}}", {
+        metric: componentLabel(part),
+        price: part.explicit_free ? translateUi("Free") : formatBillingPrice(part.metric, part.credits_per_unit, "row"),
+      })),
+    ].join(" · "),
+  }));
+  const data = legacy.data && [...legacy.data, ...(models ?? []), ...personal];
   if (data && policy) {
     const order = (row: NyxAgentModel) => row.id === "auto" ? -1 : row.policy_order ?? Number.MAX_SAFE_INTEGER;
     data.sort((a, b) => order(a) - order(b));

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 
-use super::{billing_support as support, managed_billing};
+use super::{billing_support as support, billing_units::admin_price, managed_billing};
 use crate::api::ApiClient;
 use crate::cli::{
     AdminBillingCommands, BillingConfigCommands, BillingLedgerCommands, BillingServiceCommands,
@@ -48,8 +48,17 @@ pub async fn run(command: AdminBillingCommands) -> Result<()> {
                             .is_some_and(|code| codes.contains(code))
                     })
             });
+            // The cache alone has no unit. An unavailable overview must not hide the raw rates.
+            let overview = if matches!(auth.output, OutputFormat::Table) && !rows.is_empty() {
+                api.get::<Vec<Value>>("/admin/billing/overview")
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let result = json!(rows);
             support::print(&result, auth.output, || {
+                let metrics = rate_metrics(&overview);
                 support::table(
                     &[
                         "Metric code",
@@ -60,17 +69,22 @@ pub async fn run(command: AdminBillingCommands) -> Result<()> {
                         "Retired",
                     ],
                     rows.iter().map(|row| {
-                        [
-                            "lago_metric_code",
-                            "model",
-                            "credits_per_unit",
-                            "synced_at",
-                            "stale",
-                            "retired_at",
+                        let code = support::text(&row["lago_metric_code"]);
+                        let raw = support::text(&row["credits_per_unit"]);
+                        let rate = match metrics.get(code.as_str()) {
+                            Some(Some(metric)) if row["retired_at"].is_null() => {
+                                admin_price(metric, &raw)
+                            }
+                            _ => raw,
+                        };
+                        vec![
+                            code,
+                            support::text(&row["model"]),
+                            rate,
+                            support::text(&row["synced_at"]),
+                            support::text(&row["stale"]),
+                            support::text(&row["retired_at"]),
                         ]
-                        .iter()
-                        .map(|key| support::text(&row[*key]))
-                        .collect()
                     }),
                 )
             })
@@ -159,6 +173,29 @@ fn metric_codes(billing: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn rate_metrics(overview: &[Value]) -> BTreeMap<&str, Option<&str>> {
+    let mut metrics = BTreeMap::new();
+    for service in overview {
+        for group in service["effective"]["classes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            for row in group["prices"].as_array().into_iter().flatten() {
+                if let (Some(code), Some(unit)) =
+                    (row["lago_metric_code"].as_str(), row["metric"].as_str())
+                {
+                    let known = metrics.entry(code).or_insert(Some(unit));
+                    if *known != Some(unit) {
+                        *known = None;
+                    }
+                }
+            }
+        }
+    }
+    metrics
+}
+
 fn effective_table(row: &Value) -> String {
     let mut output = format!(
         "Service: {} ({})\n",
@@ -187,14 +224,18 @@ fn effective_table(row: &Value) -> String {
     for class in row["effective"]["classes"].as_array().into_iter().flatten() {
         for kind in ["prices", "pending"] {
             for price in class[kind].as_array().into_iter().flatten() {
+                let metric = price["metric"].as_str().unwrap_or_default();
                 prices.push(vec![
                     support::text(&class["lane"]),
                     kind.into(),
                     support::text(&price["metric"]),
-                    support::text(&price["credits_per_unit"]),
+                    admin_price(metric, &support::text(&price["credits_per_unit"])),
                     support::text(&price["sync_status"]),
                     support::text(&price["sync_error"]),
-                    support::text(&price["cached_rate"]["credits_per_unit"]),
+                    admin_price(
+                        metric,
+                        &support::text(&price["cached_rate"]["credits_per_unit"]),
+                    ),
                     support::text(&price["cached_rate"]["stale"]),
                     support::text(&price["cached_rate"]["retired"]),
                 ]);
@@ -260,6 +301,12 @@ fn configured_pricing_table(configuration: &Value) -> String {
         configured_rows(configuration)
             .into_iter()
             .map(|(name, row)| {
+                let metric = if name == "platform_pricing" {
+                    configuration["platform_metric"].as_str()
+                } else {
+                    row["metric"].as_str()
+                }
+                .unwrap_or_default();
                 let mut cells = vec![name];
                 cells.extend(
                     [
@@ -271,7 +318,14 @@ fn configured_pricing_table(configuration: &Value) -> String {
                         "lago_metric_code",
                     ]
                     .into_iter()
-                    .map(|key| support::text(&row[key])),
+                    .map(|key| {
+                        let value = support::text(&row[key]);
+                        if key == "credits_per_unit" {
+                            admin_price(metric, &value)
+                        } else {
+                            value
+                        }
+                    }),
                 );
                 cells
             }),
@@ -660,7 +714,22 @@ async fn update(
         let merged = merged_billing(&raw["billing"], &patch);
         let diff = field_diff(&raw["billing"], &merged);
         let report = json!({"dry_run":true, "body":{"billing":merged}, "diff":diff});
-        support::print(&report, output, || support::fields(&report))
+        support::print(&report, output, || {
+            let mut text = support::fields(&report);
+            for (name, row) in configured_rows(&merged) {
+                let metric = if name == "platform_pricing" {
+                    merged["platform_metric"].as_str()
+                } else {
+                    row["metric"].as_str()
+                };
+                if let (Some(metric), Some(raw)) = (metric, row["credits_per_unit"].as_str())
+                    && let Some(quote) = super::billing_units::token_quote(metric, raw)
+                {
+                    text.push_str(&format!("\n{name} {metric}: {raw} ({quote})"));
+                }
+            }
+            text
+        })
     } else {
         let body = json!({"billing":patch});
         let result: Value = api

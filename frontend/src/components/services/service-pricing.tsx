@@ -2,6 +2,7 @@ import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { DetailSection } from "@/components/shared/detail-section";
 import { Badge } from "@/components/ui/badge";
 import { metricLabel } from "@/schemas/billing-metrics";
+import { formatBillingPrice, priceLabel } from "@/lib/billing-price";
 import type { LanePricingView } from "@/schemas/platform-keys";
 import type { DownstreamService, ServiceBilling } from "@/types/api";
 
@@ -14,23 +15,20 @@ type PricingService = {
 
 function Rate({
   rate,
+  metric,
   label,
   active,
 }: {
   readonly rate: { credits_per_unit: string; sync_status?: string };
-  readonly label: string;
+  readonly metric: string;
+  readonly label?: string;
   readonly active: boolean;
 }) {
   return (
     <div className="flex flex-wrap justify-between gap-2 type-body">
-      <span>{label}</span>
+      <span>{label ?? priceLabel(metric)}</span>
       <span className="flex flex-wrap items-center gap-2 tabular-nums">
-        <span>
-          {translateUi("{{amount}} credits / {{unit}}", {
-            amount: rate.credits_per_unit,
-            unit: label,
-          })}
-        </span>
+        <span>{formatBillingPrice(label ?? metric, rate.credits_per_unit, "row")}</span>
         <Badge variant={active ? "success" : "warning"}>
           {active
             ? translateUi("Synced")
@@ -60,7 +58,7 @@ function LegacyPrice({ service }: { readonly service: PricingService }) {
         <Rate
           rate={price}
           active
-          label={metric ? metricLabel(metric, 1) : translateUi("unit")}
+          metric={metric ?? translateUi("unit")}
         />
       ) : (
         <p className="type-secondary">
@@ -100,14 +98,14 @@ function Lane({
             ))}
           <Rate
             rate={lane}
-            label={metricLabel(lane.metric, 1)}
+            metric={lane.metric}
             active={synced}
           />
           {lane.components?.map((rate) => (
             <Rate
               key={rate.metric}
               rate={rate}
-              label={metricLabel(rate.metric, 1)}
+              metric={rate.metric}
               active={synced && rate.sync_status === "synced"}
             />
           ))}
@@ -125,6 +123,7 @@ function Lane({
                 <Rate
                   key={rate.operation}
                   rate={rate}
+                  metric="requests"
                   label={`${service.declared_operations?.find((op) => op.operation === rate.operation)?.label ?? rate.label ?? rate.operation} · ${metricLabel("requests", 1)}`}
                   active={
                     synced &&
