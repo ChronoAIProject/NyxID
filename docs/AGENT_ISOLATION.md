@@ -25,6 +25,18 @@ Authentication resolves the live parent key for scopes, service/node restriction
 
 Login credential labels combine the sanitized client hostname and requested profile (up to 96 characters), so separate profiles on one machine remain identifiable. Public preview exposes request context and status only; key metadata is available through authenticated selection and self routes or credential delivery. Approval, denial, and delivery audits retain the actor's IP and user agent, with the request ID linking the events. A failed expiry cleanup is logged and retained for retry while the sweep continues processing other exchanges.
 
+### Agent Key self identity
+
+`GET /users/me` accepts authenticated general-purpose Agent Keys and their
+login children. The [minimal response](API.md#get-apiv1usersme) identifies the
+parent and its owning subject. It reports the effective grants of that key
+only. Allow-all mode omits service IDs, and the scope and service lists remain
+ceilings on execution. The exact GET exception for conversation keys still
+requires the applicable organization and live-turn authority.
+
+Eligible delegated `account:read` GETs continue to receive the full account
+profile described in the [API reference](API.md#get-apiv1usersme).
+
 ### Channel list credential boundaries
 
 An Agent Key login does not authorize the human management commands `nyxid channel-bot list` or `nyxid channel-event channel list`. These require human account access (session cookie or account access token): personal lists are owner-scoped and `--org` requires org-admin access. Their existing OAuth-client account policy is unchanged; first-party-only routes separately reject OAuth-client tokens. To use a management list, ask a human to run `nyxid login` and choose account access, or explicitly select an existing human profile. Never fall back to another identity, create credentials or widen permissions automatically.

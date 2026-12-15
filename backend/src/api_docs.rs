@@ -2,6 +2,7 @@
 #[openapi(
     modifiers(&SecurityAddon),
     paths(
+        crate::handlers::current_identity::get_me,
         crate::handlers::oracle_pools::transfer_pool,
         crate::handlers::oracle_pools::delete_pool,
         crate::handlers::llm_gateway::pool_aliases,

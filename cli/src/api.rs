@@ -198,6 +198,7 @@ pub struct ApiClient {
     refresh_disabled: bool,
     write_refresh_disabled: bool,
     agent_key_auth: bool,
+    api_key_environment: bool,
     login_generation: Option<String>,
 }
 
@@ -225,6 +226,7 @@ impl ApiClient {
             refresh_disabled: agent_key_auth,
             write_refresh_disabled: false,
             agent_key_auth,
+            api_key_environment: false,
             login_generation,
         })
     }
@@ -240,6 +242,8 @@ impl ApiClient {
                 refresh_disabled: true,
                 write_refresh_disabled: false,
                 agent_key_auth: false,
+                api_key_environment: resolved.source
+                    == crate::auth::AccessTokenSource::ApiKeyEnvironment,
                 login_generation: None,
             });
         }
@@ -334,6 +338,14 @@ impl ApiClient {
 
     pub fn is_agent_key_auth(&self) -> bool {
         self.agent_key_auth
+    }
+
+    pub(crate) fn uses_agent_key_for_diagnostics(&self) -> bool {
+        self.agent_key_auth
+            || self.api_key_environment
+            || (self.refresh_disabled
+                && (self.access_token.starts_with("nyxid_")
+                    || self.access_token.starts_with("nyx_")))
     }
 
     fn reject_agent_key_unauthorized(&self, response: &reqwest::Response) -> Result<()> {

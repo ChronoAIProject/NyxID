@@ -12,7 +12,7 @@ pub const PROVIDER_DISPLAY_NAME: &str = "profile_config.provider_display_name";
 /// (password / social / refresh paths reject them) and exist purely as the
 /// owner record for shared resources (UserService, UserApiKey, ApiKey, etc.).
 /// Membership in an org is tracked via the `org_memberships` collection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UserType {
     #[default]
@@ -148,7 +148,7 @@ pub struct AnalyticsConsent {
     pub changed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceViewSource {
     All,
@@ -157,7 +157,7 @@ pub enum ServiceViewSource {
     Platform,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceViewState {
     All,
@@ -165,7 +165,7 @@ pub enum ServiceViewState {
     Disabled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceViewType {
     All,

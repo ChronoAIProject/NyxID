@@ -1,5 +1,17 @@
 use serde_json::{Value, json};
 
+pub(crate) fn exit_code(error: &anyhow::Error) -> i32 {
+    if error.is::<crate::auth::ReauthRequired>()
+        || error.is::<crate::commands::whoami::SavedAgentKeyRejected>()
+    {
+        3
+    } else if error.is::<crate::auth::RefreshUnavailable>() {
+        4
+    } else {
+        1
+    }
+}
+
 /// Retry identity, context message and guidance supplied by the caller.
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -60,6 +72,15 @@ pub fn render_error(err: &anyhow::Error, json: bool) -> String {
         return rendered;
     }
 
+    if let Some(rejected) = err.downcast_ref::<crate::commands::whoami::SavedAgentKeyRejected>() {
+        return json!({
+            "error": "agent_key_rejected",
+            "message": rejected.to_string(),
+            "exit_code": 3,
+            "action": "contact_key_owner",
+        })
+        .to_string();
+    }
     if let Some(reauth) = err.downcast_ref::<crate::auth::ReauthRequired>() {
         return json!({
             "error": reauth.code,
