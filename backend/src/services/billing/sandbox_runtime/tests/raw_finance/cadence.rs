@@ -185,7 +185,7 @@ async fn raw_application_runs_multiple_bounded_batches_before_maintenance() {
 
 // Observe each lease release before admitting the next scheduled pass. Using
 // the real clock keeps MongoDB's connection monitor independent of test timing.
-async fn next_pass(
+pub(super) async fn next_pass(
     passes: &mut tokio::sync::mpsc::UnboundedReceiver<(bool, tokio::sync::oneshot::Sender<()>)>,
     application_due: bool,
 ) -> tokio::sync::oneshot::Sender<()> {

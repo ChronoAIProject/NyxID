@@ -136,8 +136,6 @@ the original start.
 
 Every new epoch must list all streams for the account and service whose usage
 should be billed. Usage under an epoch that omits its stream stays held.
-[#3667](https://github.com/ChronoAIProject/NyxID/issues/3667) tracks the operational
-work required before enabling raw debit in production.
 
 The selected epoch must match the producer namespace and supply exactly one
 fence for the stream. Positive fences require matching validated sequence and
@@ -196,6 +194,51 @@ A conflicting owner binding postpones that stream's validation while other
 streams and completeness statements continue, and prevents migration readiness.
 Debit requires a positive billing reconciliation interval.
 See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
+
+### Investigating held settlement
+
+Each validated held event stores the current fact's internal `hold_reason`.
+The worker replaces it on retry and clears it when the fact cursor advances or
+the event finishes. Each process logs the first hold and then at most one
+warning per reason every five minutes. Logs include the reason, fact index
+and any canonical stream and event IDs. Public receipts expose financial status.
+
+Count held events once each. Inspect pending or rejected evidence separately
+by `validation_reason`. Older held events without a reason appear as
+`unclassified` until the next attempt.
+
+```javascript
+db.sandbox_usage_events_v1.aggregate([
+  { "$match": { "validation_status": "validated", "financial_status": "held" } },
+  { "$group": { "_id": { "$ifNull": ["$hold_reason", "unclassified"] }, "events": { "$sum": 1 } } },
+  { "$sort": { "events": -1, "_id": 1 } }
+])
+```
+
+Use the same status filter and the selected reason to project only `stream_id`,
+`event_id`, `next_application_fact`, `hold_reason` and `next_attempt_at` for
+internal investigation. Match the receipt and inspect the epoch at the fact's
+original start or the pinned epoch for a correction.
+
+| Reason | What to check |
+| --- | --- |
+| `policy_unproven` | Verify the selected epoch and the unique, valid prepaid version at its cutoff. |
+| `stream_missing` | Escalate an omitted historical stream to Billing and Finance. |
+| `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
+| `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
+| `lineage_invalid` | Verify the predecessor heads and applications, their epoch, and the original price and provider references. |
+| `fleet_unready` | Restore strict fleet readiness and activation. |
+| `provider_unproven` | Check the wallet and subscription binding, provider prices, and tax proof. |
+| `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
+| `internal_retry` | Check service and database health. Investigate persistent failures and proof drift. |
+
+Restore genuine evidence or service readiness and let the worker retry.
+Verify cursor progress and exactly-once financial effects or shadow application.
+Publish complete future epochs. A historical fact keeps its selected epoch,
+so a later epoch leaves an omitted historical stream held. Escalate such gaps
+to Billing and Finance for reviewed disposition. Keep published policy and
+evidence immutable, and let the settlement worker advance the cursor and apply
+any authorized financial effects.
 
 ## Producer API
 

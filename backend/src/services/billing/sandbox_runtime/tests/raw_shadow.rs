@@ -186,11 +186,11 @@ async fn shadow_correction_advances_before_a_billable_correction_and_later_fact(
     f.db.drop().await.unwrap();
 }
 
-fn source(revision: u64) -> Value {
+pub(super) fn source(revision: u64) -> Value {
     json!({"kind":"lifecycle","id":format!("source-fixture-{revision}"),"revision":revision.to_string(),"part":"0"})
 }
 
-fn two_fact_statement(event: &Value, bytes: &[u8]) -> Value {
+pub(super) fn two_fact_statement(event: &Value, bytes: &[u8]) -> Value {
     let mut statement = completeness_statement(event, bytes);
     statement["scope"]["end_ms"] = json!("4000");
     statement["capture_through_ms"] = json!("4000");
@@ -244,7 +244,7 @@ async fn submit_event(f: &Fixture, producer: &sandbox_usage::Producer, event: &V
     bytes
 }
 
-async fn submit_statement(
+pub(super) async fn submit_statement(
     f: &Fixture,
     producer: &sandbox_usage::Producer,
     statement: &Value,

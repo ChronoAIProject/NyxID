@@ -8,7 +8,11 @@ use crate::models::{
     sandbox_usage::prepaid_policy::{COLLECTION_NAME as PREPAID_POLICIES, PrepaidPolicy},
 };
 
-use super::super::{Error, contract::text};
+use super::super::{
+    Error,
+    contract::text,
+    hold::{Hold, Reason},
+};
 
 #[derive(PartialEq)]
 pub(super) struct PrepaidLimit {
@@ -22,6 +26,17 @@ pub(super) struct PrepaidLimit {
 }
 
 pub(super) async fn require_policy(
+    db: &Database,
+    service_id: &str,
+    at_ms: i64,
+    session: Option<&mut ClientSession>,
+) -> Result<PrepaidLimit, Error> {
+    read_policy(db, service_id, at_ms, session)
+        .await
+        .hold(Reason::PolicyUnproven)
+}
+
+async fn read_policy(
     db: &Database,
     service_id: &str,
     at_ms: i64,

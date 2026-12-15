@@ -34,7 +34,7 @@ use crate::services::billing::sandbox_usage::{
     contract::{ParsedEvent, digest},
     facts::Fact,
     fingerprint,
-    fleet::require_raw_financial_fleet,
+    hold::{Hold, Reason},
     pricing, provider,
     statement::{self, Coverage, Dimension, Statement},
     validation::{OwnerResolution, account_subject, resolve_owner},
@@ -43,6 +43,7 @@ use crate::services::billing::sandbox_usage::{
 use super::{
     epoch,
     prepaid::{PrepaidLimit, require_policy},
+    require_settlement_fleet,
 };
 
 impl BillingService {
@@ -65,13 +66,19 @@ impl BillingService {
             "minute_start_ms":fact.start_ms.bson().div_euclid(60_000)*60_000,
             "status":"validated", "owner_id":owner,
         };
-        let statement = db
-            .collection::<StatementRecord>(COMPLETENESS)
-            .find_one(proof_key.clone())
-            .sort(doc! {"revision":-1})
-            .await?
-            .ok_or(Error::Unavailable)?;
-        let coverage_digest = coverage_digest(db, proof_key, &statement, row, parsed, fact).await?;
+        let (statement, coverage_digest) = async {
+            let statement = db
+                .collection::<StatementRecord>(COMPLETENESS)
+                .find_one(proof_key.clone())
+                .sort(doc! {"revision":-1})
+                .await?
+                .ok_or(Error::Unavailable)?;
+            let coverage_digest =
+                coverage_digest(db, proof_key, &statement, row, parsed, fact).await?;
+            Ok::<_, Error>((statement, coverage_digest))
+        }
+        .await
+        .hold(Reason::EvidenceUnproven)?;
         let selection = epoch::select(db, row, parsed, fact, &service.id, None).await?;
         let epoch = selection.epoch;
         let prepaid = require_policy(db, &service.id, epoch.effective_at_ms, None).await?;
@@ -84,51 +91,64 @@ impl BillingService {
         {
             cards = cards_for_interval(db, start, fact.end_ms.bson(), None).await?;
         }
-        for (metric, previous) in selection.prior {
-            if let Some(target) = previous.target {
-                if pinned_target
-                    .as_ref()
-                    .is_some_and(|pinned| pinned != &target)
-                {
-                    return Err(Error::Unavailable);
+        async {
+            for (metric, previous) in selection.prior {
+                if let Some(target) = previous.target {
+                    if pinned_target
+                        .as_ref()
+                        .is_some_and(|pinned| pinned != &target)
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    pinned_target = Some(target);
                 }
-                pinned_target = Some(target);
+                for segment in previous.cumulative {
+                    let card = db
+                        .collection::<SandboxRateCard>(RATES)
+                        .find_one(doc! {"_id":&segment.price.rate_card_id})
+                        .await?
+                        .ok_or(Error::Unavailable)?;
+                    provider::verify_pin(&card, metric, &segment.price)?;
+                    cards.insert(card.effective_from.timestamp_millis(), card);
+                }
             }
-            for segment in previous.cumulative {
-                let card = db
-                    .collection::<SandboxRateCard>(RATES)
-                    .find_one(doc! {"_id":&segment.price.rate_card_id})
-                    .await?
-                    .ok_or(Error::Unavailable)?;
-                provider::verify_pin(&card, metric, &segment.price)?;
-                cards.insert(card.effective_from.timestamp_millis(), card);
-            }
+            Ok(())
         }
+        .await
+        .hold(Reason::LineageInvalid)?;
         let (target, taxes) = if cards.is_empty() {
             (None, None)
         } else {
-            require_raw_financial_fleet(db).await?;
-            let wallet = db
-                .collection::<BillingWallet>(WALLETS)
-                .find_one(doc! {"owner_id":owner})
-                .await?
-                .ok_or(Error::Unavailable)?;
-            let (target, taxes) = if fact.evidence_revision.0 == 1 {
-                let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
-                let target = provider::target(&wallet, &self.config.lago_plan_code)?;
-                let profile =
-                    taxes::ensure_fresh(db, lago, &wallet, self.config.billing_rate_cache_ttl_secs)
-                        .await?;
-                let capture = taxes::begin_capture(db, &wallet).await?;
-                (target, Some((capture, profile)))
-            } else {
-                let target = pinned_target.ok_or(Error::Unavailable)?;
-                if provider::target(&wallet, &target.plan_code)? != target {
-                    return Err(Error::Unavailable);
-                }
-                (target, None)
-            };
-            (Some(target), taxes)
+            require_settlement_fleet(db).await?;
+            async {
+                let wallet = db
+                    .collection::<BillingWallet>(WALLETS)
+                    .find_one(doc! {"owner_id":owner})
+                    .await?
+                    .ok_or(Error::Unavailable)?;
+                let (target, taxes) = if fact.evidence_revision.0 == 1 {
+                    let lago = self.lago.as_deref().ok_or(Error::Unavailable)?;
+                    let target = provider::target(&wallet, &self.config.lago_plan_code)?;
+                    let profile = taxes::ensure_fresh(
+                        db,
+                        lago,
+                        &wallet,
+                        self.config.billing_rate_cache_ttl_secs,
+                    )
+                    .await?;
+                    let capture = taxes::begin_capture(db, &wallet).await?;
+                    (target, Some((capture, profile)))
+                } else {
+                    let target = pinned_target.ok_or(Error::Unavailable)?;
+                    if provider::target(&wallet, &target.plan_code)? != target {
+                        return Err(Error::Unavailable);
+                    }
+                    (target, None)
+                };
+                Ok::<_, Error>((Some(target), taxes))
+            }
+            .await
+            .hold(Reason::ProviderUnproven)?
         };
         let stream = db
             .collection::<StreamRecord>(STREAMS)
@@ -400,10 +420,6 @@ pub(super) async fn revalidate_proof(
         .await?
             != proof.prepaid
     {
-        tracing::debug!(
-            fact_start_ms = fact.start_ms.bson(),
-            "Raw Sandbox policy or correction lineage changed during proof"
-        );
         return Err(Error::Unavailable);
     }
 
