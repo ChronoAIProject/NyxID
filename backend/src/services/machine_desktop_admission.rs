@@ -33,6 +33,7 @@ pub(crate) enum DesktopAdmission {
 pub(crate) struct ReadyDesktop {
     pub(crate) owner_paste_chunks: bool,
     pub(crate) runtime_id: String,
+    pub(crate) takeover_correlation: bool,
     fence: NodeOwnerFence,
     selection: DesktopSelection,
 }
@@ -98,6 +99,7 @@ pub(crate) fn classify(
         selection,
         owner_paste_chunks: profile.owner_paste_chunks,
         runtime_id: profile.runtime_id.clone(),
+        takeover_correlation: profile.takeover_correlation,
     })
 }
 
