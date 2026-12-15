@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+pub(super) mod eligibility;
 mod evidence;
 mod prices;
 pub(super) use prices::verify_provider_prices;

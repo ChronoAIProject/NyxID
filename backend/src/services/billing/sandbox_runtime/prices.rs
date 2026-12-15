@@ -1,25 +1,9 @@
-use super::super::{BillingIngress, BillingRouteContext, NodeIntent};
+use super::super::BillingRouteContext;
+use super::eligibility::{require_sandbox_entitlement, sandbox_route_context};
 use super::*;
 use crate::models::downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService};
-use crate::models::usage_meter::CredentialClass;
 
 impl BillingService {
-    /// The exclusion message is part of CMA's exact quote-refusal contract.
-    /// Resolve exclusion before any paid-billing dependency; only this flag
-    /// authorizes CMA to proceed unbilled, never a generic provider failure.
-    pub(super) async fn require_sandbox_rollout(&self, owner_id: &str) -> AppResult<()> {
-        if !crate::services::feature_flag_service::personal_flag_enabled(
-            &self.db,
-            owner_id,
-            crate::services::feature_flag_service::CMA_SANDBOX_BILLING_FLAG_KEY,
-        )
-        .await?
-        {
-            return Err(unavailable("Sandbox owner is outside the billing rollout"));
-        }
-        Ok(())
-    }
-
     pub(super) async fn require_sandbox_admission(
         &self,
         producer: &ProducerAuthority,
@@ -149,62 +133,12 @@ impl BillingService {
             super::super::sandbox_rates::request_resync(&self.db, &quote.rate_card_id).await?;
             return Err(error);
         }
-        let entitlements = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            lago.entitlements(&quote.lago_subscription_id),
+        require_sandbox_entitlement(
+            lago,
+            &quote.lago_subscription_id,
+            &route_context(quote, String::new()),
         )
         .await
-        .map_err(|_| unavailable("Sandbox entitlement verification timed out"))??;
-        let context = route_context(quote, String::new());
-        if !super::super::reservation::is_entitled(&context, &entitlements) {
-            return Err(AppError::PlanEntitlementRequired(
-                "Sandbox service is not included in this subscription".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn sandbox_wallet(&self, owner_id: &str) -> AppResult<BillingWallet> {
-        use crate::models::user::{COLLECTION_NAME, User};
-        let owner = self
-            .db
-            .collection::<User>(COLLECTION_NAME)
-            .find_one(
-                doc! {"_id":owner_id,"is_active":true,"deletion_requested_at":bson::Bson::Null},
-            )
-            .await?
-            .ok_or_else(|| AppError::Forbidden("Sandbox owner is unavailable".into()))?;
-        if owner.user_type.is_org()
-            || !crate::services::feature_flag_service::billing_recipient_rollout_enabled(
-                &self.db, &owner,
-            )
-            .await?
-        {
-            return Err(unavailable(
-                "Sandbox owner is not eligible for paid billing",
-            ));
-        }
-        let wallet = self
-            .db
-            .collection::<BillingWallet>(WALLETS)
-            .find_one(doc! {"owner_id":owner_id})
-            .await?
-            .ok_or_else(|| unavailable("Sandbox billing requires an existing wallet"))?;
-        if wallet.is_suspended()
-            || wallet.collection_state != crate::models::billing_wallet::CollectionState::Good
-        {
-            return Err(AppError::WalletSuspended);
-        }
-        if wallet
-            .lago_subscription_id
-            .as_deref()
-            .is_none_or(str::is_empty)
-            || wallet.lago_wallet_id.as_deref().is_none_or(str::is_empty)
-            || wallet.lago_customer_id.is_empty()
-        {
-            return Err(unavailable("Sandbox wallet is not fully provisioned"));
-        }
-        Ok(wallet)
     }
 }
 
@@ -270,20 +204,11 @@ pub(super) fn route_context(
     quote: &SandboxBillingQuote,
     request_id: String,
 ) -> BillingRouteContext {
-    BillingRouteContext::new(
-        BillingIngress::Proxy,
+    sandbox_route_context(
+        &quote.owner_id,
+        &quote.producer_id,
+        &quote.service_id,
+        &quote.service_slug,
         request_id,
-        quote.owner_id.clone(),
-        quote.producer_id.clone(),
-        None,
-        None,
-        Some(quote.service_id.clone()),
-        Some(quote.service_slug.clone()),
-        NodeIntent::Direct,
-        "service_account".into(),
-        CredentialClass::NyxidManagedMaster,
-        METRICS[0],
-        None,
-        false,
     )
 }
