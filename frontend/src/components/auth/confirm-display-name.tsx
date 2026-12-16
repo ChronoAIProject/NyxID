@@ -11,8 +11,11 @@ import {
   useAppForm,
 } from "@/components/ui/form";
 import { useUpdateDisplayName } from "@/hooks/use-update-display-name";
+import { LanguageSelect } from "@/components/ui/language-select";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { nyxBotGreeting } from "@/lib/assistant/welcome";
 import { confirmDisplayNameSchema } from "@/schemas/auth";
+import { useAuthStore } from "@/stores/auth-store";
 
 interface ConfirmDisplayNameProps {
   readonly userId: string;
@@ -26,6 +29,8 @@ export function ConfirmDisplayName({
   onContinue,
 }: ConfirmDisplayNameProps) {
   const { t } = useUiTranslation();
+  const currentName = useAuthStore((state) => state.user?.display_name?.trim());
+  const greeting = nyxBotGreeting(currentName);
   const updateName = useUpdateDisplayName(userId);
   const form = useAppForm({
     resolver: zodResolver(confirmDisplayNameSchema),
@@ -45,8 +50,12 @@ export function ConfirmDisplayName({
 
   return (
     <div>
+      <LanguageSelect className="mb-3 ml-auto" />
       <h1 className="type-assistant-dialog-title">{t("Choose your NyxID display name")}</h1>
-      <p className="mt-2 type-assistant-intro text-muted-foreground">
+      <p className="mt-2 type-assistant-intro text-muted-foreground [overflow-wrap:anywhere]">
+        {currentName
+          ? t("This step is optional. If you skip it, you’ll keep the name {{name}} and see “{{greeting}}”.", { name: currentName, greeting })
+          : t("This step is optional. If you skip it, you’ll see “{{greeting}}”.", { greeting })}{" "}
         {t("You can change this later in Settings.")}
       </p>
       <Form {...form}>

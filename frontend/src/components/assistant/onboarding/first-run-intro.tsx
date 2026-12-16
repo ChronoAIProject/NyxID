@@ -14,9 +14,11 @@ import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import { Button } from "@/components/ui/button";
 import { GroupedList, GroupedRow } from "@/components/ui/grouped-list";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { LanguageSelect } from "@/components/ui/language-select";
 import { useSaveOnboarding } from "@/hooks/use-assistant-onboarding";
 import { useAuthStore } from "@/stores/auth-store";
 import { capture } from "@/lib/telemetry";
+import { nyxBotGreeting } from "@/lib/assistant/welcome";
 import { cn } from "@/lib/utils";
 import type {
   AssistantOnboarding,
@@ -51,6 +53,7 @@ export function FirstRunIntro({
   suspended = false,
   state,
   onOpenChange,
+  onReturnHome,
   onStart,
   onTour,
 }: {
@@ -59,6 +62,8 @@ export function FirstRunIntro({
   readonly suspended?: boolean;
   readonly state: AssistantOnboarding;
   readonly onOpenChange: (open: boolean) => void;
+  /** Restore Home focus on dismissal only, leaving tours and new chats alone. */
+  readonly onReturnHome?: () => void;
   /** Close the intro and send the step's prompt to NyxBot. */
   readonly onStart: (step: NextStep) => void;
   /** Close the intro and start the on-screen tour. */
@@ -66,7 +71,7 @@ export function FirstRunIntro({
 }) {
   useUiTranslation();
   const save = useSaveOnboarding();
-  const firstName = useAuthStore((auth) => auth.user?.display_name?.trim().split(/\s+/)[0]);
+  const displayName = useAuthStore((auth) => auth.user?.display_name);
   const [index, setIndex] = useState(0);
   const [topics, setTopics] = useState<readonly string[]>(() => state.profile?.topics ?? []);
   const [workStyle, setWorkStyle] = useState<string | null>(() => state.profile?.work_style ?? null);
@@ -79,11 +84,13 @@ export function FirstRunIntro({
   const saved = useRef<string | undefined>(undefined);
   const openedAt = useRef(0);
   const body = useRef<HTMLDivElement>(null);
+  const dismissed = useRef(false);
   const moved = useRef(false);
   const step: Step = FLOW[index] ?? "interests";
 
   useEffect(() => {
     if (!open) return;
+    dismissed.current = false;
     saved.current = undefined;
     openedAt.current = Date.now();
     setIndex(0);
@@ -117,6 +124,7 @@ export function FirstRunIntro({
   }
 
   function skip() {
+    dismissed.current = true;
     void capture({
       name: "ui.dialog_abandoned",
       props: { dialog_id: "nyxbot_intro", final_step: index, duration_ms: Date.now() - openedAt.current },
@@ -165,7 +173,7 @@ export function FirstRunIntro({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.target instanceof HTMLSelectElement || event.altKey || event.metaKey || event.ctrlKey) return;
     if (event.key === "ArrowRight" && index < LAST) {
       event.preventDefault();
       next();
@@ -215,10 +223,10 @@ export function FirstRunIntro({
       <DialogContent
         className="md:max-w-[40rem] md:p-0 md:pt-0"
         onKeyDown={onKeyDown}
-        // Start on the step itself so no chip looks pre-selected.
-        onOpenAutoFocus={(event) => {
+        onCloseAutoFocus={(event) => {
+          if (!dismissed.current || !onReturnHome) return;
           event.preventDefault();
-          body.current?.focus({ preventScroll: true });
+          onReturnHome();
         }}
       >
         <div className="flex min-h-0 flex-1 flex-col md:min-h-[43.125rem]">
@@ -235,7 +243,7 @@ export function FirstRunIntro({
             className="flex-1 space-y-4 outline-none px-0 pt-4 pb-2 animate-in fade-in-0 slide-in-from-right-3 duration-300 motion-reduce:animate-none md:px-6"
           >
             {step === "welcome" ? (
-              <Welcome firstName={firstName} onStart={next} onSkip={skip} />
+              <Welcome greeting={nyxBotGreeting(displayName)} onStart={next} onSkip={skip} />
             ) : step === "interests" ? (
               <StepHeading
                 title={translateUi("Let's set NyxBot up for you")}
@@ -344,11 +352,11 @@ export function FirstRunIntro({
 
 /** The greeting a first-timer sees before any question. */
 function Welcome({
-  firstName,
+  greeting,
   onStart,
   onSkip,
 }: {
-  readonly firstName: string | undefined;
+  readonly greeting: string;
   readonly onStart: () => void;
   readonly onSkip: () => void;
 }) {
@@ -359,7 +367,8 @@ function Welcome({
     { icon: ShieldCheck, text: translateUi("Nothing sensitive happens without your say-so") },
   ];
   return (
-    <div className="flex min-h-full flex-col items-center justify-center gap-6 py-10 text-center md:py-16">
+    <div className="flex min-h-full flex-col items-center justify-center gap-6 pb-10 text-center md:pb-16">
+      <LanguageSelect className="self-start" />
       <div className="relative animate-in fade-in-0 zoom-in-90 duration-500 ease-out motion-reduce:animate-none">
         <span
           aria-hidden="true"
@@ -371,8 +380,8 @@ function Welcome({
         className="max-w-md space-y-2 animate-in fade-in-0 slide-in-from-bottom-2 duration-500 fill-mode-both motion-reduce:animate-none"
         style={{ animationDelay: "120ms" }}
       >
-        <DialogTitle className="type-compact-page-title text-foreground sm:type-page-title" style={{ letterSpacing: "-0.03em" }}>
-          {firstName ? translateUi("Welcome, {{value1}}", { value1: firstName }) : translateUi("Welcome to NyxBot")}
+        <DialogTitle className="type-compact-page-title text-foreground [overflow-wrap:anywhere] sm:type-page-title">
+          {greeting}
         </DialogTitle>
         <DialogDescription className="text-14 text-muted-foreground">{translateUi("I'm NyxBot, your personal chief of staff. Give me a minute and I'll show you how we'll work together.")}</DialogDescription>
       </div>

@@ -492,6 +492,8 @@
   "This request no longer supports restricted approval.": "此请求已不再支持受限授权。",
   "This request only permits an Agent Key.": "此请求仅允许使用智能体密钥。",
   "This request only supports restricted Agent Key access.": "此请求仅支持受限的智能体密钥访问。",
+  "This step is optional. If you skip it, you’ll keep the name {{name}} and see “{{greeting}}”.": "这一步可以跳过。跳过后，你会保留当前的名称“{{name}}”，并看到问候语“{{greeting}}”。",
+  "This step is optional. If you skip it, you’ll see “{{greeting}}”.": "这一步可以跳过。跳过后，你会看到问候语“{{greeting}}”。",
   "This verification belongs to a different request.": "此验证属于其他请求。",
   "This verification ended.": "此次验证已结束。",
   "This window isn't part of an active connection attempt. If you were connecting a service, its status appears in your NyxID chat — this window can be closed.": "此窗口不属于正在进行的连接尝试。如果你之前在连接某个服务，其状态会显示在你的 NyxID 聊天中——可以关闭此窗口。",
