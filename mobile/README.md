@@ -75,6 +75,36 @@ Android local debug (emulator/device, API URLs): see [docs/ANDROID_DEBUG.md](doc
 
 App Store review checklist: [docs/APP_STORE_REVIEW_CHECKLIST.md](docs/APP_STORE_REVIEW_CHECKLIST.md).
 
+## Review unused runtime dependencies
+
+On pull requests affecting mobile, the **Mobile** CI job compares Knip findings
+for the checked-out app with the PR base commit. The job summary lists only
+newly unused direct dependencies in `mobile/package.json`. Warnings and scan
+failures are advisory. The scan never removes packages.
+
+From the repository root, install the locked dependencies and run the same
+comparison against a locally available base. To reproduce CI, replace
+`origin/dev` with the exact base SHA in the job summary.
+
+```sh
+pnpm --dir mobile install --frozen-lockfile
+pnpm --dir mobile check:unused origin/dev
+```
+
+Both scans use the installed toolchain and `mobile/knip.json`. They follow the
+production imports from `index.ts` and skip loading the environment-dependent
+Expo and Metro configs. Before removing a candidate, check `app.config.ts`,
+Expo config plugins, iOS and Android sources, autolinking, generated assets
+and dynamic imports. Verify the affected feature on both platforms.
+
+Keep exceptions package-specific and document their use here. The iOS
+development build links `expo-dev-client` through CocoaPods (`ios/Podfile.lock`).
+`scripts/generate-terminal-assets.js` reads `@xterm/xterm` and `@xterm/addon-fit`
+to generate the SSH terminal assets.
+
+For any claimed size saving, compare estimated first-download sizes on the
+same device using comparable release builds.
+
 ## Environment
 
 `.env.example` is the source of truth for what config the build expects. Copy it to `.env.dev`, `.env.prod`, or both. Values in `.env.local` override either profile (for machine-specific tweaks).
