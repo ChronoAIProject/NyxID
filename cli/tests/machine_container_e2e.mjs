@@ -1310,9 +1310,14 @@ assert policy['URLBlocklist']==['file://*'] and 'ExtensionInstallForcelist' not 
  assert(await fs.access('/tmp/.X99-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X99-lock');
  assert(await fs.access('/tmp/.X100-lock').then(()=>true,()=>false),'unclean kill leaves /tmp/.X100-lock');
  // Simulate PID collision with an alive process (PID 1) in both Xvfb lock files.
+ // Replace each lock rather than rewriting it: with fs.protected_regular set
+ // (the Ubuntu host default), even root may not open another user's file in
+ // sticky /tmp for writing. Keep the display user's ownership.
  for(const lock of ['/tmp/.X99-lock','/tmp/.X100-lock']){
-  await fs.chmod(lock,0o644);
-  await fs.writeFile(lock,`${String(process.pid).padStart(10,' ')}\n`);
+  const {uid,gid}=await fs.stat(lock);
+  await fs.rm(lock);
+  await fs.writeFile(lock,`${String(process.pid).padStart(10,' ')}\n`,{flag:'wx',mode:0o644});
+  await fs.chown(lock,uid,gid);
  }
  await restartEntrypoint('unclean kill restart');
  const afterKillExec=await call('exec',{job_id:randomUUID(),command:'true',services:[]},restartAuthority());

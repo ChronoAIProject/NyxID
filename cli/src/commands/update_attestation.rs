@@ -1079,6 +1079,11 @@ mod tests {
                     .as_slice(),
                 "b89a8627119c803cbcf40c0c633e01c6e0bda7084afd51476f784b7cd0a820da",
             ),
+            "0.80.0" => (
+                include_bytes!("../../tests/fixtures/sigstore/nyxid-v0.80.0.bundle.json")
+                    .as_slice(),
+                "5fbd973e3283edb412a300cb886dc6cb0e3ff94894a6fd16cfa03fc487a7990a",
+            ),
             _ => (
                 include_bytes!("../../tests/fixtures/sigstore/nyxid-v0.71.0.bundle.json")
                     .as_slice(),
@@ -1100,7 +1105,7 @@ mod tests {
 
     #[test]
     fn verifies_published_historical_and_current_workflow_bundles() {
-        for tag in ["0.15.0", "0.40.0", "0.71.0"] {
+        for tag in ["0.15.0", "0.40.0", "0.71.0", "0.80.0"] {
             let (attestation, root, digest) = fixture(tag);
             let identity = format!(
                 "https://github.com/ChronoAIProject/NyxID/.github/workflows/release.yml@refs/tags/v{tag}"
@@ -1118,6 +1123,27 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn accepts_the_keyless_envelope_encoding_only_without_a_keyid() {
+        let (attestation, root, _) = fixture("0.80.0");
+        let bundle = parse_bundle(&attestation).unwrap();
+        rekor::verify(&bundle, &root).unwrap();
+        let mut value: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/sigstore/nyxid-v0.80.0.bundle.json"
+        ))
+        .unwrap();
+        value["dsseEnvelope"]["signatures"][0]["keyid"] = "release".into();
+        let with_keyid = parse_bundle(&Attestation {
+            bundle: Some(serde_json::from_value(value).unwrap()),
+            bundle_url: None,
+        })
+        .unwrap();
+        assert!(
+            format!("{:#}", rekor::verify(&with_keyid, &root).unwrap_err())
+                .contains("DSSE hash mismatch")
+        );
     }
 
     pub(super) fn machine_image_fixture() -> (Attestation, trust::Root) {
