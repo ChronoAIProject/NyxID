@@ -193,6 +193,7 @@ async fn accept_in_session(
         } else {
             FinancialStatus::Pending
         },
+        hold_reason: None,
         next_attempt_at: DateTime::from_millis(now),
         next_application_fact: 0,
         has_applied_facts: false,

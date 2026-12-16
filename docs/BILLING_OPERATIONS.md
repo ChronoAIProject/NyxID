@@ -733,10 +733,12 @@ scans visit every wallet in a stable set if each scan publishes its checkpoint
 and the cursor is retained between scans. The bound also applies with raw billing off.
 
 A permanently deferred wallet keeps its last real `balance_synced_at`, balance,
-pending exposure and holds. It is tried again on the next rotation. To investigate,
-find stale wallets by `balance_synced_at` and look for `Periodic wallet balance refresh deferred`
-debug logs with that `wallet_id`. For failures, check `wallet_balances` in Integrity's
-`billing_reconcile_steps` diagnostic and the provider error logs. Check active
+pending exposure and holds. It is tried again on the next rotation. At the default
+log level, use stale `balance_synced_at` to find wallets to investigate. Enable
+debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
+`Periodic wallet balance refresh deferred` for the affected `wallet_id`.
+For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
+diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
 Sandbox wallets, also check `billing:sandbox-raw-finance-v1` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets

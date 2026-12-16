@@ -15,6 +15,9 @@ use crate::{
     },
 };
 
+mod regressions;
+mod warning_worker;
+
 async fn set_fields(f: &Fixture, collection: &str, filter: Document, fields: Document) {
     let updated =
         f.db.collection::<Document>(collection)
@@ -118,6 +121,7 @@ async fn hold_reasons_cover_proof_and_commit() {
     f.provider.available.store(false, Ordering::SeqCst);
     check_hold(&f, &stream, &event, Reason::ProviderUnproven).await;
     f.provider.available.store(true, Ordering::SeqCst);
+    regressions::check_tax_proof(&f, &stream, &event).await;
     set_balance(&f, Credits::ZERO).await;
     check_hold(&f, &stream, &event, Reason::DebitIneligible).await;
 
@@ -168,6 +172,7 @@ async fn hold_reasons_cover_proof_and_commit() {
     check_hold(&f, &stream, &correction, Reason::LineageInvalid).await;
     let application_id = head.get_str("application_id").unwrap().to_owned();
     heads.insert_one(head).await.unwrap();
+    regressions::check_pinned_proof(&f, &stream, &correction, &application_id).await;
 
     let injected = "c".repeat(64);
     let probe = EntitlementProbe::new(
@@ -252,6 +257,8 @@ async fn hold_reason_tracks_only_the_current_fact() {
         .await
         .unwrap();
     let receipt = serde_json::to_value(receipt).unwrap();
+    assert!(receipt.get("hold_reason").is_none());
+    assert!(receipt["receipt"].get("hold_reason").is_none());
     assert!(receipt["processing"].get("hold_reason").is_none());
 
     set_fields(

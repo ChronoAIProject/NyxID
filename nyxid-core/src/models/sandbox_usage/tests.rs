@@ -65,10 +65,14 @@ fn custody_records_preserve_bson_shapes() {
     let decoded: event::EventRecord = bson::from_document(event.clone()).unwrap();
     assert!(!decoded.correction && !decoded.has_applied_facts);
     assert_eq!(decoded.next_application_fact, 0);
+    assert!(decoded.hold_reason.is_none());
     event.insert("correction", false);
     event.insert("next_application_fact", 0_i64);
     event.insert("has_applied_facts", false);
     assert_eq!(bson::to_document(&decoded).unwrap(), event);
+    event.insert("financial_status", "held");
+    event.insert("hold_reason", "provider_unproven");
+    round_trip::<event::EventRecord>(event);
 
     round_trip::<completeness::StatementRecord>(doc! {
         "_id": ID, "producer_namespace": "namespace", "producer_id": ID, "statement_id": ID,
