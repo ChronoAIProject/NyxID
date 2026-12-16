@@ -124,7 +124,7 @@ async fn snapshot(db: &Database) -> Document {
         provider_config::COLLECTION_NAME,
         user_provider_token::COLLECTION_NAME,
         "personal_erasure_effects",
-        "users",
+        "personal_owner_write_fences",
     ] {
         let rows: Vec<Document> = db
             .collection(name)
@@ -328,6 +328,18 @@ async fn refresh() -> Value {
     let after = snapshot(&db).await;
     db.drop().await.unwrap();
     server.verify().await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(!request.headers.contains_key("authorization"));
+    let mut form: Vec<_> = url::form_urlencoded::parse(&request.body).collect();
+    form.sort();
+    assert!(form.iter().map(|(k, v)| (k.as_ref(), v.as_ref())).eq([
+        ("client_id", "fixture-id"),
+        ("client_secret", "fixture-secret"),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", "fixture-refresh")
+    ]));
     let Err(crate::errors::AppError::Internal(reason)) = result else {
         panic!("expected rejected refresh")
     };
