@@ -128,7 +128,7 @@ export function useSetupMutation(id?: string) {
             binding_generation: number;
           }
         | {
-            action: "review" | "publish" | "pause" | "cancel";
+            action: "review" | "publish" | "pause" | "resume" | "cancel";
             revision: number;
           },
     ) => {

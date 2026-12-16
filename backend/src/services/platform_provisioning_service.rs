@@ -347,6 +347,7 @@ pub(crate) async fn capture(
     })
 }
 
+/// The second value is true only for the request that recorded approval.
 pub async fn approve_owned(
     db: &Database,
     keys: &crate::crypto::aes::EncryptionKeys,
@@ -354,7 +355,7 @@ pub async fn approve_owned(
     id: &str,
     revision: i64,
     digest: &str,
-) -> AppResult<PlatformSetup> {
+) -> AppResult<(PlatformSetup, bool)> {
     let row = super::platform_setup_service::get_owned(db, owner, id).await?;
     let facts = super::platform_setup_service::decrypt_facts(keys, &row).await?;
     super::platform_setup_service::validate_facts(row.template, &facts, true)?;
@@ -369,7 +370,7 @@ pub async fn approve_owned(
         return Err(stale());
     }
     if row.approved_revision == Some(revision) && row.approved_digest.as_deref() == Some(digest) {
-        return Ok(row);
+        return Ok((row, false));
     }
     if row.state != SetupState::AwaitingApproval
         || row.resources.creation_request_id.is_none()
@@ -451,7 +452,7 @@ pub async fn approve_owned(
                 db.collection::<PlatformInstallation>(COLLECTION_NAME).insert_one(installation).session(&mut *session).await?;
                 db.collection::<SetupStepJob>(STEPS).insert_one(SetupStepJob {id: request, setup_id: row.id.clone(), authority: a.clone(), phase: "queued".into(), generation: 1, claim_id: None, attempts: 0, error_code: None, retry_at: now, created_at: now}).session(&mut *session).await?;
             }
-            Ok(approved)
+            Ok((approved, true))
         }.await; transaction_result(result)
     }).await.map_err(map_transaction_error)
 }
@@ -1424,7 +1425,7 @@ mod tests {
             .await
             .unwrap();
         let digest = setups::approval_digest(&reviewed, &facts).unwrap();
-        let approved = approve_owned(
+        let (approved, changed) = approve_owned(
             &f.state.db,
             &f.state.encryption_keys,
             &f.owner,
@@ -1434,6 +1435,19 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(changed);
+        let (replay, changed) = approve_owned(
+            &f.state.db,
+            &f.state.encryption_keys,
+            &f.owner,
+            &reviewed.id,
+            reviewed.revision,
+            &digest,
+        )
+        .await
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(replay.revision, approved.revision);
         assert_eq!(
             approved.resources.creation_request_id,
             f.setup.resources.creation_request_id
@@ -1551,7 +1565,7 @@ mod tests {
             .await
             .unwrap();
         let digest = setups::approval_digest(&reviewed, &facts).unwrap();
-        let resumed = approve_owned(
+        let (resumed, _) = approve_owned(
             &f.state.db,
             &f.state.encryption_keys,
             &f.owner,

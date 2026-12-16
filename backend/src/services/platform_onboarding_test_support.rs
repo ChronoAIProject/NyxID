@@ -179,7 +179,7 @@ async fn fixture_inner(distinct: bool) -> Fixture {
     .await
     .unwrap();
     let digest = setups::approval_digest(&setup, &facts).unwrap();
-    let setup = provisioning::approve_owned(
+    let (setup, _) = provisioning::approve_owned(
         &state.db,
         &state.encryption_keys,
         &owner,
