@@ -56,6 +56,7 @@ export type AccessEntry = {
   group: string;
   service: string;
   label: string;
+  notice?: "unreported" | "unavailable";
   scope?: string;
   description?: string;
 };
@@ -82,6 +83,11 @@ export function canonicalScope(slug: string, scope: string): string {
 }
 export function connectionSlug(connection: LoginConnection) {
   return connection.catalog_service_slug ?? connection.slug;
+}
+
+export function providerScopes(connection: LoginConnection) {
+  const slug = connectionSlug(connection);
+  return [...new Set(connection.granted_scopes?.map((scope) => canonicalScope(slug, scope)))];
 }
 export type ConnectionOwner =
   | { kind: "personal" }
@@ -355,8 +361,8 @@ export function compareKey(
       extras.push({ group: slug, service, get label() { return translateUi("Additional service"); } });
     else if (!required.length)
       matched.push({ group: slug, service, get label() { return translateUi("Use service"); } });
-    for (const scope of new Set(connection.granted_scopes ?? [])) {
-      (required.includes(canonicalScope(slug, scope)) ? matched : extras).push({
+    for (const scope of providerScopes(connection)) {
+      (required.some((value) => canonicalScope(slug, value) === scope) ? matched : extras).push({
         group: slug,
         service,
         label:
@@ -373,15 +379,17 @@ export function compareKey(
       extras.push({
         group: slug,
         service,
+        notice: "unreported",
         get label() { return translateUi("Provider access not reported"); },
       });
     if (!connectionReady(connection))
-      extras.push({ group: slug, service, get label() { return translateUi("Connection unavailable"); } });
+      extras.push({ group: slug, service, notice: "unavailable", get label() { return translateUi("Connection unavailable"); } });
   }
   for (const id of allowed)
     if (!connections.some((c) => c.id === id))
       extras.push({
         group: `missing:${id}`,
+        notice: "unreported",
         service: key.allowed_services.find((s) => s.id === id)?.name ?? id,
         get label() { return translateUi("Service access not reported"); },
       });
@@ -406,10 +414,10 @@ export function compareKey(
   for (const id of key.allowed_node_ids)
     extras.push({
       group: "nodes",
-      service: "Nodes",
+      get service() { return translateUi("Nodes"); },
       label:
         key.allowed_nodes.find((n) => n.id === id)?.name ??
-        `Unreported node ${id}`,
+        translateUi("Unreported node {{id}}", { id }),
     });
   if (key.expires_at && Date.parse(key.expires_at) <= Date.now())
     missing.push("This Agent Key has expired");

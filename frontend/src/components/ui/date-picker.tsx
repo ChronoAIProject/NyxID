@@ -1,4 +1,5 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useState, useMemo, useCallback } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -8,22 +9,6 @@ import {
 } from "@/components/ui/popover";
 import { Calendar, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
-
-const DAYS = ["S", "M", "T", "W", "T", "F", "S"] as const;
-const MONTHS = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-] as const;
 
 function getDaysInMonth(year: number, month: number): number {
   return new Date(year, month + 1, 0).getDate();
@@ -76,7 +61,7 @@ export function DatePicker(props: DatePickerProps) {
   const { t } = useUiTranslation();
   const {
     minDate,
-    placeholder = "Select date",
+    placeholder,
     ariaLabel,
     disabled = false,
     grouped = false,
@@ -105,7 +90,7 @@ export function DatePicker(props: DatePickerProps) {
       }
       return m - 1;
     });
-  }, []);
+  }, [setViewMonth, setViewYear]);
 
   const nextMonth = useCallback(() => {
     setViewMonth((m) => {
@@ -115,7 +100,7 @@ export function DatePicker(props: DatePickerProps) {
       }
       return m + 1;
     });
-  }, []);
+  }, [setViewMonth, setViewYear]);
 
   const daysInMonth = getDaysInMonth(viewYear, viewMonth);
   const firstDay = getFirstDayOfMonth(viewYear, viewMonth);
@@ -194,11 +179,17 @@ export function DatePicker(props: DatePickerProps) {
     setOpen(false);
   }
 
+  const locale = getFormattingLocale();
+  const weekdays = useMemo(() => {
+    const format = new Intl.DateTimeFormat(locale, { weekday: "narrow" });
+    // The calendar starts on Sunday.
+    return Array.from({ length: 7 }, (_, day) => format.format(new Date(2023, 0, 1 + day)));
+  }, [locale]);
   const displayValue =
     multiple && values.length > 1
-      ? `${String(values.length)} dates selected`
+      ? t("{{count}} dates selected", { count: values.length })
       : selected
-        ? `${MONTHS[selected.getMonth()]} ${selected.getDate()}, ${selected.getFullYear()}`
+        ? selected.toLocaleDateString(locale, { dateStyle: "long" })
         : null;
 
   return (
@@ -219,7 +210,7 @@ export function DatePicker(props: DatePickerProps) {
               "h-auto min-h-8 w-auto max-w-full gap-2 border-0 px-0 text-left focus-visible:ring-2 focus-visible:ring-ring",
           )}
         >
-          <span>{displayValue ?? placeholder}</span>
+          <span>{displayValue ?? placeholder ?? t("Select date")}</span>
           <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
         </button>
       </PopoverTrigger>
@@ -236,7 +227,7 @@ export function DatePicker(props: DatePickerProps) {
               <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
             <span className="type-row-title unthemed:text-12">
-              {MONTHS[viewMonth]} {viewYear}
+              {new Date(viewYear, viewMonth).toLocaleDateString(locale, { year: "numeric", month: "long" })}
             </span>
             <button
               type="button"
@@ -250,7 +241,7 @@ export function DatePicker(props: DatePickerProps) {
 
           {/* Day labels */}
           <div className="grid grid-cols-7 text-center">
-            {DAYS.map((d, i) => (
+            {weekdays.map((d, i) => (
               <span
                 key={i}
                 className="type-table-header unthemed:text-10 uppercase tracking-[1px] text-text-tertiary py-1"
