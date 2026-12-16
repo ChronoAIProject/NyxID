@@ -24,6 +24,7 @@ import {
   type AssistantTurnEvent,
 } from "../../features/assistant/assistantTypes";
 import { readAssistantResponse } from "../../features/assistant/assistantStreamReader";
+import { readTurnSubscription } from "../../../../shared/assistantTurnResume";
 import {
   assistantTurnBody,
   type AssistantTurnInput,
@@ -218,35 +219,70 @@ export async function streamAssistantTurn(
   input: AssistantSendInput,
   onEvent: (event: AssistantTurnEvent) => void,
   controller: AbortController,
-  onAdmitted?: (conversationId?: string) => void,
+  onAdmitted?: (conversationId?: string, turnId?: string) => void,
   onTimeout?: () => void,
+  resume?: {
+    position: (turn: string) => { conversation: string; cursor: number | null } | undefined;
+    refresh: () => Promise<unknown>;
+    waitForConnection?: (signal: AbortSignal) => Promise<void>;
+    onReader?: (attempt: AbortController | undefined) => void;
+  },
 ): Promise<void> {
   const body = assistantTurnBody(input);
+  const initialController = new AbortController();
+  const abort = () => initialController.abort();
+  controller.signal.addEventListener("abort", abort, { once: true });
+  if (controller.signal.aborted) abort();
   const response = await withDeadline(
     requestAuthenticatedResponse(`${ROOT}/turns`, {
       method: "POST",
-      signal: controller.signal,
+      signal: initialController.signal,
       headers: { Accept: "text/event-stream", "Accept-Language": assistantTitleLanguage() },
       body,
     }),
     45000,
-    controller,
+    initialController,
     onTimeout,
-  );
+  ).finally(() => controller.signal.removeEventListener("abort", abort));
+  if (controller.signal.aborted) {
+    initialController.abort();
+    throw localizedError("The connection was interrupted. Refresh history before sending again.");
+  }
   const responseId = response.headers.get("X-NyxID-Conversation-Id");
   if (responseId && (!conversationIdSchema.safeParse(responseId).success ||
       (input.conversationId && input.conversationId !== responseId))) {
-    controller.abort();
+    initialController.abort();
     throw localizedError("Assistant conversation mismatch.");
   }
-  onAdmitted?.(responseId ?? undefined);
+  const turn = response.headers.get("X-NyxID-Turn-Id");
+  onAdmitted?.(responseId ?? undefined, turn ?? undefined);
   if (
     !response.headers.get("content-type")?.includes("text/event-stream") ||
     !response.body
   ) {
+    initialController.abort();
     throw localizedError("The connection was interrupted. Refresh history before sending again.");
   }
-  await readAssistantResponse(response.body, onEvent, controller, onTimeout);
+  await readTurnSubscription(response, {
+    signal: controller.signal,
+    initialController,
+    waitForConnection: resume?.waitForConnection,
+    position: () => turn ? resume?.position(turn) : undefined,
+    refresh: async () => resume?.refresh(),
+    open: (url, signal) => requestAuthenticatedResponse(url, {
+      method: "GET", signal, headers: { Accept: "text/event-stream" },
+    }),
+    read: async (body, attempt) => {
+      resume?.onReader?.(attempt);
+      try {
+        await readAssistantResponse(body, (event) => {
+          if (!attempt.signal.aborted) onEvent(event);
+        }, attempt, turn && resume ? undefined : onTimeout);
+      } finally {
+        resume?.onReader?.(undefined);
+      }
+    },
+  });
 }
 
 async function withDeadline<T>(

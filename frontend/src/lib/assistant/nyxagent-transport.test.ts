@@ -195,6 +195,27 @@ afterEach(() => {
 });
 
 describe("NyxAgent server-backed transport", () => {
+  it("continues the accepted reply at its last cursor without resending the turn", async () => {
+    const frames = (await stream().text()).trim().split("\r\n\r\n");
+    const headers = { "content-type": "text/event-stream", "X-NyxID-Turn-Id": "turn" };
+    const calls: string[] = [];
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+      if (endpoint.endsWith("/turns") || endpoint.includes("/events?")) {
+        calls.push(`${init.method} ${endpoint}`);
+        const part = endpoint.endsWith("/turns") ? frames.slice(0, 3) : frames.slice(3);
+        return new Response(part.join("\r\n\r\n") + "\r\n\r\n", { headers });
+      }
+      return json(history());
+    };
+    const transport = new NyxAgentTransport();
+    await transport.send(id, "Question", vi.fn());
+    expect(calls).toEqual([
+      "POST /assistant/nyxagent/turns",
+      `GET /assistant/nyxagent/conversations/${id}/turns/turn/events?after_cursor=3`,
+    ]);
+    expect(transport.session(id).messages.filter((m) => m.content === "Answer 界")).toHaveLength(1);
+  });
+
   it.each([
     ["en", "Waiting for you on Lab", "Paused while you control Lab"],
     ["zh-CN", "正在等待你操作 Lab", "你正在控制 Lab，任务已暂停"],

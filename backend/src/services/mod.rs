@@ -56,6 +56,7 @@ pub mod assistant_service;
 pub mod assistant_skill_authoring;
 pub mod assistant_start_retry;
 pub(crate) mod assistant_stream_checkpoint;
+pub(crate) mod assistant_stream_replay;
 pub mod assistant_tool_files;
 pub mod assistant_turn_observability;
 pub mod assistant_turn_restart;

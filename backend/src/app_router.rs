@@ -196,6 +196,8 @@ pub(super) fn private_cors(
         ]))
         .expose_headers([
             axum::http::HeaderName::from_static(mw::assistant_trace::TRACE_HEADER),
+            axum::http::HeaderName::from_static("x-nyxid-conversation-id"),
+            axum::http::HeaderName::from_static("x-nyxid-turn-id"),
             axum::http::HeaderName::from_static(handlers::invocation_diagnostics::HANDLE_HEADER),
             axum::http::HeaderName::from_static(handlers::invocation_diagnostics::EXPIRES_HEADER),
             axum::http::HeaderName::from_static(turn_trace::REQUEST_HEADER),

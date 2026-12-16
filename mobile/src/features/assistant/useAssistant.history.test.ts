@@ -648,11 +648,15 @@ function checkpoint(cursor: number, text: string) {
 }
 
 async function openStream(context: test.TestContext) {
-  let emit!: (event: AssistantTurnEvent) => void;
+  let emit!: Parameters<typeof streamAssistantTurn>[1];
+  let subscription!: NonNullable<Parameters<typeof streamAssistantTurn>[5]>;
+  let signal!: AbortSignal;
   let posts = 0;
-  const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
+  const x = setup({ stream: async (_request, onEvent, controller, admitted, _timeout, resume) => {
     posts++;
     emit = onEvent;
+    signal = controller.signal;
+    subscription = resume!;
     admitted?.();
     controller.signal.addEventListener("abort", () => x.terminal.reject(new Error("Disconnected")));
     await x.terminal.promise;
@@ -661,7 +665,8 @@ async function openStream(context: test.TestContext) {
   x.request(0).pending.resolve(savedHistory());
   await x.h.settle();
   const sending = x.h.value().send("Question");
-  const delta = (cursor: number, text: string) => emit({ event: "block.delta", cursor, block_id: "b", text });
+  const delta = (cursor: number, text: string) =>
+    emit({ event: "block.delta", cursor, block_id: "b", text });
   emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
   emit({ event: "message.started", role: "assistant", message_id: "live", cursor: 2 });
   emit({ event: "block.started", message_id: "live", block_id: "b", index: 0, block: { type: "text", block_id: "b", text: "" }, cursor: 3 });
@@ -672,8 +677,54 @@ async function openStream(context: test.TestContext) {
   assert.equal(x.requests.length, 1);
   delta(9, "issues.");
   assert.equal(x.request(1).id, CHAT);
-  return { ...x, sending, delta, posts: () => posts, text: () => liveReplyText(x.h.flush().live!) };
+  return { ...x, sending, delta, subscription, signal, posts: () => posts, text: () => liveReplyText(x.h.flush().live!) };
 }
+
+test("an offline gap waits for a matching checkpoint before the next live delta", async (context) => {
+  const x = await openStream(context);
+  const reader = new AbortController();
+  x.subscription.onReader!(reader);
+  x.online(false);
+  assert.ok(reader.signal.aborted);
+  assert.equal(x.signal.aborted, false);
+  const waiting = x.subscription.waitForConnection!(x.signal);
+  assert.deepEqual({ ...x.subscription.position("live-turn") }, { conversation: CHAT, cursor: null });
+  x.online(true);
+  await waiting;
+  x.requests.at(-1)!.pending.resolve(checkpoint(9, "I found two issues."));
+  await x.h.settle();
+  assert.equal(x.subscription.position("live-turn")?.cursor, 9);
+  x.delta(9, "issues.");
+  x.delta(10, " Fixed.");
+  assert.equal(x.text(), "I found two issues. Fixed.");
+  assert.equal(x.posts(), 1);
+  assert.equal(x.subscription.position("live-turn")?.cursor, 10);
+});
+
+test("leaving the chat clears an offline wait and ignores a late replay", async (context) => {
+  const x = await openStream(context);
+  x.online(false);
+  const listeners = getEventListeners(x.signal, "abort").length;
+  const waiting = x.subscription.waitForConnection!(x.signal);
+  x.route(OTHER);
+  await waiting;
+  assert.ok(x.signal.aborted);
+  assert.equal(getEventListeners(x.signal, "abort").length, listeners);
+  x.delta(8, "stale");
+  assert.equal(x.h.flush().live, undefined);
+  assert.equal(x.subscription.position("live-turn"), undefined);
+});
+
+test("a replacement turn ends the exact subscription", async (context) => {
+  const x = await openStream(context);
+  const page = checkpoint(12, "new reply");
+  page.conversation.active_turn!.turn_id = "another-turn";
+  x.request(1).pending.resolve(page);
+  await x.h.settle();
+  assert.ok(x.signal.aborted);
+  assert.equal(await x.sending, true);
+  assert.equal(x.h.value().live, undefined);
+});
 
 test("a same-cursor repair survives late duplicates and the next live delta", async (context) => {
   const x = await openStream(context);

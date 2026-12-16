@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readAssistantResponse } from "./assistantStreamReader";
+import { readTurnSubscription } from "../../../../shared/assistantTurnResume";
 import type { AssistantTurnEvent } from "./assistantTypes";
 
 const conversationId = `nyxa-${"a".repeat(32)}`;
@@ -21,6 +22,53 @@ const terminal: AssistantTurnEvent = {
   status: "completed",
   error: null,
 };
+
+test("a replica miss recovers the saved cursor and then reads the live terminal once", async () => {
+  const controller = new AbortController();
+  const headers = { "X-NyxID-Turn-Id": "turn-1", "content-type": "text/event-stream" };
+  const seen: number[] = [];
+  let cursor = 0;
+  const requests: string[] = [];
+  await readTurnSubscription(new Response(frame(start), { headers }), {
+    signal: controller.signal,
+    position: () => ({ conversation: conversationId, cursor }),
+    open: async (url) => {
+      requests.push(url);
+      if (requests.length === 1) throw { statusCode: 409 };
+      return new Response(frame(terminal), { headers });
+    },
+    refresh: async () => { cursor = 2; },
+    read: (body) => readAssistantResponse(body, (event) => {
+      cursor = event.cursor;
+      seen.push(cursor);
+    }, controller),
+  });
+  assert.deepEqual(seen, [1, 3]);
+  assert.deepEqual(requests, [1, 2].map((after) =>
+    `/assistant/nyxagent/conversations/${conversationId}/turns/turn-1/events?after_cursor=${after}`));
+});
+
+test("abort or denied access ends retries", async () => {
+  for (const denied of [false, true]) {
+    const controller = new AbortController();
+    let requests = 0;
+    const headers = { "X-NyxID-Turn-Id": "turn-1" };
+    await assert.rejects(readTurnSubscription(new Response(frame(start), { headers }), {
+      signal: controller.signal,
+      position: () => ({ conversation: conversationId, cursor: 1 }),
+      open: async () => {
+        requests++;
+        throw Object.assign(new Error("denied"), { statusCode: 403 });
+      },
+      refresh: async () => assert.fail(),
+      read: async () => {
+        if (!denied) setTimeout(() => controller.abort(), 0);
+        throw new Error("lost stream");
+      },
+    }));
+    assert.equal(requests, denied ? 1 : 0);
+  }
+});
 
 test("terminal SSE waits for native completion without canceling the body", async () => {
   let cancelled = 0;

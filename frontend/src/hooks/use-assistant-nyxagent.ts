@@ -246,6 +246,12 @@ export function useNyxAgentAssistantChat({
     if (selectedConversationId) await nyxAgentTransport.stop(selectedConversationId);
   }, [selectedConversationId]);
 
+  useEffect(() => {
+    if (enabled && selectedConversationId) {
+      return () => nyxAgentTransport.cancelResume(selectedConversationId);
+    }
+  }, [enabled, selectedConversationId]);
+
   // When any agent starts, settles or raises a request, NyxID may have woken
   // the open thread (NyxBot hears back from its specialists), so re-read it.
   // `useNyxAgentThreads` refreshes the thread lists.

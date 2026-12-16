@@ -1221,6 +1221,7 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `POST /conversations/{id}/acknowledgements/{ack_id}` | closed `{decision:"allow"|"deny"}` | acknowledgement DTO |
 | `GET /conversations/{id}/attachments/{attachment_id}` | no body | image bytes (owner only; see Tool images) |
 | `POST /turns` | closed `{conversation_id?,agent_id?,text,model?,attachment_ids?,retry_of?,acknowledgement_id?,access_mode?}` (`agent_id` for new threads; `access_mode` ignored) | NyxID SSE events |
+| `GET /conversations/{id}/turns/{turn_id}/events` | `after_cursor` is the last contiguous event applied to this reply, or zero | Read-only NyxID SSE replay followed by live events for this active turn |
 | `GET /models` | no body | `[{id,label,available,description?,input_modalities?}]` |
 
 Conversation DTO: `id,title,model,access_mode,created_at,last_message_at,message_count,
@@ -1846,6 +1847,19 @@ Reconnect and activity projection apply the same validation; an obsolete
 fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
+
+The response also identifies a resumable stream in `X-NyxID-Turn-Id`.
+After an interrupted subscription Web and mobile retry the GET serially with
+bounded backoff. Each GET rechecks feature access, conversation ownership,
+the exact running turn and its worker. It never enters turn admission.
+The worker retains up to 512 published events or 512 KiB per active stream.
+A reader that falls behind refreshes history and uses a matching saved
+reply and cursor together. A gap left by a still-open stream must be repaired
+before using that stream's cursor on a new connection. A missing local
+window (including a different replica) returns 409. A stopped or settled
+turn returns 204. Clients keep
+history polling and live invalidations available through recovery and on
+older servers. Denial, cancellation and settlement end subscription retries.
 
 Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
 Web and React Native request that conversation's history and hold the intact
