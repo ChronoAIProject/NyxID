@@ -197,6 +197,18 @@ counts. Corrections inherit the original shadow history and policy epoch. Later
 eligible facts continue through the worker. Schema 1 and measured evidence
 retain their existing shadow behavior.
 
+Each settlement call selects the oldest due validated event, breaking ties by
+receipt ID, and attempts one unfinished fact. It starts at the stored rotation
+hint and follows the event's `fact_id` order, wrapping once and skipping facts
+with a complete matching application triple. Each fact proves its own minute.
+A missing minute or a held debit can leave its siblings eligible, including a
+refund in the same correction. Success requeues the event immediately while
+facts remain. A failure requeues it immediately if an unfinished fact follows
+it in stored order. Failure at the highest unfinished index, or before selecting
+a fact, backs off for five seconds. The event finishes only after every fact
+is complete. Its final status is applied if any fact was priced and shadow
+otherwise.
+
 The worker computes the signed net change `D` in cumulative base plus tax
 across all newly applied metric revisions of the fact. Replayed revisions
 contribute zero. Available credits `A` equal the current wallet balance minus
@@ -231,9 +243,9 @@ See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ### Investigating held settlement
 
-A worker with hold-reason support stores the current fact's internal
+A worker with hold-reason support stores the latest failed attempt's internal
 `hold_reason` on each validated held event. It replaces the reason on a failed
-retry and clears it when the fact cursor advances or the event finishes. Writers
+attempt, retains it through nonterminal success, and clears it at completion. Writers
 without hold-reason support leave the field untouched. During a mixed rollout
 or after a rollback, a held row can show the previous fact's reason until a
 writer with support retries the event. If a writer without support finishes the
@@ -259,10 +271,11 @@ db.sandbox_usage_events_v1.aggregate([
 ])
 ```
 
-Use the same status filter and the selected reason to project only `stream_id`,
-`event_id`, `next_application_fact`, `hold_reason` and `next_attempt_at` for
-internal investigation. Match the receipt and inspect the epoch at the fact's
-original start or the pinned epoch for a correction.
+Use the same status filter and the selected reason to project `stream_id`,
+`event_id`, `hold_reason` and `next_attempt_at` for internal investigation.
+`next_application_fact` is a rotation hint. The warning log identifies the
+failed fact index when an attempt selected a fact. Match the receipt and inspect
+the epoch at the fact's original start or the pinned epoch for a correction.
 
 | Reason | What to check |
 | --- | --- |
@@ -676,9 +689,10 @@ after writing these units does not make rollback to old readers safe.
 Before enabling raw Sandbox debit, include all serving API processes, delivery
 and reconciliation workers, and provider balance writers sharing the database
 in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v1`. Raw financial work requires fresh
-observations matching the complete declared roster and durable capability
-activation. The first raw financial transaction writes the permanent
+`billing:sandbox-raw-finance-v2`. Keep debit disabled through drain and until
+fresh observations match the complete v2 roster and the capability is durably
+activated. Cursor rotation, shadow settlement, delivery and balance publication
+for marked wallets require this fleet evidence. The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v1` floor. Refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay
 below the financial floor.
@@ -686,13 +700,14 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks the raw financial capability. This
+any image with a candidate that lacks v2, including a v1 candidate. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on the durable floor, defensive
 raw financial data indicators, or unknown state. The refusal persists after
-either raw switch is turned off and after the delivery queue drains.
-No historical usage is backcharged.
+either raw switch is turned off and after the delivery queue drains. Keep debit
+disabled throughout a clean downgrade. Resume partially settled events under
+v2 with their existing evidence and floor. No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

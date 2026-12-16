@@ -40,11 +40,25 @@ async fn stored(f: &Fixture, event: &Value) -> Document {
 }
 
 async fn check_hold(f: &Fixture, stream: &Stream, event: &Value, reason: Reason) {
+    check_hold_at(f, stream, event, reason, 0, true).await;
+}
+
+async fn check_hold_at(
+    f: &Fixture,
+    stream: &Stream,
+    event: &Value,
+    reason: Reason,
+    cursor: u32,
+    backs_off: bool,
+) {
     retry_raw_event(f, event["event_id"].as_str().unwrap()).await;
-    assert_held(f, stream, event).await;
+    assert_held_at(f, stream, event, cursor).await;
     let held = stored(f, event).await;
     assert_eq!(held.get_str("hold_reason").unwrap(), reason.as_str());
-    assert!(held.get_datetime("next_attempt_at").unwrap() > &bson::DateTime::now());
+    assert_eq!(
+        held.get_datetime("next_attempt_at").unwrap() > &bson::DateTime::now(),
+        backs_off
+    );
 }
 
 #[tokio::test]
@@ -226,7 +240,7 @@ async fn hold_reasons_cover_proof_and_commit() {
 }
 
 #[tokio::test]
-async fn hold_reason_tracks_only_the_current_fact() {
+async fn hold_reason_keeps_latest_failure_until_completion() {
     let f = fixture("sandbox_hold_current_fact").await;
     let stream = Stream::open(&f).await;
     stream.first_epoch(&f).await;
@@ -247,11 +261,16 @@ async fn hold_reason_tracks_only_the_current_fact() {
     let epoch = doc! {"policy_epoch":FIRST_EPOCH};
     set_fields(&f, POLICY_EPOCHS, epoch.clone(), doc! {"stream_fences":[]}).await;
     let stale = event_row(&f, &event).await;
-    check_hold(&f, &stream, &event, Reason::StreamMissing).await;
+    check_hold_at(&f, &stream, &event, Reason::StreamMissing, 1, false).await;
     let first = stored(&f, &event).await;
-    hold::persist(&f.db.collection(EVENTS), &stale, Reason::InternalRetry)
-        .await
-        .unwrap();
+    hold::persist(
+        &f.db.collection(EVENTS),
+        &stale,
+        Reason::InternalRetry,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(stored(&f, &event).await, first);
     let receipt = sandbox_usage::custody::receipt(&f.db, &stream.producer, event_id)
         .await
@@ -293,7 +312,11 @@ async fn hold_reason_tracks_only_the_current_fact() {
     .await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
     let advanced = stored(&f, &event).await;
-    assert!(!advanced.contains_key("hold_reason"));
+    assert_eq!(
+        advanced.get_str("hold_reason").unwrap(),
+        "namespace_mismatch"
+    );
+    assert_eq!(advanced.get_str("financial_status").unwrap(), "held");
     assert_eq!(event_row(&f, &event).await.next_application_fact, 1);
 
     set_fields(&f, POLICY_EPOCHS, epoch.clone(), doc! {"stream_fences":[]}).await;
@@ -332,7 +355,7 @@ async fn hold_reason_tracks_only_the_current_fact() {
     assert!(shutdown.begin_drain().is_some());
     acknowledge.send(()).unwrap();
     worker.await.unwrap();
-    assert_eq!(event_row(&f, &event).await.next_application_fact, 1);
+    assert_eq!(event_row(&f, &event).await.next_application_fact, 0);
     assert_eq!(
         stored(&f, &event).await.get_str("hold_reason").unwrap(),
         "stream_missing"

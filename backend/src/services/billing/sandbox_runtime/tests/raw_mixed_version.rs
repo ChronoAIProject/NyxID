@@ -23,6 +23,7 @@ use nyxid_core::models::sandbox_usage::{
 };
 use serde_json::{Value, json};
 
+mod cursor_replica;
 mod fleet_assertions;
 use fleet_assertions::{assert_held, make_fact_due, wallet_document};
 
