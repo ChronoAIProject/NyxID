@@ -3201,6 +3201,8 @@ async fn a_mixed_page_reads_each_referenced_collection_once() {
         .unwrap();
     assert_eq!(automation.actor.actor_type, "automation");
     assert_eq!(automation.actor.name, "Nightly");
+    assert_eq!(automation.source.trigger_id.as_ref(), Some(&trigger));
+    assert_eq!(automation.source.run_id.as_ref(), Some(&run));
     let finds = finds.lock().unwrap();
     assert_eq!(
         finds

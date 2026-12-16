@@ -1155,7 +1155,7 @@ async fn settle_notification_result(
                             state.fcm_auth.as_deref(),
                             state.apns_auth.as_deref(),
                             &channel,
-                            &run.label,
+                            run,
                             failure.as_deref().unwrap_or(text),
                             &row.id,
                         ),

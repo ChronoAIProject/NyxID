@@ -5,6 +5,22 @@ export type NotificationLinkConfig = {
 const string = (value: unknown) =>
   typeof value === "string" && value.trim() ? value.trim() : undefined;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function notificationRunTarget(
+  kind: unknown,
+  triggerId: unknown,
+  runId: unknown,
+) {
+  if (
+    (kind === "automation_result" || kind === "automation_problem") &&
+    typeof triggerId === "string" && UUID.test(triggerId) &&
+    typeof runId === "string" && UUID.test(runId)
+  )
+    return { kind: "automationRun", triggerId, runId } as const;
+  return null;
+}
+
 /** Normalize server browser destinations before passing them to the native router. */
 export function nativeNotificationUrl(
   value: string | null | undefined,
@@ -65,6 +81,9 @@ export function notificationDestination(
       continue;
     visited.add(current);
     const row = current as Record<string, unknown>;
+    const run = notificationRunTarget(row.type, row.trigger_id, row.run_id);
+    if (run)
+      return `${config.scheme}://automations/${run.triggerId}/runs/${run.runId}`;
     const conversation = string(row.conversation_id) ?? string(row.thread_id);
     const group =
       string(row.group_id) ??
