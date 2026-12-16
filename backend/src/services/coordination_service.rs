@@ -233,9 +233,14 @@ impl ClusterLeaseRuntime {
     {
         let renewal = async {
             let mut deadline = lease_deadline(token.dispatched_at, self.ttl);
-            let mut ticks = tokio::time::interval(self.renew_interval);
+            if Instant::now() >= deadline {
+                return;
+            }
+            let mut ticks = tokio::time::interval_at(
+                token.dispatched_at + self.renew_interval,
+                self.renew_interval,
+            );
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticks.tick().await;
             loop {
                 if within_lease(deadline, ticks.tick()).await.is_none() {
                     return;
@@ -1426,12 +1431,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn acquisition_delay_counts_even_before_the_first_renewal_tick() {
+    async fn expired_acquisition_never_enters_work() {
+        let (runtime, token) = lease();
+        advance(runtime.ttl + Duration::from_secs(1)).await;
+        let mut entries = 0;
+        let result = runtime
+            .run_with_renewal(&token, async { entries += 1 }, || {
+                std::future::ready(Ok(true))
+            })
+            .await;
+        assert_eq!(result, None);
+        assert_eq!(entries, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_acquisition_renews_on_the_dispatch_schedule() {
         let (runtime, token) = lease();
         advance(runtime.ttl - Duration::from_secs(1)).await;
         let result = runtime
-            .run_with_renewal(&token, tokio::time::sleep(Duration::from_secs(1)), || {
-                std::future::ready(Ok(true))
+            .run_with_renewal(&token, std::future::pending::<()>(), || {
+                std::future::ready(Ok(false))
             })
             .await;
         assert_eq!(result, None);

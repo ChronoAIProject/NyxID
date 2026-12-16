@@ -15,6 +15,8 @@ use crate::errors::{AppError, AppResult};
 use crate::models::channel_bot::{COLLECTION_NAME, ChannelBot};
 
 const LEASE_SECS: i64 = 90;
+const POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
+const FINAL_WRITE_LIMIT: Duration = Duration::from_secs(5);
 pub const ERROR_THRESHOLD: u32 = 5;
 
 pub async fn sweep(state: &crate::AppState) -> AppResult<()> {
@@ -76,9 +78,12 @@ fn due_filter(
 }
 
 async fn finish_renewal<W, R>(
+    poll_deadline: Instant,
+    lease_deadline: Instant,
     work: impl std::future::Future<Output = W>,
     renewal: impl std::future::Future<Output = R>,
-) -> (R, Option<W>) {
+) -> (Option<R>, Option<W>) {
+    let renewal = within_lease(poll_deadline.min(lease_deadline), renewal);
     tokio::pin!(renewal);
     tokio::select! {
         biased;
@@ -98,10 +103,25 @@ async fn completed_poll_waits_for_the_new_cursor_fence() {
         finished.notified().await;
         "new fence"
     };
-    let result = tokio::time::timeout(Duration::from_secs(1), finish_renewal(work, renewal))
-        .await
-        .unwrap();
-    assert_eq!(result, ("new fence", Some("cursor")));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let result = finish_renewal(deadline, deadline, work, renewal).await;
+    assert_eq!(result, (Some("new fence"), Some("cursor")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_renewal_ends_at_the_earlier_poll_or_lease_limit() {
+    for (poll, lease) in [(1, 3), (3, 1)] {
+        let start = Instant::now();
+        let result = finish_renewal(
+            start + Duration::from_secs(poll),
+            start + Duration::from_secs(lease),
+            std::future::ready("cursor"),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!(result, (None, Some("cursor")));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
 }
 
 pub(crate) async fn poll_bot(
@@ -193,7 +213,8 @@ pub(crate) async fn poll_bot(
         Ok(outcome)
     };
     let result = {
-        let work = super::job_health::bounded_wait(Duration::from_secs(15 * 60), work);
+        let poll_deadline = Instant::now() + POLL_LIMIT;
+        let work = super::job_health::bounded_wait(POLL_LIMIT, work);
         tokio::pin!(work);
         let mut renew = tokio::time::interval(Duration::from_secs(20));
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -208,14 +229,15 @@ pub(crate) async fn poll_bot(
             let started = Instant::now();
             let next =
                 bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(LEASE_SECS));
-            let update = within_lease(deadline, async {
+            let update = async {
                 collection.update_one(doc! { "_id": &bot.id, "is_active": true, "status": "active", "connection_id": &bot.connection_id,
                     "poll_lease_until": { "$eq": lease_until, "$gt": bson::DateTime::now() } },
                     doc! { "$set": { "poll_lease_until": next } }).await
-            });
+            };
             // The expiry is also the cursor write fence. If work finishes
             // during the update, resolve that write before using the fence.
-            let (reply, finished) = Box::pin(finish_renewal(&mut work, update)).await;
+            let (reply, finished) =
+                Box::pin(finish_renewal(poll_deadline, deadline, &mut work, update)).await;
             if !matches!(reply, Some(Ok(result)) if result.modified_count == 1) {
                 break None;
             }
@@ -293,19 +315,35 @@ pub(crate) async fn poll_bot(
         set.insert("status", "failed");
         set.insert("updated_at", bson::DateTime::now());
     }
-    let committed = collection
-        .update_one(active_fence, doc! { "$set": set })
-        .await;
-    let released = collection
-        .update_one(fence, doc! { "$set": { "poll_lease_until": null } })
-        .await;
+    // A delayed command must still match the exact, live expiry on the server.
+    active_fence.insert("$expr", doc! {"$gt":["$poll_lease_until","$$NOW"]});
+    let write_deadline = deadline.min(Instant::now() + FINAL_WRITE_LIMIT);
+    let committed = within_lease(write_deadline, async {
+        collection
+            .update_one(active_fence, doc! { "$set": set })
+            .await
+    })
+    .await
+    .ok_or_else(lost)?;
+    let released = within_lease(write_deadline, async {
+        collection
+            .update_one(fence, doc! { "$set": { "poll_lease_until": null } })
+            .await
+    })
+    .await
+    .ok_or_else(lost)?;
     let committed = committed?;
     released?;
     release.completed();
     if committed.modified_count > 0 {
         super::job_health::checkpoint(poll_succeeded);
         if let Some((code, cause)) = failure {
-            super::channel_credentials::audit_failure(&state.db, &bot, code, &cause).await;
+            within_lease(
+                write_deadline,
+                super::channel_credentials::audit_failure(&state.db, &bot, code, &cause),
+            )
+            .await
+            .ok_or_else(lost)?;
         }
     }
     Ok(())
