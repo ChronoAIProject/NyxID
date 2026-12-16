@@ -253,7 +253,7 @@ async fn reauthorization_request_command_counts() {
         "REAUTHORITY_REQUEST count={} commands={commands:?}",
         commands.len()
     );
-    assert_eq!(commands.len(), 30, "one pass over the scoped catalog");
+    assert_eq!(commands.len(), 29, "one pass over the scoped catalog");
     for (command, collection) in [
         ("insert", "security_effect_intents"),
         ("commitTransaction", ""),

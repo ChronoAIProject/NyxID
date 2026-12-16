@@ -1,14 +1,22 @@
-use std::sync::Arc;
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Extension, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request},
     http::{Method, header},
-    middleware::{self as axum_mw, Next},
+    middleware as axum_mw,
     response::Response,
+    routing::Route,
 };
-use tower::{Layer, ServiceExt};
-use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+use futures::future::Either;
+use tower::{Layer, Service, layer::layer_fn};
+use tower_http::cors::{
+    AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, Cors, CorsLayer,
+};
 
 use crate::{AppState, config::AppConfig, handlers, mw, routes, turn_trace};
 
@@ -39,7 +47,7 @@ pub(crate) fn build(state: AppState) -> Router {
 
     let csrf_state = state.clone();
     let private_api = private_api
-        .layer(axum_mw::from_fn_with_state(cors, apply_private_cors))
+        .layer(layer_fn(move |inner| PrivateCors(cors.layer(inner))))
         .layer(axum_mw::from_fn_with_state(
             csrf_state,
             mw::csrf::browser_csrf_middleware,
@@ -102,26 +110,33 @@ pub(crate) fn build(state: AppState) -> Router {
         .layer(axum_mw::map_request(handlers::proxy::ingress::stamp))
 }
 
-async fn apply_private_cors(
-    State(cors): State<CorsLayer>,
-    request: Request,
-    next: Next,
-) -> Response {
-    // tower-http terminates every OPTIONS request before running the route.
-    // Keep producer discovery on the existing private middleware stack.
-    if request.method() == Method::OPTIONS
-        && request.uri().path() == "/api/v1/billing/sandboxes/usage-events"
-        && !request.headers().contains_key(header::ORIGIN)
-        && !request
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
-    {
-        return next.run(request).await;
+#[derive(Clone)]
+struct PrivateCors(Cors<Route>);
+
+impl Service<Request> for PrivateCors {
+    type Response = Response;
+    type Error = Infallible;
+    type Future =
+        Either<<Route as Service<Request>>::Future, <Cors<Route> as Service<Request>>::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Service::<Request>::poll_ready(&mut self.0, cx)
     }
 
-    match cors.layer(next).oneshot(request).await {
-        Ok(response) => response,
-        Err(never) => match never {},
+    fn call(&mut self, request: Request) -> Self::Future {
+        // tower-http terminates every OPTIONS request. Discovery needs the
+        // same ready inner route so its authentication and handler can run.
+        if request.method() == Method::OPTIONS
+            && request.uri().path() == "/api/v1/billing/sandboxes/usage-events"
+            && !request.headers().contains_key(header::ORIGIN)
+            && !request
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+        {
+            Either::Left(self.0.get_mut().call(request))
+        } else {
+            Either::Right(self.0.call(request))
+        }
     }
 }
 

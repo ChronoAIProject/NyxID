@@ -423,5 +423,5 @@ async fn admission_commands_chat() {
 }
 #[tokio::test]
 async fn admission_commands_mcp() {
-    Box::pin(admission_case(Route::Mcp, 29)).await;
+    Box::pin(admission_case(Route::Mcp, 28)).await;
 }

@@ -92,14 +92,23 @@ pub fn untrusted(endpoint: &McpToolEndpoint) -> Option<Projection> {
     }
 }
 
-pub(super) fn inputs(endpoint: &McpToolEndpoint) -> Value {
-    json!({
-        "method":endpoint.method.to_ascii_uppercase(), "path":endpoint.path,
-        "target":endpoint.target_id, "parameters":endpoint.parameters,
-        "content_type":endpoint.request_content_type.as_deref().map(super::content_type::normalize_content_type),
-        "schema":endpoint.request_body_schema,"required":endpoint.request_body_required,
-        "async":endpoint.async_operation,
-    })
+pub(super) fn same_inputs(a: &McpToolEndpoint, b: &McpToolEndpoint) -> bool {
+    let content_type = |ep: &McpToolEndpoint| {
+        ep.request_content_type
+            .as_deref()
+            .map(super::content_type::normalize_content_type)
+    };
+    // Absent optional JSON fields and explicit null have the same wire value.
+    a.method.eq_ignore_ascii_case(&b.method)
+        && a.path == b.path
+        && a.target_id == b.target_id
+        && a.parameters.as_ref().unwrap_or(&Value::Null)
+            == b.parameters.as_ref().unwrap_or(&Value::Null)
+        && content_type(a) == content_type(b)
+        && a.request_body_schema.as_ref().unwrap_or(&Value::Null)
+            == b.request_body_schema.as_ref().unwrap_or(&Value::Null)
+        && a.request_body_required == b.request_body_required
+        && a.async_operation == b.async_operation
 }
 
 fn validate_mark(mark: &Value, schema: &Value) -> Option<AttachmentInput> {
@@ -130,71 +139,16 @@ fn validate_mark(mark: &Value, schema: &Value) -> Option<AttachmentInput> {
     Some(contract)
 }
 
-/// Reconstruct authority from the compiled overlay and resolved SYSTEM catalog
-/// identity. The sync parser supplies the same normalized target/origin selector
-/// as it persists; no caller-supplied mark or general catalog flag is trusted.
-pub fn stored_projection(
-    catalog: Option<&DownstreamService>,
-    endpoint: &McpToolEndpoint,
-) -> Option<Projection> {
-    if super::lark_base_attachment_read::candidate(endpoint) {
-        return Some(
-            if super::lark_base_attachment_read::trusted(catalog, endpoint) {
-                Projection::BaseAttachmentRead
-            } else {
-                Projection::Refused
-            },
-        );
-    }
-    if let Some(kind) = super::lark_im_tool::stored(catalog, endpoint) {
-        return Some(Projection::Im(kind));
-    }
-    let candidate = untrusted(endpoint)?;
-    let trusted = (|| {
-        let service = catalog?;
-        if service.created_by != "system"
-            || service.tools_manager_created
-            || !matches!(
-                catalog_spec_registry::spec_key_for_slug(&service.slug),
-                Some("lark" | "lark-bot")
-            )
-        {
-            return None;
-        }
-        let spec = catalog_spec_registry::spec_for_slug(&service.slug)?;
-        let compiled = catalog_spec_sync::destination_endpoint_inputs(service, &spec)
-            .ok()?
-            .into_iter()
-            .find(|input| input.name == endpoint.name)?;
-        let expected = McpToolEndpoint {
-            async_operation: compiled.async_operation,
-            target_id: compiled.target_id,
-            name: compiled.name,
-            method: compiled.method,
-            path: compiled.path,
-            parameters: compiled.parameters,
-            request_body_schema: compiled.request_body_schema,
-            request_content_type: compiled.request_content_type,
-            request_body_required: compiled.request_body_required,
-            ..Default::default()
-        };
-        if inputs(endpoint) != inputs(&expected) {
-            return None;
-        }
-        let mark = &spec["paths"][&expected.path][expected.method.to_ascii_lowercase()][MARK];
-        let contract = validate_mark(mark, expected.request_body_schema.as_ref()?)?;
-        Some(Projection::Stored(contract))
-    })();
-    Some(trusted.unwrap_or(candidate))
+/// One overlay per projection batch. Destination mapping depends on the
+/// current service, and each stored row must still match its own contract.
+pub(super) struct StoredOverlay<'a> {
+    pub(super) catalog: &'a DownstreamService,
+    pub(super) spec: std::sync::Arc<Value>,
+    endpoints: Vec<McpToolEndpoint>,
 }
 
-/// Composite authority requires the complete stored dependency set. A caller
-/// loading just the reserved endpoint retains the refusal projection.
-pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [McpToolEndpoint]) {
-    for endpoint in endpoints.iter_mut() {
-        endpoint.attachment_input = stored_projection(catalog, endpoint);
-    }
-    let managed = (|| {
+impl<'a> StoredOverlay<'a> {
+    pub(super) fn load(catalog: Option<&'a DownstreamService>) -> Option<Self> {
         let catalog = catalog.filter(|catalog| {
             catalog.created_by == "system"
                 && !catalog.tools_manager_created
@@ -204,7 +158,80 @@ pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [
                 )
         })?;
         let spec = catalog_spec_registry::spec_for_slug(&catalog.slug)?;
-        let compiled = catalog_spec_sync::destination_endpoint_inputs(catalog, &spec).ok()?;
+        let endpoints = catalog_spec_sync::destination_endpoint_inputs(catalog, &spec)
+            .ok()?
+            .into_iter()
+            .map(|input| McpToolEndpoint {
+                name: input.name,
+                method: input.method,
+                path: input.path,
+                target_id: input.target_id,
+                parameters: input.parameters,
+                request_body_schema: input.request_body_schema,
+                request_content_type: input.request_content_type,
+                request_body_required: input.request_body_required,
+                response: input.response,
+                async_operation: input.async_operation,
+                ..Default::default()
+            })
+            .collect();
+        Some(Self {
+            catalog,
+            spec,
+            endpoints,
+        })
+    }
+
+    pub(super) fn endpoint(&self, name: &str) -> Option<&McpToolEndpoint> {
+        self.endpoints.iter().find(|endpoint| endpoint.name == name)
+    }
+}
+
+pub fn stored_projection(
+    catalog: Option<&DownstreamService>,
+    endpoint: &McpToolEndpoint,
+) -> Option<Projection> {
+    project(StoredOverlay::load(catalog).as_ref(), endpoint)
+}
+
+fn project(overlay: Option<&StoredOverlay<'_>>, endpoint: &McpToolEndpoint) -> Option<Projection> {
+    if super::lark_base_attachment_read::candidate(endpoint) {
+        return Some(
+            if super::lark_base_attachment_read::matches_overlay(overlay, endpoint) {
+                Projection::BaseAttachmentRead
+            } else {
+                Projection::Refused
+            },
+        );
+    }
+    if let Some(kind) = super::lark_im_tool::stored(overlay, endpoint) {
+        return Some(Projection::Im(kind));
+    }
+    let candidate = untrusted(endpoint)?;
+    let trusted = (|| {
+        let overlay = overlay?;
+        let expected = overlay.endpoint(&endpoint.name)?;
+        if !same_inputs(endpoint, expected) {
+            return None;
+        }
+        let mark =
+            &overlay.spec["paths"][&expected.path][expected.method.to_ascii_lowercase()][MARK];
+        let contract = validate_mark(mark, expected.request_body_schema.as_ref()?)?;
+        Some(Projection::Stored(contract))
+    })();
+    Some(trusted.unwrap_or(candidate))
+}
+
+/// Composite authority requires the complete stored dependency set. A caller
+/// loading just the reserved endpoint retains the refusal projection.
+pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [McpToolEndpoint]) {
+    let overlay = StoredOverlay::load(catalog);
+    for endpoint in endpoints.iter_mut() {
+        endpoint.attachment_input = project(overlay.as_ref(), endpoint);
+    }
+    let managed = (|| {
+        let overlay = overlay.as_ref()?;
+        let spec = &overlay.spec;
         let mut mark: ManagedOperation = serde_json::from_value(
             spec["paths"][COMPOSITE_PATH]["post"]["x-nyxid-managed-operation"].clone(),
         )
@@ -229,20 +256,8 @@ pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [
             if matches.next().is_some() {
                 return None;
             }
-            let expected = compiled.iter().find(|endpoint| endpoint.name == name)?;
-            let expected = McpToolEndpoint {
-                name: expected.name.clone(),
-                method: expected.method.clone(),
-                path: expected.path.clone(),
-                target_id: expected.target_id.clone(),
-                parameters: expected.parameters.clone(),
-                request_body_schema: expected.request_body_schema.clone(),
-                request_content_type: expected.request_content_type.clone(),
-                request_body_required: expected.request_body_required,
-                async_operation: expected.async_operation.clone(),
-                ..Default::default()
-            };
-            if inputs(actual) != inputs(&expected) {
+            let expected = overlay.endpoint(name)?;
+            if !same_inputs(actual, expected) {
                 return None;
             }
             if name != COMPOSITE_OPERATION {
@@ -676,6 +691,58 @@ mod tests {
         })
         .collect();
         (catalog, endpoints)
+    }
+
+    #[test]
+    fn input_comparison_preserves_wire_normalization() {
+        let a = McpToolEndpoint {
+            method: "POST".into(),
+            request_content_type: Some("application/json".into()),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.method = "post".into();
+        b.request_content_type = Some("application/json; charset=utf-8".into());
+        b.parameters = Some(Value::Null);
+        b.request_body_schema = Some(Value::Null);
+        assert!(same_inputs(&a, &b));
+        b.parameters = Some(json!([]));
+        assert!(!same_inputs(&a, &b));
+        b.parameters = None;
+        b.request_body_schema = Some(json!({}));
+        assert!(!same_inputs(&a, &b));
+    }
+
+    #[test]
+    fn stored_projection_batch_compiles_once_and_rechecks_live_inputs() {
+        let (mut catalog, mut rows) = composite_endpoints("api-lark");
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|row| stored_projection(Some(&catalog), row))
+            .collect();
+        let before = catalog_spec_sync::HOSTED_COMPILATIONS.get();
+        stored_projections(Some(&catalog), &mut rows);
+        assert_eq!(catalog_spec_sync::HOSTED_COMPILATIONS.get() - before, 1);
+        for (row, projection) in rows.iter().zip(expected) {
+            if row.name != COMPOSITE_OPERATION {
+                assert_eq!(row.attachment_input, projection, "{}", row.name);
+            }
+        }
+        let upload = rows
+            .iter()
+            .position(|row| row.name == UPLOAD_OPERATION)
+            .unwrap();
+        assert!(matches!(
+            rows[upload].attachment_input,
+            Some(Projection::Stored(_))
+        ));
+        rows[upload].request_body_required = !rows[upload].request_body_required;
+        stored_projections(Some(&catalog), &mut rows);
+        assert_eq!(rows[upload].attachment_input, Some(Projection::Refused));
+        rows[upload].request_body_required = !rows[upload].request_body_required;
+        catalog.created_by = "user".into();
+        stored_projections(Some(&catalog), &mut rows);
+        assert_eq!(rows[upload].attachment_input, Some(Projection::Refused));
     }
 
     #[test]

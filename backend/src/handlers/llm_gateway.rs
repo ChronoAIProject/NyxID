@@ -2356,13 +2356,12 @@ async fn resolve_provider_slug_with_fallback(
             return Ok(primary_slug.to_string());
         }
         // A new-path BYOK connection may not have a legacy provider token.
-        if crate::services::user_service_service::find_by_catalog_service_id(
+        if crate::services::user_service_service::has_active_catalog_connection(
             db,
             user_id,
             &service.id,
         )
         .await?
-        .is_some()
         {
             return Ok(primary_slug.to_string());
         }

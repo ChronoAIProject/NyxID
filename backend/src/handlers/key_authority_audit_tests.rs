@@ -592,7 +592,7 @@ async fn key_authority_request_command_counts() {
             Case::Operations => 17,
             // Both scoped catalogs cover every allowed ID in one pass.
             // The personal erasure fence still precedes the key insert.
-            Case::Provision => 51,
+            Case::Provision => 49,
             Case::Grant => 4,
             // The new key insert passes the personal erasure fence (#2859)
             // and catalog authority is checked before credential use (CASA).
