@@ -635,6 +635,19 @@ impl PlatformAdapter for XAdapter {
         }
     }
 
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        if activity == Some("encrypted_chat") {
+            (event.len() == 36 && uuid::Uuid::parse_str(event).is_ok())
+                .then_some(("x-chat-inbound", event))
+        } else {
+            numeric_id(event).then_some(("x-inbound", event))
+        }
+    }
+
     fn platform_id(&self) -> &str {
         "x"
     }

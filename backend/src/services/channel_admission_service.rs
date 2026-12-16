@@ -8,60 +8,50 @@ use crate::models::channel_message::ChannelMessage;
 use crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME;
 use bson::{Document, doc};
 
-fn admission_key(message: &ChannelMessage) -> AppResult<(&'static str, String, &str)> {
-    let event = message.platform_message_id.as_deref().unwrap_or_default();
-    let namespace = match message.platform.as_str() {
-        "messenger" | "instagram" if super::channel_delivery_service::valid_message_id(event) => {
-            "meta-inbox-inbound"
-        }
-        "lark" | "feishu" if !event.is_empty() && event.len() <= 512 => "lark-inbound",
-        "discord" if super::discord_gateway::valid_message_id(event) => "discord-inbound",
-        "whatsapp" if super::channel_delivery_service::valid_message_id(event) => {
-            "whatsapp-inbound"
-        }
-        "x" if message
-            .activity
-            .as_ref()
-            .is_some_and(|activity| activity.kind == "encrypted_chat")
-            && event.len() == 36
-            && uuid::Uuid::parse_str(event).is_ok() =>
-        {
-            "x-chat-inbound"
-        }
-        "x" if message
-            .activity
-            .as_ref()
-            .is_none_or(|activity| activity.kind != "encrypted_chat")
-            && !event.is_empty()
-            && event.len() <= 32
-            && event.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            "x-inbound"
-        }
-        _ => {
-            return Err(AppError::ValidationError(
-                "Invalid channel message identity".into(),
-            ));
-        }
-    };
-    let scope = serde_json::to_string(&(&message.channel_bot_id, &message.user_id))
-        .map_err(|_| AppError::Internal("Unable to encode message admission".into()))?;
-    Ok((namespace, scope, event))
+use super::channel_platform::PlatformAdapter;
+
+struct AdmissionKey<'a> {
+    namespace: &'static str,
+    scope: String,
+    event: &'a str,
 }
 
-pub(crate) async fn claim(
-    db: &mongodb::Database,
-    message: &ChannelMessage,
-) -> AppResult<EventDedupClaimResult> {
-    let (namespace, scope, event) = admission_key(message)?;
-    EventDedupStore::claim(
-        db,
+fn admission_key<'a>(
+    adapter: &dyn PlatformAdapter,
+    message: &'a ChannelMessage,
+) -> AppResult<AdmissionKey<'a>> {
+    let (namespace, event) = message
+        .platform_message_id
+        .as_deref()
+        .filter(|_| adapter.platform_id() == message.platform)
+        .and_then(|event| {
+            adapter.inbound_identity(event, message.activity.as_ref().map(|a| a.kind.as_str()))
+        })
+        .ok_or_else(|| AppError::ValidationError("Invalid channel message identity".into()))?;
+    let scope = serde_json::to_string(&(&message.channel_bot_id, &message.user_id))
+        .map_err(|_| AppError::Internal("Unable to encode message admission".into()))?;
+    Ok(AdmissionKey {
         namespace,
-        &scope,
+        scope,
         event,
-        std::time::Duration::from_secs(30),
-    )
-    .await
+    })
+}
+
+impl AdmissionKey<'_> {
+    async fn claim(&self, db: &mongodb::Database) -> AppResult<EventDedupClaimResult> {
+        EventDedupStore::claim(
+            db,
+            self.namespace,
+            &self.scope,
+            self.event,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+    }
+
+    async fn committed(&self, db: &mongodb::Database) -> AppResult<bool> {
+        EventDedupStore::is_committed(db, self.namespace, &self.scope, self.event).await
+    }
 }
 
 pub(crate) async fn admit(
@@ -160,11 +150,12 @@ async fn admit_fenced(
     result.map_err(super::api_key_mutation_service::map_transaction_error)
 }
 
-pub(crate) async fn store(
+pub(crate) async fn store_atomic(
+    adapter: &dyn PlatformAdapter,
     db: &mongodb::Database,
     message: ChannelMessage,
 ) -> AppResult<Option<ChannelMessage>> {
-    match claim(db, &message).await? {
+    match admission_key(adapter, &message)?.claim(db).await? {
         EventDedupClaimResult::Duplicate => Ok(None),
         EventDedupClaimResult::Claimed(claim) => {
             Ok(admit(db, &claim, &message).await?.then_some(message))
@@ -175,17 +166,18 @@ pub(crate) async fn store(
 /// A poll can skip a routed item only after durable admission. A competing
 /// claim and a failed transaction fence can both leave no committed marker.
 pub(crate) async fn store_polled(
+    adapter: &dyn PlatformAdapter,
     db: &mongodb::Database,
     message: ChannelMessage,
 ) -> AppResult<Option<ChannelMessage>> {
-    if let EventDedupClaimResult::Claimed(claim) = claim(db, &message).await? {
+    let key = admission_key(adapter, &message)?;
+    if let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? {
         if admit(db, &claim, &message).await? {
             return Ok(Some(message));
         }
         let _ = EventDedupStore::release(db, &claim).await;
     }
-    let (namespace, scope, event) = admission_key(&message)?;
-    if EventDedupStore::is_committed(db, namespace, &scope, event).await? {
+    if key.committed(db).await? {
         Ok(None)
     } else {
         Err(AppError::ChannelPlatformError(
@@ -194,7 +186,8 @@ pub(crate) async fn store_polled(
     }
 }
 
-pub(crate) async fn store_discord(
+pub(crate) async fn store_gateway(
+    adapter: &dyn PlatformAdapter,
     db: &mongodb::Database,
     message: ChannelMessage,
     fence: &super::discord_gateway::Fence,
@@ -207,9 +200,10 @@ pub(crate) async fn store_discord(
             "Discord Gateway admission scope mismatch".into(),
         ));
     }
-    match claim(db, &message).await? {
+    let key = admission_key(adapter, &message)?;
+    match key.claim(db).await? {
         EventDedupClaimResult::Duplicate => {
-            if discord_committed(db, &message).await? {
+            if key.committed(db).await? {
                 Ok(None)
             } else {
                 Err(AppError::ChannelPlatformError(
@@ -220,7 +214,7 @@ pub(crate) async fn store_discord(
         EventDedupClaimResult::Claimed(claim) => {
             if admit_fenced(db, &claim, &message, Some(fence)).await? {
                 Ok(Some(message))
-            } else if discord_committed(db, &message).await? {
+            } else if key.committed(db).await? {
                 Ok(None)
             } else {
                 // A stale holder or expired admission claim is not delivery.
@@ -234,16 +228,46 @@ pub(crate) async fn store_discord(
     }
 }
 
-async fn discord_committed(db: &mongodb::Database, message: &ChannelMessage) -> AppResult<bool> {
-    let scope = serde_json::to_string(&(&message.channel_bot_id, &message.user_id))
-        .map_err(|_| AppError::Internal("Unable to encode message admission".into()))?;
-    EventDedupStore::is_committed(
+#[cfg(test)]
+pub(crate) async fn store_discord(
+    db: &mongodb::Database,
+    message: ChannelMessage,
+    fence: &super::discord_gateway::Fence,
+) -> AppResult<Option<ChannelMessage>> {
+    store_gateway(
+        &super::channel_adapters::discord::DiscordAdapter::default(),
         db,
-        "discord-inbound",
-        &scope,
-        message.platform_message_id.as_deref().unwrap_or_default(),
+        message,
+        fence,
     )
     .await
+}
+
+#[cfg(test)]
+fn test_adapter(message: &ChannelMessage) -> Box<dyn PlatformAdapter> {
+    super::channel_adapters::resolve_adapter(
+        &message.platform,
+        &std::sync::Arc::new(super::provider_token_exchange_service::TokenExchangeCache::new()),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) async fn claim(
+    db: &mongodb::Database,
+    message: &ChannelMessage,
+) -> AppResult<EventDedupClaimResult> {
+    admission_key(test_adapter(message).as_ref(), message)?
+        .claim(db)
+        .await
+}
+
+#[cfg(test)]
+pub(crate) async fn store(
+    db: &mongodb::Database,
+    message: ChannelMessage,
+) -> AppResult<Option<ChannelMessage>> {
+    store_atomic(test_adapter(&message).as_ref(), db, message).await
 }
 
 pub(super) async fn fence_owner(
@@ -465,6 +489,58 @@ mod tests {
             &uuid::Uuid::new_v4().to_string(),
         )
     }
+    #[test]
+    fn inbound_identity_preserves_provider_namespaces_and_raw_ids() {
+        let uuid = "12345678-1234-1234-1234-123456789ABC";
+        for (platform, event, encrypted, expected) in [
+            ("x", "000123", false, Some("x-inbound")),
+            ("x", uuid, false, None),
+            ("x", uuid, true, Some("x-chat-inbound")),
+            ("x", "123", true, None),
+            (
+                "discord",
+                "123456789012345678",
+                false,
+                Some("discord-inbound"),
+            ),
+            ("discord", "18446744073709551616", false, None),
+            ("whatsapp", "wamid.1", false, Some("whatsapp-inbound")),
+            ("whatsapp", "a b", false, None),
+            ("messenger", "mid.1", false, Some("meta-inbox-inbound")),
+            ("instagram", "", false, None),
+            ("lark", "a b", false, Some("lark-inbound")),
+            ("feishu", "", false, None),
+            ("telegram", "123", false, None),
+            ("telegram", "", false, None),
+        ] {
+            let mut incoming = message(event);
+            incoming.platform = platform.into();
+            if encrypted {
+                incoming.activity = Some(crate::models::channel_activity::ActivityMetadata {
+                    kind: "encrypted_chat".into(),
+                    provider_event_type: String::new(),
+                    content_availability: String::new(),
+                    reply_supported: false,
+                    occurred_at: None,
+                });
+            }
+            let adapter = test_adapter(&incoming);
+            let result = admission_key(adapter.as_ref(), &incoming);
+            if let Some(namespace) = expected {
+                let key = result.unwrap();
+                assert_eq!(
+                    (key.namespace, key.scope.as_str(), key.event),
+                    (namespace, r#"["bot","owner"]"#, event)
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::ValidationError(ref msg)) if msg == "Invalid channel message identity"),
+                    "{platform}"
+                );
+            }
+        }
+    }
+
     async fn acquire(db: &mongodb::Database, message: &ChannelMessage) -> EventDedupClaim {
         seed_owner(db, &message.user_id).await;
         match claim(db, message).await.unwrap() {

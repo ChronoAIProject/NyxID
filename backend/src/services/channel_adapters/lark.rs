@@ -990,6 +990,14 @@ impl PlatformAdapter for LarkFamilyAdapter {
         true
     }
 
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        (!event.is_empty() && event.len() <= 512).then_some(("lark-inbound", event))
+    }
+
     fn platform_id(&self) -> &str {
         &self.platform
     }

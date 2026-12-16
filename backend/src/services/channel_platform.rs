@@ -569,6 +569,16 @@ pub trait PlatformAdapter: Send + Sync {
         None
     }
 
+    /// Only called for admission paths that require a durable identity.
+    /// Invalid IDs must never fall back to an owner-only insert.
+    fn inbound_identity<'a>(
+        &self,
+        _event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        None
+    }
+
     fn atomic_inbound_admission(&self) -> bool {
         false
     }

@@ -551,13 +551,14 @@ async fn process_messages(
             }
         }
         let stored = if let Some((fence, _)) = gateway {
-            super::channel_admission_service::store_discord(state.db, metadata, fence).await
+            super::channel_admission_service::store_gateway(adapter, state.db, metadata, fence)
+                .await
         } else if source == InboundSource::Poll && adapter.atomic_inbound_admission() {
-            super::channel_admission_service::store_polled(state.db, metadata).await
+            super::channel_admission_service::store_polled(adapter, state.db, metadata).await
         } else if adapter.atomic_inbound_admission()
             || (adapter.supports_verified_forwarding() && bot.forward_url_encrypted.is_some())
         {
-            super::channel_admission_service::store(state.db, metadata).await
+            super::channel_admission_service::store_atomic(adapter, state.db, metadata).await
         } else {
             let stored = if let Some(admission) = manager.as_ref() {
                 super::channel_admission_service::store_owner_message(
