@@ -1,5 +1,46 @@
 // Reuse the proxy resolver's real catalog/custom connection fixtures.
 #[tokio::test]
+async fn stalled_catalog_post_releases_the_only_mongo_connection() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let fixture = crate::test_utils::connect_transaction_test_database("slow_catalog").await;
+    let actor = Uuid::new_v4().to_string();
+    fixture.collection::<crate::models::user::User>(USERS)
+        .insert_one(test_user(&actor, UserType::Person))
+        .await
+        .unwrap();
+    crate::test_utils::set_test_approval_preference(&fixture, &actor, false).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "slow-catalog".into();
+    catalog.base_url = base.clone();
+    fixture.collection::<crate::models::downstream_service::DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog).await.unwrap();
+    let linked = insert_user_service(&fixture, &actor, "slow-alias", &base, Some(&catalog.id)).await;
+    let mut options = mongodb::options::ClientOptions::parse(
+        std::env::var("NYXID_TEST_DATABASE_URL").unwrap()
+    ).await.unwrap();
+    options.max_pool_size = Some(1);
+    let db = mongodb::Client::with_options(options).unwrap().database(fixture.name());
+    let state = test_app_state(db.clone());
+    let request = tokio::spawn(async move {
+        proxy_request_by_slug_inner(&state, &crate::test_utils::test_auth_user(&actor),
+            &linked.slug, "events", proxy_json_request("/api/v1/proxy/s/slow-alias/events", "{}"),
+            &mut String::new()).await
+    });
+    let (socket, _) = timeout(Duration::from_secs(15), listener.accept()).await.unwrap().unwrap();
+    socket.readable().await.unwrap();
+    timeout(Duration::from_secs(2), db.run_command(bson::doc!{"ping":1}).into_future())
+        .await.expect("proxy held the only socket while waiting for HTTP headers").unwrap();
+    assert!(!request.is_finished());
+    request.abort();
+    let _ = request.await;
+    fixture.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_service_labels_use_resolved_catalog_identity_for_slug_and_uuid_routes() {
     use tower::ServiceExt;
     let db = crate::test_utils::connect_transaction_test_database("drain_service_labels").await;

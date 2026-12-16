@@ -176,6 +176,7 @@ pub struct AppStateInner {
     pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
     pub db: DbHandle,
+    pub(crate) pools: db::Monitor,
     pub config: AppConfig,
     pub jwt_keys: JwtKeys,
     pub staging_qr: services::staging_qr::Peer,
@@ -695,7 +696,7 @@ async fn server_run(cli: Cli) {
     }
 
     // Connect to database without indexes, migrations or application writes.
-    let db = db::create_connection(&config)
+    let (db, pools) = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
     if matches!(post_db_command, Some(Commands::MigrateSandboxUsage)) {
@@ -1326,6 +1327,7 @@ async fn server_run(cli: Cli) {
     let staging_qr = services::staging_qr::Peer::from_environment(&config)
         .expect("Invalid staging QR configuration");
     let state = AppState(Arc::new(AppStateInner {
+        pools,
         jobs,
         app_management_observations: Arc::default(),
         staging_qr,
@@ -2253,16 +2255,23 @@ async fn server_run(cli: Cli) {
     services::shutdown::startup::listeners_bound(&shutdown_state, listeners_bound_at);
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("serving").await;
-    let signal = tokio::select! {
-        () = servers.failed() => None,
-        signal = signals.next() => Some(signal),
+    let (signal, fresh) = tokio::select! {
+        biased;
+        signal = signals.next() => (Some(signal), None),
+        () = servers.failed() => (None, None),
+        fresh = shutdown_state.pools.restart_when_stuck(&shutdown_state.db, &config, shutdown_state.replica_identity.coordination_holder()) => (Some(POOL_RESTART), Some(fresh)),
+    };
+    let mut shutdown_state = shutdown_state;
+    let budget = if let Some(fresh) = fresh {
+        // Override only the drain's state, including its start and finish audits.
+        shutdown_state.db = fresh;
+        db::RESTART_DRAIN
+    } else {
+        std::time::Duration::from_secs(config.shutdown_drain_timeout_secs)
     };
     if let Some(signal) = signal
-        && let Some(drain) = services::shutdown::drain::Drain::begin(
-            &shutdown_state,
-            std::time::Duration::from_secs(config.shutdown_drain_timeout_secs),
-            signal,
-        )
+        && let Some(drain) =
+            services::shutdown::drain::Drain::begin(&shutdown_state, budget, signal)
     {
         use services::shutdown::drain::End;
         // Keep the configured timeout a hard exit budget. Short budgets reserve
@@ -2273,10 +2282,17 @@ async fn server_run(cli: Cli) {
         // a legacy socket from a crash with an unstealable live lease.
         let identity = shutdown_state.replica_identity.clone();
         let db = shutdown_state.db.clone();
-        let announce = async move {
+        let handover = async move {
             let _ = db.collection::<mongodb::bson::Document>(models::node::COLLECTION_NAME)
                 .update_many(mongodb::bson::doc! { "connection_owner.generation_id": &identity.generation_id, "connection_owner.instance_name": &identity.instance_name },
                     mongodb::bson::doc! { "$set": { "connection_owner.handover_pending": true } }).await;
+        };
+        let announce = async {
+            if signal == POOL_RESTART {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handover).await;
+            } else {
+                handover.await;
+            }
         };
         let finish = async {
             tokio::pin!(announce);
@@ -2312,12 +2328,21 @@ async fn server_run(cli: Cli) {
             )
             .await;
         };
-        tokio::select! {
-            biased;
-            () = finish => {},
-            never = drain.progress(&shutdown_state) => match never {},
+        let cleanup = async {
+            tokio::select! {
+                biased;
+                () = finish => {},
+                never = drain.progress(&shutdown_state) => match never {},
+            }
+        };
+        if signal == POOL_RESTART {
+            std::process::exit(db::restart_exit_code(drain.deadline, cleanup).await);
         }
+        cleanup.await;
         return;
+    }
+    if signal == Some(POOL_RESTART) {
+        std::process::exit(1);
     }
     // Zero preserves the old signal path: no drain state, settlement or release
     // pass, and the same bounded Discord cancellation before runtime teardown.
@@ -2357,6 +2382,8 @@ pub(crate) async fn settle_shutdown_turns(
     }
     settled
 }
+
+const POOL_RESTART: &str = "mongodb_pool_saturation";
 
 async fn finish_shutdown(
     state: &AppState,
@@ -2413,7 +2440,12 @@ async fn finish_shutdown(
                 .await;
     }
     let mut releases = if cleanup_stopped {
-        services::shutdown::drain::release_owned(state, release_deadline).await
+        services::shutdown::drain::release_owned(
+            state,
+            release_deadline,
+            drain.signal == POOL_RESTART,
+        )
+        .await
     } else {
         std::collections::BTreeMap::new()
     };

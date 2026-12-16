@@ -2395,6 +2395,7 @@ mod tests {
             csrf_trusted_origins: vec![],
             database_url: String::new(),
             database_max_connections: 1,
+            database_stall_restart_enabled: true,
             environment: "test".to_string(),
             jwt_private_key_path: String::new(),
             jwt_public_key_path: String::new(),

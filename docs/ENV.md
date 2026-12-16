@@ -135,8 +135,9 @@ configure the platform termination grace period to cover it. An early kill
 still ends active turns as `turn_lost`, without automatic replay. The disabled
 feature flag does not protect admitted work from a process replacement.
 
-`GET /ready` is unauthenticated and uses only process state: 200 while serving,
-503 after drain begins. Use it for traffic readiness. `GET /health` retains its
+`GET /ready` is unauthenticated and uses only process state. It returns 503
+while draining or during [lease-controlled withdrawal](DEPLOYMENT.md#mongodb-pool-saturation)
+and 200 otherwise. Use it for traffic readiness. `GET /health` retains its
 existing liveness response, including 200 throughout the drain.
 
 ## Private worker metrics
@@ -238,6 +239,7 @@ absolute accept URL from `runtime-config.api_base_url`; see
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DATABASE_MAX_CONNECTIONS` | `10` | Connection pool max size |
+| `DATABASE_STALL_RESTART_ENABLED` | `true` | Enables [lease-controlled withdrawal and restart](DEPLOYMENT.md#mongodb-pool-saturation). With `false`, probes and diagnostic logs continue without lease acquisition, admission changes or restarts. |
 | `NYXID_TEST_DATABASE_URL` | unset; probes `127.0.0.1:27018`, then `127.0.0.1:27017` | Backend test-only MongoDB URI; authoritative when set, nonblank and pinned for the test process. An unusable override fails instead of falling back. The harness creates/drops isolated per-test databases; transaction tests require a writable replica set or mongos. |
 
 ## Billing Meter and Lago Sink

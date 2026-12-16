@@ -20,6 +20,7 @@ fn excluded_variants_never_accumulate_after_one_hundred_repetitions() {
         AppError::AssistantModelAuthorityChanged,
         AppError::RateLimited,
         AppError::ServiceConcurrencyLimited,
+        AppError::ServerBusy,
         AppError::SecurityReadinessUnavailable,
         AppError::Internal("synthetic".into()),
         AppError::AuthenticationFailed("synthetic".into()),
