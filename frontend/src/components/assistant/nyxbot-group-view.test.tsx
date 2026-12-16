@@ -209,6 +209,30 @@ describe("group recipient pills", () => {
     expect(screen.getByRole("main")).toHaveAttribute("data-content-title", "true");
   });
 
+  it("keeps the crew hint in sync with the recipient pills", async () => {
+    group.members[2] = { ...group.members[2]!, display_name: "QA Proofreader" };
+    const view = render(<NyxAgentGroupPage groupId={group.id} mock={false} />);
+    const expectHint = (names: string) => {
+      expect(screen.getByText(/^Messages go to /)).toHaveTextContent(`Messages go to ${names}`);
+    };
+    expectHint("NyxBot");
+    await userEvent.click(screen.getByRole("button", { name: "Add recipient" }));
+    await userEvent.click(screen.getByRole("menuitem", { name: "QA Proofreader" }));
+    expect(pills()).toEqual(["QA Proofreader"]);
+    expectHint("QA Proofreader");
+    await type("@researcher");
+    expectHint("researcher and QA Proofreader");
+    await type("");
+    await userEvent.click(screen.getByRole("button", { name: "Remove recipient QA Proofreader" }));
+    expectHint("NyxBot");
+    group.default_recipient_ids = [RESEARCHER];
+    view.rerender(<NyxAgentGroupPage groupId={group.id} mock={false} />);
+    expectHint("researcher");
+    await userEvent.click(screen.getByRole("button", { name: "Remove recipient researcher" }));
+    expect(pills()).toEqual([]);
+    expect(screen.queryByText(/^Messages go to /)).not.toBeInTheDocument();
+  });
+
   it("seeds the pills from the group's default recipients on load", () => {
     group = makeGroup([RESEARCHER, WRITER]);
     render(<NyxAgentGroupPage groupId={group.id} mock={false} />);

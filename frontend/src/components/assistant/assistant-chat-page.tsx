@@ -109,7 +109,7 @@ import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { isLegacyConversationId } from "@/lib/assistant/conversation-ids";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
-import { parseAssistantSearch } from "@/lib/assistant/search";
+import { parseAssistantSearch, type AssistantSearch } from "@/lib/assistant/search";
 import { PinnedSkillsetOverview } from "./skillset-overview";
 import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
@@ -809,7 +809,7 @@ function NyxAgentThreadPage() {
   const agents = useNyxBotAgents();
   const rosterActivityMood = useRosterActivity(agents.dataUpdatedAt);
   const groups = useNyxBotGroups();
-  // The agent whose details sheet is open (the thread's agent, or NyxBot from home).
+  // The agent whose details sheet was opened from the thread.
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
   const [creating, setCreating] = useState<"agent" | "group">();
   // The open thread's agent, else the agent in the URL, else NyxBot.
@@ -936,7 +936,7 @@ function NyxAgentThreadPage() {
     search.proposal,
   ]);
 
-  const navigateTo = useCallback((next: { c?: string; draft?: true; agent?: string; g?: string }) => {
+  const navigateTo = useCallback((next: Pick<AssistantSearch, "c" | "draft" | "agent" | "g" | "details">) => {
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
@@ -1493,10 +1493,7 @@ function NyxAgentThreadPage() {
             onOpenGroup={(id) => navigateTo({ g: id })}
             onNewGroup={() => setCreating("group")}
             onNewAgent={() => setCreating("agent")}
-            onManageMemory={() => {
-              const nyxbot = nyxBotOf(agents.data?.agents);
-              if (nyxbot) setDetailsAgentId(nyxbot.id);
-            }}
+            onManageMemory={() => navigateTo({ details: "memory" })}
             nextSteps={onboarding.data?.recommendations}
             suggestionsHidden={onboarding.data?.suggestions_hidden}
             suggestionsPending={hideSuggestions.isPending || showSuggestions.isPending}
