@@ -3531,12 +3531,17 @@ async fn finish_resolution(
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
+    let catalog_provider = if let Some(provider_id) = apex_catalog.and_then(|c| c.provider_config_id.as_deref()) {
+        db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
+            .find_one(doc!{"_id":provider_id}).await?.map(Box::new)
+    } else {
+        None
+    };
     if let Some(catalog)=apex_catalog
-        && let Some(provider_id)=&catalog.provider_config_id
-        && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
+        && let Some(provider)=catalog_provider.as_deref()
         && provider.apex_profile.is_some() {
             if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
-            super::apex_oauth_service::validate_catalog(&provider,catalog)?;
+            super::apex_oauth_service::validate_catalog(provider,catalog)?;
             if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
     }
     if uses_catalog_platform_target(&user_service,
@@ -3735,7 +3740,16 @@ async fn finish_resolution(
     if pool_selection.is_some() || credential_resolution.pool {
         box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog, Some(&api_key))).await?;
     }
-    let apex_binding = if let Some(catalog)=apex_catalog {
+    // Reuse the live catalog provider only for a key linked to that same row.
+    let linked_provider = catalog_provider.as_deref().filter(|provider|
+        api_key.provider_config_id.as_deref() == Some(provider.id.as_str())
+    );
+    let apex_binding = if let (Some(catalog), Some(provider)) = (apex_catalog, linked_provider) {
+        box_resolution_future(|| super::apex_oauth_service::resource_binding_for_provider(
+            db, if materialize_credentials { encryption_keys } else { None },
+            &api_key, &user_service, catalog, &endpoint.url, provider,
+        )).await?
+    } else if let Some(catalog)=apex_catalog {
         box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
     } else {
         if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
@@ -3743,10 +3757,18 @@ async fn finish_resolution(
             && super::apex_oauth_service::provider_is_managed(db,provider_id).await? {return Err(super::apex_oauth_service::reconnect());}
         None
     };
-    box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
-        db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
-        &endpoint.url, user_service.node_id.as_deref(),
-    )).await?;
+    if let Some(provider) = linked_provider {
+        if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG {
+            super::ifttt_oauth_service::validate_ifttt_route(
+                &user_service.auth_method, &endpoint.url, user_service.node_id.as_deref(),
+            )?;
+        }
+    } else {
+        box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
+            db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
+            &endpoint.url, user_service.node_id.as_deref(),
+        )).await?;
+    }
     let api_key = if materialize_credentials {
         let keys = encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?;
         box_resolution_future(|| maybe_refresh_provider_backed_api_key(
