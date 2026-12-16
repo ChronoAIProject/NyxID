@@ -1307,6 +1307,7 @@ npm run build
 
 - HTML files: no-cache (always fetch latest)
 - JS/CSS with content hashes: cache forever (`Cache-Control: public, max-age=31536000, immutable`)
+- Missing static assets: 404 with `Cache-Control: no-store`, so a request that reaches an old replica during a rolling deploy is never cached by the CDN or the browser
 - Vite automatically adds content hashes to built assets
 
 ---
