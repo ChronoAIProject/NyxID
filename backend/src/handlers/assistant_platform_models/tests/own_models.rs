@@ -587,6 +587,191 @@ async fn own_models_flag_off_catalog_protocol_and_excluded_lanes() {
 }
 
 #[tokio::test]
+async fn chatgpt_subscription_exact_connection_streams_tools_and_bills_as_user_owned() {
+    use crate::services::{inference_service, provider_service, user_api_key_service};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (state, _, _, _) = setup().await;
+    enable(&state).await;
+    set_person_approvals(&state, PERSON, false).await;
+    let db = &state.db;
+    let server = MockServer::start().await;
+    let account = uuid::Uuid::new_v4().to_string();
+    let claims = URL_SAFE_NO_PAD.encode(
+        json!({"https://api.openai.com/auth":{
+            "chatgpt_account_id":account
+        }})
+        .to_string(),
+    );
+    let token = format!("e30.{claims}.sig");
+    let (connection, _) = custom(&state, &server, &uuid::Uuid::new_v4().to_string()).await;
+    provider_service::seed_default_providers(db, &state.encryption_keys)
+        .await
+        .unwrap();
+    let providers = db.collection::<Document>("provider_configs");
+    let provider = providers
+        .find_one_and_update(
+            doc! {"slug":"openai-codex"},
+            doc! {"$set":{"token_url":format!("{}/oauth/token", server.uri())}},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let provider_id = provider.get_str("_id").unwrap();
+    Mock::given(method("POST")).and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token":token, "expires_in":3600, "refresh_token": uuid::Uuid::new_v4().to_string()
+        }))).expect(1).mount(&server).await;
+    let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+    catalog.provider_config_id = Some(provider_id.into());
+    catalog.slug = "llm-openai-codex".into();
+    catalog.base_url = format!("{}/backend-api/codex", server.uri());
+    catalog.inference = inference_service::default_inference(&catalog.slug);
+    db.collection::<DownstreamService>("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let services = db.collection::<Document>("user_services");
+    let service = services
+        .find_one(doc! {"_id":&connection})
+        .await
+        .unwrap()
+        .unwrap();
+    let grant = uuid::Uuid::new_v4().to_string();
+    db.collection::<Document>("user_api_keys").update_one(
+        doc!{"_id":service.get_str("api_key_id").unwrap()},
+        doc!{"$set":{"connection_id":&grant, "provider_config_id":provider_id, "credential_type":"oauth2","status":"pending"}}
+    ).await.unwrap();
+    let old = URL_SAFE_NO_PAD.encode(json!({"exp":1}).to_string());
+    user_api_key_service::write_oauth_tokens_to_key(
+        db,
+        &state.encryption_keys,
+        &grant,
+        &format!("e30.{old}.sig"),
+        Some(&uuid::Uuid::new_v4().to_string()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    services
+        .update_one(
+            doc! {"_id":&connection},
+            doc! {
+                "$set":{"catalog_service_id":&catalog.id, "slug":"my-subscription"},
+                "$unset":{"own_model":""}
+            },
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>("user_endpoints")
+        .update_one(
+            doc! {"_id":service.get_str("endpoint_id").unwrap()},
+            doc! {"$set":{"catalog_service_id":&catalog.id,"url":&catalog.base_url}},
+        )
+        .await
+        .unwrap();
+    let agent = team::ensure_nyxbot(db, PERSON).await.unwrap();
+    let list = serde_json::to_value(own::list(db, PERSON, &agent, None).await.unwrap()).unwrap();
+    let provider = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["slug"] == catalog.slug)
+        .unwrap();
+    let choice = &provider["connections"][0];
+    assert_eq!(choice["id"], connection);
+    assert_eq!(choice["declaration"]["tools"], true);
+    let model = choice["models"][0]["id"].as_str().unwrap();
+    let native = &choice["models"][0]["name"];
+    let completion = json!({"type":"response.completed","response":{
+        "status":"completed","model":native,"error":null,
+        "output":[{"type":"function_call","call_id":"call_one","name":"lookup","arguments":"{}"}],
+        "usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}
+    }});
+    Mock::given(method("POST"))
+        .and(path("/backend-api/codex/responses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            format!("Bearer {token}"),
+        ))
+        .and(wiremock::matchers::header(
+            "chatgpt-account-id",
+            account.as_str(),
+        ))
+        .and(wiremock::matchers::header("originator", "codex_cli_rs"))
+        .and(wiremock::matchers::header("accept", "text/event-stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("event: response.completed\ndata: {completion}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let row = engine::begin_turn(db, PERSON, &start(model), &state.encryption_keys)
+        .await
+        .unwrap();
+    let credential =
+        credentials::load_for_conversation(db, &state.encryption_keys, PERSON, &row.id)
+            .await
+            .unwrap()
+            .unwrap();
+    adapter::activate_bridge(db, &row, &capabilities())
+        .await
+        .unwrap();
+    let app = router(
+        state.clone(),
+        Arc::new(execution::Runtime::mocked(&server.uri())),
+    );
+    let mut req = request(&credential, &row, model, &uuid::Uuid::new_v4().to_string());
+    *req.body_mut() = Body::from(json!({"model":model,"stream":true,
+        "stream_options":{"include_usage":true},"max_tokens":128,
+        "messages":[{"role":"system","content":"instructions"},{"role":"user","content":"hello"}],
+        "tools":[{"type":"function","function":{"name":"lookup","description":"lookup",
+            "parameters":{"type":"object","properties":{}}}}]
+    }).to_string());
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("call_one") && text.contains("tool_calls") && text.contains("[DONE]"));
+    let sent = server.received_requests().await.unwrap()[1]
+        .body_json::<Value>()
+        .unwrap();
+    assert_eq!(sent["model"], *native);
+    assert_eq!(sent["instructions"], "instructions");
+    assert_eq!(sent["stream"], true);
+    assert_eq!(sent["store"], false);
+    assert_eq!(sent["tools"][0]["name"], "lookup");
+    for field in [
+        "stream_options",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    ] {
+        assert!(sent.get(field).is_none());
+    }
+    let meters = db.collection::<Document>("usage_meter");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while meters
+            .count_documents(doc! {"user_service_id":&connection,
+                "token_breakdown.prompt_tokens":4,"token_breakdown.completion_tokens":2,
+                "wallet_id":null, "model_tariff":null
+            })
+            .await
+            .unwrap()
+            != 1
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn own_models_proxy_uses_exact_key_meters_without_tariff_and_refuses_revocation() {
     let (state, _, _, _) = setup().await;
     enable(&state).await;

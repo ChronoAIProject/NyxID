@@ -227,6 +227,14 @@ pub fn token_basic_auth_credentials<'a>(
 pub fn token_expires_in(provider: &ProviderConfig, payload: &serde_json::Value) -> Option<i64> {
     payload["expires_in"]
         .as_i64()
+        .or_else(|| {
+            if provider.slug != "openai-codex" {
+                return None;
+            }
+            let expiry =
+                super::chatgpt_translator::access_expiry(payload["access_token"].as_str()?)?;
+            Some(expiry.timestamp() - chrono::Utc::now().timestamp())
+        })
         .or_else(|| is_stripe_apps(provider).then_some(3600))
 }
 

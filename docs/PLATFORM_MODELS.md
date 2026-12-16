@@ -1160,6 +1160,15 @@ OpenAI Responses and Anthropic Messages. The ordinary exact-connection proxy
 owns DNS pinning, public HTTPS, node routing, credential injection, approval
 and billing. No model request uses a provider listing to infer limits.
 
+**ChatGPT subscription** uses hosted device authorization from the assistant's
+AI models panel. Its personal presets are `gpt-6.1-sol` and `gpt-6-astra`.
+Availability depends on the signed-in account. The same specialist grants and
+personal metering apply. The [Codex transport](ARCHITECTURE.md#translation-layer)
+requires streaming. The bridge validates the requested output budget locally
+and omits unsupported token limits upstream. It converts the final Responses
+event, including function calls and usage, to the requested Chat Completions
+format. Service pools retain their separate token-limit checks.
+
 Declarations allow 1 to 32 distinct IDs, a context window of 4,096 to
 128,000 tokens and 16 to 8,192 output tokens below the context window.
 Defaults are 16,384 and 2,048, text only. Requests requiring undeclared
