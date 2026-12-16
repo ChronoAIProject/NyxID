@@ -1,10 +1,7 @@
 //! Compiled-catalog JSON adapters for Lark/Feishu IM. No caller-supplied
 //! marker grants a payload transformer or a credential-bearing fetch.
-use super::{catalog_spec_registry, catalog_spec_sync, mcp_service::McpToolEndpoint};
-use crate::{
-    errors::{AppError, AppResult},
-    models::downstream_service::DownstreamService,
-};
+use super::mcp_service::McpToolEndpoint;
+use crate::errors::{AppError, AppResult};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -29,23 +26,13 @@ pub fn image_candidate(endpoint: &McpToolEndpoint) -> bool {
             ))
 }
 
-pub fn stored(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -> Option<Kind> {
-    let catalog = catalog?;
-    if catalog.created_by != "system"
-        || catalog.tools_manager_created
-        || !matches!(
-            catalog_spec_registry::spec_key_for_slug(&catalog.slug),
-            Some("lark" | "lark-bot")
-        )
-    {
-        return None;
-    }
-    let spec = catalog_spec_registry::spec_for_slug(&catalog.slug)?;
-    let compiled = catalog_spec_sync::destination_endpoint_inputs(catalog, &spec)
-        .ok()?
-        .into_iter()
-        .find(|e| e.name == endpoint.name)?;
-    let mark = &spec["paths"][&compiled.path][compiled.method.to_ascii_lowercase()];
+pub(super) fn stored(
+    overlay: Option<&super::lark_attachment_tool::StoredOverlay<'_>>,
+    endpoint: &McpToolEndpoint,
+) -> Option<Kind> {
+    let overlay = overlay?;
+    let expected = overlay.endpoint(&endpoint.name)?;
+    let mark = &overlay.spec["paths"][&expected.path][expected.method.to_ascii_lowercase()];
     let kind = if mark["x-nyxid-message-content"] == json!({"version":1}) {
         Kind::Message
     } else if mark["x-nyxid-managed-operation"] == json!({"kind":"lark_im_image","version":1}) {
@@ -53,21 +40,7 @@ pub fn stored(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -
     } else {
         return None;
     };
-    let expected = McpToolEndpoint {
-        name: compiled.name,
-        method: compiled.method,
-        path: compiled.path,
-        target_id: compiled.target_id,
-        parameters: compiled.parameters,
-        request_body_schema: compiled.request_body_schema,
-        request_content_type: compiled.request_content_type,
-        request_body_required: compiled.request_body_required,
-        async_operation: compiled.async_operation,
-        ..Default::default()
-    };
-    (super::lark_attachment_tool::inputs(endpoint)
-        == super::lark_attachment_tool::inputs(&expected))
-    .then_some(kind)
+    super::lark_attachment_tool::same_inputs(endpoint, expected).then_some(kind)
 }
 
 pub fn kind(endpoint: &McpToolEndpoint) -> Option<Kind> {

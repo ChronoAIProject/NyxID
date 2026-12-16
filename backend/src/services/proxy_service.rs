@@ -3070,6 +3070,43 @@ pub async fn find_effective_service_owner(
     Ok(None)
 }
 
+#[derive(serde::Deserialize)]
+struct ApprovalIdentity {
+    #[serde(rename = "_id")]
+    id: String,
+    user_id: String,
+    catalog_service_id: Option<String>,
+    source: Option<String>,
+}
+
+async fn personal_approval_hint(
+    db: &mongodb::Database,
+    actor: &str,
+    slug: Option<&str>,
+    catalog_id: Option<&str>,
+) -> AppResult<Option<ApprovalResolutionHint>> {
+    let mut filter = doc! { "user_id": actor, "is_active": true };
+    if let Some(slug) = slug {
+        filter.insert("slug", slug);
+    } else if let Some(id) = catalog_id {
+        filter.insert("catalog_service_id", id);
+    } else {
+        return Ok(None);
+    }
+    let row = super::service_history::collection::<ApprovalIdentity>(
+        db,
+        crate::models::user_service::COLLECTION_NAME,
+    )
+    .find_one(filter)
+    .projection(doc! { "_id": 1, "user_id": 1, "catalog_service_id": 1, "source": 1 })
+    .await?;
+    Ok(row.map(|row| ApprovalResolutionHint {
+        service_id: row.catalog_service_id.unwrap_or(row.id),
+        service_owner_id: row.user_id,
+        is_auto_connected: row.source.as_deref() == Some(AUTO_PROVISION_SOURCE),
+    }))
+}
+
 /// Metadata-only mirror of `resolve_proxy_target_from_user_service` for
 /// approval deny preflight. It does not decrypt credentials or load endpoints.
 pub async fn find_approval_resolution_hint(
@@ -3078,8 +3115,8 @@ pub async fn find_approval_resolution_hint(
     slug: Option<&str>,
     catalog_service_id: Option<&str>,
 ) -> AppResult<Option<ApprovalResolutionHint>> {
-    if let Some(svc) = lookup_user_service(db, actor_user_id, slug, catalog_service_id).await? {
-        return Ok(Some(approval_hint_from_user_service(&svc)));
+    if let Some(hint) = personal_approval_hint(db, actor_user_id, slug, catalog_service_id).await? {
+        return Ok(Some(hint));
     }
     if catalog_service_id.is_none()
         && let Some(slug) = slug
@@ -3156,9 +3193,24 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
     expected_catalog_service_id: Option<&str>,
     shared_access: Option<&super::shared_agent_service::RequestAccess>,
 ) -> AppResult<Option<ApprovalResolutionHint>> {
-    let svc = match user_service_service::find_user_service_by_id(db, user_service_id).await? {
-        Some(svc) => svc,
-        None => return Ok(None),
+    // Execution loads the complete live row after preflight. Retain all fields
+    // for the separate shared-agent resolution predicate.
+    let candidate = if shared_access.is_some() {
+        user_service_service::find_user_service_by_id(db, user_service_id).await?
+    } else {
+        super::service_history::collection::<UserService>(
+            db,
+            crate::models::user_service::COLLECTION_NAME,
+        )
+        .find_one(doc! { "_id": user_service_id, "is_active": true })
+        .projection(doc! {
+            "created_by": 0, "last_change": 0, "icon_url": 0,
+            "default_request_headers": 0, "ws_frame_injections": 0,
+        })
+        .await?
+    };
+    let Some(svc) = candidate else {
+        return Ok(None);
     };
 
     let allowed = if let Some(shared) = shared_access {
@@ -10435,6 +10487,69 @@ mod tests {
 
         assert_eq!(hint.service_id, "cat-1");
         assert_eq!(hint.service_owner_id, "user-1");
+    }
+
+    #[tokio::test]
+    async fn approval_preflight_and_catalog_presence_follow_the_active_connection() {
+        let Some(db) = connect_test_database("approval_preflight_identity").await else {
+            return;
+        };
+        let mut service = make_user_service_token_exchange();
+        service.source = Some(AUTO_PROVISION_SOURCE.into());
+        let rows = db.collection::<UserService>(USER_SERVICES);
+        rows.insert_one(&service).await.unwrap();
+        let owner = &service.user_id;
+        let catalog = service.catalog_service_id.as_deref().unwrap();
+        let expected = approval_hint_from_user_service(&service);
+        for (slug, id) in [
+            (Some(service.slug.as_str()), Some("other")),
+            (None, Some(catalog)),
+        ] {
+            assert_eq!(
+                personal_approval_hint(&db, owner, slug, id).await.unwrap(),
+                Some(expected.clone())
+            );
+        }
+        assert!(
+            personal_approval_hint(&db, "other", None, Some(catalog))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            user_service_service::has_active_catalog_connection(&db, owner, catalog)
+                .await
+                .unwrap()
+        );
+        let selected = || {
+            find_approval_resolution_hint_by_user_service_id(
+                &db,
+                owner,
+                &service.id,
+                Some(&service.slug),
+                Some(catalog),
+                None,
+            )
+        };
+        assert_eq!(selected().await.unwrap(), Some(expected));
+        rows.update_one(
+            doc! {"_id": &service.id},
+            doc! {"$set": {"is_active": false}},
+        )
+        .await
+        .unwrap();
+        assert!(selected().await.unwrap().is_none());
+        assert!(
+            personal_approval_hint(&db, owner, None, Some(catalog))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !user_service_service::has_active_catalog_connection(&db, owner, catalog)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

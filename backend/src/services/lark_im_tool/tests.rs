@@ -1,4 +1,6 @@
 use super::*;
+use crate::models::downstream_service::DownstreamService;
+use crate::services::{catalog_spec_registry, catalog_spec_sync};
 use crate::services::{lark_attachment_tool as attachment, mcp_service as mcp};
 
 pub(crate) fn compiled(slug: &str, name: &str) -> (DownstreamService, McpToolEndpoint) {
@@ -138,15 +140,16 @@ fn lark_im_catalog_contracts_all_four_slugs_are_trusted_but_mounted_or_edited_sp
                     .is_some()
             );
             assert!(stored(None, &endpoint).is_none());
+            let overlay = attachment::StoredOverlay::load(Some(&catalog)).unwrap();
             let mut edited = endpoint.clone();
             edited.path.push_str("/other");
-            assert!(stored(Some(&catalog), &edited).is_none());
+            assert!(stored(Some(&overlay), &edited).is_none());
             edited = endpoint.clone();
             edited.request_body_schema.as_mut().unwrap()["additionalProperties"] = json!(true);
-            assert!(stored(Some(&catalog), &edited).is_none());
+            assert!(stored(Some(&overlay), &edited).is_none());
             let mut non_system = catalog.clone();
             non_system.created_by = "admin".into();
-            assert!(stored(Some(&non_system), &endpoint).is_none());
+            assert!(attachment::StoredOverlay::load(Some(&non_system)).is_none());
             if expected == Kind::Message {
                 let mut legacy = endpoint.clone();
                 legacy_message_contract(&mut legacy);

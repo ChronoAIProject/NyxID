@@ -967,6 +967,27 @@ pub async fn resolve_service_id(
     Err(AppError::NotFound(format!("service {value} not found")))
 }
 
+fn active_catalog_filter(user_id: &str, catalog_service_id: &str) -> mongodb::bson::Document {
+    doc! { "user_id": user_id, "catalog_service_id": catalog_service_id, "is_active": true }
+}
+
+pub(crate) async fn has_active_catalog_connection(
+    db: &mongodb::Database,
+    user_id: &str,
+    catalog_service_id: &str,
+) -> AppResult<bool> {
+    Ok(
+        crate::services::service_history::collection::<mongodb::bson::Document>(
+            db,
+            COLLECTION_NAME,
+        )
+        .find_one(active_catalog_filter(user_id, catalog_service_id))
+        .projection(doc! { "_id": 1 })
+        .await?
+        .is_some(),
+    )
+}
+
 /// Find a user service by catalog_service_id for a given user.
 pub async fn find_by_catalog_service_id(
     db: &mongodb::Database,
@@ -975,11 +996,7 @@ pub async fn find_by_catalog_service_id(
 ) -> AppResult<Option<UserService>> {
     Ok(
         crate::services::service_history::collection::<UserService>(db, COLLECTION_NAME)
-            .find_one(doc! {
-                "user_id": user_id,
-                "catalog_service_id": catalog_service_id,
-                "is_active": true,
-            })
+            .find_one(active_catalog_filter(user_id, catalog_service_id))
             .await?,
     )
 }

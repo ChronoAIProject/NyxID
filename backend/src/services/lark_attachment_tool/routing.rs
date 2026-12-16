@@ -83,7 +83,7 @@ impl BotRoute {
             async_operation: compiled.async_operation,
             ..Default::default()
         };
-        if inputs(endpoint) != inputs(&expected) || endpoint.response != expected.response {
+        if !same_inputs(endpoint, &expected) || endpoint.response != expected.response {
             return Ok(None);
         }
         let canonical = CanonicalPath::from_mcp_built(path)?;
