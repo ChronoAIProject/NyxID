@@ -18,6 +18,7 @@ mod cadence;
 mod epochs;
 mod fixtures;
 pub(super) mod settlement_assertions;
+mod source_revisions;
 pub(super) use fixtures::setup_authority;
 
 pub(super) fn allocated_v2(owner: &str, stream: &str, predecessor: String) -> Value {
