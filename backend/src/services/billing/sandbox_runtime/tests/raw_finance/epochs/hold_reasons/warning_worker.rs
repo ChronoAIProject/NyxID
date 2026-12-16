@@ -1,7 +1,7 @@
 use std::{
     io::Write,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use tracing::instrument::WithSubscriber;
