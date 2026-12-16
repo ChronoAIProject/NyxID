@@ -2,7 +2,7 @@
 //! provider's units, including the serialized content wrapper on Lark/Feishu.
 
 #[derive(Clone, Copy)]
-enum Units {
+pub(crate) enum Units {
     Utf16,
     Utf8,
     Scalars,
@@ -48,19 +48,12 @@ pub(crate) fn reply_length_guidance(platform: &str) -> String {
 }
 
 impl TextLimit {
-    pub fn for_platform(platform: &str) -> Self {
-        let (units, budget) = match platform {
-            "lark" | "feishu" => (Units::JsonBytes, 30 * 1024 - "{\"text\":\"\"}".len()),
-            "telegram" | "telegram-new" => (Units::Utf16, 4096),
-            "discord" => (Units::Utf16, 2000),
-            "messenger" => (Units::Utf16, 2000),
-            "instagram" => (Units::Utf8, 1000),
-            "slack" => (Units::Scalars, 40_000),
-            "whatsapp" => (Units::Scalars, 4096),
-            "x" => (Units::Scalars, 10_000),
-            _ => (Units::Utf16, 2000),
-        };
+    pub(crate) fn new(units: Units, budget: usize) -> Self {
         Self { units, budget }
+    }
+
+    pub fn for_platform(platform: &str) -> Self {
+        super::channel_adapters::text::TextProtocol::resolve(platform).limit()
     }
 
     pub fn measure(self, text: &str) -> usize {
