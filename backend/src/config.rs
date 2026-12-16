@@ -363,6 +363,7 @@ pub struct AppConfig {
     pub database_url: String,
     /// Maximum database connection pool size
     pub database_max_connections: u32,
+    pub database_stall_restart_enabled: bool,
 
     /// Environment: "development", "staging", "production"
     pub environment: String,
@@ -1454,6 +1455,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .collect(),
             database_url: env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            database_stall_restart_enabled: parse_bool_env("DATABASE_STALL_RESTART_ENABLED", true),
             database_max_connections: env::var("DATABASE_MAX_CONNECTIONS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -2403,6 +2405,7 @@ mod tests {
             csrf_trusted_origins: vec![],
             database_url: "mongodb://localhost:27017/nyxid".to_string(),
             database_max_connections: 10,
+            database_stall_restart_enabled: true,
             environment: environment.to_string(),
             jwt_private_key_path: "keys/private.pem".to_string(),
             jwt_public_key_path: "keys/public.pem".to_string(),

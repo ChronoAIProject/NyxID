@@ -230,10 +230,15 @@ also retained. Responses use `Cache-Control: no-store`.
 
 #### GET /ready
 
-No authentication required. Preserves the drain-only orchestration signal:
-HTTP 200 with an empty body while accepting traffic, HTTP 503 with an empty
-body during graceful draining. No database I/O; MongoDB failure or pool pressure
-does not evict every replica from load balancers. Responses are `no-store`.
+No authentication required. The response is empty and `no-store`. HTTP 200
+indicates readiness. HTTP 503 indicates graceful drain or
+[lease-controlled withdrawal](DEPLOYMENT.md#mongodb-pool-saturation). The probe
+performs no database I/O.
+
+During lease-controlled withdrawal for a local stall, new public requests other than `/ready` and
+`/health` receive HTTP 503 `server_busy` (code `12601`, `ServerBusy`) with
+`Retry-After: 1` and the message "The server is busy; retry the request".
+The same response applies to a public configuration read waiting when withdrawal begins.
 
 chrono-probe can use `/ready` with HTTP 200 and an empty body as its backend
 readiness assertion. These probes do not check MongoDB or other dependencies.

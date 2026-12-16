@@ -101,6 +101,7 @@ impl AppError {
             | Self::RateLimited
             | Self::RateLimitedWithRetry { .. }
             | Self::ServiceConcurrencyLimited
+            | Self::ServerBusy
             | Self::SecurityReadinessUnavailable
             | Self::Internal(_)
             | Self::PoolAttemptTransport(_)
