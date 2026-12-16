@@ -16,16 +16,19 @@ charge synchronization, rate cache and chained audit infrastructure.
 
 The seed is idempotent, audited, and never overwrites runtime changes. It does
 not enable billing. There is no separate wallet or top-up path. Ordinary HTTP
-proxy calls cannot create allocation-time usage; these units require dedicated
-window admission. Zero-price trials stay outside paid admission.
+proxy calls cannot create allocation-time usage. Sandbox usage reaches the
+existing meter through dedicated window admission or the raw evidence API.
+Zero-price trials stay outside paid admission.
 
 ## Authority and account eligibility
 
 The unique active catalog service with slug `cma` owns Sandbox entitlements,
 funding and producer settings. No CMA-specific environment configuration is
 required. On the CMA service edit page, a platform admin selects **Sandbox
-billing → Authorized producer service account**. The account must be active,
-General-purpose and have `billing:sandbox:write` scope. The selector saves through
+billing → Authorized producer service account**. An active General-purpose
+account qualifies with `billing:sandbox:write` for paid windows or with both
+`billing:sandbox-usage:read` and `billing:sandbox-usage:write` for raw evidence.
+Either scope set is sufficient to select the account. The selector saves through
 `PUT /api/v1/admin/billing/services/{service_id}/sandbox`; reads allow
 admin/operator, and writes require platform admin. Unset or ambiguous producer
 settings, or a missing/ambiguous active CMA service, refuse new paid admission.
@@ -33,8 +36,10 @@ settings, or a missing/ambiguous active CMA service, refuse new paid admission.
 The service-owned `sandbox_billing_settings` row stores the selected account and
 revision. Its update and chained audit commit together. Saving also marks the
 account platform-protected, so organization admins cannot manage its credentials.
-The issued JWT and live account both need `billing:sandbox:write`. AuthUser
-verifies the JWT/token row; each money/evidence transaction rechecks the settings
+Paid-window operations require `billing:sandbox:write` on both the issued JWT
+and the live account. Raw-only producers use the route-specific scopes described
+in [Raw usage evidence](#raw-usage-evidence).
+AuthUser verifies the JWT/token row. Each money/evidence transaction rechecks the settings
 revision and fences account activity, purpose, scope, credential generation,
 token expiry and revocation. Human, delegated, relay and API-key authentication
 is rejected. Producer authentication reads authority settings independently of
@@ -56,6 +61,19 @@ provisioned wallet, good collection state and ordinary service entitlement.
 Allocation billing applies per personal owner regardless of whether the Sandbox
 was created through NyxID or directly at CMA; billing reads never depend on
 `assistant_cma_sandboxes`.
+
+A new net raw Sandbox debit requires an active, undeleted personal owner, both
+billing rollout flags, a provisioned wallet in good collection standing, and
+ordinary CMA entitlement on the pinned subscription. The worker verifies
+entitlement through a bounded Lago read and rechecks both rollout flags before
+writing wallet exposure. If a flag changes concurrently with the final commit,
+the transaction may commit using the rollout state it observed at that check.
+The settlement transaction fences the owner, wallet, producer and authority.
+A proven zero or negative net correction can settle with its accepted owner and
+producer binding, pinned prices and provider target, compatible fleet, wallet
+operation locks, and atomic deduplication. See [Raw usage evidence](#raw-usage-evidence)
+for the prepaid limit.
+
 The APIs do not provision any provider objects. Keep ordinary CMA control-plane
 proxy services (such as `cma`/`cmaeg`) on their ordinary pricing. The CMA rate card
 is the authority for allocation prices; editing a service credential lane does
@@ -71,6 +89,113 @@ Readback verifies exactly one standard
 charge per metric, the accepted exact price, no charge filters/minimums/proration,
 and nonrecurring `sum_agg(quantity)` definitions. Missing proof, stale cache,
 partial sync and provider failures deny new admission.
+
+## Raw usage evidence
+
+Raw evidence capture uses the same authorized General-purpose producer account.
+The issued token and live account require *billing:sandbox-usage:write* for
+submissions and *billing:sandbox-usage:read* for reads and capability discovery.
+The configured producer namespace and NyxID JWT issuer bind received evidence.
+Raw custody operates independently of the wallet and payment provider.
+
+The operations live under */api/v1/billing/sandboxes*.
+
+| Operation | Result |
+| --- | --- |
+| OPTIONS /usage-events | Returns supported event schema versions and the receipt and completeness versions. |
+| POST /usage-events | Persists one exact UTF-8 JSON event and returns a receipt. |
+| GET /usage-receipts/{event_id} | Returns the same receipt and current processing status. |
+| GET /usage-cursors/{stream_id} | Returns contiguous custody and validation positions and paged gaps. |
+| POST /usage-completeness | Persists one immutable, revisioned completeness statement. |
+| GET /usage-completeness/{statement_id} | Returns its receipt and current validation status. |
+
+The request limit is 512 KiB. The receiver accepts allocated schemas 1 and 2
+and measured schema 1. It rejects duplicate JSON members, unknown fields and
+noncanonical integer representations. Every receipt hashes the exact accepted
+bytes and is returned after majority-journaled custody. First custody returns
+201. Identical bytes replay with 200 and the original receipt. Conflicting
+event identities, stream positions or statement revisions return 409.
+Reads use *Cache-Control: private, no-store*. An invalidated cursor page
+returns 409 and the producer starts with an unpaged read. GET and OPTIONS
+reject nonempty bodies with 400 and `{"error":"invalid_request"}`.
+For capability discovery, send the authenticated `OPTIONS /usage-events`
+request with neither `Origin` nor `Access-Control-Request-Method`. The private
+CORS layer handles OPTIONS requests carrying either header. Completeness
+scope, capture and interval times use whole-second boundaries.
+
+Validation checks the stream chain, trusted owner binding and completeness
+references. Receipt processing advances independently of custody. Financial
+application requires validated allocated schema 2 and an authorized prospective
+policy epoch for a charge. A first application selects the latest epoch on the
+account and service timeline effective at or before the fact's start. If the
+start precedes the timeline, use the earliest epoch already effective at proof
+time and begin pricing at that cutoff. A future-only timeline holds the fact.
+A fact crossing a later policy cutoff keeps its start epoch and buffer.
+Tariffs can still split the priced interval. Held retries repeat selection for
+the original start.
+
+Every new epoch must list all streams for the account and service whose usage
+should be billed. Usage under an epoch that omits its stream stays held.
+[#3667](https://github.com/ChronoAIProject/NyxID/issues/3667) tracks the operational
+work required before enabling raw debit in production.
+
+The selected epoch must match the producer namespace and supply exactly one
+fence for the stream. Positive fences require matching validated sequence and
+digest evidence. Missing or invalid evidence holds the fact. A sequence at or
+below the selected fence or an empty priced interval produces shadow records.
+Each metric revision applies once. Corrections inherit the original epoch from
+the predecessor applications, with all three metrics agreeing. They carry forward
+the original prices, provider target and shadow history, and apply the signed
+difference. Missing or inconsistent lineage holds the correction. The existing
+wallet, meter, delivery and audit ledger record the same transaction. The balance
+calculation subtracts pending Lago exposure until provider reconciliation. Financial
+application requires fresh fleet readiness before provider proof and again
+before starting the MongoDB transaction. Turning either raw switch off pauses
+raw application and delivery and preserves pending wallet exposure and receipts.
+The pause applies to the raw meter rows defined in
+[Ledger and provider recovery](#ledger-and-provider-recovery).
+
+Receipt custody and retrieval remain available independently of wallet and
+entitlement readiness. The worker holds and retries financial work when a new
+debit lacks eligibility or prepaid capacity. An eligible retry applies the
+fact once. A validated allocated schema 2 fact before the prospective boundary
+records zero-priced shadow applications and heads for CPU, memory and disk.
+These rows preserve lineage evidence and are excluded from financial application
+counts. Corrections inherit the original shadow history and policy epoch. Later
+eligible facts continue through the worker. Schema 1 and measured evidence
+retain their existing shadow behavior.
+
+The worker computes the signed net change `D` in cumulative base plus tax
+across all newly applied metric revisions of the fact. Replayed revisions
+contribute zero. Available credits `A` equal the current wallet balance minus
+reservations, pending Lago debits, pending top-up expiry and pending transfers
+out. For `D > 0`, the wallet transaction requires `A - D >= -B`, where `B` is
+the nonnegative prepaid buffer. The buffer is independent of the ordinary
+overdraft cap. A zero or negative net adjustment bypasses that capacity check.
+The transaction applies `D` once to pending Lago debits and keeps each metric's
+signed delivery and ledger entries. It uses the latest immutable prepaid policy
+version effective at the selected epoch's cutoff, including for corrections.
+The wallet transaction repeats epoch selection and checks the complete epoch,
+fence, lineage and prepaid version. Drift or ambiguous cutoffs hold work for
+retry. Publish policy and epoch changes prospectively with unique cutoffs and
+keep existing versions immutable.
+
+Debit-enabled startup samples the latest effective epoch for the configured
+service and producer namespace to check provider readiness. Each fact still
+establishes its own account, epoch and stream authority at settlement.
+
+Both raw usage switches default off. Before opting in, run the one-shot
+`nyxid-server migrate-sandbox-usage` command. It installs the versioned indexes
+and publishes raw usage schema readiness after backfilling resolved stream
+owners from validated receipts whose stream identity and owner fingerprint
+match. Ordinary startup leaves the schema and historical owner attribution
+untouched. A stream's owner fingerprint continues to bind its evidence.
+Successful owner resolution and validation record the resolved account UUID
+as `owner_id`. Unresolved streams remain eligible for validation retries.
+A conflicting owner binding postpones that stream's validation while other
+streams and completeness statements continue, and prevents migration readiness.
+Debit requires a positive billing reconciliation interval.
+See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ## Producer API
 
@@ -307,6 +432,28 @@ Provider late-event limits and finalized invoice behavior must be verified on
 a controlled subscription before activation. A provider rejection follows the
 existing retry/dead-letter path and retains the pending debit.
 
+A raw Sandbox delivery has operation `raw_usage_v2` and a metric of
+`sandbox_cpu_millis_seconds`, `sandbox_memory_mib_seconds`, or
+`sandbox_disk_gib_seconds`. The delivery worker uses this classification to
+hold raw deliveries while either raw switch is off or fleet readiness is
+unavailable. The wallet publication check uses the same classification and
+holds a raw wallet snapshot when fleet readiness is unavailable, when raw
+delivery is outstanding, or when a partial refresh could count delivery already
+included in pending exposure. Dead-lettered raw deliveries remain outstanding.
+Ordinary pending usage retains its existing wallet refresh rules.
+
+After a raw financial application sets `sandbox_financial_revision` on a wallet,
+provider balance refresh for that wallet defers while fleet readiness is lost.
+It can resume once the full compatible fleet is ready and the delivery checks
+pass. Operators can inspect the fleet in `GET /api/v1/admin/security-readiness`
+and see deferred Lago webhook refreshes in the `wallet_refresh_deferred` log.
+
+Zero-priced shadow applications retain evidence lineage for later corrections
+without meter deliveries or wallet or journal movements. Financial applications
+keep their signed metric deliveries while applying the net pending-exposure
+change once per fact. Provider reconciliation replaces the resulting pending
+exposure under the existing delivery and snapshot rules.
+
 Each rate version owns separate Lago metric codes (for example
 `cma_sandbox_cpu_millis_seconds_v1`). New versions add charges through the existing
 full-plan update machinery, preserving unrelated charge IDs and prior versions.
@@ -322,6 +469,19 @@ The new collections contain lifecycle/evidence state only:
 - `sandbox_billing_windows`: atomic request receipts and usage-row references.
 - `sandbox_billing_cursors`: ordered, nonoverlapping coverage and atomically committed evidence checkpoints per producer/Sandbox.
 - `sandbox_billing_evidence`: original retained revision quantities and digests.
+
+The raw usage path adds seven collections. `sandbox_usage_events_v1` holds
+exact evidence and custody receipts. `sandbox_usage_streams_v1` holds
+custody and validation positions and the validated owner binding.
+`sandbox_usage_completeness_v1` holds revisioned coverage proofs.
+`sandbox_usage_applications_v1` holds metric applications and delivery
+references. `sandbox_usage_fact_heads_v1` holds correction lineage.
+`sandbox_usage_policy_epochs_v1` holds prospective policy cutoffs and
+evidence fences. `sandbox_prepaid_policies_v1` holds shared, versioned prepaid
+configuration. The shared BSON models live in
+`nyxid-core/src/models/sandbox_usage/`. See the
+[financial record retention rules](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules)
+and the [owner-index rollout](security/PERSONAL_ERASURE_INVENTORY.md#owner-index-rollout).
 
 Existing wallets, allowances, grants, rate cache, usage rows, exact settlement,
 ledger and Lago emission remain authoritative for accounting. Runtime rows are
@@ -424,7 +584,28 @@ this external-rollout prerequisite; Finance supplies the pricing detail privatel
 
 Keep `experimental:cma-sandbox-billing` disabled for every owner until all API
 readers and billing workers know the three new enum units. Disabling admission
-after writing these units does not make rollback to old readers safe. No historical usage is backcharged.
+after writing these units does not make rollback to old readers safe.
+
+Before enabling raw Sandbox debit, include all serving API processes, delivery
+and reconciliation workers, and provider balance writers sharing the database
+in the declared, drained fleet. Each process advertises
+`billing:sandbox-raw-finance-v1`. Raw financial work requires fresh
+observations matching the complete declared roster and durable capability
+activation. The first raw financial transaction writes the permanent
+`sandbox_raw_financial_protocol_v1` floor. Refunds and net-zero facts with
+delivery components also establish the floor. Shadow-only applications stay
+below the financial floor.
+
+Raw activation requires verified enforcement by the reviewed release controller.
+The controller must run the primary, majority-read
+`scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
+any image with a candidate that lacks the raw financial capability. This
+includes automatic rollback and manual recovery. The controller uses reviewed
+candidate-build capability evidence and serializes this decision with raw
+financial activation. The preflight refuses on the durable floor, defensive
+raw financial data indicators, or unknown state. The refusal persists after
+either raw switch is turned off and after the delivery queue drains.
+No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

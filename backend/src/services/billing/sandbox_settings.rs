@@ -129,14 +129,19 @@ pub async fn update(
                     "Sandbox producer must be an active service account".into(),
                 )
             })?;
+        let mut scopes = account.allowed_scopes.split_whitespace();
+        let paid_windows = scopes
+            .clone()
+            .any(|scope| scope == super::sandbox_runtime::WRITE_SCOPE);
+        let raw_reads = scopes
+            .clone()
+            .any(|scope| scope == super::sandbox_usage::READ_SCOPE);
+        let raw_writes = scopes.any(|scope| scope == super::sandbox_usage::WRITE_SCOPE);
         if account.purpose != ServiceAccountPurpose::General
-            || !account
-                .allowed_scopes
-                .split_whitespace()
-                .any(|s| s == super::sandbox_runtime::WRITE_SCOPE)
+            || !(paid_windows || raw_reads && raw_writes)
         {
             return Err(AppError::ValidationError(
-                "Sandbox producer requires General purpose and billing:sandbox:write scope".into(),
+                "Sandbox producer requires General purpose and the supported Sandbox scopes".into(),
             ));
         }
         if settings

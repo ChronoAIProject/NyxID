@@ -1,11 +1,12 @@
 # Security readiness from observed fleet support
 
-No configuration or operator step is required for security readiness. Start any
-number of backend replicas with the default environment. Each process publishes
-its generation and capabilities before serving, then renews every ten seconds.
-A new capability becomes usable after every live generation supports it across a
-90-second observation window. Roster names and drain declarations are optional
-advisories; they never authorize or refuse a request.
+The shared serving gate works with the default environment and requires no
+operator step. Each backend process publishes its generation and capabilities
+before serving, then renews every ten seconds. A new capability can activate
+after every live generation supports it across a 90-second observation window.
+The shared gate treats roster names and drain declarations as advisories. Raw
+Sandbox finance follows the strict readiness exception described under
+[Entry points and what requires a clean roster](#entry-points-and-what-requires-a-clean-roster).
 
 Feature flags retain their defaults and precedence. The security-gated flags are
 default off and still need an admin enable; recording capability support does not
@@ -34,10 +35,11 @@ and **no hard blocker**:
   database error prevents a complete assessment.
 - No durable activation record exists yet (this is what the heartbeat resolves).
 
-All roster conditions and `old_replicas_not_declared_drained` are **advisory**.
+The shared serving gate treats roster conditions and
+`old_replicas_not_declared_drained` as **advisory**.
 Missing or duplicate declared names, undeclared names, differing or empty rosters,
-and a false drain declaration locally or on any live row never refuse serving,
-publication, enables or recording. They still appear in the legacy strict result.
+and a false drain declaration locally or on any live row appear in the strict
+result. Raw Sandbox finance uses that strict result.
 
 The heartbeat records immediately when the legacy `ready` assessment is clean.
 Otherwise it records after consecutive assessments without a hard blocker across
@@ -88,10 +90,13 @@ Optional declarations preserve the old diagnostic and immediate-recording path:
   identically on every replica and set drained true to obtain legacy `ready: true`
   and immediate first recording while that declaration matches observations.
 - If a Deployment uses generated pod names but an optional roster omits them,
-  those generations are reported as undeclared. This is advisory, never a refusal.
+  those generations are reported as undeclared. The shared serving gate treats
+  this as an advisory.
 
-These settings are still parsed and published unchanged so older binaries can read
-them. In this binary, false and unset drain values have the same advisory meaning.
+Older binaries can read both declarations. For the shared serving gate, false
+and unset drain values have the same advisory meaning. Raw Sandbox finance
+requires a complete declared roster and a positive drain declaration under the
+[strict readiness exception](#entry-points-and-what-requires-a-clean-roster).
 A declaration exists for mismatch logging when the local process or a live row
 contains a nonempty roster or a positive `drained=true` assertion; historical false
 booleans cannot distinguish explicit false from an unset variable.
@@ -109,7 +114,7 @@ Public `/health` remains process health, not a fleet-support signal.
 
 | Field | Meaning |
 | --- | --- |
-| `ready`, `blockers` | Unchanged legacy clean, declared, drained-roster assessment. Pure diagnostic and immediate-recording signal; nothing enforces it. |
+| `ready`, `blockers` | Strict clean, declared, drained-roster assessment. A diagnostic and immediate-recording signal for the shared serving gate. Raw Sandbox finance also enforces it. |
 | `activated`, `active_since` | Durable evidence exists and its first UTC timestamp (null without evidence). |
 | `serving_ready`, `serving_blockers` | Durable activation plus no hard blocker; the sorted blocker list includes `capability_not_activated` until evidence exists. |
 | `serving_with_roster_warnings`, `roster_warnings` | Serving with advisory roster/drain conditions; sorted existing blocker strings, also shown when hard blockers refuse serving. The drain condition is included here so all declaration advisories share the existing report/diagnostic envelope. |
@@ -117,7 +122,11 @@ Public `/health` remains process health, not a fleet-support signal.
 | `expected_replicas`, `live_generations` | Optional local declaration and the observed live-generation count. |
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
-Use `serving_blockers`, not `ready`, to diagnose an unavailable capability.
+Use `serving_blockers` to diagnose the shared serving gate. For
+`billing:sandbox-raw-finance-v1`, inspect `ready`, `blockers` and `activated`.
+Raw financial work requires both strict readiness and activation. A duplicate
+replica name can stop raw finance while `serving_ready=true`. See
+[CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 A missing record with a pending countdown converges automatically. A persistent
 hard blocker identifies the unsupported process, policy issue, or unavailable
 assessment. Recording errors have distinct `Security capability activation
@@ -194,15 +203,16 @@ written by the settle path for its supported capabilities; with no declarations 
 fails closed again. A later roll-forward reuses the same records and rechecks current
 support. This does not make unrelated new data formats safe for old readers:
 feature-specific upgrade/rollback and retained-work requirements below still apply.
-No clean-roster window, drain assertion, manual activation write or reset is required
-for this readiness system. Use feature flags and authorization to disable behaviour;
-deleting support evidence only delays it until a heartbeat records it again.
+The heartbeat can record activation without a clean-roster window or drain
+assertion. It handles activation without a manual write or reset. Use feature
+flags and authorization to disable behaviour. Deleting support evidence only
+delays it until a heartbeat records it again.
 
 ## Entry points and what requires a clean roster
 
-**Nothing is refused for roster or drain warnings once a capability is recorded.**
-A clean legacy assessment only makes first recording immediate rather than waiting
-90 seconds. Empty rosters and missing declared names can settle too.
+The shared serving gate treats roster and drain warnings as advisory after
+activation. A clean assessment makes first recording immediate. Empty rosters
+and missing declared names can converge after the settle period.
 
 - `require_serving` / `serving_report(...).serving_ready`: user/worker execution,
   model and tariff publication, routes, model-only credentials, model-evidence
@@ -212,6 +222,10 @@ A clean legacy assessment only makes first recording immediate rather than waiti
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
+- `billing:sandbox-raw-finance-v1` uses the strict report. Financial application,
+  delivery and marked-wallet balance publication require `ready=true` and
+  `activated=true`, including a clean declared roster. A duplicate replica name
+  stops those operations. See [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
 revision, validation, funding, entitlement and protocol fences remain unchanged.

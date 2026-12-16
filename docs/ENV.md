@@ -248,6 +248,9 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 |----------|---------|-------------|
 | `BILLING_ALLOCATIONS_ENABLED` | `false` | Authoring capability for exact credit allocations, service/group ceilings and reclaim during holds. Enable only after upgrading every API replica and billing worker; see the allocation rollout contract below. Does not disable enforcement on existing allocations. Recipient schedules additionally require `billing:recipient-schedules-v1` fleet readiness. |
 | `BILLING_ENABLED` | `false` | Enables platform usage capture and the prepaid wallet charging gate. When Lago is configured, owner wallets are provisioned idempotently on startup backfill, wallet access, registration best-effort, and first proxy use. |
+| `BILLING_SANDBOX_USAGE_INGEST_ENABLED` | `false` | Enables raw Sandbox custody and receipt reads. Requires a producer namespace. |
+| `BILLING_SANDBOX_USAGE_PRODUCER_NAMESPACE` | *(unset)* | Exact namespace allowed for the configured Sandbox producer. Owner issuers use `JWT_ISSUER`. |
+| `BILLING_SANDBOX_USAGE_DEBIT_ENABLED` | `false` | Enables prospective Sandbox financial application. Requires ingest, billing, a positive reconciliation interval, prepared policy, schema and provider pricing, and the [declared raw financial fleet and rollback preflight](CMA_BILLING.md#rollout-and-remaining-launch-work). The first financial application establishes the permanent compatibility floor. |
 | `LAGO_API_URL` | *(empty)* | Lago API URL for the P2 sink. May include or omit `/api/v1`. |
 | `LAGO_API_KEY` | *(empty)* | Lago API bearer key for NyxID-to-Lago calls; redacted from config debug output. |
 | `LAGO_PLAN_CODE` | `starter` | Lago plan code used by owner wallet provisioning/backfill when creating the owner's subscription. |
@@ -272,6 +275,11 @@ NyxID writes a durable `usage_meter` ledger, can push finalized rows into Lago, 
 | `BILLING_DEFAULT_OVERDRAFT_CAP_CREDITS` | `0` | Default overdraft cap copied to newly provisioned wallets unless an admin sets the global default on `/admin/billing` (Settings), which then wins. Existing wallets keep their cap. The shared-store reservation gate enforces the wallet's cap atomically. |
 | `BILLING_FAIL_CLOSED` | `false` | Incident kill switch. When `BILLING_ENABLED=true`, rejects billable forwarding even when Lago is healthy; when billing is disabled it has no effect. |
 | `BILLING_RESALE_ENABLED` | `false` | Explicit opt-in for the dormant catalog resale layer. Resale still also requires `ServiceBilling.resale_billable=true` and final `CredentialClass::NyxidManagedMaster`. |
+
+Raw Sandbox usage requires the explicit
+[raw schema migration](CMA_BILLING.md#raw-usage-evidence). It installs the
+stream owner index and completes the historical owner backfill before it
+publishes the readiness marker.
 
 Platform-key access and lane pricing add no environment variables. The existing
 `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND` / `PLATFORM_SERVICE_RATE_LIMIT_BURST`

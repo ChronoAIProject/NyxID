@@ -38,6 +38,7 @@ const STEPS: &[&str] = &[
     "service_prices",
     "model_prices",
     "sandbox_prices",
+    "sandbox_application",
     "machine_prices",
     "plan_repair",
     "taxes_after_prices",

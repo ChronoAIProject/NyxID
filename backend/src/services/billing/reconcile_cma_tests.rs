@@ -233,6 +233,7 @@ impl Fixture {
 
 async fn assert_sync_pass(mode: u8, reject_sync_marker: bool) {
     let f = Fixture::new("cma_reconcile_isolation", mode).await;
+    f.set_sync_enabled(true).await;
     if reject_sync_marker {
         // A persistence error escapes the per-card provider-error handling.
         // This would abort run_once with the original `.await?` call.
@@ -739,6 +740,7 @@ async fn reconcile_lease_command_delta_is_two_and_direct_leaf_has_none() {
 async fn reconcile_lease_loss_leaves_partial_card_pending() {
     use crate::models::coordination::LEASE_COLLECTION_NAME;
     let f = Fixture::new("reconcile_partial_card", SUCCESS).await;
+    f.set_sync_enabled(true).await;
     f.provider.pause_sync.store(true, Ordering::SeqCst);
     let lost = Arc::new(tokio::sync::Notify::new());
     let first = f.reconciler.clone();
