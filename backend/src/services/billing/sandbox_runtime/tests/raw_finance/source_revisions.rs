@@ -121,25 +121,33 @@ async fn settle_prefix(f: &Fixture, producer: &Producer, billing: &BillingServic
     later
 }
 
-#[tokio::test]
-async fn raw_source_revisions_without_usage_settle_once() {
-    let f = fixture("sandbox_source_revisions").await;
-    let (producer, billing) = setup_authority(&f).await;
-    let mut event = settle_prefix(&f, &producer, &billing).await;
+struct SettledUsage {
+    event: Value,
+    event_bytes: Vec<u8>,
+    statement_bytes: Vec<u8>,
+    state: SettlementState,
+}
+
+async fn settle_original(
+    f: &Fixture,
+    producer: &Producer,
+    billing: &BillingService,
+) -> SettledUsage {
+    let mut event = settle_prefix(f, producer, billing).await;
     event["source_refs"] = source_refs(3..=6);
-    let bytes = serde_json::to_vec(&event).unwrap();
-    submit_event(&f, &producer, &bytes).await;
+    let event_bytes = serde_json::to_vec(&event).unwrap();
+    submit_event(f, producer, &event_bytes).await;
     assert_eq!(
-        event_status(&f, &event).await.validation_status,
+        event_status(f, &event).await.validation_status,
         ValidationStatus::Validated
     );
-    let statement = statement_for(&event, &bytes, "6");
+    let statement = statement_for(&event, &event_bytes, "6");
     let statement_bytes =
-        submit_statement(&f, &producer, &statement, StatementStatus::Validated).await;
-    let before = SettlementState::capture(&f).await;
+        submit_statement(f, producer, &statement, StatementStatus::Validated).await;
+    let before = SettlementState::capture(f).await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
-    let applied = assert_settled(
-        &f,
+    let state = assert_settled(
+        f,
         &before,
         &event,
         0,
@@ -147,43 +155,108 @@ async fn raw_source_revisions_without_usage_settle_once() {
         Outcome::Applied(FULL_QUANTITIES),
     )
     .await;
-    assert!(!custody::accept(&f.db, &producer, &bytes).await.unwrap().0);
+    SettledUsage {
+        event,
+        event_bytes,
+        statement_bytes,
+        state,
+    }
+}
+
+async fn submit_correction(
+    f: &Fixture,
+    producer: &Producer,
+    original: &SettledUsage,
+    references: Value,
+) -> Value {
+    let mut correction = original.event.clone();
+    correction["event_id"] = json!(Uuid::new_v4().to_string());
+    correction["sequence"] = json!("4");
+    correction["previous_event_digest"] = json!(digest(&original.event_bytes));
+    correction["source_refs"] = references;
+    correction["facts"][0]["evidence_revision"] = json!("2");
+    correction["facts"][0]["allocation"]["cpu_millis"] = json!("1100");
+    correction["facts"][0]["quantities"]["sandbox_cpu_millis_seconds"] = json!("2200");
+    let bytes = serde_json::to_vec(&correction).unwrap();
+    submit_event(f, producer, &bytes).await;
+    assert_eq!(
+        event_status(f, &correction).await.validation_status,
+        ValidationStatus::Validated
+    );
+    let mut successor = statement_for(&correction, &bytes, "6");
+    successor["revision"] = json!("2");
+    successor["previous_statement_digest"] = json!(digest(&original.statement_bytes));
+    submit_statement(f, producer, &successor, StatementStatus::Validated).await;
+    correction
+}
+
+async fn stream_positions(f: &Fixture, event: &Value) -> (i64, i64, i64) {
+    let stream =
+        f.db.collection::<StreamRecord>(STREAMS)
+            .find_one(doc! {"_id": event["stream_id"].as_str().unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+    (stream.highest, stream.custody, stream.validated)
+}
+
+#[tokio::test]
+async fn raw_source_revisions_without_usage_settle_once() {
+    let f = fixture("sandbox_source_revisions").await;
+    let (producer, billing) = setup_authority(&f).await;
+    let original = settle_original(&f, &producer, &billing).await;
     assert!(
-        !completeness::accept(&f.db, &producer, &statement_bytes)
+        !custody::accept(&f.db, &producer, &original.event_bytes)
+            .await
+            .unwrap()
+            .0
+    );
+    assert!(
+        !completeness::accept(&f.db, &producer, &original.statement_bytes)
             .await
             .unwrap()
             .0
     );
     assert!(!billing.apply_sandbox_usage().await.unwrap());
-    applied.assert_unchanged(&f).await;
+    original.state.assert_unchanged(&f).await;
 
-    let mut correction = event.clone();
-    correction["event_id"] = json!(Uuid::new_v4().to_string());
-    correction["sequence"] = json!("4");
-    correction["previous_event_digest"] = json!(digest(&bytes));
-    correction["facts"][0]["evidence_revision"] = json!("2");
-    correction["facts"][0]["allocation"]["cpu_millis"] = json!("1100");
-    correction["facts"][0]["quantities"]["sandbox_cpu_millis_seconds"] = json!("2200");
-    let bytes = serde_json::to_vec(&correction).unwrap();
-    submit_event(&f, &producer, &bytes).await;
-    assert_eq!(
-        event_status(&f, &correction).await.validation_status,
-        ValidationStatus::Validated
-    );
-    let mut successor = statement_for(&correction, &bytes, "6");
-    successor["revision"] = json!("2");
-    successor["previous_statement_digest"] = json!(digest(&statement_bytes));
-    submit_statement(&f, &producer, &successor, StatementStatus::Validated).await;
+    let correction = submit_correction(
+        &f,
+        &producer,
+        &original,
+        original.event["source_refs"].clone(),
+    )
+    .await;
     assert!(billing.apply_sandbox_usage().await.unwrap());
     assert_settled(
         &f,
-        &applied,
+        &original.state,
         &correction,
         0,
         "fixture-epoch",
         Outcome::Applied([200, 0, 0]),
     )
     .await;
+    assert_eq!(stream_positions(&f, &correction).await, (4, 4, 4));
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_correction_with_omitted_source_revisions_holds_without_debit() {
+    let f = fixture("sandbox_correction_source_refs").await;
+    let (producer, billing) = setup_authority(&f).await;
+    let original = settle_original(&f, &producer, &billing).await;
+    let correction = submit_correction(&f, &producer, &original, source_refs(6..=6)).await;
+    let before = event_status(&f, &correction).await;
+    assert_eq!(stream_positions(&f, &correction).await, (4, 4, 4));
+
+    let error = billing.apply_sandbox_usage().await.unwrap_err();
+    assert!(matches!(error, Error::PayloadConflict), "{error:?}");
+    let after = event_status(&f, &correction).await;
+    SettlementState::assert_receipt_held(&before, &after);
+    assert_eq!(after.validation_status, ValidationStatus::Validated);
+    assert_eq!(stream_positions(&f, &correction).await, (4, 4, 4));
+    original.state.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();
 }
 
@@ -203,16 +276,7 @@ async fn raw_omitted_source_revisions_hold_without_debit() {
 
     let statement = statement_for(&event, &bytes, "6");
     submit_statement(&f, &producer, &statement, StatementStatus::Pending).await;
-    let stream =
-        f.db.collection::<StreamRecord>(STREAMS)
-            .find_one(doc! {"_id": event["stream_id"].as_str().unwrap()})
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(
-        (stream.highest, stream.custody, stream.validated),
-        (3, 3, 2)
-    );
+    assert_eq!(stream_positions(&f, &event).await, (3, 3, 2));
     assert!(!billing.apply_sandbox_usage().await.unwrap());
     before.assert_unchanged(&f).await;
     f.db.drop().await.unwrap();

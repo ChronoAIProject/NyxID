@@ -138,12 +138,18 @@ Use the NyxID account ID in canonical version-4 UUID form for
 `owner_ref.subject`. An otherwise valid event with a subject outside that
 format stays `pending` with `owner_status` set to `unresolved`.
 
-Source revisions are contiguous between allocated, non-correction events.
-Include each revision without usage in the next usage event's `source_refs`,
-and include only revisions with usage in the completeness timeline. If the
-next event skips source revisions, the stream stays at `source_gap`. The first
-usage event may repeat the opening's revision and part when the source ID and
-digest match.
+List every source revision. Carry zero-duration lifecycle revisions in the
+next allocated usage event's `source_refs`. Omit zero-duration slices. Keep
+every positive-duration slice needed to cover the scope, including intervals
+with zero usage.
+
+For an allocated non-correction event, NyxID compares its lowest
+`(revision, part)` with the preceding non-correction event's highest. It
+expects the next revision at part `0` or the next part of the same revision
+with matching source ID and digest. The first usage event may repeat the
+opening's revision and part when the source ID and digest match. A boundary
+gap gives the event reason `source_gap` and stalls the stream's validated
+position. The check misses interior gaps within an event's `source_refs`.
 
 An allocated correction is a new event with `kind` set to `"usage"` and
 `evidence_revision` of `"2"` or higher on every fact. Each corrected fact keeps
