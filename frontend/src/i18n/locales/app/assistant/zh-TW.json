@@ -349,6 +349,7 @@
   "Current and future participants without use rights can use this agent under your guest service policy, and you pay. Applies only to group ": "目前及日後沒有使用權的參與者可以依你的訪客服務原則使用此代理程式，費用由你支付。僅適用於群組 ",
   "Current permission:": "目前權限：",
   "Custom OpenAI-compatible endpoint": "自訂 OpenAI 相容端點",
+  "Custom model endpoints are unavailable for this account.": "此帳號無法使用自訂模型端點。",
   "Decisions waiting for you": "等待你決定的事項",
   "Declined connecting {{service}}": "已拒絕連線 {{service}}",
   "Decoded response entity as delivered by NyxID to this browser.": "由 NyxID 傳送到此瀏覽器的已解碼回應實體。",

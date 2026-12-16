@@ -1124,6 +1124,13 @@ existing connection editor. Setup never changes the model automatically.
 NyxBot can link to its own agent overview. It never asks for a secret in chat.
 The same availability gate applies to [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
 
+In the web assistant, **Plugins → AI models → Add a model connection** filters
+the [model catalog](API_DISCOVERY.md#catalog-endpoint-discovery) for personal
+setup. It omits providers with `inference.accepts_own_keys: false` and keeps
+the hosted connection flow for the others. **Custom OpenAI-compatible endpoint**
+opens the same endpoint editor when the assistant offers the custom provider.
+Saving returns to Plugins and lists the connection under **Connected**.
+
 In an empty web chat with a non-personal model, **Use your own key** opens
 the same picker. A visible credit notice takes precedence. Dismissal of
 the hint is local to the person on that browser. Home uses the

@@ -472,6 +472,25 @@ export function useStopNyxBotChannelThread() {
     nyxBotApi.stopChannelThread(channelId, chatId, threadId), true);
 }
 
+/** Check the first page before creating a connection that needs a model declaration. */
+export function useCustomModelProvider() {
+  const userId = useAuthStore((state) => state.user?.id);
+  const ownEnabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
+  const enabled = Boolean(userId) && ownEnabled && platformEnabled;
+  const query = useQuery({
+    queryKey: [...nyxBotQueryKeys.root(userId), "custom-model-provider"],
+    queryFn: async () => {
+      const page = await nyxBotApi.platformModels();
+      return page.own_key_providers?.find((provider) => provider.slug === null) ?? null;
+    },
+    enabled,
+    gcTime: 0,
+    retry: false,
+  });
+  return { ...query, data: enabled && !query.isError ? query.data : null };
+}
+
 /** The models NyxAgent offers this owner. */
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
   useUiTranslation();
