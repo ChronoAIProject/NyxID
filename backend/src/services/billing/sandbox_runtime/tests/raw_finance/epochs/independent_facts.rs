@@ -1,5 +1,6 @@
 use super::*;
 
+mod corrupt_rows;
 mod diagnostics;
 
 fn event_with_minutes(f: &Fixture, stream: &Stream, starts: &[i64]) -> Value {
@@ -164,10 +165,16 @@ async fn held_debit_allows_correction_refund() {
 
 #[tokio::test]
 async fn restart_between_facts_and_replay() {
+    for starts in [[0, 60_000], [60_000, 0]] {
+        verify_restart_order(starts).await;
+    }
+}
+
+async fn verify_restart_order(starts: [i64; 2]) {
     let f = fixture("sandbox_fact_restart").await;
     let stream = Stream::open(&f).await;
     stream.first_epoch(&f).await;
-    let event = event_with_minutes(&f, &stream, &[0, 60_000]);
+    let event = event_with_minutes(&f, &stream, &starts);
     let epochs = f.db.collection::<Document>(POLICY_EPOCHS);
     epochs
         .update_one(
@@ -182,7 +189,14 @@ async fn restart_between_facts_and_replay() {
     }
     let before = SettlementState::capture(&f).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
-    let shadow = assert_settled(&f, &before, &event, 0, FIRST_EPOCH, Outcome::Shadow).await;
+    let outcome = |index: usize| {
+        if starts[index] == 0 {
+            Outcome::Shadow
+        } else {
+            Outcome::Applied(FULL_QUANTITIES)
+        }
+    };
+    let partial = assert_settled(&f, &before, &event, 0, FIRST_EPOCH, outcome(0)).await;
     let restart = || {
         BillingService::new_with_lago(
             f.db.clone(),
@@ -190,25 +204,33 @@ async fn restart_between_facts_and_replay() {
             f.provider.clone(),
         )
     };
-    let first = restart();
-    let second = restart();
-    let (left, right) = tokio::join!(first.apply_sandbox_usage(), second.apply_sandbox_usage());
-    assert_eq!(
-        [left, right]
-            .iter()
-            .filter(|outcome| matches!(outcome, Ok(true)))
-            .count(),
-        1
-    );
-    let settled = assert_settled(
-        &f,
-        &shadow,
-        &event,
-        1,
-        FIRST_EPOCH,
-        Outcome::Applied(FULL_QUANTITIES),
-    )
-    .await;
+    use crate::services::security_readiness_service::refresh_test_replica_heartbeat;
+    refresh_test_replica_heartbeat(&f.db).await;
+    let restarted = restart();
+    if starts[1] != 0 {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let probe = EntitlementProbe::new(
+            &f,
+            EntitlementProof::WaitForCommit {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        let stale_worker =
+            BillingService::new_with_lago(f.db.clone(), stream.billing.config.clone(), probe);
+        let mut stale = Box::pin(stale_worker.apply_sandbox_usage());
+        tokio::select! {
+            () = entered.notified() => {},
+            result = &mut stale => panic!("stale worker finished before provider proof paused: {result:?}"),
+        }
+        assert!(restarted.apply_sandbox_usage().await.unwrap());
+        release.notify_one();
+        assert!(matches!(stale.await, Err(Error::Unavailable)));
+    } else {
+        assert!(restarted.apply_sandbox_usage().await.unwrap());
+    }
+    let settled = assert_settled(&f, &partial, &event, 1, FIRST_EPOCH, outcome(1)).await;
     let row = event_row(&f, &event).await;
     assert_eq!(row.financial_status, FinancialStatus::Applied);
     assert_eq!(row.next_application_fact, 2);
@@ -267,7 +289,15 @@ async fn legacy_partial_event_resumes() {
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
     }
     assert!(event_row(&f, &original).await.has_applied_facts);
-    assert_eq!(applications(&f, &original).await.len(), 3);
+    let originals = f.db.collection::<Document>(APPLICATIONS);
+    assert_eq!(
+        originals
+            .count_documents(doc! {"event_digest":digest(&bytes)})
+            .await
+            .unwrap(),
+        9
+    );
+    assert_eq!(wallet(&f).await.pending_lago_debits.pico(), 3 * FULL_CHARGE);
 
     let mut second = correction(&original, 3, 2);
     set_cpu(&mut second, 1, 2_200);
@@ -338,6 +368,10 @@ async fn legacy_partial_event_resumes() {
     assert_eq!(
         event_row(&f, &second).await.financial_status,
         FinancialStatus::Applied
+    );
+    assert_eq!(
+        wallet(&f).await.pending_lago_debits.pico(),
+        3 * FULL_CHARGE + 4_000_000
     );
     f.db.drop().await.unwrap();
 }

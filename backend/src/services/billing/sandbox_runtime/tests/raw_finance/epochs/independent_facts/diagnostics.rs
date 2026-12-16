@@ -1,26 +1,13 @@
-use std::io::Write;
-
 use tracing::instrument::WithSubscriber;
 
 use super::*;
+use crate::services::billing::sandbox_runtime::tests::raw_finance::hold_trace::HoldTrace;
+use crate::services::billing::sandbox_usage::hold::with_test_warnings;
 use crate::services::{
     billing::reconcile::{RECONCILE_PASSES, run_reconcile_worker},
     job_health::Job,
     shutdown::Runtime,
 };
-
-#[derive(Clone, Default)]
-struct Trace(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Trace {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 #[tokio::test]
 async fn multiple_holds_report_latest_failure() {
@@ -30,18 +17,23 @@ async fn multiple_holds_report_latest_failure() {
     stream
         .epoch(&f, BOUNDARY, NAMESPACE, vec![stream.opening_fence()])
         .await;
-    let event = event_with_minutes(&f, &stream, &[BOUNDARY, 120_000, 180_000]);
+    let event = event_with_minutes(&f, &stream, &[BOUNDARY, 120_000, 180_000, 240_000]);
     let bytes = submit_event(&f, &stream.producer, &event).await;
-    for index in [1, 2] {
+    for index in [0, 2, 3] {
         submit_fact_statement(&f, &stream, &event, &bytes, index, None).await;
     }
-    let trace = Trace::default();
-    let writer = trace.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_writer(move || writer.clone())
-        .finish();
-    async {
+    assert!(stream.billing.apply_sandbox_usage().await.unwrap());
+    let first = event_row(&f, &event).await;
+    assert_eq!(first.next_application_fact, 1);
+    f.db.collection::<Document>(EVENTS)
+        .update_one(
+            doc! {"_id":&first.receipt_id},
+            doc! {"$set":{"next_application_fact":0_i64}},
+        )
+        .await
+        .unwrap();
+    let trace = HoldTrace::default();
+    with_test_warnings(async {
         set_balance(&f, Credits::ZERO).await;
         assert!(stream.billing.apply_sandbox_usage().await.is_err());
         assert_eq!(
@@ -53,28 +45,13 @@ async fn multiple_holds_report_latest_failure() {
             event_row(&f, &event).await.hold_reason.as_deref(),
             Some("debit_ineligible")
         );
-    }
-    .with_subscriber(subscriber)
+    })
+    .with_subscriber(trace.subscriber())
     .await;
-    let logged: Vec<_> = std::str::from_utf8(&trace.0.lock().unwrap())
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|line| line["fields"]["message"] == "Raw Sandbox settlement held")
-        .map(|line| {
-            (
-                line["fields"]["fact_index"].clone(),
-                line["fields"]["hold_reason"].clone(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        logged,
-        vec![
-            (json!(0), json!("evidence_unproven")),
-            (json!(1), json!("debit_ineligible"))
-        ]
-    );
+    trace.assert_attempts(&[
+        (Some(1), "evidence_unproven"),
+        (Some(2), "debit_ineligible"),
+    ]);
 
     set_balance(&f, Credits::from_whole(10)).await;
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
@@ -93,7 +70,7 @@ async fn multiple_holds_report_latest_failure() {
         .unwrap();
     let json = serde_json::to_string(&receipt).unwrap();
     assert!(!json.contains("hold_reason") && !json.contains("fact_index"));
-    submit_fact_statement(&f, &stream, &event, &bytes, 0, None).await;
+    submit_fact_statement(&f, &stream, &event, &bytes, 1, None).await;
     for _ in 0..2 {
         assert!(stream.billing.apply_sandbox_usage().await.unwrap());
     }
@@ -213,11 +190,13 @@ async fn rotation_yields_and_backs_off() {
     assert!(stream.billing.apply_sandbox_usage().await.unwrap());
     assert_eq!(event_row(&f, &event).await.next_application_fact, 0);
     assert!(stream.billing.apply_sandbox_usage().await.is_err());
-    let earliest = bson::DateTime::now().timestamp_millis() + 4_900;
+    let earliest = bson::DateTime::now().timestamp_millis() + 5_000;
+
     assert!(stream.billing.apply_sandbox_usage().await.is_err());
+    let latest = bson::DateTime::now().timestamp_millis() + 5_000;
     let held = event_row(&f, &event).await;
     assert_eq!(held.next_application_fact, 2);
-    assert!(held.next_attempt_at.timestamp_millis() >= earliest);
+    assert!((earliest..=latest).contains(&held.next_attempt_at.timestamp_millis()));
     assert!(!stream.billing.apply_sandbox_usage().await.unwrap());
     f.db.drop().await.unwrap();
 }

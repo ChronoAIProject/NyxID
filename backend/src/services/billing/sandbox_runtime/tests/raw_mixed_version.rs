@@ -195,6 +195,14 @@ async fn custody_with_policy(
     f: &Fixture,
     producer: &sandbox_usage::Producer,
 ) -> (Value, Vec<u8>, Vec<u8>) {
+    custody_with_optional_sibling(f, producer, false).await
+}
+
+async fn custody_with_optional_sibling(
+    f: &Fixture,
+    producer: &sandbox_usage::Producer,
+    include_sibling: bool,
+) -> (Value, Vec<u8>, Vec<u8>) {
     let stream = Uuid::new_v4().to_string();
     let opening = serde_json::to_vec(&opening_event(&f.owner, &stream)).unwrap();
     let opening_digest = digest(&opening);
@@ -258,6 +266,9 @@ async fn custody_with_policy(
     fact["quantities"]["sandbox_cpu_millis_seconds"] = json!("2000");
     fact["quantities"]["sandbox_memory_mib_seconds"] = json!("512");
     event["facts"] = json!([fact]);
+    if include_sibling {
+        cursor_replica::add_sibling(&mut event);
+    }
     let event_bytes = serde_json::to_vec(&event).unwrap();
     let completion = serde_json::to_vec(&statement(&event, &event_bytes, None)).unwrap();
     accept_complete_fact(f, producer, &event_bytes, &completion).await;

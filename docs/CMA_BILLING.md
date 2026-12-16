@@ -203,9 +203,11 @@ hint and follows the event's `fact_id` order, wrapping once and skipping facts
 with a complete matching application triple. Each fact proves its own minute.
 A missing minute or a held debit can leave its siblings eligible, including a
 refund in the same correction. Success requeues the event immediately while
-facts remain. A failure requeues it immediately if an unfinished fact follows
-it in stored order. Failure at the highest unfinished index, or before selecting
-a fact, backs off for five seconds. The event finishes only after every fact
+facts remain. A failure requeues it immediately if fleet readiness still holds
+and an unfinished fact follows it in stored order. If readiness is lost after
+selection, the worker keeps the hint and backs off for five seconds. Failure at
+the highest unfinished index or before selection also backs off for five seconds.
+The event finishes only after every fact
 is complete. Its final status is applied if any fact was priced and shadow
 otherwise.
 
@@ -253,8 +255,10 @@ event, the terminal row can retain its last reason permanently. The
 validated/held query below excludes terminal rows.
 
 Each process logs the first hold and then at most one warning per reason every
-five minutes. Logs include the reason, fact index and any canonical stream and
-event IDs. Each reconciliation worker warns on the first application sweep
+five minutes. Logs include the reason and any canonical stream and event IDs.
+The worker includes the selected fact index when selection succeeded. A failure
+before selection, such as unavailable fleet readiness, has no index.
+Each reconciliation worker warns on the first application sweep
 failure and again if its text changes or five minutes elapse. The warning limit
 persists across successful application passes.
 Failed maintenance passes always warn. Public receipts expose financial status.
@@ -283,7 +287,7 @@ the epoch at the fact's original start or the pinned epoch for a correction.
 | `stream_missing` | Escalate an omitted historical stream to Billing and Finance. |
 | `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
-| `lineage_invalid` | Verify the predecessor heads and applications, their epoch, and the original price and provider references. |
+| `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
 | `fleet_unready` | Restore strict fleet readiness and activation. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |

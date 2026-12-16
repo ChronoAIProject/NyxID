@@ -143,13 +143,20 @@ pub(in crate::services::billing) async fn persist(
         )
         .await?;
     if updated.matched_count == 1 {
-        WARNINGS.warn(
-            Instant::now(),
-            reason,
-            retry.map(|fact| fact.fact_index),
-            &row.stream_id,
-            &row.event_id,
-        );
+        let warn = |limiter: &WarningLimiter| {
+            limiter.warn(
+                Instant::now(),
+                reason,
+                retry.map(|fact| fact.fact_index),
+                &row.stream_id,
+                &row.event_id,
+            );
+        };
+        #[cfg(test)]
+        if TEST_WARNINGS.try_with(warn).is_ok() {
+            return Ok(());
+        }
+        warn(&WARNINGS);
     }
     Ok(())
 }
@@ -157,6 +164,16 @@ pub(in crate::services::billing) async fn persist(
 struct WarningLimiter(Mutex<[Option<Instant>; Reason::COUNT]>);
 
 static WARNINGS: WarningLimiter = WarningLimiter::new();
+
+#[cfg(test)]
+tokio::task_local! { static TEST_WARNINGS: WarningLimiter; }
+
+#[cfg(test)]
+pub(in crate::services::billing) async fn with_test_warnings<T>(
+    work: impl Future<Output = T>,
+) -> T {
+    TEST_WARNINGS.scope(WarningLimiter::new(), work).await
+}
 
 impl WarningLimiter {
     const fn new() -> Self {
