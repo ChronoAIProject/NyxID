@@ -135,6 +135,28 @@ describe("device login permission comparisons", () => {
         .exact,
     ).toBe(true);
   });
+  it.each(["github::repo:read", "repo:read"])(
+    "includes read and legacy proxy for a provider-only filter %s",
+    (permission) => {
+      const inventory = loginInventory();
+      const key = { ...inventory.options.keys[0]!, scopes: "proxy:*" };
+      const comparison = compareKey(key, {
+        permissions: [], services: [], service_permissions: [permission],
+      }, inventory);
+      expect(comparison.exact).toBe(true);
+      expect(comparison.matched.filter((e) => e.group === "nyxid").map((e) => e.label))
+        .toEqual(["read", "proxy"]);
+    },
+  );
+  it("counts only access beyond the requested account permissions", () => {
+    const inventory = loginInventory();
+    const key = draftSummary({ name: "Draft", scopes: ["admin", "proxy"] }, inventory, "user");
+    const extras = (permissions: string[]) => compareKey(key, {
+      permissions, services: [], service_permissions: [],
+    }, inventory).extras.map((entry) => entry.label);
+    expect(extras(["admin"])).toEqual(["proxy"]);
+    expect(extras(["write"])).toEqual(["admin", "proxy"]);
+  });
   it("requires every requested scope and service and excludes disabled/missing/expired connections", () => {
     const inventory = loginInventory(),
       key = inventory.options.keys[0]!;

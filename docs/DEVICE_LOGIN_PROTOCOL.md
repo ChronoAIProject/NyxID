@@ -475,9 +475,13 @@ ambiguous, unknown and node-backed connections require an explicit choice.
 The form and final action show the count and names of services still requiring
 a connection after prefill and as selections change.
 The review summary and each service row count known extra permissions separately
-from connections whose provider access is unreported. Each reported scope counts
-once per connection after alias normalization. An empty reported scope list
-has no provider permissions. An absent list means the access is unknown.
+from connections whose provider access is unreported. For new and existing keys,
+only NyxID permissions beyond the matching filters and their dependencies count
+as extra. The review includes built-in `read` on every key, `proxy` for service
+or provider permission filters, and `write` for an `admin` filter. All granted
+permissions remain visible. Each reported provider scope counts once per
+connection after alias normalization. An empty reported scope list has no
+provider permissions. An absent list means the access is unknown.
 The rows show selected connections, their effective provider permissions,
 missing requirements and optional access. Ready to approve means the draft
 passes validation and meets current filters. Customize holds filters and

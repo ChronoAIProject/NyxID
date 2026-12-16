@@ -90,7 +90,7 @@ export function LoginKeyDraft({
   const connectionHint = missingServices.length
     ? t("Choose connections for {{count}} services: {{services}}.", {
         count: missingServices.length,
-        services: new Intl.ListFormat(getFormattingLocale(), { type: "unit" }).format(missingServices),
+        services: new Intl.ListFormat(getFormattingLocale(), { type: "conjunction" }).format(missingServices),
       })
     : null;
   const canApprove = comparison.matches && createApiKeySchema.safeParse(data).success;
