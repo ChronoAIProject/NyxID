@@ -134,12 +134,23 @@ A fact crossing a later policy cutoff keeps its start epoch and buffer.
 Tariffs can still split the priced interval. Held retries repeat selection for
 the original start.
 
+Use the NyxID account ID in canonical version-4 UUID form for
+`owner_ref.subject`. An otherwise valid event with a subject outside that
+format stays `pending` with `owner_status` set to `unresolved`.
+
 Source revisions are contiguous between allocated, non-correction events.
 Include each revision without usage in the next usage event's `source_refs`,
 and include only revisions with usage in the completeness timeline. If the
 next event skips source revisions, the stream stays at `source_gap`. The first
 usage event may repeat the opening's revision and part when the source ID and
 digest match.
+
+An allocated correction is a new event with `kind` set to `"usage"` and
+`evidence_revision` of `"2"` or higher on every fact. Each corrected fact keeps
+its `fact_id`, interval and resource binding and advances its evidence revision
+by one. The event keeps the same set of `source_refs` and the original
+`source_digest`. A new completeness statement revision covers the correction
+and links to the previous statement through `previous_statement_digest`.
 
 Every new epoch must list all streams for the account and service whose usage
 should be billed. Usage under an epoch that omits its stream stays held.
