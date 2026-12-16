@@ -135,10 +135,17 @@ Actions OIDC issuer, and the exact expected repository/workflow/tag SAN.
 
 The verifier binds the logged payload hash, envelope hash, signature and signing
 certificate to the supplied bundle. `envelopeHash` is over the original producer
-JSON bytes: the accepted GitHub producer encoding orders fields as `payload`,
-`payloadType`, `signatures`, and signature fields as `sig`, `keyid` (including an
-empty key id). Unsupported encodings fail closed rather than guessing their
-original bytes. The DSSE signature and archive/image SHA-256 subject must verify.
+JSON bytes. Two GitHub producer encodings are accepted, both ordering fields as
+`payload`, `payloadType`, `signatures`: signature fields as `sig`, `keyid`
+(including an empty key id), as `actions/attest-build-provenance` v1 to v3 write
+them, or `sig` alone when the key id is empty, as v4 writes them. Unsupported
+encodings fail closed rather than guessing their original bytes. The DSSE
+signature and archive/image SHA-256 subject must verify.
+
+The release and image workflows pin the attest action to v1 and v3, whose
+encoding every released verifier accepts. Clients and machine updaters up to
+0.80.0 accept only that encoding, so moving the workflows to v4 must wait until
+those clients are retired.
 
 Every accepted Rekor v1 entry requires a valid signed entry timestamp (SET), which
 signs the exact body bytes, integrated time, log ID and outer log index. Only
