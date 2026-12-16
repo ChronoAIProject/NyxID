@@ -1915,7 +1915,6 @@ pub(crate) async fn poll_device_code_with_audit(
             db,
             encryption_keys,
             effective_user_id,
-            provider_id,
             state,
             resolved.credential_user_id.as_deref(),
             oauth_state.connection_id.as_deref(),
@@ -1936,7 +1935,6 @@ pub(crate) async fn poll_device_code_with_audit(
         db,
         encryption_keys,
         effective_user_id,
-        provider_id,
         state,
         oauth_state.credential_user_id.as_deref(),
         oauth_state.connection_id.as_deref(),
@@ -1964,7 +1962,6 @@ async fn store_device_code_tokens(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
-    provider_id: &str,
     state: &str,
     credential_user_id: Option<&str>,
     connection_id: Option<&str>,
@@ -1994,7 +1991,7 @@ async fn store_device_code_tokens(
         db,
         encryption_keys,
         user_id,
-        provider_id,
+        provider,
         state,
         credential_user_id,
         connection_id,
@@ -2018,7 +2015,7 @@ async fn publish_device_code_tokens(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
-    provider_id: &str,
+    provider: &ProviderConfig,
     state: &str,
     credential_user_id: Option<&str>,
     connection_id: Option<&str>,
@@ -2034,7 +2031,8 @@ async fn publish_device_code_tokens(
         .ok_or_else(|| AppError::Internal("Missing access_token in token response".to_string()))?;
 
     let refresh_token = token_data["refresh_token"].as_str();
-    let expires_in = token_data["expires_in"].as_i64();
+    let provider_id = provider.id.as_str();
+    let expires_in = oauth_flow::token_expires_in(provider, token_data);
     let scope = token_data["scope"].as_str();
 
     let token_expires_at = expires_in.map(|secs| now + Duration::seconds(secs));
@@ -7514,6 +7512,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_subscription_refresh_preserves_epoch_and_reads_jwt_expiry() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let Some(db) = connect_test_database("chatgpt_subscription_refresh").await else {
+            return;
+        };
+        let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"exp":exp}).to_string());
+        let (url, _server) = spawn_token_server(
+            serde_json::json!({"access_token":format!("e30.{claims}.sig"),
+                "refresh_token":Uuid::new_v4().to_string()}),
+            axum::http::StatusCode::OK,
+        )
+        .await;
+        let id = Uuid::new_v4().to_string();
+        let mut provider = make_test_provider(&id, &url, Some(b"public-client"), None).await;
+        provider.slug = "openai-codex".into();
+        provider.provider_type = "device_code".into();
+        provider.device_code_format = "openai".into();
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .insert_one(provider)
+            .await
+            .unwrap();
+        let key = insert_pending_user_api_key(&db, &id, None, None).await;
+        let refreshed =
+            super::refresh_user_api_key_in_place(&db, &test_encryption_keys(), &key, None)
+                .await
+                .unwrap();
+        assert_eq!(refreshed.credential_epoch, key.credential_epoch);
+        assert_ne!(
+            refreshed.refresh_token_encrypted,
+            key.refresh_token_encrypted
+        );
+        assert_eq!(refreshed.expires_at.unwrap().timestamp(), exp);
     }
 
     #[tokio::test]

@@ -514,6 +514,7 @@ Complete the rollout before editing inference or relying on this restriction.
 | Catalog slug                              | Protocol           | Model list | Realtime |
 | ----------------------------------------- | ------------------ | ---------- | -------- |
 | llm-openai                                | openai_responses   | true       | true     |
+| llm-openai-codex                          | openai_responses   | false      | false    |
 | llm-anthropic                             | anthropic_messages | true       | false    |
 | llm-deepseek, llm-mistral, llm-openrouter | openai_completions | true       | false    |
 | chrono-llm, chrono-llm-public             | openai_completions | true       | false    |
@@ -567,9 +568,11 @@ Anthropic's list uses the familiar `data` model array with its own pagination fi
 clients must not require OpenAI-only envelope fields. The Chrono contract is recorded
 in `docs/chat/direct-chronollm-spec.md`. Chrono public resolves its legacy platform
 binding; Chrono BYOK uses `status_slug=chrono-llm`. Google AI and Cohere have no block.
-Codex is deliberately omitted: its seed points to
-`https://chatgpt.com/backend-api/codex`, with a dedicated translator and device OAuth;
-it is not a generic OpenAI chat-completions/model-list upstream.
+The **ChatGPT subscription** entry uses the `openai-codex` device OAuth provider.
+It accepts personal connections and appears in `/catalog?models_only=true`.
+Its model-list flag stays off because the subscription backend lacks the
+standard `GET /models` contract. See [personal model keys](PLATFORM_MODELS.md#personal-model-keys)
+for model choices and [LLM Gateway](ARCHITECTURE.md#llm-gateway) for transport.
 
 xAI is an API-key provider at `https://api.x.ai/v1`, documented at
 `https://docs.x.ai`, with a bearer-injected `llm-xai` service. No catalog overlay is

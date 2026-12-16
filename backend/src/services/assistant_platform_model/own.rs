@@ -94,7 +94,7 @@ impl Declaration {
 // Presets are suggestions only. Eligible services can use a declaration.
 fn presets(slug: &str, protocol: Wire) -> Declaration {
     let ids: &[&str] = match slug {
-        "llm-openai" => &["gpt-6.1-sol", "gpt-6-astra"],
+        "llm-openai" | "llm-openai-codex" => &["gpt-6.1-sol", "gpt-6-astra"],
         "llm-anthropic" => &["claude-sonnet-5-5", "claude-opus-5-5"],
         "llm-deepseek" => &["deepseek-flash"],
         "llm-mistral" => &["mistral-large-latest", "mistral-small-latest"],
@@ -104,7 +104,8 @@ fn presets(slug: &str, protocol: Wire) -> Declaration {
     };
     let images = matches!(
         (slug, protocol),
-        ("llm-openai", Wire::OpenaiResponses) | ("llm-anthropic", Wire::AnthropicMessages)
+        ("llm-openai" | "llm-openai-codex", Wire::OpenaiResponses)
+            | ("llm-anthropic", Wire::AnthropicMessages)
     );
     Declaration {
         protocol,
@@ -272,6 +273,11 @@ impl Dispatch {
 }
 
 impl Bound {
+    pub(crate) fn is_chatgpt(&self) -> bool {
+        self.catalog.as_deref() == Some("llm-openai-codex")
+            && self.declaration.protocol == Wire::OpenaiResponses
+    }
+
     pub fn id(&self, name: &str) -> String {
         let d = &self.declaration;
         let hash = Sha256::digest(
@@ -338,12 +344,32 @@ async fn load(
     let Some(ep) = endpoint(db, &s).await? else {
         return Ok(None);
     };
+    if provider.is_some_and(|p| p.slug == "llm-openai-codex")
+        && (s.node_id.is_some()
+            || s.auth_method != "bearer"
+            || !super::super::chatgpt_translator::subscription_endpoint(&ep.url))
+    {
+        return Ok(None);
+    }
     let epoch = if let Some(id) = &s.api_key_id {
+        let mut valid_until = vec![
+            doc! {"expires_at":null},
+            doc! {"expires_at":{"$gt":bson::DateTime::now()}},
+        ];
+        // The exact proxy refreshes an expired subscription under its existing lease.
+        if let Some(p) = provider.filter(|p| p.slug == "llm-openai-codex")
+            && let Some(provider_id) = &p.provider_config_id
+        {
+            valid_until.push(doc! {
+                "provider_config_id":provider_id,"credential_type":"oauth2",
+                "refresh_token_encrypted":{"$type":"binData"}
+            });
+        }
         let Some(k) = db
             .collection::<Document>("user_api_keys")
             .find_one(doc! {
                 "_id":id,"user_id":actor,"status":"active",
-                "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]
+                "$or":valid_until
             })
             .projection(doc! {"credential_epoch":1})
             .await?

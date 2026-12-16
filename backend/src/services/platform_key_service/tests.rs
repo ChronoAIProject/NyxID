@@ -76,13 +76,11 @@ fn inference_defaults_and_legacy_binding_are_additive() {
     assert_eq!(v.binding, "platform");
     assert!(v.status_slug.is_none());
     assert!(serde_json::to_value(v).unwrap().get("realtime").is_none());
-    for slug in [
-        "api-github",
-        "google-ai",
-        "llm-google-ai",
-        "llm-cohere",
-        "llm-openai-codex",
-    ] {
+    let codex = inference_service::default_inference("llm-openai-codex").unwrap();
+    assert_eq!(codex.wire_protocol, InferenceWireProtocol::OpenaiResponses);
+    assert!(codex.accepts_own_keys);
+    assert!(!codex.model_list && !codex.realtime && codex.voice.is_none());
+    for slug in ["api-github", "google-ai", "llm-google-ai", "llm-cohere"] {
         assert!(inference_service::default_inference(slug).is_none());
     }
     assert!(

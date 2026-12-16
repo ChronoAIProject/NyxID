@@ -4458,13 +4458,13 @@ const DEFAULT_SERVICE_SEEDS: &[DefaultServiceSeed] = &[
     DefaultServiceSeed {
         provider_slug: "openai-codex",
         service_slug: "llm-openai-codex",
-        service_name: "OpenAI Codex API",
+        service_name: "ChatGPT subscription",
         base_url: "https://chatgpt.com/backend-api/codex",
         injection_method: "bearer",
         injection_key: "Authorization",
         service_auth_method: None,
         service_auth_key_name: None,
-        description: None,
+        description: Some("Connect your ChatGPT Plus, Pro or Team account with a device code."),
         default_request_headers: None,
         service_category: "internal",
         requires_user_credential: false,
@@ -6758,6 +6758,11 @@ pub async fn seed_default_services(
     // names are clarified one by one.
     const SERVICE_NAME_RENAMES: &[(&str, &str, &str)] = &[
         // (slug, old default name, new default name)
+        (
+            "llm-openai-codex",
+            "OpenAI Codex API",
+            "ChatGPT subscription",
+        ),
         ("api-github", "GitHub API", "GitHub OAuth"),
         ("api-microsoft", "Microsoft Graph API", "Microsoft 365"),
     ];
