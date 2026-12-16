@@ -1059,6 +1059,15 @@ jobs:
           cache: pnpm
           cache-dependency-path: mobile/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: Report newly unused mobile dependencies
+        if: github.event_name == 'pull_request' && needs.changes.outputs.mobile == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          pnpm check:unused "$BASE_SHA"
       - run: pnpm check:native-sync
       - run: pnpm check:toolchain-security
       - run: pnpm check:security-bundles
