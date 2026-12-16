@@ -315,6 +315,30 @@ fn validate_prepared_reply(
     )
 }
 
+// Platform validation checks shape and MIME first. Target restrictions are
+// applied separately so replies retain their credential and error ordering.
+fn validate_target_media(
+    body: &AsyncReplyBody,
+    prepared: Option<&OutboundReply>,
+    capabilities: &crate::services::channel_platform::ChannelCapabilities,
+) -> AppResult<()> {
+    let supported = capabilities.media.outbound;
+    let unsupported = match prepared {
+        Some(reply) => reply
+            .attachments
+            .iter()
+            .any(|a| !supported.contains(&a.kind)),
+        None => body
+            .attachments
+            .iter()
+            .any(|a| !supported.contains(&a.kind)),
+    };
+    if unsupported {
+        return Err(AppError::ChannelMediaUnsupported);
+    }
+    Ok(())
+}
+
 fn validate_reply_parts<'a>(
     text: Option<&str>,
     metadata: Option<&serde_json::Value>,
@@ -1296,7 +1320,11 @@ async fn resolve_initiated_context(
     state: &AppState,
     auth_user: &AuthUser,
     conversation_id: &str,
-) -> AppResult<(ChannelConversation, ChannelBot)> {
+) -> AppResult<(
+    ChannelConversation,
+    ChannelBot,
+    Box<dyn crate::services::channel_platform::PlatformAdapter>,
+)> {
     reject_relay_auth(auth_user)?;
     if auth_user.auth_method != AuthMethod::ApiKey {
         super::login_client_context::require_first_party_human(auth_user)?;
@@ -1332,7 +1360,9 @@ async fn resolve_initiated_context(
     if conversation.platform == "device" {
         return Err(AppError::DeviceChannelReplyNotAllowed);
     }
-    if !channel_send_service::is_addressable(&conversation) {
+    // Unknown legacy platforms retain the original lookup and error ordering.
+    let adapter = resolve_adapter(&conversation.platform, &state.token_exchange_cache);
+    if !channel_send_service::is_addressable(&conversation, adapter.as_deref().ok()) {
         return Err(AppError::ChannelConversationNotAddressable);
     }
     let bot_id = conversation
@@ -1347,7 +1377,7 @@ async fn resolve_initiated_context(
         ));
     }
     validate_conversation_bot_scope(&conversation, &bot)?;
-    Ok((conversation, bot))
+    Ok((conversation, bot, adapter?))
 }
 
 fn validate_conversation_bot_scope(
@@ -1380,9 +1410,8 @@ pub async fn send_message(
         .map_err(|_| AppError::ValidationError("conversation_id must be a UUID".to_string()))?;
     check_initiate_rate_limit(&state, &body.conversation_id).await?;
     let auth_user = AuthUser::from_request_parts(&mut parts, &state).await?;
-    let (conversation, bot) =
+    let (conversation, bot, adapter) =
         resolve_initiated_context(&state, &auth_user, &body.conversation_id).await?;
-    let adapter = resolve_adapter(&bot.platform, &state.token_exchange_cache)?;
     deliver_initiated_message(
         &state,
         &parts.headers,
@@ -1468,12 +1497,9 @@ async fn deliver_initiated_inner(
                 "Shared agents must use an explicitly allowed chat post".into(),
             ));
         }
-        if !adapter.outbound_capabilities().initiated_send
-            || (bot.platform == "x"
-                && crate::services::channel_adapters::x::is_public_conversation(
-                    &conversation.platform_conversation_id,
-                ))
-        {
+        let capabilities =
+            adapter.conversation_capabilities(&conversation.platform_conversation_id);
+        if !capabilities.outbound.initiated_send {
             return Err(AppError::ChannelPlatformSendUnsupported);
         }
         if let Some(outbound) = &prepared {
@@ -1486,6 +1512,7 @@ async fn deliver_initiated_inner(
         } else {
             validate_reply_for_adapter(&body.message, adapter)?;
         }
+        validate_target_media(&body.message, prepared.as_ref(), &capabilities)?;
         // These are relay-internal interaction credentials, not durable target/thread IDs.
         if body
             .message
@@ -1737,18 +1764,20 @@ pub async fn list_agent_conversations(
         channel_send_service::list_agent_conversations(&state.db, key_id, page, per_page).await?;
     let conversations = rows
         .into_iter()
-        .map(|row| AgentConversationItem {
-            addressable: channel_send_service::is_addressable(&row),
-            capabilities: crate::services::channel_adapters::conversation_capabilities(
-                &row.platform,
-                &row.platform_conversation_id,
-                &state.token_exchange_cache,
-            ),
-            id: row.id,
-            platform: row.platform,
-            platform_conversation_type: row.platform_conversation_type,
-            allow_agent_initiated: row.allow_agent_initiated,
-            last_message_at: row.last_message_at.map(|time| time.to_rfc3339()),
+        .map(|row| {
+            let adapter = resolve_adapter(&row.platform, &state.token_exchange_cache).ok();
+            AgentConversationItem {
+                addressable: channel_send_service::is_addressable(&row, adapter.as_deref()),
+                capabilities: adapter
+                    .as_ref()
+                    .map(|a| a.conversation_capabilities(&row.platform_conversation_id))
+                    .unwrap_or_else(crate::services::channel_adapters::unavailable_capabilities),
+                id: row.id,
+                platform: row.platform,
+                platform_conversation_type: row.platform_conversation_type,
+                allow_agent_initiated: row.allow_agent_initiated,
+                last_message_at: row.last_message_at.map(|time| time.to_rfc3339()),
+            }
         })
         .collect();
     Ok(Json(AgentConversationListResponse {
@@ -2057,16 +2086,11 @@ async fn deliver_reply(
         .as_deref()
         .unwrap_or(&conversation.platform_conversation_id);
 
-    if bot.platform == "x"
-        && crate::services::channel_adapters::x::is_public_conversation(platform_conversation_id)
-        && prepared
-            .as_ref()
-            .map_or(!body.reply.attachments.is_empty(), |reply| {
-                !reply.attachments.is_empty()
-            })
-    {
-        return Err(AppError::ChannelMediaUnsupported);
-    }
+    validate_target_media(
+        &body.reply,
+        prepared.as_ref(),
+        &adapter.conversation_capabilities(platform_conversation_id),
+    )?;
 
     let mut prepared = prepared;
     let ordinary_outbound = if !body.thread_reply {
@@ -2850,6 +2874,9 @@ pub async fn resolve_sender(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) use tests::target_test_adapter;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::handlers::credential_record_fixtures::BotSecret;
@@ -2879,6 +2906,15 @@ mod tests {
         outbound_message: ChannelMessage,
     }
 
+    pub(crate) fn target_test_adapter()
+    -> Box<dyn crate::services::channel_platform::PlatformAdapter> {
+        Box::new(RecordingSendAdapter {
+            edit_platform: Some("test-targets"),
+            media: true,
+            ..Default::default()
+        })
+    }
+
     #[derive(Default)]
     struct RecordingSendAdapter {
         whatsapp_base: Option<String>,
@@ -2901,6 +2937,17 @@ mod tests {
         }
         fn message_ids_are_chat_scoped(&self) -> bool {
             matches!(self.edit_platform, Some("telegram" | "telegram-new"))
+        }
+        fn conversation_capabilities(
+            &self,
+            target: &str,
+        ) -> crate::services::channel_platform::ChannelCapabilities {
+            let mut caps = self.platform_capabilities();
+            if self.platform_id() == "test-targets" && target == "text-only" {
+                caps.outbound.initiated_send = false;
+                caps.media.outbound = &[];
+            }
+            caps
         }
         fn media_capabilities(&self) -> crate::services::channel_platform::MediaCapabilities {
             if self.media {
@@ -3022,7 +3069,13 @@ mod tests {
             target: &str,
             reply: &OutboundReply,
         ) -> AppResult<Option<String>> {
-            assert_eq!(target, "chat_123");
+            if self.platform_id() == "test-targets" {
+                assert!(
+                    target == "chat_123" || (target == "text-only" && reply.attachments.is_empty())
+                );
+            } else {
+                assert_eq!(target, "chat_123");
+            }
             assert_eq!(credentials.token, "bot-token");
             if !self.media {
                 assert!(reply.reply_to_platform_message_id.is_none());
@@ -3107,7 +3160,7 @@ mod tests {
         adapter: &dyn crate::services::channel_platform::PlatformAdapter,
     ) -> AppResult<AsyncReplyResponse> {
         check_initiate_rate_limit(&fixture.state, &body.conversation_id).await?;
-        let (conversation, bot) =
+        let (conversation, bot, _) =
             resolve_initiated_context(&fixture.state, auth, &body.conversation_id).await?;
         deliver_initiated_message(
             &fixture.state,
@@ -4194,6 +4247,179 @@ mod tests {
             );
         }
         fixture.state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn target_discovery_preserves_order_and_query_count() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        let mut f = setup_reply_token_fixture("target_page").await.unwrap();
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = commands.clone();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event {
+                let collection = event.command.get_str(&event.command_name).unwrap_or("");
+                observed
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{collection}", event.command_name));
+            }
+        });
+        let monitored = crate::test_utils::connect_test_database_with_command_handler(
+            "target_monitor",
+            handler,
+        )
+        .await
+        .unwrap();
+        let mut ids = vec![f.conversation.id.clone()];
+        let rows = (1..100)
+            .map(|i| {
+                let mut row = f.conversation.clone();
+                row.id = Uuid::new_v4().to_string();
+                ids.push(row.id.clone());
+                let (platform, target) = match i {
+                    1 => ("x", "post:123"),
+                    2 => ("x", "456"),
+                    3 => ("legacy", "chat"),
+                    4 => ("telegram", "*"),
+                    _ => ("telegram", "chat"),
+                };
+                row.platform = platform.into();
+                row.platform_conversation_id = target.into();
+                row
+            })
+            .collect::<Vec<_>>();
+        f.state
+            .db
+            .collection::<ChannelConversation>(CONVERSATIONS)
+            .insert_many(&rows)
+            .await
+            .unwrap();
+        f.state.db = monitored.client().database(f.state.db.name());
+        commands.lock().unwrap().clear();
+        let page = list_agent_conversations(
+            State(f.state.clone()),
+            api_key_auth_user(&f.api_key),
+            Query(ListMessagesQuery {
+                page: 1,
+                per_page: 100,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        ids.sort();
+        assert_eq!(
+            page.conversations
+                .iter()
+                .map(|c| c.id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert_eq!(
+            *commands.lock().unwrap(),
+            [
+                format!("find:{API_KEYS}"),
+                format!("aggregate:{CONVERSATIONS}"),
+                format!("find:{CONVERSATIONS}")
+            ]
+        );
+        for (i, expected) in [
+            (0, (false, false, false)),
+            (1, (true, true, true)),
+            (2, (true, false, false)),
+            (3, (false, true, true)),
+        ] {
+            let c = page
+                .conversations
+                .iter()
+                .find(|c| c.id == rows[i].id)
+                .unwrap();
+            assert_eq!(
+                (
+                    c.addressable,
+                    c.capabilities.outbound.initiated_send,
+                    !c.capabilities.media.outbound.is_empty()
+                ),
+                expected
+            );
+        }
+        f.state.db.drop().await.unwrap();
+        monitored.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn target_adapter_controls_discovery_send_and_original_reply() {
+        let mut f = setup_platform_reply_fixture("target_modes", "test-targets")
+            .await
+            .unwrap();
+        enable_initiated(&mut f).await;
+        let auth = api_key_auth_user(&f.api_key);
+        let adapter = resolve_adapter("test-targets", &f.state.token_exchange_cache).unwrap();
+        for limited in [false, true] {
+            if limited {
+                f.conversation.platform_conversation_id = "text-only".into();
+                enable_initiated(&mut f).await;
+            }
+            let page = list_agent_conversations(
+                State(f.state.clone()),
+                auth.clone(),
+                Query(ListMessagesQuery {
+                    page: 1,
+                    per_page: 100,
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            let caps = &page.conversations[0].capabilities;
+            assert_eq!(caps.outbound.initiated_send, !limited);
+            assert_eq!(caps.media.outbound.is_empty(), limited);
+            let result = send_with_adapter(&f, &auth, send_body(&f, None), adapter.as_ref()).await;
+            if limited {
+                assert!(matches!(
+                    result,
+                    Err(AppError::ChannelPlatformSendUnsupported)
+                ));
+                let mut wrong = auth.clone();
+                wrong.api_key_id = Some("wrong".into());
+                assert!(matches!(
+                    send_with_adapter(&f, &wrong, send_body(&f, None), adapter.as_ref()).await,
+                    Err(AppError::Forbidden(_))
+                ));
+            } else {
+                result.unwrap();
+            }
+        }
+        for (original, route) in [(Some("text-only"), "*"), (None, "text-only")] {
+            f.message.platform_conversation_id = original.map(str::to_owned);
+            f.conversation.platform_conversation_id = route.into();
+            let context = ReplyRequestContext {
+                original: f.message.clone(),
+                conversation: f.conversation.clone(),
+                attributed_api_key_id: f.api_key.id.clone(),
+                validated_bot: Some(f.bot.clone()),
+                reply_claims: None,
+            };
+            let mut request = reply_request(&f.message.id);
+            request.reply.attachments.push(
+                serde_json::from_value(serde_json::json!({
+                    "kind":"image","source":{"type":"base64","data":"YQ=="}
+                }))
+                .unwrap(),
+            );
+            assert!(matches!(
+                deliver_async_reply(
+                    &f.state,
+                    &HeaderMap::new(),
+                    context,
+                    request,
+                    adapter.as_ref()
+                )
+                .await,
+                Err(AppError::ChannelMediaUnsupported)
+            ));
+        }
+        f.state.db.drop().await.unwrap();
     }
 
     #[tokio::test]

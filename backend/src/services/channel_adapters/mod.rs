@@ -113,6 +113,10 @@ pub fn resolve_adapter(
     platform: &str,
     token_exchange_cache: &Arc<TokenExchangeCache>,
 ) -> AppResult<Box<dyn PlatformAdapter>> {
+    #[cfg(test)]
+    if platform == "test-targets" {
+        return Ok(crate::handlers::channel_relay::target_test_adapter());
+    }
     let adapters = registered_adapters(token_exchange_cache);
     let supported = adapters
         .iter()
@@ -135,18 +139,17 @@ pub fn outbound_capabilities(
     platform: &str,
     cache: &Arc<TokenExchangeCache>,
 ) -> super::channel_platform::ChannelCapabilities {
+    resolve_adapter(platform, cache)
+        .map(|adapter| adapter.platform_capabilities())
+        .unwrap_or_else(|_| unavailable_capabilities())
+}
+
+pub(crate) fn unavailable_capabilities() -> super::channel_platform::ChannelCapabilities {
     use super::channel_platform::{ChannelCapabilities, MediaCapabilities, OutboundCapabilities};
-    match resolve_adapter(platform, cache) {
-        Ok(adapter) => ChannelCapabilities {
-            outbound: adapter.outbound_capabilities(),
-            media: adapter.media_capabilities(),
-            threads: adapter.thread_capabilities(),
-        },
-        Err(_) => ChannelCapabilities {
-            outbound: OutboundCapabilities::NONE,
-            media: MediaCapabilities::NONE,
-            threads: Default::default(),
-        },
+    ChannelCapabilities {
+        outbound: OutboundCapabilities::NONE,
+        media: MediaCapabilities::NONE,
+        threads: Default::default(),
     }
 }
 
@@ -155,13 +158,9 @@ pub fn conversation_capabilities(
     conversation_id: &str,
     cache: &Arc<TokenExchangeCache>,
 ) -> super::channel_platform::ChannelCapabilities {
-    let mut capabilities = outbound_capabilities(platform, cache);
-    if platform == "x" && x::is_public_conversation(conversation_id) {
-        capabilities.outbound.initiated_send = false;
-        capabilities.outbound.reply_to = true;
-        capabilities.media.outbound = &[];
-    }
-    capabilities
+    resolve_adapter(platform, cache)
+        .map(|adapter| adapter.conversation_capabilities(conversation_id))
+        .unwrap_or_else(|_| unavailable_capabilities())
 }
 
 pub enum RegisteredInterface {
