@@ -384,7 +384,7 @@ mod tests {
         let (db, _, _) = super::super::tests::account("crash_manifest").await;
         let server = MockServer::builder().start().await;
         let r = super::super::tests::report();
-        let mut config = crate::test_utils::test_app_state(db.clone()).config;
+        let mut config = crate::test_utils::test_app_config();
         config.environment = "development".into();
         config.frontend_url = server.uri();
         config.domain_aliases.frontend_urls.clear();
@@ -428,7 +428,7 @@ mod tests {
                 .mount(&target)
                 .await;
             let r = super::super::tests::report();
-            let mut config = crate::test_utils::test_app_state(db.clone()).config;
+            let mut config = crate::test_utils::test_app_config();
             config.environment = "development".into();
             config.frontend_url = server.uri();
             config.domain_aliases.frontend_urls.clear();

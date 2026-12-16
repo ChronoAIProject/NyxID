@@ -147,8 +147,28 @@ impl From<BrokerPolicy> for CachedBrokerPolicy {
 }
 
 /// Shared application state available to all handlers via Axum's State extractor.
+/// Axum clones the state throughout the middleware stack and during extraction.
+/// Keep those clones independent of the size of the configuration and key set.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // A request-local override (e.g. MCP's database handle) stays local.
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStateInner {
     pub(crate) app_management_observations:
         Arc<mw::app_management_observations::AppManagementObservations>,
     pub(crate) refusal_throttle: Arc<mw::refusal_throttle::RefusalThrottle>,
@@ -1305,7 +1325,7 @@ async fn server_run(cli: Cli) {
     );
     let staging_qr = services::staging_qr::Peer::from_environment(&config)
         .expect("Invalid staging QR configuration");
-    let state = AppState {
+    let state = AppState(Arc::new(AppStateInner {
         jobs,
         app_management_observations: Arc::default(),
         staging_qr,
@@ -1494,7 +1514,7 @@ async fn server_run(cli: Cli) {
         audit_event_types: Arc::default(),
         assistant_live: Arc::default(),
         execution_enrollment,
-    };
+    }));
 
     services::shutdown::process().spawn_worker(services::crash_report_service::public_config::run(
         db.clone(),
@@ -2635,6 +2655,20 @@ mod tests {
 
     use super::*;
     use crate::app_router::{configured_cors_origins, private_cors};
+
+    #[tokio::test]
+    async fn app_state_clones_share_request_state_until_mutated() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let mut cloned = state.clone();
+        assert!(std::ptr::eq(&state.config, &cloned.config));
+        assert!(std::ptr::eq(&state.jwt_keys, &cloned.jwt_keys));
+
+        let original_port = state.config.port;
+        cloned.config.port = original_port.wrapping_add(1);
+        assert_eq!(state.config.port, original_port);
+        assert_ne!(cloned.config.port, original_port);
+        assert!(Arc::ptr_eq(&state.broker_policy, &cloned.broker_policy));
+    }
 
     #[tokio::test]
     async fn round2_broker_background_refresh_starts_immediately() {

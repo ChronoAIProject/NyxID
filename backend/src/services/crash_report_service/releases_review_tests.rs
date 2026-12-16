@@ -86,7 +86,7 @@ async fn crash_default_off_footprint_has_no_export_or_network_commands() {
             .expect(0)
             .mount(&server)
             .await;
-        let mut config = crate::test_utils::test_app_state(db.clone()).config;
+        let mut config = crate::test_utils::test_app_config();
         config.environment = "development".into();
         config.frontend_url = server.uri();
         config.domain_aliases.frontend_urls.clear();
@@ -134,7 +134,7 @@ async fn distinct_unknown_artifacts_share_one_fetch_per_origin_and_cached_positi
             .mount(server)
             .await;
     }
-    let mut config = crate::test_utils::test_app_state(db.clone()).config;
+    let mut config = crate::test_utils::test_app_config();
     config.environment = "development".into();
     config.frontend_url = primary.uri();
     // Duplicate aliases for an origin still share the same fetch.
@@ -191,12 +191,7 @@ async fn failed_manifest_fetch_logs_exactly_one_closed_warning_and_caches_distin
         } else {
             server.uri()
         };
-        let mut config = crate::test_utils::test_app_state(
-            crate::test_utils::connect_test_database("crash_fetch_logs")
-                .await
-                .unwrap(),
-        )
-        .config;
+        let mut config = crate::test_utils::test_app_config();
         config.environment = "development".into();
         config.frontend_url = format!("{origin}/PRIVATE_PATH?token=PRIVATE_QUERY");
         config.domain_aliases.frontend_urls.clear();
@@ -300,7 +295,7 @@ async fn crash_live_manifest_registers_at_startup_refreshes_periodically_and_sto
     let (db, actor, _) = super::super::tests::account("crash_live_manifest").await;
     enable_manifest_rollout(&db, &actor, FlagTarget::Global).await;
     let server = MockServer::builder().start().await;
-    let mut config = crate::test_utils::test_app_state(db.clone()).config;
+    let mut config = crate::test_utils::test_app_config();
     config.environment = "development".into();
     config.frontend_url = server.uri();
     config.domain_aliases.frontend_urls.clear();
@@ -393,7 +388,7 @@ async fn crash_live_manifest_invalid_or_unreachable_registers_nothing_and_logs_c
                 .await;
             server.uri()
         };
-        let mut config = crate::test_utils::test_app_state(db.clone()).config;
+        let mut config = crate::test_utils::test_app_config();
         config.environment = "development".into();
         config.frontend_url = origin;
         config.domain_aliases.frontend_urls.clear();
@@ -472,7 +467,7 @@ async fn crash_live_manifest_off_and_killed_skip_io_and_enabled_rollouts_write_o
             .expect(if enabled { 2 } else { 0 })
             .mount(&server)
             .await;
-        let mut config = crate::test_utils::test_app_state(db.clone()).config;
+        let mut config = crate::test_utils::test_app_config();
         config.environment = "development".into();
         config.frontend_url = server.uri();
         config.domain_aliases.frontend_urls.clear();

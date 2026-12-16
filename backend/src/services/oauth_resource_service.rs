@@ -473,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn domain_alias_resources_resolve_mcp_and_mint_current_base() {
         let state = crate::test_utils::test_app_state_no_db().await;
-        let mut config = state.config;
+        let mut config = state.config.clone();
         config.base_url = "https://new.example".into();
         config.domain_aliases.base_urls = vec!["https://old.example".into()];
         let actor = uuid::Uuid::new_v4().to_string();
