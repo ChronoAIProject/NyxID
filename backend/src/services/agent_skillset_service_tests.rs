@@ -12,8 +12,9 @@ const MASTER: &str = "## Overview\nUse two reusable skills to review the supplie
 
 fn archive() -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    zip.start_file("SKILL.md", zip::write::SimpleFileOptions::default())
-        .unwrap();
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    zip.start_file("SKILL.md", options).unwrap();
     zip.write_all(
         b"---\nname: member\ndescription: Test guidance\n---\nUntrusted fixture guidance.",
     )
@@ -59,6 +60,13 @@ impl OrnnReader for Registry {
         };
         Ok(serde_json::to_vec(&json!({"data":value})).unwrap())
     }
+}
+
+#[test]
+fn archive_has_a_fixed_timestamp() {
+    let mut zip = zip::ZipArchive::new(Cursor::new(archive())).unwrap();
+    let entry = zip.by_name("SKILL.md").unwrap();
+    assert_eq!(entry.last_modified(), Some(zip::DateTime::default()));
 }
 
 #[test]
