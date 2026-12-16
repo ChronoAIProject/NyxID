@@ -1119,6 +1119,15 @@ impl PlatformAdapter for MetaAdapter {
             crate::services::channel_credentials::resolve_bot_token(db, keys, self, bot).await?;
         self.prove_control(db, http, bot, sender, &token).await
     }
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        crate::services::channel_delivery_service::valid_message_id(event)
+            .then_some(("meta-inbox-inbound", event))
+    }
+
     fn platform_id(&self) -> &str {
         self.inbox.id()
     }
