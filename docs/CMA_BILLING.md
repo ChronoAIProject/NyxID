@@ -221,21 +221,25 @@ See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ### Investigating held settlement
 
-An upgraded worker stores the current fact's internal `hold_reason` on each
-validated held event. It replaces the reason on a failed retry and clears it
-when the fact cursor advances or the event finishes. Older replicas leave the
-field untouched. During a mixed rollout or after a rollback, a row can show the
-previous fact's reason until an upgraded replica retries the event. Each process
-logs the first hold and then at most one warning per reason every five minutes.
-Logs include the reason, fact index
-and any canonical stream and event IDs. Each reconciliation worker warns on
-the first application sweep failure and again if its text changes or five
-minutes elapse. The warning limit persists across successful application passes.
+A worker with hold-reason support stores the current fact's internal
+`hold_reason` on each validated held event. It replaces the reason on a failed
+retry and clears it when the fact cursor advances or the event finishes. Writers
+without hold-reason support leave the field untouched. During a mixed rollout
+or after a rollback, a held row can show the previous fact's reason until a
+writer with support retries the event. If a writer without support finishes the
+event, the terminal row can retain its last reason permanently. The
+validated/held query below excludes terminal rows.
+
+Each process logs the first hold and then at most one warning per reason every
+five minutes. Logs include the reason, fact index and any canonical stream and
+event IDs. Each reconciliation worker warns on the first application sweep
+failure and again if its text changes or five minutes elapse. The warning limit
+persists across successful application passes.
 Failed maintenance passes always warn. Public receipts expose financial status.
 
 Count held events once each. Inspect pending or rejected evidence separately
-by `validation_reason`. Older held events without a reason appear as
-`unclassified` until the next attempt.
+by `validation_reason`. Held events without a reason appear as `unclassified`
+until a writer with hold-reason support records one.
 
 ```javascript
 db.sandbox_usage_events_v1.aggregate([
@@ -260,7 +264,7 @@ original start or the pinned epoch for a correction.
 | `fleet_unready` | Restore strict fleet readiness and activation. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
-| `internal_retry` | Check service and database health, fail-closed billing, and CMA catalog service resolution. Check for authority changes since proof, including an inactive or deleting owner, a fenced producer, an inactive catalog service, or changed owner resolution. Investigate persistent failures and proof drift. |
+| `internal_retry` | Check service and database health and CMA catalog service resolution. Check for authority changes since proof, including an inactive or deleting owner, a fenced producer, an inactive catalog service, or changed owner resolution. Investigate persistent failures and proof drift. |
 
 Restore genuine evidence or service readiness and let the worker retry.
 Verify cursor progress and exactly-once financial effects or shadow application.
