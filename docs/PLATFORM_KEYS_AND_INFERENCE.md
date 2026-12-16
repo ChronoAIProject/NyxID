@@ -46,7 +46,7 @@ the credential used for execution.
 
 ## Authorization, routing, and precedence
 
-Platform availability requires an active HTTP service, enabled configuration, and
+Platform credential availability requires an active HTTP service, enabled configuration, and
 nonempty encrypted master credential. Providers requiring a user gateway URL cannot
 use platform keys: enabling is rejected and runtime availability is false, preventing
 placeholder catalog destinations from receiving the platform credential. Public audience allows authenticated owners;
@@ -68,7 +68,15 @@ batch or one provider batch shared across the other listing/provisioning paths.
 An absent platform configuration preserves the legacy public/internal/master-key
 predicate, including its provider exclusion. Explicit disabled or restricted config
 takes precedence over that implicit legacy grant. Existing private consent-backed
-master credentials and no-auth auto-connections retain their existing behavior.
+master credentials and no-auth auto-connections without a platform configuration
+retain their existing behavior.
+
+For an active internal HTTP service with `auth_method = "none"`, no linked
+provider and ordinary purpose, `platform_key` acts as an access list. Each
+proxy call checks the live list and uses the catalog destination without
+injecting a platform credential. Catalog identity settings and caller-token
+destination approval govern forwarding of the caller's identity and bearer.
+Usage meters as `NoAuth`.
 
 All credential resolvers authorize against the live catalog and owner before
 decryption: streamlined and legacy proxy, HTTP and WebSocket, LLM gateway, MCP,
@@ -98,7 +106,18 @@ final credential classification; they do not bypass a revoked connection grant.
 
 ### Personal and org provisioning
 
-Public platform services auto-provision one personal row per active person when
+For [no-auth platform services](#authorization-routing-and-precedence), the
+access list governs personal auto-connection. An enabled public list admits
+every active person. An enabled restricted list admits people listed directly
+and active members with `can_proxy()` in a listed active org. A disabled list
+admits nobody. These AI services never auto-connect under the org. Each
+personal row copies the catalog identity settings, uses auth method `none`
+and an empty key name, and has no API key or explicit credential binding.
+Loss of access blocks execution immediately. The next owner reconciliation
+removes the automatic row and its orphan endpoint. Tools and model-only
+records do not participate in this no-auth provisioning.
+
+Public services with a stored platform key auto-provision one personal row per active person when
 no active or user-disabled connection to that catalog service already exists.
 They never create org-owned auto-connected rows, even when the person is an active
 Member/Admin with `can_proxy()`. Restricted services provision a personal row only

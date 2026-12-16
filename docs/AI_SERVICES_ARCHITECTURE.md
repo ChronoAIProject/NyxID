@@ -572,7 +572,9 @@ Inactive automatic rows are reconciled away to release their unique
 
 ### Automatic no-auth connections and optional providers
 
-When a listing is allowed to provision, active HTTP catalog services with
+For services with an explicit `platform_key`, see
+[personal and org provisioning](PLATFORM_KEYS_AND_INFERENCE.md#personal-and-org-provisioning).
+Otherwise, when a listing is allowed to provision, active HTTP catalog services with
 `auth_method = "none"`, no required user credential, and category `connection`
 or `internal` may auto-connect under the existing visibility and consent rules.
 Optional `ServiceProviderRequirement` (SPR) rows do not block these connections;
@@ -840,7 +842,7 @@ legacy resolution: no `api_key_id` plus `source=auto_provision` selects the hist
 platform path; other rows use the user path. Catalog `platform_key` grants are live,
 owner-scoped, and independent of catalog provider linkage. Person UUIDs grant that
 person; org UUIDs grant proxy-capable active members and org-owned connections.
-Public grants auto-connect active people in their personal section only. Restricted
+For stored platform keys, public grants auto-connect active people in their personal section only. Restricted
 grants auto-connect directly allowlisted people and org owners reached through active
 `can_proxy()` memberships. Reconciliation and the idempotent startup sweep remove
 public-audience org automatic rows and orphan endpoints. Explicit org platform

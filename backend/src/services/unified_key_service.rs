@@ -354,11 +354,7 @@ fn identity_config_from_downstream_service(
     crate::services::catalog_identity_service::effective_identity_config(service)
 }
 
-fn is_public_internal_master_credential_service(service: &DownstreamService) -> bool {
-    super::platform_key_service::has_platform_key(service)
-}
-
-fn is_auto_provisionable_catalog_service(
+fn is_legacy_auto_provisionable(
     service: &DownstreamService,
     has_any_provider_requirement: bool,
     has_required_provider_requirement: bool,
@@ -373,14 +369,12 @@ fn is_auto_provisionable_catalog_service(
         && service.service_type == "http"
         && !has_required_provider_requirement;
 
-    (service.platform_key.is_none() && is_truly_no_auth)
-        || (service.platform_key.is_some()
-            && super::platform_key_service::has_platform_key(service))
-        || (!has_any_provider_requirement && is_public_internal_master_credential_service(service))
+    is_truly_no_auth
+        || (!has_any_provider_requirement && platform_key_service::legacy_public_master(service))
 }
 
 fn auto_provision_auth_snapshot(service: &DownstreamService) -> (&str, &str) {
-    if is_public_internal_master_credential_service(service) {
+    if platform_key_service::legacy_public_master(service) {
         (service.auth_method.as_str(), service.auth_key_name.as_str())
     } else {
         ("none", "")
@@ -1909,7 +1903,9 @@ async fn cleanup_auto_provision_endpoint(db: &mongodb::Database, user_id: &str, 
 /// callable without a user-owned credential.
 /// Called lazily on list_keys. Idempotent: skips services already provisioned.
 ///
-/// Eligible platform-managed services are:
+/// Explicit platform configurations use the request's owner grants. No-auth
+/// services can inherit an org grant for a personal row without a credential.
+/// Without a platform configuration, eligible services are:
 /// - Truly no-auth services: `auth_method == "none"` on the DownstreamService
 ///   AND no required `ServiceProviderRequirement` exists.
 /// - Public internal services with a catalog master credential:
@@ -1917,7 +1913,7 @@ async fn cleanup_auto_provision_endpoint(db: &mongodb::Database, user_id: &str, 
 ///   `auth_method != "none"`, and no per-user credential requirement.
 ///   Legacy rows without `platform_key` also require no `ServiceProviderRequirement`.
 ///
-/// Visibility rules:
+/// Visibility rules for services without a platform configuration:
 /// - Public eligible services: auto-provision for all users.
 /// - Private services with `developer_app_ids`: only auto-provision if the user
 ///   has an active consent for at least one of those OAuth clients (developer apps).
@@ -1946,12 +1942,22 @@ pub(crate) async fn auto_provision_personal_services(
     db: &mongodb::Database,
     user_id: &str,
 ) -> AppResult<()> {
-    let (grants, actor) = OwnerGrants::from_memberships_with_actor(db, user_id, &[]).await?;
+    // Memberships can authorize a personal no-auth row even though consent
+    // review must not walk the org owners.
+    let memberships = super::org_service::list_memberships_for_member(db, user_id, false).await?;
+    let (grants, actor) =
+        OwnerGrants::from_memberships_with_actor(db, user_id, &memberships).await?;
     if !actor.is_some_and(|user| user.user_type.is_person()) {
         return Ok(());
     }
     let providers = platform_key_service::load_providers(db).await?;
-    auto_provision_with_grants(db, user_id, &grants, &providers).await
+    crate::services::service_history::context::scope(
+        crate::services::service_history::context::system("automatic_service_provisioning"),
+        Box::pin(auto_provision_owner_services(
+            db, user_id, false, &grants, &providers,
+        )),
+    )
+    .await
 }
 
 pub(crate) async fn auto_provision_with_grants(
@@ -2040,8 +2046,8 @@ async fn auto_provision_owner_services(
         return Ok(());
     }
 
-    // No-auth connections are blocked only by required SPRs; implicit legacy
-    // master-credential connections retain their any-SPR blocker.
+    // Explicit configurations already passed the grant check above. Only
+    // legacy connections need the provider requirement checks.
     let candidate_ids: Vec<&str> = candidates.iter().map(|s| s.id.as_str()).collect();
     let sprs: Vec<ServiceProviderRequirement> = db
         .collection::<ServiceProviderRequirement>(SERVICE_PROVIDER_REQUIREMENTS)
@@ -2060,11 +2066,12 @@ async fn auto_provision_owner_services(
     let provisionable_services: Vec<&DownstreamService> = candidates
         .iter()
         .filter(|s| {
-            is_auto_provisionable_catalog_service(
-                s,
-                has_any_spr.contains(s.id.as_str()),
-                has_required_spr.contains(s.id.as_str()),
-            )
+            s.platform_key.is_some()
+                || is_legacy_auto_provisionable(
+                    s,
+                    has_any_spr.contains(s.id.as_str()),
+                    has_required_spr.contains(s.id.as_str()),
+                )
         })
         .collect();
 
@@ -2213,8 +2220,10 @@ async fn auto_provision_owner_services(
 
         let source_id = auto_provision_source_id(user_id, &svc.id);
         let catalog_identity = identity_config_from_downstream_service(svc);
-        let platform_auth = if svc.platform_key.is_some() {
-            Some(super::platform_key_service::effective_auth(db, svc).await?)
+        let platform_auth = if svc.platform_key.is_some()
+            && !platform_key_service::no_auth_platform_ai_service(svc)
+        {
+            Some(platform_key_service::effective_auth(db, svc).await?)
         } else {
             None
         };
@@ -2248,7 +2257,7 @@ async fn auto_provision_owner_services(
         .await
         {
             Ok(service) => {
-                if svc.platform_key.is_some() {
+                if platform_auth.is_some() {
                     crate::services::service_history::collection::<UserService>(
                         db,
                         crate::models::user_service::COLLECTION_NAME,
@@ -2491,7 +2500,7 @@ async fn reconcile_stale_auto_provisions(
                     if ds.platform_key.is_some() {
                         return !platform_valid.contains(ds.id.as_str());
                     }
-                    if !is_auto_provisionable_catalog_service(
+                    if !is_legacy_auto_provisionable(
                         ds,
                         has_any_spr.contains(ds.id.as_str()),
                         has_required_spr.contains(ds.id.as_str()),
