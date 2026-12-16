@@ -1469,6 +1469,7 @@ function NyxAgentThreadPage() {
             suspended={Boolean(search.panel)}
             state={onboarding.data}
             onOpenChange={setIntroOpen}
+            onReturnHome={() => setFocusRequest((value) => value + 1)}
             onStart={startNextStep}
             onTour={() => setTouring(true)}
           />

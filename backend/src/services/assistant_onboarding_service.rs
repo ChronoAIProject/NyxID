@@ -130,6 +130,19 @@ const CALENDAR: &[&str] = &["calendar", "outlook", "google-workspace"];
 
 pub(super) static CATALOG: &[Recommendation] = &[
     Recommendation {
+        id: "sample_meeting_notes",
+        title: "Turn sample notes into a to-do list",
+        description: "Try it with a sample meeting note. No apps to connect.",
+        prompt: "Turn this sample meeting note into a to-do list here in chat. Include who is responsible and when each task is due. Maya will send the draft by Thursday. Leo will review it by Friday. We still need someone to book a room.",
+        icon: "file-text",
+        topics: &[InterestTopic::Writing, InterestTopic::TeamChat],
+        styles: &[],
+        // Beat single-topic and style matches (up to 75). A multi-topic
+        // daily brief can still lead, leaving room for model setup on web.
+        base: 76,
+        done: Done::Never,
+    },
+    Recommendation {
         id: "connect_inbox",
         title: "Connect your inbox",
         description: "NyxBot triages mail and drafts replies for you to approve.",
@@ -662,13 +675,51 @@ mod tests {
     }
 
     #[test]
-    fn business_answers_lead_with_business_steps() {
+    fn business_answers_rank_business_steps_after_the_sample() {
         let row = profile(
             &[InterestTopic::Sales, InterestTopic::Billing],
             Some(WorkStyle::Business),
         );
-        let recs = recommend(Some(&row), &Signals::default(), 3);
-        assert_eq!(ids(&recs), ["track_leads", "watch_payments", "front_desk"]);
+        let recs = recommend(Some(&row), &Signals::default(), 4);
+        assert_eq!(
+            ids(&recs),
+            [
+                "sample_meeting_notes",
+                "track_leads",
+                "watch_payments",
+                "front_desk"
+            ]
+        );
+    }
+
+    #[test]
+    fn sample_task_is_available_in_first_steps_and_home_without_a_connection() {
+        let saved = profile(&[], None);
+        let busy = profile(TOPICS, Some(WorkStyle::Team));
+        let signals = Signals {
+            has_schedule: true,
+            has_channel: true,
+            ..Signals::default()
+        };
+        for (answers, signals) in [
+            (None, &Signals::default()),
+            (Some(&saved), &Signals::default()),
+            (Some(&busy), &Signals::default()),
+            (Some(&busy), &signals),
+        ] {
+            let steps = recommend(answers, signals, DEFAULT_RECOMMENDATIONS);
+            // Web can replace the last recommendation with personal model setup.
+            let sample = steps[..2]
+                .iter()
+                .find(|step| step.id == "sample_meeting_notes")
+                .expect("a sample task in the first two recommendations");
+            assert!(
+                crate::services::assistant_onboarding_connect::candidates(sample.id).is_empty()
+            );
+            assert!(matches!(sample.done, Done::Never));
+            assert!(sample.prompt.contains("to-do list"));
+            assert!(sample.prompt.contains("Friday"));
+        }
     }
 
     #[test]
@@ -676,20 +727,25 @@ mod tests {
         let recs = recommend(None, &Signals::default(), 3);
         assert_eq!(
             ids(&recs),
-            ["connect_inbox", "connect_calendar", "morning_brief"]
+            ["sample_meeting_notes", "connect_inbox", "connect_calendar"]
         );
     }
 
     #[test]
-    fn topics_and_work_style_lead() {
+    fn topics_and_work_style_rank_the_personalized_steps() {
         let row = profile(
             &[InterestTopic::Coding, InterestTopic::Customers],
             Some(WorkStyle::Business),
         );
-        let recs = recommend(Some(&row), &Signals::default(), 3);
+        let recs = recommend(Some(&row), &Signals::default(), 4);
         assert_eq!(
             ids(&recs),
-            ["front_desk", "chat_anywhere", "connect_github"]
+            [
+                "sample_meeting_notes",
+                "front_desk",
+                "chat_anywhere",
+                "connect_github"
+            ]
         );
     }
 

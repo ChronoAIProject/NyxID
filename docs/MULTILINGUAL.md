@@ -6,7 +6,9 @@ page, NyxBot onboarding, and CLI browser wizards. It supports English (`en`), Si
 
 ## Choosing a language
 
-Open **Settings → Profile → Language** in Studio or NyxBot. A selection updates mounted translated components immediately;
+Open **Settings → Profile → Language** in Studio or NyxBot, or use the
+language selector during [first run](NYXBOT_FIRST_RUN.md#when-the-intro-shows).
+A selection updates mounted translated components immediately;
 switching language preserves a chat draft and does not submit it. The frontend
 also updates the document's `lang` attribute.
 

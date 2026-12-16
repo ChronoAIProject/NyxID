@@ -492,6 +492,8 @@
   "This request no longer supports restricted approval.": "This request no longer supports restricted approval.",
   "This request only permits an Agent Key.": "This request only permits an Agent Key.",
   "This request only supports restricted Agent Key access.": "This request only supports restricted Agent Key access.",
+  "This step is optional. If you skip it, you’ll keep the name {{name}} and see “{{greeting}}”.": "This step is optional. If you skip it, you’ll keep the name {{name}} and see “{{greeting}}”.",
+  "This step is optional. If you skip it, you’ll see “{{greeting}}”.": "This step is optional. If you skip it, you’ll see “{{greeting}}”.",
   "This verification belongs to a different request.": "This verification belongs to a different request.",
   "This verification ended.": "This verification ended.",
   "This window isn't part of an active connection attempt. If you were connecting a service, its status appears in your NyxID chat — this window can be closed.": "This window isn't part of an active connection attempt. If you were connecting a service, its status appears in your NyxID chat — this window can be closed.",
