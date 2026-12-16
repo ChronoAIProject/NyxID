@@ -31,7 +31,8 @@ import { groupWithDisplayNames } from "@/lib/assistant/nyxbot-labels";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { useAuthStore } from "@/stores/auth-store";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
-import { translateUi } from "@/i18n/use-ui-translation";
+import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { translateErrorMessage } from "@/lib/error-messages";
 import type { Conversation } from "@/types/assistant";
 
 const NewAgentDialog = lazy(() => import("./nyxbot-agent-forms").then((m) => ({ default: m.NewAgentDialog })));
@@ -46,6 +47,7 @@ export function AssistantEngineSidebar({
   readonly engine: "actor" | "direct" | "nyxagent";
   readonly guestAgentId?: string;
 }) {
+  const { t } = useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
   const mobileDrawer = useContext(AssistantMobileThreadsContext);
   const [mobileBrowse, setMobileBrowse] = useState<{ owner?: string; agent?: string; workspace: boolean }>();
@@ -105,7 +107,7 @@ export function AssistantEngineSidebar({
   const guestThreads: Conversation[] = guest.isError ? [] : (guest.data?.pages ?? [])
     .flatMap((page) => page.conversations.map((conversation) => ({
       ...conversation,
-      title: translateUi("Guest conversation"),
+      title: t("Guest conversation"),
       channel: {
         ...conversation.channel,
         channel_agent_id: conversation.channel.nyxbot_channel_id,
@@ -167,7 +169,7 @@ export function AssistantEngineSidebar({
         destroyedTruncated: agents.data?.destroyed_truncated,
         loading: agents.isPending || agents.isFetching,
         loadError: agents.error
-          ? (agents.data ? "Could not refresh agents." : "Could not load agents.")
+          ? (agents.data ? t("Could not refresh agents.") : t("Could not load agents."))
           : undefined,
         onRetry: () => { void agents.refetch(); },
         selectedAgentId: selectedAgent?.id,
@@ -210,15 +212,11 @@ export function AssistantEngineSidebar({
   // Offline, the window's banner says it once; the lists refresh when the
   // connection returns. A dropped connection is not a sent message here.
   const online = !useConnectionDown();
-  const loadFailure = (what: string, error: Error) =>
-    error.message.startsWith("Connection interrupted")
-      ? `Could not load ${what}. Check your connection; they reload when it's back.`
-      : `Could not load ${what}. ${error.message}`;
-  const loadError = !online
+  const loadError = !online || !groups.error
     ? undefined
-    : groups.error
-        ? loadFailure("crews", groups.error)
-        : undefined;
+    : groups.error.message.startsWith("Connection interrupted")
+      ? t("Could not load crews. Check your connection; they reload when it's back.")
+      : t("Could not load crews. {{error}}", { error: translateErrorMessage(groups.error.message) });
 
   return (
     <>

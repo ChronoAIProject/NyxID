@@ -443,7 +443,7 @@ function AsideDivider({
       aria-valuemin={ASIDE_MIN}
       aria-valuemax={ASIDE_MAX}
       aria-valuenow={percent}
-      aria-valuetext={`Preview column ${percent}%`}
+      aria-valuetext={translateUi("Preview column {{percent}}%", { percent })}
       tabIndex={0}
       title={translateUi("Drag to resize · double-click to reset")}
       className="group absolute -top-3 bottom-0 z-40 hidden w-5 translate-x-1/2 cursor-col-resize touch-none outline-none lg:block"
@@ -502,7 +502,7 @@ function AsideDivider({
 
 function SidebarToggle({ hidden, onToggle }: { readonly hidden: boolean; readonly onToggle: () => void }) {
   useUiTranslation();
-  const label = hidden ? "Show sidebar" : "Hide sidebar";
+  const label = hidden ? translateUi("Show sidebar") : translateUi("Hide sidebar");
   return (
     <HeaderTooltipGroup>
     <Tooltip>

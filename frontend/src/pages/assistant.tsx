@@ -269,7 +269,7 @@ function AssistantWorkspacePage({
       activeView={workspaceActiveView(view)}
       notice={
         actorChat.listError
-          ? `Could not load chats. ${actorChat.listError}`
+          ? translateUi("Could not load chats. {{message}}", { message: translateErrorMessage(actorChat.listError) })
           : undefined
       }
       onNewChat={createNewChat}
