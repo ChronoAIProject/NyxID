@@ -35,6 +35,8 @@ mod turn_trace;
 mod unique_json;
 
 #[cfg(test)]
+mod differential_replay;
+#[cfg(test)]
 mod test_utils;
 
 #[cfg(test)]

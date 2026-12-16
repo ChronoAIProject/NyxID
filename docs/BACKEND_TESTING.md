@@ -53,6 +53,43 @@ to the capacity tier or newly ignored. Pure validation/serialization/path tests
 continue using the existing lightweight fixtures. Domain selection does not
 change the test implementations or remove their database assertions.
 
+## Differential replay
+
+Run `python3 scripts/backend-tests.py --filter 'test(differential_replay)'`
+for a repeatability check. Each case compares two recordings. To compare
+revisions, use the same test code in two clean checkouts and a disposable
+MongoDB 8 replica set as above. The following example starts at the commit
+introducing the recorder (set `recorder` to that commit when testing a later
+candidate). Keep both test runs on the same Rust and MongoDB versions.
+
+```sh
+recorder=$(git rev-parse HEAD)
+older=$(mktemp -d)
+records=$(mktemp -d)
+git worktree add --detach "$older" dbda4e328
+git diff -U1 "$recorder^" "$recorder" -- backend/src | git -C "$older" apply
+export NYXID_TEST_DATABASE_URL='mongodb://127.0.0.1:27831/?replicaSet=rs0&directConnection=true'
+NYXID_REPLAY_OUTPUT="$records" cargo test --manifest-path "$older/Cargo.toml" --locked -p nyxid --bin nyxid-server differential_replay -- --test-threads=1
+NYXID_REPLAY_BASELINE="$records" cargo test --locked -p nyxid --bin nyxid-server differential_replay -- --test-threads=1
+```
+
+Use an empty output directory for each successful reference run. Missing
+records, attempts to overwrite a record and differences fail the test.
+The first mismatch reports its path. Inspect differences before accepting
+a change. The tests never record live traffic.
+
+Fixtures live in `backend/src/differential_replay.rs` and the LLM gateway
+tests. Each database run creates its own database, seeds fixed IDs and
+timestamps, and snapshots documents in ID order outside the measured interval.
+Discovery uses a loopback Axum listener with a fixture principal and the
+real conversation handler for active and inactive keys. The LLM example
+compares prepared OpenAI streaming bytes at the rewrite boundary. OAuth
+starts at provider-token refresh with synthetic credentials and a loopback
+WireMock rejection. The test compares the outbound form and the persisted
+failure, including preservation of the original credential. For these serial
+operations the MongoDB command-start and mock receipt events share one timeline.
+No production path gains a recording switch or a second dispatch.
+
 ## Comparable full/scoped measurements
 
 ```sh
