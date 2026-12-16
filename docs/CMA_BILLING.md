@@ -149,9 +149,10 @@ expects the next revision at part `0` or the next part of the same revision
 with matching source ID and digest. The first usage event may repeat the
 opening's revision and part when the source ID and digest match. A boundary
 gap gives the event reason `source_gap`, keeps validation `pending` and stalls
-the stream's validated position. Validation can retry when source continuity
-is restored. A lower revision, or a different source ID or `source_digest`
-within the same revision, gives the event reason `invalid_evidence`. Validation
+the stream's validated position. Validation keeps retrying, but the event
+stays pending until the stored source evidence is repaired. A lower revision,
+or a different source ID or `source_digest` within the same revision, gives the
+event reason `invalid_evidence`. Validation
 marks the event `rejected` and stops automatic validation retries for that
 stream head. The check misses interior gaps within an event's `source_refs`.
 
@@ -162,11 +163,10 @@ by one. The event keeps the same set of `source_refs` and the original
 `source_digest`. Validation can accept a different `source_refs` set, such as
 a subset, if each submitted reference is proven by earlier validated
 non-correction evidence with the same `source_digest` and the other validation
-checks pass. Settlement detects the mismatch with the original application's
-source references, holds the correction with `PayloadConflict` and
-applies no adjustment, neither a debit nor a refund. A new completeness
-statement revision covers the correction and links to the previous statement
-through `previous_statement_digest`.
+checks pass. Settlement holds a correction whose source references differ from
+the original application's references with reason `lineage_invalid` and
+applies no adjustment. A new completeness statement revision covers the
+correction and links to the previous statement through `previous_statement_digest`.
 
 Every new epoch must list all streams for the account and service whose usage
 should be billed. Usage under an epoch that omits its stream stays held.
@@ -287,7 +287,7 @@ the epoch at the fact's original start or the pinned epoch for a correction.
 | `stream_missing` | Escalate an omitted historical stream to Billing and Finance. |
 | `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
-| `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
+| `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision or a correction whose source references differ from the original application's. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
 | `fleet_unready` | Restore strict fleet readiness and activation. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |

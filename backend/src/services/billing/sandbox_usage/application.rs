@@ -17,7 +17,14 @@ use crate::{
 };
 
 use super::{
-    Error, contract::Event, delivery, facts::Fact, fingerprint, pricing, sandbox_runtime::METRICS,
+    Error,
+    contract::Event,
+    delivery,
+    facts::Fact,
+    fingerprint,
+    hold::{Hold, Reason},
+    pricing,
+    sandbox_runtime::METRICS,
 };
 
 #[cfg(test)]
@@ -57,8 +64,12 @@ impl FactPlan {
         let mut metrics = Vec::with_capacity(METRICS.len());
         let mut adjustment = Credits::ZERO;
         for (metric, segments) in METRICS.into_iter().zip(prices) {
-            let planned =
-                plan_metric(db, session.as_deref_mut(), context, metric, segments).await?;
+            let planned = plan_metric(db, session.as_deref_mut(), context, metric, segments).await;
+            let planned = if matches!(planned, Err(Error::PayloadConflict)) {
+                planned.hold(Reason::LineageInvalid)
+            } else {
+                planned
+            }?;
             adjustment = adjustment.checked_add(planned.adjustment)?;
             metrics.push(planned);
         }
