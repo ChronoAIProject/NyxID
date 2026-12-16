@@ -1,6 +1,8 @@
 //! Leased, adapter-driven polling. No message bodies or credentials are persisted here.
 
+use super::coordination_service::{lease_deadline, within_lease};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use bson::doc;
 use chrono::Utc;
@@ -73,6 +75,35 @@ fn due_filter(
     }
 }
 
+async fn finish_renewal<W, R>(
+    work: impl std::future::Future<Output = W>,
+    renewal: impl std::future::Future<Output = R>,
+) -> (R, Option<W>) {
+    tokio::pin!(renewal);
+    tokio::select! {
+        biased;
+        reply = &mut renewal => (reply, None),
+        result = work => (renewal.await, Some(result)),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_poll_waits_for_the_new_cursor_fence() {
+    let finished = tokio::sync::Notify::new();
+    let work = async {
+        finished.notify_one();
+        "cursor"
+    };
+    let renewal = async {
+        finished.notified().await;
+        "new fence"
+    };
+    let result = tokio::time::timeout(Duration::from_secs(1), finish_renewal(work, renewal))
+        .await
+        .unwrap();
+    assert_eq!(result, ("new fence", Some("cursor")));
+}
+
 pub(crate) async fn poll_bot(
     state: &crate::AppState,
     adapter: &dyn PlatformAdapter,
@@ -85,12 +116,21 @@ pub(crate) async fn poll_bot(
     let collection = state.db.collection::<ChannelBot>(COLLECTION_NAME);
     let mut filter = due_filter(adapter.platform_id(), min_interval_secs, Utc::now());
     filter.insert("_id", bot_id);
+    let ttl = Duration::from_secs(LEASE_SECS as u64);
+    let mut deadline = lease_deadline(Instant::now(), ttl);
     let mut lease_until =
         bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(LEASE_SECS));
-    let Some(bot) = collection
-        .find_one_and_update(filter, doc! { "$set": { "poll_lease_until": lease_until } })
-        .return_document(ReturnDocument::After)
-        .await?
+    let lost = || {
+        AppError::ChannelPlatformError("Channel polling lease was lost; retry later".to_string())
+    };
+    let Some(bot) = within_lease(deadline, async {
+        collection
+            .find_one_and_update(filter, doc! { "$set": { "poll_lease_until": lease_until } })
+            .return_document(ReturnDocument::After)
+            .await
+    })
+    .await
+    .ok_or_else(lost)??
     else {
         return Ok(());
     };
@@ -152,26 +192,47 @@ pub(crate) async fn poll_bot(
         }
         Ok(outcome)
     };
-    let work = super::job_health::bounded_wait(Duration::from_secs(15 * 60), work);
-    tokio::pin!(work);
-    let mut renew = tokio::time::interval(Duration::from_secs(20));
-    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    renew.tick().await;
-    let result = loop {
-        tokio::select! {
-            result = &mut work => break result.unwrap_or_else(|_| Err(AppError::ChannelPlatformError("Channel poll timed out; retry later".to_string()))),
-            _ = renew.tick() => {
-                let next = bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(LEASE_SECS));
-                match collection.update_one(doc! { "_id": &bot.id, "is_active": true, "status": "active", "connection_id": &bot.connection_id,
-                    "poll_lease_until": { "$eq": lease_until, "$gt": bson::DateTime::now() } },
-                    doc! { "$set": { "poll_lease_until": next } }).await {
-                    Ok(result) if result.modified_count == 1 => {
-                        lease_until = next;
-                        release.update_filter(doc! {"_id": &bot.id, "poll_lease_until": lease_until, "connection_id": &bot.connection_id});
-                    },
-                    _ => break Err(AppError::ChannelPlatformError("Channel polling lease was lost; retry later".to_string())),
-                }
+    let result = {
+        let work = super::job_health::bounded_wait(Duration::from_secs(15 * 60), work);
+        tokio::pin!(work);
+        let mut renew = tokio::time::interval(Duration::from_secs(20));
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        renew.tick().await;
+        let completed = loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => break None,
+                result = &mut work => break Some(result),
+                _ = renew.tick() => {}
             }
+            let started = Instant::now();
+            let next =
+                bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(LEASE_SECS));
+            let update = within_lease(deadline, async {
+                collection.update_one(doc! { "_id": &bot.id, "is_active": true, "status": "active", "connection_id": &bot.connection_id,
+                    "poll_lease_until": { "$eq": lease_until, "$gt": bson::DateTime::now() } },
+                    doc! { "$set": { "poll_lease_until": next } }).await
+            });
+            // The expiry is also the cursor write fence. If work finishes
+            // during the update, resolve that write before using the fence.
+            let (reply, finished) = finish_renewal(&mut work, update).await;
+            if !matches!(reply, Some(Ok(result)) if result.modified_count == 1) {
+                break None;
+            }
+            deadline = lease_deadline(started, ttl);
+            lease_until = next;
+            release.update_filter(doc! {"_id": &bot.id, "poll_lease_until": lease_until, "connection_id": &bot.connection_id});
+            if finished.is_some() {
+                break finished;
+            }
+        };
+        match completed {
+            None => Err(lost()),
+            Some(result) => result.unwrap_or_else(|_| {
+                Err(AppError::ChannelPlatformError(
+                    "Channel poll timed out; retry later".to_string(),
+                ))
+            }),
         }
     };
 
