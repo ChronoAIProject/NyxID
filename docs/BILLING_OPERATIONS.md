@@ -688,15 +688,15 @@ error code and the pass continues with independent later steps. The caller still
 receives one failed-pass result listing failed steps. Integrity's
 `billing_reconcile_steps` diagnostic shows each step's consecutive failed passes
 and database-time first/last failure; a successful attempt clears that step,
-while a drain/configuration skip preserves it. Status uses the existing
-`billing:reconcile` lease checkpoint and is published once with its fenced release;
-a clean pass adds no database commands. Old lease holders ignore and retain the
-checkpoint and keep their earlier stop-on-error behavior, so counts cover passes
-observed by upgraded holders. No rolling-update action is required. A hard abort
-or lost lease cannot publish a completed pass; leaf recovery markers remain the
-authority for unfinished work. Per-document failures already handled inside a
-step retain their existing retry and diagnostic behavior. Same-schema failure
-entries with unknown step names are preserved and displayed. A newer checkpoint
+while a drain/configuration skip preserves it. Status publication uses the existing
+fenced release of the `billing:reconcile` lease and adds no database commands.
+Holders that predate reconcile status retain the checkpoint and keep their earlier
+stop-on-error behavior. Counts cover passes observed by holders that publish status.
+No rolling-update action is required. A hard abort or lost lease cannot publish
+a completed pass. Leaf recovery markers remain the authority for unfinished
+work. Per-document failures already handled inside a step retain their existing
+retry and diagnostic behavior. Same-schema failure entries with unknown step
+names are preserved and displayed. A newer checkpoint
 version is retained as `status_newer_version` without failing an otherwise healthy
 pass. Malformed or older formats are replaced with fresh status on release and
 reported once in that pass's aggregate log; they do not fail subsequent passes.
@@ -704,23 +704,43 @@ reported once in that pass's aggregate log; they do not fail subsequent passes.
 Money recovery decodes and processes each selected resource or request separately.
 A failed unit retains its financial claims, locks and evidence while other selected
 units continue. The pass diagnostic includes `failing_units` for the latest batch;
-a query/cursor error has no invented count. Selections retain their existing filters,
-sorts, indexes and caps. Claim loops exclude failed identities only within that pass;
-existing leases, retry times and expiry rotation remain authoritative. More poison
-rows than a selection cap can still defer healthy work across passes and are reported
-as failures. No retry fields or indexes are added. Live claims, pending journals,
-expiry quiet periods and retry backoff are waits, not failing units; provider read
+a query/cursor error has no invented count. Claim loops exclude failed identities only
+within that pass. Existing leases, retry times and expiry rotation remain authoritative.
+More poison rows than a selection cap can still defer healthy work in non-rotating
+steps and are reported as failures. No retry fields or indexes are added. Live claims,
+pending journals, expiry quiet periods and retry backoff are waits, not failing units; provider read
 outages and malformed documents are failures. Old replicas ignore the additive status
 count and retain their existing batch behavior; rolling updates and rollback need no
 operator action. No amount, financial fence, receipt or evidence rule changes.
 
 Provider maintenance uses the same per-unit isolation for tax profiles, service and
 machine prices, usage emission/comparison, wallet balances and rate-cache publication.
-Provider outages fail their units after existing retry state is saved; plan contention,
+Provider outages fail their units after existing retry state is saved. Plan contention,
 readback still pending, event rate limits and stale snapshot publication are waits.
 Rate publication retries a definitively rejected row's remaining chunk against the
-same captured epoch, never a freshly read epoch. The clean command paths and existing
-selection bounds are unchanged; no new durable marker or index is introduced.
+same captured epoch.
+
+The periodic wallet refresh visits up to 100 wallets in ascending internal `_id`
+order using MongoDB's built-in index. It starts after the last completed attempt.
+If the first range is short and a cursor exists, a second bounded wallet query
+wraps through the original cursor. Completed attempts advance the cursor even
+when a wallet fails to decode, Lago is unavailable, or balance publication defers.
+A drain keeps the interrupted wallet eligible.
+The holder publishes `wallet_after` with the existing fenced lease release.
+A lost lease or an older holder that clears the checkpoint can cause replay.
+Once all replicas are upgraded, `ceil(wallet count / 100)` consecutive full wallet
+scans visit every wallet in a stable set if each scan publishes its checkpoint
+and the cursor is retained between scans. The bound also applies with raw billing off.
+
+A permanently deferred wallet keeps its last real `balance_synced_at`, balance,
+pending exposure and holds. It is tried again on the next rotation. To investigate,
+find stale wallets by `balance_synced_at` and look for `Periodic wallet balance refresh deferred`
+debug logs with that `wallet_id`. For failures, check `wallet_balances` in Integrity's
+`billing_reconcile_steps` diagnostic and the provider error logs. Check active
+settlement, transfer or expiry operations and outstanding deliveries. For raw
+Sandbox wallets, also check `billing:sandbox-raw-finance-v1` in
+`GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
+independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
 Automatic and manual chain verification discard losing `Ok` scans, always log a local
 `Broken` at error level and retry its publication up to three times (on conflict,
