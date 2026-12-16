@@ -349,6 +349,7 @@
   "Current and future participants without use rights can use this agent under your guest service policy, and you pay. Applies only to group ": "Current and future participants without use rights can use this agent under your guest service policy, and you pay. Applies only to group ",
   "Current permission:": "Current permission:",
   "Custom OpenAI-compatible endpoint": "Custom OpenAI-compatible endpoint",
+  "Custom model endpoints are unavailable for this account.": "Custom model endpoints are unavailable for this account.",
   "Decisions waiting for you": "Decisions waiting for you",
   "Declined connecting {{service}}": "Declined connecting {{service}}",
   "Decoded response entity as delivered by NyxID to this browser.": "Decoded response entity as delivered by NyxID to this browser.",
