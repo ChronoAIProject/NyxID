@@ -433,8 +433,7 @@
   "Message recipients": "Message recipients",
   "Message the group — @mention an agent": "Message the group — @mention an agent",
   "Message {{name}}. Type @ to ask one agent": "Message {{name}}. Type @ to ask one agent",
-  "Messages go to the first agent": "Messages go to the first agent",
-  "Messages go to {{agent}}": "Messages go to {{agent}}",
+  "Messages go to {{recipients}}. Selected recipients stay active until changed. @mention someone to change them.": "Messages go to {{recipients}}. Selected recipients stay active until changed. @mention someone to change them.",
   "Model usage billed to you": "Model usage billed to you",
   "More agents": "More agents",
   "More appearance options": "More appearance options",
@@ -912,6 +911,5 @@
   "{{value1}} search results": "{{value1}} search results",
   "{{value1}} selected operations": "{{value1}} selected operations",
   "{{value1}} was destroyed{{value2}}. Deleting removes it and all of its threads for good.": "{{value1}} was destroyed{{value2}}. Deleting removes it and all of its threads for good.",
-  "{{value1}}; selected recipients stay active until changed. @mention someone to change them.": "{{value1}}; selected recipients stay active until changed. @mention someone to change them.",
   "{{value1}}{{value2}} — agent details": "{{value1}}{{value2}} — agent details"
 }

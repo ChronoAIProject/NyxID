@@ -433,8 +433,7 @@
   "Message recipients": "消息接收者",
   "Message the group — @mention an agent": "给群组发送消息——@提及某个智能体",
   "Message {{name}}. Type @ to ask one agent": "向 {{name}} 发送消息。输入 @ 向指定代理提问",
-  "Messages go to the first agent": "消息将发送给第一位代理",
-  "Messages go to {{agent}}": "消息将发送给 {{agent}}",
+  "Messages go to {{recipients}}. Selected recipients stay active until changed. @mention someone to change them.": "消息将发送给 {{recipients}}。所选接收者会保持有效，直到更改。@提及某人即可更改。",
   "Model usage billed to you": "模型用量由你付费",
   "More agents": "更多智能体",
   "More appearance options": "更多外观选项",
@@ -912,6 +911,5 @@
   "{{value1}} search results": "{{value1}} 的搜索结果",
   "{{value1}} selected operations": "已选择 {{value1}} 个操作",
   "{{value1}} was destroyed{{value2}}. Deleting removes it and all of its threads for good.": "{{value1}} 已被销毁{{value2}}。删除会将它及其所有对话永久移除。",
-  "{{value1}}; selected recipients stay active until changed. @mention someone to change them.": "{{value1}}；所选接收者会保持有效，直到更改。@提及某人即可更改。",
   "{{value1}}{{value2}} — agent details": "{{value1}}{{value2}} — 智能体详情"
 }
