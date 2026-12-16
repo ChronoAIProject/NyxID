@@ -17,36 +17,41 @@ use super::{Error, contract::uuid};
 const RETRY_MS: i64 = 5_000;
 pub(in crate::services::billing) const WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::services::billing) enum Reason {
-    PolicyUnproven,
-    StreamMissing,
-    NamespaceMismatch,
-    EvidenceUnproven,
-    LineageInvalid,
-    FleetUnready,
-    ProviderUnproven,
-    DebitIneligible,
-    InternalRetry,
-}
-
-impl Reason {
-    const COUNT: usize = Self::InternalRetry as usize + 1;
-
-    pub(in crate::services::billing) fn as_str(self) -> &'static str {
-        match self {
-            Self::PolicyUnproven => "policy_unproven",
-            Self::StreamMissing => "stream_missing",
-            Self::NamespaceMismatch => "namespace_mismatch",
-            Self::EvidenceUnproven => "evidence_unproven",
-            Self::LineageInvalid => "lineage_invalid",
-            Self::FleetUnready => "fleet_unready",
-            Self::ProviderUnproven => "provider_unproven",
-            Self::DebitIneligible => "debit_ineligible",
-            Self::InternalRetry => "internal_retry",
+macro_rules! hold_reasons {
+    ($($variant:ident => $label:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(in crate::services::billing) enum Reason {
+            $($variant),+
         }
-    }
+
+        impl Reason {
+            const COUNT: usize = [$($label),+].len();
+
+            pub(in crate::services::billing) fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+        }
+    };
 }
+
+hold_reasons! {
+    PolicyUnproven => "policy_unproven",
+    StreamMissing => "stream_missing",
+    NamespaceMismatch => "namespace_mismatch",
+    EvidenceUnproven => "evidence_unproven",
+    LineageInvalid => "lineage_invalid",
+    FleetUnready => "fleet_unready",
+    ProviderUnproven => "provider_unproven",
+    DebitIneligible => "debit_ineligible",
+    InternalRetry => "internal_retry",
+}
+
+const _: () = assert!(
+    Reason::InternalRetry as usize + 1 == Reason::COUNT,
+    "Add new hold reasons before InternalRetry"
+);
 
 tokio::task_local! { static ATTEMPT: Cell<Option<Reason>>; }
 
@@ -239,27 +244,21 @@ mod tests {
         let second = Duration::from_secs(1);
         tracing::dispatcher::with_default(&dispatch, || {
             for (elapsed, application_due, error, warnings) in [
-                (Duration::ZERO, true, Some(&first), 1),
-                (second, true, None, 1),
-                (second * 2, true, None, 1),
-                (second * 3, true, None, 1),
-                (second * 4, true, None, 1),
-                (second * 5, true, Some(&first), 1),
-                (WARNING_INTERVAL - second, true, Some(&first), 1),
-                (WARNING_INTERVAL, true, Some(&first), 2),
-                (WARNING_INTERVAL + second, true, Some(&changed), 3),
-                (WARNING_INTERVAL + second * 2, false, Some(&first), 4),
-                (WARNING_INTERVAL + second * 3, false, Some(&first), 5),
-                (WARNING_INTERVAL + second * 4, true, Some(&changed), 5),
+                (Duration::ZERO, true, &first, 1),
+                (second * 5, true, &first, 1),
+                (WARNING_INTERVAL - second, true, &first, 1),
+                (WARNING_INTERVAL, true, &first, 2),
+                (WARNING_INTERVAL + second, true, &changed, 3),
+                (WARNING_INTERVAL + second * 2, false, &first, 4),
+                (WARNING_INTERVAL + second * 3, false, &first, 5),
+                (WARNING_INTERVAL + second * 4, true, &changed, 5),
             ] {
-                if let Some(error) = error {
-                    warn_reconcile_failure(
-                        &mut last_application_warning,
-                        application_due,
-                        error,
-                        now + elapsed,
-                    );
-                }
+                warn_reconcile_failure(
+                    &mut last_application_warning,
+                    application_due,
+                    error,
+                    now + elapsed,
+                );
                 let lines = output
                     .0
                     .lock()

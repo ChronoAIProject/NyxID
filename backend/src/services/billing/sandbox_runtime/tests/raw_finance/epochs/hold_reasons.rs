@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod regressions;
+mod warning_worker;
 
 async fn set_fields(f: &Fixture, collection: &str, filter: Document, fields: Document) {
     let updated =
