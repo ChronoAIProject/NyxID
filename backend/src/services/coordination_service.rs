@@ -6,6 +6,7 @@ use mongodb::IndexModel;
 use mongodb::bson::{self, Bson, DateTime, Document, doc};
 use mongodb::options::{IndexOptions, ReturnDocument};
 use sha2::{Digest, Sha256};
+use tokio::time::{Instant, timeout_at};
 
 use crate::errors::{AppError, AppResult};
 use crate::models::coordination::{
@@ -118,11 +119,30 @@ pub async fn ensure_indexes(db: &mongodb::Database) -> Result<(), mongodb::error
     Ok(())
 }
 
+// MongoDB starts the TTL during the write. Count from dispatch and reserve
+// a small margin for timer granularity and scheduling.
+pub(crate) fn lease_deadline(started: Instant, ttl: Duration) -> Instant {
+    started + (ttl - (ttl / 10).min(Duration::from_millis(100)))
+}
+
+pub(crate) async fn within_lease<T>(
+    deadline: Instant,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let reply = timeout_at(deadline, future).await.ok()?;
+    // Tokio can poll a ready reply before checking the timeout.
+    (Instant::now() < deadline).then_some(reply)
+}
+
 #[derive(Debug, Clone)]
 pub struct LeaseToken {
     pub name: String,
     pub holder: CoordinationHolder,
     pub lease_id: String,
+    pub(crate) dispatched_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +207,8 @@ impl ClusterLeaseRuntime {
     }
 
     /// Poll `operation` and lease renewal together. Returning `None` means
-    /// ownership could no longer be proven and the operation was cancelled.
+    /// ownership could no longer be proven. Dropping a borrowed operation
+    /// leaves its caller responsible for finishing the current unit.
     pub async fn run_while_renewed<T, F>(
         &self,
         db: &mongodb::Database,
@@ -197,25 +218,46 @@ impl ClusterLeaseRuntime {
     where
         F: Future<Output = T>,
     {
-        tokio::pin!(operation);
-        let mut renewal = tokio::time::interval(self.renew_interval);
-        renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        renewal.tick().await;
+        self.run_with_renewal(token, operation, || LeaseStore::renew(db, token, self.ttl))
+            .await
+    }
 
-        loop {
-            tokio::select! {
-                result = &mut operation => return Some(result),
-                _ = renewal.tick() => {
-                    match LeaseStore::renew(db, token, self.ttl).await {
-                        Ok(true) => {}
-                        Ok(false) => return None,
-                        Err(error) => {
-                            tracing::warn!(lease_name = %token.name, error = %error, "Lease renewal failed; cancelling fenced operation");
-                            return None;
-                        }
+    async fn run_with_renewal<T, R>(
+        &self,
+        token: &LeaseToken,
+        operation: impl Future<Output = T>,
+        mut renew: impl FnMut() -> R,
+    ) -> Option<T>
+    where
+        R: Future<Output = AppResult<bool>>,
+    {
+        let renewal = async {
+            let mut deadline = lease_deadline(token.dispatched_at, self.ttl);
+            let mut ticks = tokio::time::interval(self.renew_interval);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks.tick().await;
+            loop {
+                if within_lease(deadline, ticks.tick()).await.is_none() {
+                    return;
+                }
+                let started = Instant::now();
+                match within_lease(deadline, renew()).await {
+                    Some(Ok(true)) => deadline = lease_deadline(started, self.ttl),
+                    Some(Err(error)) => {
+                        tracing::warn!(lease_name = %token.name, error = %error, "Lease renewal failed; cancelling fenced operation");
+                        return;
                     }
+                    _ => return,
                 }
             }
+        };
+        // A pending operation may be ahead of renewal on the same FIFO lock.
+        // Poll both throughout the write. Observed loss wins a tie with success.
+        tokio::pin!(renewal, operation);
+        tokio::select! {
+            biased;
+            () = &mut renewal => None,
+            result = &mut operation => Some(result),
         }
     }
 }
@@ -310,6 +352,7 @@ impl LeaseStore {
             },
             doc! { "$unset": "__claimable" },
         ];
+        let dispatched_at = Instant::now();
         let result = db
             .collection::<CoordinationLease>(LEASE_COLLECTION_NAME)
             .find_one_and_update(doc! { "_id": name }, update)
@@ -323,6 +366,7 @@ impl LeaseStore {
                     name: name.to_string(),
                     holder: holder.clone(),
                     lease_id,
+                    dispatched_at,
                 },
                 record.checkpoint,
             ))),
@@ -1301,5 +1345,155 @@ fn is_duplicate_key_error(error: &mongodb::error::Error) -> bool {
             write.code == 11000
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{Mutex, Notify};
+    use tokio::time::{advance, timeout};
+
+    fn lease() -> (ClusterLeaseRuntime, LeaseToken) {
+        let holder = CoordinationHolder {
+            instance_id: "instance".into(),
+            generation_id: "generation".into(),
+        };
+        let runtime = ClusterLeaseRuntime::new(
+            holder.clone(),
+            Duration::from_secs(8),
+            Duration::from_secs(2),
+        );
+        let token = LeaseToken {
+            name: "work".into(),
+            holder,
+            lease_id: "lease".into(),
+            dispatched_at: Instant::now(),
+        };
+        (runtime, token)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leased_work_progresses_while_renewal_waits_for_the_same_mutex() {
+        let (runtime, token) = lease();
+        let mutex = Mutex::new(Vec::new());
+        let guard = mutex.lock().await;
+        let work_queued = Notify::new();
+        let renewal_queued = Notify::new();
+        let renewed = Notify::new();
+        let work = async {
+            work_queued.notify_one();
+            mutex.lock().await.push("work");
+            renewed.notified().await;
+        };
+        let run = runtime.run_with_renewal(&token, work, || async {
+            renewal_queued.notify_one();
+            mutex.lock().await.push("renewal");
+            renewed.notify_one();
+            Ok(true)
+        });
+        // Both notifications precede a pending lock in the same poll.
+        let third = async {
+            work_queued.notified().await;
+            advance(runtime.renew_interval).await;
+            renewal_queued.notified().await;
+            let waiter = mutex.lock();
+            tokio::pin!(waiter);
+            assert!(futures::poll!(&mut waiter).is_pending());
+            drop(guard);
+            waiter.await.push("third");
+        };
+        let (result, ()) = timeout(runtime.ttl, async { tokio::join!(run, third) })
+            .await
+            .expect("all three mutex waiters complete");
+        assert_eq!(result, Some(()));
+        assert_eq!(mutex.into_inner(), ["work", "renewal", "third"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusal_and_error_end_ownership_on_the_first_renewal() {
+        for reply in [Ok(false), Err(AppError::Internal("renewal error".into()))] {
+            let (runtime, token) = lease();
+            let mut reply = Some(reply);
+            let outcome = runtime
+                .run_with_renewal(&token, std::future::pending::<()>(), || {
+                    std::future::ready(reply.take().unwrap())
+                })
+                .await;
+            assert_eq!(outcome, None);
+            assert_eq!(token.dispatched_at.elapsed(), runtime.renew_interval);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquisition_delay_counts_even_before_the_first_renewal_tick() {
+        let (runtime, token) = lease();
+        advance(runtime.ttl - Duration::from_secs(1)).await;
+        let result = runtime
+            .run_with_renewal(&token, tokio::time::sleep(Duration::from_secs(1)), || {
+                std::future::ready(Ok(true))
+            })
+            .await;
+        assert_eq!(result, None);
+        assert!(token.dispatched_at.elapsed() < runtime.ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_renewal_is_bounded_by_the_last_confirmed_request_start() {
+        let (runtime, token) = lease();
+        let mut delays = [Duration::from_secs(1), runtime.ttl].into_iter();
+        let outcome = runtime
+            .run_with_renewal(&token, std::future::pending::<()>(), || {
+                let delay = delays.next().unwrap();
+                async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(true)
+                }
+            })
+            .await;
+        assert_eq!(outcome, None);
+        let elapsed = token.dispatched_at.elapsed();
+        assert!(elapsed > runtime.ttl && elapsed < runtime.renew_interval + runtime.ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_success_does_not_restore_ownership() {
+        let (runtime, token) = lease();
+        let reply = Notify::new();
+        let run = runtime.run_with_renewal(&token, std::future::pending::<()>(), || async {
+            reply.notified().await;
+            Ok(true)
+        });
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        advance(runtime.renew_interval).await;
+        assert!(futures::poll!(&mut run).is_pending());
+        advance(runtime.ttl).await;
+        reply.notify_one();
+        assert_eq!(futures::poll!(&mut run), std::task::Poll::Ready(None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loss_wins_when_completion_is_ready_on_the_same_tick() {
+        let (runtime, token) = lease();
+        let result = runtime
+            .run_with_renewal(&token, tokio::time::sleep(runtime.renew_interval), || {
+                std::future::ready(Ok(false))
+            })
+            .await;
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_can_finish_during_a_pending_renewal() {
+        let (runtime, token) = lease();
+        let started = Notify::new();
+        let result = runtime
+            .run_with_renewal(&token, started.notified(), || async {
+                started.notify_one();
+                std::future::pending().await
+            })
+            .await;
+        assert_eq!(result, Some(()));
     }
 }
