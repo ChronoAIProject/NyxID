@@ -62,6 +62,7 @@ async fn hold_warning_limit_survives_successful_worker_pass() {
     let jobs = Jobs::new(&stream.billing.config);
     let (tx, mut passes) = tokio::sync::mpsc::unbounded_channel();
     let shutdown = Runtime::default();
+    let started = Instant::now();
     let worker = shutdown.spawn_worker(
         RECONCILE_PASSES
             .scope(
@@ -77,27 +78,29 @@ async fn hold_warning_limit_survives_successful_worker_pass() {
     );
     next_pass(&mut passes, false).await.send(()).unwrap();
     let first = next_pass(&mut passes, true).await;
-    let started = Instant::now();
-    let failed_at = jobs.snapshot()["billing_reconcile"]
-        .last_failure_at
-        .unwrap();
+    assert_eq!(jobs.snapshot()["billing_reconcile"].status, "failed");
     assert_eq!(output.application_warnings(), 1);
     assert_eq!(
         event_row(&f, &event).await.hold_reason.as_deref(),
         Some(Reason::PolicyUnproven.as_str())
     );
-    let later = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + 300_000);
-    set_fields(&f, EVENTS, key(&event), doc! {"next_attempt_at":later}).await;
+    set_fields(
+        &f,
+        EVENTS,
+        key(&event),
+        doc! {"next_attempt_at":bson::DateTime::from_millis(i64::MAX)},
+    )
+    .await;
     first.send(()).unwrap();
 
     let idle = next_pass(&mut passes, true).await;
-    assert!(jobs.snapshot()["billing_reconcile"].last_success_at > Some(failed_at));
+    assert_eq!(jobs.snapshot()["billing_reconcile"].status, "live");
     assert_eq!(output.application_warnings(), 1);
     retry_raw_event(&f, event_id).await;
     idle.send(()).unwrap();
 
     let repeated = next_pass(&mut passes, true).await;
-    assert!(jobs.snapshot()["billing_reconcile"].last_failure_at > Some(failed_at));
+    assert_eq!(jobs.snapshot()["billing_reconcile"].status, "failed");
     assert!(started.elapsed() < WARNING_INTERVAL);
     assert_eq!(output.application_warnings(), 1);
     assert!(shutdown.begin_drain().is_some());
