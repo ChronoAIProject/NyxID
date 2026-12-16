@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 mod cadence;
 mod epochs;
 mod fixtures;
+pub(super) mod hold_trace;
 pub(super) mod settlement_assertions;
 mod source_revisions;
 pub(super) use fixtures::setup_authority;

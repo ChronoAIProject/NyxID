@@ -17,6 +17,7 @@ use futures::TryStreamExt;
 
 mod boundary;
 mod hold_reasons;
+mod independent_facts;
 
 const FIRST_EPOCH: &str = "fixture-epoch";
 const SECOND_EPOCH: &str = "second-epoch";
@@ -120,14 +121,27 @@ async fn submit_fact(
     previous_statement: Option<String>,
 ) -> (String, String) {
     let bytes = submit_event(f, &stream.producer, event).await;
-    let fact = &event["facts"][0];
+    let statement = submit_fact_statement(f, stream, event, &bytes, 0, previous_statement).await;
+    (digest(&bytes), statement)
+}
+
+async fn submit_fact_statement(
+    f: &Fixture,
+    stream: &Stream,
+    event: &Value,
+    bytes: &[u8],
+    index: usize,
+    previous_statement: Option<String>,
+) -> String {
+    let fact = &event["facts"][index];
     let interval = json!({"start_ms":fact["start_ms"], "end_ms":fact["end_ms"]});
-    let mut statement = completeness_statement(event, &bytes);
+    let mut statement = completeness_statement(event, bytes);
     statement["minute_start_ms"] = fact["bucket_start_ms"].clone();
     statement["scope"] = interval.clone();
     statement["capture_through_ms"] = fact["end_ms"].clone();
     statement["timeline"][0]["interval"] = interval.clone();
     statement["positions"][0]["sequence"] = event["sequence"].clone();
+    statement["facts"][0]["fact_id"] = fact["fact_id"].clone();
     statement["facts"][0]["evidence_revision"] = fact["evidence_revision"].clone();
     if let Some(previous) = previous_statement {
         statement["revision"] = fact["evidence_revision"].clone();
@@ -140,6 +154,7 @@ async fn submit_fact(
     for contribution in statement["contributions"].as_array_mut().unwrap() {
         contribution["interval"] = interval.clone();
         contribution["binding_revisions"] = json!([source_revision]);
+        contribution["facts"] = json!([fact["fact_id"]]);
     }
     let statement = serde_json::to_vec(&statement).unwrap();
     assert!(
@@ -153,7 +168,7 @@ async fn submit_fact(
             .await
             .unwrap()
     );
-    (digest(&bytes), digest(&statement))
+    digest(&statement)
 }
 
 async fn event_row(f: &Fixture, event: &Value) -> EventRecord {
@@ -175,13 +190,19 @@ async fn set_balance(f: &Fixture, balance: Credits) {
 }
 
 async fn assert_held(f: &Fixture, stream: &Stream, event: &Value) {
+    let cursor = event_row(f, event).await.next_application_fact;
+    assert_held_at(f, stream, event, cursor).await;
+}
+
+async fn assert_held_at(f: &Fixture, stream: &Stream, event: &Value, cursor: u32) {
     let before = SettlementState::capture(f).await;
     let prior = event_row(f, event).await;
     assert!(matches!(
         stream.billing.apply_sandbox_usage().await,
         Err(Error::Unavailable)
     ));
-    SettlementState::assert_receipt_held(&prior, &event_row(f, event).await);
+    let held = event_row(f, event).await;
+    SettlementState::assert_receipt_held_at(&prior, &held, cursor);
     before.assert_unchanged(f).await;
     assert!(applications(f, event).await.is_empty());
 }
