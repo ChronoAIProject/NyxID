@@ -2091,10 +2091,10 @@ pub async fn ensure_relay_agent_key_active(
 /// applied to every other `/api/v1` route group so a leaked/replayed relay
 /// token cannot reach user, admin, key-management, or session endpoints.
 pub async fn reject_relay_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_relay_request(&request) {
+    if routing_hints(&mut request).is_some_and(|h| h.relay) {
         return Err(AppError::unsupported_credential(
             "Relay tokens cannot access this endpoint",
             CredentialType::Relay,
@@ -2103,7 +2103,45 @@ pub async fn reject_relay_tokens(
     Ok(next.run(request).await)
 }
 
-/// Check if the request bears a relay token.
+// The early rejection layers share one unverified payload parse. AuthUser
+// independently verifies the credential and checks live authority.
+#[derive(Clone)]
+struct RoutingHints {
+    authorization: header::HeaderValue,
+    relay: bool,
+    service_account: bool,
+    delegated_scope: Option<String>,
+    oauth_client: bool,
+}
+
+fn routing_hints(request: &mut axum::http::Request<axum::body::Body>) -> Option<&RoutingHints> {
+    let authorization = request.headers().get(header::AUTHORIZATION)?;
+    if !request
+        .extensions()
+        .get::<RoutingHints>()
+        .is_some_and(|h| h.authorization == authorization)
+    {
+        let hints = RoutingHints::parse(authorization.clone(), request_token(request.headers())?)?;
+        request.extensions_mut().insert(hints);
+    }
+    request.extensions().get()
+}
+
+impl RoutingHints {
+    fn parse(authorization: header::HeaderValue, token: &str) -> Option<Self> {
+        let claims = peek_jwt_claims(token)?;
+        Some(Self {
+            authorization,
+            relay: claims["relay"] == true,
+            service_account: claims["sa"] == true,
+            delegated_scope: (claims["delegated"] == true)
+                .then(|| claims["scope"].as_str().unwrap_or_default().to_owned()),
+            oauth_client: !claims["client_id"].is_null(),
+        })
+    }
+}
+
+#[cfg(test)]
 fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
     request_token(request.headers()).is_some_and(is_jwt_relay)
 }
@@ -2112,9 +2150,9 @@ fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
 /// field. Mirrors `is_jwt_delegated`: a lightweight early check; a forged token
 /// is still rejected later by signature verification in the `AuthUser`
 /// extractor.
+#[cfg(test)]
 fn is_jwt_relay(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("relay") == Some(&serde_json::Value::Bool(true)))
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token).is_some_and(|h| h.relay)
 }
 
 /// Fail-fast middleware for delegated tokens on management routers.
@@ -2122,13 +2160,10 @@ fn is_jwt_relay(token: &str) -> bool {
 /// This only peeks at unverified claims. The `AuthUser` extractor repeats the
 /// decision using verified claims and is the authoritative security boundary.
 pub async fn reject_delegated_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if let Some(token) = request_token(request.headers())
-        && is_jwt_delegated(token)
-    {
-        let scope = peek_jwt_scope(token).unwrap_or_default();
+    if let Some(scope) = routing_hints(&mut request).and_then(|h| h.delegated_scope.clone()) {
         let request_path = request
             .extensions()
             .get::<OriginalUri>()
@@ -2150,30 +2185,25 @@ pub async fn reject_delegated_tokens(
 /// later in the `AuthUser` extractor). We only inspect the unverified claims to
 /// decide whether to reject early. If the token is forged, the extractor will
 /// reject it during signature verification.
+#[cfg(test)]
 fn is_jwt_delegated(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("delegated") == Some(&serde_json::Value::Bool(true)))
+    peek_jwt_scope(token).is_some()
 }
 
+#[cfg(test)]
 fn peek_jwt_scope(token: &str) -> Option<String> {
-    peek_jwt_claims(token)?
-        .get("scope")?
-        .as_str()
-        .map(String::from)
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token)?.delegated_scope
 }
 
 fn peek_jwt_claims(token: &str) -> Option<serde_json::Value> {
-    let parts: Vec<&str> = token.splitn(3, '.').collect();
-    if parts.len() < 2 {
-        return None;
-    }
+    let encoded = token.split('.').nth(1)?;
 
     // Decode the payload (2nd part) from base64url (without padding)
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
+    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) {
         Ok(bytes) => bytes,
         Err(_) => {
             // Retry with standard padding
-            match base64::engine::general_purpose::URL_SAFE.decode(parts[1]) {
+            match base64::engine::general_purpose::URL_SAFE.decode(encoded) {
                 Ok(bytes) => bytes,
                 Err(_) => return None,
             }
@@ -2188,7 +2218,7 @@ pub async fn reject_service_account_tokens(
     mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_service_account_request(&request) {
+    if routing_hints(&mut request).is_some_and(|h| h.service_account) {
         return Err(AppError::unsupported_credential(
             "Service accounts cannot access this endpoint",
             CredentialType::ServiceAccount,
@@ -2202,7 +2232,7 @@ pub async fn reject_service_account_tokens(
 /// other rejection layers this is deny-only; the handler's verified extractor
 /// still authenticates every accepted request, including session revocation.
 pub async fn reject_oauth_client_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
     if request
@@ -2210,11 +2240,7 @@ pub async fn reject_oauth_client_tokens(
         .path()
         .split('/')
         .any(|part| part == "nyxagent")
-        && let Some(token) = request_token(request.headers())
-        && let Some(claims) = peek_jwt_claims(token)
-        && claims
-            .get("client_id")
-            .is_some_and(|value| !value.is_null())
+        && routing_hints(&mut request).is_some_and(|h| h.oauth_client)
     {
         return Err(AppError::unsupported_credential(
             "A first-party human account session is required",
@@ -2254,14 +2280,16 @@ fn is_api_key_request(headers: &HeaderMap) -> bool {
 }
 
 /// Check if the request bears a service account token.
+#[cfg(test)]
 fn is_service_account_request(request: &axum::http::Request<axum::body::Body>) -> bool {
     request_token(request.headers()).is_some_and(is_jwt_service_account)
 }
 
 /// Peek at the JWT payload (without verifying signature) to check the `sa` field.
+#[cfg(test)]
 fn is_jwt_service_account(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("sa") == Some(&serde_json::Value::Bool(true)))
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token)
+        .is_some_and(|h| h.service_account)
 }
 
 /// Optional identity for browser entry and callback protocols. OAuth consent
@@ -5444,6 +5472,38 @@ mod tests {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
         format!("header.{b64}.sig")
+    }
+
+    #[test]
+    fn routing_hints_share_one_parse_and_follow_authorization_changes() {
+        let token = fake_jwt(r#"{"delegated":true,"scope":"account:read","client_id":"client"}"#);
+        let mut request = Request::builder()
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let hints = routing_hints(&mut request).unwrap();
+        assert!(hints.oauth_client);
+        assert_eq!(hints.delegated_scope.as_deref(), Some("account:read"));
+        let original = hints.delegated_scope.as_ref().unwrap().as_ptr();
+        assert_eq!(
+            routing_hints(&mut request)
+                .unwrap()
+                .delegated_scope
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            original
+        );
+        let replacement = fake_jwt(r#"{"relay":true,"sa":true}"#);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {replacement}").parse().unwrap(),
+        );
+        let hints = routing_hints(&mut request).unwrap();
+        assert!(hints.relay && hints.service_account);
+        assert!(hints.delegated_scope.is_none() && !hints.oauth_client);
+        request.headers_mut().remove(header::AUTHORIZATION);
+        assert!(routing_hints(&mut request).is_none());
     }
 
     #[test]

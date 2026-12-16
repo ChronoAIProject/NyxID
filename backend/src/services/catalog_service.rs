@@ -131,6 +131,7 @@ fn build_catalog_entry(
     spr: Option<&ServiceProviderRequirement>,
     oauth_client_id: Option<String>,
     platform_secret_present: bool,
+    platform_available: bool,
 ) -> CatalogEntry {
     // A service requires a credential if:
     // 1. It requires per-user credentials (connection services), OR
@@ -173,10 +174,6 @@ fn build_catalog_entry(
         let allowed = product.allowed_scopes();
         catalog.retain(|entry| allowed.contains(&entry.scope));
     }
-    let platform_available = super::platform_key_service::has_platform_key(&svc)
-        && svc.platform_key.as_ref().is_none_or(|p| {
-            p.audience == crate::models::downstream_service::PlatformKeyAudience::Public
-        });
     let capabilities = super::inference_service::capabilities(&svc);
     let inference =
         super::inference_service::view(&svc, provider.map(|p| p.slug.as_str()), platform_available);
@@ -197,13 +194,13 @@ fn build_catalog_entry(
     let icon_url = catalog_icon_url(&svc, provider);
     CatalogEntry {
         offering_kind: svc.offering_kind,
-        topics: svc.topics.clone(),
-        supplier: svc.supplier.clone(),
-        import_source: svc.import_source.clone(),
+        topics: svc.topics,
+        supplier: svc.supplier,
+        import_source: svc.import_source,
         inference,
         platform_key,
         byok_pricing,
-        service_type: svc.service_type.clone(),
+        service_type: svc.service_type,
         ssh_host: svc.ssh_config.as_ref().map(|c| c.host.clone()),
         ssh_port: svc.ssh_config.as_ref().map(|c| c.port),
         ssh_ca_public_key: svc
@@ -315,9 +312,7 @@ fn build_catalog_entry(
         skills_revision: svc.skills_revision,
         skills_manifest_digest,
         token_exchange_credential_fields: svc.token_exchange_config.map(|c| c.credential_fields),
-        default_request_headers: crate::models::default_request_header::stored_list_for_response(
-            svc.default_request_headers,
-        ),
+        default_request_headers: None,
     }
 }
 
@@ -598,6 +593,10 @@ async fn list_catalog_filtered(
     let collection = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
     let find = collection
         .find(doc! { "$and": [filter, visible] })
+        .projection(doc! {
+            "proxy_operation_policy": 0, "ws_frame_injections": 0, "anonymous_endpoints": 0,
+            "credential_verification": 0, "ssh_config.ca_private_key_encrypted": 0,
+        })
         .sort(doc! { "name": 1, "_id": 1 });
     let mut cursor = if let Some(n) = limit {
         find.batch_size(n + 1).await?
@@ -693,8 +692,6 @@ async fn list_catalog_filtered(
             } else {
                 (None, false)
             };
-        let inference =
-            super::inference_service::view(&svc, provider.map(|p| p.slug.as_str()), available);
         let headers = super::default_header_service::management(
             Some(encryption_keys),
             crate::models::downstream_service::COLLECTION_NAME,
@@ -703,11 +700,15 @@ async fn list_catalog_filtered(
             svc.default_request_headers.as_deref(),
         )
         .await?;
-        let mut entry =
-            build_catalog_entry(svc, provider, spr, oauth_client_id, platform_secret_present);
+        let mut entry = build_catalog_entry(
+            svc,
+            provider,
+            spr,
+            oauth_client_id,
+            platform_secret_present,
+            available,
+        );
         entry.default_request_headers = headers;
-        entry.platform_key.available = available;
-        entry.inference = inference;
         resolved_entries.push(entry);
     }
 
@@ -1016,8 +1017,6 @@ pub async fn get_catalog_entry(
     };
 
     let available = super::platform_key_service::available(db, &svc, user_id).await?;
-    let inference =
-        super::inference_service::view(&svc, provider.as_ref().map(|p| p.slug.as_str()), available);
     let headers = super::default_header_service::management(
         Some(encryption_keys),
         crate::models::downstream_service::COLLECTION_NAME,
@@ -1032,10 +1031,9 @@ pub async fn get_catalog_entry(
         spr.as_ref(),
         oauth_client_id,
         platform_secret_present,
+        available,
     );
     entry.default_request_headers = headers;
-    entry.platform_key.available = available;
-    entry.inference = inference;
     Ok(entry)
 }
 
@@ -1216,12 +1214,13 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
+                false,
                 false
             )
             .has_platform_oauth_credentials
         );
         assert!(
-            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false)
+            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false, false)
                 .has_platform_oauth_credentials
         );
         provider.supports_pkce = false;
@@ -1231,6 +1230,7 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
+                false,
                 false
             )
             .has_platform_oauth_credentials
@@ -1243,7 +1243,8 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
-                true
+                true,
+                false
             )
             .has_platform_oauth_credentials
         );
@@ -1404,6 +1405,56 @@ mod tests {
             tools_credential_frozen: false,
             ..dummy_service()
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_listing_projects_runtime_fields_and_rechecks_active_rows() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(ev) = event
+                && ev.command.get_str("find") == Ok(DOWNSTREAM_SERVICES)
+                && ev
+                    .command
+                    .get_document("projection")
+                    .ok()
+                    .is_some_and(|p| p.get_i32("proxy_operation_policy") == Ok(0))
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "catalog_projection",
+            handler,
+        )
+        .await;
+        let actor = uuid::Uuid::new_v4().to_string();
+        let mut service = make_catalog_service("llm-openai", "OpenAI", &actor);
+        service.inference = crate::services::inference_service::default_inference(&service.slug);
+        insert_service(&db, &service).await;
+        let keys = test_encryption_keys();
+        let entries = super::list_catalog(&db, &keys, &actor).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].inference.as_ref().unwrap().binding, "user");
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .update_one(
+                mongodb::bson::doc! {"_id":&service.id},
+                mongodb::bson::doc! {"$set":{"is_active":false}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::list_catalog(&db, &keys, &actor)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

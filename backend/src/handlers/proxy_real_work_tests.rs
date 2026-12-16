@@ -274,6 +274,7 @@ impl Commands {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Route {
     Personal,
+    LinkedProvider,
     Org,
     SeveralOrgs,
     Chat,
@@ -310,6 +311,29 @@ async fn admission_case(case: Route, expected: usize) {
         &f.admin
     };
     let (service, connection) = business_service(&f, owner, &url).await;
+    let provider_id = Uuid::new_v4().to_string();
+    if case == Route::LinkedProvider {
+        let now = mongodb::bson::DateTime::now();
+        db.collection::<mongodb::bson::Document>("provider_configs")
+            .insert_one(doc! {
+                "_id": &provider_id, "slug":"linked", "name":"Linked", "provider_type":"api_key",
+                "is_active":true, "created_by":"test", "created_at":now, "updated_at":now,
+            })
+            .await
+            .unwrap();
+        for (collection, id) in [
+            ("downstream_services", &service.id),
+            ("user_api_keys", connection.api_key_id.as_ref().unwrap()),
+        ] {
+            db.collection::<mongodb::bson::Document>(collection)
+                .update_one(
+                    doc! {"_id":id},
+                    doc! {"$set":{"provider_config_id":&provider_id}},
+                )
+                .await
+                .unwrap();
+        }
+    }
     if case == Route::SeveralOrgs {
         use crate::models::{org_membership, user, user_service};
         for i in 0..4 {
@@ -384,15 +408,44 @@ async fn admission_case(case: Route, expected: usize) {
         }))
         .unwrap();
     let router = super::super::curation_tests::router(&f.state);
-    let result = ADMISSION.scope((), router.oneshot(request)).await.unwrap();
+    let result = ADMISSION
+        .scope((), router.clone().oneshot(request))
+        .await
+        .unwrap();
     let status = result.status();
     let response = axum::body::to_bytes(result.into_body(), 1_000_000)
         .await
         .unwrap();
     let response = String::from_utf8_lossy(&response);
+    let observed = std::mem::take(&mut *commands.lock().unwrap());
+    if case == Route::LinkedProvider {
+        assert!(observed.sent);
+        assert_eq!(
+            observed
+                .started
+                .iter()
+                .filter(|(_, command)| command.ends_with(" provider_configs"))
+                .count(),
+            1
+        );
+        db.collection::<mongodb::bson::Document>("provider_configs")
+            .update_one(
+                doc! {"_id":&provider_id},
+                doc! {"$set":{"slug":crate::services::ifttt_oauth_service::PROVIDER_SLUG}},
+            )
+            .await
+            .unwrap();
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .header("x-api-key", key.as_str())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let rejected = router.oneshot(request).await.unwrap();
+        assert!(rejected.status().is_client_error());
+        assert!(!commands.lock().unwrap().sent);
+    }
     server.abort();
     db.drop().await.unwrap();
-    let observed = commands.lock().unwrap();
     assert_eq!(status, StatusCode::OK, "{response}");
     assert!(observed.sent, "{response}");
     if case == Route::Mcp {
@@ -403,6 +456,11 @@ async fn admission_case(case: Route, expected: usize) {
     // Assert the command count even when a cold pool serializes joined reads.
     assert_eq!(observed.started.len(), expected, "{case:?} {observed:?}");
     eprintln!("{case:?} {observed:?}");
+}
+
+#[tokio::test]
+async fn admission_commands_reuse_linked_provider_and_recheck_destination() {
+    Box::pin(admission_case(Route::LinkedProvider, 18)).await;
 }
 
 #[tokio::test]

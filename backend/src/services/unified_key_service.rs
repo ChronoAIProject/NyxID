@@ -2006,7 +2006,13 @@ async fn auto_provision_owner_services(
     // applied in memory below.
     let all_candidates: Vec<DownstreamService> = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find(doc! { "is_active": true, "service_type": "http" })
+        .find(doc! {
+            "is_active": true, "service_type": "http",
+            "$or": [
+                { "platform_key": { "$ne": null } },
+                { "requires_user_credential": false },
+            ],
+        })
         .await?
         .try_collect()
         .await?;
@@ -2113,18 +2119,26 @@ async fn auto_provision_owner_services(
     // Delete leaves an inactive tombstone without an endpoint; only those
     // non-auto rows may be replaced. Keep disabled rows enableable on their slug.
     let catalog_ids: Vec<&str> = eligible.iter().map(|(s, _)| s.id.as_str()).collect();
-    let existing: Vec<crate::models::user_service::UserService> =
-        crate::services::service_history::collection::<crate::models::user_service::UserService>(
-            db,
-            crate::models::user_service::COLLECTION_NAME,
-        )
-        .find(doc! {
-            "user_id": user_id,
-            "catalog_service_id": { "$in": &catalog_ids },
-        })
-        .await?
-        .try_collect()
-        .await?;
+    #[derive(serde::Deserialize)]
+    struct ExistingConnection {
+        catalog_service_id: Option<String>,
+        endpoint_id: String,
+        is_active: bool,
+        source: Option<String>,
+    }
+    let existing: Vec<ExistingConnection> = crate::services::service_history::collection::<
+        ExistingConnection,
+    >(db, crate::models::user_service::COLLECTION_NAME)
+    .find(doc! {
+        "user_id": user_id,
+        "catalog_service_id": { "$in": &catalog_ids },
+    })
+    .projection(
+        doc! { "_id":0, "catalog_service_id":1, "endpoint_id":1, "is_active":1, "source":1 },
+    )
+    .await?
+    .try_collect()
+    .await?;
 
     let inactive_endpoint_ids: Vec<&str> = existing
         .iter()
@@ -2636,16 +2650,25 @@ pub async fn list_keys_read_only_with_grants(
 ) -> AppResult<Vec<KeyView>> {
     list_keys_read_only_with_tool_bindings(db, encryption_keys, user_id, grants, providers, false)
         .await
+        .map(|(views, _)| views)
 }
 
-pub async fn list_keys_read_only_with_tool_bindings(
+#[derive(Default)]
+pub(crate) struct KeyDiscoveryRows {
+    pub services: Vec<UserService>,
+    pub endpoints: Vec<UserEndpoint>,
+    pub credentials: Vec<UserApiKey>,
+    pub catalogs: Vec<DownstreamService>,
+}
+
+pub(crate) async fn list_keys_read_only_with_tool_bindings(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
     grants: &OwnerGrants,
     providers: &HashMap<String, ProviderConfig>,
     include_tool_bindings: bool,
-) -> AppResult<Vec<KeyView>> {
+) -> AppResult<(Vec<KeyView>, KeyDiscoveryRows)> {
     // Disabled services are included here and nowhere else: `/keys` is the
     // management surface that owns the Enable control, so a paused row has to
     // stay visible for the pause to be reversible. Each `KeyView` carries
@@ -2658,7 +2681,7 @@ pub async fn list_keys_read_only_with_tool_bindings(
     )
     .await?;
     if tagged.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], KeyDiscoveryRows::default()));
     }
 
     // Batch-load endpoints. Endpoints are looked up by `_id` only, so personal
@@ -2752,6 +2775,7 @@ pub async fn list_keys_read_only_with_tool_bindings(
             .await?,
         );
     }
+    let mut services = Vec::with_capacity(tagged.len());
     let mut views: Vec<KeyView> = tagged
         .into_iter()
         .filter_map(|t| {
@@ -2774,14 +2798,9 @@ pub async fn list_keys_read_only_with_tool_bindings(
                 .api_key_id
                 .as_deref()
                 .and_then(|id| ak_map.get(id).copied());
-            Some(build_key_view(
-                &t.service,
-                ep,
-                ak,
-                &cat_map,
-                &app_name_map,
-                t.source,
-            ))
+            let view = build_key_view(&t.service, ep, ak, &cat_map, &app_name_map, t.source);
+            services.push(t.service);
+            Some(view)
         })
         .collect();
 
@@ -2837,7 +2856,15 @@ pub async fn list_keys_read_only_with_tool_bindings(
         enrich_view_with_oauth_client_id(encryption_keys, view, key).await;
     }
 
-    Ok(views)
+    Ok((
+        views,
+        KeyDiscoveryRows {
+            services,
+            endpoints,
+            credentials: api_keys,
+            catalogs: catalog_services,
+        },
+    ))
 }
 
 /// GET /api/v1/keys/:id -- get single combined view.

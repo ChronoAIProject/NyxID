@@ -723,6 +723,21 @@ pub(crate) async fn resource_binding(
         }
         return Ok(None);
     };
+    resource_binding_for_provider(db, keys, key, service, catalog, endpoint, &provider).await
+}
+
+pub(super) async fn resource_binding_for_provider(
+    db: &Database,
+    keys: Option<&EncryptionKeys>,
+    key: &UserApiKey,
+    service: &crate::models::user_service::UserService,
+    catalog: &crate::models::downstream_service::DownstreamService,
+    endpoint: &str,
+    provider: &ProviderConfig,
+) -> AppResult<Option<ApexBinding>> {
+    if key.provider_config_id.as_deref() != Some(provider.id.as_str()) {
+        return Err(reconnect());
+    }
     let Some(profile) = &provider.apex_profile else {
         if key
             .oauth_app_observation
@@ -767,8 +782,8 @@ pub(crate) async fn resource_binding(
     {
         return Err(invalid());
     }
-    validate_catalog(&provider, catalog)?;
-    validate_token(db, keys, &provider, key).await?;
+    validate_catalog(provider, catalog)?;
+    validate_token(db, keys, provider, key).await?;
     if key.user_id != service.user_id
         || key
             .oauth_app_observation
@@ -784,7 +799,7 @@ pub(crate) async fn resource_binding(
             .apex_api_key_encrypted
             .as_deref()
             .ok_or_else(reconnect)?;
-        super::credential_record_service::CredentialRecord::provider(&provider)
+        super::credential_record_service::CredentialRecord::provider(provider)
             .text(keys, "apex_api_key_encrypted", encrypted)
             .await?
     } else {
@@ -797,7 +812,7 @@ pub(crate) async fn resource_binding(
         owner_id: service.user_id.clone(),
         provider_id: provider.id.clone(),
         profile: profile.clone(),
-        auth_revision: revision(&provider),
+        auth_revision: revision(provider),
         api_key,
     }))
 }
