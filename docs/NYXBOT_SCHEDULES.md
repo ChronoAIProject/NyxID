@@ -479,6 +479,13 @@ pauses future work with a reason. A database/transient lookup error defers work
 instead of disabling the trigger. Owner timezone is an additive NyxBot setting;
 `owner_timezone` on create_schedule saves an explicitly supplied answer when
 NyxBot asks. Web settings default the field from the browser.
+
+On the web, confirming automation preferences sends only changed fields in
+one atomic `PUT /assistant/nyxagent/settings`. The Automations page reports a
+successful save and closes the editor. A failed save leaves the draft open for
+retry. When NyxBot settings saves several sections together, the review names
+the successful and failed sections separately. Only failed drafts need a retry.
+
 On iOS and Android, Settings → Automation preferences shows the owner timezone,
 minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
 save sends the changed fields to the first-party owner settings endpoint.
