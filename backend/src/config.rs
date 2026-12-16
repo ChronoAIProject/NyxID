@@ -441,10 +441,12 @@ pub struct AppConfig {
     pub contextual_record_writes: bool,
 
     // Rate limiting
-    /// Max requests per second per IP for general endpoints
+    /// Cluster-wide token refill rate in requests per second.
     pub rate_limit_per_second: u64,
-    /// Max burst size for rate limiter
+    /// Cluster-wide token bucket capacity.
     pub rate_limit_burst: u32,
+    /// Maximum requests per client IP in each one-second window.
+    pub rate_limit_per_ip_per_second: u32,
     /// CMA coverage epoch for newly issued Sandbox creation keys.
     pub cma_creation_outcome_epoch: Option<String>,
     /// Sustained per-user request rate for platform-credentialed services.
@@ -867,6 +869,10 @@ impl std::fmt::Debug for AppConfig {
             .field("rate_limit_per_second", &self.rate_limit_per_second)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field(
+                "rate_limit_per_ip_per_second",
+                &self.rate_limit_per_ip_per_second,
+            )
+            .field(
                 "platform_service_rate_limit_per_second",
                 &self.platform_service_rate_limit_per_second,
             )
@@ -1179,6 +1185,15 @@ fn parse_bool_env(name: &str, default: bool) -> bool {
     }
 }
 
+fn rate_limit_capacities(burst: Option<&str>, per_ip: Option<&str>) -> (u32, u32) {
+    let burst = burst.and_then(|v| v.parse().ok()).unwrap_or(30);
+    let per_ip = per_ip
+        .and_then(|v| v.parse().ok())
+        .filter(|&limit| limit > 0)
+        .unwrap_or(burst);
+    (burst, per_ip)
+}
+
 /// Parse the comma-separated `TRUSTED_PROXY_IPS` env var into a Vec of
 /// IP addresses. Entries that fail to parse are dropped with a warning
 /// so a typo can't silently extend trust to unparsed input; startup
@@ -1377,6 +1392,10 @@ impl AppConfig {
         let environment = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_string());
         let billing_stripe_purchases = crate::services::billing::stripe::StripeSettings::from_env();
         let is_dev = environment == "development" || environment == "dev";
+        let (rate_limit_burst, rate_limit_per_ip_per_second) = rate_limit_capacities(
+            env::var("RATE_LIMIT_BURST").ok().as_deref(),
+            env::var("RATE_LIMIT_PER_IP_PER_SECOND").ok().as_deref(),
+        );
 
         let base_url = env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:3001".to_string());
         let internal_bind_addr = env::var("INTERNAL_BIND_ADDR")
@@ -1499,10 +1518,8 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10),
-            rate_limit_burst: env::var("RATE_LIMIT_BURST")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(30),
+            rate_limit_burst,
+            rate_limit_per_ip_per_second,
             cma_creation_outcome_epoch: env::var("CMA_CREATION_OUTCOME_EPOCH").ok().filter(|value| !value.is_empty()),
             // Default 0 = disabled. Enabling a per-user cap on a shared platform
             // credential is a deliberate operator decision made after observing real
@@ -2419,6 +2436,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            rate_limit_per_ip_per_second: 30,
             cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,
@@ -2734,6 +2752,27 @@ mod tests {
     fn validate_ssh_runtime_config_accepts_valid_values() {
         let cfg = make_config("http://localhost:3001", "dev", &"ab".repeat(32));
         cfg.validate_ssh_runtime_config();
+    }
+
+    #[test]
+    fn per_ip_limit_defaults_to_effective_burst() {
+        assert_eq!(rate_limit_capacities(None, None), (30, 30));
+        assert_eq!(rate_limit_capacities(Some("invalid"), None), (30, 30));
+        assert_eq!(rate_limit_capacities(Some("100"), None), (100, 100));
+        assert_eq!(rate_limit_capacities(Some("0"), None), (0, 0));
+    }
+
+    #[test]
+    fn per_ip_limit_overrides_burst_independently() {
+        assert_eq!(rate_limit_capacities(Some("100"), Some("2")), (100, 2));
+        assert_eq!(rate_limit_capacities(None, Some("1")), (30, 1));
+    }
+
+    #[test]
+    fn per_ip_limit_invalid_or_zero_falls_back_to_burst() {
+        for value in ["", "invalid", "-1", "0", "4294967296"] {
+            assert_eq!(rate_limit_capacities(Some("45"), Some(value)), (45, 45));
+        }
     }
 
     #[test]

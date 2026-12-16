@@ -983,10 +983,11 @@ db.audit_log.aggregate([
 
 ### Rate Limiting
 
-| Variable                | Default | Recommendation                            |
-|-------------------------|---------|-------------------------------------------|
-| `RATE_LIMIT_PER_SECOND` | `10`    | Adjust based on expected traffic          |
-| `RATE_LIMIT_BURST`      | `30`    | Set higher for bursty workloads           |
+| Variable | Default | Recommendation |
+|----------|---------|----------------|
+| `RATE_LIMIT_PER_SECOND` | `10` | Set the cluster-wide token refill rate |
+| `RATE_LIMIT_BURST` | `30` | Set the cluster-wide bucket capacity |
+| `RATE_LIMIT_PER_IP_PER_SECOND` | `RATE_LIMIT_BURST` | Set a separate per-IP limit after all replicas support it |
 
 ### SMTP (Required for Email Features)
 
@@ -2272,8 +2273,8 @@ APPROVAL_EXPIRY_INTERVAL_SECS=10  # Check every 10 seconds
 - Users need to re-authenticate.
 
 **Rate limiting too aggressive**
-- Increase `RATE_LIMIT_PER_SECOND` and `RATE_LIMIT_BURST`
 - Inspect the shared rate-window rows in MongoDB to identify the exhausted key
+- Adjust `RATE_LIMIT_PER_IP_PER_SECOND` for the per-IP window or `RATE_LIMIT_PER_SECOND` and `RATE_LIMIT_BURST` for the global bucket. See [Rate Limiting](ENV.md#rate-limiting).
 
 ### Database issues
 

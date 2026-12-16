@@ -39,8 +39,8 @@ pub(crate) fn build(state: AppState) -> Router {
     let per_ip_rate_limiter = mw::rate_limit::create_per_ip_rate_limiter(
         state.db.clone(),
         "global_ip",
-        config.rate_limit_burst, // per-IP max requests per window
-        1,                       // 1-second window
+        config.rate_limit_per_ip_per_second,
+        1,
     );
 
     let (public_oauth, private_api) = routes::build_router_with_state(state.clone());
@@ -203,4 +203,55 @@ pub(super) fn private_cors(
         .allow_credentials(AllowCredentials::predicate(|_, request| {
             request.uri.path() != "/api/v1/public/skill-templates"
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::coordination_service::TEST_RATE_WINDOW_NOW;
+    use crate::test_utils::{connect_test_database, test_app_config, test_app_state_with_config};
+    use axum::{body::Body, extract::ConnectInfo, http::StatusCode};
+    use std::{cell::Cell, net::SocketAddr};
+    use tower::ServiceExt;
+
+    async fn request_status(app: &Router, peer: &str) -> StatusCode {
+        let request = Request::get("/favicon.svg")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn per_ip_limit_is_independent_of_global_burst() {
+        let db = connect_test_database("router_ip_limit").await.unwrap();
+        let mut config = test_app_config();
+        config.rate_limit_per_second = 1;
+        config.rate_limit_burst = 100;
+        config.rate_limit_per_ip_per_second = 2;
+        config.trusted_proxy_ips = vec!["10.0.0.1".parse().unwrap()];
+        config.rate_limit_exempt_ips = vec!["192.0.2.3".parse().unwrap()];
+        let app = build(test_app_state_with_config(db.clone(), config.clone()));
+        let first = "192.0.2.1:80";
+        let second = "192.0.2.2:80";
+        TEST_RATE_WINDOW_NOW
+            .scope(Cell::new(mongodb::bson::DateTime::now()), async {
+                assert_eq!(request_status(&app, first).await, StatusCode::OK);
+                assert_eq!(request_status(&app, first).await, StatusCode::OK);
+                assert_eq!(
+                    request_status(&app, first).await,
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+                assert_eq!(request_status(&app, second).await, StatusCode::OK);
+            })
+            .await;
+
+        config.rate_limit_burst = 0;
+        let app = build(test_app_state_with_config(db, config));
+        assert_eq!(
+            request_status(&app, second).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(request_status(&app, "192.0.2.3:80").await, StatusCode::OK);
+    }
 }
