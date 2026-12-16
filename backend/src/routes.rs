@@ -3814,6 +3814,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::platform_setups::pause),
         )
         .route(
+            "/onboarding/setups/{id}/resume",
+            post(handlers::platform_setups::resume),
+        )
+        .route(
             "/machines/{node_id}/activity",
             get(handlers::machine_activity::list),
         )

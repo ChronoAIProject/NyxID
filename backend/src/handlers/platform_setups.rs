@@ -330,12 +330,14 @@ pub async fn publish(
         body.revision,
     )
     .await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "platform_setup_published",
-        Some(serde_json::json!({"setup_id": row.id, "revision": row.revision})),
-    );
+    if row.revision != body.revision {
+        audit_service::log_for_user(
+            state.db.clone(),
+            &auth,
+            "platform_setup_published",
+            Some(serde_json::json!({"setup_id": row.id, "revision": row.revision})),
+        );
+    }
     Ok((headers(), Json(response(&state, row).await?)))
 }
 pub async fn pause(
@@ -352,6 +354,16 @@ pub async fn pause(
         false,
     )
     .await?;
+    Ok((headers(), Json(response(&state, row).await?)))
+}
+pub async fn resume(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<uuid::Uuid>,
+    Json(body): Json<RevisionInput>,
+) -> AppResult<(HeaderMap, Json<SetupResponse>)> {
+    let row =
+        setups::resume_owned(&state.db, &actor(&auth)?, &id.to_string(), body.revision).await?;
     Ok((headers(), Json(response(&state, row).await?)))
 }
 pub async fn cancel(
@@ -492,7 +504,7 @@ pub async fn approve(
     Path(id): Path<uuid::Uuid>,
     Json(body): Json<ApprovalInput>,
 ) -> AppResult<(HeaderMap, Json<SetupResponse>)> {
-    let row = crate::services::platform_provisioning_service::approve_owned(
+    let (row, changed) = crate::services::platform_provisioning_service::approve_owned(
         &state.db,
         &state.encryption_keys,
         &actor(&auth)?,
@@ -501,12 +513,14 @@ pub async fn approve(
         &body.digest,
     )
     .await?;
-    audit_service::log_for_user(
-        state.db.clone(),
-        &auth,
-        "platform_setup_approved",
-        Some(serde_json::json!({"setup_id": row.id, "revision": row.revision})),
-    );
+    if changed {
+        audit_service::log_for_user(
+            state.db.clone(),
+            &auth,
+            "platform_setup_approved",
+            Some(serde_json::json!({"setup_id": row.id, "revision": row.revision})),
+        );
+    }
     Ok((headers(), Json(response(&state, row).await?)))
 }
 pub async fn approve_child(
