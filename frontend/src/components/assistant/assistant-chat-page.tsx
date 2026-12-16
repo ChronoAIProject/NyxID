@@ -395,7 +395,9 @@ export function AssistantChatPage() {
       onSelect={selectConversation}
       onDelete={deleteConversation}
       notice={
-        chat.listError ? `Could not load chats. ${chat.listError}` : undefined
+        chat.listError
+          ? translateUi("Could not load chats. {{message}}", { message: translateErrorMessage(chat.listError) })
+          : undefined
       }
     />
   );

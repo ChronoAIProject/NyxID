@@ -2,9 +2,7 @@ import {cleanup,render,screen} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
 import {afterEach,expect,it,vi} from "vitest";
-import {appI18n} from "@/i18n/instance";
-import zhTW from "@/i18n/locales/app/assistant/zh-TW.json";
-import zh from "@/i18n/locales/app/assistant/zh-CN.json";
+import {appI18n} from "@/i18n";
 import {FEATURE_FLAG} from "@/lib/feature-flags";
 import {AssistantSearchDialog} from "./assistant-search";
 
@@ -37,13 +35,21 @@ it("hides organization limits while the flag is off",() => {
   client.clear();
 });
 
-it.each([["zh-CN","组织智能体上限"],["zh-TW","組織代理程式上限"]] as const)("translates the organization limits entry in %s",async (language,label) => {
-  appI18n.addResourceBundle(language,"app",language === "zh-CN" ? zh : zhTW,true,true);
+it.each([
+  ["zh-CN", "组织智能体上限", "插件", "主题：浅色"],
+  ["zh-TW", "組織代理程式上限", "外掛程式", "佈景主題：淺色"],
+] as const)("translates pages, appearance and organization limits in %s", async (language, label, plugins, theme) => {
   await appI18n.changeLanguage(language);
   const client=new QueryClient();
   try {
     render(<QueryClientProvider client={client}><AssistantSearchDialog open onOpenChange={vi.fn()}/></QueryClientProvider>);
-    await userEvent.setup().type(screen.getByRole("combobox"),"specialists");
+    const user = userEvent.setup();
+    const search = screen.getByRole("combobox");
+    expect(screen.getByRole("option", { name: plugins })).toBeVisible();
+    await user.type(search, theme);
+    expect(screen.getByRole("option", { name: theme })).toBeVisible();
+    await user.clear(search);
+    await user.type(search,"specialists");
     expect(screen.getByRole("option",{name:new RegExp(label)})).toBeVisible();
     expect(screen.queryByRole("option",{name:/Organization agent limits/})).not.toBeInTheDocument();
   } finally {
