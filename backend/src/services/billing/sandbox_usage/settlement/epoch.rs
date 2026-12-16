@@ -23,6 +23,7 @@ use super::super::{
     contract::{ParsedEvent, text, valid_digest},
     facts::Fact,
     fingerprint,
+    hold::{Hold, Reason},
 };
 
 pub(super) struct EpochSelection {
@@ -54,49 +55,67 @@ pub(super) async fn select(
             now,
             session.as_deref_mut(),
         )
-        .await?
+        .await
     } else {
-        let mut pinned = None;
-        for metric in METRICS {
-            let (head, application) = predecessor(
-                db,
-                owner,
-                service_id,
-                namespace,
-                fact,
-                metric,
-                session.as_deref_mut(),
-            )
-            .await?;
-            if pinned
-                .as_ref()
-                .is_some_and(|label| label != &application.policy_epoch)
-            {
-                return Err(Error::Unavailable);
+        let pinned = async {
+            let mut pinned = None;
+            for metric in METRICS {
+                let (head, application) = predecessor(
+                    db,
+                    owner,
+                    service_id,
+                    namespace,
+                    fact,
+                    metric,
+                    session.as_deref_mut(),
+                )
+                .await?;
+                if pinned
+                    .as_ref()
+                    .is_some_and(|label| label != &application.policy_epoch)
+                {
+                    return Err(Error::Unavailable);
+                }
+                pinned = Some(application.policy_epoch.clone());
+                lineage.push(fingerprint(&(&head, &application)).map_err(|_| Error::Invalid)?);
+                prior.push((metric, application));
             }
-            pinned = Some(application.policy_epoch.clone());
-            lineage.push(fingerprint(&(&head, &application)).map_err(|_| Error::Invalid)?);
-            prior.push((metric, application));
+            pinned.ok_or(Error::Unavailable)
         }
+        .await
+        .hold(Reason::LineageInvalid)?;
         let mut filter = timeline;
-        filter.insert("policy_epoch", pinned.ok_or(Error::Unavailable)?);
+        filter.insert("policy_epoch", pinned);
         let epochs = db.collection::<PolicyEpoch>(POLICY_EPOCHS);
         let query = epochs.find_one(filter);
         match session.as_deref_mut() {
             Some(session) => query.session(session).await?,
             None => query.await?,
         }
-        .ok_or(Error::Unavailable)?
-    };
+        .ok_or(Error::Unavailable)
+    }
+    .hold(Reason::PolicyUnproven)?;
     if epoch.effective_at_ms > now || &epoch.producer_namespace != namespace || !valid_epoch(&epoch)
     {
-        return Err(Error::Unavailable);
+        let reason = if epoch.effective_at_ms > now {
+            Reason::PolicyUnproven
+        } else if &epoch.producer_namespace != namespace {
+            Reason::NamespaceMismatch
+        } else if !valid_epoch_header(&epoch) {
+            Reason::PolicyUnproven
+        } else if epoch.stream_fences.is_empty() {
+            Reason::StreamMissing
+        } else {
+            Reason::EvidenceUnproven
+        };
+        return Err(Error::Unavailable).hold(reason);
     }
     let fence = epoch
         .stream_fences
         .iter()
         .find(|fence| fence.stream_id == row.stream_id)
-        .ok_or(Error::Unavailable)?;
+        .ok_or(Error::Unavailable)
+        .hold(Reason::StreamMissing)?;
     if fence.sequence > 0 {
         let events = db.collection::<Document>(EVENTS);
         let event = events
@@ -109,9 +128,9 @@ pub(super) async fn select(
             Some(session) => event.session(session).await?,
             None => event.await?,
         };
-        if validated.is_none() {
-            return Err(Error::Unavailable);
-        }
+        validated
+            .ok_or(Error::Unavailable)
+            .hold(Reason::EvidenceUnproven)?;
     }
     Ok(EpochSelection {
         fence_sequence: fence.sequence,
@@ -179,10 +198,12 @@ async fn find_epoch(
     })
 }
 
+fn valid_epoch_header(epoch: &PolicyEpoch) -> bool {
+    text(&epoch.policy_epoch) && epoch.effective_at_ms >= 0 && epoch.effective_at_ms % 1000 == 0
+}
+
 fn valid_epoch(epoch: &PolicyEpoch) -> bool {
-    text(&epoch.policy_epoch)
-        && epoch.effective_at_ms >= 0
-        && epoch.effective_at_ms % 1000 == 0
+    valid_epoch_header(epoch)
         && !epoch.stream_fences.is_empty()
         && epoch
             .stream_fences

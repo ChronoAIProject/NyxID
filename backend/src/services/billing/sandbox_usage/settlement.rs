@@ -26,6 +26,7 @@ use super::{
     contract::{Basis, ParsedEvent, digest, parse_event},
     durable_transaction, finish,
     fleet::{record_raw_financial_floor_in_session, require_raw_financial_fleet},
+    hold::{self, Hold, Reason},
     pricing, provider,
 };
 
@@ -36,7 +37,12 @@ mod proof;
 use prepaid::require_policy;
 use proof::{Proof, revalidate_proof};
 
-const RETRY_MS: i64 = 5_000;
+async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
+    require_raw_financial_fleet(db)
+        .await
+        .hold(Reason::FleetUnready)?;
+    Ok(())
+}
 
 impl BillingService {
     pub(crate) async fn prepare_sandbox_usage_debit(&self) -> Result<(), Error> {
@@ -87,16 +93,9 @@ impl BillingService {
         else {
             return Ok(false);
         };
-        let result = self.apply_sandbox_fact(&db, &row).await;
+        let (result, reason) = hold::capture(self.apply_sandbox_fact(&db, &row)).await;
         if result.is_err() {
-            events.update_one(
-                doc! {"_id":&row.receipt_id,"next_application_fact":i64::from(row.next_application_fact),
-                      "financial_status":{"$in":["pending","held"]}},
-                doc! {"$set":{
-                    "financial_status":"held",
-                    "next_attempt_at":DateTime::from_millis(DateTime::now().timestamp_millis()+RETRY_MS),
-                }},
-            ).await?;
+            hold::persist(&events, &row, reason).await?;
         }
         result.map(|()| true)
     }
@@ -114,7 +113,7 @@ impl BillingService {
                 .collection::<EventRecord>(EVENTS)
                 .update_one(
                     doc! {"_id":&row.receipt_id,"financial_status":{"$in":["pending","held"]}},
-                    doc! {"$set":{"financial_status":"shadow"}},
+                    doc! {"$set":{"financial_status":"shadow"},"$unset":{"hold_reason":""}},
                 )
                 .await?;
             return if update.matched_count == 1 {
@@ -155,7 +154,7 @@ impl BillingService {
             None
         };
         if plan.has_new_financial_application() {
-            require_raw_financial_fleet(db).await?;
+            require_settlement_fleet(db).await?;
         }
         let mut session = durable_transaction(db).await?;
         let result = self
@@ -223,7 +222,9 @@ impl BillingService {
             return Err(Error::Unavailable);
         }
         if admission.prepaid_buffer.is_some() {
-            self.recheck_raw_debit_rollout(db, &owner).await?;
+            self.recheck_raw_debit_rollout(db, &owner)
+                .await
+                .hold(Reason::DebitIneligible)?;
         }
         if plan.has_new_financial_application() {
             let target = proof.target.as_ref().ok_or(Error::Unavailable)?;
@@ -257,7 +258,7 @@ impl BillingService {
                 doc! {"$set":{
                     "next_application_fact":i64::from(next),"has_applied_facts":has_applied_facts,
                     "financial_status":status,"next_attempt_at":DateTime::now(),
-                }},
+                },"$unset":{"hold_reason":""}},
             )
             .session(session)
             .await?;

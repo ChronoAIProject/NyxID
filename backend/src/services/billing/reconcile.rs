@@ -3,6 +3,7 @@ use crate::models::credits::Credits;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
@@ -21,7 +22,7 @@ use crate::services::coordination_service::{
 use super::lago_client::{LagoApi, LagoError, LagoErrorKind, LagoEvent};
 use super::reconcile_status::Pass;
 use super::reservation;
-use super::sandbox_usage::{delivery, fleet};
+use super::sandbox_usage::{delivery, fleet, hold::WARNING_INTERVAL};
 
 mod wallet_refresh;
 
@@ -1003,6 +1004,28 @@ tokio::task_local! {
     )>;
 }
 
+pub(super) fn warn_reconcile_failure(
+    last_application_warning: &mut Option<(String, Instant)>,
+    application_due: bool,
+    error: &AppError,
+    now: Instant,
+) {
+    if application_due {
+        let message = error.to_string();
+        if last_application_warning
+            .as_ref()
+            .is_some_and(|(last_message, last_at)| {
+                *last_message == message
+                    && now.saturating_duration_since(*last_at) < WARNING_INTERVAL
+            })
+        {
+            return;
+        }
+        *last_application_warning = Some((message, now));
+    }
+    tracing::warn!(error = %error, application_due, "Billing reconcile sweep failed");
+}
+
 pub(super) async fn run_reconcile_worker(
     reconciler: BillingReconciler,
     interval_secs: u64,
@@ -1014,6 +1037,7 @@ pub(super) async fn run_reconcile_worker(
     let mut application = interval(SANDBOX_APPLICATION_INTERVAL);
     maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
     application.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_application_warning = None;
     loop {
         let (work, application_due) = tokio::select! {
             biased;
@@ -1025,7 +1049,12 @@ pub(super) async fn run_reconcile_worker(
         let Some(_work) = work else { break };
         let pass = reconciler.run_leased(cluster_lease_runtime(), &shutdown, application_due);
         if let Err(error) = job.observe(pass).await {
-            tracing::warn!(error = %error, application_due, "Billing reconcile sweep failed");
+            warn_reconcile_failure(
+                &mut last_application_warning,
+                application_due,
+                &error,
+                Instant::now(),
+            );
         }
         #[cfg(test)]
         if let Ok(Ok(acknowledged)) = RECONCILE_PASSES.try_with(|passes| {
