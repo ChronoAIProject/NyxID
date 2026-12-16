@@ -101,7 +101,8 @@ pub fn validate_public_id(public_id: &str, family: ModelFamily) -> AppResult<()>
     let model = public_id
         .strip_prefix("nyxid/")
         .ok_or_else(|| invalid("Model IDs must start with nyxid/"))?;
-    if !identifier(model, 120)
+    if model.starts_with("own-")
+        || !identifier(model, 120)
         || !match family {
             ModelFamily::Gemini => model.starts_with("gemini-"),
             ModelFamily::Claude => model.starts_with("claude-"),
@@ -633,16 +634,30 @@ impl EntitlementSnapshot {
             .filter(|p| p.user_type.is_person())
             .ok_or_else(unavailable)?;
         let grants = platform_key_service::OwnerGrants::load(db, person_id).await?;
-        let groups: Vec<Group> = db
-            .collection(GROUPS)
-            .find(doc! {"_id":{"$in":&person.group_ids}})
-            .await?
-            .try_collect()
-            .await?;
+        Self::from_actor(db, &person, grants).await
+    }
+
+    async fn from_actor(
+        db: &Database,
+        person: &User,
+        grants: platform_key_service::OwnerGrants,
+    ) -> AppResult<Self> {
+        let groups = if person.group_ids.is_empty() {
+            HashSet::new()
+        } else {
+            db.collection::<Group>(GROUPS)
+                .find(doc! {"_id":{"$in":&person.group_ids}})
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .map(|g| g.id)
+                .collect()
+        };
         Ok(Self {
-            person_id: person_id.into(),
+            person_id: person.id.clone(),
             grants,
-            groups: groups.into_iter().map(|g| g.id).collect(),
+            groups,
         })
     }
     pub fn reason(&self, model: &PlatformModel) -> &'static str {
@@ -674,6 +689,43 @@ impl EntitlementSnapshot {
         }
         if allowed { "allowed" } else { "no_entitlement" }
     }
+}
+
+/// Project the platform selections on one conversation page under the same
+/// lifecycle and entitlement policy as a single public selection.
+pub(crate) async fn visible_selections(
+    db: &Database,
+    person: &str,
+    features: &feature_flag_service::PersonalFeatures,
+    ids: HashSet<&str>,
+) -> AppResult<HashSet<String>> {
+    if ids.is_empty() || !features.enabled.iter().any(|key| key == FLAG) {
+        return Ok(HashSet::new());
+    }
+    if super::security_readiness_service::CAPABILITIES.contains(&FLAG) {
+        feature_flag_service::warn_if_flag_in_effect_unready(db, person, FLAG).await;
+    }
+    let (grants, actor) = platform_key_service::OwnerGrants::from_memberships_with_actor(
+        db,
+        person,
+        &features.memberships,
+    )
+    .await?;
+    let Some(actor) = actor.filter(|u| u.user_type.is_person()) else {
+        return Ok(HashSet::new());
+    };
+    let snapshot = EntitlementSnapshot::from_actor(db, &actor, grants).await?;
+    let models: Vec<PlatformModel> = db
+        .collection(COLLECTION_NAME)
+        .find(doc! {"public_id":{"$in": ids.into_iter().collect::<Vec<_>>()}})
+        .await?
+        .try_collect()
+        .await?;
+    Ok(models
+        .into_iter()
+        .filter(|m| snapshot.reason(m) == "allowed")
+        .map(|m| m.public_id)
+        .collect())
 }
 
 /// Metadata authorization is deliberately not credential or egress authority.
@@ -802,6 +854,7 @@ pub async fn list_authorized(
     db: &Database,
     snapshot: &EntitlementSnapshot,
     scope: Option<&HashSet<String>>,
+    allowed_ids: Option<&[String]>,
     after: Option<&str>,
     limit: u32,
 ) -> AppResult<Vec<PlatformModel>> {
@@ -834,8 +887,15 @@ pub async fn list_authorized(
         {"$or":[{"entitlements.all_people":true},{"entitlements.rules":{"$elemMatch":{"effect":"allow","$or":&subjects}}}]},
         {"entitlements.rules":{"$not":{"$elemMatch":{"effect":"deny","$or":subjects}}}}
     ]};
+    let mut ids = Document::new();
+    if let Some(list) = allowed_ids {
+        ids.insert("$in", list.to_vec());
+    }
     if let Some(after) = after {
-        query.insert("public_id", doc! {"$gt":after});
+        ids.insert("$gt", after);
+    }
+    if !ids.is_empty() {
+        query.insert("public_id", ids);
     }
     Ok(db
         .collection::<PlatformModel>(COLLECTION_NAME)

@@ -454,12 +454,11 @@ mod export_index_coverage {
         resource!(
             "machine_orphan_inventory",
             "owner_id",
-            "remote_machine_events::record_investigation upserts one finding per controlled-resource identity; recurring sweeps refresh last_seen_at rather than append events. No TTL is claimed for unresolved findings.",
-            "remote_machine_events.rs",
+            "machine_orphan_inventory is read-only after hosted Remote Machines retirement; no code writes new findings, and existing investigation rows stay bounded to historical records.",
+            "../db.rs",
             [
-                "doc! {\"namespace\":&resource.namespace,\"kind\":resource.kind,\"identity_hash\":&resource.identity_hash}",
-                "\"last_seen_at\":now",
-                ").upsert(true).await?"
+                "\"machine_orphan_inventory\"",
+                "ensure_retained_remote_machine_indexes"
             ]
         ),
         ttl!(

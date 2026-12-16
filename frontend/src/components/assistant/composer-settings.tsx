@@ -1,3 +1,4 @@
+import { OwnModels } from "./own-models";
 import { NyxBotPricing } from "./nyxbot-pricing";
 import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -45,6 +46,7 @@ export function ComposerSettings({
   agentId,
   model,
   onDraftModelChange,
+  ownPicker,
   agentOverride,
   active = false,
   disabled = false,
@@ -54,6 +56,7 @@ export function ComposerSettings({
   readonly agentId?: string;
   readonly model: string;
   readonly onDraftModelChange: (model: string) => void;
+  readonly ownPicker?: readonly [boolean, (open: boolean) => void];
   readonly agentOverride?: NyxAgentAccessMode | null;
   readonly active?: boolean;
   readonly disabled?: boolean;
@@ -61,9 +64,14 @@ export function ComposerSettings({
 }) {
   useUiTranslation();
   const [pricingOpen, setPricingOpen] = useState(false);
-  const advancedControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
-  const thinking = model === "nyxagent/research";
-  const nextThinkingModel = thinking ? "nyxagent/chat" : "nyxagent/research";
+  const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
+  const modelControls = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_CONTROLS);
+  const ownKeys = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const localPicker = useState(false);
+  const [ownOpen, setOwnOpen] = ownPicker ?? localPicker;
+  const advancedControls = modelPolicy || modelControls || ownKeys;
+  const thinking = model === (modelPolicy ? "auto-thinking" : "nyxagent/research");
+  const nextThinkingModel = modelPolicy ? (thinking ? "auto" : "auto-thinking") : (thinking ? "nyxagent/chat" : "nyxagent/research");
   const menuLabel = advancedControls
     ? "Model and permissions"
     : "Thinking and permissions";
@@ -71,9 +79,13 @@ export function ComposerSettings({
   const settings = useNyxBotSettings();
   const changeModel = useChangeNyxAgentModel();
   const changePermissions = useUpdateNyxBotSettings();
-  const options = modelOptions(models.data, model);
+  const personal = models.ownProviders && model.startsWith("nyxid/own-");
+  const slug = model.split(".").at(-1);
+  const provider = models.ownProviders?.find(p => p.slug === slug)?.name ?? (slug === "custom" ? translateUi("Custom endpoint") : slug);
+  const pickerModel = modelPolicy && thinking ? "auto" : model;
+  const options = modelOptions(models.data, pickerModel);
   const selected = options.find((row) => row.id === model);
-  const name = model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
+  const name = model.startsWith("nyxid/own-") && !models.data?.some(m=>m.id===model) ? translateUi("Check your model key") : model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
   const mode = agentOverride ?? settings.data?.access_mode;
   const accessLabel = mode ? ACCESS_MODE_LABEL[mode] : "Permissions";
   const triggerLabel = advancedControls
@@ -110,7 +122,8 @@ export function ComposerSettings({
           data-composer-settings-trigger=""
           disabled={disabled}
           aria-label={translateUi("{{menuLabel}}: {{triggerLabel}}{{value}}", { menuLabel: menuLabel, triggerLabel: triggerLabel, value: advancedControls && mode ? `, ${accessLabel}` : "" })}
-          className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-14 text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          // On Home's tall composer the trigger is an outlined pill.
+          className="flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 text-14 text-muted-foreground transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [[data-composer-inline]_&]:h-10 [[data-composer-inline]_&]:rounded-full [[data-composer-inline]_&]:border [[data-composer-inline]_&]:border-line-strong [[data-composer-inline]_&]:px-4 [[data-composer-inline]_&]:text-15"
         >
           <span className="flex min-w-0 items-center text-foreground">
             <span className="truncate">
@@ -120,7 +133,7 @@ export function ComposerSettings({
               <span className="shrink-0">{translateUi(", Thinking")}</span>
             )}
           </span>
-          <ChevronDown aria-hidden className="h-3 w-3 shrink-0" />
+          <ChevronDown aria-hidden className="h-3 w-3 shrink-0 [[data-composer-inline]_&]:hidden" />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -131,16 +144,16 @@ export function ComposerSettings({
         aria-label={menuLabel}
         className="w-56 max-w-[calc(100vw-2rem)] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto p-1"
       >
-        {!advancedControls && (
+        {(!advancedControls || (modelPolicy && (model === "auto" || thinking))) && (
           <DropdownMenuItem
             role="menuitemcheckbox"
             aria-label={translateUi("Thinking mode")}
             aria-checked={thinking}
             disabled={
               modelLocked ||
-              !options.some(
+              (!modelPolicy && !options.some(
                 (row) => row.id === nextThinkingModel && row.available,
-              )
+              ))
             }
             className="min-h-8 px-2"
             onSelect={(event) => {
@@ -180,7 +193,7 @@ export function ComposerSettings({
                 <DropdownMenuItem
                   key={row.id}
                   role="menuitemradio"
-                  aria-checked={model === row.id}
+                  aria-checked={pickerModel === row.id}
                   disabled={modelLocked || !row.available}
                   onSelect={() => selectModel(row.id)}
                   className="min-h-8 px-2"
@@ -193,11 +206,12 @@ export function ComposerSettings({
                       ? translateUi(" (unavailable)")
                       : ""}
                   </span>
-                  {model === row.id && (
+                  {pickerModel === row.id && (
                     <Check aria-hidden className="shrink-0" />
                   )}
                 </DropdownMenuItem>
               ))}
+              {models.ownProviders && <DropdownMenuItem disabled={modelLocked} onSelect={() => setOwnOpen(true)}>{translateUi("Use your own key")}</DropdownMenuItem>}
               {models.isError && (
                 <DropdownMenuItem onSelect={() => void models.refetch()}>{translateUi("Retry loading models")}</DropdownMenuItem>
               )}
@@ -245,6 +259,13 @@ export function ComposerSettings({
         </>}
       </DropdownMenuContent>
     </DropdownMenu>
+    {personal && <button type="button" disabled={modelLocked} onClick={() => setOwnOpen(true)}
+      className="max-w-44 truncate text-left type-secondary text-violet-deep">
+      {models.data?.some(m => m.id === model)
+        ? translateUi("Check {{provider}} key", { provider })
+        : translateUi("{{provider}} needs attention. Check your key or choose another model.", {provider})}
+    </button>}
+    {models.ownProviders && <OwnModels providers={models.ownProviders} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={selectModel} />}
     <Dialog open={pricingOpen} onOpenChange={setPricingOpen}>
       <DialogContent scrollMode="body">
         <DialogHeader><DialogTitle>{translateUi("NyxBot pricing")}</DialogTitle><DialogDescription>{translateUi("Retail prices")}</DialogDescription></DialogHeader>

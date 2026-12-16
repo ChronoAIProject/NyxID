@@ -205,6 +205,7 @@ async fn admit_audio(
         final_usage_confirmed: false,
         billing_finalized: false,
         playback_ms: 0,
+        playback_advance: None,
         inaudible_until_ms: 0,
         playback_revision: 0,
         control_revision: 0,
@@ -426,6 +427,30 @@ pub async fn control(
     .await
 }
 
+/// A first-party caller's explicit spoken End. Fence on this coordinator's
+/// call generation so obsolete provider input cannot close a recovered call.
+pub(super) async fn end_from_speech(db: &Database, row: &VoiceSession) -> AppResult<VoiceSession> {
+    let mut filter = fence(row);
+    filter.insert("state", "active");
+    filter.insert("end_requested", false);
+    let updated = db
+        .collection::<VoiceSession>(COLLECTION_NAME)
+        .find_one_and_update(
+            filter,
+            doc! {
+                "$set": {"end_requested":true,"state":"closing","end_reason":"user_ended"},
+                "$inc": {"control_revision":1},
+            },
+        )
+        .return_document(ReturnDocument::After)
+        .await?;
+    match updated {
+        Some(row) => Ok(row),
+        // A concurrent explicit End wins. Refresh still requires the same lease.
+        None => refresh(db, row).await,
+    }
+}
+
 /// Internal End for the exact start whose response was not consumed. Like a
 /// caller End, intent survives lease transfer and must not overwrite another End.
 pub(super) async fn end_undelivered_start(
@@ -525,21 +550,39 @@ pub async fn heartbeat(
     playback_audible: bool,
     revision: i64,
 ) -> AppResult<()> {
-    let elapsed = (Utc::now() - row.created_at).num_milliseconds().max(0);
+    let now = Utc::now();
+    let elapsed = (now - row.created_at).num_milliseconds().max(0);
     if generation != row.generation || !(0..=elapsed).contains(&playback_ms) || revision < 0 {
         return Err(AppError::ValidationError(
             "Invalid voice playback watermark".into(),
         ));
     }
-    let mut maxima = doc! {"playback_ms":playback_ms};
+    // One pipeline stage reads the same pre-update watermark for both fields.
+    // Later heartbeats preserve the advance's timestamp even before it is sampled.
+    let mut set = doc! {
+        "heartbeat_at": bson::DateTime::from_chrono(now),
+        "playback_revision": revision,
+        "playback_ms": {"$max": ["$playback_ms", playback_ms]},
+        "playback_advance": {"$cond": [
+            {"$gt": [playback_ms, "$playback_ms"]},
+            {"watermark_ms": playback_ms, "generation": generation, "at": bson::DateTime::from_chrono(now)},
+            "$playback_advance",
+        ]},
+    };
     if !playback_audible {
-        maxima.insert("inaudible_until_ms", elapsed);
+        set.insert(
+            "inaudible_until_ms",
+            doc! {"$max": ["$inaudible_until_ms", elapsed]},
+        );
     }
     // Only a newer report may advance playback. Reports never grant a decision.
-    db.collection::<VoiceSession>(COLLECTION_NAME).update_one(doc!{"_id":&row.id,"user_id":&row.user_id,
-        "generation":generation,"live_slot":true,"playback_revision":{"$lt":revision}},
-        doc!{"$set":{"heartbeat_at":bson::DateTime::from_chrono(Utc::now()),"playback_revision":revision},
-            "$max":maxima}).await?;
+    db.collection::<VoiceSession>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &row.id, "user_id": &row.user_id, "generation": generation,
+            "live_slot": true, "playback_revision": {"$lt": revision}},
+            vec![doc! {"$set": set}],
+        )
+        .await?;
     Ok(())
 }
 

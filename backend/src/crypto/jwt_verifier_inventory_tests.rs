@@ -365,13 +365,13 @@ fn keyword(tokens: &[TokenTree]) -> Option<(usize, String)> {
     None
 }
 
-fn walk(root: &Path) -> (Inventory, BTreeSet<PathBuf>) {
+fn walk(root: &Path, entry: &str) -> (Inventory, BTreeSet<PathBuf>) {
     let mut walk = Walk {
         root,
         production: Inventory::new(),
         reached: BTreeSet::new(),
     };
-    walk.file(&root.join("main.rs"), root.to_owned(), false);
+    walk.file(&root.join(entry), root.to_owned(), false);
     (walk.production, walk.reached)
 }
 
@@ -481,13 +481,13 @@ const ALLOWLIST: &[Verifier] = &[
     // REST extractor (also userinfo, proxy and relay access tokens).
     v(
         "mw/auth.rs",
-        "from_request_parts",
+        "authenticate",
         "verify_token",
         1,
         "Bearer/DPoP access tokens on every AuthUser route, including /oauth/userinfo, \
          /proxy and relay (X-NyxID-User-Token) access tokens",
         "delegated claim consistency; token_type access; DPoP/mTLS cnf binding; service \
-         account active + token record; oauth_token_authority_service::validate_claims \
+         account active + token record; oauth_token_authority_service::validate_access \
          (consent revision, delegation row, source session; outage -> 503); active user; \
          catalog delegation live grant; relay agent key active; live sid session",
     ),
@@ -759,24 +759,26 @@ const ALLOWLIST: &[Verifier] = &[
         "provider JWKS key by kid, issuer and audience pinned; NyxID authority is only \
          issued after the social exchange resolves an active user",
     ),
-    v(
-        "services/remote_machine_bootstrap_verifier.rs",
-        "verify",
-        "jsonwebtoken::decode",
-        1,
-        "remote machine provider bootstrap ticket (configured provider key)",
-        "issuer, audience, required claims, zero leeway; purpose, exact binding, \
-         lifetime <= 900s and recipient key digest",
-    ),
 ];
 
 #[test]
 fn every_jwt_verification_entry_point_is_reviewed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (found, reached) = walk(&root);
+    let (mut found, mut reached) = walk(&root, "main.rs");
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src");
+    let (core_found, core_reached) = walk(&core, "lib.rs");
+    found.extend(
+        core_found
+            .into_iter()
+            .map(|((file, function, primitive), count)| {
+                ((format!("nyxid-core/{file}"), function, primitive), count)
+            }),
+    );
+    reached.extend(core_reached);
 
     let mut sources = BTreeSet::new();
     all_sources(&root, &mut sources);
+    all_sources(&core, &mut sources);
     let unreached: Vec<_> = sources.difference(&reached).collect();
     assert!(
         unreached.is_empty(),

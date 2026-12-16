@@ -163,6 +163,7 @@ async fn create_binding_with_scope_authorization_inner(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             key_mutations::transaction_result(create_binding_in_session(&context, session).await)
         })
@@ -497,6 +498,7 @@ async fn delete_binding_with_scope_authorization_inner(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             key_mutations::transaction_result(delete_binding_in_session(&context, session).await)
         })
@@ -634,6 +636,7 @@ async fn cleanup_key_bindings(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let operation: AppResult<u64> = async {
                 let key = db

@@ -357,7 +357,7 @@ async fn resource_source_hook_direct_and_wrapped_calls_retain_one_image_and_rech
     )
     .await
     .unwrap();
-    assert_eq!(stored, pixels);
+    assert_eq!(stored.as_slice(), pixels);
     let media_request = server
         .received_requests()
         .await

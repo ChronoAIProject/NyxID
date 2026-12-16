@@ -12,7 +12,7 @@ import { useConnectionDown } from "@/hooks/use-connection-down";
 import { SharedConsentDecision } from "./shared-consent-decision";
 import { DecisionStack } from "./decision-stack";
 import { useChatDecisions } from "@/hooks/use-chat-decisions";
-import { decisionMessageId, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
+import { chatApprovalDecision, decisionMessageId, pendingChatApproval, type PendingChatDecision } from "@/lib/assistant/pending-decisions";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import type { PreparedMicrophone } from "@/lib/microphone-capture";
 import { navigateWithBuildUpdate } from "@/lib/build-update-navigation";
@@ -51,6 +51,7 @@ import { LazyVoicePanel as VoicePanel } from "./lazy-voice-panel";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { NyxBotHome } from "./nyxbot-home";
+import { AgentAvatar } from "./nyxbot-agent-avatar";
 import { nyxBotOf, selectedAgentOf, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import {
@@ -70,6 +71,7 @@ import { completePlatformSetup } from "@/lib/assistant/platform-setup";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import {
   lazy,
+  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -78,6 +80,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
@@ -87,8 +90,10 @@ import { Button } from "@/components/ui/button";
 import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
 import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { NyxAgentComposer } from "@/components/assistant/nyxagent-composer";
+import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
 import { ChatComposer } from "@/components/assistant/chat-composer";
-import { ChatMessageBubble, ChatMessageEntry, ChatMessageList } from "@/components/assistant/chat-message";
+import { ChatMessageBubble, ChatMessageEntry, ChatMessageList, ReplyAvatarContext } from "@/components/assistant/chat-message";
+import { TallComposerContext } from "@/components/assistant/chat-composer";
 import { CardLanguageContext, useCardCatalog, useCardLanguageChoice } from "./card-language";
 import { conversationCardLanguage } from "@/lib/assistant/card-language";
 import { resolveLanguage } from "@/i18n/language";
@@ -420,7 +425,7 @@ export function AssistantChatPage() {
         </>
       }
     >
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         {chat.detailState.status === "loading" &&
         !(chat.session?.messages.length ?? 0) ? (
           <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
@@ -580,7 +585,7 @@ export function DirectAssistantChatPage() {
         />
       }
     >
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         <DirectModeBanner />
         <AssistantLinkModalHost>
         <AevatarAssistantMessageList
@@ -615,6 +620,8 @@ export function DirectAssistantChatPage() {
  * The NyxAgent engine: a group chat (`?g=`), a thread (`?c=`, `?draft`,
  * `?agent=`), or the NyxBot home when none of those are set.
  */
+const ThreadComposer = memo(NyxAgentComposer);
+
 export function NyxAgentAssistantChatPage() {
   useUiTranslation();
   const search = useRouterState({
@@ -654,7 +661,9 @@ function NyxAgentThreadPage() {
     };
   }, []);
   const voicePanelRef = useRef<HTMLDivElement>(null);
-  function setVoiceThread(id?: string, preparation?: PreparedMicrophone) {
+  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  const user = useAuthStore((state) => state.user);
+  const setVoiceThread = useCallback((id?: string, preparation?: PreparedMicrophone) => {
     const existing = voiceBindingRef.current;
     if (id && existing?.threadId === id && existing.actorId === user?.id) {
       if (preparation) {
@@ -704,10 +713,8 @@ function NyxAgentThreadPage() {
             }
           : null,
       );
-  }
-  const [voiceView, setVoiceView] = useState<VoiceView | null>(null);
+  }, [user?.id, voiceView?.active]);
   const navigate = useNavigate();
-  const user = useAuthStore((state) => state.user);
   const search = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
   });
@@ -731,7 +738,9 @@ function NyxAgentThreadPage() {
       }
     });
   }
-  const composerRef = useRef<HTMLDivElement>(null);
+  const [composerElement, setComposerElement] = useState<HTMLDivElement | null>(null);
+  // Home shows the composer under its greeting (a slot NyxBotHome renders); threads dock it at the bottom.
+  const [homeComposerSlot, setHomeComposerSlot] = useState<HTMLDivElement | null>(null);
   const [composerHeight, setComposerHeight] = useState(0);
   const [focusRequest, setFocusRequest] = useState(0);
   // Identity adoption must not undo navigation performed while the POST waited.
@@ -832,6 +841,7 @@ function NyxAgentThreadPage() {
     enabled: !deniedUse,
     selectedConversationId: selectedId,
     reviewCardId: search.card,
+    runId: search.run,
     onConversationAdopted: adopt,
     threadsAgentId: selectedAgent?.id,
     draftAgent,
@@ -870,14 +880,14 @@ function NyxAgentThreadPage() {
     await chat.checkRecovery(selectedId, messageId);
   }, [chat, selectedId]);
   useLayoutEffect(() => {
-    const element = composerRef.current;
+    const element = composerElement;
     if (!element || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       setComposerHeight(entries[0]?.contentRect.height ?? 0);
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [composerElement]);
 
   // `?agent=` alone (the sidebar's agent rows): open that agent's latest
   // thread. The home never redirects.
@@ -924,18 +934,18 @@ function NyxAgentThreadPage() {
     search.proposal,
   ]);
 
-  function navigateTo(next: { c?: string; draft?: true; agent?: string; g?: string }) {
+  const navigateTo = useCallback((next: { c?: string; draft?: true; agent?: string; g?: string }) => {
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
     }));
-  }
+  }, [navigate, search.mock]);
 
   /**
    * Open a thread. Without one, a specialist starts a new thread and NyxBot
    * returns to its home (where the composer starts a new NyxBot thread).
    */
-  function go(id?: string) {
+  const go = useCallback((id?: string) => {
     setVoiceSettingsOpen(false);
     setVoiceThread(undefined);
     setFocusRequest((value) => value + 1);
@@ -943,14 +953,31 @@ function NyxAgentThreadPage() {
     else if (selectedAgent?.kind === "specialist") {
       navigateTo({ draft: true, agent: selectedAgent.id });
     } else navigateTo({});
-  }
+  }, [navigateTo, selectedAgent?.kind, selectedAgent?.id, setVoiceThread]);
 
-  async function sendMessage(text: string, uploads?: Parameters<typeof chat.send>[1], model?: string) {
+  // Keep the frame's controls stable while only the transcript changes.
+  const { deleteConversation, renameConversation } = chat;
+  const sidebar = useMemo(() => (
+    <AssistantEngineSidebar
+      engine="nyxagent"
+      conversations={[]}
+      activeConversationId={restricted ? undefined : selectedId}
+      onNewChat={restricted ? () => navigateTo({}) : () => go()}
+      onSelect={go}
+      onDelete={deleteConversation}
+    />
+  ), [deleteConversation, go, navigateTo, restricted, selectedId]);
+  const renameTitle = useMemo(() => selectedId && !destroyed
+    ? (title: string) => renameConversation(selectedId, title)
+    : undefined, [selectedId, destroyed, renameConversation]);
+
+  const { send, stop } = chat;
+  const sendMessage = useCallback(async (text: string, uploads?: Parameters<typeof send>[1], model?: string) => {
     const sending = { scope: errorScope };
     pendingSend.current = sending;
     setRequestError(undefined);
     try {
-      await chat.send(text, uploads, model);
+      await send(text, uploads, model);
     } catch (error) {
       // Keep admission marked for upload/draft handling, but do not copy a
       // transient stream notice into a permanent component error or toast.
@@ -971,7 +998,46 @@ function NyxAgentThreadPage() {
       if (pendingSend.current === sending)
         pendingSend.current = undefined;
     }
-  }
+  }, [errorScope, send]);
+
+  const stopMessage = useCallback(async () => {
+    setRequestError(undefined);
+    try {
+      await stop();
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "Could not stop NyxBot. Try again shortly.";
+      setRequestError({ scope: errorScope, message });
+      toast.error(translateErrorMessage("Could not stop NyxBot"), {
+        description: translateErrorMessage(assistantErrorSummary(message)),
+      });
+    }
+  }, [errorScope, stop]);
+
+  const composerScope = useMemo(() => ({
+    kind: "conversations" as const,
+    id: selectedId,
+    agentId: headerAgent?.id,
+  }), [selectedId, headerAgent?.id]);
+  const openVoiceSettings = useCallback(() => setVoiceSettingsOpen(true), []);
+  const voiceReady = Boolean(nyxBotSettings.data?.voice && !nyxBotSettings.isError && !nyxBotSettings.isPending);
+  const prepareVoice = useCallback(() => {
+    if (!voiceReady) openVoiceSettings();
+    return voiceReady;
+  }, [openVoiceSettings, voiceReady]);
+  const startVoice = useCallback(async (id: string, preparation?: PreparedMicrophone) => {
+    if (
+      preparation?.isClosed ||
+      selection.current !== selectedId ||
+      useAuthStore.getState().user?.id !== user?.id
+    ) {
+      preparation?.close();
+      return;
+    }
+    setVoiceThread(id, preparation);
+    adopt(id);
+  }, [adopt, selectedId, setVoiceThread, user?.id]);
 
   // First-run intro and next steps. A step's prompt goes to NyxBot from its
   // home, so a step started elsewhere returns home first.
@@ -988,11 +1054,17 @@ function NyxAgentThreadPage() {
   const introShown = useRef(false);
   const pendingStep = useRef<{ readonly step: NextStep; readonly at: number } | undefined>(undefined);
   useEffect(() => {
-    if (onboarding.data?.show_intro && home && !touring && !search.tour && !introShown.current) {
+    // Keep the final recommendations visible in the current visit. Once a
+    // panel interrupts a completed intro, it has no eligible step to resume.
+    if (search.panel && onboarding.data?.show_intro === false) {
+      setIntroOpen(false);
+      return;
+    }
+    if (onboarding.data?.show_intro && home && !search.panel && !touring && !search.tour && !introShown.current) {
       introShown.current = true;
       setIntroOpen(true);
     }
-  }, [onboarding.data?.show_intro, home, touring, search.tour]);
+  }, [onboarding.data?.show_intro, home, search.panel, touring, search.tour]);
   function startNextStep(step: NextStep) {
     if (chat.isStreaming) {
       toast.info(translateUi("NyxBot is still replying"), {
@@ -1092,7 +1164,7 @@ function NyxAgentThreadPage() {
   const canMaintainAgent = selectedAgent?.owner_kind !== "org" || selectedAgent.can_maintain !== false;
   const decisionScope = `${user?.id}:${selectedId ?? "draft"}`;
   const [decisionReveal, setDecisionReveal] = useState({ scope: "", id: "", card: "", revision: 0 });
-  const { decisions, consentError } = useChatDecisions({
+  const { decisions, consentError, now: decisionNow = Date.now() } = useChatDecisions({
     acknowledgements: chat.acknowledgements.filter((row) => canMaintainAgent || row.kind === "action"),
     approvals: chat.approvals,
     accessMode,
@@ -1153,7 +1225,7 @@ function NyxAgentThreadPage() {
         decisions.length > 0 ||
         (conversation?.pending_acknowledgements ?? 0) > 0 ||
         chat.acknowledgements.some((row) => row.status === "pending") ||
-        chat.approvals.some((row) => !row.status || row.status === "pending"),
+        chat.approvals.some((row) => pendingChatApproval(row, decisionNow)),
     }),
     settledReplyOf(chat.session.messages),
   );
@@ -1197,12 +1269,17 @@ function NyxAgentThreadPage() {
         block={{
           type: "approval_card", block_id: `nyxagent-approval:${approval.id}`,
           approval_request_id: approval.id, execution_proposal: approval.execution_proposal,
-          body: `${approval.service_name}: ${approval.summary}`, service_slug: approval.service_slug,
+          decision_destination: approval.decision_destination,
+          body: `${approval.service_name}: ${approval.summary}`,
+          service_slug: approval.service_slug,
+          service_name: approval.service_name,
+          presentation: approval.presentation ?? undefined,
           agent_key_prefix: approval.agent_key_prefix, approval_mode: approval.approval_mode,
           grant_duration_sec: null, expires_at: approval.expires_at,
-          decision: approval.status === "approved" ? "approved" : approval.status === "rejected" ? "denied" : approval.status === "expired" ? "expired" : null,
+          decision: chatApprovalDecision(approval, decisionNow),
           decision_channel: null,
         }}
+        serviceName={approval.service_name}
         reviewPath={approval.review_path}
         onRequestAgain={!chat.isStreaming && !destroyed ? () => requestConfirmationAgain(approval.id, "proxy approval") : undefined}
         onDecide={(approved) => chat.decideApproval(approval.id, approved)}
@@ -1271,9 +1348,11 @@ function NyxAgentThreadPage() {
     </ThreadPanels>
   ) : null;
 
+  const creditAgent = !restricted && !destroyed && !selectedAgent?.share_role && selectedAgent?.owner_kind !== "org"
+    ? headerAgent?.id : undefined;
+  const credit = useCreditNotice(creditAgent, chat.conversation?.id, chat.conversation?.model, chat.isStreaming);
   if (restricted) return (
-    <AssistantShell title={agentName} sidebar={<AssistantEngineSidebar engine="nyxagent" conversations={[]} activeConversationId={undefined}
-      onNewChat={() => navigateTo({})} onSelect={go} onDelete={chat.deleteConversation} />}>
+    <AssistantShell title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
         <p role="status">{translateUi("Chat access is restricted.")}</p>
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
@@ -1303,23 +1382,11 @@ function NyxAgentThreadPage() {
       displayTitle={showHome ? undefined : displayTitle}
       contentTitle={desktop}
       titleKey={selectedId}
-      onRenameTitle={
-        selectedId && !destroyed
-          ? (title) => chat.renameConversation(selectedId, title)
-          : undefined
-      }
-      sidebar={
-        <AssistantEngineSidebar
-          engine="nyxagent"
-          conversations={[]}
-          activeConversationId={selectedId}
-          onNewChat={() => go()}
-          onSelect={go}
-          onDelete={chat.deleteConversation}
-        />
-      }
+      onRenameTitle={renameTitle}
+      sidebar={sidebar}
     >
       <ReviewCardNavigation selectionKey={`${user?.id}:${selectedId ?? "draft"}:${search.card ?? ""}`}>
+      <CreditContext value={credit.status}>
       <NyxBotHandoffContext value={{
         ownerUserId: user?.id,
         sourceConversationId: selectedId,
@@ -1348,7 +1415,7 @@ function NyxAgentThreadPage() {
           void navigate({ href: `${target.pathname}${target.search}` });
         },
       }}>
-      <div className="relative flex h-full min-h-0 flex-col bg-background">
+      <div className="relative flex h-full min-h-0 flex-col">
         {threadPanels}
         <AgentDetailsSheet
           agentId={openDetailsAgentId}
@@ -1397,6 +1464,7 @@ function NyxAgentThreadPage() {
         {introOpen && onboarding.data ? (
           <FirstRunIntro
             open
+            suspended={Boolean(search.panel)}
             state={onboarding.data}
             onOpenChange={setIntroOpen}
             onStart={startNextStep}
@@ -1416,7 +1484,8 @@ function NyxAgentThreadPage() {
             groups={(groups.data ?? []).map((group) =>
               groupWithDisplayNames(group, agents.data?.agents),
             )}
-            bottomInset={composerHeight}
+            bottomInset={homeComposerSlot ? 0 : composerHeight}
+            composerSlot={setHomeComposerSlot}
             onChat={(agent) => navigateTo({ agent: agent.id })}
             onOpenConversation={(id) => go(id)}
             onOpenGroup={(id) => navigateTo({ g: id })}
@@ -1439,6 +1508,7 @@ function NyxAgentThreadPage() {
               hideSuggestions.reset();
               showSuggestions.mutate();
             }}
+            onNavigate={(to) => void navigate({ to })}
           />
         ) : chat.isLoading && !chat.session.messages.length && !template ? (
           <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
@@ -1452,6 +1522,7 @@ function NyxAgentThreadPage() {
                 turnActive={chat.isStreaming}
               />
             ) : null}
+            <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
               introduction={template ? (
@@ -1542,7 +1613,7 @@ function NyxAgentThreadPage() {
                   (row) => message.id === `nyxagent-approval:${row.id}`,
                 );
                 if (approval) {
-                  return renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval });
+                  return <div className="ml-[30px]">{renderDecision({ id: `approval:${approval.id}`, kind: "approval", request: approval })}</div>;
                 }
                 const acknowledgement = chat.acknowledgements.find(
                   (row) => message.id === `nyxagent-acknowledgement:${row.id}`,
@@ -1562,7 +1633,7 @@ function NyxAgentThreadPage() {
                 ...chat.acknowledgements.map(
                   (row) => `${row.id}:${row.status}`,
                 ),
-                ...chat.approvals.map((row) => `approval:${row.id}:${row.status ?? "pending"}:${row.expires_at}`),
+                ...chat.approvals.map((row) => `approval:${row.id}:${row.status ?? "pending"}:${chatApprovalDecision(row, decisionNow) ?? "pending"}:${row.decision_destination ?? ""}:${row.execution_proposal?.state ?? ""}:${row.expires_at}:${row.presentation?.operation ?? ""}:${row.presentation?.target ?? ""}:${row.presentation?.raw_request ?? ""}:${row.presentation?.agent_note ?? ""}`),
               ].join(",")}
               bottomInset={composerHeight}
               // A linked review card may sit outside the mounted window.
@@ -1572,7 +1643,7 @@ function NyxAgentThreadPage() {
                   ? (chat.session.messages.find((message) =>
                       message.decisions?.some((row) => row.id === search.card),
                     )?.id ?? `nyxagent-acknowledgement:${search.card}`)
-                  : undefined
+                  : chat.runMessageId
               }
               emptyDescription={
                 headerAgent?.kind === "specialist"
@@ -1581,6 +1652,7 @@ function NyxAgentThreadPage() {
                     "set up a channel bot, or check approvals."
               }
             />
+            </ReplyAvatarContext>
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
         )}
@@ -1594,7 +1666,10 @@ function NyxAgentThreadPage() {
               onClose={() => setVoiceSettingsOpen(false)} />
           </DialogContent>
         </Dialog>}
-        <div ref={composerRef} data-composer-dock="" data-tour="composer" className="absolute inset-x-0 bottom-0 z-10 flex max-h-[75%] flex-col">
+        {(() => {
+          const inlineHome = Boolean(showHome && homeComposerSlot);
+          const dock = (
+        <div ref={setComposerElement} data-composer-dock="" data-composer-inline={inlineHome ? "" : undefined} data-tour="composer" className={inlineHome ? "relative z-10 flex flex-col" : "absolute inset-x-0 bottom-0 z-10 flex max-h-[75%] flex-col"}>
           {/* Failures sit with the composer, where the next attempt starts. */}
           <AssistantErrorNotice
             docked
@@ -1611,16 +1686,13 @@ function NyxAgentThreadPage() {
             />
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
-          <NyxAgentComposer
+          <TallComposerContext value={inlineHome}>
+          <ThreadComposer
+            emptyChat={!home && !chat.isLoading && !chat.session.messages.length}
+            creditAgent={selectedId ? undefined : creditAgent}
             agentId={headerAgent?.id}
-            onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? () => setVoiceSettingsOpen(true) : undefined}
-            onVoicePrepare={() => {
-              if (!nyxBotSettings.data?.voice || nyxBotSettings.isError || nyxBotSettings.isPending) {
-                setVoiceSettingsOpen(true);
-                return false;
-              }
-              return true;
-            }}
+            onVoiceSettings={voiceEnabled && !destroyed && !channelPlatform ? openVoiceSettings : undefined}
+            onVoicePrepare={prepareVoice}
             voiceControls={
               voiceEnabled &&
               voiceThread &&
@@ -1655,27 +1727,8 @@ function NyxAgentThreadPage() {
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
             key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
-            onVoice={
-              voiceEnabled && !destroyed && !channelPlatform
-                ? async (id, preparation) => {
-                    if (
-                      preparation?.isClosed ||
-                      selection.current !== selectedId ||
-                      useAuthStore.getState().user?.id !== user?.id
-                    ) {
-                      preparation?.close();
-                      return;
-                    }
-                    setVoiceThread(id, preparation);
-                    adopt(id);
-                  }
-                : undefined
-            }
-            scope={{
-              kind: "conversations",
-              id: selectedId,
-              agentId: headerAgent?.id,
-            }}
+            onVoice={voiceEnabled && !destroyed && !channelPlatform ? startVoice : undefined}
+            scope={composerScope}
             active={chat.isStreaming}
             sending={chat.isStreaming}
             disabled={destroyed || galleryQueued || Boolean(template && !conversation)}
@@ -1689,27 +1742,18 @@ function NyxAgentThreadPage() {
             }
             focusRequest={focusRequest}
             agentOverride={agentOverride}
-            placeholder={translateUi("Message {{value1}}", { value1: agentName })}
+            placeholder={inlineHome ? translateUi("Ask NyxBot to get something done") : translateUi("Message {{value1}}", { value1: agentName })}
             onSend={sendMessage}
-            onStop={async () => {
-              setRequestError(undefined);
-              try {
-                await chat.stop();
-              } catch (error) {
-                const message =
-                  error instanceof Error
-                    ? error.message
-                    : "Could not stop NyxBot. Try again shortly.";
-                setRequestError({ scope: errorScope, message });
-                toast.error(translateErrorMessage("Could not stop NyxBot"), {
-                  description: translateErrorMessage(assistantErrorSummary(message)),
-                });
-              }
-            }}
+            onStop={stopMessage}
           />
+          </TallComposerContext>
         </div>
+          );
+          return inlineHome && homeComposerSlot ? createPortal(dock, homeComposerSlot) : dock;
+        })()}
       </div>
       </NyxBotHandoffContext>
+      </CreditContext>
       </ReviewCardNavigation>
     </AssistantShell>
   );

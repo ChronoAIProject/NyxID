@@ -1,0 +1,1066 @@
+<title>NyxID Sign-in Mockup</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400..700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout: the sign-in pages in the assistant's "Cool clean" day and "Glow" night palettes. Four frames
+   for /login and /register (left column + painting, left column + sky, centred card, open form);
+   the approval pages keep their own plain centred card. A mockup bar at the bottom steps through every state. */
+:root{
+  --paper:#F5F6F8; --card:#FFFFFF; --panel:#FFFFFF;
+  --ink:#1D2026; --body:#4A505C; --faint:#6A707C;
+  --line:rgba(20,30,50,.09); --line-2:rgba(20,30,50,.17);
+  --hover:rgba(20,30,50,.045); --hover-2:rgba(20,30,50,.075);
+  --violet:#9775FA; --violet-deep:#6541D8; --lilac-2:#ECE6FE;
+  --done:#0B7A55; --done-soft:#DDF3E9;
+  --ask:#9A4508; --ask-dot:#E2650B; --ask-soft:#FFE8D4;
+  --stop:#C23B3B; --stop-soft:#F9DEDC;
+  /* buttons and boxes: the values in app.css (html.assistant-display) */
+  --tint-bg:#E9E2FE; --tint-fg:#5434C4; --tint-hover:color-mix(in srgb,#E9E2FE,#6541D8 12%); --tint-edge:transparent; --shadow-tint:none;
+  --quiet-bg:rgba(20,30,50,.075); --quiet-hover:color-mix(in srgb,rgba(20,30,50,.075),#1D2026 6%); --quiet-edge:transparent; --shadow-quiet:none;
+  --field:#FFFFFF;
+  --shadow-box:0 0 0 1px rgba(20,30,50,.03),0 1px 3px rgba(20,30,50,.06),0 10px 28px -10px rgba(20,30,50,.16);
+  --blur:none; --glass:none;
+  --paint-tone:#6541D8; --paint-tone-o:.1; --paint-filter:saturate(.72) contrast(1.03);
+  --sky-a:transparent; --sky-b:transparent; --sky-c:transparent;
+  --sky-panel:linear-gradient(160deg,#EEEAFD 0%,#F3F0FE 45%,#E9EEF8 100%);
+  /* the dithered panel: three inks, light to dark by day */
+  --dither-0:#F3EFFF; --dither-1:#A98DFF; --dither-2:#4524B8;
+  --form-card:#FFFFFF; --form-card-shadow:0 0 0 1px rgba(20,30,50,.04),0 1px 3px rgba(20,30,50,.06),0 18px 40px -18px rgba(69,36,184,.28);
+  --aura-ink:#1D2026; --aura-body:#4A505C; --aura-chip:rgba(255,255,255,.7); --aura-chip-hover:#FFFFFF; --aura-chip-edge:rgba(20,30,50,.08);
+  --page-glow:rgba(151,117,250,.16); --split-shadow:0 0 0 1px rgba(20,30,50,.03),0 1px 3px rgba(20,30,50,.06),0 40px 80px -36px rgba(101,65,216,.38);
+  --ease-io:cubic-bezier(.45,0,.55,1);
+  --qr-bg:#FFFFFF; --qr-ink:#0C0B14;
+  --scrim:rgba(14,14,16,.38);
+  --bar-bg:#1D2026; --bar-fg:#F5F6F8; --bar-faint:rgba(245,246,248,.62); --bar-line:rgba(255,255,255,.14); --bar-on:rgba(255,255,255,.16);
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --display:"Host Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  --ease:cubic-bezier(.23,1,.32,1);
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --paper:#0B0A12; --card:rgba(220,205,255,.075); --panel:#17151F;
+  --ink:#EEEBF5; --body:#BAB5C9; --faint:#9690A8;
+  --line:rgba(220,205,255,.1); --line-2:rgba(220,205,255,.2);
+  --hover:rgba(220,205,255,.06); --hover-2:rgba(220,205,255,.1);
+  --violet:#9775FA; --violet-deep:#A98DFF; --lilac-2:rgba(169,141,255,.16);
+  --done:#22B07D; --done-soft:rgba(34,176,125,.14);
+  --ask:#FFB070; --ask-dot:#FF9A3C; --ask-soft:rgba(255,154,60,.14);
+  --stop:#F07272; --stop-soft:rgba(240,114,114,.14);
+  --tint-bg:rgba(169,141,255,.13); --tint-fg:#E4DCFF; --tint-hover:rgba(169,141,255,.19); --tint-edge:rgba(205,190,255,.2);
+  --shadow-tint:inset 0 1px 0 rgba(255,255,255,.1),0 6px 16px -10px rgba(151,117,250,.35);
+  --quiet-bg:rgba(255,255,255,.04); --quiet-hover:rgba(255,255,255,.08); --quiet-edge:rgba(255,255,255,.1); --shadow-quiet:inset 0 1px 0 rgba(255,255,255,.07);
+  --field:rgba(255,255,255,.06);
+  --shadow-box:none;
+  --blur:blur(18px) saturate(1.4); --glass:blur(12px) saturate(1.4);
+  --paint-tone:#7C5CE0; --paint-tone-o:.1; --paint-filter:saturate(.85);
+  --sky-a:rgba(151,117,250,.30); --sky-b:rgba(96,165,250,.14); --sky-c:rgba(169,141,255,.16);
+  --sky-panel:radial-gradient(80% 70% at 30% 35%,rgba(151,117,250,.34),transparent 70%),radial-gradient(60% 60% at 80% 80%,rgba(96,165,250,.16),transparent 70%),#0A0910;
+  --dither-0:#0B0A12; --dither-1:#3D2C8C; --dither-2:#C9BBFE;
+  --form-card:rgba(23,21,31,.9); --form-card-shadow:inset 0 0 0 1px rgba(220,205,255,.1),0 30px 60px -30px rgba(0,0,0,.8);
+  --aura-ink:#EEEBF5; --aura-body:#BAB5C9; --aura-chip:rgba(11,10,18,.55); --aura-chip-hover:rgba(30,26,48,.8); --aura-chip-edge:rgba(220,205,255,.14);
+  --page-glow:rgba(151,117,250,.2); --split-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 40px 80px -40px rgba(0,0,0,.9);
+  --qr-bg:#E8E4F0; --qr-ink:#0C0B14;
+  --scrim:rgba(0,0,0,.5);
+  --bar-bg:#EEEBF5; --bar-fg:#120F1C; --bar-faint:rgba(18,15,28,.6); --bar-line:rgba(18,15,28,.14); --bar-on:rgba(18,15,28,.1);
+  color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --paper:#0B0A12; --card:rgba(220,205,255,.075); --panel:#17151F;
+  --ink:#EEEBF5; --body:#BAB5C9; --faint:#9690A8;
+  --line:rgba(220,205,255,.1); --line-2:rgba(220,205,255,.2);
+  --hover:rgba(220,205,255,.06); --hover-2:rgba(220,205,255,.1);
+  --violet:#9775FA; --violet-deep:#A98DFF; --lilac-2:rgba(169,141,255,.16);
+  --done:#22B07D; --done-soft:rgba(34,176,125,.14);
+  --ask:#FFB070; --ask-dot:#FF9A3C; --ask-soft:rgba(255,154,60,.14);
+  --stop:#F07272; --stop-soft:rgba(240,114,114,.14);
+  --tint-bg:rgba(169,141,255,.13); --tint-fg:#E4DCFF; --tint-hover:rgba(169,141,255,.19); --tint-edge:rgba(205,190,255,.2);
+  --shadow-tint:inset 0 1px 0 rgba(255,255,255,.1),0 6px 16px -10px rgba(151,117,250,.35);
+  --quiet-bg:rgba(255,255,255,.04); --quiet-hover:rgba(255,255,255,.08); --quiet-edge:rgba(255,255,255,.1); --shadow-quiet:inset 0 1px 0 rgba(255,255,255,.07);
+  --field:rgba(255,255,255,.06);
+  --shadow-box:none;
+  --blur:blur(18px) saturate(1.4); --glass:blur(12px) saturate(1.4);
+  --paint-tone:#7C5CE0; --paint-tone-o:.1; --paint-filter:saturate(.85);
+  --sky-a:rgba(151,117,250,.30); --sky-b:rgba(96,165,250,.14); --sky-c:rgba(169,141,255,.16);
+  --sky-panel:radial-gradient(80% 70% at 30% 35%,rgba(151,117,250,.34),transparent 70%),radial-gradient(60% 60% at 80% 80%,rgba(96,165,250,.16),transparent 70%),#0A0910;
+  --dither-0:#0B0A12; --dither-1:#3D2C8C; --dither-2:#C9BBFE;
+  --form-card:rgba(23,21,31,.9); --form-card-shadow:inset 0 0 0 1px rgba(220,205,255,.1),0 30px 60px -30px rgba(0,0,0,.8);
+  --aura-ink:#EEEBF5; --aura-body:#BAB5C9; --aura-chip:rgba(11,10,18,.55); --aura-chip-hover:rgba(30,26,48,.8); --aura-chip-edge:rgba(220,205,255,.14);
+  --page-glow:rgba(151,117,250,.2); --split-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 40px 80px -40px rgba(0,0,0,.9);
+  --qr-bg:#E8E4F0; --qr-ink:#0C0B14;
+  --scrim:rgba(0,0,0,.5);
+  --bar-bg:#EEEBF5; --bar-fg:#120F1C; --bar-faint:rgba(18,15,28,.6); --bar-line:rgba(18,15,28,.14); --bar-on:rgba(18,15,28,.1);
+  color-scheme:dark;
+}
+
+/* ---------- base ---------- */
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--paper);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+a{color:inherit;text-decoration:none;cursor:pointer}
+svg.i{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--violet-deep);outline-offset:2px;border-radius:8px}
+.sky{position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:radial-gradient(55% 45% at 18% 8%,var(--sky-a),transparent 70%),radial-gradient(45% 40% at 88% 20%,var(--sky-b),transparent 70%),radial-gradient(50% 50% at 60% 100%,var(--sky-c),transparent 70%)}
+.mono{font-family:var(--mono)}
+.tnum{font-variant-numeric:tabular-nums}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+/* ---------- frames ---------- */
+.stage{position:relative;z-index:1;min-height:100vh;padding-bottom:132px}
+.brand{display:inline-flex;align-items:center;gap:9px;font-family:var(--display);font-size:17px;font-weight:700;letter-spacing:-.02em;line-height:1}
+.brand img{width:24px;height:24px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.icon-btn{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;color:var(--body);transition:background-color .15s,color .15s}
+@media (hover:hover) and (pointer:fine){.icon-btn:hover{background:var(--hover);color:var(--ink)}}
+.foot{display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center}
+.gh{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:500;color:var(--body)}
+@media (hover:hover) and (pointer:fine){.gh:hover{color:var(--ink)}}
+.legal{font-size:13px;color:var(--faint);line-height:1.6}
+.legal a{text-decoration:underline;text-underline-offset:3px}
+@media (hover:hover) and (pointer:fine){.legal a:hover{color:var(--ink)}}
+.formw{width:100%;max-width:400px}
+
+/* A + B: left column, art beside */
+.f-left{display:grid;grid-template-columns:minmax(0,calc(40% - 20px)) minmax(0,1fr);min-height:calc(100vh - 132px)}
+.f-left .col{display:flex;flex-direction:column;padding-block:32px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:16px;min-width:0}
+@media (min-width:640px){.f-left .col{padding-left:max(40px,env(safe-area-inset-left,0px));padding-right:40px}}
+.f-left .mid{flex:1;display:flex;align-items:center;justify-content:center;padding-block:40px}
+/* Split card (default): one screen, no page scroll. The whole box is the picture: a canvas drawing the NyxID mark
+   as a three-tone ordered dither in NyxID violet, in a dithered field of slow-drifting glow. The form sits in its
+   own card on the left, inset 8 px; the mark is centred in the open space on the right. The picture develops once
+   on load, the glow drifts and leans toward the pointer, a pause button stops it, and reduced motion draws one still frame. */
+.stage:has(.f-split){padding-bottom:76px}
+.f-split{position:relative;height:calc(100vh - 76px);min-height:420px;display:flex;padding:clamp(12px,2vh,20px) max(clamp(12px,2vw,24px),env(safe-area-inset-right,0px)) clamp(12px,2vh,20px) max(clamp(12px,2vw,24px),env(safe-area-inset-left,0px))}
+.split{position:relative;flex:1;min-width:0;max-width:1480px;margin-inline:auto;display:flex;padding:8px;border-radius:20px;overflow:hidden;isolation:isolate;background:var(--dither-0);box-shadow:var(--split-shadow)}
+.split > canvas{position:absolute;inset:0;width:100%;height:100%;z-index:-1;image-rendering:pixelated}
+.split .side{position:relative;overflow:hidden;flex:0 0 clamp(440px,42%,620px);min-width:0;min-height:0;border-radius:14px;background:var(--form-card);box-shadow:var(--form-card-shadow);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur)}
+/* The card's whole column (logo, form, footer) is one unit. When a state is taller than the card, the unit is
+   scaled down as a whole, so nothing ever overlaps and nothing scrolls. */
+.side-in{container:side / inline-size;position:absolute;left:0;top:0;width:100%;height:100%;display:flex;flex-direction:column;padding:20px 24px 18px;transform-origin:0 0}
+@media (min-width:1100px){.side-in{padding:24px 40px 20px}}
+/* shorter screens: tighter spacing first, so less scaling is needed */
+@media (max-height:860px){
+  .side-in{padding-top:14px;padding-bottom:12px}
+  .side-brand{padding-top:4px}
+  .split .hd{margin-bottom:16px}
+  .split .hd h1{font-size:22px}
+  .split .side .stack{gap:12px}
+  .split .or{margin:12px 0}
+  .split .after{margin-top:14px}
+  .split .prow{min-height:42px;padding-block:6px}
+  .split .ptile{height:42px}
+  .split .inp{padding-block:8px}
+  .split .foot{gap:2px;padding-top:6px}
+}
+.aura{position:relative;flex:1;min-width:0}
+.aura-pause{position:absolute;top:12px;right:12px;width:32px;height:32px;border-radius:999px;display:grid;place-items:center;color:var(--aura-ink);background:var(--aura-chip);border:1px solid var(--aura-chip-edge);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);transition:background-color .15s var(--ease),transform .15s var(--ease)}
+@media (hover:hover) and (pointer:fine){.aura-pause:hover{background:var(--aura-chip-hover)}}
+.aura-pause:active{transform:scale(.97);transition-duration:100ms}
+.aura-pause svg{width:14px;height:14px}
+.split .side .mid{flex:1;min-height:0;display:flex;padding-block:12px}
+.topbar.end{justify-content:flex-end}
+.split .side .topbar{position:absolute;top:16px;right:16px;z-index:2}
+/* the NyxID logo heads the form card, on the same left edge as the form */
+.side-brand{padding-top:10px}
+.side-brand .formw{margin-inline:auto;max-width:460px}
+.pw-pair{display:flex;flex-direction:column;gap:16px}
+.qr-wrap{display:flex;flex-direction:column;gap:20px}
+.split .qrbox{width:176px;height:176px}
+.split .qrbox svg.qr{width:152px;height:152px}
+.split .side .mid > .formw{margin:auto;max-width:460px}
+/* in a wide enough card the QR sits beside its manual code, so the panel stays one screen tall
+   (measured on the card's own width, not the window's) */
+@container side (min-width:436px){
+  .split .qr-wrap{display:grid;grid-template-columns:auto minmax(0,1fr);gap:24px;align-items:center}
+  .split .qr-wrap .qrbox{width:180px;height:180px;margin:0}
+  .split .qr-wrap .qrbox svg.qr{width:156px;height:156px}
+  .split .qr-info{text-align:left}
+  .split .qr-info .center{text-align:left}
+  .split .qr-info .code-line{justify-content:flex-start}
+  .split .pw-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:start}
+}
+.split .prow{min-height:46px;padding-block:8px}
+
+/* With email sign-in on, Google, GitHub and Apple share one row of logo buttons; the NyxID app keeps its full row.
+   Each logo button keeps its full name for screen readers and as a tooltip. */
+.ptiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:8px}
+.ptile{height:46px;display:grid;place-items:center;border:1px solid transparent;border-radius:14px;background:var(--card);box-shadow:var(--shadow-box);color:var(--ink);transition:background-color .15s var(--ease),transform .15s var(--ease)}
+.ptile svg{width:20px;height:20px}
+@media (hover:hover) and (pointer:fine){.ptile:hover{background:var(--hover-2)}}
+.ptile:active{transform:scale(.97);transition-duration:100ms}
+.ptile:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.f-center .cardw .ptile,.acard .ptile,.split .ptile{box-shadow:0 0 0 1px var(--line);background:transparent}
+.url{font-size:13px;color:var(--ink);overflow-wrap:anywhere}
+@container side (min-width:436px){.split .qr-info .url{display:inline-block;white-space:nowrap}}
+.split .foot{gap:6px;padding-top:10px}
+.split .hd{margin-bottom:22px}
+.split .or{margin:18px 0}
+.split .after{margin-top:20px}
+@media (max-width:899px){
+  .f-split{height:auto;min-height:calc(100vh - 84px)}
+  .split{flex-direction:column-reverse}
+  .split .side{flex:1 1 auto}
+  .aura{flex:0 0 180px}
+}
+.f-left .art.sky-art{background:var(--sky-panel);display:grid;place-items:center;overflow:hidden;position:relative;margin:12px max(12px,env(safe-area-inset-right,0px)) 12px 0;border-radius:18px;padding:0}
+.sky-art img{width:min(34%,220px);opacity:.9;filter:drop-shadow(0 30px 60px rgba(101,65,216,.35))}
+.sky-art .ring{position:absolute;width:62%;aspect-ratio:1;border-radius:50%;border:1px solid var(--line);opacity:.9}
+.sky-art .ring.r2{width:84%;opacity:.5}
+@media (max-width:1023px){.f-left{grid-template-columns:minmax(0,1fr)}.f-left .art{display:none}}
+
+/* C: centred card / D: open form */
+.f-center{display:flex;flex-direction:column;min-height:calc(100vh - 132px);padding-block:28px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+@media (min-width:640px){.f-center{padding-left:max(32px,env(safe-area-inset-left,0px));padding-right:max(32px,env(safe-area-inset-right,0px))}}
+.f-center .mid{flex:1;display:flex;align-items:center;justify-content:center;padding-block:36px}
+.f-center .cardw{width:100%;max-width:448px;background:var(--card);border-radius:18px;box-shadow:var(--shadow-box);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);padding:32px 24px}
+@media (min-width:480px){.f-center .cardw{padding:36px 32px}}
+.f-open .mid .formw{max-width:380px}
+.f-open .open-brand{display:flex;justify-content:center;margin-bottom:28px}
+
+/* Approval pages: plain centred card */
+.f-approve{display:flex;flex-direction:column;align-items:center;gap:16px;padding-block:40px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));min-height:calc(100vh - 132px);justify-content:center}
+.acard{width:100%;max-width:576px;background:var(--card);border-radius:18px;box-shadow:var(--shadow-box);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);overflow:hidden}
+.acard.narrow{max-width:400px}
+.acard .in{padding:28px 20px;display:flex;flex-direction:column;gap:20px}
+@media (min-width:480px){.acard .in{padding:32px 32px}}
+.acard .afoot{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:4px 12px;border-top:1px solid var(--line);padding:12px 20px;font-size:13px;color:var(--body)}
+.acard .afoot b{color:var(--ink);font-weight:500}
+.byline{font-size:13px;color:var(--faint)}
+
+/* ---------- type ---------- */
+.hd{display:flex;flex-direction:column;gap:6px;margin-bottom:28px}
+.hd h1{font-family:var(--display);font-size:24px;font-weight:600;letter-spacing:-.03em;line-height:1.1;text-wrap:balance}
+.hd p{font-size:16px;color:var(--body);letter-spacing:.01em;line-height:1.45}
+.hd.center{align-items:center;text-align:center}
+.h2{font-family:var(--display);font-size:20px;font-weight:600;letter-spacing:-.02em;line-height:1.2;text-wrap:balance}
+.h3{font-size:15px;font-weight:600;letter-spacing:-.01em}
+.p{font-size:14px;color:var(--body);line-height:1.55}
+.small{font-size:13px;color:var(--faint);line-height:1.5}
+.center{text-align:center}
+.stack{display:flex;flex-direction:column;gap:16px}
+.stack.s8{gap:8px} .stack.s12{gap:12px} .stack.s20{gap:20px} .stack.s24{gap:24px}
+.row{display:flex;align-items:center;gap:8px}
+.row.between{justify-content:space-between}
+.row.wrap{flex-wrap:wrap}
+
+/* ---------- controls ---------- */
+/* AssistantButton (components/assistant/ui/button.tsx): tint 34 px for the main action, quiet and deny 30 px */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 15px;border-radius:999px;border:1px solid transparent;font-size:14px;font-weight:600;white-space:nowrap;
+  transition:background-color .15s var(--ease),color .15s var(--ease),box-shadow .15s var(--ease),transform .15s var(--ease)}
+.btn.full{width:100%}
+.btn.tint{background:var(--tint-bg);color:var(--tint-fg);border-color:var(--tint-edge);box-shadow:var(--shadow-tint);-webkit-backdrop-filter:var(--glass);backdrop-filter:var(--glass)}
+@media (hover:hover) and (pointer:fine){.btn.tint:hover{background:var(--tint-hover)}}
+.btn.quiet,.btn.deny{height:30px;padding:0 12px;gap:6px;font-size:13px;font-weight:500;background:var(--quiet-bg);color:var(--ink);border-color:var(--quiet-edge);box-shadow:var(--shadow-quiet);-webkit-backdrop-filter:var(--glass);backdrop-filter:var(--glass)}
+@media (hover:hover) and (pointer:fine){.btn.quiet:hover{background:var(--quiet-hover)}.btn.deny:hover{background:var(--stop-soft);color:var(--stop)}}
+.btn.full.quiet,.pair .btn{height:34px;padding:0 15px;font-size:14px}
+.btn:active,.icon-btn:active,.txt:active{transform:scale(.97);transition-duration:100ms}
+.btn:disabled,.btn[aria-disabled="true"]{opacity:.35;cursor:not-allowed;transform:none}
+.btn .spin{width:14px;height:14px}
+.txt{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 9px;margin:0 -9px;border-radius:8px;font-size:13px;font-weight:500;color:var(--body);transition:background-color .15s,color .15s}
+@media (hover:hover) and (pointer:fine){.txt:hover{background:var(--hover);color:var(--ink)}}
+.lnk{font-weight:500;color:var(--ink);text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--line-2)}
+@media (hover:hover) and (pointer:fine){.lnk:hover{text-decoration-color:currentColor}}
+.spin{animation:spin .9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}.enter{animation:none}*{transition:none!important}}
+.enter{animation:enter .2s var(--ease) both}
+@keyframes enter{from{opacity:0;transform:translateY(4px)}}
+
+/* fields: the New agent window's calm form */
+.fld{display:flex;flex-direction:column;gap:6px}
+.fld .lr{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.fld label,.fld .lab{font-size:15px;font-weight:500;color:var(--ink)}
+.inp{display:block;width:100%;border-radius:12px;border:1px solid var(--line-2);background:var(--field);padding:10px 12px;font-size:15px;color:var(--ink);outline:0;
+  transition:border-color .15s,box-shadow .15s}
+.inp::placeholder{color:var(--faint)}
+.inp:focus{border-color:var(--violet);box-shadow:0 0 0 3px color-mix(in srgb,var(--violet) 22%,transparent)}
+.inp[aria-invalid="true"]{border-color:var(--stop)}
+.inp.ok{border-color:color-mix(in srgb,var(--done) 55%,transparent)}
+.inp:disabled{opacity:.6}
+.inp.mono{font-family:var(--mono);font-size:15px;letter-spacing:.04em}
+.fld .h{font-size:13px;color:var(--faint)}
+.fld .err{font-size:13px;color:var(--stop)}
+
+/* the sign-in methods: one grouped list */
+/* ASSISTANT_LIST (components/assistant/ui/surfaces.ts): a box whose rows are split by full-width hairlines */
+.list{background:var(--card);border:1px solid transparent;border-radius:14px;box-shadow:var(--shadow-box);-webkit-backdrop-filter:var(--blur);backdrop-filter:var(--blur);overflow:hidden}
+.f-center .cardw .list,.acard .list{box-shadow:0 0 0 1px var(--line);background:transparent;-webkit-backdrop-filter:none;backdrop-filter:none}
+.prow{position:relative;display:flex;align-items:center;gap:12px;width:100%;min-height:50px;padding:10px 16px;text-align:left;font-size:15px;font-weight:500;color:var(--ink);transition:background-color .15s}
+.prow + .prow::before{content:"";position:absolute;top:0;left:0;right:0;height:1px;background:var(--line)}
+@media (hover:hover) and (pointer:fine){.prow:hover{background:var(--hover)}}
+.prow:active{transform:scale(.985);transition:transform 100ms ease-out}
+.prow:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.prow:focus-visible{outline-offset:-2px;border-radius:14px}
+.prow .grow{flex:1;min-width:0}
+.prow .chev{color:var(--faint)}
+.pi{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;background:var(--hover-2);flex:none;color:var(--ink)}
+.pi img{width:16px;height:16px}
+.or{display:flex;align-items:center;gap:14px;margin:24px 0;font-size:13px;color:var(--faint)}
+.or::before,.or::after{content:"";height:1px;flex:1;background:var(--line)}
+.after{margin-top:28px;text-align:center;font-size:14px;color:var(--body)}
+
+/* notices */
+.note{display:flex;gap:10px;align-items:flex-start;border-radius:12px;padding:11px 14px;font-size:14px;line-height:1.5}
+.note svg{margin-top:2px}
+.note.stop{background:var(--stop-soft);color:var(--stop)}
+.note.ask{background:var(--ask-soft);color:var(--ask)}
+.note.quiet{background:var(--hover);color:var(--body)}
+.status{display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;color:var(--body);padding:8px 0}
+.status.ok{color:var(--done);font-weight:500}
+.mb16{margin-bottom:16px}
+
+/* NyxID app panel */
+.back{margin-bottom:20px}
+.qrbox{position:relative;width:224px;height:224px;margin:0 auto;border-radius:18px;background:var(--qr-bg);display:grid;place-items:center;box-shadow:0 0 0 1px var(--line),0 12px 30px -18px rgba(20,30,50,.35)}
+button.qrbox{cursor:pointer}
+@media (hover:hover) and (pointer:fine){button.qrbox:hover{box-shadow:0 0 0 2px var(--violet),0 12px 30px -18px rgba(20,30,50,.35)}}
+.qrbox svg.qr{width:196px;height:196px}
+.qrbox .prep{display:flex;align-items:center;gap:8px;font-size:14px;color:#4A505C}
+.code-line{display:flex;align-items:center;justify-content:center;gap:8px}
+.code-big{font-family:var(--mono);font-size:20px;font-weight:500;letter-spacing:.06em}
+.due{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ask);font-weight:500}
+.due::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ask-dot)}
+.endbox{border-radius:14px;padding:20px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px}
+.endbox.stop{background:var(--stop-soft)}
+.endbox.quiet{background:var(--hover)}
+.endbox .t{font-size:15px;font-weight:600}
+.endbox.stop .t{color:var(--stop)}
+.endbox svg.big{width:22px;height:22px}
+.endbox.stop svg.big{color:var(--stop)}
+.endbox.quiet svg.big{color:var(--body)}
+.okmark{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:var(--done-soft);color:var(--done);margin:0 auto}
+.okmark svg{width:22px;height:22px}
+.cmd{display:inline-flex;align-items:center;gap:8px;font-family:var(--mono);font-size:13px;background:var(--hover);border-radius:8px;padding:4px 10px;color:var(--ink)}
+
+/* dialog */
+.scrim{position:fixed;inset:0;z-index:40;background:var(--scrim);display:grid;place-items:center;padding:24px max(16px,env(safe-area-inset-right,0px)) 140px max(16px,env(safe-area-inset-left,0px))}
+.dlg{width:min(420px,100%);background:var(--panel);border:1px solid var(--line);border-radius:18px;box-shadow:0 40px 80px -30px rgba(0,0,0,.5);padding:22px 22px 18px;display:flex;flex-direction:column;gap:8px}
+.dlg h2{font-family:var(--display);font-size:20px;font-weight:600;letter-spacing:-.02em}
+.dlg .f{display:flex;justify-content:flex-end;gap:8px;margin-top:14px;flex-wrap:wrap}
+
+/* MFA badge */
+.mark{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;background:var(--lilac-2);color:var(--violet-deep);margin:0 auto 4px}
+.mark svg{width:22px;height:22px}
+.mark.round{width:64px;height:64px;border-radius:50%;background:var(--hover-2)}
+.mark.round img{width:30px;height:30px}
+
+/* register steps */
+.steps{display:flex;flex-direction:column;gap:22px;margin-bottom:4px}
+.step{display:grid;grid-template-columns:24px minmax(0,1fr);gap:12px}
+.step .n{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--lilac-2);color:var(--violet-deep);font-variant-numeric:tabular-nums;transition:background-color .2s,color .2s}
+.step .n.ok{background:var(--done);color:#fff}
+.step .n svg{width:12px;height:12px;stroke-width:2.6}
+.step .lab{font-size:15px;font-weight:500;margin-bottom:8px;line-height:24px}
+.strength{display:flex;gap:3px;margin-top:8px}
+.strength i{height:3px;flex:1;border-radius:3px;background:var(--hover-2)}
+.strength i.on.w{background:var(--stop)} .strength i.on.f{background:var(--ask-dot)} .strength i.on.s{background:var(--done)}
+.invite-chip{display:flex;align-items:center;gap:10px;border-radius:12px;background:var(--lilac-2);padding:9px 12px;color:var(--violet-deep)}
+.invite-chip .mono{font-size:14px;font-weight:500;letter-spacing:.06em}
+.invite-chip .txt{margin-left:auto;margin-right:-6px}
+.subhead{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.subhead .h3{font-size:16px}
+
+/* approval: progress */
+.prog{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
+.prog li{list-style:none;position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;text-align:center;min-width:0}
+.prog li + li::before{content:"";position:absolute;top:13px;right:calc(50% + 18px);left:calc(-50% + 18px);height:1px;background:var(--line-2)}
+.prog li.done + li::before{background:color-mix(in srgb,var(--done) 60%,transparent)}
+.prog .dot{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:600;background:var(--hover-2);color:var(--faint);font-variant-numeric:tabular-nums}
+.prog li.done .dot{background:var(--done);color:#fff}
+.prog li.now .dot{background:var(--violet-deep);color:var(--btn-fg,#fff)}
+:root[data-theme="dark"] .prog li.now .dot{color:#120F1C}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .prog li.now .dot{color:#120F1C}}
+.prog .dot svg{width:13px;height:13px;stroke-width:2.6}
+.prog .l{font-size:13px;font-weight:500;color:var(--body);line-height:1.3}
+.prog li.now .l{color:var(--ink)}
+.prog .s{font-size:12px;color:var(--faint)}
+.prog li.done .s{color:var(--done)}
+.prog li.now .s{color:var(--violet-deep)}
+.ctx{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;font-size:13px;color:var(--body);background:var(--hover);border-radius:12px;padding:6px 6px 6px 12px}
+.ctx .txt{margin:0}
+
+/* approval: code box + details */
+.codebox{border-radius:14px;box-shadow:0 0 0 1px var(--line);padding:18px 16px;text-align:center}
+.codebox .mono{font-size:28px;font-weight:500;letter-spacing:.14em}
+.codebox .small{margin-top:4px}
+.req{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:4px 8px;font-size:14px}
+.req .k{color:var(--faint)}
+.req .v{font-weight:500;overflow-wrap:anywhere}
+.req .ip{font-family:var(--mono);font-size:13px;color:var(--faint)}
+.drow{display:grid;grid-template-columns:minmax(0,9.5em) minmax(0,1fr);gap:12px;padding:9px 14px;font-size:13px}
+.drow + .drow{border-top:1px solid var(--line)}
+.drow .k{color:var(--faint)}
+.drow .v{color:var(--ink);overflow-wrap:anywhere}
+.drow .v.mono{font-size:12px}
+.drow.stop{background:var(--stop-soft);border-radius:12px}
+.drow.stop .v{color:var(--stop);font-weight:500}
+.drow.ask .v{color:var(--ask);font-weight:500}
+details.disc{border-radius:14px;box-shadow:0 0 0 1px var(--line);overflow:hidden}
+details.disc summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;font-size:14px;color:var(--body);cursor:pointer}
+details.disc summary::-webkit-details-marker{display:none}
+@media (hover:hover) and (pointer:fine){details.disc summary:hover{color:var(--ink);background:var(--hover)}}
+details.disc summary svg{transition:transform .2s var(--ease)}
+details.disc[open] summary svg{transform:rotate(180deg)}
+details.disc .body{border-top:1px solid var(--line)}
+.caution{display:flex;gap:8px;font-size:13px;color:var(--body);line-height:1.5}
+.caution svg{margin-top:2px;color:var(--faint)}
+.caution b{color:var(--stop);font-weight:500}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.actions{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.actions .btn{width:100%}
+
+/* choice cards (radio) */
+.choices{display:grid;gap:10px}
+@media (min-width:520px){.choices.two{grid-template-columns:1fr 1fr}}
+.choice{position:relative;display:flex;flex-direction:column;gap:10px;border-radius:14px;box-shadow:0 0 0 1px var(--line-2);padding:14px;cursor:pointer;text-align:left;transition:box-shadow .15s,background-color .15s}
+@media (hover:hover) and (pointer:fine){.choice:hover{background:var(--hover)}}
+.choice.on{box-shadow:0 0 0 2px var(--violet);background:color-mix(in srgb,var(--violet) 6%,transparent)}
+.choice .top{display:flex;align-items:center;justify-content:space-between}
+.choice .ci{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--hover-2);color:var(--body)}
+.choice.on .ci{background:var(--lilac-2);color:var(--violet-deep)}
+.radio{width:18px;height:18px;border-radius:50%;box-shadow:inset 0 0 0 1.5px var(--line-2);display:grid;place-items:center}
+.choice.on .radio{box-shadow:inset 0 0 0 5px var(--violet-deep)}
+.choice .t{font-size:15px;font-weight:600}
+.choice .d{font-size:14px;color:var(--body);line-height:1.45}
+.choice .x{font-size:13px;color:var(--faint);border-top:1px solid var(--line);padding-top:8px;margin-top:auto}
+.choice.sm{flex-direction:row;align-items:flex-start;gap:10px;padding:12px}
+.choice.sm .t{font-size:14px;font-weight:500}
+.choice.sm .d{font-size:13px}
+
+/* keys */
+.tag{display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:6px;font-size:13px;font-weight:500;white-space:nowrap}
+.tag.ok{background:var(--done-soft);color:var(--done)}
+.tag.warn{background:var(--ask-soft);color:var(--ask)}
+.tag.mute{background:var(--hover-2);color:var(--body)}
+.tag.brand{background:var(--lilac-2);color:var(--violet-deep)}
+.krow{display:flex;flex-direction:column;gap:4px;width:100%;text-align:left;padding:12px 16px;position:relative;transition:background-color .15s}
+.krow + .krow::before{content:"";position:absolute;top:0;left:16px;right:0;height:1px;background:var(--line)}
+@media (hover:hover) and (pointer:fine){.krow:hover{background:var(--hover)}}
+.krow .t{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:500}
+.krow .t .grow{flex:1;min-width:0;overflow-wrap:anywhere}
+.krow .s{font-size:13px;color:var(--body);padding-left:24px}
+.search{position:relative}
+.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--faint)}
+.search .inp{padding-left:36px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 6px 0 10px;border-radius:999px;background:var(--lilac-2);color:var(--violet-deep);font-size:13px;font-weight:500}
+.chip button{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;color:inherit}
+.chip button svg{width:12px;height:12px}
+.svc{display:flex;flex-direction:column;gap:8px;padding:12px 16px}
+.svc + .svc{border-top:1px solid var(--line)}
+.svc .t{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
+.svc ul{display:flex;flex-wrap:wrap;gap:6px;list-style:none;padding-left:24px}
+.svc li{font-size:13px;color:var(--body);border-radius:8px;background:var(--hover);padding:3px 9px}
+.grant{display:flex;gap:12px;align-items:flex-start}
+.grant .ki{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--hover-2);color:var(--body);flex:none}
+.allowbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:14px;font-weight:500}
+dl.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 16px;font-size:14px}
+dl.kv dt{color:var(--faint)}
+dl.kv dd{overflow-wrap:anywhere}
+.otp{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:nowrap}
+.otp input{width:38px;height:48px;text-align:center;font-family:var(--mono);font-size:20px;font-weight:500;text-transform:uppercase;border-radius:10px;border:1px solid var(--line-2);background:var(--field);color:var(--ink);outline:0;transition:border-color .15s,box-shadow .15s;min-width:0}
+.otp input:focus{border-color:var(--violet);box-shadow:0 0 0 3px color-mix(in srgb,var(--violet) 22%,transparent)}
+.otp .dash{color:var(--faint);font-family:var(--mono);font-size:18px;padding:0 2px}
+@media (max-width:420px){.otp input{width:32px;height:44px;font-size:18px}.otp{gap:4px}}
+.bigcode{font-family:var(--mono);font-size:28px;font-weight:500;letter-spacing:.1em;text-align:center}
+
+/* ---------- mockup bar (not part of the design) ---------- */
+.mbar{position:fixed;left:0;right:0;bottom:0;z-index:60;background:var(--bar-bg);color:var(--bar-fg);
+  padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));
+  display:flex;flex-direction:column;gap:8px;font-size:13px;box-shadow:0 -10px 30px -20px rgba(0,0,0,.5)}
+.mbar .r1{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.mbar .lbl{font-size:12px;color:var(--bar-faint);font-weight:500}
+.mbar .seg{display:inline-flex;padding:2px;border-radius:9px;box-shadow:inset 0 0 0 1px var(--bar-line);gap:2px}
+.mbar .seg button{height:26px;padding:0 10px;border-radius:7px;color:var(--bar-faint);font-size:13px}
+.mbar .seg button.on{background:var(--bar-on);color:var(--bar-fg);font-weight:500}
+.mbar select{height:30px;border-radius:8px;border:1px solid var(--bar-line);background:transparent;color:var(--bar-fg);padding:0 8px;font-size:13px;max-width:100%;min-width:0}
+.mbar select option,.mbar select optgroup{color:#1D2026;background:#fff}
+.mbar .grp{display:flex;align-items:center;gap:6px;min-width:0}
+.mbar .grp.grow{flex:1 1 280px}
+.mbar .grp.grow select{flex:1}
+.mbar .nav{width:30px;height:30px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--bar-line);color:var(--bar-fg);display:grid;place-items:center;flex:none}
+.mbar .when{color:var(--bar-faint);font-size:12px;line-height:1.45}
+.mbar .when b{color:var(--bar-fg);font-weight:500}
+.mbar .count{font-variant-numeric:tabular-nums;color:var(--bar-faint);font-size:12px;white-space:nowrap}
+</style>
+
+<div class="sky" aria-hidden="true"></div>
+<div class="stage" id="stage"></div>
+<div id="overlay"></div>
+
+<div class="mbar" role="region" aria-label="Mockup controls">
+  <div class="r1">
+    <div class="grp"><span class="lbl">Theme</span>
+      <div class="seg" role="group" aria-label="Theme"><button type="button" data-theme-set="light">Day</button><button type="button" data-theme-set="dark">Night</button></div>
+    </div>
+    <div class="grp"><label class="lbl" for="layoutSel">Layout</label>
+      <select id="layoutSel">
+        <option value="split">Split card, dithered N mark</option>
+        <option value="left-sky">Left column, NyxID sky</option>
+        <option value="card">Centred card</option>
+        <option value="open">Centred, no card</option>
+      </select>
+    </div>
+    <div class="grp grow"><label class="lbl" for="stateSel">State</label>
+      <button type="button" class="nav" id="prevBtn" aria-label="Previous state"><svg class="i" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg></button>
+      <select id="stateSel"></select>
+      <button type="button" class="nav" id="nextBtn" aria-label="Next state"><svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></button>
+      <span class="count" id="count"></span>
+    </div>
+  </div>
+  <div class="when" id="when"></div>
+</div>
+
+<script>
+(function(){
+/* ---------- icons (Lucide shapes, as the app uses) ---------- */
+const P={
+  chev:'<path d="m9 18 6-6-6-6"/>', down:'<path d="m6 9 6 6 6-6"/>', back:'<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
+  copy:'<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  check:'<path d="M20 6 9 17l-5-5"/>', clock:'<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  alert:'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+  shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+  shieldx:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m14.5 9.5-5 5"/><path d="m9.5 9.5 5 5"/>',
+  key:'<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5"/>',
+  spin:'<path d="M21 12a9 9 0 1 1-6.22-8.56"/>',
+  refresh:'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+  info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  lock:'<rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  mail:'<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+  moon:'<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  finger:'<path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/>',
+  monitor:'<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+  term:'<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>', search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>', ban:'<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
+  scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
+  github:'<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
+  pause:'<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>', play:'<path d="M7 4.5v15l12-7.5z"/>',
+  ban2:'<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>'
+};
+const ic=(n,cls='')=>`<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+const spinI=()=>ic('spin','spin');
+const LOGO={
+  google:'<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 01-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>',
+  github:'<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/></svg>',
+  apple:'<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M17.05 20.28c-.98.95-2.05.88-3.08.4-1.09-.5-2.08-.48-3.24 0-1.44.62-2.2.44-3.06-.4C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.29 2.58-2.34 4.5-3.74 4.25z"/></svg>'
+};
+const NYX='<img src="nyxid-coloured-icon.svg" alt="">';
+
+/* ---------- small builders ---------- */
+const go=(id)=>`data-go="${id}"`;
+function btn(label,o={}){
+  const cls=['btn',o.kind||'tint',o.lg?'lg':'',o.full?'full':''].join(' ');
+  const inner=o.loading?`${spinI()}<span>${label}</span>`:`${o.icon?ic(o.icon):''}<span>${label}</span>`;
+  return `<button type="${o.submit?'submit':'button'}" class="${cls}" ${o.loading?'aria-busy="true"':''} ${o.disabled?'disabled':''} ${o.go?go(o.go):''}>${inner}</button>`;
+}
+function field(o){
+  const id=o.id;
+  const inp=`<input class="inp ${o.mono?'mono':''} ${o.ok?'ok':''}" id="${id}" type="${o.type||'text'}" placeholder="${o.ph||''}" value="${o.value||''}" ${o.invalid?'aria-invalid="true"':''} ${o.disabled?'disabled':''} ${o.inputmode?`inputmode="${o.inputmode}"`:''} autocomplete="${o.ac||'off'}">`;
+  return `<div class="fld">${o.label!==undefined?`<div class="lr"><label for="${id}">${o.label}</label>${o.aside||''}</div>`:''}${inp}${o.extra||''}${o.err?`<p class="err">${o.err}</p>`:''}${o.help?`<p class="h">${o.help}</p>`:''}</div>`;
+}
+const notice=(msg,kind='stop',icon='alert')=>`<div class="note ${kind}" role="alert">${ic(icon)}<span>${msg}</span></div>`;
+const status=(msg,ok)=>`<div class="status ${ok?'ok':''}" role="status">${ok?ic('shield'):spinI()}<span>${msg}</span></div>`;
+const head=(t,s,center)=>`<div class="hd ${center?'center':''}"><h1>${t}</h1>${s?`<p>${s}</p>`:''}</div>`;
+const prow=(icon,label,o={})=>`<button type="button" class="prow" ${o.disabled?'disabled':''} ${o.go?go(o.go):''} aria-label="${label}"><span class="pi">${icon}</span><span class="grow">${label}</span>${ic('chev','chev')}</button>`;
+const PROVIDERS=[['google','Google'],['github','GitHub'],['apple','Apple']];
+function methods(o={}){
+  const rows=[]; let tiles='';
+  if(!o.loading&&!o.loadError){
+    if(o.compact) tiles=`<div class="ptiles">${PROVIDERS.map(([k,n])=>`<button type="button" class="ptile" ${o.disabled?'disabled':''} aria-label="Continue with ${n}" title="Continue with ${n}">${LOGO[k]}</button>`).join('')}</div>`;
+    else PROVIDERS.forEach(([k,n])=>rows.push(prow(LOGO[k],`Continue with ${n}`,{disabled:o.disabled})));
+  }
+  rows.push(prow(NYX,'Continue with the NyxID app',{disabled:o.disabled,go:o.appGo||'app-qr'}));
+  let top='';
+  if(o.loading) top=`<p class="small mb16" role="status">Loading sign-in methods...</p>`;
+  if(o.loadError) top=`<div class="stack s8 mb16"><p class="p" role="alert" style="color:var(--stop)">Could not load sign-in methods.</p><div>${btn('Try again',{kind:'quiet'})}</div></div>`;
+  return `${top}${tiles}<div class="list">${rows.join('')}</div>${o.email?`<div class="or">or</div>${o.form}`:''}`;
+}
+const signUpLine=(dis)=>`<p class="after">Don't have an account? <button type="button" class="lnk" ${dis?'disabled':''} ${go('reg-invite')}>Sign up</button></p>`;
+const signInLine=`<p class="after">Already have an account? <button type="button" class="lnk" ${go('signin')}>Sign in</button></p>`;
+const forgot=`<a class="txt" href="#signin-email" style="margin-right:-9px">Forgot password?</a>`;
+function loginForm(o={}){
+  return `<form class="stack" onsubmit="return false">
+    ${o.error?notice(o.error):''}
+    ${field({id:'em',label:'Email',type:'email',ph:'you@example.com',value:o.filled?'alex@example.com':'',ac:'email',disabled:o.busy})}
+    ${field({id:'pw',label:'Password',type:'password',ph:'Enter your password',value:o.filled?'password123':'',aside:forgot,ac:'current-password',disabled:o.busy})}
+    <div style="margin-top:4px">${btn(o.cta||'Sign in',{lg:true,full:true,submit:true,loading:o.busy})}</div>
+  </form>`;
+}
+
+/* a QR-shaped pattern, the same every time (the real one is drawn from the sign-in link) */
+function qrSvg(){
+  const n=29; let seed=7; const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647};
+  const cells=[];
+  const inFinder=(x,y)=>[[0,0],[n-7,0],[0,n-7]].some(([fx,fy])=>x>=fx-1&&x<fx+8&&y>=fy-1&&y<fy+8);
+  for(let y=0;y<n;y++)for(let x=0;x<n;x++){if(!inFinder(x,y)&&rnd()<.48)cells.push(`M${x} ${y}h1v1h-1z`);}
+  const finder=(fx,fy)=>`<path d="M${fx} ${fy}h7v7h-7zM${fx+1} ${fy+1}v5h5v-5z" fill-rule="evenodd"/><path d="M${fx+2} ${fy+2}h3v3h-3z"/>`;
+  return `<svg class="qr" viewBox="0 0 ${n} ${n}" fill="var(--qr-ink)" shape-rendering="crispEdges" role="img" aria-label="QR code to continue with the NyxID app"><path d="${cells.join('')}"/>${finder(0,0)}${finder(n-7,0)}${finder(0,n-7)}</svg>`;
+}
+
+/* ---------- NyxID app panel ---------- */
+function appPanel(phase,o={}){
+  let body='';
+  const backBtn=`<button type="button" class="txt back" ${go(o.backTo||'signin')} aria-label="Back to all sign-in options">${ic('back')}Back to all sign-in options</button>`;
+  const intro=`<div class="stack s8 center"><h2 class="h2">Continue with the NyxID app</h2><p class="p">Approve this sign-in from a phone that's already signed in to NyxID.</p></div>`;
+  const terminal=(msg,restore,kind='stop',icon='alert')=>`<div class="endbox ${kind} enter" role="status">${ic(icon,'big')}<p class="t">${msg}</p>${btn(restore?'Retry loading account':'Generate new code',{kind:'quiet',icon:'refresh'})}</div>`;
+  if(phase==='requesting') body=status('Generating a sign-in code...');
+  else if(phase==='restoring') body=status('Loading your approved account...');
+  else if(phase==='checking') body=status('Checking your request…');
+  else if(phase==='pending'||phase==='preparing'||phase==='handoff'){
+    const tile=phase==='preparing'?`<div class="qrbox"><span class="prep">${ic('scan')}Preparing QR code...</span></div>`
+      :phase==='handoff'?`<button type="button" class="qrbox" aria-label="Open NyxID app from QR code" ${go('app-handoff-open')}>${qrSvg()}</button>`
+      :`<div class="qrbox">${qrSvg()}</div>`;
+    body=`<div class="stack s20 enter">
+      <div class="qr-wrap">${tile}<div class="qr-info stack s20">
+      ${phase==='handoff'?`<p class="small center">Tap the QR code to open NyxID, or scan it with another device.</p>`:''}
+      <div class="stack s8 center"><p class="small">Manual code</p>
+        <div class="code-line"><span class="code-big">KDTR-7MQX</span>
+          <button type="button" class="icon-btn" id="copyBtn" aria-label="Copy sign-in code" style="box-shadow:inset 0 0 0 1px var(--line-2)">${o.copied?ic('check'):ic('copy')}</button></div></div>
+      <p class="p center">Scan the code, or open <span class="mono url">https://nyxid.ai/login/device</span> on your phone and enter the manual code.</p>
+      <p class="center"><span class="due tnum">Expires in 4:52</span></p>
+    </div></div></div>`;
+  }
+  else if(phase==='denied') body=terminal('Sign-in was rejected');
+  else if(phase==='expired') body=terminal('Code expired - generate a new one','', 'quiet','clock');
+  else if(phase==='used') body=terminal('This code was already used');
+  else if(phase==='error') body=terminal('Device sign-in failed');
+  else if(phase==='restore_error') body=terminal('Device sign-in failed',true);
+  else if(phase==='restricted') body=`<section class="stack s12 center enter" aria-live="polite">
+      <div class="okmark">${ic('check')}</div>
+      <h3 class="h3">Restricted terminal login</h3>
+      <p class="p">This browser remains signed out.</p>
+      <p class="bigcode" data-sensitive>NXL-48QF-ZP2K</p>
+      <p class="p">Terminal command: <span class="cmd">${ic('term')}nyxid login --code</span></p>
+      <p class="small tnum">Expires 14:32</p></section>`;
+  else if(phase==='success') body=status(o.verified?'Identity verified':'Signed in. Redirecting...',true);
+  return `<section aria-labelledby="app-h">${backBtn}${intro}<div style="margin-top:24px">${body}</div></section>`;
+}
+
+/* ---------- MFA ---------- */
+function mfa(o={}){
+  const sub=o.session?'Verification was submitted. Confirm your session to continue.':o.cookie?'Your social sign-in needs one more verification step.':'Enter your authenticator code or a single-use recovery code';
+  return `<div class="stack s24">
+    <div class="stack s8 center"><div class="mark">${ic('shield')}</div><h1 class="h2" style="font-size:24px;letter-spacing:-.03em">MFA verification</h1><p class="p">${sub}</p></div>
+    <form class="stack" onsubmit="return false">
+      ${o.error?notice(o.error):''}
+      ${field({id:'mfa',label:o.recovery?'Recovery code':'Authenticator code',ph:o.recovery?'Paste a recovery code':'000000',mono:true,inputmode:o.recovery?'text':'numeric',ac:'one-time-code',disabled:o.session,value:o.value||''})}
+      <div><button type="button" class="txt" ${o.session?'disabled':''} ${go(o.recovery?'mfa':'mfa-recovery')}>${o.recovery?'Use an authenticator code':'Use a recovery code'}</button></div>
+      <div class="stack s8">${btn(o.session?'Retry session check':'Verify',{lg:true,full:true,submit:true,loading:o.busy})}${btn('Back to Login',{kind:'quiet',full:true,lg:true,go:'signin'})}</div>
+    </form>
+    <div class="stack s12" style="border-top:1px solid var(--line);padding-top:22px">
+      <p class="p center">You can also sign in by approving from your NyxID app.</p>
+      <div class="list">${prow(NYX,'Continue with the NyxID app',{go:'mfa-app'})}</div>
+    </div>
+  </div>`;
+}
+
+/* ---------- register ---------- */
+function regMethods(o={}){
+  const n1=o.valid?`<span class="n ok">${ic('check')}</span>`:`<span class="n">1</span>`;
+  const invite=o.open?'':`<div class="step"><div>${n1}</div><div>
+      <p class="lab">Enter your invite code</p>
+      ${field({id:'inv',ph:'NYX-XXXXXXXX',mono:true,value:o.valid?'NYX-7KQ2M9XA':'',ok:o.valid,invalid:o.missing})}
+      ${o.missing?`<p class="err" style="font-size:13px;color:var(--stop);margin-top:8px">An invite code is required to use NyxID at this time.</p>`:''}
+      <p class="small" style="margin-top:8px">NyxID is in closed beta. <a class="lnk" href="https://discord.gg/QMvcs8UQBW" target="_blank" rel="noopener noreferrer" style="color:var(--violet-deep)">Join our Discord</a> to request an invite code.</p>
+    </div></div>`;
+  const rows=PROVIDERS.map(([k,n])=>prow(LOGO[k],`Continue with ${n}`)).join('')+prow(ic('mail'),'Continue with Email',{go:'reg-email'});
+  const choose=o.open?`<div class="list">${rows}</div>`:`<div class="step"><div><span class="n">2</span></div><div><p class="lab">Choose how to sign up</p><div class="list">${rows}</div></div></div>`;
+  return `${head('Create your account','Start securing your digital identity')}<div class="steps">${invite}${choose}</div>${signInLine}`;
+}
+function regEmail(o={}){
+  const s=o.strength||0; const lv=s<=2?'w':s<=4?'f':'s'; const lbl=s<=2?'Weak':s<=4?'Fair':'Strong';
+  const bar=s?`<div><div class="strength" role="progressbar" aria-valuemin="0" aria-valuemax="6" aria-valuenow="${s}" aria-label="Password strength: ${lbl}">${[0,1,2,3,4,5].map(i=>`<i class="${i<s?'on '+lv:''}"></i>`).join('')}</div><p class="small" style="margin-top:4px">${lbl}</p></div>`:'';
+  return `<div class="subhead"><button type="button" class="icon-btn" style="box-shadow:inset 0 0 0 1px var(--line-2)" aria-label="Back to sign-up methods" ${go('reg-invite-valid')}>${ic('back')}</button>
+      <div><h2 class="h3">Email registration</h2><p class="small">Create your account with email and password</p></div></div>
+    <div class="invite-chip mb16">${ic('lock')}<span class="mono">NYX-7KQ2M9XA</span><button type="button" class="txt" ${go('reg-invite-valid')}>Edit</button></div>
+    <form class="stack" onsubmit="return false">
+      ${o.error?notice(o.error):''}
+      ${field({id:'rn',label:'Full Name',ph:'John Doe',value:o.filled?'Alex Morgan':'',ac:'name'})}
+      ${field({id:'re',label:'Email',type:'email',ph:'you@example.com',value:o.filled?'alex@example.com':'',ac:'email'})}
+      <div class="pw-pair">${field({id:'rp',label:'Password',type:'password',ph:'Min 8 characters',value:o.filled?'Sunrise-42':'',ac:'new-password',extra:bar})}
+      ${field({id:'rc',label:'Confirm Password',type:'password',ph:'Re-enter your password',value:o.filled?'Sunrise-42':'',ac:'new-password'})}</div>
+      <div style="margin-top:4px">${btn('Create Account',{lg:true,full:true,submit:true,loading:o.busy})}</div>
+    </form>${signInLine}`;
+}
+function confirmName(){
+  return `${head('Choose your NyxID display name')}
+    <form class="stack" onsubmit="return false">
+      ${field({id:'dn',label:'Display name',value:'Alex Morgan',help:'You can change this later in Settings.'})}
+      <div class="row" style="justify-content:flex-end;gap:8px;margin-top:4px">${btn('Skip',{kind:'quiet'})}${btn('Save and continue',{submit:true})}</div>
+    </form>`;
+}
+
+/* ---------- approval pages ---------- */
+const USER='<b>Alex Morgan</b> · alex@example.com';
+function progress(step,completed,reviewing){
+  const names=['Verify request','Choose access','Scope & approval'];
+  return `<nav aria-label="Approval steps"><ol class="prog">${names.map((n,i)=>{
+    const done=completed>i&&!(reviewing&&step===i+1); const now=step===i+1;
+    const s=now&&completed>i?'Reviewing':completed>i?'Completed':completed===i?'In progress':'Pending';
+    return `<li class="${done?'done':''} ${now?'now':''}" ${now?'aria-current="step"':''}><span class="dot">${done?ic('check'):i+1}</span><span class="l"><span class="sr">Step ${i+1}: </span>${n}</span><span class="s">${s}</span></li>`;}).join('')}</ol></nav>`;
+}
+function aHead(flow,sub){
+  return `<header class="stack s12 center"><div class="mark round">${NYX}</div><div class="stack s8"><h1 class="h2" style="font-size:24px;letter-spacing:-.03em">Approve ${flow==='agent'?'Agent Key':'device'} login</h1>${sub?`<p class="p">${sub}</p>`:''}</div></header>`;
+}
+function previewPanel(o={}){
+  const warnOrigin=o.warn?`<div class="drow stop"><span class="k">Started from</span><span class="v">a different website (phish-example.net)</span></div>`:'';
+  const warnTz=o.warn?`<div class="drow ask" style="border-radius:12px;box-shadow:0 0 0 1px var(--line)"><span class="k">Timezone</span><span class="v">America/New_York · differs from this device</span></div>`:'';
+  const rows=[['Status','Pending'],['Location','Singapore, SG'],['Network','Same network as this browser'],['Requested','Just now · 28 Nov 2026, 14:27'],['Reported model','Not provided'],['Reported client','nyxid CLI 0.34.0'],['Platform','macOS'],['Form factor','Desktop'],...(o.warn?[]:[['Timezone','Asia/Singapore']]),['Locale','en-SG'],['Screen','1512 × 982 · 2× scale'],['Processor','10 logical processors'],['Memory','16 GB'],['Raw user agent','nyxid/0.34.0 (darwin; arm64)',1]];
+  return `<section class="stack s12" aria-label="Request details">
+    <div class="codebox" data-sensitive><span class="sr">User code: </span><p class="mono">KDTR-7MQX</p><p class="small tnum" ${o.low?'style="color:var(--ask)"':''}>${o.low?'Expires in 0:48':'Expires in 4:41'}</p></div>
+    <p class="req"><span class="k">Requester</span><span class="v">Alex's MacBook Pro</span><span class="ip">203.0.113.24</span></p>
+    ${warnOrigin}${warnTz}
+    <details class="disc" ${o.open?'open':''}><summary>Request details ${ic('down')}</summary><div class="body">${rows.map(([k,v,m])=>`<div class="drow"><span class="k">${k}</span><span class="v ${m?'mono':''}">${v}</span></div>`).join('')}</div></details>
+  </section>`;
+}
+const caution=`<div class="caution">${ic('info')}<p>Only approve if you started this sign-in. <b>If anything looks unfamiliar, reject it.</b></p></div>`;
+const cancelReq=`<button type="button" class="txt" ${go('appr-denied')}>Cancel request</button>`;
+const ctxLine=`<div class="ctx"><span>Alex's MacBook Pro · <span class="mono">KDTR-7MQX</span> · <span class="tnum">287s</span></span><button type="button" class="txt" ${go('appr-details')}>Review request</button></div>`;
+function identityCard(o={}){
+  const keep=!!o.keep;
+  const opt=(on,icon,t,d)=>`<button type="button" class="choice sm ${on?'on':''}" aria-pressed="${on}" ${o.mfa?'disabled':''}><span class="ci" style="width:30px;height:30px">${ic(icon)}</span><span class="stack s8" style="gap:2px"><span class="t">${t}</span><span class="d">${d}</span></span></button>`;
+  const inner=o.mfa?`<form class="stack" onsubmit="return false">
+      ${field({id:'imfa',label:'Authenticator code',ph:'000000',mono:true,ac:'one-time-code'})}
+      <div><button type="button" class="txt">Use a recovery code</button></div>
+      ${btn('Verify & continue',{full:true,lg:true,submit:true,go:'appr-access'})}</form>`
+    :methods({email:true,appGo:'appr-review',form:`<form class="stack" onsubmit="return false">
+      ${field({id:'iem',label:'Email',type:'email',ac:'username'})}
+      ${field({id:'ipw',label:'Password',type:'password',aside:forgot,ac:'current-password'})}
+      ${btn('Sign in & continue',{full:true,lg:true,submit:true,go:'appr-mfa'})}</form>`});
+  return `<div class="stack" style="border-top:1px solid var(--line);padding-top:20px">
+    <div class="stack s8" style="gap:4px"><h3 class="h3">Verify your identity</h3><p class="p">Choose how to use this browser. You’ll choose the requesting device’s access next.</p></div>
+    <div class="choices two" role="group" aria-label="Browser sign-in">${opt(!keep,'finger','Only for this request','Finish without signing in to this browser.')}${opt(keep,'monitor','Keep me signed in','Also sign in to NyxID in this browser.')}</div>
+    ${inner}</div>`;
+}
+function approvalCard(inner,o={}){
+  return `<div class="acard ${o.narrow?'narrow':''}"><div class="in">${inner}</div>${o.signedIn?`<footer class="afoot"><span>Approving as ${USER}</span><button type="button" class="txt" ${go('appr-review-out')}>${o.changeAcct?'Change account':'Sign out of this browser'}</button></footer>`:''}</div><p class="byline">Device login by NyxID</p>`;
+}
+function apprStep1(o={}){
+  const enter=`<form class="stack" onsubmit="return false">
+      <div class="otp" role="group" aria-label="User code">${[...'KDTR7MQX'].map((c,i)=>`${i===4?'<span class="dash" aria-hidden="true">-</span>':''}<input aria-label="User code character ${i+1}" maxlength="1" value="${o.typed?c:''}">`).join('')}</div>
+      ${btn('Continue',{full:true,lg:true,submit:true,disabled:!o.typed,go:'appr-review-out',loading:o.busy})}</form>`;
+  if(o.enter) return aHead(o.flow,'Enter the code shown on your device or terminal.')+progress(1,0)+(o.hintErr?notice('The link contains an unknown permission filter: "repo:admin".'):'')+enter;
+  const tail=o.loading?`<p class="p">Verifying your identity…</p>`:o.signedOut?identityCard(o):`<div class="pair">${btn('Continue',{lg:true,go:'appr-access'})}${btn('Deny request',{kind:'deny',lg:true,go:'appr-denied'})}</div>`;
+  return aHead(o.flow,'Match this code with the one on your requesting device.')+progress(1,o.reviewing?2:0,o.reviewing)+previewPanel(o)+caution+tail;
+}
+function apprAccess(o={}){
+  const full=`<label class="choice ${o.mode!=='agent'?'on':''}"><input type="radio" name="acc" class="sr" ${o.mode!=='agent'?'checked':''}><span class="top"><span class="ci">${ic('shield')}</span><span class="radio"></span></span><span class="stack s8" style="gap:2px"><span class="t">Full account access</span><span class="d">Your account and organization permissions.</span></span><span class="x">For a device you trust with your account.</span></label>`;
+  const agent=`<label class="choice ${o.mode==='agent'?'on':''}"><input type="radio" name="acc" class="sr" ${o.mode==='agent'?'checked':''}><span class="top"><span class="ci">${ic('key')}</span><span class="radio"></span></span><span class="stack s8" style="gap:2px"><span class="t">Restricted Agent Key</span><span class="d">Only the access included in the key you choose.</span></span><span class="x">Use an existing key or create a new one.</span></label>`;
+  return aHead(o.flow,'Choose what the requesting device can access.')+progress(2,1)+ctxLine+`<section class="stack">
+    <div class="stack s8" style="gap:4px"><h2 class="h3">Choose access</h2><p class="p">Choose the access this device should receive.</p></div>
+    <div class="choices ${o.flow==='agent'?'':'two'}">${o.flow==='agent'?'':full}${agent}</div>
+    ${o.legacy?`<p class="note ask" role="alert">${ic('alert')}<span>This legacy request cannot receive an Agent Key. Start a capable request, or explicitly choose full account access.</span></p>`:''}
+    <div class="actions">${btn('Continue to approval',{lg:true,disabled:o.legacy,go:o.mode==='agent'?'appr-keys':'appr-full'})}${cancelReq}</div></section>`;
+}
+function apprFull(){
+  return aHead('device','Choose what the requesting device can access.')+progress(3,2)+ctxLine+`<section class="stack">
+    <div class="stack s8" style="gap:4px"><h2 class="h3">Scope & approval</h2><p class="small">Full account access · No scope configuration needed.</p></div>
+    <p class="p">Approve full account access for the requesting device. Its session can refresh until it expires or you revoke it in Settings.</p>
+    <div class="actions">${btn('Approve full account access',{lg:true,go:'appr-approved'})}${cancelReq}</div></section>`;
+}
+function picker(){
+  return `<div class="stack s12">
+    <div class="search">${ic('search')}<input class="inp" id="permq" placeholder="Search permissions & connections" aria-label="Search permissions"></div>
+    <div class="row between wrap"><p class="small">Find keys that include these permissions. Matching keys may grant more access.</p></div>
+    <div class="chips"><span class="chip">GitHub: Read repositories<button type="button" aria-label="Remove GitHub: Read repositories">${ic('x')}</button></span><span class="chip">Gmail: Read mail<button type="button" aria-label="Remove Gmail: Read mail">${ic('x')}</button></span><button type="button" class="txt" style="margin-left:0">Clear filters</button></div>
+  </div>`;
+}
+function apprKeys(o={}){
+  const key=(name,tag,meta)=>`<button type="button" class="krow" ${go('appr-key-review')} aria-label="${name}"><span class="t">${ic('key')}<span class="grow">${name}</span>${tag}</span><span class="s">${meta}</span></button>`;
+  const list=o.none?`<p class="p">No matching Agent Key. Create one with the requested access or edit the filters.</p>`:`<div class="list" role="group" aria-label="Matching Agent Keys">${key('CLI Agent','<span class="tag ok">Exact match</span>','Alex Morgan · Read and write · 2 services')}${key('Research helper','<span class="tag warn">Matched + 2 extras</span>','Alex Morgan · Read only · All services')}</div>`;
+  return aHead(o.flow,'Choose what the requesting device can access.')+progress(3,2)+ctxLine+`<section class="stack">
+    <div class="stack s8" style="gap:4px"><h2 class="h3">Scope & approval</h2><p class="small">Scope optional · Select permissions to find a matching key.</p></div>
+    ${picker()}
+    ${o.problem?notice('Unknown permissions or services: repo:admin. Remove them or clear the filters. ','ask'):''}
+    <div class="row between"><h3 class="h3" style="font-size:14px">Choose an existing Agent Key</h3><span class="small tnum">${o.none?'0 matches':'2 matches'}</span></div>
+    ${list}
+    <div class="actions">${btn('Create new Agent Key',{lg:true,go:'appr-new-key',disabled:o.problem})}${cancelReq}</div>
+    <p class="small">The requester suggested creating a new key. You can also choose a matching existing key.</p></section>`;
+}
+function apprKeyReview(){
+  return aHead('device','Choose what the requesting device can access.')+progress(3,2)+ctxLine+`<section class="stack" aria-label="Authorize access">
+    <div><button type="button" class="txt" ${go('appr-keys')}>${ic('back')}Change key</button></div>
+    <div class="grant"><span class="ki">${ic('key')}</span><div class="stack s8" style="gap:2px;min-width:0"><div class="row wrap"><h3 class="h3">CLI Agent</h3><span class="tag mute">Existing key</span></div><p class="small">Alex Morgan · No expiry</p></div></div>
+    <div class="list"><div class="allowbar"><span>Allow this device to access</span><span class="tag ok">Exact match</span></div>
+      <div class="svc"><span class="t">${LOGO.github}GitHub</span><ul><li>Read repositories</li><li>Read issues</li></ul></div>
+      <div class="svc"><span class="t">${ic('mail')}Gmail · alex@example.com</span><ul><li>Read mail</li></ul></div></div>
+    <details class="disc"><summary>Customize ${ic('down')}</summary><div class="body stack" style="padding:14px">
+      <dl class="kv"><dt>Effective permissions</dt><dd>Read and write</dd><dt>Services</dt><dd>GitHub, Gmail</dd><dt>Nodes</dt><dd>None</dd><dt>Rate limit</dt><dd>Default</dd><dt>Key expiry</dt><dd>No expiry</dd></dl>
+      ${field({id:'credexp',label:'Login credential expiry (blank: 90 days, bounded by key expiry)',type:'datetime-local'})}
+      <p class="small">A new login credential will be issued for this key. The key's existing secret and other consumers are unaffected. Revoke this login credential on the key's Login credentials section, or revoke the key to invalidate all its credentials.</p>
+    </div></details>
+    <div class="actions">${btn('Approve access with this key',{lg:true,go:'appr-approved'})}${cancelReq}</div></section>`;
+}
+function apprNewKey(){
+  return aHead('device','Choose what the requesting device can access.')+progress(3,2)+ctxLine+`<section class="stack">
+    <div><button type="button" class="txt" ${go('appr-keys')}>${ic('back')}Back to matching keys</button></div>
+    <div class="grant"><span class="ki">${ic('key')}</span><div class="stack s8" style="gap:2px"><div class="row wrap"><h3 class="h3">CLI Agent</h3><span class="tag brand">Creates new key</span></div><p class="small">Alex Morgan · No expiry</p></div></div>
+    ${field({id:'kname',label:'Name',value:'CLI Agent'})}
+    <div class="fld"><label for="kowner">Owner</label><select class="inp" id="kowner"><option>Personal</option><option>Northwind (organization)</option></select></div>
+    <div class="list"><div class="allowbar"><span>Requested access filters</span><span class="tag mute">2 selected</span></div>
+      <div class="svc"><span class="t">${LOGO.github}GitHub</span><ul><li>Read repositories</li></ul></div>
+      <div class="svc"><span class="t">${ic('mail')}Gmail · Choose account</span><ul><li>Read mail</li></ul></div></div>
+    <p class="note ask">${ic('alert')}<span>Complete the highlighted access selections, or edit the filters in Customize.</span></p>
+    ${field({id:'kexp',label:'Key expiry',type:'date',help:'Dates expire at the end of the selected day (23:59:59 UTC).'})}
+    <div class="actions">${btn('Create & continue',{lg:true,go:'appr-approved'})}${cancelReq}</div></section>`;
+}
+function apprEnd(kind,o={}){
+  if(kind==='expired') return `<section class="stack s20 center" role="status"><div class="mark round" style="width:48px;height:48px;color:var(--body)">${ic('clock')}</div>
+      <div class="stack s8"><h1 class="h2" style="font-size:24px;letter-spacing:-.03em">Request expired</h1><p class="p">Get a new code from the device or terminal you’re signing in to, then enter it here.</p></div>${btn('Enter a new code',{lg:true,full:true,go:'appr-enter'})}</section>`;
+  const ok=kind==='approved';
+  return aHead(o.flow)+`<section class="stack s12 center" role="status" style="padding:8px 0">
+    <div class="okmark" ${ok?'':'style="background:var(--stop-soft);color:var(--stop)"'}>${ic(ok?'shield':'shieldx')}</div>
+    <h2 class="h3">${ok?'Approved — return to the requesting device':'Request denied'}</h2>
+    <p class="p">${ok?'The requester can now receive the approved credential.':'This request cannot be approved. Start a new login on the requesting device.'}</p>
+    ${o.verified?`<p class="small">${o.keep?'You are also signed in to NyxID in this browser.':'Identity verified only for this request. No browser sign-in was created.'}</p>`:''}</section>`;
+}
+function stepUp(){
+  return `<div class="acard narrow"><div class="in"><div class="stack s8 center"><div class="mark">${ic('shield')}</div><h1 class="h2">Verify this session</h1><p class="p">Enter your authenticator code or a single-use recovery code</p></div>
+    <form class="stack" onsubmit="return false">${field({id:'su',label:'Authenticator code',ph:'000000',mono:true,ac:'one-time-code'})}<div><button type="button" class="txt">Use a recovery code</button></div>
+    <div class="row" style="justify-content:flex-end;gap:8px">${btn('Cancel',{kind:'quiet'})}${btn('Verify & continue',{submit:true})}</div></form></div></div>`;
+}
+
+/* ---------- one-time login code ---------- */
+function codePage(inner){
+  return `<div class="acard"><div class="in"><header class="stack s12 center"><div class="mark round">${NYX}</div><h1 class="h2" style="font-size:24px;letter-spacing:-.03em">One-time login code</h1></header>${inner}</div></div>`;
+}
+const acctLine=`<div class="ctx"><span>Alex Morgan</span><button type="button" class="txt" ${go('code-out')}>Sign out of this browser</button></div>`;
+const permsDl=`<dl class="kv"><dt>Owner</dt><dd>Personal</dd><dt>Scopes</dt><dd>Read and write</dd><dt>Services</dt><dd>GitHub, Gmail</dd><dt>Nodes</dt><dd>None</dd><dt>Rate limit</dt><dd>Default</dd><dt>Key expiry</dt><dd>No expiry</dd></dl>`;
+
+/* ---------- states ---------- */
+const S=[];
+const add=(group,id,label,when,page,render)=>S.push({group,id,label,when,page,render});
+// Sign in
+add('Sign in','signin','Sign-in choices','The default /login: email sign-in is off unless the server turns it on. Social rows show only for providers the server has turned on.','auth',()=>head('Welcome back','Sign in to your account')+methods()+signUpLine());
+add('Sign in','signin-loading','Loading sign-in methods','Before the server settings arrive. Only the NyxID app row shows.','auth',()=>head('Welcome back','Sign in to your account')+methods({loading:true})+signUpLine());
+add('Sign in','signin-load-error','Could not load sign-in methods','The server settings failed to load.','auth',()=>head('Welcome back','Sign in to your account')+methods({loadError:true})+signUpLine());
+/* With email sign-in on, Google, GitHub and Apple share one row of logo buttons and the form sits below. */
+const emailScreen=(f,dis)=>head('Welcome back','Sign in to your account')+methods({email:true,compact:true,disabled:dis,form:loginForm(f)})+signUpLine(dis);
+add('Sign in','signin-email','With email and password','Email sign-in is turned on for this server (EMAIL_AUTH_ENABLED, off by default), or the link has ?enable_email=true.','auth',()=>emailScreen({}));
+add('Sign in','signin-busy','Signing in','Sign in pressed: the button spins and every row is disabled.','auth',()=>emailScreen({filled:true,busy:true},true));
+add('Sign in','signin-wrong','Wrong email or password','The server refused the password. The message comes from the server.','auth',()=>emailScreen({filled:true,error:'Invalid email or password'}));
+add('Sign in','signin-social-error','Social sign-in error','?error=social_auth_registration_closed. Six other keys show shorter messages in the same box.','auth',()=>head('Welcome back','Sign in to your account')+`<div class="mb16" data-testid="social-error">${notice('No NyxID account found for this social login. Registration requires an invite code — please register with email and your invite code first, then sign in with your social account using the same email address to link it.')}</div>`+methods()+signUpLine());
+add('Sign in','signin-mfa-expired','Verification expired','?mfa=expired, after a two-factor step timed out.','auth',()=>`<div class="mb16">${notice('Your verification expired. Please sign in again.','ask','clock')}</div>`+head('Welcome back','Sign in to your account')+methods()+signUpLine());
+// App
+const APP=[['app-generating','Generating a sign-in code','requesting','Right after "Continue with the NyxID app".'],['app-preparing','Preparing QR code','preparing','The code exists; the QR picture is still being drawn.'],['app-qr','QR and manual code','pending','Waiting for approval on the phone. The countdown is live.'],['app-copied','Manual code copied','pending','After the copy button. The tick returns to the copy icon after 1.5 s.',{copied:true}],['app-handoff','On a phone: tap the QR','handoff','Touch screens only, with a native app link ready.'],['app-handoff-open','"Open NyxID app?" dialog','handoff','After tapping the QR on a phone. Opens the app in a new tab; this tab keeps waiting.'],['app-checking','Checking your request','checking','The countdown reached zero; checking with the server.'],['app-restoring','Loading your approved account','restoring','Approved on the phone; loading the account here.'],['app-success','Signed in','success','Approved. The page moves on to the assistant.'],['app-denied','Sign-in was rejected','denied','Someone pressed Reject on the phone.'],['app-expired','Code expired','expired','Nobody approved in time.'],['app-used','Code already used','used','The code was used on another tab or device.'],['app-error','Device sign-in failed','error','Any other failure. The message comes from the server.'],['app-restore-error','Could not load the account','restore_error','Approved, but loading the account failed.'],['app-restricted','Restricted terminal login','restricted','The phone approved a restricted terminal login. This browser stays signed out.']];
+APP.forEach(([id,label,phase,when,o])=>add('NyxID app',id,label,when,'auth',()=>appPanel(phase,o||{})));
+// MFA
+add('Two-factor','mfa','Authenticator code','After a password sign-in on an account with two-factor turned on.','auth',()=>mfa());
+add('Two-factor','mfa-recovery','Recovery code','After "Use a recovery code".','auth',()=>mfa({recovery:true}));
+add('Two-factor','mfa-social','After social sign-in','?mfa=required: Google, GitHub or Apple sign-in still needs the code.','auth',()=>mfa({cookie:true}));
+add('Two-factor','mfa-error','Wrong code','The server refused the code.','auth',()=>mfa({error:'Invalid verification code',value:'482913'}));
+add('Two-factor','mfa-session','Confirm your session','The code was accepted but the session check failed. The field locks.','auth',()=>mfa({session:true}));
+add('Two-factor','mfa-app','Approve from the app instead','"Continue with the NyxID app" pressed on the two-factor screen.','auth',()=>appPanel('pending',{backTo:'mfa'}));
+// Register
+add('Sign up','reg-invite','Invite code, empty','/register while invites are required (the default).','auth',()=>regMethods());
+add('Sign up','reg-invite-valid','Invite code accepted','The code matches NYX- plus 8 or more letters or digits.','auth',()=>regMethods({valid:true}));
+add('Sign up','reg-invite-missing','Invite code missing','A sign-up choice pressed with the invite field empty.','auth',()=>regMethods({missing:true}));
+add('Sign up','reg-open','No invite needed','Invites turned off on the server: no numbered steps.','auth',()=>regMethods({open:true}));
+add('Sign up','reg-email','Email registration','"Continue with Email". Slides in from the right; Escape goes back.','auth',()=>regEmail());
+add('Sign up','reg-email-filled','Filled, strength bar','Password typed: six-part strength bar with Weak, Fair or Strong.','auth',()=>regEmail({filled:true,strength:5}));
+add('Sign up','reg-email-error','Registration error','The server refused the sign-up. The message comes from the server.','auth',()=>regEmail({filled:true,strength:3,error:'An account with this email already exists'}));
+add('Sign up','reg-name','Choose display name','?confirm_name=provider, after a social sign-up.','auth',()=>confirmName());
+// Approve device
+add('Approve device','appr-enter','Enter the code','/login/device with no code in the link.','approve',()=>approvalCard(apprStep1({enter:true})));
+add('Approve device','appr-enter-typed','Code typed','Eight characters entered; Continue is ready.','approve',()=>approvalCard(apprStep1({enter:true,typed:true})));
+add('Approve device','appr-link-error','Link with a bad hint','The link carries an unknown preference hint. Shown as an error above the code.','approve',()=>approvalCard(apprStep1({enter:true,hintErr:true})));
+add('Approve device','appr-review-out','Review, signed out','Code previewed. Not signed in here yet: verify your identity first.','approve',()=>approvalCard(apprStep1({signedOut:true})));
+add('Approve device','appr-review-keep','Review, keep me signed in','"Keep me signed in" chosen before signing in.','approve',()=>approvalCard(apprStep1({signedOut:true,keep:true})));
+add('Approve device','appr-mfa','Review, two-factor','Password or social sign-in done; the account has two-factor.','approve',()=>approvalCard(apprStep1({signedOut:true,mfa:true})));
+add('Approve device','appr-verifying','Verifying your identity','The browser is checking an existing sign-in.','approve',()=>approvalCard(apprStep1({loading:true})));
+add('Approve device','appr-review','Review, signed in','Signed in here: Continue or Deny request.','approve',()=>approvalCard(apprStep1({}),{signedIn:true}));
+add('Approve device','appr-details','Request details open, with warnings','The request started on another website and the timezone differs. Under a minute left.','approve',()=>approvalCard(apprStep1({open:true,warn:true,low:true,reviewing:true}),{signedIn:true}));
+add('Approve device','appr-access','Choose access','Step 2. Full account access is picked by default for device logins.','approve',()=>approvalCard(apprAccess({}),{signedIn:true}));
+add('Approve device','appr-access-agent','Choose access, Agent Key','Restricted Agent Key picked.','approve',()=>approvalCard(apprAccess({mode:'agent'}),{signedIn:true}));
+add('Approve device','appr-access-legacy','Old request, no Agent Key','An older CLI request that cannot receive an Agent Key.','approve',()=>approvalCard(apprAccess({mode:'agent',legacy:true}),{signedIn:true}));
+add('Approve device','appr-full','Approve full account access','Step 3 for full account access.','approve',()=>approvalCard(apprFull(),{signedIn:true}));
+add('Approve device','appr-keys','Matching Agent Keys','Step 3 for an Agent Key: filter by permission, pick a key or create one.','approve',()=>approvalCard(apprKeys({}),{signedIn:true}));
+add('Approve device','appr-keys-none','No matching key','The filters match no key; an unknown permission blocks Create.','approve',()=>approvalCard(apprKeys({none:true,problem:true}),{signedIn:true}));
+add('Approve device','appr-key-review','Review a key','A key picked: what the device can reach, plus Customize.','approve',()=>approvalCard(apprKeyReview(),{signedIn:true}));
+add('Approve device','appr-new-key','Create a new key','"Create new Agent Key": the key draft with the requested access.','approve',()=>approvalCard(apprNewKey(),{signedIn:true}));
+add('Approve device','appr-approved','Approved','After approving. Only-for-this-request sign-in.','approve',()=>approvalCard(apprEnd('approved',{verified:true})));
+add('Approve device','appr-denied','Request denied','After Deny request or Cancel request, or when the requester gave up.','approve',()=>approvalCard(apprEnd('denied')));
+add('Approve device','appr-expired','Request expired','The request ran out of time.','approve',()=>approvalCard(apprEnd('expired'),{narrow:true}));
+add('Approve device','appr-stepup','Verify this session','Approving needs a fresh two-factor check on this session.','approve',()=>stepUp());
+add('Approve device','agent-access','Agent Key login: choose access','/login/agent-key. Same pages with "Approve Agent Key login"; only the Agent Key choice.','approve',()=>approvalCard(apprAccess({flow:'agent',mode:'agent'}),{signedIn:true}));
+// One-time code
+add('One-time code','code-out','Signed out','/login/code before signing in.','approve',()=>codePage(`<div>${btn('Approve on this computer',{lg:true,full:true,go:'code-choose'})}</div>`));
+add('One-time code','code-choose','Pick the access','Signed in: choose Restricted Agent Key or Full account session.','approve',()=>codePage(`${acctLine}<div class="stack s12"><p class="p">Anyone with this code can redeem the selected access once, within five minutes. Restricted Agent Key access is recommended.</p><div class="pair">${btn('Restricted Agent Key',{lg:true,go:'code-keys'})}${btn('Full account session',{kind:'quiet',lg:true,go:'code-account'})}</div></div>`));
+add('One-time code','code-account','Confirm full account access','"Full account session" pressed.','approve',()=>codePage(`${acctLine}<section class="stack"><h2 class="h3">Confirm full account access</h2><p class="p">This code grants a refreshable account session with your account, services, credentials, and organization permissions.</p><div class="row" style="justify-content:flex-end;gap:8px">${btn('Back',{kind:'quiet',go:'code-choose'})}${btn('Generate account login code',{go:'code-issued'})}</div></section>`));
+add('One-time code','code-keys','Choose an Agent Key','"Restricted Agent Key" pressed: pick a key or create one.','approve',()=>codePage(`${acctLine}<section class="stack"><h2 class="h3">Choose an Agent Key</h2>
+  <div class="list"><label class="krow" style="cursor:pointer"><span class="t"><input type="radio" name="mk" checked style="accent-color:var(--violet-deep)"><span class="grow">CLI Agent</span><span class="tag mute">Personal</span></span><span class="s">Read and write · GitHub, Gmail · No expiry</span></label><label class="krow" style="cursor:pointer"><span class="t"><input type="radio" name="mk" style="accent-color:var(--violet-deep)"><span class="grow">Research helper</span><span class="tag mute">Personal</span></span><span class="s">Read only · All services · Expires 31 Dec 2026</span></label><label class="krow" style="cursor:pointer"><span class="t"><input type="radio" name="mk" style="accent-color:var(--violet-deep)"><span class="grow">Create a new key</span></span></label></div>
+  <div class="row" style="justify-content:flex-end">${btn('Review permissions',{go:'code-confirm'})}</div></section>`));
+add('One-time code','code-confirm','Confirm permissions','A key picked: check its permissions and set an expiry.','approve',()=>codePage(`${acctLine}<section class="stack"><h2 class="h3">Confirm effective permissions</h2>${permsDl}<p class="small">A new login credential will be issued for this key. The key's existing secret and other consumers are unaffected.</p>${field({id:'cexp',label:'Login credential expiry (blank: 90 days, bounded by key expiry)',type:'datetime-local'})}<div class="row wrap" style="justify-content:flex-end;gap:8px">${btn('Back',{kind:'quiet',go:'code-keys'})}${btn('Cancel',{kind:'quiet',go:'code-choose'})}${btn('Generate restricted login code',{go:'code-issued'})}</div></section>`));
+add('One-time code','code-issued','Code ready','The code is shown once and lasts five minutes.','approve',()=>codePage(`${acctLine}<section class="stack s12 center" aria-live="polite"><h2 class="h3">One-time terminal login</h2><p class="bigcode" data-sensitive>NXL-48QF-ZP2K</p><p class="small tnum">Expires 14:32</p><p><span class="cmd">${ic('term')}nyxid login --code</span></p><div>${btn('Cancel code',{kind:'quiet',icon:'ban'})}</div></section>`));
+add('One-time code','code-redeemed','Code redeemed','The terminal used the code. Revoke ends that login.','approve',()=>codePage(`${acctLine}<section class="stack"><h2 class="h3">Login redeemed</h2><dl class="kv"><dt>Device</dt><dd>Alex's MacBook Pro</dd><dt>IP address</dt><dd>203.0.113.24 (verified)</dd><dt>Redeemed</dt><dd>28 Nov 2026, 14:29</dd><dt>Access</dt><dd>Restricted Agent Key</dd></dl><div class="row wrap" style="gap:8px">${btn('Revoke login',{kind:'deny',icon:'shieldx'})}${btn('Generate another code',{kind:'quiet',go:'code-choose'})}</div></section>`));
+add('One-time code','code-closed','Code closed','Cancelled, or expired unused.','approve',()=>codePage(`${acctLine}<section class="stack"><h2 class="h3">Login code closed</h2>${notice('Could not update login status. Try again.')}<div>${btn('Generate another code',{kind:'quiet',go:'code-choose'})}</div></section>`));
+
+/* ---------- frame ---------- */
+const themeBtn=()=>`<button type="button" class="icon-btn" id="pubTheme" aria-label="Switch day and night">${ic(curTheme()==='dark'?'sun':'moon')}</button>`;
+const footer=`<div class="foot"><a class="gh" href="https://github.com/ChronoAIProject/NyxID" target="_blank" rel="noopener noreferrer">${ic('github')}View source on GitHub</a><p class="legal">By continuing, you agree to NyxID's <a href="#signin">Terms of Service</a> and<br> <a href="#signin">Privacy Policy</a>.</p></div>`;
+const brand=`<a class="brand" href="#signin">${NYX}<span>NyxID</span></a>`;
+function frame(st,content){
+  if(st.page==='approve') return `<div class="f-approve">${content}</div>`;
+  const L=layout;
+  const slot=`<div class="slot"><div class="enter">${content}</div></div>`;
+  if(L==='split'){
+    return `<div class="f-split"><div class="split"><canvas aria-hidden="true"></canvas><div class="side"><div class="side-in"><div class="side-brand"><div class="formw">${brand}</div></div><div class="topbar end">${themeBtn()}</div><div class="mid"><div class="formw">${slot}</div></div>${footer}</div></div><div class="aura"><button type="button" class="aura-pause" id="auraPause" aria-pressed="false" aria-label="Pause the animation">${ic('pause')}</button></div></div></div>`;
+  }
+  if(L==='left-sky'){
+    const art=`<div class="art sky-art" aria-hidden="true"><span class="ring"></span><span class="ring r2"></span>${NYX}</div>`;
+    return `<div class="f-left"><div class="col"><div class="topbar">${brand}${themeBtn()}</div><div class="mid"><div class="formw">${slot}</div></div>${footer}</div>${art}</div>`;
+  }
+  if(L==='card') return `<div class="f-center"><div class="topbar">${brand}${themeBtn()}</div><div class="mid"><div class="cardw">${slot}</div></div>${footer}</div>`;
+  return `<div class="f-center f-open"><div class="topbar"><span></span>${themeBtn()}</div><div class="mid"><div class="formw"><div class="open-brand">${brand}</div>${slot}</div></div>${footer}</div>`;
+}
+
+/* ---------- the dithered NyxID mark ----------
+   A grid of 3 px cells. Each cell's tone mixes a drifting glow field with the NyxID mark, then an 8x8 Bayer
+   matrix rounds it to one of three inks. Inside the mark a soft light slowly circles and follows the pointer,
+   so the dots shift across the letterform while its shape holds still. */
+const BAYER=[0,32,8,40,2,34,10,42,48,16,56,24,50,18,58,26,12,44,4,36,14,46,6,38,60,28,52,20,62,30,54,22,3,35,11,43,1,33,9,41,51,19,59,27,49,17,57,25,15,47,7,39,13,45,5,37,63,31,55,23,61,29,53,21].map(v=>(v+.5)/64);
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+const D={raf:0,paused:false,t0:0,last:0,lean:{x:0,y:0,tx:0,ty:0}};
+D.markImg=new Image(); D.markImg.onload=()=>{if(D.canvas&&D.canvas.isConnected)prepare()}; D.markImg.src='nyxid-icon-white.svg';
+const hex=h=>[1,3,5].map(i=>parseInt(h.slice(i,i+2),16));
+const sm=(a,b,x)=>{const t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t)};
+function prepare(){
+  const c=D.canvas; if(!c||!c.isConnected)return;
+  const box=c.parentElement.getBoundingClientRect(), cell=3;
+  const W=Math.max(1,Math.round(box.width/cell)), H=Math.max(1,Math.round(box.height/cell));
+  c.width=W; c.height=H; D.W=W; D.H=H; D.ctx=c.getContext('2d'); D.data=D.ctx.createImageData(W,H);
+  const cs=getComputedStyle(document.documentElement); D.inks=[0,1,2].map(i=>hex(cs.getPropertyValue(`--dither-${i}`).trim()));
+  D.mask=new Float32Array(W*H);
+  const im=D.markImg;
+  if(im.complete&&im.naturalWidth){
+    // centre the mark in the open space (the .aura box), never under the form card
+    const ar=c.parentElement.querySelector('.aura').getBoundingClientRect();
+    const fx=(ar.left-box.left)/cell, fy=(ar.top-box.top)/cell, fw=ar.width/cell, fh=ar.height/cell;
+    const iw=im.naturalWidth||1, ih=im.naturalHeight||1, wide=iw/ih>1.5;
+    const k=Math.min(fw*(wide?.8:.56)/iw,fh*(wide?.5:.56)/ih), dw=Math.round(iw*k), dh=Math.round(ih*k);
+    const x0=Math.round(fx+(fw-dw)/2), y0=Math.round(fy+(fh-dh)/2), size=Math.max(dw,dh);
+    const o=document.createElement('canvas'); o.width=W; o.height=H; const oc=o.getContext('2d',{willReadFrequently:true});
+    oc.filter='blur(0.7px)'; oc.drawImage(im,x0,y0,dw,dh);
+    let px=null; try{px=oc.getImageData(0,0,W,H).data}catch(e){}
+    if(px)for(let k=0;k<W*H;k++)D.mask[k]=px[k*4+3]/255;
+    D.mark={cx:(x0+dw/2)/W,cy:(y0+dh/2)/H,r:size/Math.min(W,H)};
+  }
+  if(!D.t0)D.t0=performance.now();
+  draw(performance.now());
+}
+function draw(now){
+  const {W,H,data}=D; if(!data)return; const d=data.data, ink=D.inks, t=(now-D.t0)/1000;
+  const dev=still.matches?1:1-Math.pow(1-Math.min(1,t/1.1),3);   // develops once, over 1.1 s
+  const dark=curTheme()==='dark', A=dark?.72:.55, lx=D.lean.x, ly=D.lean.y, mk=D.mark||{cx:.7,cy:.5,r:.4};
+  const blobs=[[.2+.08*Math.sin(t*.21),.34+.06*Math.cos(t*.17),.36,.5*A],[.6+.1*Math.cos(t*.13),.16+.07*Math.sin(t*.19),.3,.4*A],[.88+.05*Math.sin(t*.23+1),.84+.05*Math.cos(t*.15),.28,.36*A],[.36+.09*Math.cos(t*.11+2),.14+.08*Math.sin(t*.14),.22,.28*A]];
+  // the light inside the mark: a slow circle, pulled toward the pointer
+  const hx=mk.cx+.16*Math.cos(t*.35)+lx*3, hy=mk.cy+.12*Math.sin(t*.35)+ly*3;
+  const sheen=((t/11)%1)*1.8-.4;
+  for(let y=0;y<H;y++){const v=y/H; for(let x=0;x<W;x++){
+    const u=x/W, k=y*W+x; let f=dark?.04:.02;
+    for(let b=0;b<4;b++){const B=blobs[b],dx=u-B[0]-lx,dy=v-B[1]-ly;f+=B[3]*Math.exp(-(dx*dx+dy*dy)/(B[2]*B[2]))}
+    const m=D.mask[k];
+    const lit=Math.exp(-((u-hx)*(u-hx)+(v-hy)*(v-hy))/.05);
+    const markVal=(dark?.64:.56)+.45*lit;
+    let val=f*(1-m)+markVal*m;
+    val+=.07*Math.exp(-Math.pow(u*.55+v*.45-sheen,2)/.006);           // a sheen crosses every 11 s
+    val*=dev;
+    const s=Math.max(0,Math.min(1,val))*2, lo=Math.floor(s), q=Math.min(2,lo+((s-lo)>BAYER[(y&7)*8+(x&7)]?1:0));
+    const c=ink[q], i=k*4; d[i]=c[0];d[i+1]=c[1];d[i+2]=c[2];d[i+3]=255;
+  }}
+  D.ctx.putImageData(data,0,0);
+}
+function loop(now){
+  D.raf=0; if(!D.canvas||!D.canvas.isConnected)return;
+  const L=D.lean; L.x+=(L.tx-L.x)*.06; L.y+=(L.ty-L.y)*.06;
+  if(now-D.last>40){D.last=now;draw(now)}                       // about 24 frames a second
+  if(!D.paused&&!still.matches&&!document.hidden)D.raf=requestAnimationFrame(loop);
+}
+function startDither(){
+  if(D.raf)cancelAnimationFrame(D.raf); D.raf=0; D.t0=0;
+  D.canvas=document.querySelector('.split > canvas'); if(D.ro)D.ro.disconnect();
+  if(!D.canvas)return;
+  D.ro=new ResizeObserver(()=>{prepare();fitSoon()}); D.ro.observe(D.canvas.parentElement);
+  prepare(); syncPause();
+  if(!D.paused&&!still.matches)D.raf=requestAnimationFrame(loop);
+}
+function syncPause(){const b=document.getElementById('auraPause');if(!b)return;b.setAttribute('aria-pressed',String(D.paused));b.setAttribute('aria-label',D.paused?'Play the animation':'Pause the animation');b.innerHTML=ic(D.paused?'play':'pause');b.hidden=still.matches}
+document.addEventListener('pointermove',e=>{
+  if(e.pointerType!=='mouse'||!D.canvas||!D.canvas.isConnected)return; const r=D.canvas.getBoundingClientRect();
+  D.lean.tx=((e.clientX-r.left)/r.width-.5)*.08; D.lean.ty=((e.clientY-r.top)/r.height-.5)*.08;
+});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&D.canvas&&D.canvas.isConnected&&!D.paused&&!still.matches&&!D.raf)D.raf=requestAnimationFrame(loop)});
+still.addEventListener('change',()=>{if(D.canvas&&D.canvas.isConnected)startDither()});
+
+/* Fit the card's column: measure what everything needs at full size; if that is more than the card's height,
+   scale the whole column down to fit. */
+function fitSide(){
+  const side=document.querySelector('.split .side'), inn=side&&side.querySelector('.side-in'); if(!inn)return;
+  inn.style.transform=''; inn.style.width=''; inn.style.height='';
+  const mid=inn.querySelector('.mid'), fw=mid.querySelector('.formw'), cs=getComputedStyle(mid);
+  const others=inn.clientHeight-mid.offsetHeight;
+  const need=others+fw.offsetHeight+parseFloat(cs.paddingTop)+parseFloat(cs.paddingBottom), avail=side.clientHeight;
+  if(need>avail+1&&avail>0){
+    const z=Math.max(.5,avail/need);
+    inn.style.width=(side.clientWidth/z)+'px'; inn.style.height=(avail/z)+'px'; inn.style.transform=`scale(${z})`;
+  }
+}
+let fitRaf=0; const fitSoon=()=>{cancelAnimationFrame(fitRaf);fitRaf=requestAnimationFrame(fitSide)};
+addEventListener('resize',fitSoon);
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(fitSoon);
+const fitRO=new ResizeObserver(fitSoon);
+
+/* ---------- controls ---------- */
+const store={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}}};
+let layout=store.get('nyx-login-layout')||'split'; if(!['split','left-sky','card','open'].includes(layout)) layout='split';
+const root=document.documentElement;
+function curTheme(){const t=root.getAttribute('data-theme');if(t)return t;return matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}
+function setTheme(t){root.setAttribute('data-theme',t);store.set('nyx-login-theme',t);syncTheme();render()}
+function syncTheme(){document.querySelectorAll('[data-theme-set]').forEach(b=>b.classList.toggle('on',b.dataset.themeSet===curTheme()))}
+const savedTheme=store.get('nyx-login-theme'); if(savedTheme) root.setAttribute('data-theme',savedTheme);
+const sel=document.getElementById('stateSel'), lay=document.getElementById('layoutSel');
+let lastG=null,og=null;
+S.forEach(s=>{if(s.group!==lastG){og=document.createElement('optgroup');og.label=s.group;sel.appendChild(og);lastG=s.group}const o=document.createElement('option');o.value=s.id;o.textContent=s.label;og.appendChild(o)});
+lay.value=layout;
+function current(){const h=location.hash.slice(1);return S.find(s=>s.id===h)||S[0]}
+function render(){
+  const st=current();
+  const stage=document.getElementById('stage');
+  /* keep the frame (and the glow's motion) when only the form changes */
+  const key=st.page==='approve'?'approve':`${layout}|${curTheme()}`;
+  const slotEl=stage.querySelector('.slot');
+  if(st.page!=='approve'&&stage.dataset.key===key&&slotEl){slotEl.innerHTML=`<div class="enter">${st.render()}</div>`}
+  else{stage.innerHTML=frame(st,st.render());stage.dataset.key=key;startDither()}
+  sel.value=st.id;
+  const i=S.indexOf(st);
+  document.getElementById('count').textContent=`${i+1} of ${S.length}`;
+  document.getElementById('when').innerHTML=`<b>${st.group}: ${st.label}.</b> ${st.when}${st.page==='approve'?' Approval pages keep their own plain frame in every layout.':''}`;
+  const ov=document.getElementById('overlay');
+  ov.innerHTML=st.id==='app-handoff-open'?`<div class="scrim"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlgT"><h2 id="dlgT">Open NyxID app?</h2><p class="p">Open this login in the app without scanning. Review and approve it, then return to this browser tab.</p><div class="f">${btn('Cancel',{kind:'quiet',go:'app-handoff'})}${btn('Open NyxID app',{})}</div></div></div>`:'';
+  document.title='NyxID Sign-in Mockup';
+  const fwEl=document.querySelector('.split .side .mid .formw'); fitRO.disconnect(); if(fwEl)fitRO.observe(fwEl);
+  fitSide();
+}
+function show(id){if(location.hash.slice(1)===id)render();else location.hash=id}
+sel.addEventListener('change',()=>show(sel.value));
+lay.addEventListener('change',()=>{layout=lay.value;store.set('nyx-login-layout',layout);render()});
+document.getElementById('prevBtn').addEventListener('click',()=>{const i=S.indexOf(current());show(S[(i-1+S.length)%S.length].id)});
+document.getElementById('nextBtn').addEventListener('click',()=>{const i=S.indexOf(current());show(S[(i+1)%S.length].id)});
+document.querySelectorAll('[data-theme-set]').forEach(b=>b.addEventListener('click',()=>setTheme(b.dataset.themeSet)));
+document.addEventListener('click',e=>{
+  const g=e.target.closest('[data-go]'); if(g&&!g.disabled){e.preventDefault();show(g.dataset.go);return}
+  if(e.target.closest('#auraPause')){D.paused=!D.paused;syncPause();if(!D.paused&&!D.raf)D.raf=requestAnimationFrame(loop);return}
+  if(e.target.closest('#pubTheme')){setTheme(curTheme()==='dark'?'light':'dark');return}
+  if(e.target.closest('#copyBtn')){show('app-copied');setTimeout(()=>{if(current().id==='app-copied')show('app-qr')},1500)}
+  const ch=e.target.closest('.choice'); if(ch&&!ch.disabled){const grp=ch.parentElement;grp.querySelectorAll('.choice').forEach(c=>{c.classList.toggle('on',c===ch);if(c.hasAttribute('aria-pressed'))c.setAttribute('aria-pressed',c===ch)})}
+});
+document.addEventListener('keydown',e=>{if(e.target.matches('input,select,textarea'))return;if(e.key==='ArrowRight')document.getElementById('nextBtn').click();if(e.key==='ArrowLeft')document.getElementById('prevBtn').click()});
+document.addEventListener('input',e=>{if(e.target.closest('.otp')&&e.target.value){const ins=[...e.target.closest('.otp').querySelectorAll('input')];const n=ins[ins.indexOf(e.target)+1];if(n)n.focus()}});
+addEventListener('hashchange',render);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if(!root.getAttribute('data-theme')){syncTheme();render()}});
+syncTheme();render();
+})();
+</script>

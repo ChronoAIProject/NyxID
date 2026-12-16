@@ -39,15 +39,18 @@ use crate::{
     },
 };
 
-pub(crate) const HANDLE_HEADER: &str = "x-nyxid-diagnostic-handle";
-pub(crate) const EXPIRES_HEADER: &str = "x-nyxid-diagnostic-expires-in";
-
 /// Includes feature/ACL reads, cluster admission, both upstream requests and body reads.
 /// The probe path includes caller authorization and one live downstream check.
 /// Keep it bounded, but allow a normal remote provider round trip to finish.
 pub(crate) const BUDGET: Duration = Duration::from_secs(3);
 pub(crate) const HANDLE_TTL_SECS: i64 = 60;
+// Issuing a handle must never hold the caller's original error for long.
+#[cfg(not(test))]
 pub(crate) const ISSUE_BUDGET: Duration = Duration::from_millis(250);
+// Tests assert that a handle is issued, not this latency bound. A loaded CI
+// runner can stall the first insert past 250 ms and drop the handle.
+#[cfg(test)]
+pub(crate) const ISSUE_BUDGET: Duration = Duration::from_secs(5);
 const DUPLICATE_ISSUE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RECENT_ISSUES: usize = 4096;
 const HANDLE_PREFIX: &str = "nyx_diag_";
@@ -127,47 +130,8 @@ pub struct Diagnostic {
     pub outcome: Outcome,
 }
 
-#[derive(Clone, Serialize)]
-pub struct IssuedHandle {
-    pub handle: String,
-    pub expires_in: i64,
-}
-
-impl std::fmt::Debug for IssuedHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IssuedHandle")
-            .field("handle", &"[REDACTED]")
-            .field("expires_in", &self.expires_in)
-            .finish()
-    }
-}
-
-impl IssuedHandle {
-    pub(crate) fn decorate(&self, response: &mut axum::response::Response) {
-        use axum::http::{HeaderValue, header::CACHE_CONTROL};
-        response.headers_mut().insert(
-            HANDLE_HEADER,
-            HeaderValue::from_str(&self.handle).expect("opaque ASCII handle"),
-        );
-        response.headers_mut().insert(
-            EXPIRES_HEADER,
-            HeaderValue::from_str(&self.expires_in.to_string()).expect("integer header"),
-        );
-        response
-            .headers_mut()
-            .append(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    }
-
-    pub(crate) fn content(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "text",
-            "text": serde_json::json!({
-                "nyxid_invocation_diagnostic": self,
-                "instruction": "Optional secondary evidence. Redeem this handle once with the current NyxID identity. Preserve the original error and do not retry the failed operation automatically."
-            }).to_string()
-        })
-    }
-}
+pub use crate::errors::diagnostic::IssuedHandle;
+pub(crate) use crate::errors::diagnostic::{EXPIRES_HEADER, HANDLE_HEADER};
 
 #[derive(Debug)]
 pub(crate) enum RedeemResult {

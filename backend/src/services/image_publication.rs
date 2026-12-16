@@ -514,7 +514,7 @@ pub(crate) async fn prepare(
         prepared.identity = identity;
         prepared.mime = file.content_type().into();
         prepared.name = file.label().into();
-        prepared.bytes = bytes.into();
+        prepared.bytes = bytes::Bytes::from_owner(bytes);
         prepared._reservation = Some(reservation);
     }
     if action == "preview"

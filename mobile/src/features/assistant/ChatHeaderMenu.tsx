@@ -21,7 +21,10 @@ import {
   useWindowDimensions,
 } from "react-native";
 import type { LucideIcon } from "lucide-react-native";
-import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
 import { FloatingCapsule } from "../../components/FloatingControl";
 import { FLOATING_CONTROL_SIZE } from "../../components/floatingControlTokens";
 import { FLOATING_SURFACE_SHADOW } from "../../components/workspace/workspaceFloatingSurface";
@@ -29,6 +32,7 @@ import { useReducedMotion } from "../../lib/accessibility/useReducedMotion";
 import { useAppLanguage } from "../../i18n/LanguageProvider";
 import { useTheme } from "../../theme/ThemeContext";
 import { fonts } from "../../theme/designTokens";
+import { useLaunchSurfaceCover } from "../../lib/performance/launchSurface";
 
 const MENU_WIDTH = 240;
 const MENU_MARGIN = 8;
@@ -224,6 +228,7 @@ export function ChatHeaderMenu({
   }, [reducedMotion, placement, progress]);
 
   const menu = disabled ? undefined : placement;
+  const releaseLaunchSurface = useLaunchSurfaceCover(!!menu);
   const modalRequest = menu?.generation ?? dismissRequest.current;
   const menuWidth = menu
     ? Math.min(MENU_WIDTH, width - menu.right - insets.left - MENU_MARGIN)
@@ -263,7 +268,10 @@ export function ChatHeaderMenu({
         statusBarTranslucent
         navigationBarTranslucent
         onRequestClose={() => closeMenu()}
-        onDismiss={() => finishDismissal(modalRequest)}
+        onDismiss={() => {
+          releaseLaunchSurface();
+          finishDismissal(modalRequest);
+        }}
         onShow={() => {
           if (menu && menu.generation === generation.current) {
             setPresented(true);
@@ -378,14 +386,20 @@ export function ChatHeaderMenu({
                         >
                           <option.Icon size={19} color={colors.textPrimary} />
                           <Text
-                            style={[styles.label, { color: colors.textPrimary }]}
+                            style={[
+                              styles.label,
+                              { color: colors.textPrimary },
+                            ]}
                           >
                             {option.label}
                           </Text>
                           {option.badge ? (
                             <Text
                               numberOfLines={1}
-                              style={[styles.badge, { color: option.badgeColor }]}
+                              style={[
+                                styles.badge,
+                                { color: option.badgeColor },
+                              ]}
                             >
                               {option.badge}
                             </Text>

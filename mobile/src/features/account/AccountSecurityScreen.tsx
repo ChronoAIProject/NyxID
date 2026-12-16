@@ -35,6 +35,7 @@ import { AccountOrganizations } from "./AccountOrganizations";
 import { sessionDeviceLabel } from "./sessionDevice";
 import { formatSessionDate } from "./SessionDetailScreen";
 import { disableMfaSchema } from "../../lib/api/accountSecurityTransport";
+import { ResendVerificationEmail } from "../auth/ResendVerificationEmail";
 
 type PrivateAction = "setup" | "confirm" | "disable" | "copy" | "share";
 type Feedback = { message: string; tone: "error" | "info" | "success" };
@@ -391,6 +392,8 @@ export function AccountSecurityScreen() {
                 }
                 value={profile.data.email}
               />,
+              !profile.data.email_verified && <ResendVerificationEmail key={profile.data.id}
+                email={profile.data.email} settings disabled={!isConnected} />,
               <SettingsRow
                 key="name"
                 label={t("Display name")}

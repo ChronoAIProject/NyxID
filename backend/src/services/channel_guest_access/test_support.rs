@@ -120,6 +120,7 @@ pub(super) async fn start_guest_with_input(
         meta_grant: None,
         text_completeness: None,
         org_origin: None,
+        sender_id: None,
         display_name: None,
         conversation_label: None,
         followed: false,

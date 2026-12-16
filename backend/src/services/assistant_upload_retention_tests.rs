@@ -137,7 +137,7 @@ async fn read(
     owner: &str,
     conversation: &str,
     id: &str,
-) -> AppResult<(String, Vec<u8>)> {
+) -> AppResult<(String, zeroize::Zeroizing<Vec<u8>>)> {
     Box::pin(uploads::owner_read(
         &state.db,
         &state.encryption_keys,
@@ -216,7 +216,11 @@ async fn current_policy_shortening_refuses_reads_before_sweep_and_refresh() {
     )
     .await;
     assert_eq!(
-        read(&state, &owner, &thread, &id).await.unwrap().1,
+        read(&state, &owner, &thread, &id)
+            .await
+            .unwrap()
+            .1
+            .as_slice(),
         b"abcdefgh"
     );
     refresh(&state.db, &state.upload_retention).await.unwrap();

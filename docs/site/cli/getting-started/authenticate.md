@@ -139,7 +139,7 @@ Approval issues a new login credential bound to the selected key. Selecting an e
 
 `nyxid whoami` and `nyxid status` identify **Authentication: Agent Key**. The key's live scopes, service and node restrictions, bindings, rate limits, and expiry remain authoritative. Credentials cannot outlive a key's expiry. Rejected credentials fail without refreshing or switching identities; `nyxid session refresh` exits with code 3 because Agent Key sessions do not refresh.
 
-Identity output includes the credential's hostname/profile label. `status` then lists the account, AI services, API keys, and nodes; sections denied by the key's scope display "unavailable with this key's scope". JSON output includes an `auth` object and uses `null` for unavailable sections. A missing local credential prompts reauthorization for that profile; a server rejection still fails the command.
+`status` for a saved Agent Key login includes the credential's hostname/profile label and lists available AI services, API keys, and nodes. It shows the account section and scope-denied sections as unavailable. JSON output includes an `auth` object and uses `null` for unavailable sections. Explicit and environment Agent Keys receive a credential-type refusal for `status`. A missing local credential prompts reauthorization for that profile, and a server rejection still fails the command.
 
 `nyxid logout --profile home-agent` attempts bounded server revocation and clears the matching local login, reporting whether revocation succeeded. A newer concurrent login is preserved. In the web console, open the key's **Login credentials** section to revoke a specific CLI login. Revoking or rotating the key invalidates every credential issued under it. Revocation and expiry take effect on subsequent authenticated requests. Abandoned approvals expire after a 60-second delivery window and their credentials are revoked automatically; a browser-owned device handoff uses the fixed five-minute deadline described above. A parent created for an abandoned request remains as key configuration with no disclosed primary secret; cleanup revokes only that request's child so another approved consumer remains usable.
 
@@ -154,6 +154,27 @@ nyxid doctor     # diagnose connectivity / config problems
 nyxid session status --output json # current session deadlines
 nyxid session list                 # account sessions and expiry warnings
 ```
+
+`nyxid whoami` uses the [credential order above](#non-interactive-credentials).
+With an Agent Key, it prints the owner subject ID, parent key ID, the key's
+scopes and service grants, and active status. Table output goes to stderr.
+`nyxid whoami --output json` writes the [seven-field identity](/docs/cli/getting-started/authenticate#agent-key-identity)
+to stdout. A saved Agent Key now returns this common identity object. Update
+the backend before the CLI. Success exits 0. A refused explicit or environment
+key exits 1, and a saved Agent Key rejected with HTTP 401 exits 3. Other
+server refusals exit 1. For a rejected key, ask the key owner to check its
+validity or renew it. For an access denial, ask the owner to review the grant.
+If the key reaches its rate limit, wait and retry or ask the owner to check its
+configured limit.
+
+### Agent Key identity
+
+`nyxid whoami` uses `GET /api/v1/users/me?view=identity` with an Agent Key.
+The response contains `id`, `credential_type`
+(`agent_key`), `agent_key_id`, `scopes`, `allow_all_services`,
+`allowed_service_ids`, and `status`. See the
+[API reference](https://github.com/ChronoAIProject/NyxID/blob/dev/docs/API.md#get-apiv1usersme)
+for the response and authority requirements.
 
 ## Account-session lifetime and unattended work
 

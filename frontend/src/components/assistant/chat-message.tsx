@@ -13,8 +13,11 @@ import { useAccountPanel } from "@/hooks/use-account-panel";
 import { isAssistantShellRoute } from "@/lib/assistant/account-panel-search";
 import { CAPACITY_ACKNOWLEDGEMENT, formatCapacityWait } from "@/lib/assistant/capacity-wait";
 import { billingError } from "@/lib/assistant/billing-error";
+import { CreditContext } from "@/hooks/use-credit-notice";
+import { CreditActions } from "./credit-notice";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  createContext,
   memo,
   useCallback,
   useContext,
@@ -23,6 +26,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
   type UIEvent,
 } from "react";
@@ -61,7 +65,7 @@ import {
   decisionTitle,
   groupDecisions,
 } from "@/lib/assistant/turn-decisions";
-import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
+import type { NyxAgentAcknowledgement, ServiceToolOutcome } from "@/schemas/assistant-nyxagent";
 import { MachineToolCard } from "./machine-tool-card";
 import { MessageCopyAction } from "./message-copy-action";
 import { MessageTime } from "./message-time";
@@ -204,6 +208,34 @@ function toolFailureCopy(
       return translateUi("The tool reported an error.");
     default:
       return translateUi("This step did not complete. No additional error details are available.");
+  }
+}
+
+function serviceOutcomeLabel(outcome: ServiceToolOutcome, t = translateUi): string {
+  if (outcome.downstream_status != null) {
+    return outcome.error_code
+      ? `HTTP ${outcome.downstream_status} · ${outcome.error_code}`
+      : `HTTP ${outcome.downstream_status}`;
+  }
+  switch (outcome.stage) {
+    case "policy_refusal":
+      return t("Refused by policy");
+    case "invalid_request":
+      return t("Invalid request");
+    case "connection_unavailable":
+      return t("Connection unavailable");
+    case "transport_unreachable":
+      return t("Service unreachable");
+    case "transport_unknown":
+      return t("Outcome unknown");
+    case "response_body":
+      return t("Response unreadable");
+    case "turn_stopped":
+      return t("Turn stopped");
+    case "downstream":
+      return t("Downstream response");
+    default:
+      return t("Outcome unavailable");
   }
 }
 
@@ -517,6 +549,11 @@ function TurnSummary({ message, selectedDecisionId }: { readonly message: ChatMe
                   <span className="break-words pl-5 text-destructive opacity-70">
                     {toolFailureCopy(tool.failure, tool.name)}{!recovery && translateUi(" The assistant can continue after a failed step.")}</span>
                 ) : null}
+                {tool.serviceOutcome ? (
+                  <span className="break-words pl-5 font-mono text-12 text-text-tertiary">
+                    {serviceOutcomeLabel(tool.serviceOutcome, translateUi)}
+                  </span>
+                ) : null}
                 {recovery ? (
                   <span className="break-words pl-5">
                     {translateUi("Confirmed saves linked by NyxBot to this failure ({{saved}} of {{total}}).", {
@@ -758,6 +795,13 @@ function ConversationMessageFooter({
   );
 }
 
+/**
+ * The face shown beside each reply (DESIGN.md "Chat heading": a 24 px
+ * avatar in a 30 px column). Chat pages that talk to one agent provide it;
+ * without a provider replies take the full width as before.
+ */
+export const ReplyAvatarContext = createContext<ReactNode>(null);
+
 export function ChatMessageBubble({
   message,
   contentOverride,
@@ -780,6 +824,8 @@ export function ChatMessageBubble({
   useUiTranslation();
   const streaming = message.status === "streaming";
   const handoffController = useContext(NyxBotHandoffContext);
+  const replyAvatar = useContext(ReplyAvatarContext);
+  const credit = useContext(CreditContext);
   const capacityNote = streaming && message.systemNote === "capacity_wait";
   const [retrying, setRetrying] = useState(false);
   const [retryConfirmed, setRetryConfirmed] = useState(false);
@@ -814,7 +860,7 @@ export function ChatMessageBubble({
   if (message.role === "user") {
     return (
       <div className="group/message ml-auto flex min-w-0 max-w-[90%] flex-col items-end gap-1 sm:max-w-[78%]">
-        <UserMessageBubble className="max-w-full text-16 [overflow-wrap:anywhere]">
+        <UserMessageBubble className="max-w-full px-[15px] py-2.5 text-16 [overflow-wrap:anywhere]">
           {message.steering && (
             <p className="mb-1 text-13" role="note">{translateUi("Steering ·")}{" "}
               {translateUi(steeringNotice(message.steering.code, message.steering.outcome))}
@@ -866,7 +912,8 @@ export function ChatMessageBubble({
   const toolStartedAt = message.turnStatus?.phase === "tool"
     ? message.turnStatus.toolStartedAt
     : undefined;
-  const billing = message.status === "error" ? billingError(message.errorCode) : undefined;
+  const insufficient = message.errorCode === "insufficient_credits" && credit !== undefined;
+  const billing = message.status === "error" ? billingError(message.errorCode, credit?.own_key) : undefined;
   const errorMessage = billing?.message ?? message.error;
   const showFeedback = Boolean(
     feedbackEnabled &&
@@ -883,6 +930,7 @@ export function ChatMessageBubble({
       data-system-note={capacityNote ? "capacity_wait" : undefined}
       className="group/message flex items-start gap-2.5"
     >
+      {replyAvatar ? <div aria-hidden="true" data-reply-avatar="" className="flex w-[30px] shrink-0 justify-start pt-0.5">{replyAvatar}</div> : null}
       <div className="min-w-0 w-full pt-0.5">
         {message.continuedAfterRestart && (
           <p role="note" className="mb-1 text-13 text-muted-foreground">
@@ -918,13 +966,15 @@ export function ChatMessageBubble({
             <div className={BANNER_ROW}>
               <CircleAlert aria-hidden className="h-3.5 w-3.5 shrink-0" />
               <div className="min-w-0">
-                {billing ? <p className="font-medium">{billing.title}</p> : null}
-                <p>{errorMessage}</p>
+                {billing ? <p className="font-medium">{translateUi(billing.title)}</p> : null}
+                <p>{billing ? translateUi(billing.message) : errorMessage}</p>
               </div>
             </div>
           </div>
         ) : null}
-        {billing?.openBilling ? (
+        {billing?.openBilling && insufficient ? (
+          credit && <CreditActions ownKey={credit.own_key} />
+        ) : billing?.openBilling ? (
           <BillingRemedy />
         ) : null}
         {message.status === "error" && message.errorDetail ? (
@@ -1108,12 +1158,12 @@ export function ChatMessageEntry({
   useUiTranslation();
   if (
     message.role === "system" &&
-    message.id.startsWith("nyxagent-context-reset:")
+    (message.id.startsWith("nyxagent-context-reset:") || message.id.startsWith("machine-handoff:"))
   ) {
     return (
       <p
         role="note"
-        aria-label={translateUi("Conversation context reset")}
+        aria-label={message.id.startsWith("nyxagent-context-reset:") ? translateUi("Conversation context reset") : undefined}
         className="text-13 text-text-tertiary"
       >
         {message.content}
@@ -1326,7 +1376,7 @@ export function ChatMessageList({
     enabled: windowed,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => estimateRowHeight(messages[index]),
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => messages[index]?.renderKey ?? messages[index]?.id ?? index,
     overscan: ROW_OVERSCAN,
     gap: rowGap,
     scrollMargin,
@@ -1417,7 +1467,7 @@ export function ChatMessageList({
   useLayoutEffect(() => {
     const conversationChanged =
       previousConversationRef.current !== session?.conversationId;
-    const previousTail = messages.findIndex((message) => message.id === previousLastMessageRef.current);
+    const previousTail = messages.findIndex((message) => (message.renderKey ?? message.id) === previousLastMessageRef.current);
     const latestUser = messages.findIndex((message) => message.id === latestUserMessageId);
     const newUserMessage = Boolean(
       latestUserMessageId &&
@@ -1429,7 +1479,7 @@ export function ChatMessageList({
     if (conversationChanged || newUserMessage) followingRef.current = true;
     previousConversationRef.current = session?.conversationId;
     previousUserMessageRef.current = latestUserMessageId;
-    previousLastMessageRef.current = messages.at(-1)?.id;
+    previousLastMessageRef.current = messages.at(-1)?.renderKey ?? messages.at(-1)?.id;
     previousWindowedRef.current = windowed;
     if (followingRef.current) pinRef.current(jump);
   }, [
@@ -1457,6 +1507,7 @@ export function ChatMessageList({
     focusedRef.current = focusMessageId;
     followingRef.current = false;
     if (windowed) virtualizer.scrollToIndex(focusIndex, { align: "center" });
+    else scrollRef.current?.querySelector(`[data-chat-message-index="${focusIndex}"]`)?.scrollIntoView({ block: "center" });
   }, [focusIndex, focusMessageId, virtualizer, windowed]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1536,9 +1587,10 @@ export function ChatMessageList({
         onScroll={handleScroll}
         data-chat-transcript=""
         data-scroll-fade=""
-        className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:pl-6 sm:pr-[calc(var(--spacing)*6+var(--chat-index-width,0px))]"
+        data-composer-mask={bottomInset > 0 ? "" : undefined}
+        className="relative min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain px-4 sm:pl-6 sm:pr-[calc(var(--spacing)*6+var(--chat-index-width,0px))] md:pl-10 md:pr-[calc(var(--spacing)*10+var(--chat-index-width,0px))]"
         // The windowed list anchors rows itself; the browser's anchoring would double it.
-        style={windowed ? { overflowAnchor: "none" } : undefined}
+        style={{ ...(windowed ? { overflowAnchor: "none" } : {}), "--composer-fade": `${bottomInset}px` } as CSSProperties}
       >
         <div
           ref={contentRef}
@@ -1576,7 +1628,7 @@ export function ChatMessageList({
                 const message = messages[index]!;
                 return (
                   <MessageRow
-                    key={message.id}
+                    key={message.renderKey ?? message.id}
                     message={message}
                     conversationId={session?.conversationId}
                     feedbackEnabled={feedbackEnabled}

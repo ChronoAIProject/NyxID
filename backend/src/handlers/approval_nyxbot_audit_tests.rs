@@ -88,7 +88,7 @@ impl Call {
             config: &state.config,
             jwt_keys: &state.jwt_keys,
             token_exchange_cache: &state.token_exchange_cache,
-            node_manager: &state.node_ws_manager,
+            node_dispatch: &state.node_dispatch,
         };
         tools
             .execute(

@@ -41,7 +41,10 @@ async fn shared_signing_mixed_records() {
         platform::update(&state.db, &keys, &descriptor, "fixture", &values, false)
             .await
             .unwrap();
-        (state.db, doc! {"bot":bot.id,"client_secret":"secret"})
+        (
+            state.db.clone(),
+            doc! {"bot":bot.id,"client_secret":"secret"},
+        )
     } else {
         let data: Document = bson::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let db = crate::test_utils::connect_transaction_test_database("mixed_signing_reader").await;

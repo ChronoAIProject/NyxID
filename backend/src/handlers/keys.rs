@@ -1358,7 +1358,7 @@ pub(super) async fn list_key_inventory(
         )
         .await?;
     }
-    let views = unified_key_service::list_keys_read_only_with_tool_bindings(
+    let (views, rows) = unified_key_service::list_keys_read_only_with_tool_bindings(
         &state.db,
         &state.encryption_keys,
         &user_id_str,
@@ -1422,7 +1422,8 @@ pub(super) async fn list_key_inventory(
         &state.db,
         state.config.base_url.trim_end_matches('/'),
         &mut keys,
-        Some(&providers),
+        &providers,
+        &rows,
     )
     .await?;
     crate::handlers::service_history::enrich_summaries_with_memberships(
@@ -1720,7 +1721,8 @@ pub async fn update_key(
             unified_key_service::OauthClientCredentialsInput::None
         };
 
-        unified_key_service::switch_credential_binding(
+        let audit_actor = crate::services::audit_service::AuditActor::from_auth_user(&auth_user);
+        unified_key_service::switch_credential_binding_for_actor(
             &state.db,
             &state.encryption_keys,
             &user_id_str,
@@ -1728,16 +1730,9 @@ pub async fn update_key(
             use_platform_key,
             body.credential.as_deref(),
             oauth_client_credentials,
+            Some(&audit_actor),
         )
         .await?;
-        crate::services::audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            "service_credential_binding_changed",
-            Some(
-                serde_json::json!({ "service_id": &key_id, "credential_binding": if use_platform_key { "platform" } else { "user" } }),
-            ),
-        );
         let mut response = resolve_key_response(&state, &auth_user, &key_id).await?;
         crate::handlers::service_history::enrich_summaries(
             &state.db,
@@ -1796,7 +1791,8 @@ pub async fn update_key(
                 ),
             ],
         )?;
-        unified_key_service::update_platform_connection_cosmetics(
+        let audit_actor = crate::services::audit_service::AuditActor::from_auth_user(&auth_user);
+        unified_key_service::update_platform_connection_cosmetics_for_actor(
             &state.db,
             &state.encryption_keys,
             &user_id_str,
@@ -1808,18 +1804,9 @@ pub async fn update_key(
             body.admin_only,
             body.custom_user_agent.as_deref(),
             body.default_request_headers.as_ref(),
+            Some(&audit_actor),
         )
         .await?;
-        crate::services::audit_service::log_for_user(
-            state.db.clone(),
-            &auth_user,
-            match body.is_active {
-                Some(true) => "service_enabled",
-                Some(false) => "service_disabled",
-                None => "service_updated",
-            },
-            Some(serde_json::json!({ "service_id": &key_id })),
-        );
         let mut response = resolve_key_response(&state, &auth_user, &key_id).await?;
         crate::handlers::service_history::enrich_summaries(
             &state.db,
@@ -3245,15 +3232,15 @@ async fn enrich_key_response(
         std::slice::from_mut(key),
     )
     .await?;
-    enrich_key_discovery_metadata(db, base_url, std::slice::from_mut(key), None).await
+    let providers = crate::services::platform_key_service::load_providers(db).await?;
+    let rows = load_key_discovery_rows(db, std::slice::from_ref(key)).await?;
+    enrich_key_discovery_metadata(db, base_url, std::slice::from_mut(key), &providers, &rows).await
 }
 
-async fn enrich_key_discovery_metadata(
+async fn load_key_discovery_rows(
     db: &mongodb::Database,
-    base_url: &str,
-    keys: &mut [KeyResponse],
-    providers: Option<&std::collections::HashMap<String, ProviderConfig>>,
-) -> AppResult<()> {
+    keys: &[KeyResponse],
+) -> AppResult<unified_key_service::KeyDiscoveryRows> {
     let catalog_ids: Vec<&str> = keys
         .iter()
         .filter_map(|key| key.catalog_service_id.as_deref())
@@ -3267,19 +3254,6 @@ async fn enrich_key_discovery_metadata(
             .try_collect()
             .await?
     };
-    let catalog_by_id: std::collections::HashMap<&str, &DownstreamService> = catalog_services
-        .iter()
-        .map(|service| (service.id.as_str(), service))
-        .collect();
-
-    let loaded_providers;
-    let providers = match providers {
-        Some(providers) => providers,
-        None => {
-            loaded_providers = crate::services::platform_key_service::load_providers(db).await?;
-            &loaded_providers
-        }
-    };
 
     let key_ids: Vec<&str> = keys.iter().map(|key| key.id.as_str()).collect();
     let services: Vec<UserService> = if key_ids.is_empty() {
@@ -3291,11 +3265,6 @@ async fn enrich_key_discovery_metadata(
             .try_collect()
             .await?
     };
-    let service_by_id: std::collections::HashMap<&str, &UserService> = services
-        .iter()
-        .map(|service| (service.id.as_str(), service))
-        .collect();
-
     let endpoint_ids: Vec<&str> = services
         .iter()
         .map(|service| service.endpoint_id.as_str())
@@ -3309,11 +3278,6 @@ async fn enrich_key_discovery_metadata(
             .try_collect()
             .await?
     };
-    let endpoint_by_id: std::collections::HashMap<&str, &UserEndpoint> = endpoints
-        .iter()
-        .map(|endpoint| (endpoint.id.as_str(), endpoint))
-        .collect();
-
     let credential_ids: Vec<&str> = services
         .iter()
         .filter_map(|s| s.api_key_id.as_deref())
@@ -3324,8 +3288,39 @@ async fn enrich_key_discovery_metadata(
         .await?
         .try_collect()
         .await?;
-    let credential_by_id: std::collections::HashMap<_, _> =
-        credentials.iter().map(|k| (k.id.as_str(), k)).collect();
+    Ok(unified_key_service::KeyDiscoveryRows {
+        catalogs: catalog_services,
+        services,
+        endpoints,
+        credentials,
+    })
+}
+
+async fn enrich_key_discovery_metadata(
+    db: &mongodb::Database,
+    base_url: &str,
+    keys: &mut [KeyResponse],
+    providers: &std::collections::HashMap<String, ProviderConfig>,
+    rows: &unified_key_service::KeyDiscoveryRows,
+) -> AppResult<()> {
+    use std::collections::{HashMap, HashSet};
+    let visible: HashSet<_> = keys
+        .iter()
+        .filter_map(|key| key.catalog_service_id.as_deref())
+        .collect();
+    let catalog_by_id: HashMap<_, _> = rows
+        .catalogs
+        .iter()
+        .filter(|c| visible.contains(c.id.as_str()))
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let service_by_id: HashMap<_, _> = rows.services.iter().map(|s| (s.id.as_str(), s)).collect();
+    let endpoint_by_id: HashMap<_, _> = rows.endpoints.iter().map(|e| (e.id.as_str(), e)).collect();
+    let credential_by_id: HashMap<_, _> = rows
+        .credentials
+        .iter()
+        .map(|k| (k.id.as_str(), k))
+        .collect();
     let verification_filters: Vec<_> = catalog_by_id
         .values()
         .filter_map(|c| {
@@ -4523,6 +4518,59 @@ mod tests {
             .unwrap();
 
         assert!(response.keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn key_inventory_reuses_endpoint_batch_and_preserves_agent_scope() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(ev) = event
+                && ev.command.get_str("find") == Ok(USER_ENDPOINTS)
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "key_inventory_batch",
+            handler,
+        )
+        .await;
+        let state = test_app_state(db.clone());
+        let actor = uuid::Uuid::new_v4().to_string();
+        insert_user(&db, &actor, UserType::Person).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        insert_key_fixture(&db, &actor, &id, "alpha", "Alpha").await;
+        insert_key_fixture(
+            &db,
+            &actor,
+            &uuid::Uuid::new_v4().to_string(),
+            "beta",
+            "Beta",
+        )
+        .await;
+        for agent in [false, true] {
+            let mut auth = test_auth_user(&actor);
+            if agent {
+                auth.auth_method = crate::mw::auth::AuthMethod::ApiKey;
+                auth.allow_all_services = false;
+                auth.allowed_service_ids = vec![id.clone()];
+            }
+            reads.store(0, Ordering::Relaxed);
+            let Json(list) = super::list_keys(State(state.clone()), auth).await.unwrap();
+            assert_eq!(reads.load(Ordering::Relaxed), 1);
+            assert_eq!(list.keys.len(), if agent { 1 } else { 2 });
+            assert!(
+                list.keys
+                    .iter()
+                    .any(|key| key.id == id && key.name == "Alpha")
+            );
+        }
     }
 
     #[tokio::test]

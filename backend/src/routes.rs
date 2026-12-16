@@ -49,6 +49,14 @@ macro_rules! llm_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
             (
+                "/credit-eligibility", "/api/v1/llm/credit-eligibility",
+                "handlers::model_credit_eligibility::observe",
+                post(handlers::model_credit_eligibility::observe).route_layer(
+                    DefaultBodyLimit::max(crate::services::model_credit_eligibility::MAX_BODY_SIZE)
+                ),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Read-only funding observation; no downstream request")
+            ),
+            (
                 "/gateway/v1/{*path}",
                 "/api/v1/llm/gateway/v1/{*path}",
                 "handlers::llm_gateway::gateway_request",
@@ -672,6 +680,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::social_auth::redeem_cli_code),
         )
         .route("/verify-email", post(handlers::auth::verify_email))
+        .route(
+            "/resend-verification",
+            post(handlers::email_verification::resend),
+        )
         .route("/forgot-password", post(handlers::auth::forgot_password))
         .route("/reset-password", post(handlers::auth::reset_password))
         .route("/password/change", post(handlers::auth::change_password))
@@ -721,7 +733,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/security",
             put(handlers::users::save_security_preferences),
         )
-        .route("/me", get(handlers::users::get_me))
         .route("/me", put(handlers::users::update_me))
         .route("/me", delete(handlers::users::delete_me))
         .route(
@@ -833,7 +844,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/{key_id}/operations/{service_id}",
-            put(handlers::api_keys::set_key_operations),
+            put(handlers::api_keys::set_key_operations_http),
         )
         .route(
             "/{key_id}/bindings",
@@ -1542,9 +1553,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_system_skills::preview),
         )
         .route(
-            "/assistant/profile-routes",
-            get(handlers::assistant_team::get_profile_routes)
-                .put(handlers::assistant_team::put_profile_routes),
+            "/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_global)
+                .put(handlers::assistant_model_policy::put_global),
+        )
+        .route(
+            "/users/{user_id}/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_person)
+                .put(handlers::assistant_model_policy::put_person)
+                .delete(handlers::assistant_model_policy::delete_person),
         )
         .route(
             "/assistant/learning/publications/{proposal_id}/release-target",
@@ -1561,6 +1578,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/usage/analytics",
             get(handlers::admin_usage::get_analytics),
+        )
+        .route(
+            "/usage/analytics/batch",
+            get(handlers::admin_usage::get_analytics_batch),
         )
         .route(
             "/usage/identities",
@@ -1652,8 +1673,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::admin_billing::rederive_fx),
         )
         .route(
+            "/billing/model-attempts",
+            get(handlers::admin_billing::list_model_attempts),
+        )
+        .route(
+            "/billing/model-attempts/{id}/write-off",
+            post(handlers::admin_billing::write_off_model_attempt),
+        )
+        .route(
             "/billing/profiles/{owner_id}/release-tax-guard",
             post(handlers::admin_billing::release_profile_tax_guard),
+        )
+        .route(
+            "/billing/country-tax/{owner_id}/reverify",
+            post(handlers::admin_billing::reverify_country_tax),
         )
         .route("/billing/rates", get(handlers::admin_billing::get_rates))
         .route(
@@ -1675,26 +1708,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/billing/cma-rate-cards",
             get(handlers::admin_sandbox_rates::list).post(handlers::admin_sandbox_rates::publish),
-        )
-        .route(
-            "/remote-machines/platform",
-            get(handlers::admin_remote_machine_platform::get),
-        )
-        .route(
-            "/billing/runtime",
-            get(handlers::admin_machine_runtime_billing::get),
-        )
-        .route(
-            "/billing/runtime/rates",
-            post(handlers::admin_machine_runtime_billing::stage),
-        )
-        .route(
-            "/billing/runtime/rates/{id}/resync",
-            post(handlers::admin_machine_runtime_billing::sync),
-        )
-        .route(
-            "/billing/runtime/rates/{id}/retire",
-            post(handlers::admin_machine_runtime_billing::retire),
         )
         .route(
             "/billing/overview",
@@ -2197,7 +2210,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let connect_link_routes = Router::new()
-        .route("/", post(handlers::connect_links::create_connect_link))
+        .route("/", post(handlers::connect_links::create_hosted_link))
         .route("/{id}", get(handlers::connect_links::get_connect_link))
         .route(
             "/{id}/cancel",
@@ -2233,6 +2246,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/{id}/deliveries",
             get(handlers::triggers::list_trigger_deliveries),
+        )
+        .route(
+            "/{id}/deliveries/replay",
+            post(handlers::triggers::replay_trigger_delivery),
         )
         .route(
             "/{id}/deliveries/{event_id}/redeliver",
@@ -2356,6 +2373,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/profile",
             get(handlers::billing::get_profile).put(handlers::billing::put_profile),
         )
+        .route("/country-tax", get(handlers::billing::get_country_tax))
         .route("/profile/sync", post(handlers::billing::sync_profile))
         .route("/wallet/view", get(handlers::billing::view_wallet))
         .route(
@@ -2416,6 +2434,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     // Writes and invite reads stay human-only. Invites expose redeemable
     // bearer nonces, so their GET must not move to the metadata router.
     let org_routes = Router::new()
+        .route(
+            "/{org_id}/assistant/model-policy",
+            get(handlers::assistant_model_policy::get_org)
+                .put(handlers::assistant_model_policy::put_org)
+                .delete(handlers::assistant_model_policy::delete_org),
+        )
         .route("/", post(handlers::orgs::create_org))
         .route("/me/invitations", get(handlers::orgs::pending_invitations))
         .route(
@@ -2427,6 +2451,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::orgs::decline_invitation),
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
+        .route(
+            "/{org_id}/members/{member_id}/removal-impact",
+            get(handlers::orgs::removal_impact),
+        )
         .route(
             "/{org_id}/email-invites",
             post(handlers::orgs::invite_by_email),
@@ -2768,16 +2796,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         } else {
             Router::new()
         })
-        .route(
-            "/machines/managed/prepare",
-            post(handlers::remote_machine_bootstrap::prepare)
-                .layer(DefaultBodyLimit::max(72 * 1024)),
-        )
-        .route(
-            "/machines/managed/bootstrap",
-            post(handlers::remote_machine_bootstrap::bootstrap)
-                .layer(DefaultBodyLimit::max(72 * 1024)),
-        )
         .route(
             "/onboarding/link/preview",
             post(handlers::platform_binding::preview),
@@ -3269,12 +3287,20 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::agent_skills::preview_attached),
         )
         .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/files",
+            get(handlers::agent_skills::instructions),
+        )
+        .route(
             "/nyxagent/agents/{id}/skills/{skill_id}/preload",
             put(handlers::agent_skills::set_preload),
         )
         .route(
             "/nyxagent/agents/{id}/skills/{skill_id}/improve",
             post(handlers::agent_skills::improve),
+        )
+        .route(
+            "/nyxagent/agents/{id}/skills/{skill_id}/draft",
+            post(handlers::agent_skill_drafts::open),
         )
         .route(
             "/nyxagent/agents/{id}/learning",
@@ -3307,6 +3333,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::assistant_agent_learning::validate),
         )
         .route(
+            "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft",
+            put(handlers::assistant_agent_learning::edit_draft),
+        )
+        .route(
             "/nyxagent/agents/{id}/learning/proposals/{proposal_id}/approve",
             post(handlers::assistant_agent_learning::approve),
         )
@@ -3332,7 +3362,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/guest-operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_guest_operations),
+            axum::routing::put(handlers::assistant_team::set_guest_operations_http),
         )
         .route(
             "/nyxagent/agents/{id}/operations",
@@ -3340,7 +3370,13 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents/{id}/operations/{service_id}",
-            axum::routing::put(handlers::assistant_team::set_agent_operations),
+            axum::routing::put(handlers::assistant_team::set_agent_operations_http),
+        )
+        .route(
+            "/nyxagent/agents/{id}/guest-handoff",
+            get(handlers::guest_handoff::get)
+                .put(handlers::guest_handoff::save)
+                .delete(handlers::guest_handoff::clear),
         )
         .route(
             "/nyxagent/agents/{id}/grants",
@@ -3576,6 +3612,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/direct/skills", get(handlers::assistant_direct::skills))
         .route("/direct/models", get(handlers::assistant_direct::models))
         .route(
+            "/nyxagent/own-models/{id}",
+            axum::routing::put(handlers::assistant_platform_models::save_own_model),
+        )
+        .route(
+            "/nyxagent/credit-notice",
+            get(handlers::assistant_platform_models::credit_notice),
+        )
+        .route(
             "/nyxagent/platform-models",
             get(handlers::assistant_platform_models::list),
         )
@@ -3681,53 +3725,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/admin/channel-adapter-allocations/{id}",
             axum::routing::delete(handlers::call_adapters::revoke_allocation),
         )
-        .route(
-            "/remote-machine-entitlement",
-            get(handlers::remote_machine::entitlement),
-        )
-        .route(
-            "/remote-machine-quotes",
-            post(handlers::remote_machine::quote),
-        )
+        // Mobile compatibility stub: released mobile apps call GET /remote-machines
+        // on every Machines inventory load to filter hosted node IDs.
         .route(
             "/remote-machines",
-            get(handlers::remote_machine::list).post(handlers::remote_machine::create),
-        )
-        .route(
-            "/remote-machines/{machine_id}",
-            get(handlers::remote_machine::get).delete(handlers::remote_machine::delete),
-        )
-        .route(
-            "/remote-machines/{machine_id}/events",
-            get(handlers::remote_machine::events),
-        )
-        .route(
-            "/remote-machines/{machine_id}/billing",
-            get(handlers::remote_machine::billing),
-        )
-        .route(
-            "/remote-machines/{machine_id}/usage",
-            get(handlers::remote_machine_usage::get),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs",
-            get(handlers::machine_external_execution::jobs),
-        )
-        .route(
-            "/remote-machines/{machine_id}/grants",
-            get(handlers::machine_external_grant::list_machine),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs/{job_id}/output",
-            get(handlers::machine_external_execution::output),
-        )
-        .route(
-            "/remote-machines/{machine_id}/jobs/{job_id}/cancel",
-            post(handlers::machine_external_execution::cancel),
-        )
-        .route(
-            "/remote-machines/{machine_id}/confirmations/{id}/decision",
-            post(handlers::machine_external_execution::decide_bound),
+            get(handlers::remote_machine_compat::list_mobile_compat),
         )
         .route(
             "/machines/{node_id}/jobs",
@@ -3740,38 +3742,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/machine-confirmations/{id}/decision",
             post(handlers::machine_external_execution::decide),
-        )
-        .route(
-            "/remote-machines/{machine_id}/billing/runs",
-            get(handlers::remote_machine::billing_runs),
-        )
-        .route(
-            "/remote-machines/{machine_id}/operations",
-            get(handlers::remote_machine::operations),
-        )
-        .route(
-            "/remote-machines/{machine_id}/rekey",
-            post(handlers::remote_machine::rekey),
-        )
-        .route(
-            "/remote-machines/{machine_id}/actions",
-            post(handlers::remote_machine::action),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}",
-            get(handlers::remote_machine::operation),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/retry-create",
-            post(handlers::remote_machine::retry_create),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/cancel-create",
-            post(handlers::remote_machine::cancel_create),
-        )
-        .route(
-            "/remote-machine-operations/{operation_id}/retry-delete",
-            post(handlers::remote_machine::retry_delete),
         )
         .route(
             "/onboarding/setups/{id}/binding",
@@ -3927,6 +3897,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/saved-logins",
             get(handlers::saved_logins::list).post(handlers::saved_logins::create),
+        )
+        .route(
+            "/saved-logins/creations",
+            post(handlers::saved_logins::create_keyed),
         )
         .route(
             "/saved-logins/{id}",
@@ -4223,12 +4197,30 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_service_account_tokens))
         .layer(middleware::from_fn(reject_relay_tokens));
 
+    let current_identity = Router::new()
+        .route("/users/me", get(handlers::current_identity::get_me))
+        .route_layer(axum::Extension(crate::mw::auth::AccountManagementRoute))
+        .route_layer(middleware::from_fn(reject_delegated_tokens))
+        .route_layer(middleware::from_fn(reject_service_account_tokens))
+        .route_layer(middleware::from_fn(reject_relay_tokens));
+
     let api_v1 = api_v1_public
+        .route(
+            "/billing/credit-status",
+            get(handlers::account_credit_status::get)
+                .layer(middleware::from_fn(reject_api_key_tokens))
+                .layer(middleware::from_fn(reject_service_account_tokens))
+                .layer(middleware::from_fn(reject_relay_tokens))
+                .layer(middleware::from_fn(
+                    handlers::account_credit_status::no_store,
+                )),
+        )
         .nest("/billing/sandboxes", handlers::sandbox_billing::router())
         .nest("/catalog-curation", handlers::catalog_curation::router())
         .merge(api_v1_delegated)
         .merge(api_v1_shared)
         .merge(api_v1_human_only)
+        .merge(current_identity)
         .merge(key_update_routes)
         .merge(service_preference_writes)
         .merge(ownership_routes);
@@ -4479,13 +4471,7 @@ mod app_management_tests;
 mod org_membership_tests;
 
 #[cfg(test)]
-mod remote_machine_tests;
-
-#[cfg(test)]
-mod remote_machine_flag_tests;
-
-#[cfg(test)]
-mod runtime_profile_tests;
+mod remote_machine_compat_tests;
 
 #[cfg(test)]
 mod service_inventory_tests;
@@ -4588,3 +4574,9 @@ mod refusal_throttle_tests;
 
 #[cfg(test)]
 mod quick_access_tests;
+
+#[cfg(test)]
+mod authenticated_get_tests;
+
+#[cfg(test)]
+mod current_identity_tests;

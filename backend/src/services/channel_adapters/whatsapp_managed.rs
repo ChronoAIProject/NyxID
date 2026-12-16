@@ -120,7 +120,9 @@ fn protocol_error() -> AppError {
     )
 }
 
-async fn send(request: reqwest::RequestBuilder) -> AppResult<Value> {
+async fn send(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     super::whatsapp::graph_send(request).await
 }
 
@@ -150,7 +152,7 @@ pub async fn complete(
         return Err(protocol_error());
     }
     // Codes and app secrets remain on the server; reqwest errors are never propagated.
-    let mut exchange = send(http.get(url(base, "oauth/access_token")).query(&[
+    let exchange = send(http.get(url(base, "oauth/access_token")).query(&[
         ("client_id", app_id),
         ("client_secret", secret),
         ("code", code),
@@ -158,8 +160,9 @@ pub async fn complete(
     .await?;
     let token = Zeroizing::new(
         exchange
-            .get_mut("access_token")
-            .and_then(|v| v.take().as_str().map(String::from))
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
             .filter(|v| !v.is_empty())
             .ok_or_else(protocol_error)?,
     );
@@ -532,4 +535,28 @@ pub fn targets(
         }
     }
     Ok(ids.into_iter().collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guarded_oauth_token_reader_owns_whatsapp_exchange_tokens() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let dummy = "nyx1955-dummy-whatsapp-oauth";
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"access_token":dummy,"token_type":"bearer"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let value: crate::crypto::secret_json::SecretJson =
+        send(reqwest::Client::new().get(server.uri()))
+            .await
+            .unwrap();
+    assert_eq!(value["access_token"], dummy);
+    assert_eq!(value["token_type"], "bearer");
+    assert!(!format!("{value:?}").contains(dummy));
+    server.verify().await;
 }

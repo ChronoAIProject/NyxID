@@ -88,6 +88,27 @@ test("usage history is a disclosure row that reports its expansion state", (t) =
   assert.equal(presses, 1);
 });
 
+test("expanded usage translates billing layers and unknown values in both Chinese locales", (t) => {
+  t.after(() => setAppTranslationLanguage("en"));
+  const service = serviceUsage(usageSchema.parse(usageFixture).rows)[0]!;
+  const screen = setup("BillingServiceCard", { service: {
+    ...service,
+    rows: ["platform", "resale", "future_layer"].map((layer) => ({ ...service.rows[0]!, layer })),
+  } });
+  t.after(screen.harness.unmount);
+  rows(screen)[0]!.onPress();
+  screen.harness.flush();
+  for (const [language, names] of [
+    ["en", ["Platform", "Resale", "Other billing layer"]],
+    ["zh-CN", ["平台", "转售", "其他计费层"]],
+    ["zh-TW", ["平台", "轉售", "其他計費層"]],
+  ] as const) {
+    setAppTranslationLanguage(language);
+    screen.harness.render();
+    assert.deepEqual(rows(screen).slice(1).map((row) => row.detail.split(" · ")[0]), names);
+  }
+});
+
 test("allowance metric rows follow Chinese language changes without translating service identities", (t) => {
   t.after(() => setAppTranslationLanguage("en"));
   const metrics = ["input_tokens", "cache_write_tokens", "output_tokens", "cache_read_tokens", "images"];

@@ -85,8 +85,8 @@ export function BillingAllowanceBenefits({
                     0,
                   ),
                   limit,
-                  legend: `${compact(remaining)} left`,
-                  detail: `${compact(remaining)} of ${compact(limit)} left`,
+                  legend: translateUi("{{amount}} left", { amount: compact(remaining) }),
+                  detail: translateUi("{{remaining}} of {{limit}} left", { remaining: compact(remaining), limit: compact(limit) }),
                 };
               }),
           );
@@ -101,8 +101,7 @@ export function BillingAllowanceBenefits({
               <summary className="benefit-summary">
                 <div className="compact-benefit-label">
                   <strong>{serviceName(catalog, slug)}</strong>
-                  <span className="benefit-label-with-help">{translateUi("Free usage")}<FreeUsageHelp balances={balances} />· {balances.length}{" "}
-                    {balances.length === 1 ? translateUi("allowance") : translateUi("allowances")}
+                  <span className="benefit-label-with-help">{translateUi("Free usage")}<FreeUsageHelp balances={balances} />· {translateUi("{{count}} allowances", { count: balances.length })}
                   </span>
                 </div>
                 <DetailsAction />
@@ -171,14 +170,11 @@ function sentence(text: string) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 function shortMetric(metric: string) {
-  return (
-    (
-      {
-        input_tokens: "Input",
-        output_tokens: "Output",
-        cache_read_tokens: "Cache read",
-        cache_write_tokens: "Cache write",
-      } as Record<string, string>
-    )[metric] ?? sentence(billingMetricLabel(metric))
-  );
+  const short = ({
+    input_tokens: "Input",
+    output_tokens: "Output",
+    cache_read_tokens: "Cache read",
+    cache_write_tokens: "Cache write",
+  } as Record<string, string>)[metric];
+  return short ? translateUi(short) : sentence(billingMetricLabel(metric));
 }

@@ -5,6 +5,7 @@ import { useParams } from "@tanstack/react-router";
 import { DocsLayout, type TocItem } from "./docs-layout";
 import { DocsIndexPage } from "./docs-index-page";
 import { DocMarkdown } from "./docs-markdown";
+import { DocArticleHeader, DocArticlePager } from "./docs-article-chrome";
 import { findDocPage, docTabForSlug, storedDocTab, type DocTabId } from "./manifest";
 
 const FRONT_MATTER_RE = /^---\n([\s\S]*?)\n---\n*/;
@@ -290,8 +291,9 @@ export function DocsPage() {
       )}
       {status === "ok" && doc && (
         <article ref={contentRef} className="max-w-3xl">
-          <h1 className="mb-6 font-display type-compact-page-title sm:type-page-title tracking-tight text-foreground">{title}</h1>
+          <DocArticleHeader slug={slug} title={title} description={doc.description} />
           <DocMarkdown markdown={doc.body} baseHref={baseHref} />
+          <DocArticlePager slug={slug} />
         </article>
       )}
     </DocsLayout>

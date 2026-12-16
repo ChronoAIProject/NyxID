@@ -1,6 +1,5 @@
 import { billingAgentUsage, billingAllowance, billingCatalog, billingGrant, billingRow, billingUsage, billingWallet, billingReadiness } from "./billing-fixture";
 import { currentBill, usageInvoices } from "./billing-bill-fixture";
-import { remoteMachineFixture } from "./remote-machine-fixture";
 
 export const reviewOwner = {
   id: "owner", display_name: "Reader", email: "reader@example.com", email_verified: true,
@@ -21,13 +20,6 @@ export const reviewBenefits = {
   allowances: [billingAllowance("requests"), billingAllowance("input_tokens")],
   page: 1, per_page: 50, total_grants: 6,
 };
-export const reviewRuntime = {
-  node_id: "machine-1", run_id: "run-1", state: "stop_pending", rate_version: "rate-v1",
-  accepted_credits_per_second: "0.000040", covered_until: "2026-10-14T08:15:00Z", cumulative_seconds: 4,
-  settled_credits: "0.000000000001", reserved_credits: "0.02", pending_credits: "0.01",
-  funds: { wallet_available: "3", wallet_reserved: "0.02", pending_debits: "0", pending_expiry: "0", matching_allowance_seconds: 0, available_grants: "0", estimated_seconds: "75000", shared_account_estimate_only: true },
-  intervals: [], next_interval_offset: null, attribution: "machine_runtime", service_costs_included: false,
-};
 export const reviewUsage = billingUsage([billingRow(), billingRow({ estimated_credits_micros: null }), billingRow({ service_slug: "free-service", billable: false, estimated_credits_micros: 0 })]);
 
 /** Real hook/API boundary fixtures, shared by base-capture and current regression tests. */
@@ -46,9 +38,6 @@ export function settingsReviewResponse(path: string): unknown {
     "/billing/bill": currentBill, "/billing/invoices": usageInvoices,
     "/billing/topups": { owner_id: "owner", topups: [{ id: "purchase", created_at: "2026-09-25T00:00:00Z", amount_credits: 100, status: "paid", receipt_available: true, lago_invoice_id: "invoice", invoice_number: "INV-1", credits_expire_at: "2027-09-25T00:00:00Z" }], page: 1, per_page: 10, total: 1 },
     "/api-keys/usage": { usage: [billingAgentUsage()], days: 7, since: "2026-10-01T00:00:00Z" },
-    "/remote-machines": { machines: [remoteMachineFixture], next_cursor: null },
-    "/remote-machines/machine-1/billing": reviewRuntime,
-    "/remote-machines/machine-1/billing/runs": { runs: [], next_cursor: null },
   };
   return fixtures[key] ?? {};
 }

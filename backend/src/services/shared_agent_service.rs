@@ -1744,14 +1744,20 @@ pub(crate) async fn summaries_with_activity(
             .or_default()
             .push(activity);
     }
+    use super::assistant_model_policy as policy;
+    let enabled = policy::active(db, actor).await?;
     let mut result = Vec::new();
     for access in batch.agents.into_values() {
         let a = access.agent();
         let home = threads
             .iter()
             .find(|r| r.agent_id.as_deref() == Some(&a.id));
-        let public_model =
-            super::assistant_platform_model::public_selection(db, actor, &a.model).await?;
+        let public_model = super::assistant_platform_model::public_selection(
+            db,
+            actor,
+            policy::preference(&a.model, a.model_choice.as_deref(), enabled, false),
+        )
+        .await?;
         let (activity, running) = match snapshot {
             Some(snapshot) => snapshot.get(&a.id).map_or_else(
                 || (Vec::new(), false),
@@ -1810,8 +1816,17 @@ pub(crate) async fn summaries_with_activity(
         if result.iter().any(|a| a.id == id) {
             continue;
         }
-        let public_model =
-            super::assistant_platform_model::public_selection(db, actor, &thread.model).await?;
+        let public_model = super::assistant_platform_model::public_selection(
+            db,
+            actor,
+            policy::preference(
+                &thread.model,
+                thread.model_choice.as_deref(),
+                enabled,
+                policy::channel_work(thread),
+            ),
+        )
+        .await?;
         result.push(super::assistant_team_service::AgentSummary {
             id: id.into(), share_role: Some(ShareRole::User), owner_id: thread.agent_owner_id.clone().unwrap_or_default(),
             owner_name: None, owner_slug: None, owner_kind: "person", org_role: None, can_use: false, can_govern: false, can_maintain: false,

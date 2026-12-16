@@ -41,6 +41,7 @@ export function useChatDecisions({ acknowledgements, approvals, accessMode, shar
     };
   }, [nextExpiry, now]);
   return {
+    now,
     decisions: disabled ? [] : pendingChatDecisions({
       acknowledgements, approvals, consents: rows, accessMode, now,
       authoredPreviews: new Map(authored.map((card, index) => [card.id, previews[index]!])),

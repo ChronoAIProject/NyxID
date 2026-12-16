@@ -176,6 +176,10 @@ impl DispatchMark {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait Transport: Send + Sync {
     /// Must pin the destination and credential, reject redirects, bound the
     /// response, and never forward caller-controlled authentication headers.
@@ -215,6 +219,10 @@ pub fn adapter_for_policy(policy: &Policy) -> Result<Arc<dyn ProviderAdapter>, E
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait ProviderAdapter: Send + Sync {
     fn validate_policy(&self, policy: &Policy) -> Result<(), Error>;
     fn plan(&self, policy: &Policy, request: Request) -> Result<Plan, Error>;

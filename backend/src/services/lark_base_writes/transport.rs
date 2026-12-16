@@ -6,7 +6,7 @@ pub(crate) struct Transport<'a> {
     pub tokens: &'a super::super::provider_token_exchange_service::TokenExchangeCache,
     pub cache: &'a super::super::cloud_response_cache::CloudResponseCache,
     pub permit: super::super::billing::route_inventory::BillingEgressPermit,
-    pub identity: Vec<(String, String)>,
+    pub identity: crate::models::default_request_header::SecretHeaders,
     pub delegated: Vec<super::super::delegation_service::DelegatedCredential>,
     pub caller: Option<&'a str>,
 }
@@ -74,7 +74,7 @@ impl Transport<'_> {
             self.caller,
             self.tokens,
             self.cache,
-            Vec::new(),
+            Vec::new().into(),
             self.permit,
             Some(&effect),
             None,

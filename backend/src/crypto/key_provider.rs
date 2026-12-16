@@ -66,6 +66,10 @@ impl Unwrapped {
 /// Implementations provide the mechanism for protecting DEKs at rest.
 /// Phase 4: async trait via `async-trait` crate for KMS network I/O.
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub trait KeyProvider: Send + Sync + std::fmt::Debug {
     /// Conservative by default for providers without version-pinned evidence.
     /// AWS/GCP logical resources deliberately retain this default. A migration

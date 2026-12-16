@@ -125,7 +125,7 @@ impl BillingService {
                 .lago
                 .as_deref()
                 .ok_or_else(|| unavailable("Lago is unavailable"))?;
-            super::super::purchases::ensure_usage_period(&self.db, lago, &wallet).await?;
+            let _ = super::super::purchases::ensure_usage_period(&self.db, lago, &wallet).await;
         }
         if let Some(lago) = self.lago.as_deref() {
             let _ = super::super::taxes::ensure_fresh(
@@ -218,7 +218,7 @@ impl BillingService {
                 let price = &quote.prices[*index];
                 let rate = i64::try_from(price.credits_per_unit.pico()).map_err(|_| invalid("Sandbox rate overflow"))?;
                 let reservation = funding::reserve_runtime_window_in_session(&self.db, &mut session, &quote.owner_id, &quote.wallet_id,
-                    candidate, LayerReservation {
+                    candidate, LayerReservation { country_tax_required: self.config.billing_country_tax.enabled,
                         layer:BillingLayer::Platform, metric:price.metric, lago_metric_code:price.lago_metric_code.clone(), estimated_quantity:quantities[*index],
                         credits_per_unit_micros:rate / 1_000_000, credits_per_unit_pico:Some(rate), reserved_credits:Credits::ZERO,
                         allowance_reservations:vec![], grant_reservations:vec![], tax_cache_ttl_secs:self.config.billing_rate_cache_ttl_secs, applied_tax:None,

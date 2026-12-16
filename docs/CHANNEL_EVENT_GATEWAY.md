@@ -75,9 +75,12 @@ sequenceDiagram
         ChanRL-->>Analyzer: 429 Too Many Requests
     end
     NyxID->>Dedup: atomically claim(conversation_id, event_id)
-    alt duplicate within TTL
+    alt committed duplicate within TTL
         Dedup->>DB: write ChannelEventLog (outcome=deduped)
         Dedup-->>Analyzer: 200 OK (idempotent no-op)
+    else claim still pending
+        NyxID->>DB: write ChannelEventLog (outcome=rate_limited)
+        NyxID-->>Analyzer: 429 Too Many Requests (Retry-After 1)
     end
     NyxID->>DB: fetch ApiKey (callback_url, key_hash)
     NyxID->>NyxID: lookup recent non-device inbound thread_id<br/>(normally none on a device conversation)
@@ -193,7 +196,7 @@ Execution order matters — each step is ordered to minimize wasted work on the 
 2. **Scoped conversation lookup** — `find_one({_id, is_active, agent_api_key_id, platform: "device"})`. Unknown / inactive / foreign / bot-backed → single 401. The rate-limit bucket is only consumable by legitimate owners.
 3. **Wildcard reject** — `platform_conversation_id == "*"` rows are default-agent catch-all routes; async replies cannot round-trip through them. Rejected with 400 `wildcard_conversation_not_supported`. Only surfaces to owners (not a leak).
 4. **Per-channel rate limit** — token bucket keyed by `conversation_id`, default 100/s burst 200.
-5. **Dedup claim** - `claim(namespace, conversation, event)` uses an atomic MongoDB upsert. Exactly one replica receives the fenced claim; concurrent callers return `outcome=deduped`. Failed preparation or forwarding releases the exact claim so a retry can proceed.
+5. **Dedup claim** - Exactly one replica acquires the lease by atomic MongoDB upsert. Only a live committed record produces `outcome=deduped`. If a competing claim has no confirmed commit, the gateway logs `rate_limited` and returns 429. Failed preparation or forwarding releases the exact claim so a retry can proceed.
 6. **API key load** — fetch the agent key for `callback_url` + `key_hash`. Reject if `callback_url` is unset.
 7. **Thread lookup** — `lookup_recent_inbound_thread_id()` looks for the most recent non-device inbound row in the selected conversation with a non-null `thread_id` (interaction tokens older than 2 minutes are skipped). A device conversation receives only device events, so the lookup normally finds nothing.
 8. **Persist metadata** — `store_device_event_message()` writes a `ChannelMessage` row (with any thread_id the lookup returned). The stored message's UUID becomes the callback's `message_id`, correlating the callback with this row; it does not enable a reply.
@@ -204,6 +207,10 @@ Execution order matters — each step is ordered to minimize wasted work on the 
 ### event_dedup_cache (`backend/src/services/event_dedup_cache.rs`)
 
 Thin namespace wrapper around `coordination_service::EventDedupStore`. Records are keyed by a hash of `(namespace, scope, event_id)` in `event_dedup_records`. `claim()` is an atomic first-writer-wins upsert, `commit()` requires the exact unexpired claim fence, and `release()` deletes only the caller's claim. A TTL index removes expired claims and committed dedup records. Channel events and trigger events use separate namespaces.
+
+Device preparation holds a 30-second lease. Immediately before dispatch the gateway attempts to renew that claim for 45 seconds and repeats every 15 seconds during a long callback. A renewal error logs only the conversation and event IDs. The same callback continues until completion or definite loss of the claim. The commit fence still requires a live claim.
+
+After a crash, a producer retry can replace the expired claim using MongoDB time without waiting for TTL cleanup. The old holder cannot renew, release or commit the replacement. `CHANNEL_EVENT_DEDUP_TTL_SECS` runs from successful commit. A crash after the agent accepts but before commit can result in another delivery on producer retry. Agents can use the envelope's stable `event_id` to suppress repeated work.
 
 ### channel_relay_service (`backend/src/services/channel_relay_service.rs`)
 
@@ -376,7 +383,7 @@ Content-Type: application/json
 | 200 | Accepted (`status: "accepted"`) or deduplicated (`status: "duplicate"`) |
 | 400 | Invalid envelope shape, or wildcard `platform_conversation_id` |
 | 401 | Missing/invalid bearer, `AuthMethod != ApiKey`, or conversation not an active device conversation assigned to this key |
-| 429 | Per-channel rate limit exceeded |
+| 429 | Per-channel rate limit exceeded or another forward has no confirmed commit. Respect `Retry-After` (one second) and reuse the same `event_id`. |
 | 502 | Downstream agent unreachable or returned non-2xx |
 
 ## Security Considerations
@@ -811,6 +818,15 @@ full PUT omits routing and uses the routing response version; full PUT preserves
 saved routing. Native WhatsApp uses the same split. Relay definitions keep their
 existing requests and do not call the routing endpoint.
 
+Successful full `PUT /v1/channels/{id}` responses carry an opaque, positive
+committed version strictly greater than `expected_version`. Mutation custody
+can advance the record through several writes, so the committed version need
+not be `expected_version + 1`. NyxID requires the intended native source and
+saved policy acknowledgement before retaining that exact returned version;
+missing, non-positive or non-advancing versions do not acknowledge the write.
+`PUT /v1/channels/{id}/routing` retains its single-write contract: a successful
+acknowledgement carries exactly `expected_version + 1`.
+
 Setup and direct-to-native handoff require the final intended source **and**
 saved routing acknowledgement before committing `ready`. Each acknowledged
 setup version is retained in the provisional release; the final response version
@@ -848,7 +864,10 @@ before a fresh IDENTIFY or another native enrollment. The not-before boundary is
 persisted once using MongoDB server time. An unresolved delete has no automatic time escape.
 Old replica retirement can recover the captured native source identity from
 that guard. Drain completion atomically clears native source fields left behind
-by older flag-off writers. The relay resume checkpoint is cleared on successful adoption;
+by older flag-off writers and clears `gateway_native_draining` to `relay_ready`
+on any active direct channel for the same bot (such as a bot relinked during the
+drain after unlink). The relay resume checkpoint and any stale `discord_gateway_*`
+`diagnostics.failure_reason` are cleared on successful adoption;
 refused setup retains its checkpoint. Transfers still have an ingress gap:
 NyxID does not transfer Discord session/resume state to CMA.
 
@@ -858,7 +877,13 @@ DMs have kind `private`; guild channels and threads have kind `group`. A thread'
 `thread_id` equals its channel ID. The separate relay validation is retained.
 DMs preserve the relay conversation mapping; group members share one partition
 and each thread remains separate. Human owner verification, guests, `members`
-and `reply_mode` all pass through shared admission.
+and `reply_mode` all pass through shared admission. Sender display names pass
+through from `activity.actor.display_name` (and on guild/thread reads, from the
+authenticated Discord message `author.global_name` falling back to
+`author.username`) into private-chat titles, shared-thread attribution, and
+structured turn context alongside the keyed, bot-scoped opaque `sender.id` (see
+[Channel Bot Relay](./CHANNEL_BOT_RELAY.md#callback-acknowledgment)); legacy
+events without a display name fall back to `Discord user …<last 4>`.
 
 For guild messages NyxID makes bounded authenticated reads of the original
 Discord message and channel, and, when needed, the exact reply reference.
@@ -881,11 +906,28 @@ derived from the change. Private native WhatsApp notifications use the same
 completion under live callback custody.
 
 CMA routes a dispatch with a valid acceptance prefix to response GET and SSE
-replay. A 400 validation_error before acceptance can instead leave a FIFO head
-in `unknown` without a response ID. The routed CMA adapter at `01e30c8e`
-disables exact-body re-POST. Existing heads in that state require CMA-side
-resolution. During rollout, an old NyxID replica can still refuse a new
+replay. NyxID refuses an unrecognized native dispatch before admission with
+HTTP 400, `application/json`, no `X-CMA-Response-ID`, and
+`{"error":"validation_error","error_code":1008,"message":"…"}`. CMA at or
+after `d05f1671` settles exactly this refusal as `provider_validation_refused`
+and dispatches the partition's next event; the body is valid JSON of at most
+64 KiB, `error_code` is a number, `message` is a string, and neither `code` nor
+`error.code` selects CMA's preceding `invalid_json` branch. Unmatched HTTP 400
+refusal shapes in this classifier leave the head `unknown`; HTTP 400
+`invalid_json` and HTTP 429 `conversation_not_ready` are classified separately
+as definite refusals. Older CMA builds without this HTTP 400 validation
+classifier can also leave the NyxID validation refusal `unknown` without a
+response ID. Historical heads already in `unknown` require CMA-side resolution.
+The routed CMA adapter at `01e30c8e` disables
+exact-body re-POST. During rollout, an old NyxID replica can still refuse a new
 notification. See [CMA's dispatcher](https://github.com/ChronoAIProject/cma/blob/01e30c8e9eb9ad2805ea6ba3d03a9a7070499d00/api/crates/cmaeg/src/turns/routed/dispatcher.rs).
+The refusal persists `gateway_native_delivery = "intake_validation_refused"`
+on channel status. For active, ready native Discord/WhatsApp channels without
+a higher-precedence bot failure, setup release or pending key rotation, Bot
+Health maps it on read to `recommended_action: "contact_admin"` with guidance
+to the `nyxbot_provider_refused` audit and gateway Activity. Subsequent
+`response_ready`, `response_failed`, `reply_*`, `cma_receipt_*`, `intake_refused`
+or `intake_unavailable` transitions overwrite this delivery value.
 
 Status exposes `gateway_native_phase`, `gateway_native_activation` and
 `gateway_native_delivery`. A rejected native setup also exposes the optional
@@ -906,18 +948,23 @@ acceptance. The channel-agent API and bot settings retain these fields and add
 `gateway_next_retry_at` (last attempt plus 23 hours; a legacy fallback without
 an attempt timestamp is already eligible from its fallback time)
 and `gateway_retry_available_at` (last attempt plus ten minutes), plus a plain
-`gateway_fallback_reason`. The automatic
+`gateway_fallback_reason` (preserving the Message Content Intent setup guidance
+when `gateway_native_activation` is `discord_message_content_required`). The automatic
 time is an eligibility time, not a guarantee: the flag must remain enabled,
-the owner must be verified, the bot must be idle, and the bounded sweep rotates
-among eligible channels.
+the bot must be idle, and the bounded sweep rotates among eligible channels.
+Discord sweep retries do not require a verified owner (so unverified personal
+and organization-specialist bots can recover automatically); non-Discord
+platforms still require a verified owner.
 
-An owner can use **Retry native gateway now** in the channel bot list or agent
-details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
+An owner or live organization admin can use **Retry native gateway now** in the
+channel bot list or agent details, or ask NyxBot to call `nyxid__retry_channel_gateway`. The first-party
 human REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`.
 The tool is NyxBot-only (no guests/specialists) and follows the existing
-channel-management access-mode confirmation. Both paths require the linking
-owner's live org-admin authority, the existing gateway flag, an active verified
-Discord channel on direct transport, and no answer in progress. A timestamp CAS
+channel-management access-mode confirmation. Both paths require live write
+authority (personal owner or live org-admin authority), the existing gateway flag,
+an active Discord channel on direct transport, and no answer in progress; owner
+verification is not required because retrying native intake grants no sender
+authority. A timestamp CAS
 coordinates with the sweep and enforces ten minutes between attempts, including
 connect-time attempts; a pending preparation cannot be replaced. Retry reuses
 source verification, preparation, release/drain and build-beside-then-swap. A
@@ -1167,7 +1214,7 @@ feature retain the existing delivery behavior.
 Exactly `503` and `detail: "routed_reply_unavailable"` permits the same retry but
 does not prove admission. NyxID also re-asks after no HTTP response, any other
 5xx, or a 2xx body that cannot be read or JSON-parsed, always with the same target,
-serialized body and Idempotency-Key. Delays are 15, 30, 60, 120, then 300 seconds;
+serialized body, dispatch identity keys and Idempotency-Key. Delays are 15, 30, 60, 120, then 300 seconds;
 valid `Retry-After` can lengthen them. The deadline is the earliest original
 target expiry, event expiry and first retryable observation plus 24 hours.
 A 2xx with valid JSON and a missing/unrecognized outcome or explicit `unknown`,
@@ -1812,6 +1859,9 @@ as with ordinary stored no-turn replies. An atomic no-turn/status fence prevents
 storing a reply on a bound turn, and turn reads never decrypt this field. The
 existing gateway delivery journal owns deduplication; reads are replayable.
 Silent no-turn outcomes remain completed with empty output.
+This includes [listen-only chats](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
+on relay and native sources. Admission records the message before returning
+the empty result. Replays have no output or local delivery.
 
 The mapping and encrypted reply expire at admission + 24 hours, including for
 seven-day media events; conversation deletion removes both. Indexed maintenance

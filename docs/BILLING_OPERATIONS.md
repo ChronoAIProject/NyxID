@@ -145,19 +145,30 @@ objects, so Lago preserves its tax assignments.
 `billing_profiles` is the canonical editable buyer-details store, independent of
 wallet provisioning. `GET /api/v1/billing/profile` is read-only; `PUT` fully
 replaces the optional details and advances `version`. Company legal name is
-required for a company; registration/UEN and GST/tax ID remain independently
-optional. A country or GST ID never selects or exempts a tax. Both routes require
+required for a company. The profile form reports a missing name or the 200-character
+limit at the legal name field. The limit counts Unicode scalar values after trimming.
+In the profile editor and checkout, existing field errors follow the selected
+language while the draft, focus and accessible field association stay in place.
+Registration/UEN and GST/tax ID remain independently optional. A country or GST ID
+never selects or exempts a tax. Both routes require
 wallet-management authority and the billing rollout. Delegated `account:read`
 credentials cannot read billing profiles or invoice PDFs.
 
 `POST /api/v1/billing/profile/sync` has no body and retries the current version
 without changing it. No wallet returns `not_provisioned` without a write.
 Provisioning attempts sync after creating the Lago customer; sync failure leaves
-`pending_retry` while provisioning completes. A bounded claim serializes provider
-writes. Acknowledgements match the exact claimed version, so an older response
-cannot certify a newer edit. Provider sync has an eight-second deadline. Uncertain provider requests retain
-a 120-second quiet claim from claim acquisition
-before retry; saved details remain available for editing. Audits contain owner,
+`pending_retry` while provisioning completes. An explicit warm-wallet
+`POST /api/v1/billing/wallet` also attempts one best-effort fenced sync to repair
+a profile saved concurrently with provisioning; an already-synced version sends
+no provider write. A bounded claim serializes provider writes. Acknowledgements
+match the exact claimed version, so an older response cannot certify a newer
+edit. Provider sync has an eight-second deadline. Local preflight failures,
+read-only provider GET failures, proved connect failures and deterministic
+pre-commit POST client refusals release the exact claim for immediate retry,
+including after a newer edit. Opaque mutating POST 5xx responses, post-dispatch
+transport failures, response decode/identity/tax-readback failures and the outer
+deadline retain a 120-second quiet claim from claim acquisition before retry;
+saved details remain available for editing. Audits contain owner,
 version and field names, never buyer values. Personal erasure deletes the local
 profile; organization deletion deletes its profile. Provider financial documents
 retain their existing financial retention policy.
@@ -165,11 +176,17 @@ retain their existing financial retention policy.
 New checkout creation attempts one bounded profile sync before reserving an
 idempotency key or creating a payment URL. A saved unsynced profile returns
 HTTP 409 `billing_profile_sync_pending`. No saved profile preserves one-click
-funding. Existing checkout replays and already-paid settlement are independent
-of profile state. Personal clients wait for backend-owned wallet readiness, then
-refetch or explicitly retry profile sync before an explicitly requested top-up.
-Organization administrators retain explicit wallet/subscription setup before
-checkout profile sync. GET never provisions or initiates profile sync.
+funding. Bound or terminal checkout replays and already-paid settlement are
+independent of profile state. An unbound nonterminal recovery still passes the
+profile gate before it can create a payment URL, preserving its stored provider
+body and key. An amount mismatch returns ordinary conflict first; expired or
+async-failed Stripe stubs retain their ordinary no-longer-open conflict. Fresh
+orders validate amount and any known enrolled Stripe offer ceiling before
+provisioning or profile sync; invalid amounts reserve no key. Personal clients
+wait for backend-owned wallet readiness, then refetch or explicitly retry profile
+sync before an explicitly requested top-up. Organization administrators retain
+explicit wallet/subscription setup before checkout profile sync. GET never
+provisions or initiates profile sync.
 
 The one-way sync sends Lago customer type, legal name, legal number, tax
 identification number and full address. Lago `name` is legal name, otherwise the
@@ -671,15 +688,15 @@ error code and the pass continues with independent later steps. The caller still
 receives one failed-pass result listing failed steps. Integrity's
 `billing_reconcile_steps` diagnostic shows each step's consecutive failed passes
 and database-time first/last failure; a successful attempt clears that step,
-while a drain/configuration skip preserves it. Status uses the existing
-`billing:reconcile` lease checkpoint and is published once with its fenced release;
-a clean pass adds no database commands. Old lease holders ignore and retain the
-checkpoint and keep their earlier stop-on-error behavior, so counts cover passes
-observed by upgraded holders. No rolling-update action is required. A hard abort
-or lost lease cannot publish a completed pass; leaf recovery markers remain the
-authority for unfinished work. Per-document failures already handled inside a
-step retain their existing retry and diagnostic behavior. Same-schema failure
-entries with unknown step names are preserved and displayed. A newer checkpoint
+while a drain/configuration skip preserves it. Status publication uses the existing
+fenced release of the `billing:reconcile` lease and adds no database commands.
+Holders that predate reconcile status retain the checkpoint and keep their earlier
+stop-on-error behavior. Counts cover passes observed by holders that publish status.
+No rolling-update action is required. A hard abort or lost lease cannot publish
+a completed pass. Leaf recovery markers remain the authority for unfinished
+work. Per-document failures already handled inside a step retain their existing
+retry and diagnostic behavior. Same-schema failure entries with unknown step
+names are preserved and displayed. A newer checkpoint
 version is retained as `status_newer_version` without failing an otherwise healthy
 pass. Malformed or older formats are replaced with fresh status on release and
 reported once in that pass's aggregate log; they do not fail subsequent passes.
@@ -687,23 +704,45 @@ reported once in that pass's aggregate log; they do not fail subsequent passes.
 Money recovery decodes and processes each selected resource or request separately.
 A failed unit retains its financial claims, locks and evidence while other selected
 units continue. The pass diagnostic includes `failing_units` for the latest batch;
-a query/cursor error has no invented count. Selections retain their existing filters,
-sorts, indexes and caps. Claim loops exclude failed identities only within that pass;
-existing leases, retry times and expiry rotation remain authoritative. More poison
-rows than a selection cap can still defer healthy work across passes and are reported
-as failures. No retry fields or indexes are added. Live claims, pending journals,
-expiry quiet periods and retry backoff are waits, not failing units; provider read
+a query/cursor error has no invented count. Claim loops exclude failed identities only
+within that pass. Existing leases, retry times and expiry rotation remain authoritative.
+More poison rows than a selection cap can still defer healthy work in non-rotating
+steps and are reported as failures. No retry fields or indexes are added. Live claims,
+pending journals, expiry quiet periods and retry backoff are waits, not failing units; provider read
 outages and malformed documents are failures. Old replicas ignore the additive status
 count and retain their existing batch behavior; rolling updates and rollback need no
 operator action. No amount, financial fence, receipt or evidence rule changes.
 
 Provider maintenance uses the same per-unit isolation for tax profiles, service and
 machine prices, usage emission/comparison, wallet balances and rate-cache publication.
-Provider outages fail their units after existing retry state is saved; plan contention,
+Provider outages fail their units after existing retry state is saved. Plan contention,
 readback still pending, event rate limits and stale snapshot publication are waits.
 Rate publication retries a definitively rejected row's remaining chunk against the
-same captured epoch, never a freshly read epoch. The clean command paths and existing
-selection bounds are unchanged; no new durable marker or index is introduced.
+same captured epoch.
+
+The periodic wallet refresh visits up to 100 wallets in ascending internal `_id`
+order using MongoDB's built-in index. It starts after the last completed attempt.
+If the first range is short and a cursor exists, a second bounded wallet query
+wraps through the original cursor. Completed attempts advance the cursor even
+when a wallet fails to decode, Lago is unavailable, or balance publication defers.
+A drain keeps the interrupted wallet eligible.
+The holder publishes `wallet_after` with the existing fenced lease release.
+A lost lease or an older holder that clears the checkpoint can cause replay.
+Once all replicas are upgraded, `ceil(wallet count / 100)` consecutive full wallet
+scans visit every wallet in a stable set if each scan publishes its checkpoint
+and the cursor is retained between scans. The bound also applies with raw billing off.
+
+A permanently deferred wallet keeps its last real `balance_synced_at`, balance,
+pending exposure and holds. It is tried again on the next rotation. At the default
+log level, use stale `balance_synced_at` to find wallets to investigate. Enable
+debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
+`Periodic wallet balance refresh deferred` for the affected `wallet_id`.
+For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
+diagnostic and the provider error logs. Check active
+settlement, transfer or expiry operations and outstanding deliveries. For raw
+Sandbox wallets, also check `billing:sandbox-raw-finance-v1` in
+`GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
+independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
 
 Automatic and manual chain verification discard losing `Ok` scans, always log a local
 `Broken` at error level and retry its publication up to three times (on conflict,
@@ -753,7 +792,7 @@ and an offer subtotal of at least USD 10 within the configured ceiling and Strip
 payment limit. Web openings select the USD 20 budget and offer USD 20/50/100/500
 presets. An offer converts those budgets to whole credits. Existing order replays
 retain their original quote. Unknown config keys, including `product_tax_code`,
-`automatic_tax`, `tax_behavior` and `tax_id_collection`, fail configuration parsing;
+`automatic_tax`, `tax_behavior`, `tax_id_collection` and `custom_fields`, fail configuration parsing;
 remove stale purchase-tax settings before starting the server.
 
 Set `BILLING_STRIPE_PURCHASE_KEY`, `BILLING_STRIPE_PURCHASE_WEBHOOK_SECRET` and
@@ -785,6 +824,129 @@ provider collection settings and plan shape; it does not certify zero tax.
 Reconciliation renews it, and admission can perform bounded fenced readback.
 Normal tax-profile freshness checks still apply independently. Refund/dispute
 holds refuse admission with `WalletPaymentReview`.
+
+### Optional buyer details in Checkout
+
+`BILLING_STRIPE_CHECKOUT_BUYER_DETAILS=false` keeps new Flow B orders on the
+`legacy` parameter version. Enabling it selects `buyer_details_v1` only for new
+orders. Each order stores its parameter version, profile version (`0` means no
+saved profile), and initiating authenticated actor before session creation.
+Recovery always uses the stored form and order ID as Stripe's idempotency key,
+independent of later flag, offer or profile edits. An idempotency-mismatch response
+is uncertain and never proves that no Checkout was created. Flow A remains on
+Lago's Checkout and uses the Invoice details editor.
+
+The pinned Stripe API is `2025-05-28.basil`. BuyerDetailsV1 adds optional
+`tax_id_collection[enabled]=true`, `required=never`, and two optional text custom
+fields: alphanumeric `companyname` (200 characters, “Company / legal name”) and
+`companyuen` (64 characters, “Company registration / UEN”). Labels are single
+English strings. There is no `name_collection`, API upgrade, `automatic_tax`,
+mandatory company/GST onboarding or automatic wallet enrollment. Offer JSON
+cannot supply these code-owned fields. Payment verification still requires an
+untaxed USD prepayment with unchanged exact totals.
+
+Credit delivery and its ledger posting complete before buyer capture. Capture
+validation, provider errors and tax holds cannot fail or replay credit delivery.
+Orders retain only capture state, reason, attempt count and next-attempt time;
+company names, UENs, tax IDs and addresses are never cached there. The first
+`credits_available_at` write atomically adds a one-shot `customer_resync=pending`
+receipt, including for Legacy orders. Historical settled orders without that
+receipt are not backfilled.
+
+Capture uses verified paid Checkout identity and the live enrolled wallet. It
+rechecks the initiating actor's current wallet-management authority, owner
+availability and erasure barrier. Initiating-actor wallet-management authority is
+fenced inside the apply transaction after provider readback, including actor
+erasure and activity, organization ownership and the exact active admin
+membership. Owner erasure, deletion, wallet binding and profile version are
+fenced in the same transaction. One transaction checks the exact stored profile
+version (version 0 is insert-only), writes the complete validated merge, advances
+version and capture state, and appends `billing_profile_updated` with actor,
+owner, version, changed field names, `source=stripe_checkout` and purchase ID.
+The stored profile and public DTO retain `source=user_profile`;
+`source=stripe_checkout` identifies the audit provenance only. No buyer values
+appear in capture audits or logs. Concurrent checkouts can conservatively skip
+as `stale_profile_version`; current saved details win.
+
+Only `companyname` sets Company/legal name; Stripe cardholder name never does.
+Blank company/UEN fields preserve saved values. A nonempty UEN requires a merged
+Company profile with legal name, or the entire capture skips as
+`uen_without_company`. An address fills only an absent saved address. Eligible
+GST adoption requires exactly one nonempty `sg_gst` value; other or multiple IDs
+skip the whole merge as `ambiguous_tax_id`. Invalid lengths, controls or country
+skip as `invalid_field`. Stripe address capture reads only `line1`, `line2`,
+`city`, `state`, `postal_code` and required `country`, ignoring other response
+fields without storing them; human Invoice details updates reject unknown fields.
+A no-op skips as `no_change`, with no version advance or capture audit. Explicit
+clearing belongs to Invoice details.
+
+When saved invoice details already include a GST number, or one was cleared in
+NyxID, a GST number entered or shown in Checkout is not copied to NyxID invoice
+details. Stripe may keep it and show it on later Stripe receipts, which are not
+tax invoices. Change it in Invoice details.
+
+The internal `checkout_tax_id_closed` flag closes only on a human tax-ID change
+(set/change/clear) or an actual fenced first adoption. An echo, blank tax list,
+refusal or unrelated address edit does not close adoption. The adoption flag and resync epoch
+remain outside profile API DTOs and the account-export allowlist. If Stripe has
+multiple IDs for a customer who never saved one in NyxID, Invoice details is the
+recovery path. NyxID never writes Stripe tax-ID objects or assigns Lago tax codes
+from these values; the consumption tax rule remains unchanged.
+
+Capture attempts due `pending` work at most five times, with delays of 60, 120,
+240 and 480 seconds before retries. Definite refusals are terminal `skipped`
+with metadata reason; transient DB/provider failures remain pending until the
+cap ends as `attempts_exhausted`. Immediate metadata work has a 20-second
+budget. The lower-priority metadata sweep follows open/recovery orders and
+precedes recent-payment observations, with at most 64 rows and a 20-second
+budget per pass. No exact wall-clock propagation guarantee exists across
+provider failures, process interruption or maintenance lease contention.
+The recovery sweep scans the shared Stripe-purchase index range under that
+bounded budget, with the inline path primary; dedicated partial indexes are a
+pre-volume scaling item alongside Stripe Sandbox acceptance.
+
+Capture runs before one-shot drift repair. A duplicate caller or metadata sweep
+cannot consume repair while capture remains pending; backed-off capture rows wait
+for their own next-attempt time. Every metadata sweep attempt rotates the order's
+last-attempt ordering before work, so a page of persistent repair failures cannot
+starve newer orders. Applied capture advances version and syncs best effort
+without a second epoch. Otherwise an available owner with saved
+details gets an atomic pipeline re-dirty: Stripe synced version becomes zero,
+`stripe_resync_epoch` advances once and `synced` becomes `pending_retry`, preserving
+`held_tax_guard` and any in-flight claim. Claim acquisition materializes missing
+epochs as zero; completion matches the claimed epoch and version. A late response
+cannot certify a repaired row. The repair receipt becomes `done` in the same
+transaction, so webhook/recent replay makes no additional epoch or profile-sync
+call. Pending receipts recover after interruption. A definite successful local read
+showing a missing or mismatched enrolled wallet consumes the repair receipt
+without profile changes, epoch advance or provider calls; DB/session errors keep
+it pending. Settled replay prechecks the loaded receipt and opens no repair
+transaction when it is already done. Authorized reversals run before metadata on
+first apply and replay; a failed reversal leaves its durable pending repair
+receipt for recovery. Human saves preserve epochs
+and closed-tax state. Upgrade every replica before relying on this ordering.
+A best-effort canonical sync follows repair; pending/held details remain visible
+in Invoice details, and a new checkout keeps the existing `409/11309` recovery.
+
+Checkout #1 company/UEN custom fields are **expected not to show** on its own
+prepayment receipt PDF: invoice data is fixed at session creation. The name and
+address entered in Checkout can appear through `customer_update=auto`, as can
+tax IDs collected by Stripe. UEN is Customer metadata and never a displayed
+Stripe receipt field. Later receipts reflect the details entered in that
+Checkout, prefilled from the saved canonical profile after repair. Monthly Lago
+usage tax invoices carry saved invoice details once capture and sync complete.
+A later human GST edit can leave a stale Stripe tax ID on future Stripe receipts;
+Stripe hides tax-ID input for returning saved-tax customers. The prepayment
+receipt footer and monthly consumption tax point remain unchanged.
+
+Enable the flag only after separately authorized live Stripe Sandbox acceptance
+records every parameter on basil, rendered blank/filled forms and session JSON,
+returning saved-tax suppression, `required=never`, possible duplicate business-name
+prompt, and the actual Checkout #1 receipt PDF with both custom fields filled.
+Local HTTP fixtures establish engineering behavior; they do not establish
+Stripe's rendered form or receipt output.
+
+### Payment observation and merchant acceptance
 
 Deliver Checkout completion, asynchronous success/failure, expiry, charge refund
 and dispute events to `/api/v1/webhooks/stripe-billing`. NyxID verifies signatures
@@ -819,6 +981,178 @@ HTTP fixtures establish engineering behavior, not merchant acceptance.
 This implements #2608 item 4's prepayment wording. The seller GST number remains Lago billing-entity configuration. Buyer details
 and SGD summaries follow the sections above. Their presence on an actual newly
 generated monthly tax invoice requires separate acceptance evidence.
+
+## Prospective Singapore country-tax readiness
+
+`BILLING_AUTO_SG_GST_TAX_ASSIGNMENT` defaults to false. It authorizes prospective
+usage-tax readiness independently of Checkout buyer collection and invoice SGD
+presentation. Its exact policy and dedicated credentials are listed in
+[ENV](ENV.md#billing-meter-and-lago-sink). Empty or invalid policy fails closed.
+Enabling the flag does not alter credit-purchase tax, credit quantities, ledger
+settlement, historical usage tax snapshots, or existing invoices. Seller tax
+registration stays in Lago. Leave the billing-entity timezone unchanged.
+
+The trusted country is `BillingProfile.address.country`. A present canonical
+country wins even at the checkout's exact profile version. Only successful
+BuyerDetailsV1 capture fills an absent canonical address. Terminal skips and
+Legacy orders with no canonical country become `missing_billing_country`;
+raw order country is never a fallback. A newer human save supersedes pending
+capture in its own transaction. An unchanged-country edit advances the evaluated
+profile version without a tax outage. Replacing any verified or managed country
+requires immediate review, including after subsequent edits to the same
+replacement country.
+
+Before the external Lago credit-purchase call, NyxID commits unresolved readiness
+and invalidates tax/Stripe usage verification. A Lago `wallet.updated` can expose
+paid credits before that call returns; this cannot enable new untaxed wallet
+usage. Paid credits and their ledger receipt remain exactly once. Country
+readiness runs after terminal capture, explicit profile sync, cold provisioning,
+and the bounded reconciliation sweep. Warm wallet lookup and charged admission
+do not synchronize profiles or assign provider taxes. Invoice Details remains
+editable during every country hold.
+
+Personal wallet lifecycle readiness and country-tax readiness are independent.
+The backend lifecycle worker uses the same cold `ensure_wallet` protocol and
+attempts country evaluation after a durable wallet exists. Wallet-readiness
+`ready` means that the wallet exists; it never certifies tax policy. Its GET
+stays read-only and creates no country obligation or provider write. Existing
+wallets continue through explicit profile sync or the country reconciliation
+sweep. Organization setup remains explicit. Clients observe the separate
+country-tax DTO before treating quotes or wallet-funded work as available.
+
+Full nonempty plan tax or tax on every charge takes precedence. A partial set of
+charge taxes leaves uncovered metrics eligible for customer tax. Existing
+customer overrides, including 0%, are preserved; a GST ID is optional and never
+implies exemption. A qualified non-SG customer policy can be preserved, but an
+empty non-SG customer inheriting SG entity GST is unresolved. Existing effective
+SG entity GST needs no customer write. Unknown entity taxes, missing/mismatched
+seller or customer context, EU automatic tax, a changed managed tax, or an
+unexpected tax rate remains held. For SG customer taxes without full plan/charge
+coverage, the configured SG code at a mismatched rate is a conflict, including
+on periodic Ready verification; distinct operator override codes remain valid.
+
+Assignment uses only the pinned
+[conditional Lago extension](../integrations/lago-customer-tax-assignment/README.md).
+It requires matching loaded writer/schema capability and explicit seller/rate
+policy. Stock whole-set customer `tax_codes` replacement is never a fallback.
+The provider serializes conditional and direct stock tax writers on the same
+customer row. A single pod's capability certifies that pod only: install the
+pinned extension and migrations on every REST, GraphQL and worker process before
+activating the NyxID flag. Missing, old, mixed or unverified capability remains
+`tax_assignment_unsupported`. Local source/tests do not install or activate it.
+
+NyxID persists the complete immutable operation before POST. Receipt GET is
+read-only. A 404 observes current absence and cannot prove a prior POST will not
+commit: after the quiet interval, retry uses the same operation ID and identical
+payload only while the original tax code/rate policy still matches and no full
+plan/charge tax coverage has been added. Policy drift or new full coverage holds
+the immutable operation without another POST. This rule also applies to
+administrator reverify after quiet expiry and qualified readback: a changed context retains the exact operation, hold and
+managed provenance and returns recoverable 409
+`pending_operation_receipt_not_definitive`. Only a definitive matched committed
+receipt can consume the operation, after recording any applied SG provenance.
+A stale country, seller or tax context then remains `tax_config_conflict`;
+transient readback failure preserves the operation and provenance for readback.
+A committed receipt followed by an operator's removal/change holds as
+`tax_config_conflict`, with no automatic reapplication. Draft-refresh intents
+commit with provider tax writes; exact POST replay or the existing Clock drain
+repairs them without tax re-mutation. A pending committed refresh remains
+unresolved. Pre-commit lock503 and post-commit refresh503 retain that same ID.
+
+Profile sync and country reconciliation physically contend on one dedicated
+owner claim. Both retain a 120-second token-qualified quiet fence after an
+uncertain provider outcome; neither steals the other's active claim. A matched
+committed receipt settles future tax mutation under that ID: subsequent readback
+or exact replay errors release the read-only claim without a fresh quiet fence.
+Every read-only administrator validation error also releases its exact claim.
+Ordinary evaluation preserves all country-change, tax-config and EU tax-guard
+holds before any receipt/provider work; only qualified administrator recovery
+can release them. A concurrent human hold wins over evaluation error handling.
+Readiness publishes the exact effective-tax snapshot validated against the live
+Lago country policy, replacing even a TTL-fresh cache. Publication transactionally
+fences the captured wallet tax generation, plan epoch and previous profile
+revision. The final Ready transaction write-fences that published snapshot,
+wallet generation and plan epoch again; intervening invalidation publishes
+`provider_retry_pending` with no certified fingerprint, including periodic Ready
+verification. A concurrent human revision or hold retains precedence.
+New wallet-funded reservations require current canonical version/country/customer
+and the verified effective-tax fingerprint. Ordinary, managed, public, pool and
+Sandbox funding all check after allowance/grant allocation; a zero wallet share
+remains eligible during provider failure. `/billing/bill` quotes fail closed while
+unresolved; they read readiness, canonical buyer details and the matching tax
+snapshot in one database snapshot transaction, reject expired or invalidated tax
+rows, and compute from that exact certified snapshot. Previously admitted work
+settles from its stored tax snapshot.
+
+The bounded sweep evaluates at most 64 owners within 20 seconds. Status-equality
+queries prioritize pending evaluations and provider retries, then discover
+legacy wallets without a country-tax state, then evaluate long-backoff unsupported
+or misconfigured policy and due Ready verification. Legacy discovery requires a
+nonempty subscription and a live owner without accepted erasure. It first reads
+at most 128 raw wallet IDs through the primary ID index, then filters their
+subscriptions and uses bounded indexed owner-ID queries for existing states,
+live users and accepted erasure. Fully evaluated steady-state pages perform no
+user or erasure query. A process-local round-robin cursor advances across filtered
+rows and attempted owners, retains the position before an unattempted eligible
+owner, and wraps after a completed short page. Discovery query timeouts retain
+the cursor and continue to lower tiers. Legacy work reserves 16 owner slots and
+five seconds for lower tiers and uses at most eight seconds for discovery, claim
+acquisition, evaluation and timeout/error recovery cleanup. Discovery queries
+are bounded to three seconds. Each owner deadline reserves cleanup headroom of
+one quarter of its remaining time, capped at one second; acquisition and
+evaluation stop before that reserve, and token-qualified retry publication and
+claim release stop at the owner deadline. If recovery itself reaches that
+deadline, the bounded 120-second claim TTL remains the fail-closed backstop;
+uncertain provider writes retain their quiet claim and persisted operation.
+When at most five seconds remain, legacy work consumes at most one third of that
+time. All three tiers share the 64-owner and 20-second budget.
+Missing-country,
+non-SG-review, pending-capture and held states are event-driven and do not consume
+the periodic page. Ready verification runs no more often than the configured tax
+TTL or 900 seconds, whichever is longer, and detects managed-tax removal or rate
+drift while preserving explicit operator policies. Authoritative tax-cache TTL
+still governs new quotes and reservations independently. A read-only provider
+failure retains Ready and its fingerprint, backs off, releases its claim, and
+creates no artificial hold. Unchanged semantic readiness updates refresh only
+scheduling/bookkeeping, without a revision increment or HMAC audit row.
+
+`GET /api/v1/billing/country-tax?owner_id=...` uses the profile's wallet-management
+authorization and billing rollout gate. It returns `owner_id`, `enabled`,
+`status`, `reason`, `country`, `profile_version` and `updated_at` without triggering
+provider work. Status is one of `pending_checkout_capture`, `pending_evaluation`,
+`missing_billing_country`, `ready`, `tax_assignment_unsupported`,
+`non_sg_review_required`, `country_change_review_required`, `tax_config_conflict`,
+`policy_misconfigured`, `eu_auto_tax_guard_held`, or `provider_retry_pending`.
+Disabled status/reason are null. Enabled owners without an evaluation read as
+`pending_evaluation` / `not_evaluated`. Profile sync status remains separate.
+The country refusal uses HTTP 402, `billing_provider_unavailable`, 11302, public
+HTTP message `Billing provider unavailable: Billing country tax readiness requires verification`.
+Its internal reason is `Billing country tax readiness requires verification`;
+the existing AppError Display adds the public prefix. Clients show a neutral
+verification/Retry state; Add credits cannot resolve this refusal.
+
+A first-party human platform administrator can request
+`POST /api/v1/admin/billing/country-tax/{owner_id}/reverify` with
+`{"reason":"Verified or corrected the provider policy"}`. The nonempty reason is
+bounded to 500 UTF-8 bytes without control characters. The source-only operator
+action commits a metadata audit with the old hold and provenance, enqueues or
+attempts verification, and returns 204; it does not promise Ready. An active
+claim or pending capture returns 409. Erasure, deletion and owner checks fence
+all publication. For a previously verified/managed country, verify/correct a
+qualified provider policy first; reverify accepts that current baseline and
+never silently removes or resurrects SG GST. Poll the read-only state for the
+actual result. Read errors retain the existing HTTP 402 / 11302
+`billing_provider_unavailable` country-verification response; pending operations,
+active claims and unqualified held baselines return recoverable 409. A qualified
+baseline can be an explicit customer override, full plan/charge tax coverage, or
+exact SG billing-entity GST for a canonical SG buyer. Non-SG recovery refuses any
+remaining managed/configured SG customer tax. This action and the separate
+profile tax-guard release cannot substitute for one another.
+
+Readiness stores ISO country and provider-operation metadata, with no raw buyer
+name/address/UEN/GST ID. Personal erasure and organization deletion remove its
+state and transient common claim. Account export includes the documented
+readiness allowlist and excludes operation payloads, tokens and coordination.
 
 ## Resolve a Stripe refund or dispute
 

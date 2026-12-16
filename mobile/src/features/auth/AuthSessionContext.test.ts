@@ -34,11 +34,50 @@ function setup(initialPending?: Promise<unknown>, config?: {language: Language; 
   const client = {clear: () => {}, cancelQueries: async () => {}};
   const {AuthSessionProvider} = h.load(fileURLToPath(new URL('./AuthSessionContext.tsx', import.meta.url))) as any;
   h.mount(() => AuthSessionProvider({children: null}));
-  return { h, stored: () => stored, value: () => h.value().props.value, reads: () => reads, recover: () => {failures=0;}, hold: (p: Promise<unknown>) => {pending=p;},
+  return { h, stored: () => stored, value: () => h.value().props.value, reads: () => reads, recover: () => {failures=0;}, hold: (p: Promise<unknown>) => {pending=p;}, noSession: () => {stored=null;},
     foreground: () => {appState.currentState='active'; for(const fn of [...listeners]) fn('active');},
     background: () => {appState.currentState='background'; for(const fn of [...listeners]) fn('background');},
     advance: async (ms: number) => {now+=ms; for(const [id,timer] of [...timers]) if(timer.due<=now) {timers.delete(id); timer.run();} await h.settle();} };
 }
+test('a slow secure store keeps the login screen closed until the saved session is known', async () => {
+  for (const hasSession of [true, false]) {
+    const gate = deferred<void>();
+    const e = setup(gate.promise);
+    try {
+      e.recover();
+      if (!hasSession) e.noSession();
+      await e.advance(5999);
+      assert.equal(e.value().openSignInAfterDelay, undefined);
+      await e.advance(501);
+      assert.equal(e.value().isRestoring, true);
+      assert.equal(e.value().isAuthenticated, false);
+      assert.equal(typeof e.value().openSignInAfterDelay, 'function');
+      gate.resolve();
+      await e.h.settle();
+      assert.equal(e.value().isRestoring, false);
+      assert.equal(e.value().isAuthenticated, hasSession);
+      assert.equal(e.value().openSignInAfterDelay, undefined);
+    } finally {
+      e.h.unmount();
+    }
+  }
+});
+test('choosing manual sign-in ignores a late read and keeps the saved session on disk', async () => {
+  const gate = deferred<void>();
+  const e = setup(gate.promise);
+  try {
+    e.recover();
+    await e.advance(6500);
+    e.value().openSignInAfterDelay();
+    gate.resolve();
+    await e.h.settle();
+    assert.equal(e.value().isRestoring, false);
+    assert.equal(e.value().isAuthenticated, false);
+    assert.ok(e.stored());
+  } finally {
+    e.h.unmount();
+  }
+});
 test('P3 unreadable keychain recovers on a later foreground after repeated failures', async () => {
   const e=setup(); try {
     await e.h.settle(); for(let i=0;i<5;i++) await e.advance(1000);
@@ -49,7 +88,8 @@ test('P3 unreadable keychain recovers on a later foreground after repeated failu
 test('P3 active storage retries are bounded and keep recovering after the initial burst', async () => {
   const e=setup(); try {
     await e.h.settle(); for(let i=0;i<5;i++) await e.advance(1000);
-    const before=e.reads(); await e.advance(1); assert.equal(e.reads(),before);
+    const before=e.reads(); await e.advance(1000); assert.equal(e.reads(),before);
+    assert.equal(e.value().isRestoring, true, 'a retryable read error must keep login closed');
     e.recover(); await e.advance(30000);
     assert.equal(e.value().isAuthenticated,true);
   } finally {e.h.unmount();}

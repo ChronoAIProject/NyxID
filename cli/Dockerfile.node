@@ -14,7 +14,7 @@
 #     nyxid-node
 
 # -- Stage 1: Build --------------------------------------------------------
-FROM rust:1.93-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 # libdbus-1-dev is required at compile time by the keyring crate
 RUN apt-get update \
@@ -29,6 +29,7 @@ WORKDIR /build
 # either makes the workspace refuse to resolve.
 COPY Cargo.toml Cargo.lock ./
 COPY backend/ backend/
+COPY nyxid-core/ nyxid-core/
 COPY cli/ cli/
 COPY cloud-auth/ cloud-auth/
 COPY service-adapters/ service-adapters/

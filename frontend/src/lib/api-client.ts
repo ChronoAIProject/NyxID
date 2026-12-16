@@ -53,6 +53,7 @@ const NO_AUTH_STATE_CLEAR_ENDPOINTS = new Set([
   "/auth/forgot-password",
   "/auth/reset-password",
   "/auth/verify-email",
+  "/auth/resend-verification",
   "/auth/setup",
   "/auth/mfa/verify",
   "/auth/mfa/cancel",

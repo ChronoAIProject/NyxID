@@ -36,6 +36,7 @@ export interface ChatMessage {
   readonly steering?: Omit<import("@/schemas/assistant-nyxagent").NyxAgentSteering, "outcome"> & { readonly outcome: string } | null;
   readonly artifacts?: ArtifactContentBlock[];
   readonly id: string;
+  readonly renderKey?: string;
   readonly role: ChatMessageRole;
   readonly content: string;
   readonly timestamp: number;

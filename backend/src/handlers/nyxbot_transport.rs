@@ -145,12 +145,21 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
         }
     }
     let due = bson::DateTime::from_chrono(now - ChronoDuration::hours(GATEWAY_RETRY_HOURS));
-    let Some(row) = channels.find_one_and_update(
-        doc! {"status": "active", "transport": "direct", "pending_agent_api_key_id": null,
-            "owner_sender_ids.0": {"$exists": true},
-            "$and": [{"$or": forward}, {"$or": [{"gateway_attempted_at": null}, {"gateway_attempted_at": {"$lt": due}}]}]},
-        doc! {"$set": {"gateway_attempted_at": bson::DateTime::now()}},
-    ).sort(doc! {"gateway_attempted_at": 1}).await? else { return Ok(()); };
+    let Some(row) = channels
+        .find_one_and_update(
+            doc! {"status": "active", "transport": "direct", "pending_agent_api_key_id": null,
+            "$and": [
+                {"$or": [{"owner_sender_ids.0": {"$exists": true}}, {"platform": "discord"}]},
+                {"$or": forward},
+                {"$or": [{"gateway_attempted_at": null}, {"gateway_attempted_at": {"$lt": due}}]},
+            ]},
+            doc! {"$set": {"gateway_attempted_at": bson::DateTime::now()}},
+        )
+        .sort(doc! {"gateway_attempted_at": 1})
+        .await?
+    else {
+        return Ok(());
+    };
     let outcome = match ready_to_swap(state, &row, true).await {
         Ok(()) => Box::pin(move_to_gateway(state, &row)).await,
         Err(code) => Err(code),

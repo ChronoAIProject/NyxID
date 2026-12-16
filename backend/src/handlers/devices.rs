@@ -17,13 +17,13 @@ use crate::handlers::auth::extract_user_agent;
 use crate::mw::auth::AuthUser;
 use crate::mw::rate_limit::AuditIp;
 use crate::redaction::RedactedLen;
-#[cfg(not(test))]
 use crate::services::audit_service;
 use crate::services::device_code_service::{
     DeviceCodeApprove, DeviceCodeApproveInput, DeviceCodeInitiate, DeviceCodeInitiateInput,
     DeviceCodeLockoutNotification, DeviceCodePoll, DeviceCodePollInput, DeviceOnboard,
-    DeviceOnboardInput, DeviceOnboardRedeem, DeviceOnboardRedeemInput, approve,
-    claim_lockout_notification, initiate, onboard, poll, redeem_onboard, revoke_onboard,
+    DeviceOnboardAudit, DeviceOnboardInput, DeviceOnboardRedeem, DeviceOnboardRedeemInput, approve,
+    claim_lockout_notification, initiate, onboard_with_audit, poll, redeem_onboard,
+    revoke_onboard_with_audit,
 };
 use crate::services::notification_service;
 use crate::services::notification_service::{
@@ -222,30 +222,21 @@ pub async fn onboard_device(
     let org_id = normalize_org_id(req.org_id)?;
     let label = normalize_onboard_label(&req.label)?;
 
-    let response = onboard(
+    let response = onboard_with_audit(
         &state.db,
         &actor_user_id,
         DeviceOnboardInput {
-            org_id: org_id.clone(),
+            org_id,
             label,
             default_services: req.default_services,
             allow_auto_connected_services: req.allow_auto_connected_services,
             base_url: state.config.base_url.clone(),
         },
+        DeviceOnboardAudit::Human {
+            actor: audit_service::AuditActor::from_auth_user(&auth_user),
+        },
     )
     .await?;
-
-    log_device_audit_for_user(
-        &state,
-        &auth_user,
-        "device_onboard_created",
-        Some(json!({
-            "bootstrap_id": response.bootstrap_id.clone(),
-            "label": response.label.clone(),
-            "org_id": org_id,
-            "expires_at": response.expires_at.to_rfc3339(),
-        })),
-    );
 
     Ok(Json(response))
 }
@@ -272,16 +263,8 @@ pub async fn revoke_onboard_device(
     Path(bootstrap_id): Path<String>,
 ) -> AppResult<StatusCode> {
     let actor_user_id = auth_user.user_id.to_string();
-    revoke_onboard(&state.db, &actor_user_id, &bootstrap_id).await?;
-
-    log_device_audit_for_user(
-        &state,
-        &auth_user,
-        "device_onboard_revoked",
-        Some(json!({
-            "bootstrap_id": bootstrap_id,
-        })),
-    );
+    let actor = audit_service::AuditActor::from_auth_user(&auth_user);
+    revoke_onboard_with_audit(&state.db, &actor_user_id, &bootstrap_id, Some(&actor)).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -989,10 +972,9 @@ mod tests {
         let state = test_app_state(db.clone());
         let actor_user_id = uuid::Uuid::new_v4().to_string();
         let auth_user = test_auth_user(&actor_user_id);
-        let mut audit_rx = subscribe_device_audit_inserted();
 
         let Json(response) = onboard_device(
-            State(state),
+            State(state.clone()),
             auth_user,
             Json(OnboardDeviceRequest {
                 org_id: None,
@@ -1011,7 +993,18 @@ mod tests {
         assert!(!response.qr_payload.contains("psw="));
         assert_eq!(response.expires_in, 900);
 
-        let audit = wait_for_onboard_audit(&db, &actor_user_id, &mut audit_rx).await;
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .expect("sweep security effect intents");
+        let audit = db
+            .collection::<AuditLog>(AUDIT_LOG)
+            .find_one(doc! {
+                "user_id": &actor_user_id,
+                "event_type": "device_onboard_created",
+            })
+            .await
+            .expect("query audit")
+            .expect("device_onboard_created audit entry");
         let event = audit.event_data.expect("device_onboard_created event data");
         assert_eq!(event["bootstrap_id"], response.bootstrap_id);
         assert_eq!(event["label"], "Kitchen Camera");
@@ -1029,7 +1022,6 @@ mod tests {
         let state = test_app_state(db.clone());
         let actor_user_id = uuid::Uuid::new_v4().to_string();
         let auth_user = test_auth_user(&actor_user_id);
-        let mut audit_rx = subscribe_device_audit_inserted();
 
         let Json(response) = onboard_device(
             State(state.clone()),
@@ -1044,13 +1036,27 @@ mod tests {
         .await
         .expect("onboard");
 
-        let status =
-            revoke_onboard_device(State(state), auth_user, Path(response.bootstrap_id.clone()))
-                .await
-                .expect("revoke");
+        let status = revoke_onboard_device(
+            State(state.clone()),
+            auth_user,
+            Path(response.bootstrap_id.clone()),
+        )
+        .await
+        .expect("revoke");
 
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let audit = wait_for_revoke_audit(&db, &actor_user_id, &mut audit_rx).await;
+        crate::services::security_effect_service::sweep(&db, &state.encryption_keys)
+            .await
+            .expect("sweep security effect intents");
+        let audit = db
+            .collection::<AuditLog>(AUDIT_LOG)
+            .find_one(doc! {
+                "user_id": &actor_user_id,
+                "event_type": "device_onboard_revoked",
+            })
+            .await
+            .expect("query audit")
+            .expect("device_onboard_revoked audit entry");
         let event = audit.event_data.expect("device_onboard_revoked event data");
         assert_eq!(event["bootstrap_id"], response.bootstrap_id);
         let serialized = serde_json::to_string(&event).expect("event json");
@@ -1094,22 +1100,6 @@ mod tests {
         audit_rx: &mut tokio::sync::broadcast::Receiver<DeviceAuditInserted>,
     ) -> AuditLog {
         wait_for_device_audit(db, user_id, "device_code_approve_failed", audit_rx).await
-    }
-
-    async fn wait_for_onboard_audit(
-        db: &mongodb::Database,
-        user_id: &str,
-        audit_rx: &mut tokio::sync::broadcast::Receiver<DeviceAuditInserted>,
-    ) -> AuditLog {
-        wait_for_device_audit(db, user_id, "device_onboard_created", audit_rx).await
-    }
-
-    async fn wait_for_revoke_audit(
-        db: &mongodb::Database,
-        user_id: &str,
-        audit_rx: &mut tokio::sync::broadcast::Receiver<DeviceAuditInserted>,
-    ) -> AuditLog {
-        wait_for_device_audit(db, user_id, "device_onboard_revoked", audit_rx).await
     }
 
     async fn wait_for_device_audit(

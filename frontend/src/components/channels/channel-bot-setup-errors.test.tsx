@@ -97,3 +97,39 @@ it("keeps contextual org registration scoped and returns through the existing co
   expect(onContinue).toHaveBeenCalledOnce();
   client.clear();
 });
+
+it("3176 shows missing Message Content Intent warning after regular Discord registration", async () => {
+  vi.stubGlobal("fetch", mocks.fetch);
+  const warning = "Message Content Intent is off for this Discord application. For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.";
+  mocks.fetch.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        id: "new-discord-bot",
+        label: "Support",
+        platform: "discord",
+        platform_bot_username: "support_bot",
+        status: "pending_webhook",
+        webhook_url: "https://fixture.invalid/discord",
+        setup_warning: warning,
+      }),
+      { status: 201, headers: { "content-type": "application/json" } },
+    ),
+  );
+  const onOpenChange = vi.fn();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <ChannelBotSetup open onOpenChange={onOpenChange} defaultOrgId={null} defaultPlatform="discord" defaultLabel="Support" />
+    </QueryClientProvider>,
+  );
+  fireEvent.change(screen.getByLabelText("Bot token"), { target: { value: "fixture-token" } });
+  fireEvent.change(screen.getByLabelText("public_key"), { target: { value: "a".repeat(64) } });
+  const submit = screen.getByRole("button", { name: "Add Bot" });
+  await waitFor(() => expect(submit).toBeEnabled());
+  fireEvent.click(submit);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Message Content Intent");
+  expect(alert).toHaveTextContent("Discord Developer Portal > Bot > Privileged Gateway Intents");
+  expect(onOpenChange).not.toHaveBeenCalledWith(false);
+  client.clear();
+});

@@ -43,7 +43,7 @@ export function workspaceStateFromPath(
   let search: URLSearchParams;
   try {
     url = new URL(path, "https://native.nyxid.invalid/");
-    // Removed native authoring URLs lead to the existing read-only pages.
+    // Preserve the old paths and forward a bounded setup reference for owner review.
     const automation =
       /^\/(?:assistant\/)?automations(?:\/edit(?:\/([^/]+))?|\/preferences)?\/?$/.exec(
         url.pathname,
@@ -54,7 +54,13 @@ export function workspaceStateFromPath(
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const agentId =
         url.searchParams.get("agentId") ?? url.searchParams.get("agent");
-      const query = agentId ? `?${new URLSearchParams({ agentId })}` : "";
+      const setupIds = url.searchParams.getAll("setup");
+      const setupId = setupIds.length === 1 && uuid.test(setupIds[0]!) ? setupIds[0] : undefined;
+      const queryParams = new URLSearchParams();
+      if (agentId) queryParams.set("agentId", agentId);
+      if (setupId) queryParams.set("setupId", setupId);
+      const params = queryParams.toString();
+      const query = params ? `?${params}` : "";
       return withWorkspaceFallback(
         parse(
           id && uuid.test(id) ? `automations/${id}` : `automations${query}`,

@@ -39,7 +39,11 @@ pub async fn validate_credential_route(
     Ok(())
 }
 
-fn validate_ifttt_route(auth_method: &str, base_url: &str, node_id: Option<&str>) -> AppResult<()> {
+pub(super) fn validate_ifttt_route(
+    auth_method: &str,
+    base_url: &str,
+    node_id: Option<&str>,
+) -> AppResult<()> {
     if auth_method != nyxid_service_adapters::ifttt_mcp::AUTH_METHOD
         || base_url != nyxid_service_adapters::ifttt_mcp::BASE_URL
         || node_id.is_some_and(|id| !id.is_empty())

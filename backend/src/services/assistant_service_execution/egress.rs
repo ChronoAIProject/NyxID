@@ -35,6 +35,12 @@ struct AttachmentEgress<'a> {
 }
 
 enum EgressAuthority<'a> {
+    PersonalModel {
+        base: Option<Box<HttpEgressGuard<'a>>>,
+        request: &'a crate::services::assistant_platform_model::own::Dispatch,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    },
     ZohoLark {
         base: Option<Box<HttpEgressGuard<'a>>>,
         request: &'a crate::services::zoho_lark_transfer::provider::ExactRequest,
@@ -334,6 +340,24 @@ impl Admission {
     }
 }
 impl<'a> HttpEgressGuard<'a> {
+    pub(crate) fn has_supervisor(&self) -> bool {
+        matches!(&self.authority, EgressAuthority::Assistant(g) if g.admission.supervisor_write.is_some())
+    }
+    pub(crate) fn supervisor_occurrence(&self) -> Option<&str> {
+        match &self.authority {
+            EgressAuthority::Assistant(g) => g.admission.supervisor_write.as_ref()?.occurrence(),
+            _ => None,
+        }
+    }
+    pub(crate) async fn claim_supervisor(&self, request: &reqwest::Request) -> AppResult<()> {
+        if let EgressAuthority::Assistant(g) = &self.authority
+            && let Some(permit) = &g.admission.supervisor_write
+        {
+            permit.claim(g.db, request).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_zoho_lark_upload(&self) -> bool {
         matches!(&self.authority, EgressAuthority::ZohoLark { request, .. } if request.is_upload_all())
     }
@@ -350,6 +374,26 @@ impl<'a> HttpEgressGuard<'a> {
         })
     }
 
+    pub(crate) fn with_personal_model(
+        base: Option<Self>,
+        request: Option<&'a crate::services::assistant_platform_model::own::Dispatch>,
+        state: &'a crate::AppState,
+        auth: &'a crate::mw::auth::AuthUser,
+    ) -> Option<Self> {
+        let Some(request) = request else { return base };
+        Some(Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::PersonalModel {
+                base: base.map(Box::new),
+                request,
+                state,
+                auth,
+            },
+        })
+    }
     pub(crate) fn with_zoho_lark_transfer(
         base: Option<Self>,
         request: Option<&'a crate::services::zoho_lark_transfer::provider::ExactRequest>,
@@ -599,6 +643,17 @@ impl<'a> HttpEgressGuard<'a> {
     pub(crate) fn revalidate(&self) -> futures::future::BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             match &self.authority {
+                EgressAuthority::PersonalModel {
+                    base,
+                    request,
+                    state,
+                    auth,
+                } => {
+                    if let Some(base) = base {
+                        base.revalidate().await?;
+                    }
+                    request.revalidate(state, auth).await
+                }
                 EgressAuthority::ZohoLark {
                     base,
                     request,

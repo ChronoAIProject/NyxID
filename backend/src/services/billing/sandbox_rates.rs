@@ -45,6 +45,20 @@ pub async fn ensure_indexes(db: &Database) -> AppResult<()> {
     Ok(())
 }
 
+pub(super) fn is_usage_metric_code(code: &str) -> bool {
+    let Some((base, version)) = code
+        .strip_prefix("cma_")
+        .and_then(|code| code.rsplit_once("_v"))
+    else {
+        return false;
+    };
+    version.parse::<i64>().is_ok_and(|version_number| {
+        version_number > 0
+            && version_number.to_string() == version
+            && METRICS.iter().any(|metric| metric.as_str() == base)
+    })
+}
+
 fn prices(version: i64, rates: &BTreeMap<String, String>) -> AppResult<Vec<SandboxPriceSnapshot>> {
     if rates.len() != METRICS.len() {
         return Err(invalid("Supply exactly CPU, RAM and retained-disk rates"));

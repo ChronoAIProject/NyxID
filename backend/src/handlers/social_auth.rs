@@ -1325,7 +1325,6 @@ fn build_web_success_redirect_url(
     target: &SocialRedirectTarget,
     signup_has_name: Option<bool>,
 ) -> Option<String> {
-    // The release image builds with Rust 1.93, which has no `if let` match guards.
     if let (
         SocialRedirectTarget::Web {
             frontend_url,
@@ -1822,6 +1821,14 @@ mod tests {
         let response = follow(allowed.clone()).await.unwrap().into_response();
         assert_eq!(response.headers()[header::LOCATION], allowed);
         assert!(follow("https://foreign.example/".into()).await.is_err());
+        let non_ascii = format!(
+            "{}/services?q=café",
+            state.config.frontend_url.trim_end_matches('/')
+        );
+        assert!(matches!(
+            follow(non_ascii).await,
+            Err(AppError::ValidationError(_))
+        ));
         db.drop().await.unwrap();
     }
 

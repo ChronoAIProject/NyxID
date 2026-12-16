@@ -1,7 +1,94 @@
 use std::collections::VecDeque;
 
-use base64::{Engine, engine::general_purpose};
 use zeroize::Zeroizing;
+
+/// Choose the byte length (relative to `start`) for a UTF-8 text page in `bytes`.
+///
+/// Callers must populate `bytes` with at least 3 bytes of lookahead past
+/// `start + limit` (and at least 4 bytes from `start` when `0 < limit < 4`)
+/// whenever more source bytes already exist.
+///
+/// - If the raw page `[start..start + raw_len]` ends inside a multi-byte UTF-8
+///   character (or a multi-byte maximal ill-formed prefix whose remaining bytes
+///   follow in the source), back off to its leading byte (at most 3 bytes) when
+///   that leaves at least one byte.
+/// - If backing off would leave zero bytes because `limit` is smaller than the
+///   single valid UTF-8 character at `start` (e.g. `limit` is 1..=3 for a 2..=4
+///   byte character), consume that complete single character so paging makes
+///   progress without corrupting valid UTF-8.
+/// - If `stream_open` is true and `bytes` ends at the live tail of an unfinished
+///   stream with an incomplete valid UTF-8 prefix, back off (even to 0) so the
+///   in-flight bytes stay buffered until they complete or the stream closes.
+/// - Genuinely invalid UTF-8 bytes keep normal lossy decoding behavior and are
+///   never expanded past `limit`.
+pub fn utf8_page_len(bytes: &[u8], start: usize, limit: usize, stream_open: bool) -> usize {
+    let available = bytes.len().saturating_sub(start);
+    if limit == 0 || available == 0 {
+        return 0;
+    }
+    let raw_len = limit.min(available);
+    let window = &bytes[start..start + raw_len];
+
+    let mut cont = 0;
+    while cont < raw_len && cont < 3 && (window[raw_len - 1 - cont] & 0xC0) == 0x80 {
+        cont += 1;
+    }
+    if cont == raw_len || cont == 3 {
+        return raw_len;
+    }
+
+    let lead_pos = raw_len - 1 - cont;
+    let tail = &window[lead_pos..raw_len];
+    match std::str::from_utf8(tail) {
+        Ok(_) => return raw_len,
+        Err(err) if err.error_len().is_some() => return raw_len,
+        Err(_) => {}
+    }
+
+    let remaining_after_raw = available - raw_len;
+    if remaining_after_raw == 0 {
+        return if stream_open { lead_pos } else { raw_len };
+    }
+
+    let candidate_len = (available - lead_pos).min(4);
+    let candidate = &bytes[start + lead_pos..start + lead_pos + candidate_len];
+    match std::str::from_utf8(candidate) {
+        Ok(text) => {
+            if lead_pos > 0 {
+                lead_pos
+            } else {
+                text.chars().next().map_or(raw_len, char::len_utf8)
+            }
+        }
+        Err(err) if err.valid_up_to() > 0 => {
+            if lead_pos > 0 {
+                lead_pos
+            } else {
+                let valid = &candidate[..err.valid_up_to()];
+                std::str::from_utf8(valid)
+                    .ok()
+                    .and_then(|text| text.chars().next())
+                    .map_or(raw_len, char::len_utf8)
+            }
+        }
+        Err(err) => match err.error_len() {
+            None => {
+                if stream_open || lead_pos > 0 {
+                    lead_pos
+                } else {
+                    raw_len
+                }
+            }
+            Some(err_len) => {
+                if lead_pos > 0 && err_len > tail.len() {
+                    lead_pos
+                } else {
+                    raw_len
+                }
+            }
+        },
+    }
+}
 
 /// Bounded output with absolute offsets, including bytes lost to truncation.
 pub struct OutputRing {
@@ -64,7 +151,11 @@ impl OutputRing {
     /// Foreground commands summarize both ends; job reads keep absolute-offset
     /// pagination. A later registered secret may straddle the retained head's
     /// boundary, so omit that uncertain suffix before returning the summary.
-    pub fn summary_redacted(&self, limit: usize, redactor: &Redactor) -> (Vec<u8>, bool) {
+    pub fn summary_redacted(
+        &self,
+        limit: usize,
+        redactor: &(impl TextRedactor + ?Sized),
+    ) -> (Vec<u8>, bool) {
         if self.end <= limit as u64 && self.end <= self.bytes.len() as u64 {
             let (_, bytes, truncated) = self.read_redacted(0, limit, redactor);
             return (bytes, truncated);
@@ -75,20 +166,53 @@ impl OutputRing {
         } else {
             self.head.len()
         };
-        let head_end = requested_head.min(safe_head);
+        let head_cap = requested_head.min(safe_head);
+        let head_end = {
+            let len = utf8_page_len(&self.head, 0, head_cap, self.end > self.head.len() as u64);
+            if len > head_cap { 0 } else { len }
+        };
         let mut output = redactor.redact_window(&self.head, 0, head_end);
-        if head_end < requested_head {
+        if safe_head < requested_head {
             output.extend_from_slice(b"[redacted]");
         }
         output.extend_from_slice(b"\n[truncated]\n");
         let tail_limit = limit.saturating_sub(requested_head);
-        let (_, tail, _) = self.read_redacted(
-            self.end.saturating_sub(tail_limit as u64),
-            tail_limit,
-            redactor,
-        );
+        let raw_tail_start = self.end.saturating_sub(tail_limit as u64);
+        let tail_start = self.align_tail_start(raw_tail_start);
+        let adjusted_tail_limit = self.end.saturating_sub(tail_start) as usize;
+        let (_, tail, _) = self.read_redacted(tail_start, adjusted_tail_limit, redactor);
         output.extend(tail);
         (output, true)
+    }
+
+    fn align_tail_start(&self, raw_start: u64) -> u64 {
+        let ring_start = self.end.saturating_sub(self.bytes.len() as u64);
+        let pos = raw_start.max(ring_start).min(self.end);
+        let idx = (pos - ring_start) as usize;
+        if idx == 0 || idx >= self.bytes.len() || (self.bytes[idx] & 0xC0) != 0x80 {
+            return pos;
+        }
+        for back in 1..=3.min(idx) {
+            let lead = idx - back;
+            if (self.bytes[lead] & 0xC0) != 0x80 {
+                let len = (self.bytes.len() - lead).min(4);
+                let mut candidate = [0u8; 4];
+                for (slot, byte) in candidate[..len].iter_mut().enumerate() {
+                    *byte = self.bytes[lead + slot];
+                }
+                let valid_prefix = match std::str::from_utf8(&candidate[..len]) {
+                    Ok(text) => text,
+                    Err(err) => std::str::from_utf8(&candidate[..err.valid_up_to()]).unwrap_or(""),
+                };
+                if let Some(char_len) = valid_prefix.chars().next().map(char::len_utf8)
+                    && lead + char_len > idx
+                {
+                    return ring_start + (lead + char_len) as u64;
+                }
+                break;
+            }
+        }
+        pos
     }
 
     pub fn read(&self, offset: u64, limit: usize) -> (u64, Vec<u8>, bool) {
@@ -105,19 +229,36 @@ impl OutputRing {
     }
 
     /// Re-apply the live scrub registry, including patterns registered after
-    /// the output was captured. Read context around both pagination boundaries.
+    /// the output was captured. Read context around both pagination boundaries
+    /// and align the page end to a UTF-8 character boundary.
     pub fn read_redacted(
         &self,
         offset: u64,
         limit: usize,
-        redactor: &Redactor,
+        redactor: &(impl TextRedactor + ?Sized),
+    ) -> (u64, Vec<u8>, bool) {
+        self.read_redacted_text(offset, limit, false, redactor)
+    }
+
+    /// Like `read_redacted`, with `stream_open` indicating that the backing
+    /// process is still running so an incomplete UTF-8 prefix at the live ring
+    /// tail should wait for its remaining bytes or stream EOF.
+    pub fn read_redacted_text(
+        &self,
+        offset: u64,
+        limit: usize,
+        stream_open: bool,
+        redactor: &(impl TextRedactor + ?Sized),
     ) -> (u64, Vec<u8>, bool) {
         let start = self.end.saturating_sub(self.bytes.len() as u64);
         let offset = offset.max(start).min(self.end);
-        let end = offset.saturating_add(limit as u64).min(self.end);
+        if limit == 0 || offset == self.end {
+            return (offset, Vec::new(), start > 0);
+        }
+        let max_end = offset.saturating_add(limit.max(4) as u64).min(self.end);
         let padding = redactor.max_pattern_bytes() as u64;
         let context_start = offset.saturating_sub(padding).max(start);
-        let context_end = end.saturating_add(padding).min(self.end);
+        let context_end = max_end.saturating_add(padding.max(3)).min(self.end);
         let bytes = Zeroizing::new(
             self.bytes
                 .iter()
@@ -126,6 +267,10 @@ impl OutputRing {
                 .copied()
                 .collect::<Vec<_>>(),
         );
+        let skip = (offset - context_start) as usize;
+        let at_ring_tail = context_end == self.end;
+        let page_len = utf8_page_len(&bytes, skip, limit, stream_open && at_ring_tail);
+        let end = offset + page_len as u64;
         // A discarded prefix can contain the beginning of a newly registered
         // secret. Hide the uncertain boundary rather than expose its suffix.
         let uncertain_end = if start > 0 {
@@ -147,122 +292,47 @@ impl OutputRing {
     }
 }
 
-#[derive(Default)]
-pub struct Redactor {
-    patterns: Vec<Zeroizing<String>>,
-    bytes: usize,
+/// Minimum UTF-8 byte length for general secret registration. Shorter values
+/// (flags like `1`, `true`, ports, short words) and their derived encodings
+/// collide heavily with ordinary command output and are never registered
+/// through [`Redactor::register`].
+pub const MIN_SECRET_BYTES: usize = 8;
+
+/// Maximum UTF-8 byte length for any registered secret value.
+pub const MAX_SECRET_BYTES: usize = 16_384;
+
+pub trait TextRedactor {
+    fn max_pattern_bytes(&self) -> usize;
+    fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8>;
 }
 
-impl Redactor {
-    /// Refuse new fills when the session's bounded scrub registry is full.
-    pub fn register(&mut self, secret: &str) -> Result<(), &'static str> {
-        if secret.is_empty() || secret.len() > 16_384 {
-            return Err("invalid secret length");
-        }
-        let mut additions: Vec<Zeroizing<String>> = [
-            secret.to_owned(),
-            general_purpose::STANDARD.encode(secret),
-            general_purpose::STANDARD_NO_PAD.encode(secret),
-            general_purpose::URL_SAFE.encode(secret),
-            general_purpose::URL_SAFE_NO_PAD.encode(secret),
-            hex::encode(secret),
-            hex::encode_upper(secret),
-            urlencoding::encode(secret).into_owned(),
-        ]
-        .into_iter()
-        .map(Zeroizing::new)
-        .collect();
-        let encoded = Zeroizing::new(
-            secret
-                .bytes()
-                .map(|byte| format!("%{byte:02X}"))
-                .collect::<String>(),
-        );
-        additions.push(Zeroizing::new(encoded.to_lowercase()));
-        additions.push(encoded);
-        let url = urlencoding::encode(secret);
-        let mut lower = Zeroizing::new(String::new());
-        let mut bytes = url.as_bytes().iter().copied();
-        while let Some(byte) = bytes.next() {
-            lower.push(byte as char);
-            if byte == b'%' {
-                for byte in bytes.by_ref().take(2) {
-                    lower.push((byte as char).to_ascii_lowercase());
-                }
-            }
-        }
-        additions.push(lower);
-        additions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        additions.dedup();
-        additions.retain(|value| !self.patterns.iter().any(|existing| **existing == **value));
-        let size: usize = additions.iter().map(|v| v.len()).sum();
-        if self.bytes.saturating_add(size) > 1024 * 1024 {
-            return Err("scrub registry full");
-        }
-        self.bytes += size;
-        self.patterns.extend(additions);
-        self.patterns
-            .sort_by_key(|value| std::cmp::Reverse(value.len()));
-        Ok(())
-    }
+/// Borrowed composite view over two redactors (for example, the process-wide
+/// session redactor and a job-scoped env redactor). Patterns from both sets
+/// contribute to the same hidden intervals, and
+/// lookahead covers the longest pattern in either set.
+pub struct CombinedRedactor<'a> {
+    first: &'a Redactor,
+    second: &'a Redactor,
+}
 
+impl CombinedRedactor<'_> {
     pub fn max_pattern_bytes(&self) -> usize {
-        self.patterns.first().map_or(0, |value| value.len())
+        self.first
+            .max_pattern_bytes()
+            .max(self.second.max_pattern_bytes())
     }
 
-    /// Redact the requested byte window using context on both sides. Callers
-    /// include max_pattern_bytes() of padding so paginated reads cannot recover
-    /// a secret one byte at a time. Overlapping secrets form one hidden interval.
     pub fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8> {
-        let start = start.min(value.len());
-        let end = end.min(value.len()).max(start);
-        if self.patterns.is_empty() {
-            return value[start..end].to_vec();
-        }
-        let mut output = Vec::new();
-        let mut covered_until = 0;
-        let mut emitted = false;
-        for index in 0..end {
-            if index >= covered_until {
-                emitted = false;
-            }
-            for pattern in &self.patterns {
-                if value[index..].starts_with(pattern.as_bytes()) {
-                    covered_until = covered_until.max(index + pattern.len());
-                }
-            }
-            if index >= start {
-                if index < covered_until {
-                    if !emitted {
-                        output.extend_from_slice(b"[redacted]");
-                        emitted = true;
-                    }
-                } else {
-                    output.push(value[index]);
-                }
-            }
-        }
-        output
+        redact_window_sets(&[self.first, self.second], value, start, end)
     }
 
     pub fn stream(&self, pending: &mut Zeroizing<Vec<u8>>, eof: bool) -> Vec<u8> {
-        let mut cut = if eof {
-            pending.len()
-        } else {
-            pending.len().saturating_sub(self.max_pattern_bytes())
-        };
-        let mut index = 0;
-        while index < cut {
-            for pattern in &self.patterns {
-                if pending[index..].starts_with(pattern.as_bytes()) {
-                    cut = cut.max(index + pattern.len());
-                }
-            }
-            index += 1;
-        }
-        let output = self.redact_window(pending, 0, cut);
-        pending.drain(..cut);
-        output
+        stream_sets(
+            &[self.first, self.second],
+            self.max_pattern_bytes(),
+            pending,
+            eof,
+        )
     }
 
     pub fn redact(&self, value: &str) -> String {
@@ -270,105 +340,31 @@ impl Redactor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring_is_bounded_and_offsets_survive_truncation() {
-        let mut ring = OutputRing::new(4);
-        ring.push(b"0123456789");
-        assert_eq!(ring.read(0, 2), (8, b"67".to_vec(), true));
-        ring.push(b"ab");
-        assert_eq!(ring.read(8, 4), (12, b"89ab".to_vec(), true));
-        assert_eq!(ring.read(100, 4), (12, Vec::new(), true));
+impl TextRedactor for Redactor {
+    fn max_pattern_bytes(&self) -> usize {
+        Redactor::max_pattern_bytes(self)
     }
 
-    #[test]
-    fn foreground_preserves_both_ends_within_budget_and_hides_uncertain_secret_edges() {
-        let mut ring = OutputRing::with_head(64);
-        ring.push(b"BEGIN");
-        ring.push(&[b'x'; 200]);
-        ring.push(b"END");
-        assert!(ring.head.len() + ring.bytes.len() <= 64);
-        assert_eq!(ring.total_bytes(), 208);
-        let (summary, truncated) = ring.summary_redacted(20, &Redactor::default());
-        assert!(truncated);
-        assert!(summary.starts_with(b"BEGIN"));
-        assert!(summary.ends_with(b"END"));
-        assert_eq!(ring.read(198, 10).0, 208);
-
-        let secret = "a-secret-longer-than-the-retained-head";
-        let mut ring = OutputRing::with_head(64);
-        ring.push(secret.as_bytes());
-        ring.push(&[b'x'; 100]);
-        // The fill may register after a command has already emitted the value.
-        let mut redactor = Redactor::default();
-        redactor.register(secret).unwrap();
-        let (summary, _) = ring.summary_redacted(20, &redactor);
-        assert!(summary.starts_with(b"[redacted]"));
-        assert!(!String::from_utf8(summary).unwrap().contains("a-secret"));
-    }
-
-    #[test]
-    fn streams_redact_values_split_at_every_chunk_boundary() {
-        let mut redactor = Redactor::default();
-        redactor.register("secret").unwrap();
-        for split in 0..20 {
-            let input = b"before secret after";
-            let split = split.min(input.len());
-            let mut pending = Zeroizing::new(input[..split].to_vec());
-            let mut output = redactor.stream(&mut pending, false);
-            pending.extend_from_slice(&input[split..]);
-            output.extend(redactor.stream(&mut pending, true));
-            assert_eq!(output, b"before [redacted] after");
-        }
-    }
-
-    #[test]
-    fn pagination_and_overlapping_patterns_cannot_recover_a_login() {
-        let mut redactor = Redactor::default();
-        redactor.register("secret").unwrap();
-        redactor.register("redact").unwrap();
-        let bytes = b"prefix secret suffix";
-        for start in 7..13 {
-            assert_eq!(
-                redactor.redact_window(bytes, start, start + 1),
-                b"[redacted]"
-            );
-        }
-        assert_eq!(redactor.redact("secret"), "[redacted]");
-    }
-
-    #[test]
-    fn previously_captured_job_output_is_scrubbed_across_page_and_ring_boundaries() {
-        let mut ring = OutputRing::new(16);
-        ring.push(b"prefix secret suffix");
-        let mut redactor = Redactor::default();
-        redactor.register("secret").unwrap();
-        for offset in 7..13 {
-            assert_eq!(ring.read_redacted(offset, 1, &redactor).1, b"[redacted]");
-        }
-        let mut ring = OutputRing::new(4);
-        ring.push(b"secret");
-        assert_eq!(ring.read_redacted(0, 4, &redactor).1, b"[redacted]");
-    }
-
-    #[test]
-    fn login_values_and_common_encodings_are_scrubbed() {
-        let mut redactor = Redactor::default();
-        let secret = "synthetic/password+with spaces";
-        redactor.register(secret).unwrap();
-        for value in [
-            secret.to_owned(),
-            general_purpose::STANDARD.encode(secret),
-            general_purpose::URL_SAFE_NO_PAD.encode(secret),
-            hex::encode(secret),
-            hex::encode_upper(secret),
-            urlencoding::encode(secret).into_owned(),
-        ] {
-            assert_eq!(redactor.redact(&value), "[redacted]");
-        }
-        assert_eq!(redactor.redact("ordinary output"), "ordinary output");
+    fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8> {
+        Redactor::redact_window(self, value, start, end)
     }
 }
+
+impl TextRedactor for CombinedRedactor<'_> {
+    fn max_pattern_bytes(&self) -> usize {
+        CombinedRedactor::max_pattern_bytes(self)
+    }
+
+    fn redact_window(&self, value: &[u8], start: usize, end: usize) -> Vec<u8> {
+        CombinedRedactor::redact_window(self, value, start, end)
+    }
+}
+
+mod redactor;
+pub use redactor::{RedactionReservation, Redactor};
+use redactor::{redact_window_sets, stream_sets};
+
+#[cfg(test)]
+mod registry_tests;
+#[cfg(test)]
+mod tests;

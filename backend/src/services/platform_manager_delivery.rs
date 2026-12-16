@@ -1,4 +1,5 @@
 //! Ordered delivery of retained personal replies and ephemeral command output.
+use super::platform_manager_command_service::CommandEffectReply;
 mod media;
 use super::{
     api_key_mutation_service as tx, platform_bot_runtime_control_service as controls,
@@ -205,6 +206,13 @@ pub(crate) fn render_saved(message: &AssistantMessage, _frontend: &str) -> Strin
 }
 
 fn render_saved_text(message: &AssistantMessage) -> String {
+    if let Some(line) = message
+        .turn_metadata
+        .as_ref()
+        .and_then(|m| m.channel_credit_notice.as_deref())
+    {
+        return super::assistant_credit_notice::append(&message.text, line);
+    }
     let text = message.text.clone();
     if text.trim().is_empty() {
         return if message.attachments.is_empty() {

@@ -4,6 +4,8 @@ export type MachineDesktopParams = {
   conversationId?: string;
   contextId?: string;
   display?: 'secure' | 'dev';
+  /** Internal navigation context from a rendered assistant activity. */
+  task?: { turnId: string; desktopSessionId: string };
 };
 
 export function desktopQuery(params: MachineDesktopParams): string {

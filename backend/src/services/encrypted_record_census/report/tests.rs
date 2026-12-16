@@ -260,7 +260,7 @@ async fn corrupted_partition_refuses_publication_and_historical_digest_keeps_dat
                 .unwrap()
                 .contains(&"registry_digest_mismatch".into())
         );
-        assert_eq!(list(&db, &keys, &id, "families").await.len(), 51);
+        assert_eq!(list(&db, &keys, &id, "families").await.len(), 52);
     })
     .await;
     db.drop().await.unwrap();

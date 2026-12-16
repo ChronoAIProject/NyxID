@@ -600,15 +600,65 @@ pub async fn list_conversations(
         filter.insert("channel_bot_id", bot_id);
     }
 
-    let conversations: Vec<ChannelConversation> = db
+    let mut conversations: Vec<ChannelConversation> = db
         .collection::<ChannelConversation>(COLLECTION_NAME)
         .find(filter)
         .sort(doc! { "created_at": -1 })
         .await?
         .try_collect()
         .await?;
-
+    include_message_history_times(db, user_id, &mut conversations).await?;
     Ok(conversations)
+}
+
+/// Older senders recorded outbound history without advancing the route timestamp.
+/// Read at most one indexed history entry per bot route, within its owner's scope.
+pub(crate) async fn include_message_history_times(
+    db: &mongodb::Database,
+    owner: &str,
+    routes: &mut [ChannelConversation],
+) -> AppResult<()> {
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        #[serde(rename = "_id")]
+        id: String,
+        at: bson::DateTime,
+    }
+    let mut by_id: std::collections::HashMap<_, _> = routes
+        .iter_mut()
+        .filter(|route| route.channel_bot_id.is_some())
+        .map(|route| (route.id.as_str(), &mut route.last_message_at))
+        .collect();
+    if by_id.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = by_id.keys().copied().collect();
+    let mut latest = db
+        .collection::<ChannelConversation>(COLLECTION_NAME)
+        .aggregate([
+            doc! { "$match": { "_id": { "$in": ids }, "user_id": owner } },
+            doc! { "$lookup": {
+                "from": crate::models::channel_message::COLLECTION_NAME,
+                "localField": "_id",
+                "foreignField": "conversation_id",
+                "pipeline": [
+                    { "$match": { "user_id": owner } },
+                    { "$sort": { "created_at": -1 } }, { "$limit": 1 },
+                    { "$project": { "_id": 0, "created_at": 1 } },
+                ],
+                "as": "message",
+            }},
+            doc! { "$unwind": "$message" },
+            doc! { "$project": { "at": "$message.created_at" } },
+        ])
+        .with_type::<Latest>()
+        .await?;
+    while let Some(message) = latest.try_next().await? {
+        if let Some(at) = by_id.remove(message.id.as_str()) {
+            *at = (*at).max(Some(message.at.to_chrono()));
+        }
+    }
+    Ok(())
 }
 
 /// Update a conversation routing rule.
@@ -905,10 +955,7 @@ pub async fn touch_conversation(db: &mongodb::Database, conversation_id: &str) -
     db.collection::<ChannelConversation>(COLLECTION_NAME)
         .update_one(
             doc! { "_id": conversation_id },
-            doc! { "$set": {
-                "last_message_at": now,
-                "updated_at": now,
-            }},
+            doc! { "$max": { "last_message_at": now, "updated_at": now } },
         )
         .await?;
     Ok(())
@@ -1647,6 +1694,86 @@ mod tests {
             .await
             .unwrap();
         assert!(list_after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn route_list_counts_outbound_history_for_the_same_owner_and_route() {
+        let db = connect_transaction_test_database("channel_route_last_message").await;
+        let routes = db.collection::<bson::Document>(COLLECTION_NAME);
+        let messages =
+            db.collection::<bson::Document>(crate::models::channel_message::COLLECTION_NAME);
+        let latest = bson::DateTime::now();
+        let earlier = bson::DateTime::from_millis(latest.timestamp_millis() - 1000);
+        let other_owner_time = bson::DateTime::from_millis(latest.timestamp_millis() + 1000);
+        for (id, default, last) in [
+            ("dedicated", false, None),
+            ("default", true, Some(earlier)),
+            ("mixed", false, Some(earlier)),
+            ("empty", false, None),
+        ] {
+            routes.insert_one(doc! {
+                "_id": id, "user_id": "owner", "channel_bot_id": "bot",
+                "platform": "telegram", "platform_conversation_id": if default { "*" } else { id },
+                "platform_conversation_type": "private", "default_agent": default,
+                "agent_api_key_id": "key", "is_active": true, "last_message_at": last,
+                "created_at": earlier, "updated_at": earlier,
+            }).await.unwrap();
+        }
+        for (route, owner, direction, at) in [
+            ("dedicated", "owner", "outbound", latest),
+            ("default", "owner", "inbound", earlier),
+            ("mixed", "owner", "inbound", earlier),
+            ("mixed", "owner", "outbound", latest),
+            ("dedicated", "other-owner", "outbound", other_owner_time),
+            ("empty", "other-owner", "inbound", latest),
+        ] {
+            messages.insert_one(doc! {
+                "conversation_id": route, "user_id": owner, "direction": direction, "created_at": at,
+            }).await.unwrap();
+        }
+        let list = list_conversations(&db, "owner", Some("bot")).await.unwrap();
+        assert_eq!(list.len(), 4);
+        for (id, expected) in [
+            ("dedicated", Some(latest)),
+            ("default", Some(earlier)),
+            ("mixed", Some(latest)),
+            ("empty", None),
+        ] {
+            let row = list.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(
+                row.last_message_at,
+                expected.map(bson::DateTime::to_chrono),
+                "{id}"
+            );
+        }
+        let sent = crate::services::channel_relay_service::store_outbound_message(
+            &db,
+            "bot",
+            "empty",
+            "owner",
+            "telegram",
+            "key",
+            None,
+            Some("accepted"),
+            Some("empty"),
+            "text",
+            None,
+        )
+        .await
+        .unwrap();
+        let stored_route = routes
+            .find_one(doc! { "_id": "empty" })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_route
+                .get_datetime("last_message_at")
+                .unwrap()
+                .timestamp_millis(),
+            sent.created_at.timestamp_millis()
+        );
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

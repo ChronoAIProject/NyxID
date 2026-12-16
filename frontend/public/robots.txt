@@ -22,6 +22,7 @@ Disallow: /automations
 Disallow: /triggers
 Disallow: /login
 Disallow: /register
+Disallow: /verify-email
 Disallow: /onboarding
 Disallow: /preview
 Disallow: /api/

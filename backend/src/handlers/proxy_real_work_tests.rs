@@ -1,6 +1,8 @@
 //! Exercise the real HTTP route, credential resolver, and active-turn evidence write.
 use crate::{
-    services::{assistant_nyxagent as engine, key_service, user_api_key_service},
+    services::{
+        assistant_nyxagent as engine, key_service, org_agent_tests::Fixture, user_api_key_service,
+    },
     test_utils,
 };
 use axum::{Router, http::StatusCode, routing::get};
@@ -50,10 +52,70 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (service, connection) = business_service(&f, &f.admin, &url).await;
+    let (turn_id, chat_key) = live_key(&f).await;
+    let ordinary = ordinary_key(&f, &connection.id).await;
+    let path = format!("/api/v1/proxy/s/{}/records", service.slug);
+    // The normal key reaches the same upstream but performs zero evidence writes.
+    writes.store(0, Ordering::SeqCst);
+    let (status, response) = Box::pin(super::super::curation_tests::request(
+        &f.state, "GET", &path, &ordinary, None,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    let conversations = db.collection::<Document>("assistant_conversations");
+    assert_eq!(
+        conversations
+            .find_one(doc! {"_id":&turn_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .get_document("active_turn")
+            .unwrap()
+            .get_bool("business_system_success"),
+        Ok(false)
+    );
+    for _ in 0..2 {
+        let (status, response) = Box::pin(super::super::curation_tests::request(
+            &f.state, "GET", &path, &chat_key, None,
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        1,
+        "later requests reuse the recorded flag"
+    );
+    assert_eq!(
+        conversations
+            .find_one(doc! {"_id":&turn_id})
+            .await
+            .unwrap()
+            .unwrap()
+            .get_document("active_turn")
+            .unwrap()
+            .get_bool("business_system_success"),
+        Ok(true)
+    );
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+async fn business_service(
+    f: &Fixture,
+    owner: &str,
+    url: &str,
+) -> (
+    crate::models::downstream_service::DownstreamService,
+    crate::models::user_service::UserService,
+) {
+    let db = &f.state.db;
     let mut service = crate::models::downstream_service::test_helpers::dummy_service();
     service.id = Uuid::new_v4().to_string();
     service.slug = "business-test".into();
-    service.base_url = url.clone();
+    service.base_url = url.into();
     service.service_category = "connection".into();
     service.inference = None;
     service.auth_method = "bearer".into();
@@ -66,9 +128,9 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     .await
     .unwrap();
     let credential = user_api_key_service::create_api_key(
-        &db,
+        db,
         &f.state.encryption_keys,
-        &f.admin,
+        owner,
         user_api_key_service::CreateApiKeyParams {
             label: "Business",
             credential_type: "bearer",
@@ -94,9 +156,9 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     )
     .insert_one(test_utils::test_user_endpoint(
         &endpoint,
-        &f.admin,
+        owner,
         &service.slug,
-        &url,
+        url,
         None,
         Some(&service.id),
     ))
@@ -104,7 +166,7 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     .unwrap();
     let mut connection = test_utils::test_user_service(
         &Uuid::new_v4().to_string(),
-        &f.admin,
+        owner,
         &service.slug,
         &endpoint,
         Some(&service.id),
@@ -118,12 +180,17 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     .insert_one(&connection)
     .await
     .unwrap();
+    (service, connection)
+}
+
+async fn live_key(f: &Fixture) -> (String, zeroize::Zeroizing<String>) {
+    let db = &f.state.db;
     let input = serde_json::from_value::<engine::TurnRequest>(
         serde_json::json!({"text":"Check my records"}),
     )
     .unwrap();
     let turn = Box::pin(engine::begin_turn(
-        &db,
+        db,
         &f.admin,
         &input,
         &f.state.encryption_keys,
@@ -131,7 +198,7 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     .await
     .unwrap();
     let chat_key = crate::services::assistant_agent_credential_service::load_for_conversation(
-        &db,
+        db,
         &f.state.encryption_keys,
         &f.admin,
         &turn.id,
@@ -139,18 +206,24 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     .await
     .unwrap()
     .unwrap();
-    let ordinary = key_service::create_api_key(
-        &db,
+    (turn.id, chat_key.raw_key)
+}
+
+async fn ordinary_key(f: &Fixture, connection_id: &str) -> String {
+    let ordinary = key_service::create_api_key_with_scope_authorization(
+        &f.state.db,
         &f.admin,
+        Some(&f.admin),
         "ordinary",
         "proxy",
         None,
         None,
-        Some(std::slice::from_ref(&connection.id)),
+        Some(std::slice::from_ref(&connection_id.to_owned())),
         None,
         Some(false),
         Some(false),
         Some(false),
+        None,
         None,
         None,
         None,
@@ -158,58 +231,255 @@ async fn real_work_http_chat_key_counts_once_and_ordinary_key_never_writes_signa
     )
     .await
     .unwrap();
-    let path = format!("/api/v1/proxy/s/{}/records", service.slug);
-    // The normal key reaches the same upstream but performs zero evidence writes.
-    writes.store(0, Ordering::SeqCst);
-    let (status, response) = Box::pin(super::super::curation_tests::request(
-        &f.state,
-        "GET",
-        &path,
-        &ordinary.full_key,
-        None,
-    ))
-    .await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    assert_eq!(writes.load(Ordering::SeqCst), 0);
-    let conversations = db.collection::<Document>("assistant_conversations");
-    assert_eq!(
-        conversations
-            .find_one(doc! {"_id":&turn.id})
-            .await
-            .unwrap()
-            .unwrap()
-            .get_document("active_turn")
-            .unwrap()
-            .get_bool("business_system_success"),
-        Ok(false)
-    );
-    for _ in 0..2 {
-        let (status, response) = Box::pin(super::super::curation_tests::request(
-            &f.state,
-            "GET",
-            &path,
-            &chat_key.raw_key,
-            None,
-        ))
-        .await;
-        assert_eq!(status, StatusCode::OK, "{response}");
+    ordinary.full_key
+}
+
+// Exclude fixture heartbeats and detached work on the same MongoDB client.
+// Stop at the loopback handler, before the proxy can process its response.
+tokio::task_local! { static ADMISSION: (); }
+
+#[derive(Default, Debug)]
+struct Commands {
+    started: Vec<(usize, String)>,
+    finished_depth: usize,
+    pending: std::collections::HashMap<i32, usize>,
+    sent: bool,
+}
+
+impl Commands {
+    fn observe(&mut self, event: CommandEvent) {
+        if self.sent {
+            return;
+        }
+        match event {
+            CommandEvent::Started(e) => {
+                // A command overlapping an outstanding read may share its
+                // round trip. Only completions advance the observed depth.
+                let depth = self.finished_depth + 1;
+                let collection = e.command.get_str(&e.command_name).unwrap_or("-");
+                self.started
+                    .push((depth, format!("{} {collection}", e.command_name)));
+                self.pending.insert(e.request_id, depth);
+            }
+            CommandEvent::Succeeded(e) => {
+                if let Some(depth) = self.pending.remove(&e.request_id) {
+                    self.finished_depth = self.finished_depth.max(depth);
+                }
+            }
+            _ => {}
+        }
     }
-    assert_eq!(
-        writes.load(Ordering::SeqCst),
-        1,
-        "later requests reuse the recorded flag"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Route {
+    Personal,
+    LinkedProvider,
+    Org,
+    SeveralOrgs,
+    Chat,
+    Mcp,
+}
+
+async fn admission_case(case: Route, expected: usize) {
+    let commands = Arc::new(std::sync::Mutex::new(Commands::default()));
+    let observed = commands.clone();
+    let handler = EventHandler::callback(move |event| {
+        if ADMISSION.try_with(|_| ()).is_ok() {
+            observed.lock().unwrap().observe(event);
+        }
+    });
+    let db =
+        test_utils::connect_transaction_test_database_with_command_handler("admission", handler)
+            .await;
+    let f = Fixture::with_db(db.clone()).await;
+    let sent = commands.clone();
+    let upstream = Router::new().route(
+        "/records",
+        get(move |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer test-business-credential");
+            sent.lock().unwrap().sent = true;
+            axum::Json(serde_json::json!({"ok":true}))
+        }),
     );
-    assert_eq!(
-        conversations
-            .find_one(doc! {"_id":&turn.id})
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let owner = if matches!(case, Route::Org | Route::SeveralOrgs) {
+        &f.org
+    } else {
+        &f.admin
+    };
+    let (service, connection) = business_service(&f, owner, &url).await;
+    let provider_id = Uuid::new_v4().to_string();
+    if case == Route::LinkedProvider {
+        let now = mongodb::bson::DateTime::now();
+        db.collection::<mongodb::bson::Document>("provider_configs")
+            .insert_one(doc! {
+                "_id": &provider_id, "slug":"linked", "name":"Linked", "provider_type":"api_key",
+                "is_active":true, "created_by":"test", "created_at":now, "updated_at":now,
+            })
             .await
-            .unwrap()
-            .unwrap()
-            .get_document("active_turn")
-            .unwrap()
-            .get_bool("business_system_success"),
-        Ok(true)
-    );
+            .unwrap();
+        for (collection, id) in [
+            ("downstream_services", &service.id),
+            ("user_api_keys", connection.api_key_id.as_ref().unwrap()),
+        ] {
+            db.collection::<mongodb::bson::Document>(collection)
+                .update_one(
+                    doc! {"_id":id},
+                    doc! {"$set":{"provider_config_id":&provider_id}},
+                )
+                .await
+                .unwrap();
+        }
+    }
+    if case == Route::SeveralOrgs {
+        use crate::models::{org_membership, user, user_service};
+        for i in 0..4 {
+            let org = Uuid::new_v4().to_string();
+            db.collection(user::COLLECTION_NAME)
+                .insert_one(test_utils::test_user(&org, user::UserType::Org))
+                .await
+                .unwrap();
+            db.collection(org_membership::COLLECTION_NAME)
+                .insert_one(test_utils::test_membership(
+                    &org,
+                    &f.admin,
+                    org_membership::OrgRole::Viewer,
+                    None,
+                ))
+                .await
+                .unwrap();
+            if i == 0 {
+                // The primary org has this slug but the viewer cannot proxy it.
+                db.collection::<Document>(user::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id": &f.admin},
+                        doc! {"$set": {"primary_org_id": &org}},
+                    )
+                    .await
+                    .unwrap();
+                let mut shadow = connection.clone();
+                shadow.id = Uuid::new_v4().to_string();
+                shadow.user_id = org;
+                db.collection(user_service::COLLECTION_NAME)
+                    .insert_one(shadow)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    db.collection(crate::models::service_endpoint::COLLECTION_NAME)
+        .insert_one(test_utils::test_service_endpoint(
+            &service.id,
+            "records",
+            "GET",
+            "/records",
+        ))
+        .await
+        .unwrap();
+    let key = if case == Route::Chat {
+        Box::pin(live_key(&f)).await.1
+    } else {
+        zeroize::Zeroizing::new(ordinary_key(&f, &connection.id).await)
+    };
+    let path = format!("/api/v1/proxy/s/{}/records", service.slug);
+    let (method, path, body) = if case == Route::Mcp {
+        (
+            "POST",
+            "/mcp",
+            Some(serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"business-test__records","arguments":{}}
+            })),
+        )
+    } else {
+        ("GET", path.as_str(), None)
+    };
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-api-key", key.as_str())
+        .header("content-type", "application/json")
+        .body(body.map_or_else(axum::body::Body::empty, |body| {
+            axum::body::Body::from(body.to_string())
+        }))
+        .unwrap();
+    let router = super::super::curation_tests::router(&f.state);
+    let result = ADMISSION
+        .scope((), router.clone().oneshot(request))
+        .await
+        .unwrap();
+    let status = result.status();
+    let response = axum::body::to_bytes(result.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    let observed = std::mem::take(&mut *commands.lock().unwrap());
+    if case == Route::LinkedProvider {
+        assert!(observed.sent);
+        assert_eq!(
+            observed
+                .started
+                .iter()
+                .filter(|(_, command)| command.ends_with(" provider_configs"))
+                .count(),
+            1
+        );
+        db.collection::<mongodb::bson::Document>("provider_configs")
+            .update_one(
+                doc! {"_id":&provider_id},
+                doc! {"$set":{"slug":crate::services::ifttt_oauth_service::PROVIDER_SLUG}},
+            )
+            .await
+            .unwrap();
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .header("x-api-key", key.as_str())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let rejected = router.oneshot(request).await.unwrap();
+        assert!(rejected.status().is_client_error());
+        assert!(!commands.lock().unwrap().sent);
+    }
     server.abort();
     db.drop().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(observed.sent, "{response}");
+    if case == Route::Mcp {
+        let envelope: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(envelope["result"]["isError"], false);
+    }
+    assert!(observed.pending.is_empty());
+    // Assert the command count even when a cold pool serializes joined reads.
+    assert_eq!(observed.started.len(), expected, "{case:?} {observed:?}");
+    eprintln!("{case:?} {observed:?}");
+}
+
+#[tokio::test]
+async fn admission_commands_reuse_linked_provider_and_recheck_destination() {
+    Box::pin(admission_case(Route::LinkedProvider, 18)).await;
+}
+
+#[tokio::test]
+async fn admission_commands_personal() {
+    Box::pin(admission_case(Route::Personal, 17)).await;
+}
+#[tokio::test]
+async fn admission_commands_org() {
+    Box::pin(admission_case(Route::Org, 31)).await;
+}
+#[tokio::test]
+async fn admission_commands_batch_org_slug_candidates() {
+    Box::pin(admission_case(Route::SeveralOrgs, 32)).await;
+}
+#[tokio::test]
+async fn admission_commands_chat() {
+    Box::pin(admission_case(Route::Chat, 218)).await;
+}
+#[tokio::test]
+async fn admission_commands_mcp() {
+    Box::pin(admission_case(Route::Mcp, 28)).await;
 }

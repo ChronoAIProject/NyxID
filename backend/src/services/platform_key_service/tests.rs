@@ -42,6 +42,23 @@ fn platform_service() -> DownstreamService {
 
 #[test]
 fn inference_defaults_and_legacy_binding_are_additive() {
+    let legacy: crate::models::downstream_service::ServiceInference =
+        serde_json::from_value(serde_json::json!({"wire_protocol":"openai_responses"})).unwrap();
+    assert!(legacy.accepts_own_keys);
+    for slug in [
+        "llm-openai",
+        "llm-anthropic",
+        "llm-xai",
+        "llm-deepseek",
+        "llm-mistral",
+        "llm-openrouter",
+    ] {
+        assert!(
+            inference_service::default_inference(slug)
+                .unwrap()
+                .accepts_own_keys
+        );
+    }
     let mut chrono = platform_service();
     chrono.platform_key = None;
     chrono.slug = "chrono-llm".into();
@@ -382,6 +399,46 @@ async fn seeded_provider_platform_binding_resolves_proxy_gateway_and_realtime() 
 }
 
 #[tokio::test]
+async fn inference_backfill_fills_only_missing_chrono_key_policy() {
+    let db = connect_transaction_test_database("inference_own_keys").await;
+    let catalog =
+        db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME);
+    for (slug, modified, explicit, expected) in [
+        ("chrono-llm", false, None, Some(false)),
+        ("chrono-llm-public", false, None, Some(false)),
+        ("chrono-llm", true, None, Some(false)),
+        ("chrono-llm-public", true, Some(true), Some(true)),
+        ("chrono-llm", false, Some(true), Some(true)),
+        ("llm-deepseek", false, None, None),
+    ] {
+        let mut inference = doc! {"wire_protocol":"openai_completions","model_list":false};
+        if let Some(value) = explicit {
+            inference.insert("accepts_own_keys", value);
+        }
+        let id = catalog
+            .insert_one(doc! {
+                "slug": slug,
+                "inference": inference.clone(),
+                "inference_admin_modified": modified,
+            })
+            .await
+            .unwrap()
+            .inserted_id;
+        inference_service::backfill(&db).await.unwrap();
+        if let Some(value) = expected {
+            inference.insert("accepts_own_keys", value);
+        }
+        let row = catalog
+            .find_one_and_delete(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get_document("inference").unwrap(), &inference);
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn inference_backfill_preserves_admin_metadata_and_chrono_catalog_views() {
     let db = connect_transaction_test_database("inference_backfill").await;
     let user = owner(&db, UserType::Person).await;
@@ -405,6 +462,7 @@ async fn inference_backfill_preserves_admin_metadata_and_chrono_catalog_views() 
             .unwrap();
         let inference = entry.inference.unwrap();
         assert_eq!(inference.binding, binding);
+        assert!(!inference.accepts_own_keys);
         assert_eq!(
             inference.status_slug.as_deref(),
             (binding == "user").then_some(slug)

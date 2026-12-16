@@ -332,6 +332,20 @@ pub struct PublicLimits {
     pub max_request_bytes: usize,
     pub detail: &'static str,
 }
+pub(crate) fn personal_limits(limit: usize) -> PublicLimits {
+    PublicLimits {
+        accounting: "included_in_input_tokens",
+        mime_types: ["image/png", "image/jpeg", "image/webp"],
+        max_images: MAX_IMAGES,
+        max_file_bytes: 5 * 1024 * 1024,
+        max_total_file_bytes: MAX_FILES,
+        max_image_pixels: MAX_PIXELS,
+        max_total_pixels: MAX_TOTAL_PIXELS,
+        max_request_bytes: limit,
+        detail: "auto",
+    }
+}
+
 pub(crate) fn public_limits(
     model: &crate::models::platform_model::PlatformModel,
     routes: &[crate::models::platform_model::ModelRoute],

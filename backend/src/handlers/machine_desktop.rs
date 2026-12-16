@@ -27,7 +27,20 @@ use nyxid_machine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod authority;
+mod recovery;
+mod relay;
+mod startup;
+#[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
+use authority::live_session;
+use authority::{AUTHORITY_INTERVAL, DesktopAuthority};
+use desktop::handoff::{self, Note, Outcome};
+use relay::{relay, send_json};
+mod task_note;
 
 #[derive(Deserialize)]
 pub struct DesktopQuery {
@@ -345,6 +358,7 @@ pub async fn upgrade(
     DesktopAuthority::new(&state, &owner, auth.session_id, &row)
         .check()
         .await?;
+    let conversation = query.conversation_id;
     Ok(ws
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
@@ -353,8 +367,8 @@ pub async fn upgrade(
                 state,
                 node,
                 row,
-                owner,
-                auth.session_id,
+                auth,
+                conversation,
                 zeroize::Zeroizing::new(secret.to_vec()),
                 socket,
             )
@@ -395,484 +409,6 @@ async fn command(
     Ok(())
 }
 
-async fn send_json(socket: &mut WebSocket, value: Value) -> bool {
-    socket
-        .send(Message::Text(value.to_string().into()))
-        .await
-        .is_ok()
-}
-
-async fn live_session(state: &AppState, actor: &str, id: uuid::Uuid) -> AppResult<bool> {
-    use crate::models::{
-        session::{COLLECTION_NAME as SESSIONS, Session},
-        user::{COLLECTION_NAME as USERS, User, UserType},
-    };
-    use mongodb::bson::doc;
-    let Some(user) = state
-        .db
-        .collection::<User>(USERS)
-        .find_one(doc! {"_id": actor, "is_active": true})
-        .await?
-    else {
-        return Ok(false);
-    };
-    let Some(session) = state
-        .db
-        .collection::<Session>(SESSIONS)
-        .find_one(crate::services::session_authority::authenticated(doc! {
-            "_id": id.to_string(), "user_id": actor, "revoked": false,
-            "expires_at": {"$gt": bson::DateTime::from_chrono(Utc::now())}
-        }))
-        .await?
-    else {
-        return Ok(false);
-    };
-    Ok(user.user_type == UserType::Person
-        && (!user.mfa_enabled || crate::services::session_authority::satisfies_mfa(&session)))
-}
-
-const AUTHORITY_INTERVAL: Duration = Duration::from_secs(10);
-const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(3);
-
-struct DesktopAuthority<'a> {
-    state: &'a AppState,
-    actor: &'a str,
-    session: Option<uuid::Uuid>,
-    identity: MachineDesktop,
-    checked: tokio::sync::watch::Sender<Instant>,
-    failed: std::sync::atomic::AtomicBool,
-}
-
-impl<'a> DesktopAuthority<'a> {
-    fn new(
-        state: &'a AppState,
-        actor: &'a str,
-        session: Option<uuid::Uuid>,
-        row: &MachineDesktop,
-    ) -> Self {
-        Self {
-            state,
-            actor,
-            session,
-            identity: row.clone(),
-            checked: tokio::sync::watch::channel(Instant::now()).0,
-            failed: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    async fn check(&self) -> AppResult<()> {
-        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(AppError::MachineNotAllowed);
-        }
-        let result = tokio::time::timeout(AUTHORITY_TIMEOUT, async {
-            let id = self.session.ok_or(AppError::MachineNotAllowed)?;
-            if !live_session(self.state, self.actor, id).await? {
-                return Err(AppError::Unauthorized("Desktop session ended".into()));
-            }
-            let node = authorized(self.state, self.actor, &self.identity.node_id).await?;
-            authorized_context(
-                self.state,
-                &node,
-                self.actor,
-                self.identity.context_id.as_deref(),
-            )
-            .await?;
-            if self.identity.display == nyxid_machine::desktop::Display::Dev
-                && !node.machine.as_ref().is_some_and(|m| m.browser_tools)
-            {
-                return Err(AppError::MachineNotAllowed);
-            }
-            let current = desktop::get(&self.state.db, &self.identity.id)
-                .await?
-                .ok_or(AppError::MachineNotAllowed)?;
-            if current.session_id != self.identity.session_id
-                || current.user_id != self.identity.user_id
-                || current.node_id != self.identity.node_id
-                || current.context_id != self.identity.context_id
-                || current.display != self.identity.display
-            {
-                return Err(AppError::MachineNotAllowed);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap_or(Err(AppError::MachineNotAllowed));
-        if result.is_err() {
-            self.failed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.checked.send_replace(Instant::now());
-        }
-        result
-    }
-
-    async fn fresh(&self) -> AppResult<()> {
-        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(AppError::MachineNotAllowed);
-        }
-        let stale = self.checked.borrow().elapsed() >= AUTHORITY_INTERVAL;
-        if stale {
-            self.check().await?;
-        }
-        Ok(())
-    }
-
-    async fn command(
-        &self,
-        operation: Operation,
-        parameters: Value,
-        secret: &[u8],
-    ) -> AppResult<()> {
-        self.fresh().await?;
-        command(
-            self.state,
-            &self.identity.node_id,
-            operation,
-            parameters,
-            secret,
-        )
-        .await
-    }
-}
-
-async fn relay(
-    state: AppState,
-    node: Node,
-    mut row: MachineDesktop,
-    requester: String,
-    session_id: Option<uuid::Uuid>,
-    secret: zeroize::Zeroizing<Vec<u8>>,
-    mut socket: WebSocket,
-) {
-    let viewer = uuid::Uuid::new_v4().to_string();
-    let mut started = false;
-    let authority = DesktopAuthority::new(&state, &requester, session_id, &row);
-    // Resource/session checks stay independent of every setup and I/O await.
-    let authority_ended = async {
-        let mut interval = tokio::time::interval(AUTHORITY_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if authority.check().await.is_err() {
-                return;
-            }
-        }
-    };
-    // No subscription or node effect may race the first successful check.
-    if authority.check().await.is_err() {
-        close_authority(&mut socket).await;
-        return;
-    }
-    let authority_failed = tokio::select! {
-        biased;
-        _ = authority_ended => true,
-        _ = async {
-    let Ok(mut frames) = state
-        .node_dispatch
-        .open_machine_desktop(&node.id, &row.session_id, &viewer)
-        .await
-    else {
-        return;
-    };
-    if authority.command(
-        Operation::DesktopOpen,
-        json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id,"refresh_frame":true}),
-        &secret,
-    )
-    .await
-    .is_err()
-    {
-        return;
-    }
-    audit(&state, &row, "session_start");
-    started = true;
-    if !send_json(
-        &mut socket,
-        json!({
-            "type":"connected",
-            "name":node.name,
-            "viewer_id":viewer,
-            "display":row.display,"session_id":row.session_id,
-            "controller":row.status,
-            "reason":row.reason
-        }),
-    )
-    .await
-    {
-        return;
-    }
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut controls = false;
-    let mut last_input = 0u64;
-    let mut last_refresh = Instant::now() - Duration::from_secs(1);
-    let mut quota = (Instant::now(), 0usize);
-    loop {
-        tokio::select! {
-            _ = heartbeat.tick() => {
-                if authority.check().await.is_err() {
-                    break;
-                }
-                let Ok(Some(current)) = desktop::get(&state.db, &row.id).await else {
-                    break;
-                };
-                if current.session_id != row.session_id || current.user_id != row.user_id {
-                    break;
-                }
-                controls = current.status == "owner" && current.controller.as_deref() == Some(viewer.as_str());
-                row = current;
-                if desktop::touch(&state.db, &row).await.is_err() {
-                    break;
-                }
-                if controls && desktop::refresh(&state.db, &row, &viewer).await.is_err() {
-                    break;
-                }
-                if authority.command(
-                    Operation::DesktopOpen,
-                    json!({"display":row.display,"session_id":row.session_id,"context_id":row.context_id}),
-                    &secret,
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-                if !send_json(
-                    &mut socket,
-                    json!({
-                        "type":"state",
-                        "controller":row.status,
-                        "controls":controls,
-                        "reason":row.reason
-                    }),
-                )
-                .await
-                {
-                    break;
-                }
-            },
-            frame = frames.recv() => match frame {
-                Some(bytes) => {
-                    if authority.fresh().await.is_err() { break; }
-                    let sent = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        socket.send(Message::Binary(bytes.as_ref().clone().into())),
-                    ).await;
-                    if !sent.is_ok_and(|result| result.is_ok()) {
-                        break;
-                    }
-                }
-                None => break,
-            },
-            incoming = socket.next() => {
-                let Some(Ok(message)) = incoming else {
-                    break;
-                };
-                match message {
-                    Message::Binary(bytes) => {
-                        if !controls {
-                            continue;
-                        }
-                        let Ok(frame) = Frame::decode(&bytes) else {
-                            break;
-                        };
-                        if frame.kind != Kind::Input
-                            || frame.id.to_string() != row.session_id
-                            || frame.sequence <= last_input
-                        {
-                            break;
-                        }
-                        if quota.0.elapsed() >= Duration::from_secs(1) {
-                            quota = (Instant::now(), 0);
-                        }
-                        quota.1 += 1;
-                        if quota.1 > 90 {
-                            continue;
-                        }
-                        last_input = frame.sequence;
-                        let Ok(mut parameters) = serde_json::from_slice::<Value>(frame.bytes) else {
-                            break;
-                        };
-                        if !parameters.is_object() {
-                            break;
-                        }
-                        if authorized_message(&state, &node, &requester, &row, &parameters)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        if authority.fresh().await.is_err() { break; }
-                        parameters["display"] = json!(row.display);
-                        parameters["session_id"] = json!(row.session_id);
-                        parameters["context_id"] = json!(row.context_id);
-                        parameters["viewer_id"] = json!(viewer);
-                        parameters["revision"] = json!(row.revision);
-                        let request = signed(&node.id, Operation::DesktopInput, parameters, &secret);
-                        let Ok(payload) = serde_json::to_vec(&request) else {
-                            break;
-                        };
-                        let Ok(frame) = (Frame {
-                            kind: Kind::Input,
-                            end: false,
-                            id: frame.id,
-                            sequence: frame.sequence,
-                            bytes: &payload,
-                        })
-                        .encode() else {
-                            break;
-                        };
-                        if state
-                            .node_dispatch
-                            .machine_desktop_input(&node.id, &viewer, frame)
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Message::Text(text) => {
-                        let Ok(input) = serde_json::from_str::<Value>(&text) else {
-                            break;
-                        };
-                        let result: AppResult<()> = async {
-                            authorized_message(
-                                &state,
-                                &node,
-                                &requester,
-                                &row,
-                                &input,
-                            )
-                            .await?;
-                            authority.fresh().await?;
-                            match input["type"].as_str() {
-                                Some("refresh_frame") => {
-                                    if last_refresh.elapsed() >= Duration::from_secs(1) {
-                                        authority.command(
-                                            Operation::DesktopOpen,
-                                            json!({
-                                                "display": row.display,
-                                                "session_id": row.session_id,
-                                                "context_id": row.context_id,
-                                                "refresh_frame": true,
-                                            }),
-                                            &secret,
-                                        )
-                                        .await?;
-                                        last_refresh = Instant::now();
-                                    }
-                                }
-                                Some("take_control") => {
-                                    row = desktop::take(&state.db, &row, &viewer).await?;
-                                    if let Some(id) = &row.conversation_id {
-                                        engine::request_stop(&state.db, &row.user_id, id).await?;
-                                    }
-                                    authority.command(
-                                        Operation::DesktopControl,
-                                        json!({
-                                            "display":row.display,"session_id":row.session_id,
-                                            "context_id":row.context_id,
-                                            "owner":true,
-                                            "viewer_id":viewer,
-                                            "revision":row.revision
-                                        }),
-                                        &secret,
-                                    )
-                                    .await?;
-                                    row = desktop::controlled(&state.db, &row, &viewer).await?;
-                                    // The owner took control: no causing agent turn.
-                                    watch(
-                                        &state,
-                                        &row,
-                                        &crate::services::nyxbot_watch_service::ReportProvenance::LEGACY,
-                                    )
-                                    .await?;
-                                    controls = true;
-                                    audit(&state, &row, "owner_control");
-                                }
-                                Some("hand_back") if controls => {
-                                    row = desktop::release(
-                                        &state.db,
-                                        &row,
-                                        &viewer,
-                                        input["note"].as_str().unwrap_or_default(),
-                                    )
-                                    .await?;
-                                    authority.command(
-                                        Operation::DesktopControl,
-                                        json!({
-                                            "display":row.display,"session_id":row.session_id,
-                                            "context_id":row.context_id,
-                                            "owner":false,
-                                            "viewer_id":viewer,
-                                            "revision":row.revision
-                                        }),
-                                        &secret,
-                                    )
-                                    .await?;
-                                    row = desktop::returned(&state.db, &row).await?;
-                                    controls = false;
-                                    audit(&state, &row, "agent_control");
-                                    super::nyxbot::process_watches(&state).await?;
-                                }
-                                Some("stop") => {
-                                    stop(&state, &row).await?;
-                                }
-                                _ => return Err(AppError::MachineNotAllowed),
-                            }
-                            Ok(())
-                        }
-                        .await;
-                        let value = match result {
-                            Ok(()) => json!({
-                                "type":"state",
-                                "controller":row.status,
-                                "controls":controls,
-                                "reason":row.reason
-                            }),
-                            Err(AppError::ValidationError(message)) => json!({
-                                "type":"error", "message":message
-                            }),
-                            Err(_) => json!({
-                                "type":"error",
-                                "message":"The control change could not finish. Refresh the panel and try again; the agent remains paused during an incomplete takeover."
-                            }),
-                        };
-                        if !send_json(&mut socket, value).await {
-                            break;
-                        }
-                    }
-                    Message::Ping(bytes) => {
-                        if socket.send(Message::Pong(bytes)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Pong(_) => {}
-                    Message::Close(_) => break,
-                }
-            }
-        }
-    }
-        } => false,
-    };
-    if authority_failed || authority.failed.load(std::sync::atomic::Ordering::Relaxed) {
-        close_authority(&mut socket).await;
-    }
-    if started {
-        audit(&state, &row, "session_end");
-    }
-}
-
-async fn close_authority(socket: &mut WebSocket) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(3),
-        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
-            code: 1008,
-            reason: "Desktop session ended".into(),
-        }))),
-    )
-    .await;
-}
-
 fn audit(state: &AppState, row: &MachineDesktop, outcome: &str) {
     audit_service::log_async(
         state.db.clone(),
@@ -893,10 +429,20 @@ fn audit(state: &AppState, row: &MachineDesktop, outcome: &str) {
     );
 }
 
+#[cfg(test)]
 pub async fn watch(
     state: &AppState,
     row: &MachineDesktop,
     provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+) -> AppResult<()> {
+    watch_source(state, row, provenance, None).await
+}
+
+async fn watch_source(
+    state: &AppState,
+    row: &MachineDesktop,
+    provenance: &crate::services::nyxbot_watch_service::ReportProvenance,
+    source_turn_id: Option<&str>,
 ) -> AppResult<()> {
     use mongodb::bson::{self, doc};
     if let Some(conversation) = &row.conversation_id {
@@ -905,6 +451,9 @@ pub async fn watch(
             "user_id":&row.user_id,
             "kind":"machine_control",
             "connect_link_id":&row.id,
+            "desktop_session_id":&row.session_id,
+            "desktop_control_revision":row.revision,
+            "source_turn_id":source_turn_id,
             "conversation_id":conversation,
             "status":"pending",
             "created_at":bson::DateTime::now(),
@@ -914,6 +463,23 @@ pub async fn watch(
         crate::services::nyxbot_watch_service::upsert(&state.db,&row.user_id,provenance.invocation_id.as_deref(),
             doc!{"user_id":&row.user_id,"kind":"machine_control","connect_link_id":&row.id,"conversation_id":conversation,"status":"pending"},doc!{"$setOnInsert":insert}).await?;
     }
+    Ok(())
+}
+
+async fn bind_requested_watch(state: &AppState, row: &MachineDesktop) -> AppResult<()> {
+    use mongodb::bson::{Document, doc};
+    state
+        .db
+        .collection::<Document>(crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME)
+        .update_one(
+            doc! {
+                "user_id":&row.user_id, "kind":"machine_control", "connect_link_id":&row.id,
+                "conversation_id":&row.conversation_id, "status":"pending",
+                "desktop_session_id":&row.session_id, "desktop_control_revision":row.revision - 1,
+            },
+            doc! {"$set":{"desktop_control_revision":row.revision}},
+        )
+        .await?;
     Ok(())
 }
 
@@ -962,10 +528,13 @@ pub async fn request_control(
         &secret,
     )
     .await?;
-    watch(
+    watch_source(
         state,
         &row,
         &crate::services::nyxbot_watch_service::ReportProvenance::from_chat(chat),
+        chat.turn_id
+            .as_deref()
+            .filter(|_| chat.turn_live && !chat.turn_stopped),
     )
     .await?;
     let link = AssistantPage::MachineDesktop {
@@ -995,7 +564,13 @@ pub async fn request_control(
         &link,
     )
     .await;
-    engine::request_stop(&state.db, &chat.user_id, &chat.conversation_id).await?;
+    if conversation
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| chat.turn_id.as_deref() == Some(turn.turn_id.as_str()))
+    {
+        engine::machine_handoff(&state.db, &conversation, &node.name, true).await?;
+    }
     audit(state, &row, "control_requested");
     Ok(json!({
         "waiting_for_owner":true,
@@ -1164,6 +739,7 @@ mod tests {
             .unwrap();
         let connected: Value = serde_json::from_str(connected.to_text().unwrap()).unwrap();
         assert_eq!(connected["type"], "connected");
+        assert_eq!(connected["owner_paste_chunks"], false);
         let open = tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()
@@ -1195,7 +771,31 @@ mod tests {
         })
         .await
         .unwrap();
-        let _ = socket.close(None).await;
+        f.state.node_ws_manager.unregister_connection(&node.id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut offline_notice = false;
+            while let Some(message) = socket.next().await {
+                match message.unwrap() {
+                    ClientMessage::Text(text) => {
+                        let value: Value = serde_json::from_str(&text).unwrap();
+                        if value["type"] == "error" {
+                            assert_eq!(value["code"], "node_offline");
+                            offline_notice = true;
+                        }
+                    }
+                    ClientMessage::Close(Some(frame)) => {
+                        assert_eq!(u16::from(frame.code), 1013);
+                        assert_eq!(frame.reason, "node_offline");
+                        assert!(offline_notice);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("desktop relay ended without the node-offline notice");
+        })
+        .await
+        .unwrap();
         server.abort();
         peer.abort();
         f.state.db.drop().await.unwrap();

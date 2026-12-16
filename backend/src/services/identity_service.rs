@@ -2,6 +2,9 @@ use chrono::Utc;
 use jsonwebtoken::{Algorithm, Header, encode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::models::default_request_header::SecretHeaders;
 
 use crate::config::AppConfig;
 use crate::crypto::jwt::JwtKeys;
@@ -23,7 +26,7 @@ pub fn generate_proxy_delegation_token(
     service_slug: &str,
     catalog_service_slug: Option<&str>,
     restrictions: Option<&crate::crypto::jwt::TokenRestrictionClaims>,
-) -> AppResult<String> {
+) -> AppResult<Zeroizing<String>> {
     let acting_service_slug = catalog_service_slug.unwrap_or(service_slug);
 
     crate::crypto::jwt::generate_delegated_access_token(
@@ -35,6 +38,7 @@ pub fn generate_proxy_delegation_token(
         crate::crypto::jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
         restrictions,
     )
+    .map(Zeroizing::new)
 }
 
 /// A propagation principal — a human user OR a service account — reduced to the
@@ -133,14 +137,11 @@ fn sanitize_header_value(val: &str) -> String {
 }
 
 /// Build identity headers for a proxied request based on service configuration.
-pub fn build_identity_headers(
-    principal: &Principal,
-    service: &DownstreamService,
-) -> Vec<(String, String)> {
+pub fn build_identity_headers(principal: &Principal, service: &DownstreamService) -> SecretHeaders {
     let mode = service.identity_propagation_mode.as_str();
 
     if mode == "none" {
-        return vec![];
+        return SecretHeaders::default();
     }
 
     if !service.identity_include_user_id
@@ -156,7 +157,7 @@ pub fn build_identity_headers(
         );
     }
 
-    let mut headers = Vec::new();
+    let mut headers = SecretHeaders::default();
 
     if service.identity_include_user_id {
         headers.push((
@@ -196,7 +197,7 @@ pub async fn generate_identity_assertion(
     principal: &Principal,
     service: &DownstreamService,
     db: &mongodb::Database,
-) -> AppResult<String> {
+) -> AppResult<Zeroizing<String>> {
     let now = Utc::now().timestamp();
 
     let audience = service
@@ -237,6 +238,7 @@ pub async fn generate_identity_assertion(
     header.kid = Some(jwt_keys.kid.clone());
 
     encode(&header, &claims, &jwt_keys.encoding)
+        .map(Zeroizing::new)
         .map_err(|e| AppError::Internal(format!("Failed to encode identity assertion: {e}")))
 }
 

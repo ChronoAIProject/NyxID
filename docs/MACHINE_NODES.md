@@ -8,39 +8,37 @@ criteria to automated coverage and gives repeatable performance commands.
 
 Open **Machines** in the web workspace sidebar. A machine can be online while an agent still needs permission to use it. Setup establishes the machine and its capabilities. Access settings select which agent may use those capabilities and how it shares the workspace.
 
-The Machines tab lists hosted and self-hosted machines together. Each card shows the machine name, who manages it, its status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. **Managed by NyxID** identifies a machine NyxID provisions and runs. Hosted cards show runtime and billing information. Self-hosted cards show node information and available desktop or activity actions.
+The Machines tab lists connected computers, VMs and containers. Each card shows the machine name, owner, status and a **Details** button. **Personal connection** identifies a node connected under your personal account. **Organization connection** identifies a node owned by your organization. The cards show node information and available desktop or activity actions. The card and Overview offer the live desktop when the node advertises **Computer**. A browser-only card explains which capability to enable.
 
 ### Choose where the machine runs
 
 | In Machines | Where it runs | What the owner does |
 | --- | --- | --- |
-| **Add a machine → Managed by NyxID** | A personal machine provisioned by NyxID | Choose a name and capabilities, review the workspace and billing terms, then create. The hosted choice appears for accounts with hosted creation enabled. |
 | **Add a machine → This computer** | The computer on which you install the node | Select the owner, enabled tools and separation preference. Run the generated setup command on that computer. |
 | **Add a machine → Remote VM** | A VM you administer | Run the generated command inside that VM. The node connects back to NyxID. |
 | **Add a machine → Docker** | A container on your own host | Run the generated Docker setup on the intended host. Review the mounted workspace and the tools you enable. |
 
-For hosted machines the current profile has 2 vCPU, 2 GiB RAM and a 20 GiB persistent workspace. One free slot is available per personal account. Additional machines require a paid quote with a synchronized runtime price. The creation screen shows the machine size, runtime terms and what happens to workspace files. Open **Technical details and policies** for platform checks, quota observations, job limits and retention. Wait for **Ready** and a connected node before testing. Pause retains the workspace. Delete requires an explicit data-loss acknowledgement and retains the slot until cleanup completes. Recreating the same name gives the replacement a new machine ID and an empty workspace.
+**Add a machine** opens on **This computer**. All three install methods start with all tools off. Personal and organization connections require at least one tool before you can generate a setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. The specialist assignment is optional. Reopening an issued setup shows the saved install method, name, capabilities and update preference as read-only fields.
 
-For a new setup from **Add a machine**, **Managed by NyxID** opens first by default when hosted creation is enabled for the account (or **This computer** otherwise) and starts with **Browser** only. Self-hosted options (**This computer**, **Remote VM** and **Docker**) open with all tools off; personal and organization connections require you to select at least one tool before generating the setup command. Enable **Commands**, **Files** or **Computer** when the task requires those permissions. Neither flow assigns a specialist by default. A saved setup or creation retry uses the choices in its original request.
+For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host before the setup window expires. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
 
-For a self-hosted machine, select **Browser** if the agent will visit websites. Choose **Automatic** or **Require separated workspaces and browsers** to require confirmed host support. **Explicit shared legacy access** requires acknowledging the shared OS user and workspace. Select **Create my setup command** and run the single-use command on the intended host within 15 minutes. When the node connects, use **Open machine settings** or **Review machine separation** in setup progress to open that machine.
+When NyxID has issued the command and the page cannot display it, the setup stays read-only and shows **Setup command unavailable**. If you did not save or run the command, select **Start a new setup** and review the owner and tools again. If you already ran it, watch setup progress for the connection. [Setup link recovery](#d13-nyxbot-sets-machines-up-it-must-be-a-breeze) describes the command lifetime and what a fresh review retains.
 
 ### What you can change after setup
+
+Machine details links identify the machine with `machine` and the selected detail tab with `section`. Overview is the default. Switching detail tabs replaces the current history entry. Closing details returns focus to the card button that opened it when that button is still present.
 
 | Where | Owner controls |
 | --- | --- |
 | **Details → Access**, all machine types | Assign or remove specialists, review each agent’s workspace, and edit its allowed tools when the machine and account support it. Each agent can use only tools enabled on the machine. |
-| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
-| **Details**, machines managed by NyxID | Pause, resume or delete the machine. **Settings and rules** shows the current confirmation policy and fixed resource limits. The machine’s name and enabled tools are chosen at creation. Its resource profile is fixed at 2 vCPU, 2 GiB RAM and a 20 GiB workspace. |
-
-For example, on a managed machine created with Browser only, you can grant a specialist Secure browser access later. Enabling shell commands for that specialist requires a machine created with Commands enabled.
+| **Details → Settings and rules**, personal and organization connections | Set when operations need owner confirmation. Discard restores the latest saved confirmation and saved-login settings and clears the automatic-update draft. On supported nodes, configure automatic updates and saved-login typing. The node’s local configuration controls its enabled tools. |
 
 ### Give an agent access
 
-1. Open **Machines → Details → Access** on the machine you want. The same agent picker is available for a **Personal connection**, an **Organization connection**, and a machine **Managed by NyxID**.
+1. On the Web pairing page, once **Machine connected** appears, select **Review machine access** to open that machine's **Access** tab. To return later, open **Machines → Details → Access** on the machine you want.
 2. Select NyxBot or a specialist. NyxBot has owner membership. For a specialist, switch on **Assign this machine** and save the assignment. When capability editing is enabled, a newly assigned specialist starts with its tools off. An organization specialist can be assigned only to its own organization’s machines. A personal agent can use an organization machine its owner administers.
-3. Review **Workspace** for that agent. **Needs owner selection** blocks execution. Where supported, request **Separate workspace and browser for this agent**. On a host that cannot provide separation, review the shared legacy warning before explicitly requesting shared access. In shared mode, agents can share files and authenticated tabs, and shell commands run with the OS user's permissions. On Linux, separated mode requires Landlock ABI 6 or later and the other prerequisites shown in the capability report.
-4. Review the owner approval card inside Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the inline card cannot be loaded, **Open owner approval card** opens the same card in NyxBot. If the card expires, return to the same machine and request a new one.
+3. Review **Workspace** for that agent. **Approval needed** means the agent cannot use the machine until the owner approves an access option. On a supported host, select **Separate workspace and browser for this agent**. On Linux, separation requires Landlock ABI 6 or later and the other prerequisites shown in the capability report. For shared access, read the warning, turn on **I choose shared access and understand the risk of running commands**, and select **Request approval for shared access**. In shared mode, agents can share files and authenticated tabs. Enabled shell commands run as the machine's command user and may read node tokens, signing secrets, and stored credentials. Expand **Shared access risks** for the full explanation.
+4. After requesting either workspace mode, look for **Approval requested. Review the request to continue.** next to **Review machine access approval**. The link opens the exact approval card in its NyxBot conversation. You can also review the card inline in Machines and select **Allow** or **Deny**. **Allow** applies the reviewed workspace choice. If the card expires, return to the same machine and request a new one.
 5. Review the resulting **Allowed capabilities**. For a website visit, look for **Secure browser**. When capability editing is available, enable the tools the task needs and save the changes. The node's enabled tools set the upper bound. Workspace choice and owner approval are available even when capability editing is off.
 
 ### Use the machine from chat
@@ -49,7 +47,7 @@ Open the selected agent’s chat and name the machine and the action. The agent 
 
 These rules also apply to agent threads in group chats. Guest turns and shared-agent recipients cannot run machine tools. For organization specialists, NyxID checks the acting member’s live organization access and the specialist’s grants.
 
-Every machine detail starts with its name, management label, refresh and close controls, status, enabled tools and workspace sharing. The tabs follow immediately. **Overview**, **Access**, **Activity**, and **Settings and rules** appear first on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. On a NyxID-managed machine, Overview shows pause or resume controls and any pending or failed operation. Activity holds successful operations and lifecycle events. Settings and rules shows the runtime policy. Managed machines also have tabs for Jobs, Confirmations and Billing. The sheet has one close control, which checks unsaved drafts. Its tabs scroll horizontally, show a trailing fade when more tabs are available, and reveal the selected tab after linked or programmatic navigation.
+Every machine detail starts with its name, management label, refresh and close controls, status, enabled tools and workspace sharing. The tabs follow immediately. **Overview**, **Access**, **Activity**, and **Settings and rules** appear first on every machine. A connected machine shows node operations in Activity and offers owner confirmation, saved-login typing and supported updater controls in Settings and rules. The sheet has one close control, which checks unsaved drafts. Its tabs scroll horizontally, show a trailing fade when more tabs are available, and reveal the selected tab after linked or programmatic navigation.
 
 For a cloud task, ask NyxBot for the result in chat. NyxBot can reuse or create a CMA environment when the task needs one. Follow progress in the chat’s task card. To inspect or manage that specific environment, open **View execution → Environment**. If setup stopped before the task had an agent, owners with CMA Sandboxes enabled can search for **Sandboxes** to review their allocation and recovery options. Use **Machines** when you want an agent to work on a particular computer.
 
@@ -59,9 +57,8 @@ In the selected agent's owner chat, give the machine name and a page-specific re
 
 | What you see | What to check |
 | --- | --- |
-| A hosted machine is **Reconciling** | Open its current operation in Details to see which provisioning step is pending and how many of the 10 provisioning checks have run. Use **Retry provisioning check** to request another check or **Cancel provisioning** to stop creation. Provider quota, capacity, retry-limit and timeout reasons remain visible while the safety pause is confirmed; resume is available after the pause. |
 | A self-hosted machine is **Disconnected** | Check the node daemon on the host where you ran setup. Use `nyxid node machine status` to inspect its local state. |
-| The node is online and the agent reports **Needs owner selection** | Open that agent's workspace choice in Machines. Review host support, request the intended mode and decide the approval card. |
+| The node is online and **Workspace** shows **Approval needed** | Open **Machines → Details → Access**, select the agent, and request the intended workspace mode. Use **Review machine access approval** to find the card. |
 | The workspace is approved and the browser tool is unavailable | Check that the machine has Browser enabled and the selected agent has Secure browser access. |
 
 The **Saved logins** tab in Machines manages website credentials. Agent Details may also expose a particular agent's machine membership, capabilities and login grants. Provisioning, owner settings and lifecycle operations belong in Machines.
@@ -98,7 +95,7 @@ tools. The options list contains machines eligible for access review, including
 machines that still need an owner selection.
 
 Capability drafts survive polling, refresh failures and permission-revision
-changes in both Agent details and Machines → Details → Access for connected and hosted machines. When the saved machine
+changes in both Agent details and Machines → Details → Access for connected machines. When the saved machine
 permissions, workspace mode or editing authority change, the draft stays visible
 and saving is blocked until **Discard edits and reload** or Discard accepts the
 current server state. A revision change that leaves those values unchanged adopts
@@ -124,9 +121,7 @@ before the request.
 Machine settings links open the exact editor through
 `/assistant?agent=<agent>&details=grants&machine=<node>`. The initial link opens
 its target once; leaving it with Back and switching tabs does not reopen it.
-Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. Details → Access preselects the assigned specialist for a hosted machine. A known self-hosted machine
-visible to an organization member opens a maintenance-status notice when the
-member cannot manage it; it never opens the remote-machine tombstone view.
+Closing the unified Machines → Details sheet clears its `/assistant/machines?machine=<node>` selection and preserves the Saved logins tab when it was selected. A known machine visible to an organization member opens a maintenance-status notice when the member cannot manage it.
 Setup assignment pickers exclude shared, destroyed and non-maintainable specialists and enforce the selected owner. Details → Access also offers same-organization read-only specialists with membership editing disabled. Their detailed workspace and capability settings are visible only to maintainers; the view does not request those settings for non-maintainers.
 
 **Saved logins on this machine** shows inherited, explicit-empty and selected
@@ -142,21 +137,23 @@ blocked until those entries are removed. Organization agents with stale personal
 login selections have an explicit removal action. Unknown selected IDs remain
 removable. The developer browser receives no saved logins. Change review resolves known login IDs to labels.
 
-Workspace requests parse the server's owner-card identifiers and provide **Open
-owner approval card**. The notice is scoped to the requested revision. The UI
-preserves the server's existing snapshot contract: a context request starts with
-an explicit empty machine-login selection when the prior selection was inherited;
-the UI states this before the request and points to the machine login editor after
-approval. Healthy separated access places the fully warned legacy switch behind
-an advanced disclosure; missing selection and unavailable support keep recovery
-visible. Mode changes still require the owner card.
+Separate and shared workspace requests display **Review machine access approval**
+beside the submission status. The link opens the NyxBot conversation and
+approval card identified by the server's response. The notice is scoped to the
+requested revision. Mode changes require owner approval even in Full access.
+A closed request can be retried while selection is still required. A context
+request starts with an explicit empty machine-login selection when the prior
+selection was inherited. The UI states this before the request and points to
+the machine login editor after approval. Healthy separated access places the
+shared-access option behind **Switch to shared legacy access (advanced)**.
+Missing selection and unavailable support keep recovery visible.
 
 Capability saves parse and cache the server's returned machine options and reset
 the form to the accepted revision and values. A blocked draft names its machine
 in the pinned save bar and explains the required recovery. Inline refresh remains
 available inside a nested editor. Browser-dependent controls explain their
 prerequisite, and disabling Secure browser clears Computer and Developer browser.
-Both self-hosted and hosted setup apply the same Browser/Computer dependency.
+Machine setup also requires Browser for Computer.
 Machine and login inventory queries run only for the requested picker; read-only
 Retry remains usable. Read-only organization members resolve names only from an
 already-authorized node cache and never invoke the maintainer-only machine read.
@@ -251,6 +248,41 @@ Nothing the server sends can enable a capability.
   serde-defaulted). It only ever narrows: a request for a capability the node
   did not advertise is refused server-side, and again node-side.
 
+### Guest file handoff
+
+This is a narrow, owner-preauthorized machine authority. Guest turns never get
+machine tools. Only the personal specialist's first-party human owner can set
+one destination in Agent Details. The owner selects a personal files node,
+an existing absolute directory and optionally text-only delivery. All admitted
+personal guest messages with attachments on that specialist's linked channels
+qualify. Clearing stops new admissions. An admitted transfer may finish or fail.
+
+Each admitted personal guest channel turn has one source event. Busy guests
+do not queue and guest turns do not drain pending events. The handoff requires
+the initiating guest message sequence and its exact source event metadata.
+File delivery additionally requires the same single event in the message and
+media receipt. Missing or inconsistent provenance fails closed.
+
+The platform probes the directory before saving. Each delivery uses one signed
+`guest_handoff` upload on a node advertising `guest_handoff_v1`. No shell,
+job, agent grant, owner turn or guest-supplied path participates. The signature
+binds the node, directory, stream length and manifest digest. The files worker
+checks local roots and exclusions, opens each component without following links,
+and creates an exclusive subdirectory named with receipt time in milliseconds
+and a short SHA-256 prefix of the platform message ID. It verifies sizes and
+SHA-256 while writing new files. Consume only directories with a complete
+`manifest.json`, published last. Never execute files or interpret guest text
+as instructions. The owner manages local retention, including incomplete items.
+
+The manifest carries platform, bot, conversation, opaque bot-scoped sender,
+platform message ID, receipt time, sanitized filenames, byte sizes, SHA-256
+and untrusted message text. Each message allows ten files within the channel
+media limits. A sender can submit 30 items per rolling hour and a bot 500 per
+rolling day. Metadata receipts fence duplicates. There is no staging or retry.
+An interrupted transfer can have an unknown outcome. See
+[guest media](chat/10-uploads.md#personal-channel-guest-media) and
+[readiness](SECURITY_ROLLOUT_READINESS.md#guest-file-handoff).
+
 ### D3. Who may use a machine (server-side authority)
 
 - **Callers:** the owner's NyxBot and specialist agents, meaning their assistant
@@ -306,7 +338,7 @@ model knows when to use them. Names:
 |---|---|
 | `nyx__machine_list` | Machines the caller may use: name, id, status, OS, capabilities, roots, computer mode, confirmation setting |
 | `nyx__machine_exec` | Run a command. `{machine, command, cwd?, services? (explicit slugs or IDs; default empty), env?, stdin?, timeout_secs? (default 120, max node limit), background? }`. Foreground returns `{exit_code, stdout, stderr, truncated, duration_ms}`; background returns `{job_id}` |
-| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?}` → status, exit code, new output since the offset |
+| `nyx__machine_job` | `{machine, job_id, wait_secs? (≤ 60), output_offset?, stderr_offset?}` → status, exit code, new output since each offset |
 | `nyx__machine_job_cancel` | Cancel a job (kills its whole process group) |
 | `nyx__machine_list_files` | `{machine, path, depth?, glob?}` bounded listing |
 | `nyx__machine_read_file` | `{machine, path, offset?, limit?, encoding? text\|base64}` paginated; binary files as base64 only when asked |
@@ -320,7 +352,14 @@ model knows when to use them. Names:
   truncated at 10,000 characters (`docs/chat/08-nyxagent-engine.md`, Tool
   images). So results are compact JSON, streams are capped (head and tail kept,
   with `truncated` flags and byte counts), and reads, job output and listings
-  paginate. Hard caps are server-side and node-side.
+  paginate. Hard caps are server-side and node-side. Text pages from
+  `nyx__machine_read_file` (`encoding: "text"`) and `nyx__machine_job`
+  (`stdout` and `stderr`, each using its own byte offset) end on a UTF-8
+  character boundary by backing off at most 3 bytes and returning the consumed
+  source-byte offset; if `limit` is smaller than one UTF-8 character, a single
+  complete character is returned so paging makes progress without replacing
+  valid bytes, while genuinely invalid UTF-8 bytes keep lossy decoding and
+  `encoding: "base64"` returns exact byte slices.
 - **Images.** Screenshots and other images from `nyx__machine_computer` follow
   the existing tool-image pipeline: chat keys get a text note plus an owner-only
   conversation attachment; pixels never enter the result text. The driver's
@@ -386,6 +425,23 @@ model knows when to use them. Names:
 - **Environment hygiene.**
   - Child processes get a clean environment: an allowlist (PATH, HOME, USER,
     LANG/LC_*, TERM=dumb, SHELL, TMPDIR) plus request-provided `env`, bounded.
+  - Request-provided `env` values of at least 8 UTF-8 bytes (and their common
+    encodings: base64, base64url, hex, percent-encoding) are scrubbed only from
+    the output of the job that declared them (live streaming, foreground
+    summaries and retained/paginated reads) within a bounded aggregate per-job
+    scrub registry; values under 8 bytes are not registered, and request `env`
+    values never enter the process-wide session redactor.
+  - Process-wide session redaction covers node-injected credentials across all
+    machine outputs — saved-login values of any non-empty length (including
+    6-digit TOTP codes) and job-bound service gateway tokens — plus owner
+    desktop input of at least 8 UTF-8 bytes. The node budgets 1 MiB of stored
+    patterns for credentials and a separate 4 MiB for owner text, including
+    encodings in each budget. Displays and separated contexts share the
+    owner budget. Pending fields reserve capacity in that budget before
+    insertion. Registration refuses new patterns that exceed available space.
+    Registered values stay protected through hand-back, panel reopening, and
+    node reconnect until the node process exits. Restart clears the registry.
+    The agent may then see earlier text retained in the browser, jobs, or files.
   - They never inherit NyxID or node secrets: tokens, signing secret, keychain
     or credential-store paths, `NYXID_*` variables.
   - File tools refuse the node's own config/credential directories even inside
@@ -405,6 +461,13 @@ model knows when to use them. Names:
   older nodes retain 5 MiB). See [assistant uploads](chat/10-uploads.md).
   `share_file` retains its 5 MiB limit and streams a verified
   image into `assistant_attachments` (≤ 8 per turn, existing rules).
+  When the worker confirms a missing source inside the authorized workspace,
+  the node sends a non-retryable `proxy_error` with status 404 and reason
+  `machine_file_not_found` before starting the response stream. The server
+  returns machine error 12423 and the share card prompts the owner to check the
+  filename or relative path. Older nodes and older request-serving replicas
+  give their generic transfer error in this case. Interrupted streams still fail
+  through the existing transfer error path.
 
 ### D7. Computer use through the cua driver
 
@@ -462,9 +525,9 @@ model knows when to use them. Names:
   On first start it registers with `NYXID_NODE_TOKEN` and persists its identity
   in a volume. `nyxid node docker … --machine` uses it.
 - **Web (Assistant → Machines page):**
-  - An "Add a machine" flow with tabs for Managed by NyxID (default when hosted creation is enabled), this computer, a remote VM and Docker.
-    Self-hosted tabs mint a registration token through the existing register-token API and
-    show the exact commands.
+  - **Add a machine** offers **This computer** (default), **Remote VM** and **Docker**.
+    After review, the page requests a single-use token from `POST /machines/setups/{id}/token`
+    and shows the command for the selected install method.
   - A plain safety note: use a VM or container, not your personal computer.
     Agents act with that user's full access, and prompt injection is possible.
     On a non-separated machine, commands can read the node token, signing
@@ -508,7 +571,9 @@ owner opens, or on the machine itself, never in tool results or the transcript.
          `nyxid node setup` with the token and the chosen capabilities;
        - Docker: one `docker run` with the token in an env var.
    - The page shows live progress: waiting for the machine, connected, and each
-     enabled capability. When done it links back to the chat.
+     enabled capability. The open page follows the node offline and back online.
+     If a paired machine loses its profile or is removed, progress links to **Machines**.
+     A setup started from chat also links back to that conversation.
 2. **Pairing code**, for a machine the owner is already logged in to, e.g.
    over SSH:
    - The owner runs `nyxid node setup --machine [--computer]` with no token.
@@ -516,7 +581,8 @@ owner opens, or on the machine itself, never in tool results or the transcript.
      in the device-login flow (`docs/DEVICE_LOGIN_PROTOCOL.md`).
    - To approve, the owner opens the link (the page shows the machine's
      hostname, OS, IP and requested capabilities, and requires an explicit
-     confirm), or tells NyxBot the code.
+     confirm), or tells NyxBot the code. Reviewing another code clears the previous
+     request’s decision feedback and starts a fresh confirmation.
    - If told the code, NyxBot calls `nyxid__machine_pair { code }`. That raises
      an action card showing the same machine details, which only the owner can
      decide (code-quoted confirmation in chat apps, as for other cards).
@@ -546,7 +612,17 @@ owner opens, or on the machine itself, never in tool results or the transcript.
 **Mechanics:**
 - **Setup tokens.** Setup-link tokens reuse the node registration token
   machinery. They are single-use and short-lived, and carry the capabilities
-  and grant intent. Only hashes are stored.
+  and grant intent. Only hashes are stored. The issuance response is the only
+  source of the command. Setup metadata contains progress and reviewed choices.
+  The command's lifetime uses the time remaining in the setup's fifteen-minute
+  window, measured from setup creation. Registration enforces expiry. MongoDB
+  removes expired registration records and purges setup records asynchronously.
+- **Fresh setup recovery.** When a command was issued and is unavailable on the
+  page, **Start a new setup** opens a separate review with only the install
+  method carried forward. The rest of the form uses the new-setup defaults.
+  The next explicit submission creates a separate setup. An earlier unused
+  command remains valid until it expires, and any NyxBot watch stays attached
+  to its original setup.
 - **Pairing codes.** Pairing codes follow the device-code patterns already in
   the codebase: HMAC-stored codes, rate limits, expiry, and approve/deny racing
   atomically.
@@ -579,8 +655,27 @@ calls, and revoking a connection works immediately.
 - **Forwarding.** Requests to `$NYXID_GATEWAY_URL/s/{slug}/{path}` are forwarded
   over the node's WebSocket as a node-signed "machine service call" and
   streamed back. Streaming responses and large downloads are streamed, not
-  buffered. `Content-Encoding` and `Content-Length` are forwarded together on
-  both relay hops; compressed SDK and git responses keep their original bytes.
+  buffered. For a catalog CMA `GET` with an opaque request stream, the gateway
+  verifies the stream is empty before [CMA admission](chat/12-cma-sessions.md#proxy-creation-and-responses-v2-journey).
+  This lets a download resume with `Range` while keeping streamed uploads
+  blocked. The gateway relays the upstream's `206` or full `200` response.
+  Both relay hops share `nyxid-machine`'s end-to-end response-header
+  allowlist (`content-type`, `content-encoding`, `content-length`,
+  `content-language`, `content-disposition`, `cache-control`, `etag`,
+  `last-modified`, `expires`, `vary`, `accept-ranges`, `content-range`,
+  `retry-after`, `location`, `operation-location`, `content-location`), keeping
+  `Content-Encoding` and `Content-Length` together on compressed SDK and git
+  responses while dropping hop-by-hop, credential-bearing (`set-cookie`,
+  `www-authenticate`, `proxy-authenticate`), CORS and `link` headers. Both hops
+  apply the [proxy cache policy](SECURITY.md#header-allowlists) after filtering. Bodyless
+  responses (`304`, `204`, `1xx`, `HEAD`) complete with an empty body
+  (`204`/`1xx` omit `Content-Length`). On the server hop, `Location`,
+  `Operation-Location` and `Content-Location` resolve against the service base
+  URL and rewrite same-service targets into gateway coordinates
+  (`/s/{slug}/...` or `/git/{host}/...`), dropping values outside the base path
+  or carrying userinfo or injected credentials; cross-origin `Location` is
+  forwarded verbatim only on 3xx redirects to explicit-scheme, non-loopback,
+  non-metadata targets without userinfo or credentials.
 - **Server-side execution.** NyxID runs the call through the existing proxy
   pipeline (`execute_proxy`) with the identity and authority of the chat key
   whose machine operation started that job: NyxBot's services, or the
@@ -664,10 +759,72 @@ logging to a website and then hand back the control to nyxbot".
 - **Controls:**
   - **Take control** switches the controller to the owner. The owner's mouse,
     keyboard (including typing and shortcuts), scroll and clipboard paste in the
-    panel drive the machine.
+    panel drive the machine after a takeover request and an owner-control
+    state. While takeover is pending, the web viewer explains when typing can
+    begin. A new grant clears prior keyboard focus on the canvas. The owner
+    clicks or tabs to the screen after confirmation to send keyboard input.
+    The button suppresses repeat clicks while its local takeover intent
+    is pending. The viewer clears queued movement when it locally accepts a
+    new grant; subsequent owner-control states preserve its queued movement.
+    When the admitted node advertises `takeover_correlation`, the relay sets
+    that flag on `connected`. Web sends a fresh `takeover_id` (a 36-character
+    hyphenated UUID v4) with each `take_control`. The relay validates it before
+    claiming control and passes it through the signed `DesktopControl` command.
+    The node echoes it on success or refusal. The relay checks the grant before
+    confirming it and includes the ID on the resulting state or error, including
+    a refusal at the relay. Unrelated errors leave the request pending.
+    Owner states carry the session's controller revision as a decimal string
+    (`grant_id`). Only the pending request on this connection can start a new
+    grant. Repeat states for the same grant preserve input, and late replies
+    cannot restore a retired grant. Older viewers can omit the request ID.
+    Without the capability, Web uses the legacy exchange. Any command error
+    clears its wait and an owner state cannot identify the request it answers.
+    A previous viewer's active lease shows a countdown from the server's
+    stored expiry. The lease lasts 40 seconds from grant or last refresh.
+    Only the acknowledged owner viewer refreshes it, every 10 seconds. An
+    open owner viewer can therefore extend the wait. At zero the owner can
+    click **Take control** again, even if the server still reports `taking`.
+    A reopened viewer also allows an explicit retry when the server reports
+    no lease wait. The countdown uses a monotonic browser clock and grants no
+    input or control.
+  - The web viewer sends the first eligible cursor move immediately and sends
+    at most one move every 40 ms. It keeps the latest valid position during each
+    interval and sends it when the interval ends, subject to the current control
+    and socket checks. A pointer press, hand-back, loss of control, connection
+    change or closure, or viewer unmount cancels the pending move.
   - **Hand back** returns control to the agent, with an optional note (e.g.
-    "logged in").
+    "logged in"). Submitting it immediately withdraws local input permission;
+    delayed owner-status updates alone cannot restore it. An error during the
+    local hand-back wait that supports retry reopens the form with the note
+    preserved. The owner can edit and retry while input stays revoked. A state
+    with controls disabled clears the local wait. If the server remains in
+    `returning`, the owner can request control again once the lease and any
+    delivery hold clear.
+    Input resumes only after an explicit takeover request and an owner-control
+    state. An agent state with controls disabled or a newly accepted takeover
+    clears the control error notice and its overlay. Clearing that notice does
+    not grant input permission. An uncertain-delivery refusal takes priority
+    over other control guidance. The panel keeps the desktop covered and
+    shows one restart-and-reload notice even when collapsed. It disables
+    input, **Take control** and **Hand back**. Connection and frame failures
+    remain visible. If reconnect attempts are exhausted while a restart is
+    required, the manual recovery action is **Reload page after restarting the
+    node**.
+  - On mobile, a machine action card that identifies a conversation, its exact
+    turn and the live desktop session offers **Add task note** when the owner
+    has control. **Hand back** returns control without a note. **Hand back and
+    send note** attempts to deliver the note after the node confirms the
+    transfer. The viewer shows delivery separately and offers **Back to
+    original chat**. A reconnect can check the same request's receipt.
+    Management and deep-link entry points without an exact task keep the
+    regular hand-back action.
   - **Stop** stops the agent's turn (existing Stop).
+
+When a control change is paused while the node checks text delivery, the
+viewer keeps the desktop covered and input disabled. If automatic connection
+retries stop, **Reconnect** opens a new connection to obtain fresh desktop
+status. Input requires a new **Take control** request and owner-control
+acknowledgement after the node confirms delivery.
 
 **Agent asks for the owner (handoff)**
 - **The request.** A new tool, `nyx__machine_request_control {machine, reason}`,
@@ -678,16 +835,47 @@ logging to a website and then hand back the control to nyxbot".
   - in chat apps, a message with a link that opens the live panel (owner web
     session required);
   - a push notification where configured.
-- **While waiting.** The agent's turn ends, and it does not burn a turn polling.
-  When the owner hands back, the waiting thread is woken with an event turn
-  carrying the owner's note, as in the existing watch/wake patterns. If the
-  owner takes control on their own initiative, the agent is paused the same
-  way and woken on hand-back.
+- **While waiting.** The request banner appears only in the `requested` state.
+  Taking control clears the reason. In a separated workspace the web viewer
+  offers the Dev switch only when the agent has developer browser access.
+  The active turn completes with a system line, “Waiting for you on <machine>”
+  for a request or “Paused while you control <machine>” for an unsolicited
+  takeover. Neither path requests Stop or cancels asynchronous service work.
+  Hand-back wakes the same thread with an event carrying the owner's note.
+  A normally completed response keeps its upstream session and credential.
+- **Bounded completion.** The worker allows 20 seconds for a final response
+  while desktop access stays blocked. On expiry it interrupts the stream and
+  requests cancellation of any enrolled background response. The chat turn
+  still completes. An interrupted upstream session requires a recap on wake.
+  An unconfirmed background cancellation retains the credential replacement
+  safeguard. An explicit Stop still wins before settlement.
+- **Task notes on mobile.** The relay advertises `task_handoff_note` on
+  `connected`. An opted-in `hand_back` carries
+  `task_note: {request_id, turn_id, desktop_session_id, text}` with UUID
+  identifiers and nonblank text up to 1,000 UTF-8 bytes. The server associates
+  the wait with the originating conversation, turn, desktop session and
+  controller revision. A running turn uses its exact steering target. A turn
+  finishing its machine hand-off can settle before the note is delivered.
+  Once settled, the turn can continue only while it is the latest original
+  task and still has the matching machine-control wait. Its
+  continuation, consumed wait and chat receipt commit in the same transaction.
+  An ordinary approval, a legacy unbound wait or a replacement turn cannot
+  receive the note. The existing approval and event-admission rules apply.
+  The separate `hand_back_note` result identifies the request and reports
+  whether guidance applied, continuation was accepted, delivery was refused,
+  or delivery could not be confirmed. `hand_back_note_status` reads the
+  result without resending. The scoped note is never added to the
+  conversation's general event queue. Clearing an unclaimed note window
+  immediately attempts the matching desktop's ordinary wake. The release
+  revision and pending watch are checked in its settlement transaction.
 
 **While the owner is in control**
 - **The agent is fully locked out.** Every `nyx__machine_computer` call, and any
   other machine call on that machine that would observe or act on the desktop,
   returns `owner_in_control` with instructions to wait.
+  Viewer disconnect, lease expiry and node restart do not hand control back
+  to the agent. Lease expiry permits a new explicit takeover. The database
+  lease is independent of the node's input delivery state.
 - **Privacy.** Nothing the owner types, and no frame captured while the owner
   is in control, is ever stored, attached, logged or given to the agent.
   Passwords typed during a login never reach the model. After hand-back, the
@@ -701,7 +889,134 @@ logging to a website and then hand back the control to nyxbot".
   - Agent actions and observations use cua MCP. The human live view uses
     in-process X11 capture on Linux and ScreenCaptureKit on macOS (the same
     Screen Recording permission). Linux owner input uses a separate XTest
-    connection; macOS uses a separate human cua session.
+    connection. The node disables auto-repeat on every Xvfb display it
+    starts so a delayed XTest release cannot add characters. Existing native
+    `--separate-users` installs keep their systemd display units until setup
+    runs again. The owner's X session keeps its own settings, and the web
+    viewer forwards repeated keydowns from the owner's keyboard.
+    macOS uses a separate human cua session. Linux owner `drag`
+    input moves to the start point, guards against Chromium's 500 ms X11
+    double-click window (waiting only the remainder of 550 ms in bounded
+    authority-checked slices if the immediately preceding press on the same
+    button was within 16 px so `dragstart` is not suppressed as `detail=2`),
+    presses, sends paced interpolated pointer motions across the path with two
+    target settle motions (≥60 ms each) and a pre-release dwell (≥80 ms; active
+    drag pacing bounded to 380–500 ms so Chromium's X11 drag-and-drop loop
+    completes `dragenter`/`dragover`/`drop` even under CPU pressure without
+    stalling input), and releases the held button even if controller authority
+    changes or a stop cancels the drag mid-flight. Owner `click` frames treat
+    `count` (clamped `1..=3`) as the number of clicks to emit (matching cua);
+    interactive web and mobile viewers send one `count: 1` frame per physical
+    press or tap so single, double and triple clicks emit exact press counts.
+    Owner keyboard input (`type_text`, `press_key`, `hotkey`) following a
+    `hotkey` waits only the remaining fraction of an 80 ms authority-checked
+    settle window (incidental `move_cursor` and `scroll` do not cancel it) so
+    focus-changing shortcuts such as `Ctrl+L` complete Chromium's renderer IPC
+    and omnibox focus transition before the first typed character arrives.
+  - Owner text input is bounded explicitly on both web and node: each
+    `type_text` frame carries at most 8,192 raw UTF-8 bytes and at most 16,384
+    UTF-8 bytes of serialized JSON payload/arguments, and the node accumulates
+    up to 16,384 UTF-8 bytes per field. Before sending the first nonempty
+    chunk to native input, it reserves the worst-case redaction cost for that
+    field from the owner-text budget. `reserve_field` reserves the worst case
+    for a 16 KiB field (about 187 KiB of the 4 MiB owner pool), so even a short
+    field can be refused with `redactor_full` if less capacity remains.
+    The node commits confirmed text before
+    `click`, `drag`, non-`BACKSPACE` `press_key`, `hotkey`, or a control
+    change. If protection
+    cannot commit, the node keeps the pending field and its reservation.
+    A refused control transition on a confirmed field retains the controller,
+    revision, sequence, frame state, and authority epoch. If an edit is in
+    flight, the control request instead advances the excluded epoch to cancel
+    the old operation while retaining controller and revision. Disconnect and
+    context disposal also cancel in-flight delivery while owner exclusion holds.
+    A refusal proven to occur before native dispatch retains the last confirmed
+    value. An ambiguous delivery holds the field and its
+    reservation and refuses further input and controller changes for that
+    desktop. Its first refusal reports `input_delivery_uncertain` with
+    `input_paused` and leaves text arrival unconfirmed. The node reports
+    confirmed, in-flight or uncertain delivery from the active display and
+    context session on every desktop open. A control refusal while delivery is
+    in flight temporarily revokes input and asks the owner to wait for the
+    outcome. A confirmed observation can resolve that check. Redaction-capacity
+    pauses have their own recovery rules.
+    After reconnect or reload, the viewer restores uncertain-delivery guidance
+    from the admitted node. Recovery requires restarting the NyxID node and
+    reloading the page. The restart clears in-memory redaction protection, so
+    the agent may then see text typed before the restart. The viewer requires
+    fresh explicit control and an accepted owner state before resuming input.
+    The web viewer uses `owner_paste_chunks` from the desktop WebSocket's
+    `connected` message. The backend copies the flag from the admitted profile.
+    Nodes with queued owner input and fast text insertion advertise `true`.
+    On these nodes the viewer splits pastes up to the remaining field budget
+    into ordered code-point-aligned frames without splitting a UTF-8 scalar
+    value or UTF-16 surrogate pair. It refuses larger pastes before
+    sending any frame, showing the paste size and remaining allowance.
+    If the flag is absent or false, each paste must fit in one frame after
+    accounting for JSON escaping, stay within the remaining field budget, and
+    contain at most 250 code points above U+00FF.
+    Older Linux nodes type characters missing from the X11 keymap inline while
+    reading their socket, so they do not answer the backend's 10-second desktop
+    heartbeat until typing ends. The viewer closes a desktop after 30 seconds
+    without a heartbeat. At an estimated 45 ms per such character, 250 takes
+    about 11 seconds, which stays inside that window and leaves time for the
+    following key in the 60-second signature window. Actual timing depends on
+    the keymap and machine load.
+    The viewer refuses the entire paste when it exceeds a legacy paste limit
+    and explains that a machine update enables long pastes. The node
+    processes binary `Kind::Input` frames strictly in FIFO sequence order per
+    desktop on a bounded queue without blocking the node WebSocket reader, and
+    surfaces authorized owner input refusals back over `Kind::DesktopActivity`
+    as metadata-only `input_error` events (`tool: ""`, `event: "input_error"`,
+    `input_tool`, `reason`, optional `code` and `limit_bytes`, never typed text).
+    When capacity is unavailable, the node refuses the first chunk before
+    insertion and reports `redactor_full` with `input_paused: true` and
+    `text_not_inserted: true`. Queued input for that controller stays paused.
+    After reviewing the remote form, the owner can hand back and take control
+    again to resume navigation on a newer controller revision. The viewer
+    retains the warning through reconnect. Each new field still requires a
+    reservation. A refusal without pause metadata carries no insertion receipt.
+    The viewer asks the owner to verify the remote form and explains that
+    restarting the node clears protection for earlier text that may still
+    exist in the remote environment.
+    On Linux, `type_text` types a chunk directly through
+    XTest when every character is producible by levels 0/1 of the active X11
+    keyboard map; if any character is unmapped (such as CJK, emoji, or accented
+    characters), the node inserts the whole chunk (`<= 8,192` bytes) through a
+    dedicated X11 `CLIPBOARD` selection connection. Its `TARGETS` reply
+    advertises `TARGETS`, `UTF8_STRING`, `STRING`, `TEXT`, `text/plain` and
+    `text/plain;charset=utf-8`. Both MIME targets receive the chunk's UTF-8 bytes.
+    Before claiming the selection, the node gives the application time to
+    process recently typed keys. Each injected XTest key press or release from
+    typing adds 0.6 ms to this allowance, which decreases with elapsed time and
+    is capped at 10 seconds. With no pending allowance, the node proceeds
+    immediately. It sends `Shift+Insert` once, releases `Shift` and waits up
+    to 10 seconds for the first text reply. It polls controller authority
+    throughout the paste. After the first text reply, the node waits at
+    least one second and until requests have been quiet for 500 ms. Every
+    later request restarts the quiet period.
+    If the window receiving the first text reply requests `TARGETS` at
+    least twice before that read, the node also waits for four subsequent
+    `TARGETS` requests from that same window. This pattern covers Chromium
+    while it checks the selection. Further text reads do not reset the count.
+    With a positive floor the hard cap is five seconds after the first
+    text reply. At the cap, the node waives any missing checks and lowers
+    that window's floor to the count observed. The floor never increases
+    during the same period of owner control. With a zero floor or without
+    the initial pattern, the cap is two seconds. A cancelled paste that
+    makes all four checks adds no wait. X11 provides no acknowledgement
+    of insertion.
+    If the first text reply times out, requests have not settled by the
+    cap, a supported conversion fails, or the node
+    loses selection ownership during the handshake, it logs the failing
+    stage and emits an `input_error` with reason `paste_not_accepted`.
+    The node destroys the selection window on completion, refusal or control
+    change, releasing the clipboard before processing the next input frame.
+    A refused paste has no keystroke fallback. Each clipboard paste produces
+    one info log with the ordered target names and their offsets from the
+    shortcut, reply and refusal counts, first text reply and release offsets
+    in milliseconds, the floor and follow-up count, the reason the wait
+    ends and the outcome. Clipboard contents stay out of the log.
   - Capture runs at 30 Hz with changed 64-pixel tile detection, merging dirty
     tiles into a JPEG rectangle. Idle screens send no frames. Each rectangle
     identifies its base sequence; missed frames request a fresh complete frame.
@@ -720,6 +1035,56 @@ logging to a website and then hand back the control to nyxbot".
     The web viewer uses the frontend's same-origin `/api/v1/` WebSocket proxy,
     preserving session cookies and the page's `connect-src 'self'` policy.
     `node_ws_url` is companion ingress and must not select the human viewer host.
+  - The node sends informational desktop activity on a best-effort basis and
+    drops the notice if the shared writer queue is full. If it cannot enqueue
+    an input refusal within 200 ms, it interrupts its shared WebSocket and
+    reconnects. Viewers see the transport interruption through the existing
+    recovery flow.
+  - The backend signs the `DesktopOpen` request and accepts its reply on the
+    authenticated node connection when the request ID matches a pending
+    request. The reply can carry an `input_recovery` snapshot. The relay
+    validates version 1 and the admitted runtime and desktop session IDs, and
+    forwards the snapshot in `connected` before frames and in heartbeat `state`
+    messages. Runtime IDs contain 1–128 ASCII letters, digits, underscores or
+    hyphens. Typed control refusals and binary `input_error` events
+    carry the same metadata when available. An uncertain observation remains
+    terminal for that desktop until a fenced open admits a new runtime with an
+    explicit non-uncertain snapshot. Missing, unsupported or mismatched metadata
+    cannot clear the pause. No input or hand-back note is included.
+  - Viewer snapshots include `control_wait` derived from the persisted
+    controller lease. An active wait carries a remaining duration rounded up
+    to milliseconds and bounded to 40 seconds. The backend uses each replica's
+    UTC clock to write and compare expiries. A replica ahead of the writer can
+    allow takeover earlier by the clock difference, and a replica behind can
+    allow it later. Missing or non-date expiry in a protected state carries
+    `unavailable`. An out-of-range BSON date is treated as expired and carries
+    `none`. A takeover blocked by the lease returns
+    `desktop_control_lease_active` (12425). A node refusal with typed uncertainty
+    returns `input_delivery_uncertain` (12426). Both WebSocket errors keep safe
+    fallback text. An older node can still report its typed refusal after a
+    command reaches it. Proactive restoration after reload requires a node
+    that supplies the snapshot. Legacy nodes without it remain usable and
+    show conditional recovery guidance where applicable.
+  - Each viewer's relay keeps the newest pending screen image, including its
+    original sequence and rectangle base. The viewer requests a full image
+    when a rectangle's base differs from the last drawn image. Desktop
+    activity and refusals use a separate 32-event FIFO per viewer at each
+    backend hop. The relay delivers desktop notices in order or interrupts
+    the affected viewing connection.
+    If that FIFO fills, the backend ends the affected viewing connection with
+    `desktop_relay_overflow` and WebSocket close 1008 when the socket can still
+    be written. The same policy applies to local and cross-replica viewing
+    when both backend replicas support it. The backend bounds browser and
+    internal desktop writes to three seconds.
+  - The web viewer composites JPEG updates in sequence on an offscreen canvas.
+    At most once per browser animation frame, it copies the latest composite
+    to the visible canvas and draws the current agent cursor. It resizes the
+    visible canvas only when the frame dimensions change and cancels pending
+    presentation when the viewer closes or switches sessions. While the owner
+    is in control, the canvas sets `touch-action: none` (and `user-select: none`)
+    with guarded pointer capture so touch drags become one `drag` frame without
+    the browser cancelling the pointer for scrolling; view-only mode and
+    surrounding page elements retain normal touch scrolling.
   - Cross-replica: follow the existing browser SSH terminal (`/ssh/{id}/terminal`)
     and node dispatch patterns, so the browser and the node can be on different
     replicas.
@@ -741,6 +1106,20 @@ logging to a website and then hand back the control to nyxbot".
   successful check before subscribing or dispatching its first DesktopOpen.
   Each check covers the live session, active person/current MFA policy, node
   write ACL and DesktopOpen capability, selected context ACL and desktop identity.
+  The relay admits the resolved desktop capability (Computer or Browser) of
+  the current live owner.
+  If that owner is still reporting its capabilities, the upgraded socket sends
+  `{"type":"starting","code":"node_starting","retry_after_ms":1000}` once
+  and waits up to two seconds, polling every 100 ms for that same owner. After
+  a fresh authority check, subscription, DesktopOpen, refresh, control and
+  input use the admitted connection. Web displays the preparation status
+  during the wait.
+  On expiry, Web receives an error with code `node_starting` and a retry hint,
+  followed by Close 1013. An owner replacement uses `node_connection_changed`
+  and Close 1013. A confirmed offline node uses `node_offline` and Close 1013.
+  An unresolved setup failure uses `desktop_unavailable` and Close 1011.
+  Web uses the shared four-retry limit for typed startup or replacement
+  outcomes before `connected` and offers manual Reconnect on exhaustion.
   An independent watcher repeats the whole check every ten seconds with a
   three-second timeout, including while setup, node commands or socket writes
   stall. Frames and control dispatch require a successful check no older than
@@ -756,7 +1135,54 @@ logging to a website and then hand back the control to nyxbot".
   - Desktop sessions start on demand (the panel opens, or the agent uses
     computer tools) and end when no viewer and no agent activity remain, after
     a short idle timeout.
-  - Several owner tabs may watch; only one controller at a time.
+  - After an established viewer loses its connection, Web and React Native try
+    up to four viewing connections with jittered exponential backoff. Exhaustion
+    offers manual retry. An explicit authority or policy refusal ends automatic
+    recovery and shows the available reason. Closing the viewer or changing its
+    desktop target cancels pending recovery.
+  - The overflow policy close ends automatic recovery and asks the owner to
+    review the remote state before manually reconnecting. If the socket cannot
+    carry the close, the viewer follows its transport interruption flow.
+    Viewing reconnects run normal admission and request a full image. They do
+    not replay input, reconstruct missed receipts, restore control, or clear
+    node-side privacy protection.
+  - The standalone Web route binds its viewer to the signed-in assistant
+    identity. An account switch clears the old canvas and input state, closes
+    the old connection, and cancels its timers even when the URL stays the
+    same. The replacement viewer starts with a fresh connection.
+  - A connection reveals the desktop and enables takeover only after its own
+    `connected` message and a drawn full frame.
+
+    DesktopOpen's `streaming:true` acknowledges that the desktop stream request
+    has been accepted and its session installed or refreshed. It does not
+    confirm a captured, queued, delivered or displayed frame. The relay's
+    `connected` message records accepted setup. Each viewer waits for its own
+    successfully drawn full frame before revealing the desktop and offering
+    takeover; the first-draw timeout and recovery rules below apply while capture
+    or delivery is pending.
+
+    Both viewers request a full frame on the same socket after 12 seconds
+    without a first draw and use
+    recovery if another 12 seconds elapse. The recovery budget resets after the
+    first draw and 30 seconds of continuous status liveness. A static desktop
+    can keep watching with healthy status messages. Control requires a fresh
+    user request and the current relay's confirmation. Input of unknown
+    delivery status is discarded.
+  - A relay whose node exchange ends checks for current Node Agent ownership.
+    If the Node Agent is confirmed offline, the relay tries to send
+    `{"type":"error","code":"node_offline"}` and closes with code 1013 and
+    reason `node_offline`. Clients display the remote offline message and apply
+    the recovery budget. Transport failures with unknown cause display an
+    interrupted connection message.
+  - Web and React Native pause attempts when their platform reports no network
+    link and display a network wait message. React Native resumes with one
+    attempt when connectivity returns to the focused foreground viewer.
+    Locking, backgrounding, leaving the page or changing accounts
+    clears pixels and input and cancels pending recovery. Foreground return
+    to the same page rechecks account, permission and renderer readiness.
+  - Several owner tabs may watch. Only the tab holding the 40-second controller
+    lease has `controls:true`. Takeover IDs identify replies and confer no
+    authority. Input still requires the matching viewer and controller revision.
   - Bandwidth and frame caps apply per session.
 - **Browser.** The machine container image includes Chromium, run as the
   node-managed browser of D16 with a persistent profile in the machine volume.
@@ -805,6 +1231,22 @@ machine's disk. Owner takeover (D15) stays available for everything else.
     origins, a masked username hint and whether a password and TOTP are set.
   - Replacement is atomic.
   - Deleting the owner purges the owner's saved logins.
+  - The new-login form assigns one request ID when a valid submission first
+    leaves the form. For up to 24 hours from that ID's issue time, the
+    authenticated actor and selected owner can recover a committed create by
+    repeating the same validated input with that ID. A retry returns current
+    write-only metadata for the original login, including later replacements.
+    A changed input conflicts with the original create. An expired ID or
+    deleted login is unavailable. The original login's deletion retains its
+    receipt through the retry window so a repeated submission cannot recreate it.
+  - The open form retains the ID after an uncertain response or an unsupported
+    replica response. It clears its credentials on success or dismissal.
+    Opening another form starts another operation. Refresh the list before
+    abandoning an uncertain attempt and starting another. Changing the owner
+    or authenticated session closes the current attempt.
+  - The keyed creation contract is in [Saved logins](API.md#saved-logins).
+    Owner and acting-person erasure remove the corresponding create receipts
+    after write admission closes.
   - Secret-bearing structs have redacted `Debug` and use `Zeroizing`.
 - **Who may use a login.** NyxBot may use all the owner's saved logins.
   Specialists may use only the logins granted to them:
@@ -869,9 +1311,9 @@ machine's disk. Owner takeover (D15) stays available for everything else.
 - **Transport.** The value travels only inside a signed machine request
   (D5). The node holds it in memory only until it is typed, and does not log
   it.
-- **Output scrubbing.** For a period after typing (at least the desktop
-  session), every output the node returns from that machine has the typed
-  values replaced with `[redacted]`. That covers computer-tool text,
+- **Output scrubbing.** For the lifetime of the node process, including across
+  desktop sessions, the node replaces registered values with `[redacted]`
+  in text output from that machine. That covers computer-tool text,
   accessibility trees, command output, file reads and job output. It is
   defence in depth against a "show password" toggle or a page echoing the
   value.
@@ -923,7 +1365,8 @@ machine's disk. Owner takeover (D15) stays available for everything else.
     - browsers already refuse to copy or cut from password fields.
   - **Defence in depth.** Output scrubbing covers the exact value and its
     common encodings (base64, base64url, hex, URL-encoding), from all outputs
-    of that machine, for the scrub period.
+    of that machine while the node process holds the value. Desktop hand-back
+    and session closure preserve registered values.
   - **The one stated residual:** a website that deliberately writes the
     password back into its page as ordinary text could make it visible on
     screen, like to a person sitting at the keyboard. The Saved logins page,
@@ -1005,7 +1448,18 @@ Measurements and reproduction commands are under
 - **Audit.** Every machine operation writes a metadata-only audit event
   (`machine_operation`) through the audit service: node ID, operation, tool,
   conversation, agent role, outcome, exit code, duration, byte counts and
-  whether a card was used.
+  whether a card was used. Authority and lifecycle mutations commit
+  metadata-only `security_effect_intents` in the same majority transaction as
+  the change: external Machine grant creation (API-key and OAuth consent) and
+  edits emit `machine_external_grant_changed` (`grant_id`, `revision`), owner
+  revocation emits `machine_external_grant_revoked`, and automatic invalidations
+  (API-key/OAuth/client/user invalidation, expired-grant replacement, and
+  source sweeps) emit `machine_external_grant_invalidated` with a system actor
+  (`user_id: None`) and `{grant_id, owner_user_id, revision, reason}`. Machine
+  update requests emit `machine_update_requested`, and owner update-policy
+  changes emit `machine_update_policy_changed` (`node_id`, `automatic`) only
+  when the current owner's stored `automatic` flag changes (pairing defaults,
+  no-op toggles, and previous-owner row archival emit no entry).
 - **Never logged or audited:** command text, arguments, environment values,
   file paths or contents, stdout/stderr, git URLs with credentials,
   credentials, screenshots or clipboard. The same applies to the node daemon's
@@ -1017,8 +1471,8 @@ Measurements and reproduction commands are under
 
 ### D10. Errors
 
-- **New codes.** Reserve a new numeric block in `backend/src/errors/mod.rs`
-  (12400–12413, machine nodes, including D15/D16) for:
+- **Machine codes.** The registry in `nyxid-core/src/errors/mod.rs` reserves
+  12400–12426 for machine operations. Codes 12400–12413 cover:
   - machine access not enabled for the capability;
   - a machine the caller may not use;
   - a path outside roots;
@@ -1030,7 +1484,14 @@ Measurements and reproduction commands are under
     mismatches and managed-browser readiness.
 - **Existing codes.** Reuse the node codes (8000/8001/8002) for not found,
   offline and timeout.
-- **Documentation.** Add the block to the reserved table in `AGENTS.md` (Critical Rule 3).
+- **File sharing.** Code 12423 (`machine_file_not_found`, HTTP 404) identifies a missing share source in the authorized workspace.
+- **Secure browser screenshots.** Code 12424 (`secure_browser_screenshot_refused`, HTTP 403) identifies a screenshot attachment request in the secure browser, including when the browser selector is omitted. The tool result gives the developer-browser retry steps and the Computer alternative.
+- **Desktop control.** `MachineDesktopLeaseActive` (12425,
+  `desktop_control_lease_active`) indicates that a live lease blocks takeover.
+  `MachineDesktopInputUncertain` (12426, `input_delivery_uncertain`) identifies a
+  control refusal while the node checks text delivery or cannot confirm it.
+  Both map to HTTP 409. See [D15 transport](#d15-live-desktop-watch-the-agent-take-over-hand-back)
+  for the WebSocket messages and recovery behavior.
 - **Tool results.** Tool results carry the stable code and a short
   instruction.
 
@@ -1046,6 +1507,12 @@ Measurements and reproduction commands are under
   contract, then publish the matching frontend and CLI/images. Older servers
   ignore the new intent and do not enforce this contract. Keep old writers
   drained while relying on the new selection rules.
+- **Desktop startup rollout.** Machine-capable CLI versions use their existing
+  status update to resolve the connection profile. Mixed backend replicas use
+  the existing signed dispatch envelopes and the stored connection profile.
+  Deploy and drain all desktop ingress replicas before relying on the startup
+  gate across the fleet, then publish the web viewer. Older clients ignore
+  the preparation message and can reconnect manually after a startup close.
 - **W9.4 cutover.** The first capable server atomically persists the immutable
   `machine-separation-defaults-v1` marker and snapshot through machine access
   index initialization. Its fixed snapshot version freezes enabled-node ceilings
@@ -1063,8 +1530,10 @@ Measurements and reproduction commands are under
   Containers hiding required facts explicitly report sandbox=false and
   `separated_browser_sandbox_unobservable_in_container`: use supported native
   Linux or a separate machine container/VM per agent, without adding capabilities.
-  `node_custody_unverified` directs the owner to repair protected storage and
-  rerun the probe. Explicit shared legacy requires the complete warning and
+  `node_custody_unverified` identifies the failing check and role without
+  exposing secret paths or values and directs the owner to inspect
+  `nyxid node machine status`, repair protected storage and rerun the probe.
+  Explicit shared legacy requires the complete warning and
   owner consent. Missing intent or evidence surfaces
   `selection_required` in the API, settings and NyxBot result/watch; it grants
   nothing and directs the owner to Assistant → Machines. Changing a feature flag
@@ -1130,6 +1599,11 @@ This document describes what shipped. Also update:
   the web, takes control for a login (the agent requests it with
   `nyx__machine_request_control`), and hands back; the agent continues without
   ever seeing what the owner typed.
+  - With `owner_paste_chunks` absent or false, a paste that needs multiple
+    frames or exceeds the legacy character limit is refused with a warning
+    and sends zero input frames. A smaller valid paste can follow. With the
+    capability true, the same paste splits into ordered frames if it fits
+    the remaining field budget. An active privacy pause blocks both paths.
 - **Saved logins (D16).** With a saved GitHub login (password plus TOTP),
   NyxBot signs in to github.com in the machine container's managed browser by
   itself. No secret value appears anywhere the model, transcript, logs or audit
@@ -1159,7 +1633,7 @@ This document describes what shipped. Also update:
   - frontend (Add a machine flow, node details, grants picker);
   - container image build (CI).
 - **Existing tests.** The backend, CLI and frontend suites stay green. Run
-  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.98.1), the frontend lint,
+  `cargo fmt`, `clippy -D warnings` (CI uses Rust 1.100.1), the frontend lint,
   tests and build, and `npm run build:wizard` if wizard sources change.
 
 - **Performance (D17).** The measurements are reported and meet the stated
@@ -1254,9 +1728,9 @@ Shared checks and performance thresholds are unchanged.
 | Owner commands, jobs, files, git, services and attachments | Production CLI through real loopback WS; command cancellation/output tests, anchored file operations, job-token reconnect/expiry tests, real smart-HTTP clone/fetch/pull/push plus service proxy fixture; screenshot attachment ownership/magic/turn limits and container file transfers. |
 | Specialist grant and guest exclusion | `machine_specialist_permission_is_explicit_durable_and_revocable`, `machine_authority_owner_guest_org_membership_offline_and_capabilities`, MCP discovery/call authority matrix and live specialist gateway scope. |
 | Computer use and recovery | Production-image test verifies page text and indexed clicks through AT-SPI, warm cua actions, four driver crash/restart cycles without capability loss, and namespace-sandboxed renderers without the unsupported-flag infobar. |
-| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
+| Secure and developer browser paths | Extension tests cover stable refs, frame identity, bounded/paginated 500-row snapshots, protected-field refusal and deterministic CRX freshness. Container tests verify Pan-CJK and color emoji font coverage and headless Chromium rendering, trusted popup/tab/file-chooser activation, overlay refusal, secure and dev cross-origin forms, dev CDP/console/network/attachments, local-file and secure-profile denial, and saved-login refusal in the dev browser. |
 | Automatic continuation and Stop | Backend tests exercise both upstream limits on the same bound session, 40-call windows with changed arguments/results, identical-sequence termination, text-only progress, atomic digest updates without raw data, retained context and diagnostic codes; quiet-stream Stop interrupts without waiting for a chunk. Container tests cancel a 30-second cua call, foreground command and gateway stream, fence late calls and prove the next turn works. |
-| Owner takeover and hand-back | Durable controller race/recovery tests, exact revision fencing, owner takeover shell/file/computer lockout and wake note, browser WS authorization, cross-replica relay; frontend display-switcher tests, independent controller state and legacy row migration, mutual X11 authentication denial, both display streams and real container input/hand-back tests. |
+| Owner takeover and hand-back | Durable controller race/recovery tests, exact revision fencing, owner takeover shell/file/computer lockout and wake note, browser WS authorization, cross-replica relay; frontend display-switcher tests, independent controller state and legacy row migration, mutual X11 authentication denial, both display streams and real container input, HTML5 drag-and-drop and hand-back tests. |
 | Saved login sign-in and privacy | Actual HTTPS username/password/TOTP sign-in in container Chromium; force-installed extension, policy denial, origin/field mismatch, password pinning, copy refusal, OS/socket isolation, encoded-output scrubbing and secret sweeps; backend storage/grant/org/card/opt-in tests and Saved logins form tests. |
 | Confirmation | `machine_confirmation_is_bound_to_parameters_and_consumed_once`, observation-versus-change classification and saved-login per-use confirmation. |
 | Compatibility and all decisions | CLI/backend/frontend regression suites cover additive models, legacy capabilities and D1–D17 authority boundaries. |
@@ -1336,19 +1810,19 @@ macOS policy-generation and RAM-only capture-volume tests pass.
 
 ### Repeatable checks
 
-Use Rust 1.98.1 and a replica-set MongoDB. Run backend chunks sequentially:
+Use Rust 1.100.1 and a replica-set MongoDB. Run backend chunks sequentially:
 
 ```sh
 export CARGO_INCREMENTAL=0
 export NYXID_TEST_DATABASE_URL='mongodb://127.0.0.1:27024/?directConnection=true'
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
-cargo +1.98.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
-cargo +1.98.1 fmt --all -- --check
-rustup run 1.98.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- handlers:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- services:: --test-threads 2 --skip curation_concurrent_writers_and_shared_budget
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- --skip handlers:: --skip services:: --skip curation_concurrent_writers_and_shared_budget --test-threads 2
+cargo +1.100.1 test -j 1 -p nyxid-cli -p nyxid-machine -p nyxid-machine-updater
+cargo +1.100.1 fmt --all -- --check
+rustup run 1.100.1 rustfmt --edition 2024 --check cli/src/node/machine/runtime.rs
 git diff --check
-cargo +1.98.1 clippy -j 1 --workspace --all-targets -- -D warnings
+cargo +1.100.1 clippy -j 1 --workspace --all-targets -- -D warnings
 ```
 
 In `frontend/`, run `npm run lint`, `npm test`, `npx tsc -b`, and `npm run build`.
@@ -1369,10 +1843,10 @@ D17's **≥15 fps / ≤100 ms p95**, **≤150 ms takeover**, **≤1 s Stop**, an
 
 ```sh
 export NYXID_MACHINE_STRICT_BENCHMARK=1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
-cargo +1.98.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_loopback_exec_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_gateway_streaming_and_git_performance --ignored --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_setup_change_stream_wakes_thread_without_sweep --nocapture --test-threads 1
+cargo +1.100.1 test -j 1 -p nyxid --bin nyxid-server -- machine_exec_dispatch_performance --ignored --nocapture --test-threads 1
 docker build -f cli/Dockerfile.machine -t nyxid-node-machine:local .
 docker build --build-arg MACHINE_IMAGE=nyxid-node-machine:local -f cli/tests/Dockerfile.machine -t nyxid-machine-e2e:local .
 docker run --rm -e NYXID_MACHINE_STRICT_BENCHMARK=1 --shm-size=256m --security-opt seccomp=cli/resources/machine-container/seccomp.json nyxid-machine-e2e:local
@@ -1432,7 +1906,7 @@ Recording/Accessibility permission for the app launching the test:
 
 ```sh
 NYXID_MACHINE_BENCH_CUA="$HOME/.nyxid-node/cua/cua-driver-rs-0.31.0-darwin-universal/cua-driver" \
-  CARGO_INCREMENTAL=0 cargo +1.98.1 test -j 1 -p nyxid-cli --bin nyxid -- \
+  CARGO_INCREMENTAL=0 cargo +1.100.1 test -j 1 -p nyxid-cli --bin nyxid -- \
   macos_desktop_performance --ignored --nocapture --test-threads 1
 ```
 
@@ -1581,11 +2055,33 @@ binary, restarts the node service and rolls back if it fails to reconnect within
 180 seconds. Existing native nodes can install it with
 `nyxid node machine-updater install` (use `--profile`, `--config` or `--system`
 for a named profile, custom config directory or separated VM). Run as the node
-supervisor user. Managed browser policy installation still requires administrator
-access; its native host remains a framing-only bridge compatible across these
-updates. A supervisor-owned package hash refreshes only the force-installed
-extension cache on browser startup, preserving the profile and cookies even when
-a signed package is refreshed without changing its extension version.
+supervisor user. On a separated Linux VM (`--separate-users`), when an activated
+update pins a different extension ID or signed package hash than the installed
+managed policy, the privileged updater stops the node service, clears previous
+managed extension registrations from Chromium's Preferences and Secure
+Preferences as the browser user, re-runs managed browser installation for the
+new binary (preserving the existing update port, browser path, ACLs and profile
+settings), and restarts the node service; rollback restores the previous
+binary's browser installation the same way. If a root supervisor starts with
+out-of-date managed policies (for example on a transition from an earlier
+controller), it reconciles them before launching Chromium. If that repair
+fails, the supervisor does not retry it until it restarts, and an extension ID
+mismatch is reported as on unprivileged installs.
+
+On unprivileged native installs (single-user Linux and macOS), the updater
+cannot write root-owned managed policies. If an update changes the pinned
+extension ID, the node refuses secure browser and saved-login requests fast with
+`12413` (`reason: "browser_policy_extension_mismatch"`), publishes
+`browser_policy_mismatch` in `MachineProfile`, logs a warning, and reports the
+mismatch in `nyxid node machine status`; each includes the exact setup rerun
+command for that install (including `--profile` and `--separate-users` when they
+apply, and the updater-managed active binary when present). Rerunning setup
+reuses the saved node identity, preserves the existing update port, browser path
+and computer mode, reinstalls the managed policies for the active binary and
+restarts the daemon. A supervisor-owned package hash and extension ID marker
+refresh only the managed NyxID extension registrations on browser startup,
+clearing previous NyxID filler extension IDs while preserving unrelated
+extensions, profiles and cookies.
 
 Existing official-container identity volumes automatically adopt the separate
 `devbrowser` identity. On a separated Linux VM, rerun `nyxid node setup --machine
@@ -1615,7 +2111,12 @@ a guided-update result before dispatch, not a timeout. `snapshot` returns the UR
 title, headings, visible text and labelled interactive elements with document-bound
 refs. `click`, `type`, `select`, `press`, `scroll`, `find`, `navigate`, `back`,
 `forward`, `tabs`, `tabs_new`, `tabs_switch`, `tabs_close` and `wait` return the
-updated compact snapshot in the same call. Navigation never replays an uncertain
+updated compact snapshot in the same call. `back` and `forward` traverse session
+history entries in frame 0 (including direct `navigate` entries as well as link
+navigations), falling back to browser tab history on non-script pages, and return
+a history-specific refusal (`no_back_history` or `no_forward_history`) with the
+current snapshot rather than `browser_unavailable` when no entry exists on a
+responsive tab. Navigation never replays an uncertain
 click. Password, current-password, new-password and one-time-code input values
 are excluded; `type` refuses those fields. Use `machine_fill_login` in the secure
 browser instead. Snapshots include visible child frames (including cross-origin
@@ -1626,9 +2127,25 @@ snapshot to a ref's subtree. `more`, `next_offset`, and per-frame markers explai
 truncation. Pages retain a bounded result budget even with hundreds of rows.
 
 Click/type/select/press use trusted OS input: the extension hit-tests the target
-with `elementFromPoint`, confirms keyboard focus and presentation readiness, and maps its rectangle through parent frames, browser UI
-and pixel scaling, and the supervisor sends XTest (Linux) or native cua input
-(macOS). Covered targets are refused. Actions still return a compact observation
+with `elementFromPoint`, confirms both document and element keyboard focus
+(`document.visibilityState === 'visible'`, `document.hasFocus()` and
+`document.activeElement === element`), reports whether the target is a text-entry
+field (`text_entry`), and checks presentation readiness, and maps its rectangle
+through parent frames, browser UI and pixel scaling, and the supervisor sends
+XTest (Linux) or native cua input (macOS). For `type` (and `press` on a
+`text_entry` target), the supervisor always clicks the hit-tested target once
+before sending keystrokes and re-verifies focus on the referenced element; if
+focus does not land on the target, it refuses with `input_not_focused` instead
+of typing outside the page. For `press` on non-text targets (such as buttons or
+links), the supervisor never clicks the target to focus it and requires verified
+focus before sending the key. For `select`, the extension resolves the target
+option's index among enabled, visible options (skipping disabled options,
+disabled `<optgroup>` descendants and hidden options), refuses disabled targets
+with `invalid_option` without changing selection, and confirms after input that
+the element's current value matches the requested enabled option and that both
+`input` and `change` fired when the selection changed; otherwise it refuses
+with `select_not_applied`.
+Covered targets are refused. Actions still return a compact observation
 in the same call, including after a popup or native file chooser. An explicit
 `input_mode: "dom_fallback"` is available for compatibility and is labelled in
 the result; it cannot provide user activation. Owner control and Stop fence every
@@ -1637,7 +2154,11 @@ available for other applications and browser fallback; its window observations
 prioritize actionable elements and visible text within the tool-result budget.
 
 The secure browser keeps DevTools and JavaScript URLs disabled. Never use DevTools
-shortcuts there. Web development uses `browser: "dev"`, which adds `evaluate`
+shortcuts there. A screenshot request in this profile returns 12424 before capture
+because the page may display passwords and private account data. For a page that
+needs no sign-in, navigate to the URL in the separate developer profile and
+request a screenshot of the returned tab. The Computer tool is also available
+when enabled and granted. Web development uses `browser: "dev"`, which adds `evaluate`
 (JavaScript), `console`, `network` and `screenshot`. Screenshots become owner-only
 attachments, not model input. The developer browser has no filler extension or
 native-messaging access, and `fill_login` refuses it. The live desktop's
@@ -1697,10 +2218,19 @@ These checks retain all browser, frame, display, attachment and update-migration
 assertions, including both renderer sandboxes and actual filesystem/socket
 access attempts as `devbrowser`. PR and Publish Images runs use the same profiles.
 
-The Linux image installs `at-spi2-core`, starts a D-Bus/AT-SPI session as the
-secure `browser` user, and enables Chromium renderer accessibility. Its bus
-address is provided only to Chromium and cua, never to agent commands. Separated
-VM setup creates the same display/session services; install `xvfb`, `xauth`,
+The Linux image installs `at-spi2-core`, cleans container-local X11, `xauth`,
+D-Bus/AT-SPI and Chromium temp leftovers at container start (when no process
+from a previous container PID namespace can be alive), launches each Xvfb and
+desktop helper in its own session, verifies both Xvfb displays with `xdpyinfo`
+before starting the browser user's D-Bus/AT-SPI session, and enables Chromium
+renderer accessibility. Its bus
+address is provided only to Chromium and cua, never to agent commands. Running
+the display and desktop helpers in independent sessions keeps Xvfb alive when
+`tini -g` forwards `SIGTERM` on `docker stop`, allowing `nyxid` to close Secure
+and Developer browsers cleanly and flush site storage within Docker's default
+10-second stop timeout (see [Graceful Shutdown](NYXID_NODE.md#graceful-shutdown)).
+Separated VM setup creates the same display/session services and orders the
+supervisor unit after them with `KillMode=mixed`; install `xvfb`, `xauth`,
 `openbox`, `dbus-x11`, `at-spi2-core`, `bubblewrap` and Chromium first. On single-user
 Linux, install `at-spi2-core`, `dbus-x11`, `bubblewrap`, `xvfb`, `xauth` and `openbox`, and start the node from the logged-in
 graphical D-Bus session (or `dbus-run-session -- nyxid node start` with DISPLAY
@@ -1779,28 +2309,39 @@ asynchronous work. Its native messaging port keeps the worker alive; disconnects
 reconnect with 500 ms–4 s backoff without replaying a lost action. Only an inbound
 native-host message resets the backoff: sending hello can precede an asynchronous
 connection failure. Extension update
-metadata uses the signed manifest's version. When the package hash changes, or an
-installed package is missing, a helper running as the browser user repairs only
-that managed extension's registration in Preferences and Secure Preferences and
-removes its installed files before Chromium starts. Deleting files alone is
-insufficient: Chromium retains the policy-installed registration and does not
-reinstall the same version. Cookie stores, website storage and unrelated settings
-are preserved. This also repairs profiles damaged by 0.41.0 on their first launch.
+metadata uses the signed manifest's version. When the package hash or pinned
+extension ID changes, an installed file differs from the embedded extension
+package, or an installed package is missing, a helper running as the browser
+user clears managed NyxID extension registrations (including any previous NyxID
+filler extension ID) in Preferences and Secure Preferences and removes their
+installed files before Chromium starts. Deleting files alone is insufficient:
+Chromium retains the policy-installed registration and does not reinstall the
+same version. Cookie stores, website storage, unrelated extensions and unrelated
+settings are preserved.
 
 The supervisor waits 12 seconds for the extension handshake per attempt and gives
 a still-running browser another five seconds to reconnect before one automatic
 repair/relaunch. Ordinary native-host reconnections preserve Chromium and its tabs.
-Persistent failure returns 12413 with
-specific extension recovery guidance; diagnostics contain fixed metadata only.
-A process lock prevents a second supervisor from replacing the live socket.
+When installed managed browser policies or the native-messaging host manifest
+name a different extension ID than the running binary's pin, the supervisor
+fails secure browser operations immediately with 12413 (`reason:
+"browser_policy_extension_mismatch"`) and the exact setup command rather than
+waiting on a failing handshake; persistent generic handshake failure returns
+12413 with extension recovery guidance. Diagnostics contain fixed metadata only.
+A process lock prevents a second supervisor from replacing the live socket, and
+each browser launch clears foreign-host or malformed Chromium `Singleton*` locks
+from its profile while holding that lock (preserving same-host locks for
+Chromium to reclaim when dead or honor if still live).
 `nyxid node machine status` reads the daemon's cached capabilities (with observation
-time) and checks OS file access; it never starts Chromium/cua or binds sockets.
+time), checks installed managed browser policy pins read-only and checks OS file
+access; it never starts Chromium/cua or binds sockets.
 
 Machine-tool search shares service-tool word matching and ranks complete matches
 first. Unsupported computer calls (12416) include a bounded `computer_tools` list
 and direct the agent to `nyx__machine_browser` snapshot for page content or the dev
 browser screenshot action for owner attachments. Persisted-profile container and
-migration tests cover relaunch, container restart, hash changes, missing packages,
+migration tests cover relaunch, clean-stop `localStorage` persistence, unclean
+kill/start recovery, container restart, hash changes, missing packages,
 saved-login filling and harmless status reads under both seccomp profiles.
 
 ### Per-agent capabilities (M1.2)
@@ -1923,7 +2464,7 @@ their existing authority semantics. Preferences are checked before the card; a
 model declaration is not human target selection. See
 [NyxBot execution](NYXBOT_SERVICE_EXECUTION.md).
 
-Externally authorized Remote Machine jobs use their existing source and machine
+Externally authorized Machine jobs use their existing source and machine
 grants instead of NyxBot chat consent. Authorized Apps shows the saved OAuth
 and Machine permission status, including which source or grant check blocks
 Machine access. The owner starts initial approval or reauthorization from the

@@ -1,5 +1,12 @@
 # Personal-account erasure inventory and acceptance contract
 
+Personal specialist guest handoff settings and transition health live on
+`assistant_agents.guest_handoff`. Item metadata lives on
+`nyxbot_events.guest_handoff`. Both follow their parent `user_id` for
+assistant export and local erasure. The quota serialization counter
+`channel_bots.guest_handoff_serial` follows its bot's channels export and
+owner erasure. No extra copy of guest content is kept.
+
 This runbook describes personal-account erasure acceptance, durable cleanup and
 provider revocation. Acceptance fences account authority; completion waits for
 the recorded local and remote obligations. Queuing vendor erasure does not
@@ -24,10 +31,26 @@ future linked contributions. Startup indexes cover each registered owner field:
 transfer actor/source/destination, funding donor/organization, and purchased-lot
 owner/source.
 
+`billing_country_tax_states` stores prospective readiness, ISO country, owner and
+immutable provider-operation metadata; it contains no raw buyer address, name,
+UEN or GST ID. `billing_lago_customer_claims` stores transient shared outbound
+claim tokens and deadlines. Personal erasure and organization deletion remove
+both collections. Account export includes the readiness allowlist and excludes
+internal claims, provider-operation payloads and coordination fields.
+
 `billing_wallet_setups` contains only recoverable personal setup coordination,
 uses the owner erasure admission fence and local inventory cleanup, and is excluded
 from account exports as transient coordination. Its provider dispatch receipts
-remain in the existing provisioner; financial evidence keeps its retention policy.
+remain in the existing provisioner. Financial evidence keeps its retention policy.
+
+`saved_login_create_receipts` is transient coordination. Bounded personal erasure
+removes receipts by either `user_id` or `actor_user_id` after closing admission.
+The unique `saved_login_create_scope` index starts with `user_id` and continues
+with `actor_user_id` and `request_id`. The `saved_login_create_actor` index starts
+with `actor_user_id` and includes `_id`. The `saved_login_create_purge` index
+expires each receipt at its BSON `purge_after` date. Organization deletion
+removes org-owned receipts after its deletion fence. D16 defines retention
+for [ordinary login deletion](../MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
 `billing_profiles` holds canonical editable buyer legal name, company registration,
 tax ID and billing address. Local personal erasure deletes the owner-keyed row;
@@ -52,6 +75,15 @@ bounded owner scans for account erasure and the pre-job orphan sweep; they do
 not change retention or ownership decisions. The manifest includes 21 owner-index gaps, including the three Browser SSO owner indexes listed below,
 the stream indexes, the group-message author index used for attribution
 redaction, and the two specialist access-list indexes. The reply delivery index on `{user_id:1, inbound_message_id:1}` already covers owner erasure.
+
+The raw Sandbox stream owner index is migration-owned. The explicit
+`nyxid-server migrate-sandbox-usage` command creates the non-partial
+`stream_owner` index on `sandbox_usage_streams_v1` with `{owner_id: 1}`.
+It backfills historical bindings from matching validated receipts in
+bounded batches before publishing raw schema readiness. An existing
+binding is preserved and conflicting evidence prevents readiness.
+Historical attribution works even when the account is inactive.
+The index build and backfill run only through the migration command.
 
 Each row below is a real missing prefix on a collection that grows with
 events, messages, requests, or deliveries. Without it, the owner query would
@@ -275,12 +307,16 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 9 and includes personal group tasks,
-Browser SSO stores, crash reports and `billing_wallet_setups`. The effective
-revision is 10. It adds one to the base revision for personal
-`zoho_lark_transfers` receipts. Completed jobs below revision 10 receive combined
-local inventory repair under their surviving admission barrier; removal of a
-receipt leaves the external Drive file with its owner.
+The base local inventory revision is 12 and includes personal group tasks,
+Browser SSO stores, crash reports, `billing_wallet_setups`,
+`billing_country_tax_states`, `billing_lago_customer_claims` and
+`saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
+acting person's `user_id` using the owner-first unique index. Account exports
+exclude these private provider signatures as secret material. The effective revision is 13. It adds one to the
+base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
+revision 13 receive combined local inventory repair under their surviving
+admission barrier. Removing a Lark transfer receipt leaves the external Drive
+file with its owner.
 
 Each worker scans for old completed jobs immediately on process start. Finding
 a candidate keeps the one-second scan cadence; finding none pauses only this
@@ -414,12 +450,20 @@ or authority for blanket deletion.
 | Machine / saved login | Owner-confirmed Machine lifecycle, saved logins and setup/desktop/update metadata. Preserve signed remote deletion basis, version fences and outbox until cleanup resolves. | Jobs, operations, billing and lifecycle evidence remain as required by existing retention and remote revocation. Admin removal does not silently erase workspaces. |
 | Oracle | Pool `user_id` is owner; worker `owner_user_id` can be a person contributing to an org pool. Revoke that worker while preserving the pool. Reuse tombstone/cleanup contract for personally owned pools. | Snapshot/profile creator, task submitter and command creator are attribution. Existing pool-bound encrypted formats, terminal history/TTL and tombstone owner history remain valid. |
 | Channel bots / connections | Bot polymorphic owner plus conversation/message joins. Use webhook deregistration and durable connection-backed retry semantics before credential purge. Release a person's NyxBot link/route through existing owner APIs. | Preserve org bots and their other consumers. Sender/recipient/creator fields alone do not confer ownership. Delivery, usage and settlement evidence need their existing lifecycle. |
-| Assistant / NyxBot | Person-owned conversations, short-lived `assistant_resources` source locators, attachments (including upload variants), messages, agents, groups, learning bodies, checkpoints, settings, watches and encrypted deliveries. Local cleanup includes `assistant_invocations`, `assistant_invocation_turns`, `lark_base_writes`, `lark_base_write_photos` and `channel_text_deliveries` by exact `user_id`. Channel media selectors/outcomes and ingestion receipts are embedded in owner-owned `nyxbot_events`, `assistant_messages` and `assistant_attachments`; all upload roots and chunks share the attachment collection. Media admission, upload commits and Base ledger claims contend on the durable owner-erasure fence. Base ledger cleanup removes active and terminal local metadata; it does not delete records or uploaded files already sent to an external Lark/Feishu Base. Join child records to authoritative owner, then delete in bounded batches. | Shared authored/published learning, group members and messages need their actual owner and publication contract. A creator reference alone must not destroy shared content. `assistant_uploads` is not a collection. |
+| Assistant / NyxBot | Person-owned conversations, short-lived `assistant_resources` source locators, attachments (including upload variants), messages, agents, groups, learning bodies, checkpoints, settings, watches and encrypted deliveries. Local cleanup includes `assistant_invocations`, `assistant_invocation_turns`, `lark_base_writes`, `lark_base_write_photos` and `channel_text_deliveries` by exact `user_id`. Channel media selectors/outcomes and ingestion receipts are embedded in owner-owned `nyxbot_events`, `assistant_messages` and `assistant_attachments`; all upload roots and chunks share the attachment collection. Media admission, upload commits and Base ledger claims contend on the durable owner-erasure fence. Base ledger cleanup removes active and terminal local metadata; it does not delete records or uploaded files already sent to an external Lark/Feishu Base. Join child records to authoritative owner, then delete in bounded batches. Personal erasure removes local assistant records only and does not delete [upstream NyxAgent sessions](../chat/08-nyxagent-engine.md#persistence-and-execution). | Shared authored/published learning, group members and messages need their actual owner and publication contract. A creator reference alone must not destroy shared content. `assistant_uploads` is not a collection. |
 | Platform surfaces | Reuse personal-owner retirement, installation/binding/setup/public-session/turn cleanup and credential-owner lifecycle. | Sponsor, payer, initiating actor and manager ingress receipts can represent someone else's shared service or retained effect. Preserve shared bot funding/configuration and mandatory cleanup. Shared `platform_help_libraries`, `platform_help_revisions` and `platform_help_assignments` belong to the platform publication lifecycle; `published_by` is attribution, not personal ownership, so erasing a publisher preserves reviewed content used by other bots. |
 | Services / clients / service accounts | Resolve canonical owner; use explicit legacy fallback only where its model contract permits. Deactivate authored OAuth clients through their lifecycle and retain consent-revocation receipts; follow service-account child tokens and grants. | Creator on platform catalog, provider and feature settings is attribution. Shared services are transferred or retired by their manager contract, not deleted by creator search. |
 | Organization membership | Remove/revoke the person's memberships and pending registrations/invites with last-admin fencing. | Preserve org user, wallets, resources, role scopes and other memberships. Never dissolve an org implicitly. |
 | Billing / grants / effects | Settle outstanding operations and preserve immutable financial/effect records. Apply existing grant/wallet/account lifecycle to personally owned balances. | Billing ledger, audit chain, retained settlement/checkpoint/operation and transfer evidence remain under their existing retention rules. Personal erasure does not scrub, TTL-delete or re-sign them. |
 | Telemetry | Central consent/account fence, durable dispatch settlement and current provider-generation drain precede vendor deletion/no-data attestation. Fan out historical destinations and keep unresolved configuration actionable. | Capture acceptance does not prove provider processing is drained. Completion requires supported authenticated deletion/status evidence or a current-generation operator attestation with the same transport/drain fences. |
+
+Raw Sandbox usage events, streams, completeness statements, applications,
+fact heads, and policy epochs are retained financial records excluded from
+ordinary account export. Stream attribution selects the resolved account
+UUID in `owner_id`. The owner fingerprint binds stream evidence.
+The shared prepaid policy has no person selector. See
+[CMA billing recovery](../CMA_BILLING.md#ledger-and-provider-recovery)
+for collection names and model locations.
 
 Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
 
@@ -495,152 +539,152 @@ tracing and an explicit classification.
 <!-- Model discovery appendix follows; predicates are deliberately not generated. -->
 
 ```text
-backend/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
-backend/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
-backend/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
-backend/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
-backend/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
-backend/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
-backend/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
-backend/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
-backend/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
-backend/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
-backend/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
-backend/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachments | user_id
-backend/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
-backend/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
-backend/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
-backend/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
-backend/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
-backend/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
-backend/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
-backend/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
-backend/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
-backend/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
-backend/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
-backend/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
-backend/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
-backend/src/models/async_service_operation.rs: COLLECTION_NAME=assistant_async_operations, QUOTAS_COLLECTION_NAME=assistant_async_quotas | user_id
-backend/src/models/audit_log.rs: COLLECTION_NAME=audit_log | user_id
-backend/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_COLLECTION_NAME=auth_device_codes_v2, RESERVATION_COLLECTION_NAME=auth_device_code_reservations | approved_user_id, denied_by_user_id
-backend/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
-backend/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
-backend/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
-backend/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
-backend/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
-backend/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
-backend/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
-backend/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
-backend/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
-backend/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
-backend/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
-backend/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
-backend/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
-backend/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id
-backend/src/models/channel_connect_link.rs: COLLECTION_NAME=channel_connect_links | created_by_user_id, user_id
-backend/src/models/channel_conversation.rs: COLLECTION_NAME=channel_conversations | user_id
-backend/src/models/channel_delivery.rs: COLLECTION_NAME=channel_delivery_receipts | recipient_id, user_id
-backend/src/models/channel_message.rs: COLLECTION_NAME=channel_messages | user_id
-backend/src/models/channel_reply_delivery.rs: COLLECTION_NAME=channel_reply_deliveries | user_id
-backend/src/models/channel_text_delivery.rs: COLLECTION_NAME=channel_text_deliveries | user_id
-backend/src/models/cli_pairing.rs: COLLECTION_NAME=cli_pairings | user_id
-backend/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
-backend/src/models/consent.rs: COLLECTION_NAME=consents | user_id
-backend/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
-backend/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
-backend/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
-backend/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id
-backend/src/models/device_code.rs: COLLECTION_NAME=device_codes | approved_by_user_id
-backend/src/models/device_onboard_credential.rs: COLLECTION_NAME=device_onboard_credentials | owner_user_id
-backend/src/models/downstream_service.rs: COLLECTION_NAME=downstream_services | created_by, identity_include_email, identity_include_user_id, owner_user_id
-backend/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_operation_executions | user_id
-backend/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
-backend/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
-backend/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
-backend/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
-backend/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
-backend/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
-backend/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
-backend/src/models/login_approval.rs: COLLECTION_NAME=login_approvals | user_id
-backend/src/models/login_code.rs: COLLECTION_NAME=login_codes | user_id
-backend/src/models/machine_desktop.rs: COLLECTION_NAME=machine_desktops | user_id
-backend/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_grants | user_id
-backend/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
-backend/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
-backend/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
-backend/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates, QUOTE_COLLECTION=machine_runtime_quotes, RUN_COLLECTION=machine_runtime_runs, INTERVAL_COLLECTION=machine_runtime_intervals, HEAD_COLLECTION=machine_runtime_heads | owner_id
-backend/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
-backend/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
-backend/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
-backend/src/models/mcp_session.rs: MCP_SESSION_COLLECTION=mcp_sessions, MCP_SESSION_SLOT_COLLECTION=mcp_session_slots | user_id
-backend/src/models/mfa_factor.rs: COLLECTION_NAME=mfa_factors | user_id
-backend/src/models/node.rs: COLLECTION_NAME=nodes | user_id
-backend/src/models/node_pending_credential.rs: COLLECTION_NAME=node_pending_credentials | created_by_user_id, owner_user_id
-backend/src/models/node_registration_token.rs: COLLECTION_NAME=node_registration_tokens | user_id
-backend/src/models/node_service_binding.rs: COLLECTION_NAME=node_service_bindings | user_id
-backend/src/models/notification_channel.rs: COLLECTION_NAME=notification_channels | user_id
-backend/src/models/nyxbot_channel.rs: COLLECTION_NAME=nyxbot_channels, THREADS_COLLECTION_NAME=nyxbot_threads, EVENTS_COLLECTION_NAME=nyxbot_events, WATCHES_COLLECTION_NAME=nyxbot_watches | bot_owner_id, user_id
-backend/src/models/nyxbot_image_delivery.rs: COLLECTION_NAME=nyxbot_image_deliveries_v2, LEGACY_COLLECTION_NAME=nyxbot_image_deliveries | user_id
-backend/src/models/oauth_broker_binding.rs: COLLECTION_NAME=oauth_broker_bindings | user_id
-backend/src/models/oauth_client.rs: COLLECTION_NAME=oauth_clients | created_by
-backend/src/models/oauth_consent_request.rs: COLLECTION_NAME=oauth_consent_requests | user_id
-backend/src/models/oauth_state.rs: COLLECTION_NAME=oauth_states | credential_user_id, target_user_id, user_id
-backend/src/models/oracle_login_snapshot.rs: COLLECTION_NAME=oracle_login_snapshots | created_by_user_id
-backend/src/models/oracle_pool.rs: COLLECTION_NAME=oracle_pools | user_id
-backend/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_user_id
-backend/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
-backend/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
-backend/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
-backend/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
-backend/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
-backend/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
-backend/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
-backend/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
-backend/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
-backend/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
-backend/src/models/platform_bot_config.rs: COLLECTION_NAME=platform_bot_configs, CLEANUP_COLLECTION=platform_bot_cleanup | funding_owner_user_id, owner_user_id
-backend/src/models/platform_bot_runtime_controls.rs: COLLECTION_NAME=platform_bot_runtime_controls | sponsor_owner_user_id
-backend/src/models/platform_entry_gateway.rs: COLLECTION_NAME=platform_entry_gateway_transports | credential_owner_id
-backend/src/models/platform_installation.rs: COLLECTION_NAME=platform_bot_installations | owner_user_id
-backend/src/models/platform_link_intent.rs: COLLECTION_NAME=platform_personal_link_intents | claimant_user_id, reviewed_user_id, user_id
-backend/src/models/platform_manager_ingress.rs: COLLECTION_NAME=platform_manager_ingress_receipts | payer_user_id
-backend/src/models/platform_personal_binding.rs: COLLECTION_NAME=platform_personal_bindings | user_id
-backend/src/models/platform_public_session.rs: COLLECTION_NAME=platform_public_sessions | sponsor_owner_user_id
-backend/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turns | sponsor_owner_user_id
-backend/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
-backend/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
-backend/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
-backend/src/models/remote_machine.rs: COLLECTION_NAME=managed_machines | owner_id
-backend/src/models/remote_machine_event.rs: COLLECTION_NAME=machine_lifecycle_events | owner_id
-backend/src/models/remote_machine_operation.rs: COLLECTION_NAME=machine_operations | owner_id
-backend/src/models/remote_machine_outbox.rs: COLLECTION_NAME=machine_effect_outbox | owner_id
-backend/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
-backend/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
-backend/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
-backend/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id
-backend/src/models/service_change_event.rs: COLLECTION_NAME=service_change_events, HEADS_COLLECTION_NAME=service_history_heads | owner_id
-backend/src/models/service_pool.rs: COLLECTION_NAME=service_pools | user_id
-backend/src/models/service_pool_member_health.rs: COLLECTION_NAME=service_pool_member_health, OBSERVATION_COLLECTION_NAME=service_pool_health_observations | owner_id
-backend/src/models/service_preference.rs: COLLECTION_NAME=service_preferences | user_id
-backend/src/models/session.rs: COLLECTION_NAME=sessions | user_id
-backend/src/models/telegram_bot_claim.rs: COLLECTION_NAME=telegram_bot_claims | actor_user_id, owner_user_id, telegram_user_id
-backend/src/models/telegram_bot_request.rs: COLLECTION_NAME=telegram_bot_requests | actor_user_id, created_by, owner_user_id, telegram_user_id
-backend/src/models/telemetry_erasure_job.rs: COLLECTION_NAME=telemetry_erasure_jobs | user_id
-backend/src/models/trigger.rs: COLLECTION_NAME=triggers | user_id
-backend/src/models/trigger_delivery.rs: COLLECTION_NAME=trigger_deliveries | user_id
-backend/src/models/trigger_run.rs: COLLECTION_NAME=trigger_runs | user_id
-backend/src/models/usage_allowance.rs: COLLECTION_NAME=usage_allowances | created_by
-backend/src/models/usage_allowance_period.rs: COLLECTION_NAME=usage_allowance_periods | owner_user_id
-backend/src/models/usage_meter.rs: COLLECTION_NAME=usage_meter, POOL_RECOVERY_COLLECTION_NAME=billing_pool_recovery | actor_user_id, billing_owner_id, member_id
-backend/src/models/usage_workspace.rs: COLLECTION_NAME=usage_workspaces | user_id
-backend/src/models/user.rs: COLLECTION_NAME=users | email
-backend/src/models/user_api_key.rs: COLLECTION_NAME=user_api_keys | user_id
-backend/src/models/user_endpoint.rs: COLLECTION_NAME=user_endpoints | user_id
-backend/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_credentials | user_id
-backend/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
-backend/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
-backend/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
-backend/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
+nyxid-core/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
+nyxid-core/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
+nyxid-core/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
+nyxid-core/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
+nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
+nyxid-core/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
+nyxid-core/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
+nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
+nyxid-core/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
+nyxid-core/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
+nyxid-core/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
+nyxid-core/src/models/assistant_attachment.rs: COLLECTION_NAME=assistant_attachments | user_id
+nyxid-core/src/models/assistant_checkpoint.rs: COLLECTION_NAME=assistant_checkpoints | user_id
+nyxid-core/src/models/assistant_conversation.rs: COLLECTION_NAME=assistant_conversations | agent_owner_id, user_id
+nyxid-core/src/models/assistant_group.rs: COLLECTION_NAME=assistant_groups, MESSAGES_COLLECTION_NAME=assistant_group_messages, REQUESTS_COLLECTION_NAME=assistant_group_requests | actor_user_id, author_user_id, created_by, created_by_user_id, user_id
+nyxid-core/src/models/assistant_group_task.rs: COLLECTION_NAME=assistant_group_tasks | user_id
+nyxid-core/src/models/assistant_invocation.rs: COLLECTION_NAME=assistant_invocations, TURNS=assistant_invocation_turns | user_id
+nyxid-core/src/models/assistant_message.rs: COLLECTION_NAME=assistant_messages | user_id
+nyxid-core/src/models/assistant_message_feedback.rs: COLLECTION_NAME=assistant_message_feedback | user_id
+nyxid-core/src/models/assistant_model_policy.rs: COLLECTION_NAME=assistant_model_policies | updated_by (administrator attribution); personal scope keyed by the person UUID
+nyxid-core/src/models/assistant_settings.rs: COLLECTION_NAME=assistant_settings | user_id
+nyxid-core/src/models/skill_template_catalog.rs: COLLECTION_NAME=assistant_skill_template_catalog | created_by, reviewed_by, updated_by (retained shared platform curator attribution; person publisher identity/name excluded)
+nyxid-core/src/models/assistant_system_skills.rs: COLLECTION_NAME=assistant_system_skills | updated_by (retained platform administrator attribution)
+nyxid-core/src/models/assistant_skill_draft_attempt.rs: COLLECTION_NAME=assistant_skill_draft_attempts | user_id
+nyxid-core/src/models/assistant_voice.rs: REQUESTS=assistant_voice_requests | user_id
+nyxid-core/src/models/assistant_voice_session.rs: COLLECTION_NAME=assistant_voice_sessions | user_id
+nyxid-core/src/models/async_service_operation.rs: COLLECTION_NAME=assistant_async_operations, QUOTAS_COLLECTION_NAME=assistant_async_quotas | user_id
+nyxid-core/src/models/audit_log.rs: COLLECTION_NAME=audit_log | user_id
+nyxid-core/src/models/auth_device_code.rs: COLLECTION_NAME=auth_device_codes, V2_COLLECTION_NAME=auth_device_codes_v2, RESERVATION_COLLECTION_NAME=auth_device_code_reservations | approved_user_id, denied_by_user_id
+nyxid-core/src/models/authorization_code.rs: COLLECTION_NAME=authorization_codes | external_user_id, user_id
+nyxid-core/src/models/billing_lago_carry.rs: COLLECTION_NAME=billing_lago_carry | owner_id
+nyxid-core/src/models/billing_ledger.rs: COLLECTION_NAME=billing_ledger | owner_id
+nyxid-core/src/models/billing_credit_transfer.rs: COLLECTION_NAME=billing_credit_transfers | actor_user_id, source_owner_id, destination_owner_id
+nyxid-core/src/models/billing_funding_link.rs: COLLECTION_NAME=billing_funding_links | donor_user_id, org_id
+nyxid-core/src/models/billing_topup_session.rs: COLLECTION_NAME=billing_topup_sessions | owner_id
+nyxid-core/src/models/billing_transferred_purchase_lot.rs: COLLECTION_NAME=billing_transferred_purchase_lots | owner_id, source_owner_id
+nyxid-core/src/models/billing_fx.rs: RATES=billing_fx_rates, SNAPSHOTS=billing_invoice_fx_snapshots | owner_id
+nyxid-core/src/models/billing_country_tax_state.rs: COLLECTION_NAME=billing_country_tax_states | owner_id
+nyxid-core/src/models/billing_lago_customer_claim.rs: COLLECTION_NAME=billing_lago_customer_claims | owner_id
+nyxid-core/src/models/billing_profile.rs: COLLECTION_NAME=billing_profiles | owner_id
+nyxid-core/src/models/billing_wallet.rs: COLLECTION_NAME=billing_wallet | owner_id
+nyxid-core/src/models/billing_wallet_setup.rs: COLLECTION_NAME=billing_wallet_setups | owner_id
+nyxid-core/src/models/catalog_delegation_grant.rs: COLLECTION_NAME=catalog_delegation_grants | user_id
+nyxid-core/src/models/channel_adapter.rs: BINDINGS=channel_adapter_bindings, SESSIONS=channel_adapter_sessions, EVENTS=channel_adapter_events, CLAIMS=channel_adapter_resource_claims | user_id
+nyxid-core/src/models/channel_bot.rs: COLLECTION_NAME=channel_bots | user_id
+nyxid-core/src/models/channel_connect_link.rs: COLLECTION_NAME=channel_connect_links | created_by_user_id, user_id
+nyxid-core/src/models/channel_conversation.rs: COLLECTION_NAME=channel_conversations | user_id
+nyxid-core/src/models/channel_delivery.rs: COLLECTION_NAME=channel_delivery_receipts | recipient_id, user_id
+nyxid-core/src/models/channel_message.rs: COLLECTION_NAME=channel_messages | user_id
+nyxid-core/src/models/channel_reply_delivery.rs: COLLECTION_NAME=channel_reply_deliveries | user_id
+nyxid-core/src/models/channel_text_delivery.rs: COLLECTION_NAME=channel_text_deliveries | user_id
+nyxid-core/src/models/cli_pairing.rs: COLLECTION_NAME=cli_pairings | user_id
+nyxid-core/src/models/connect_link.rs: COLLECTION_NAME=connect_links | user_id
+nyxid-core/src/models/consent.rs: COLLECTION_NAME=consents | user_id
+nyxid-core/src/models/credit_grant.rs: COLLECTION_NAME=credit_grants | recipient_user_id
+nyxid-core/src/models/credit_schedule.rs: COLLECTION_NAME=credit_schedules | created_by
+nyxid-core/src/models/credit_schedule_period.rs: COLLECTION_NAME=credit_schedule_periods | cursor_user_id
+nyxid-core/src/models/credit_schedule_recipient.rs: COLLECTION_NAME=credit_schedule_recipients, SCAN_COLLECTION_NAME=credit_schedule_recipient_scans | recipient_user_id, cursor_user_id
+nyxid-core/src/models/device_code.rs: COLLECTION_NAME=device_codes | approved_by_user_id
+nyxid-core/src/models/device_onboard_credential.rs: COLLECTION_NAME=device_onboard_credentials | owner_user_id
+nyxid-core/src/models/downstream_service.rs: COLLECTION_NAME=downstream_services | created_by, identity_include_email, identity_include_user_id, owner_user_id
+nyxid-core/src/models/durable_operation_execution.rs: COLLECTION_NAME=durable_operation_executions | user_id
+nyxid-core/src/models/durable_operation_grant.rs: COLLECTION_NAME=durable_operation_grants | created_by, user_id
+nyxid-core/src/models/feature_flag_definition.rs: COLLECTION_NAME=feature_flag_definitions | created_by
+nyxid-core/src/models/feature_flag_override.rs: COLLECTION_NAME=feature_flag_overrides | org_user_id
+nyxid-core/src/models/image_publication.rs: COLLECTION_NAME=image_publications | user_id
+nyxid-core/src/models/invite_code.rs: COLLECTION_NAME=invite_codes | created_by, email, user_id
+nyxid-core/src/models/lark_base_write.rs: COLLECTION_NAME=lark_base_writes | user_id
+nyxid-core/src/models/lark_base_write_photo.rs: COLLECTION_NAME=lark_base_write_photos | user_id
+nyxid-core/src/models/login_approval.rs: COLLECTION_NAME=login_approvals | user_id
+nyxid-core/src/models/login_code.rs: COLLECTION_NAME=login_codes | user_id
+nyxid-core/src/models/machine_desktop.rs: COLLECTION_NAME=machine_desktops | user_id
+nyxid-core/src/models/machine_external_grant.rs: COLLECTION_NAME=machine_external_grants | user_id
+nyxid-core/src/models/machine_free_slot.rs: COLLECTION_NAME=machine_free_slots | owner_id
+nyxid-core/src/models/machine_job.rs: COLLECTION_NAME=machine_jobs | user_id
+nyxid-core/src/models/machine_oauth_consent_request.rs: COLLECTION_NAME=machine_oauth_consent_requests | user_id
+nyxid-core/src/models/machine_runtime_billing.rs: RATE_COLLECTION=machine_runtime_rates | (platform-owned)
+nyxid-core/src/models/machine_setup.rs: COLLECTION_NAME=machine_setups | owner_id, user_id
+nyxid-core/src/models/machine_update.rs: ATTEMPTS_COLLECTION_NAME=machine_update_attempts, COLLECTION_NAME=machine_updates | user_id
+nyxid-core/src/models/managed_execution.rs: COLLECTION_NAME=managed_executions | actor_user_id, billing_owner_id
+nyxid-core/src/models/mcp_session.rs: MCP_SESSION_COLLECTION=mcp_sessions, MCP_SESSION_SLOT_COLLECTION=mcp_session_slots | user_id
+nyxid-core/src/models/mfa_factor.rs: COLLECTION_NAME=mfa_factors | user_id
+nyxid-core/src/models/node.rs: COLLECTION_NAME=nodes | user_id
+nyxid-core/src/models/node_pending_credential.rs: COLLECTION_NAME=node_pending_credentials | created_by_user_id, owner_user_id
+nyxid-core/src/models/node_registration_token.rs: COLLECTION_NAME=node_registration_tokens | user_id
+nyxid-core/src/models/node_service_binding.rs: COLLECTION_NAME=node_service_bindings | user_id
+nyxid-core/src/models/notification_channel.rs: COLLECTION_NAME=notification_channels | user_id
+nyxid-core/src/models/nyxbot_channel.rs: COLLECTION_NAME=nyxbot_channels, THREADS_COLLECTION_NAME=nyxbot_threads, EVENTS_COLLECTION_NAME=nyxbot_events, WATCHES_COLLECTION_NAME=nyxbot_watches | bot_owner_id, user_id
+nyxid-core/src/models/nyxbot_image_delivery.rs: COLLECTION_NAME=nyxbot_image_deliveries_v2, LEGACY_COLLECTION_NAME=nyxbot_image_deliveries | user_id
+nyxid-core/src/models/oauth_broker_binding.rs: COLLECTION_NAME=oauth_broker_bindings | user_id
+nyxid-core/src/models/oauth_client.rs: COLLECTION_NAME=oauth_clients | created_by
+nyxid-core/src/models/oauth_consent_request.rs: COLLECTION_NAME=oauth_consent_requests | user_id
+nyxid-core/src/models/oauth_state.rs: COLLECTION_NAME=oauth_states | credential_user_id, target_user_id, user_id
+nyxid-core/src/models/oracle_login_snapshot.rs: COLLECTION_NAME=oracle_login_snapshots | created_by_user_id
+nyxid-core/src/models/oracle_pool.rs: COLLECTION_NAME=oracle_pools | user_id
+nyxid-core/src/models/oracle_session.rs: COLLECTION_NAME=oracle_sessions | owner_user_id
+nyxid-core/src/models/oracle_task.rs: COLLECTION_NAME=oracle_tasks | submitter_user_id
+nyxid-core/src/models/oracle_worker.rs: COLLECTION_NAME=oracle_workers | owner_user_id
+nyxid-core/src/models/oracle_worker_command.rs: COLLECTION_NAME=oracle_worker_commands | created_by_user_id
+nyxid-core/src/models/org_invite.rs: COLLECTION_NAME=org_invites | created_by, org_user_id, targeted.issuer_id, targeted.recipient.user_id
+nyxid-core/src/models/org_membership.rs: COLLECTION_NAME=org_memberships | member_user_id, org_user_id
+nyxid-core/src/models/org_role_scope.rs: COLLECTION_NAME=org_role_scopes | org_user_id
+nyxid-core/src/models/ownership_transfer.rs: PENDING_COLLECTION_NAME=pending_ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
+nyxid-core/src/models/ownership_transfer.rs: COLLECTION_NAME=ownership_transfers | actor_user_id, new_owner_user_id, previous_owner_user_id
+nyxid-core/src/models/permission_policy.rs: COLLECTION_NAME=permission_key_policies | user_id
+nyxid-core/src/models/platform_binding.rs: COLLECTION_NAME=platform_onboarding_bindings, REQUESTS=platform_onboarding_binding_requests | approved_user_id, user_id
+nyxid-core/src/models/platform_bot_config.rs: COLLECTION_NAME=platform_bot_configs, CLEANUP_COLLECTION=platform_bot_cleanup | funding_owner_user_id, owner_user_id
+nyxid-core/src/models/platform_bot_runtime_controls.rs: COLLECTION_NAME=platform_bot_runtime_controls | sponsor_owner_user_id
+nyxid-core/src/models/platform_entry_gateway.rs: COLLECTION_NAME=platform_entry_gateway_transports | credential_owner_id
+nyxid-core/src/models/platform_installation.rs: COLLECTION_NAME=platform_bot_installations | owner_user_id
+nyxid-core/src/models/platform_link_intent.rs: COLLECTION_NAME=platform_personal_link_intents | claimant_user_id, reviewed_user_id, user_id
+nyxid-core/src/models/platform_manager_ingress.rs: COLLECTION_NAME=platform_manager_ingress_receipts | payer_user_id
+nyxid-core/src/models/platform_personal_binding.rs: COLLECTION_NAME=platform_personal_bindings | user_id
+nyxid-core/src/models/platform_public_session.rs: COLLECTION_NAME=platform_public_sessions | sponsor_owner_user_id
+nyxid-core/src/models/platform_public_turn.rs: COLLECTION_NAME=platform_public_turns | sponsor_owner_user_id
+nyxid-core/src/models/platform_setup.rs: COLLECTION_NAME=platform_setups | initiating_actor_id, owner_user_id
+nyxid-core/src/models/provider_config.rs: COLLECTION_NAME=provider_configs | created_by
+nyxid-core/src/models/refresh_token.rs: COLLECTION_NAME=refresh_tokens | user_id
+nyxid-core/src/models/saved_login.rs: COLLECTION_NAME=saved_logins | user_id
+nyxid-core/src/models/saved_login_create_receipt.rs: COLLECTION_NAME=saved_login_create_receipts | user_id, actor_user_id
+nyxid-core/src/models/service_account.rs: COLLECTION_NAME=service_accounts | created_by, owner_user_id
+nyxid-core/src/models/service_account_key_read_grant.rs: COLLECTION_NAME=service_account_key_read_grants | owner_id
+nyxid-core/src/models/service_approval_config.rs: COLLECTION_NAME=service_approval_configs | approver_user_ids, user_id
+nyxid-core/src/models/service_change_event.rs: COLLECTION_NAME=service_change_events, HEADS_COLLECTION_NAME=service_history_heads | owner_id
+nyxid-core/src/models/service_pool.rs: COLLECTION_NAME=service_pools | user_id
+nyxid-core/src/models/service_pool_member_health.rs: COLLECTION_NAME=service_pool_member_health, OBSERVATION_COLLECTION_NAME=service_pool_health_observations | owner_id
+nyxid-core/src/models/service_preference.rs: COLLECTION_NAME=service_preferences | user_id
+nyxid-core/src/models/session.rs: COLLECTION_NAME=sessions | user_id
+nyxid-core/src/models/telegram_bot_claim.rs: COLLECTION_NAME=telegram_bot_claims | actor_user_id, owner_user_id, telegram_user_id
+nyxid-core/src/models/telegram_bot_request.rs: COLLECTION_NAME=telegram_bot_requests | actor_user_id, created_by, owner_user_id, telegram_user_id
+nyxid-core/src/models/telemetry_erasure_job.rs: COLLECTION_NAME=telemetry_erasure_jobs | user_id
+nyxid-core/src/models/trigger.rs: COLLECTION_NAME=triggers | user_id
+nyxid-core/src/models/trigger_delivery.rs: COLLECTION_NAME=trigger_deliveries | user_id
+nyxid-core/src/models/trigger_run.rs: COLLECTION_NAME=trigger_runs | user_id
+nyxid-core/src/models/usage_allowance.rs: COLLECTION_NAME=usage_allowances | created_by
+nyxid-core/src/models/usage_allowance_period.rs: COLLECTION_NAME=usage_allowance_periods | owner_user_id
+nyxid-core/src/models/usage_meter.rs: COLLECTION_NAME=usage_meter, POOL_RECOVERY_COLLECTION_NAME=billing_pool_recovery | actor_user_id, billing_owner_id, member_id
+nyxid-core/src/models/usage_workspace.rs: COLLECTION_NAME=usage_workspaces | user_id
+nyxid-core/src/models/user.rs: COLLECTION_NAME=users | email
+nyxid-core/src/models/user_api_key.rs: COLLECTION_NAME=user_api_keys | user_id
+nyxid-core/src/models/user_endpoint.rs: COLLECTION_NAME=user_endpoints | user_id
+nyxid-core/src/models/user_provider_credentials.rs: COLLECTION_NAME=user_provider_credentials | user_id
+nyxid-core/src/models/user_provider_token.rs: COLLECTION_NAME=user_provider_tokens | credential_user_id, user_id
+nyxid-core/src/models/user_service.rs: COLLECTION_NAME=user_services | created_by, identity_include_email, identity_include_user_id, user_id
+nyxid-core/src/models/user_service_connection.rs: COLLECTION_NAME=user_service_connections | user_id
+nyxid-core/src/models/zoho_lark_transfer.rs: COLLECTION_NAME=zoho_lark_transfers | user_id
 ```
 
 Targeted organization invitations expire after 24 hours. The local inventory deletes pending invitations for the departing issuer or target user ID. The export includes the existing metadata projection for invitations the account redeemed.
@@ -922,7 +966,7 @@ exports still retain their query timeouts and report unavailable subsections.
 | `invite_codes.usages.user_id` | **SmallOrResourceBounded**: invite_code_service stores signup invite configuration with embedded usage entries, not a separate per-request stream; max_uses controls redeemable uses. |
 | `invocation_diagnostics.actor_user_id` | **ShortTtl**: invocation_diagnostic_service::HANDLE_TTL_SECS=60; diagnostic handles expire from creation. |
 | `login_approvals.user_id` | **ShortTtl**: login_approval_service::begin caps request-bound approval expiry at ten minutes. |
-| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: remote_machine_events::record_investigation upserts one finding per controlled-resource identity; recurring sweeps refresh last_seen_at rather than append events. No TTL is claimed for unresolved findings. |
+| `machine_orphan_inventory.owner_id` | **SmallOrResourceBounded**: machine_orphan_inventory is read-only after hosted Remote Machines retirement; no code writes new findings, and existing investigation rows stay bounded to historical records. |
 | `mfa_challenges.user_id` | **ShortTtl**: token_service::insert_mfa_pending_session_with_method writes a five-minute pending session. |
 | `oauth_consent_requests.user_id` | **ShortTtl**: oauth_consent_request_service::create fixes expires_at at 24 hours. |
 | `openclaw_channel_mappings.nyxid_user_id` | **SmallOrResourceBounded**: openclaw_channel_service::upsert_mapping updates the current channel/external-user binding instead of creating a row per message. |
@@ -985,3 +1029,39 @@ are retained. Base local inventory revision 7 covers these stores. The
 [effective revision and repair contract](#upgrade-compatibility-and-repair-cadence)
 reconciles completed revision-6 and revision-7 jobs under the surviving admission
 barrier. The production source scan includes all six collections.
+
+## Retired hosted Remote Machine collections
+
+Hosted Remote Machines are retired, and no application code reads or writes the
+eight retired collections removed from `personal_data_registry::ENTRIES`:
+
+- Financial billing evidence (retained, excluded from personal export):
+  `machine_runtime_quotes`, `machine_runtime_runs`, `machine_runtime_intervals`,
+  and `machine_runtime_heads`.
+- Machine lifecycle and bootstrap evidence (retained, excluded from personal
+  export): `machine_effect_outbox`, `machine_lifecycle_events`,
+  `machine_operations`, and `managed_machine_bootstrap_deliveries`.
+
+Existing rows in these eight collections stay untouched in MongoDB with their
+retained disposition; no migration or collection drop is performed.
+
+### Operator resolution for `machine_lifecycle_reconciliation_required`
+
+`personal_erasure_service::machine` inspects retained `managed_machines` rows
+read-only in bounded pages. Accounts with no rows—or only rows already marked
+`resource_state: "deleted"`, `cleanup_state: "complete"`,
+`authorization_state: "revoked"`, `writer_admitted: false`, and a non-empty
+`cleanup_evidence_digest`—complete cleanly. Admin-initiated deletion completes
+with the retained-workspace exception. Owner-initiated deletion stops in
+`operator_action` (`machine_lifecycle_reconciliation_required`) when a retained
+row is not deleted and complete.
+
+To resolve `machine_lifecycle_reconciliation_required`:
+
+1. Inspect the owner's remaining non-deleted `managed_machines` row(s) and
+   manually remove the machine's storage volume.
+2. Record completion on the `managed_machines` row (`resource_state: "deleted"`,
+   `cleanup_state: "complete"`, `authorization_state: "revoked"`,
+   `writer_admitted: false`, and a non-empty `cleanup_evidence_digest`).
+3. Retry the `machine` erasure domain using the job ID, current retry
+   generation, and a fresh idempotency key.

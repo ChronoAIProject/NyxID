@@ -216,3 +216,21 @@ test("authority revoked during a session read is fenced before returning a respo
   await assert.rejects(executeAuthenticatedRequest(f.input), /authority revoked/);
   assert.equal(f.counts().sends, 1);
 });
+
+test("dispatch-only state may change after a write without hiding its response", async () => {
+  let ready = true;
+  const beforeSend = () => {
+    if (!ready) throw new Error("write not ready");
+  };
+  const f = fixture({ method: "POST", beforeSend });
+  const send = f.input.transport;
+  f.input.transport = async (url, init) => {
+    ready = false;
+    return send(url, init);
+  };
+  const result = await executeAuthenticatedRequest(f.input);
+  await result.assertOwner();
+  assert.equal(result.response.ok, true);
+  await assert.rejects(executeAuthenticatedRequest(f.input), /write not ready/);
+  assert.equal(f.counts().sends, 1);
+});

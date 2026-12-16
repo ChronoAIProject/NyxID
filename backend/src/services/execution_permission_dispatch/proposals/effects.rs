@@ -178,7 +178,12 @@ pub(in crate::services::execution_permission_dispatch) fn release_lookup(
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     use mongodb::{IndexModel, options::IndexOptions};
     for version in AssistantVersion::ALL {
-        let prefix = format!("execution_proposal.v{}", version.number());
+        let storage = if version == AssistantVersion::V5 {
+            4
+        } else {
+            version.number()
+        };
+        let prefix = format!("execution_proposal.v{storage}");
         db.collection::<Document>(REQUESTS).create_index(IndexModel::builder()
             .keys(doc! {format!("{prefix}.conversation_id"):1,
                 format!("{prefix}.owner_continuation.released_turn_id"):1})

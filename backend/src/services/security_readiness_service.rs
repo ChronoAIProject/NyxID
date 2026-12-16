@@ -158,6 +158,7 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,
     super::execution_permission_dispatch::proposals::continuation::READINESS,
@@ -170,12 +171,17 @@ pub const CAPABILITIES: &[&str] = &[
     CHAT_HANDOFF,
     super::mcp_session_storage::READINESS,
     super::billing::transfers::READINESS,
+    super::assistant_model_policy::FLAG,
+    super::assistant_platform_model::own::FLAG,
     super::assistant_platform_model::READINESS,
     super::feature_flag_service::ASSISTANT_CHANNEL_GUEST_MEDIA_FLAG_KEY,
+    super::feature_flag_service::GUEST_HANDOFF,
     super::platform_model_service::REGISTRY_READINESS,
     super::platform_model_service::EXECUTION_READINESS,
     super::platform_model_execution::images::READINESS,
     super::platform_model_execution::certification::READINESS,
+    super::billing::model_resolution::READINESS,
+    super::billing::model_resolution::REVIEW_READINESS,
     super::billing::model_tariffs::READINESS,
     "assistant:generated-artifacts",
     "assistant:org-agents",
@@ -200,6 +206,7 @@ pub const CAPABILITIES: &[&str] = &[
     "permissions:execution-authoring-v2",
     super::execution_permission_dispatch::machine::READINESS,
     super::execution_permission_dispatch::proposals::v3::READINESS,
+    super::supervisor_write::READINESS,
     super::execution_permission_channel::READINESS,
     super::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
     "approval:required-web-v1",
@@ -211,8 +218,11 @@ pub const CAPABILITIES: &[&str] = &[
     super::nyxbot_response_recovery::primary::READINESS,
     super::nyxbot_dispatch_identity::READINESS,
     super::telegram_media_notice::READINESS,
+    super::channel_listening::READINESS,
+    super::trigger_service::RECOVERY_CAPABILITY,
     super::channel_media_authority::READINESS,
     super::billing::usage_comparison::coverage::READINESS,
+    super::billing::sandbox_usage::fleet::CAPABILITY,
     super::feature_flag_service::CRASH_REPORTS_FLAG_KEY,
 ];
 pub const AUTOMATION_COMPLETION: &str = "automation:coordinator-completion-v2";
@@ -1020,8 +1030,12 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         models::EXECUTION_READINESS,
         models::BILLING_READINESS,
     ];
-    let required = if key == super::billing::transfers::FLAG {
+    let required = if key == super::assistant_platform_model::own::FLAG {
+        return super::assistant_platform_model::own::require_ready(db).await;
+    } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
+    } else if key == super::saved_login_service::receipt_create::FLAG {
+        &[super::saved_login_service::receipt_create::READINESS][..]
     } else if key == models::FLAG {
         if model_capabilities
             .iter()
@@ -1229,7 +1243,7 @@ async fn ready_test_replica_inner(
         capabilities.push(AUTOMATION_COMPLETION);
     }
     ensure_indexes(&db).await.expect("test readiness indexes");
-    let mut row = SecurityReplica {
+    let row = SecurityReplica {
         id: local.identity.generation_id.clone(),
         instance_name: local.identity.instance_name.clone(),
         generation_id: local.identity.generation_id.clone(),
@@ -1308,14 +1322,26 @@ async fn ready_test_replica_inner(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
             }
-            row.observed_at = Utc::now();
-            replicas
-                .replace_one(doc! {"_id": &row.id}, &row)
-                .upsert(true)
-                .await
-                .expect("test replica heartbeat");
+            renew_test_replica(&replicas, &row).await;
         }
     })
+}
+
+#[cfg(test)]
+async fn renew_test_replica(
+    replicas: &mongodb::Collection<SecurityReplica>,
+    row: &SecurityReplica,
+) {
+    let mut defaults = bson::to_document(row).expect("serialize test replica");
+    defaults.remove("observed_at");
+    replicas
+        .update_one(
+            doc! {"_id": &row.id},
+            doc! {"$currentDate": {"observed_at": true}, "$setOnInsert": defaults},
+        )
+        .upsert(true)
+        .await
+        .expect("test replica heartbeat");
 }
 
 #[cfg(test)]

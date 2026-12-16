@@ -138,7 +138,7 @@ pub fn unavailable_message(reason: &str) -> &'static str {
             "This container does not expose every kernel observation required to confirm the managed browser sandbox. Separated contexts are unavailable; use a supported native Linux installation or a separate machine container or VM per agent. Do not add tracing capabilities or disable the browser sandbox."
         }
         "node_custody_unverified" => {
-            "Node credential custody could not be verified under every command and browser identity. Protect node tokens, signing secrets and stored credentials with a separate supervisor identity and private storage, then restart the node to repeat the probes. Shared legacy mode retains the owner's OS access."
+            "Node credential custody could not be verified under every command and browser identity. Protect node tokens, signing secrets and stored credentials with a separate supervisor identity and private storage; run 'nyxid node machine status' on the node to inspect which check failed, then restart the node if needed. Shared legacy mode retains the owner's OS access."
         }
         "separated_probe_timeout" => {
             "A separation capability probe exceeded its five-second bound. A cold Chromium start can cause this; rerun setup when the host is less busy. Separation remains unavailable until every probe succeeds."

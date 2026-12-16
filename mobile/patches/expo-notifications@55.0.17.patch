@@ -1,0 +1,78 @@
+diff --git a/ios/ExpoNotifications/Notifications/NotificationCenterManager.swift b/ios/ExpoNotifications/Notifications/NotificationCenterManager.swift
+--- a/ios/ExpoNotifications/Notifications/NotificationCenterManager.swift
++++ b/ios/ExpoNotifications/Notifications/NotificationCenterManager.swift
+@@ -42,8 +42,19 @@
+   @objc
+   public static let shared = NotificationCenterManager()
+ 
+-  var delegates: [NotificationDelegate] = []
+-  var pendingResponses: [UNNotificationResponse] = []
++  // SDK 55 backport of expo/expo#49554. Runtime setup, teardown, and OS
++  // callbacks can overlap. Only hold the lock to update or snapshot the lists.
++  private let registryLock = NSLock()
++  private var registeredDelegates: [NotificationDelegate] = []
++  private var pendingResponses: [UNNotificationResponse] = []
++
++  private var delegates: [NotificationDelegate] {
++    registryLock.withLock { registeredDelegates }
++  }
++
++  private func clearHandledResponse(_ response: UNNotificationResponse) {
++    registryLock.withLock { pendingResponses.removeAll { $0 === response } }
++  }
+   let userNotificationCenter: UNUserNotificationCenter = UNUserNotificationCenter.current()
+ 
+   private override init() {
+@@ -62,19 +73,20 @@
+   }
+ 
+   public func addDelegate(_ delegate: NotificationDelegate) {
+-    delegates.append(delegate)
+-    var handled = false
+-    for pendingResponse in pendingResponses {
+-      handled = delegate.didReceive(pendingResponse, completionHandler: {}) || handled
++    let pending = registryLock.withLock {
++      registeredDelegates.append(delegate)
++      return pendingResponses
+     }
+-    if handled {
+-      pendingResponses.removeAll()
++    for response in pending where delegate.didReceive(response, completionHandler: {}) {
++      clearHandledResponse(response)
+     }
+   }
+ 
+   public func removeDelegate(_ delegate: AnyObject) {
+-    if let index = delegates.firstIndex(where: { $0 === delegate }) {
+-      delegates.remove(at: index)
++    registryLock.withLock {
++      if let index = registeredDelegates.firstIndex(where: { $0 === delegate }) {
++        registeredDelegates.remove(at: index)
++      }
+     }
+   }
+ 
+@@ -113,12 +125,19 @@
+     didReceive response: UNNotificationResponse,
+     withCompletionHandler completionHandler: @escaping () -> Void
+   ) {
++    // Queue first, so a delegate registered while these callbacks run also
++    // gets to see the response, including when no previous delegate handled it.
++    let recipients = registryLock.withLock {
++      pendingResponses.append(response)
++      return registeredDelegates
++    }
+     var handled = false
+-    for delegate in delegates {
++    for delegate in recipients {
+-      handled = delegate.didReceive(response, completionHandler: completionHandler) || handled
++      // The manager completes the OS response once after notifying all delegates.
++      handled = delegate.didReceive(response, completionHandler: {}) || handled
+     }
+-    if !handled {
+-      pendingResponses.append(response)
++    if handled {
++      clearHandledResponse(response)
+     }
+     completionHandler()
+   }

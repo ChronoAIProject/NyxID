@@ -10,7 +10,7 @@ const MAX_RETRIES: usize = 128;
 
 // This is an operating-envelope probe, not a CI timing contract.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Timing-dependent contention probe; run through cargo-slot.sh: cargo +1.98.1 test -p nyxid --bin nyxid-server services::group_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
+#[ignore = "Timing-dependent contention probe; run through cargo-slot.sh: cargo +1.100.1 test -p nyxid --bin nyxid-server services::group_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
 async fn group_delete_twenty_thousand_members_under_rotating_writes() {
     use futures::StreamExt;
     for repetition in 0..3 {

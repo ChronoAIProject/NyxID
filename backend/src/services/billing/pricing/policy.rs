@@ -826,9 +826,15 @@ fn markup_factor(bps: u16) -> Result<Rational, PolicyError> {
     Rational::new(10_000 + i128::from(bps), 10_000)
 }
 
-impl OverrideGovernancePolicy {
+pub(crate) trait GovernanceValidation {
+    fn validate(&self, active_default_bps: u16) -> Result<(), PolicyError>;
+    fn validate_live(&self, active_default_bps: u16) -> Result<(), PolicyError>;
+    fn floor_bps(&self, active_default_bps: u16) -> u16;
+}
+
+impl GovernanceValidation for OverrideGovernancePolicy {
     /// Pure structural validation, including preview-only approval modes.
-    pub fn validate(&self, active_default_bps: u16) -> Result<(), PolicyError> {
+    fn validate(&self, active_default_bps: u16) -> Result<(), PolicyError> {
         let within = |bps| (self.min_markup_bps..=self.max_markup_bps).contains(&bps);
         if self.min_markup_bps > self.max_markup_bps
             || !within(active_default_bps)
@@ -846,7 +852,7 @@ impl OverrideGovernancePolicy {
 
     /// A reference is not verified approval. Live configuration must refuse
     /// either presence-only variant until an approval protocol is reviewed.
-    pub fn validate_live(&self, active_default_bps: u16) -> Result<(), PolicyError> {
+    fn validate_live(&self, active_default_bps: u16) -> Result<(), PolicyError> {
         self.validate(active_default_bps)?;
         if self.default_markup_governance == DefaultMarkupGovernance::RequiresApprovalReference
             || self.below_floor_governance == BelowFloorGovernance::RequiresApprovalReference
@@ -856,7 +862,7 @@ impl OverrideGovernancePolicy {
         Ok(())
     }
 
-    pub fn floor_bps(&self, active_default_bps: u16) -> u16 {
+    fn floor_bps(&self, active_default_bps: u16) -> u16 {
         match self.policy_floor_mode {
             PolicyFloorMode::TracksPlatformDefault => active_default_bps,
             PolicyFloorMode::FixedBaseline { markup_bps } => markup_bps,

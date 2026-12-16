@@ -564,8 +564,15 @@ async fn check_delivery(state: &AppState, row: &NyxbotChannel) -> AppResult<()> 
         let intake = crate::services::channel_bot_health::discord::load(&state.db, &[bot]).await?;
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             if let Some(code) = intake.code {
-                // Connection outages are stored independently of delivery results.
-                if code == crate::services::channel_bot_health::discord::NATIVE_CONNECTION_DOWN {
+                // Connection outages, blocked CMA activation, and Message Content
+                // refusals are projected directly from stored fields; never write
+                // them into delivery_error so mixed-version replicas stay safe.
+                if matches!(
+                    code,
+                    crate::services::channel_bot_health::discord::NATIVE_CONNECTION_DOWN
+                        | crate::services::channel_bot_health::discord::NATIVE_BLOCKED
+                        | crate::services::channel_bot_health::discord::MESSAGE_CONTENT_REQUIRED
+                ) {
                     return native_status;
                 }
                 let mut filter = doc! {"_id":&row.id,"status":"active","transport":&row.transport,"binding_id":&row.binding_id};

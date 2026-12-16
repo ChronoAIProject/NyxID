@@ -96,43 +96,33 @@ fn official_base(slug: &str, base: &str) -> bool {
     official
 }
 
-pub(crate) fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -> bool {
-    let Some(catalog) = catalog.filter(|catalog| {
-        catalog.created_by == "system"
-            && !catalog.tools_manager_created
-            && official_base(&catalog.slug, &catalog.base_url)
-    }) else {
+fn trusted(catalog: Option<&DownstreamService>, endpoint: &McpToolEndpoint) -> bool {
+    matches_overlay(
+        lark_attachment_tool::StoredOverlay::load(catalog).as_ref(),
+        endpoint,
+    )
+}
+
+pub(super) fn matches_overlay(
+    overlay: Option<&lark_attachment_tool::StoredOverlay<'_>>,
+    endpoint: &McpToolEndpoint,
+) -> bool {
+    let Some(overlay) = overlay else {
         return false;
     };
-    let Some(spec) = super::catalog_spec_registry::spec_for_slug(&catalog.slug) else {
-        return false;
-    };
-    if spec["paths"][PATH]["get"]["x-nyxid-managed-operation"]
-        != json!({"kind":"lark_bitable_attachment_read","version":1})
+    if !official_base(&overlay.catalog.slug, &overlay.catalog.base_url)
+        || overlay.spec["paths"][PATH]["get"]["x-nyxid-managed-operation"]
+            != json!({"kind":"lark_bitable_attachment_read","version":1})
         || endpoint.name != OPERATION
         || endpoint.method != "GET"
         || endpoint.path != PATH
     {
         return false;
     }
-    super::catalog_spec_sync::destination_endpoint_inputs(catalog, &spec)
-        .ok()
-        .and_then(|inputs| inputs.into_iter().find(|input| input.name == OPERATION))
-        .is_some_and(|expected| {
-            expected.response == endpoint.response
-                && lark_attachment_tool::inputs(endpoint)
-                    == lark_attachment_tool::inputs(&McpToolEndpoint {
-                        method: expected.method,
-                        path: expected.path,
-                        parameters: expected.parameters,
-                        target_id: expected.target_id,
-                        request_content_type: expected.request_content_type,
-                        request_body_schema: expected.request_body_schema,
-                        request_body_required: expected.request_body_required,
-                        async_operation: expected.async_operation,
-                        ..Default::default()
-                    })
-        })
+    overlay.endpoint(OPERATION).is_some_and(|expected| {
+        expected.response == endpoint.response
+            && lark_attachment_tool::same_inputs(endpoint, expected)
+    })
 }
 
 /// A normal catalog add persists its default hosted spec URL. Only that
@@ -562,12 +552,12 @@ impl Transport<'_> {
             query,
             reqwest::header::HeaderMap::new(),
             proxy::ProxyBody::Buffered(None),
-            Vec::new(),
+            Vec::new().into(),
             Vec::new(),
             None,
             self.tokens,
             self.cache,
-            Vec::new(),
+            Vec::new().into(),
             self.permit,
             Some(&guard),
             None,

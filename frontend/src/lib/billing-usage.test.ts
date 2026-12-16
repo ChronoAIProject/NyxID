@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { appI18n } from "@/i18n";
+import { afterEach, describe, expect, it } from "vitest";
 import { billingRow } from "@/test/billing-fixture";
 import { billingUsageRowSchema } from "@/schemas/billing";
 import { groupRows, metricFamily, usageStatus } from "./billing-usage";
@@ -18,22 +19,16 @@ it("groups usage by service operation and labels base-priced requests", () => {
         estimated_credits_micros: estimated,
       }),
     );
-  const groups = groupRows(
-    catalog,
-    [row("get_me", 10), row("get_me", 10), row(null, 5)],
-    "operation",
-  );
-  expect(groups.map((group) => [group.name, group.rows.length])).toEqual([
-    ["X · get_me", 2],
-    ["X · Base price", 1],
-  ]);
-  // Rows from servers without the field still parse and group as base price.
-  const { operation: _omitted, ...older } = row(null, 1);
+  const base = row(null, 5);
+  const { operation: _omitted, ...withoutOperation } = row(null, 1);
   void _omitted;
-  expect(
-    groupRows(catalog, [billingUsageRowSchema.parse(older)], "operation")[0]!
-      .name,
-  ).toBe("X · Base price");
+  const omitted = billingUsageRowSchema.parse(withoutOperation);
+  const named = row("get_me", 10);
+  const groups = groupRows(catalog, [named, named, base, omitted], "operation");
+  expect(groups.map((group) => [group.key, group.name, group.rows])).toEqual([
+    ["x:get_me", "X · get_me", [named, named]],
+    ["x:", "X · Base price", [base, omitted]],
+  ]);
 });
 
 it("identifies org-funded channel guest usage without exposing the sender", () => {
@@ -92,5 +87,27 @@ describe("permanent usage rows", () => {
     expect(usageStatus([older]).label).toBe("Unavailable");
     expect(groupRows(catalog, [older], "operation")[0]!.name).toBe("svc · Older than 30 days");
     expect(groupRows(catalog, [older], "agent")[0]!.name).toBe("Unavailable · Older than 30 days");
+  });
+});
+
+describe.each([
+  ["zh-CN", "未记录模型", "未记录智能体密钥", "基础价格"],
+  ["zh-TW", "未記錄模型", "未記錄代理程式金鑰", "基礎價格"],
+])("usage group labels in %s", (language, model, agent, basePrice) => {
+  afterEach(async () => { await appI18n.changeLanguage("en"); });
+
+  it("localizes missing model and agent labels while preserving recorded names", async () => {
+    await appI18n.changeLanguage(language);
+    const rows = [billingRow(), billingRow({ model: "Active", api_key_id: "key", api_key_name: "Expired" })];
+    expect(groupRows([], rows, "model").map(group => group.name)).toEqual(expect.arrayContaining([model, "Active"]));
+    expect(groupRows([], rows, "agent").map(group => group.name)).toEqual(expect.arrayContaining([agent, "Expired"]));
+  });
+
+  it("localizes the base price on operation groups while preserving named operations", async () => {
+    await appI18n.changeLanguage(language);
+    const rows = [billingRow(), billingRow({ operation: "Active" })];
+    expect(groupRows([], rows, "operation").map(group => group.name)).toEqual(
+      expect.arrayContaining([`example llm · ${basePrice}`, "example llm · Active"]),
+    );
   });
 });

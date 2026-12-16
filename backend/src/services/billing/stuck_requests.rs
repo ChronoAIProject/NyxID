@@ -10,7 +10,7 @@ use crate::{
     models::{credits::Credits, service_billing::BillingMetric, usage_meter::UsageHold},
 };
 use futures::TryStreamExt;
-pub(crate) use inventory::diagnostics;
+pub(crate) use inventory::{diagnostics, sample_holds};
 use mongodb::bson::{self, Bson, Document, doc};
 use ownership::{Registry, registry};
 pub(crate) use selection::indexes;

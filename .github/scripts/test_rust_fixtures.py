@@ -30,7 +30,7 @@ class PrerequisiteTests(unittest.TestCase):
     def test_missing_pin_never_queries_components_or_runs_a_proxy(self):
         with patch('rust_fixture.shutil.which', return_value='/fixture/tool'), \
              patch('rust_fixture.subprocess.check_output', return_value='stable-x86_64-unknown-linux-gnu\n') as run:
-            self.assertIn('installed Rust 1.98.1', rust_fixture.missing_prerequisite())
+            self.assertIn('installed Rust 1.100.1', rust_fixture.missing_prerequisite())
             self.assertEqual([call.args[0] for call in run.call_args_list],
                              [['rustup', 'toolchain', 'list', '--quiet']])
 
@@ -39,21 +39,21 @@ class PrerequisiteTests(unittest.TestCase):
             with self.subTest(component=component), \
                  patch('rust_fixture.shutil.which', return_value='/fixture/tool'), \
                  patch('rust_fixture.subprocess.check_output', side_effect=[
-                     '1.98.1-x86_64-unknown-linux-gnu\n',
+                     '1.100.1-x86_64-unknown-linux-gnu\n',
                      'cargo-x86_64-unknown-linux-gnu\nrustc-x86_64-unknown-linux-gnu\nrust-std-x86_64-unknown-linux-gnu\n']) as run:
                 self.assertIn(component, rust_fixture.missing_prerequisite(components=(component,)))
                 self.assertEqual(run.call_args.args[0],
-                                 ['rustup', 'component', 'list', '--toolchain', '1.98.1', '--installed'])
+                                 ['rustup', 'component', 'list', '--toolchain', '1.100.1', '--installed'])
 
     def test_installed_prerequisites_and_noninstalling_execution(self):
         with patch('rust_fixture.shutil.which', return_value='/fixture/tool'), \
              patch('rust_fixture.subprocess.check_output', side_effect=[
-                 'stable-aarch64-apple-darwin\n1.98.1-aarch64-apple-darwin\n',
+                 'stable-aarch64-apple-darwin\n1.100.1-aarch64-apple-darwin\n',
                  'cargo-aarch64-apple-darwin\nrustc-aarch64-apple-darwin\n'
                  'rust-std-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nllvm-tools-aarch64-apple-darwin\n']):
             self.assertIsNone(rust_fixture.missing_prerequisite(
                 components=('clippy', 'llvm-tools'), tools=('cargo-nextest', 'cargo-llvm-cov')))
-        self.assertEqual(rust_fixture.rust_command('cargo', 'test'), ['rustup', 'run', '1.98.1', 'cargo', 'test'])
+        self.assertEqual(rust_fixture.rust_command('cargo', 'test'), ['rustup', 'run', '1.100.1', 'cargo', 'test'])
         self.assertEqual(rust_fixture.rust_environment()['RUSTUP_AUTO_INSTALL'], '0')
         self.assertEqual(rust_fixture.rust_environment()['CARGO_NET_OFFLINE'], 'true')
 
@@ -105,7 +105,11 @@ class WorkflowFixtureTests(unittest.TestCase):
             with self.subTest(fixture=filename):
                 steps = job['steps']
                 test = next(step for step in steps if filename in step.get('run', ''))
-                install = next(step for step in steps if step.get(USES_WITH_TAG) == f'dtolnay/rust-toolchain@{rust_fixture.TOOLCHAIN}')
+                install = next(
+                    step for step in steps
+                    if step.get(USES_WITH_TAG) == 'dtolnay/rust-toolchain@master'
+                    and step.get('with', {}).get('toolchain') == rust_fixture.TOOLCHAIN
+                )
                 self.assertLess(steps.index(install), steps.index(test))
                 self.assertIn(components, install.get('with', {}).get('components', ''))
                 self.assertEqual(test['env']['NYXID_REQUIRE_RUST_FIXTURES'], '1')
@@ -117,7 +121,7 @@ class WorkflowFixtureTests(unittest.TestCase):
                     tools = next(step for step in steps if step.get(USES_WITH_TAG) == 'taiki-e/install-action@v2')
                     self.assertLess(steps.index(tools), steps.index(test))
                     self.assertIn('cargo-nextest@0.9.146', tools['with']['tool'])
-                    self.assertIn('cargo-llvm-cov@0.9.1', tools['with']['tool'])
+                    self.assertIn('cargo-llvm-cov@0.9.4', tools['with']['tool'])
                 else:
                     self.assertNotIn('if', test)
 

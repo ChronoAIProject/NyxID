@@ -12,7 +12,6 @@ import { translateApp, appLocale } from "../../i18n/appTranslation";
 import {
   groupVoiceMessages,
   voiceMessageIndex,
-  type GroupedVoiceMessage,
 } from "./voice/voiceMessageGroups";
 import {
   ChatComposerDock,
@@ -22,6 +21,7 @@ import {
   chatSurfaceStyles,
 } from "./ChatSurface";
 import { TranscriptViewport } from "./TranscriptViewport";
+import { useTranscriptPageAnchor } from "./useTranscriptPageAnchor";
 import { useLaunchInput } from "../../lib/performance/launchPerformance";
 import { useChatNativeFrames } from "../../lib/performance/useNativePerformance";
 import { ChatComposerInput, ChatComposerToolbar } from "./ChatComposerInput";
@@ -42,6 +42,7 @@ import { AssistantComposerSettings } from "./AssistantComposerSettings";
 import { useComposerConnection } from "./useComposerConnection";
 import { useAssistantGuidance } from "./useAssistantGuidance";
 import { ComposerConnectionPicker } from "./ComposerConnectionPicker";
+import { assistantLiveRow, savedReplyKeys, type ReplyRenderIdentity } from "./assistantLiveRow";
 import { transcriptColumnStyle } from "../display/chatLayout";
 import { newAssistantChatParams } from "../../app/assistantChatParams";
 import { assistantDraftKey, assistantDraftStore } from "./assistantDraftStore";
@@ -74,6 +75,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   AccessibilityInfo,
@@ -150,7 +152,7 @@ import { useAssistant } from "./useAssistant";
 import { NyxBotHome, NyxBotHomePanel } from "./NyxBotHome";
 import { showNyxBotHome } from "./nyxBotHomeModel";
 import { chatAgentLabel } from "./assistantAgentContext";
-import { liveReplyText } from "./assistantStream";
+import { AssistantTranscriptRow, type TranscriptMessage } from "./AssistantTranscriptRow";
 import {
   ASSISTANT_SEND_PRESS_GRACE_MS,
   createAssistantComposerPressGuard,
@@ -193,7 +195,6 @@ import {
   mergeVoiceTranscript,
   retainVoiceSnapshot,
   voiceTranscriptLabel,
-  type VoiceTranscriptMessage,
 } from "./voice/voiceTranscript";
 import type { VoiceSnapshot } from "./voice/voiceContracts";
 import {
@@ -203,7 +204,7 @@ import {
 import { assistantVoiceFeatures } from "../../lib/api/assistantVoiceApi";
 import { assistantApi } from "../../lib/api/assistantApi";
 import { assistantUploadsApi } from "../../lib/api/assistantUploadsApi";
-import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { getAuthEpoch, subscribeAuthEpoch } from "../../lib/auth/authEpoch";
 import { safeAssistantLinkUrl } from "./assistantMarkdown";
 import { retryInput } from "./assistantState";
 import type { AssistantAcknowledgement } from "./assistantTypes";
@@ -215,6 +216,7 @@ import {
 type AssistantScreenProps = {
   contextual?: boolean;
   route?: {
+    key?: string;
     params?: AssistantParams;
   };
 };
@@ -300,13 +302,28 @@ export function AssistantScreen({
   const bubble = chatBubbleColors(mode, bubblePalette);
   const chatColumn = useChatColumn();
   const transcriptEdges = useScrollEdges();
-  const adoptedId = useRef<string | undefined>(undefined);
+  const draftKey = assistantDraftKey(
+    route?.params?.agentId,
+    route?.params?.conversationId,
+    route?.params?.draftId,
+    (route?.params?.home === true && !route.params.draft) || !route?.params,
+  );
+  const draftOwner = useRef(draftKey);
+  const draftEpoch = useSyncExternalStore(
+    subscribeAuthEpoch,
+    getAuthEpoch,
+    getAuthEpoch,
+  );
+  const draftScopeRevision = useRef(0);
+  const adoption = useRef<
+    { id: string; from: string; epoch: number } | undefined
+  >(undefined);
   const assistant = useAssistant(
     route?.params?.conversationId,
     route?.params?.agentId,
     (id) => {
       if (route?.params?.conversationId === id) return;
-      adoptedId.current = id;
+      adoption.current = { id, from: draftKey, epoch: draftEpoch };
       navigation.setParams({
         conversationId: id,
         messageId: undefined,
@@ -319,22 +336,16 @@ export function AssistantScreen({
     },
     route?.params?.acknowledgementId,
   );
-  const draftKey = assistantDraftKey(
-    route?.params?.agentId,
-    route?.params?.conversationId,
-    route?.params?.draftId,
-    (route?.params?.home === true && !route.params.draft) || !route?.params,
-  );
-  const draftOwner = useRef(draftKey);
-  const [draft, setDraft] = useState(
-    () => assistantDraftStore.get<string>(`text:${draftKey}`) ?? "",
+  const draft = useSyncExternalStore(
+    assistantDraftStore.subscribe,
+    () => assistantDraftStore.text(`text:${draftKey}`),
+    () => "",
   );
   const [composerGeneration, setComposerGeneration] = useState(0);
-  const draftRevision = useRef(0);
+  const ownsDraft = () =>
+    draftOwner.current === draftKey && getAuthEpoch() === draftEpoch;
   function updateDraft(value: string) {
-    draftRevision.current += 1;
-    assistantDraftStore.set(`text:${draftOwner.current}`, value);
-    setDraft(value);
+    if (ownsDraft()) assistantDraftStore.set(`text:${draftKey}`, value);
   }
   const [sheet, setSheet] = useState<"agents" | "permissions">();
   const [localError, setLocalError] = useLocalizedState<string>();
@@ -349,7 +360,7 @@ export function AssistantScreen({
   const voiceOpening = useRef<AbortController | undefined>(undefined);
   const composerPress = useRef(createAssistantComposerPressGuard());
   const [stopProtected, setStopProtected] = useState(false);
-  const transcript = useRef<FlatList<VoiceTranscriptMessage>>(null);
+  const transcript = useRef<FlatList<TranscriptMessage>>(null);
   const transcriptViewport = useRef<View>(null);
   const transcriptOffset = useRef(0);
   useEffect(() => {
@@ -420,28 +431,19 @@ export function AssistantScreen({
     assistant.conversationId ? conversation?.last_message_at : undefined,
   );
   const running = assistant.sending || !!conversation?.active_turn;
-  const streamedText = assistant.live ? liveReplyText(assistant.live) : "";
-  const liveText = sanitizeAssistantMessageContent(
-    streamedText || conversation?.active_turn?.reply?.text || "",
-  );
-  const liveTextTurnId = streamedText ? assistant.live?.turnId : conversation?.active_turn?.turn_id;
-  const liveAttachments = conversation?.active_turn?.attachments ?? [];
-  const liveActivities = conversation?.active_turn?.activities ?? [];
-  const destroyed = conversation?.agent?.destroyed;
-  const streamPersisted =
-    assistant.live?.turnId &&
-    assistant.history?.messages.some(
-      (message) =>
-        message.turn_id === assistant.live?.turnId &&
-        message.role === "assistant",
-    );
-  const optimisticUserPersisted =
-    assistant.live?.turnId &&
-    assistant.history?.messages.some(
-      (message) =>
-        message.turn_id === assistant.live?.turnId && message.role === "user",
-    );
   const historyMessages = assistant.history?.messages;
+  const live = assistant.live;
+  const liveRow = assistantLiveRow(
+    assistant.conversationId, historyMessages ?? [], conversation?.active_turn,
+    assistant.sending || !conversation?.active_turn || conversation.active_turn.turn_id === live?.turnId
+      ? live : undefined,
+  );
+  const liveText = sanitizeAssistantMessageContent(liveRow?.message.text ?? "");
+  const streamPersisted = !!live?.turnId && !liveRow;
+  const optimisticUserPersisted = !!live?.turnId && historyMessages?.some(
+    (message) => message.turn_id === live.turnId && message.role === "user" && !message.steering,
+  );
+  const destroyed = conversation?.agent?.destroyed;
   const nyxbot = useOwnNyxBotIdentity();
   // Decorative: the header's status text stays the source of truth.
   const mood = useAgentMood(
@@ -466,11 +468,68 @@ export function AssistantScreen({
       : undefined;
   // Caption IDs own voice messages. Microphone energy also includes noise and
   // playback, so it must not create a separate transcription placeholder.
-  const messages = useMemo(
-    () => groupVoiceMessages(
-      mergeVoiceTranscript(historyMessages ?? [], voiceSnapshot),
-    ),
+  const savedMessages = useMemo(
+    () => groupVoiceMessages(mergeVoiceTranscript(historyMessages ?? [], voiceSnapshot)),
     [historyMessages, voiceSnapshot],
+  );
+  const replyIdentities = useRef({ conversationId: assistant.conversationId, byTurn: new Map<string, ReplyRenderIdentity>() });
+  if (replyIdentities.current.conversationId !== assistant.conversationId) {
+    replyIdentities.current = { conversationId: assistant.conversationId, byTurn: new Map() };
+  }
+  if (liveRow?.message.turn_id) {
+    replyIdentities.current.byTurn.set(liveRow.message.turn_id, { key: liveRow.renderKey, messageId: liveRow.message.id });
+  }
+  const replyKeys = useMemo(
+    () => savedReplyKeys(assistant.conversationId, historyMessages ?? [], replyIdentities.current.byTurn),
+    [assistant.conversationId, historyMessages],
+  );
+  const messageKey = useCallback(
+    (item: TranscriptMessage) => item.renderKey ?? replyKeys.get(item.id) ?? item.id,
+    [replyKeys],
+  );
+  const optimisticUser = useMemo<TranscriptMessage | undefined>(() =>
+    !optimisticUserPersisted && (assistant.inputText || assistant.inputAttachments.length)
+      ? {
+        id: "sending-user", seq: 0, turn_id: "", role: "user", status: "completed",
+        created_at: "", error_code: null, text: assistant.inputText ?? "",
+        activities: [], attachments: assistant.inputAttachments, optimisticUser: true,
+      } : undefined,
+    [assistant.inputText, assistant.inputAttachments, optimisticUserPersisted],
+  );
+  const activeMessage: TranscriptMessage | undefined = liveRow && {
+    ...liveRow.message,
+    renderKey: liveRow.renderKey,
+    active: {
+      settled: liveRow.settled,
+      turn: liveRow.turn,
+      live: !liveRow.message.turn_id || live?.turnId === liveRow.message.turn_id ? live : undefined,
+      pendingApproval: pendingCount > 0,
+      interrupted: assistant.interrupted,
+    },
+  };
+  const messages = activeMessage || optimisticUser
+    ? [...savedMessages, ...(optimisticUser ? [optimisticUser] : []), ...(activeMessage ? [activeMessage] : [])]
+    : savedMessages;
+  const transcriptIdentity = useRef({ conversationId: assistant.conversationId, key: assistant.conversationId, draftKey, epoch: draftEpoch });
+  const previousTranscript = transcriptIdentity.current;
+  if (previousTranscript.conversationId !== assistant.conversationId ||
+      previousTranscript.draftKey !== draftKey || previousTranscript.epoch !== draftEpoch) {
+    const pending = adoption.current;
+    const adopting = !previousTranscript.conversationId && !!assistant.conversationId &&
+      assistant.sending && pending?.id === assistant.conversationId &&
+      pending.from === previousTranscript.draftKey && pending.epoch === draftEpoch &&
+      previousTranscript.epoch === draftEpoch;
+    transcriptIdentity.current = {
+      conversationId: assistant.conversationId,
+      key: adopting ? previousTranscript.key : assistant.conversationId,
+      draftKey,
+      epoch: draftEpoch,
+    };
+  }
+  const transcriptKey = transcriptIdentity.current.key;
+  const firstSaved = savedMessages[0];
+  const pageAnchor = useTranscriptPageAnchor(
+    transcript, transcriptOffset, assistant.conversationId, firstSaved && messageKey(firstSaved), focused,
   );
   const revealedMessage = useRef<string | undefined>(undefined);
   const messageTarget = route?.params?.messageId;
@@ -520,11 +579,6 @@ export function AssistantScreen({
     },
     [voiceThread, voiceEpoch, voiceSurfaceToken],
   );
-  const stableTranscript =
-    messages.length > 0 &&
-    !running &&
-    !assistant.inputText &&
-    !assistant.inputAttachments.length;
   const hasHistoryGap = (historyMessages ?? []).some(
     (item, index) =>
       index > 0 &&
@@ -609,7 +663,10 @@ export function AssistantScreen({
       // Apple's recognizer only fills the composer: no NyxID voice service,
       // feature flag or thread eligibility is involved.
       !destroyed,
-    onInsert: (text) => updateDraft(appendDictation(draft, text)),
+    onInsert: (text) =>
+      updateDraft(
+        appendDictation(assistantDraftStore.text(`text:${draftKey}`), text),
+      ),
   });
   const canSend =
     canCompose &&
@@ -655,17 +712,28 @@ export function AssistantScreen({
       conversation?.active_turn?.stop_requested,
   });
   const voiceAvailable = trailingControl.kind === "voice";
+  const composerEditable =
+    !destroyed &&
+    !assistant.recoveryRequired &&
+    !route?.params?.openLatest &&
+    (!running || guidance.canSteer);
+  const voiceConversationVisible =
+    !!voiceThread && voiceThread === assistant.conversationId;
+  const launchSurfaceVisible =
+    focused && !sheet && !connection.open && !uploads.pickerVisible;
   const launchInputLayout = useLaunchInput(
     "chat_composer",
-    focused && canCompose && (homeVisible || transcriptScroll.ready) && !sheet && !dictation.active &&
-      !voiceThread && !openingVoice && !voicePreferencesOpen && !uploads.picking && !uploads.session.sending,
+    launchSurfaceVisible &&
+      composerEditable &&
+      !assistant.restricted &&
+      !voiceConversationVisible &&
+      !dictation.active,
     draftKey,
   );
   const voiceContext = useRef({
     agentId: assistant.agentId,
     conversationId: assistant.conversationId,
     epoch: getAuthEpoch(),
-    revision: draftRevision.current,
     voiceAllowed: canCompose && voiceAvailable,
     focused,
   });
@@ -673,7 +741,6 @@ export function AssistantScreen({
     agentId: assistant.agentId,
     conversationId: assistant.conversationId,
     epoch: getAuthEpoch(),
-    revision: draftRevision.current,
     voiceAllowed: canCompose && voiceAvailable,
     focused,
   };
@@ -709,7 +776,11 @@ export function AssistantScreen({
     if (!focused || !canCompose || !voiceAvailable || voiceOpening.current)
       return;
     if (voiceThread === assistant.conversationId && voiceThread) return;
-    const scope = { ...voiceContext.current, revision: draftRevision.current };
+    const scope = {
+      ...voiceContext.current,
+      draftScopeRevision: draftScopeRevision.current,
+      revision: assistantDraftStore.revision(`text:${draftKey}`),
+    };
     const controller = new AbortController();
     voiceOpening.current = controller;
     setOpeningVoice(true);
@@ -721,7 +792,9 @@ export function AssistantScreen({
       voiceContext.current.voiceAllowed &&
       voiceContext.current.focused &&
       getAuthEpoch() === scope.epoch &&
-      draftRevision.current === scope.revision;
+      draftScopeRevision.current === scope.draftScopeRevision &&
+      assistantDraftStore.revision(`text:${draftOwner.current}`) ===
+        scope.revision;
     try {
       if (Keyboard.isVisible())
         await dismissKeyboardForVoice(controller.signal);
@@ -740,7 +813,7 @@ export function AssistantScreen({
         }
         await uploads.session.consumeDraft();
         if (!current()) return;
-        adoptedId.current = id;
+        adoption.current = { id, from: draftKey, epoch: draftEpoch };
         assistant.openConversation(id);
         navigation.setParams({
           conversationId: id,
@@ -822,22 +895,22 @@ export function AssistantScreen({
     setLocalError(undefined);
   }, [assistant.conversationId]);
   useLayoutEffect(() => {
+    if (draftOwner.current === draftKey) return;
+    const previousKey = draftOwner.current;
+    draftOwner.current = draftKey;
+    const pending = adoption.current;
+    adoption.current = undefined;
     // Persisting the first turn's identity is not a user switching chats.
     if (
-      adoptedId.current &&
-      route?.params?.conversationId === adoptedId.current
+      pending &&
+      pending.from === previousKey &&
+      pending.epoch === getAuthEpoch() &&
+      route?.params?.conversationId === pending.id
     ) {
-      adoptedId.current = undefined;
-      const value =
-        assistantDraftStore.get<string>(`text:${draftOwner.current}`) ?? "";
-      assistantDraftStore.delete(`text:${draftOwner.current}`);
-      assistantDraftStore.set(`text:${draftKey}`, value);
-      draftOwner.current = draftKey;
+      assistantDraftStore.moveText(`text:${previousKey}`, `text:${draftKey}`);
       return;
     }
-    draftRevision.current += 1;
-    draftOwner.current = draftKey;
-    setDraft(assistantDraftStore.get<string>(`text:${draftKey}`) ?? "");
+    draftScopeRevision.current += 1;
   }, [draftKey]);
   useEffect(() => {
     if (!stopProtected) return;
@@ -848,7 +921,7 @@ export function AssistantScreen({
     return () => clearTimeout(timeout);
   }, [stopProtected]);
 
-  async function perform(operation: () => Promise<unknown>) {
+  const perform = useCallback(async (operation: () => Promise<unknown>) => {
     setLocalError(undefined);
     try {
       await operation();
@@ -859,7 +932,7 @@ export function AssistantScreen({
           : translateApp("Could not complete this action.")),
       );
     }
-  }
+  }, [setLocalError]);
 
   function newChat() {
     setComposerGeneration((value) => value + 1);
@@ -923,9 +996,7 @@ export function AssistantScreen({
     afterPickerDismissal(() => navigation.push("Notifications"));
   }
 
-  const hasVoicePreferences =
-    !!voiceThread && voiceThread === assistant.conversationId;
-  const voiceMenuSurface = hasVoicePreferences ? voiceSurfaceToken : undefined;
+  const voiceMenuSurface = voiceConversationVisible ? voiceSurfaceToken : undefined;
   function openVoicePreferences() {
     if (
       getAuthEpoch() === voiceEpoch &&
@@ -1099,7 +1170,18 @@ export function AssistantScreen({
   });
 
   async function sendDraft() {
-    if (!(canSend || canGuideSend) || !composerPress.current("send")) return;
+    const submittedDraft = assistantDraftStore.text(`text:${draftKey}`);
+    if (
+      !ownsDraft() ||
+      submittedDraft !== draft ||
+      !(canSend || canGuideSend) ||
+      !composerPress.current("send")
+    )
+      return;
+    const scopeRevision = draftScopeRevision.current;
+    const ownsSendDraft = () =>
+      getAuthEpoch() === draftEpoch &&
+      draftScopeRevision.current === scopeRevision;
     const epoch = running ? null : beginPerformanceSample();
     const sample = epoch === null
       ? undefined
@@ -1113,9 +1195,15 @@ export function AssistantScreen({
     transcriptScroll.follow();
     await perform(() =>
       submitAssistantDraft({
-        draft,
-        updateDraft,
-        getRevision: () => draftRevision.current,
+        draft: submittedDraft,
+        updateDraft: (value) => {
+          if (ownsSendDraft())
+            assistantDraftStore.set(`text:${draftOwner.current}`, value);
+        },
+        getRevision: () =>
+          ownsSendDraft()
+            ? assistantDraftStore.revision(`text:${draftOwner.current}`)
+            : -1,
         send: async (text) => {
           if (running) return guidance.submit(text, uploads.files.length);
           try {
@@ -1144,30 +1232,33 @@ export function AssistantScreen({
     );
   }
 
-  // Activity ids are unique, so one set serves every turn's disclosure.
-  const confirmationActivityIds = new Set(
-    (assistant.history?.acknowledgements ?? []).flatMap((row) =>
+  const acknowledgements = assistant.history?.acknowledgements;
+  const cmaOperations = assistant.history?.cma_operations;
+  const confirmationActivityIds = useMemo(() => new Set(
+    (acknowledgements ?? []).flatMap((row) =>
       row.activity_id ? [row.activity_id] : [],
     ),
-  );
-
-  function renderMessage({
-    item,
-    index,
-  }: {
-    item: GroupedVoiceMessage;
-    index: number;
-  }) {
+  ), [acknowledgements]);
+  const rowActions = useRef({ retry: assistant.retry, checkRecovery: assistant.checkRecovery, pause: transcriptScroll.pause });
+  rowActions.current = { retry: assistant.retry, checkRecovery: assistant.checkRecovery, pause: transcriptScroll.pause };
+  const conversationId = assistant.conversationId;
+  const resetAt = conversation?.context_reset_at;
+  const resetReason = conversation?.context_reset_reason;
+  const { online, recoveryRequired, loadingOlder } = assistant;
+  const rowRender = useCallback((
+    item: TranscriptMessage, previous: TranscriptMessage | undefined,
+    retryText: string | undefined, retryDisabled: boolean, checkDisabled: boolean,
+  ) => {
     const isUser = item.role === "user";
     const voiceLabel = voiceTranscriptLabel(
       item,
       voiceThread ? voiceSnapshot : undefined,
     );
-    const resetAt = Date.parse(conversation?.context_reset_at ?? "");
+    const resetTime = Date.parse(resetAt ?? "");
     const resetHere =
-      Number.isFinite(resetAt) &&
-      Date.parse(item.created_at) > resetAt &&
-      (index === 0 || Date.parse(messages[index - 1]!.created_at) <= resetAt);
+      Number.isFinite(resetTime) &&
+      Date.parse(item.created_at) > resetTime &&
+      (!previous || Date.parse(previous.created_at) <= resetTime);
     if (item.continuation_of)
       return (
         <Label muted accessibilityLiveRegion="polite" style={styles.message}>
@@ -1179,20 +1270,17 @@ export function AssistantScreen({
         <AssistantSystemMessage
           message={item}
           nyxbot={nyxbot}
-          conversationId={assistant.conversationId}
+          conversationId={conversationId}
           onOpenAutomations={() =>
             navigation.dispatch(workspaceNavigateAction("Automations"))
           }
         />
       );
-    const input = retryInput(assistant.history, item);
     const attribution = [
       isUser
         ? ""
         : item.role === "assistant"
-          ? (conversation?.agent?.display_name ??
-            conversation?.agent?.name ??
-            "NyxBot")
+          ? agentName
           : translateApp("Update"),
       item.via,
     ]
@@ -1201,12 +1289,12 @@ export function AssistantScreen({
     // Notes about the transcript itself, never inside anyone's bubble.
     const notes = (
       <>
-        {index > 0 &&
-        !item.voiceTransient &&
-        !messages[index - 1]?.voiceTransient &&
+        {previous && item.seq > 0 && previous.seq > 0 &&
+        !item.active && !item.optimisticUser && !item.voiceTransient &&
+        !previous?.voiceTransient &&
         item.seq >
-          (messages[index - 1]?.voiceGroup?.at(-1)?.seq ??
-            messages[index - 1]?.seq ??
+          (previous?.voiceGroup?.at(-1)?.seq ??
+            previous?.seq ??
             item.seq) + 1 ? (
           <Notice
             message={translateApp(
@@ -1217,14 +1305,14 @@ export function AssistantScreen({
         {resetHere ? (
           <Label muted accessibilityLabel={translateApp("Conversation context reset")}
           >
-            {contextResetCopy(conversation?.context_reset_reason)}
+            {contextResetCopy(resetReason)}
           </Label>
         ) : null}
       </>
     );
     const body = (
       <>
-        {attribution ? (
+        {attribution || item.optimisticUser ? (
           <Label
             muted
             style={[
@@ -1232,7 +1320,7 @@ export function AssistantScreen({
               isUser && { color: bubble.foreground },
             ]}
           >
-            {attribution}
+            {item.optimisticUser ? translateApp("Sending…") : attribution}
           </Label>
         ) : null}
         {isUser && item.steering ? (
@@ -1263,22 +1351,21 @@ export function AssistantScreen({
               (item.turn_metadata?.capacity_wait_ms ?? 0) > 0 ||
               (item.turn_metadata?.attempts ?? 0) > 1 ||
               item.turn_metadata?.channel_delivery ||
-              assistant.history?.acknowledgements.some(
+              acknowledgements?.some(
                 (row) =>
                   row.status !== "pending" &&
                   !row.authored_skill &&
                   row.creation_turn_id === item.turn_id,
               ) ||
-              assistant.history?.cma_operations?.some(
+              cmaOperations?.some(
                 (row) => row.turn_id === item.turn_id,
               ) ? (
                 <>
                   <AssistantActivityDisclosure
-                    key={item.id}
                     activities={item.activities}
                     activityTotal={item.activity_total}
                     turnLabel={
-                      item.error_code === "cancelled"
+                      item.active && !item.active.settled ? translateApp("Working…") : item.error_code === "cancelled"
                         ? translateApp("Stopped")
                         : item.status === "failed"
                           ? translateApp("Turn failed")
@@ -1291,9 +1378,7 @@ export function AssistantScreen({
                     }
                     metadata={item.turn_metadata}
                     confirmationActivityIds={confirmationActivityIds}
-                    decisions={(
-                      assistant.history?.acknowledgements ?? []
-                    ).filter(
+                    decisions={(acknowledgements ?? []).filter(
                       (row) =>
                         row.status !== "pending" &&
                         !row.authored_skill &&
@@ -1302,10 +1387,10 @@ export function AssistantScreen({
                     onToggle={() => {
                       // Opening details is an explicit reading action. Keep the header
                       // in view instead of following the newly expanded list to its end.
-                      transcriptScroll.pause();
+                      rowActions.current.pause();
                     }}
                   />
-                  {conversation?.id &&
+                  {conversationId &&
                     item.activities
                       .filter((activity) => activity.machine)
                       .map((activity) => (
@@ -1314,14 +1399,19 @@ export function AssistantScreen({
                           receipt={activity.machine!}
                           decision={activity.decision}
                           attachments={item.attachments}
-                          conversationId={conversation.id}
-                          onOpenDesktop={(params) =>
-                            navigation.navigate("MachineDesktop", params)
+                          conversationId={conversationId}
+                          onOpenDesktop={(params, sessionId) =>
+                            navigation.navigate("MachineDesktop", {
+                              ...params,
+                              task: sessionId && item.turn_id && params.conversationId === conversationId
+                                ? { turnId: item.turn_id, desktopSessionId: sessionId }
+                                : undefined,
+                            })
                           }
                         />
                       ))}
                   {!isUser &&
-                    assistant.history?.cma_operations
+                    cmaOperations
                       ?.filter(
                         (operation) => operation.turn_id === item.turn_id,
                       )
@@ -1358,11 +1448,19 @@ export function AssistantScreen({
             <AssistantAttachmentView
               key={attachment.id}
               attachment={attachment}
-              conversationId={assistant.conversationId}
+              conversationId={conversationId}
               captionColor={isUser ? bubble.foreground : undefined}
             />
           ))}
-        {!isUser ? (
+        {item.active && !item.active.settled ? (
+          <AssistantTurnStatus
+            turn={item.active.turn}
+            live={item.active.live}
+            pendingApproval={item.active.pendingApproval}
+            interrupted={item.active.interrupted}
+          />
+        ) : null}
+        {!isUser && !item.active ? (
           <AssistantMessageNotices
             message={item}
             onOpenBilling={() =>
@@ -1370,30 +1468,23 @@ export function AssistantScreen({
             }
           />
         ) : null}
-        {input !== undefined ||
+        {retryText !== undefined ||
         (item.status === "failed" && item.error_code !== "cancelled") ? (
           <View style={styles.turnActions}>
-            {input !== undefined ? (
+            {retryText !== undefined ? (
               <QuietButton
                 label={translateApp("Retry")}
                 icon={<RotateCcw size={14} color={colors.textPrimary} />}
-                disabled={
-                  running ||
-                  !assistant.online ||
-                  assistant.recoveryRequired ||
-                  assistant.loadingOlder
-                }
-                onPress={() => void perform(() => assistant.retry(item.id))}
+                disabled={retryDisabled}
+                onPress={() => void perform(() => rowActions.current.retry(item.id))}
               />
             ) : null}
             {item.status === "failed" && item.error_code !== "cancelled" ? (
               <QuietButton
                 label={translateApp("Check retry availability")}
-                disabled={
-                  running || !assistant.online || assistant.loadingOlder
-                }
+                disabled={checkDisabled}
                 onPress={() =>
-                  void perform(() => assistant.checkRecovery(item.id))
+                  void perform(() => rowActions.current.checkRecovery(item.id))
                 }
               />
             ) : null}
@@ -1412,21 +1503,21 @@ export function AssistantScreen({
       voiceSnapshot.session.state !== "failed" &&
       !voiceSnapshot.session.end_requested;
     const footer =
-      !item.voiceTransient &&
+      !item.active && !item.optimisticUser && !item.voiceTransient &&
       item.voice?.sealed !== false &&
       !continuingVoice ? (
         <AssistantMessageFooter
-          key={`${assistant.conversationId}:${item.anchorId ?? item.id}`}
+          key={`${conversationId}:${item.anchorId ?? item.id}`}
           text={isUser ? item.text : sanitizeAssistantMessageContent(item.text)}
           timestamp={item.created_at}
           user={isUser}
           report={
             item.role === "assistant" &&
             item.status === "completed" &&
-            assistant.conversationId
+            conversationId
               ? {
                   kind: "conversation",
-                  id: assistant.conversationId,
+                  id: conversationId,
                   messageId: item.anchorId ?? item.id,
                   reported: isReported(item.feedback),
                 }
@@ -1439,7 +1530,24 @@ export function AssistantScreen({
         {body}
       </ChatMessageTurn>
     );
-  }
+  }, [
+    acknowledgements, agentName, bubble.foreground, cmaOperations, colors.textPrimary,
+    confirmationActivityIds, conversationId, focused,
+    navigation, nyxbot, openSafeLink, perform,
+    resetAt, resetReason, t, voiceSnapshot, voiceThread,
+  ]);
+  const renderMessage = ({ item, index }: { item: TranscriptMessage; index: number }) => (
+    <AssistantTranscriptRow
+      item={item}
+      previous={messages[index - 1]}
+      rowKey={messageKey(item)}
+      register={pageAnchor.register}
+      retryText={retryInput(assistant.history, item)}
+      retryDisabled={item.status === "failed" && (running || !online || recoveryRequired || loadingOlder)}
+      checkDisabled={item.status === "failed" && (running || !online || loadingOlder)}
+      render={rowRender}
+    />
+  );
 
   function renderAuthoredReview(row: AssistantAcknowledgement) {
     return (
@@ -1615,6 +1723,7 @@ export function AssistantScreen({
         {homeVisible ? (
           <NyxBotHome
             key={getAuthEpoch()}
+            launchRouteKey={launchSurfaceVisible && !contextual && !voiceThread ? route?.key : undefined}
                   widePanel={widePanel}
                   scrollProps={{
               style: styles.fill,
@@ -1676,11 +1785,11 @@ export function AssistantScreen({
           <FlatList
             // A live text-size change remounts the transcript: RN otherwise keeps
             // stale paragraph metrics and clips message, date and Markdown text.
-            key={quickRail ? transcriptListKey(assistant.conversationId, fontScale) : assistant.conversationId ?? "new-chat"}
+            key={quickRail ? transcriptListKey(transcriptKey, fontScale) : transcriptKey ?? "new-chat"}
             ref={transcript}
             style={styles.fill}
             data={messages}
-            keyExtractor={(item) => item.id}
+            keyExtractor={messageKey}
             renderItem={renderMessage}
             ItemSeparatorComponent={ChatTranscriptSeparator}
             keyboardShouldPersistTaps="handled"
@@ -1689,15 +1798,16 @@ export function AssistantScreen({
               styles.transcript,
               transcriptColumnStyle(chatColumn.maxWidth),
             ]}
-            // Anchor stable history only while reading it. Native row anchoring
-            // competes with keeping the newest live or newly saved reply visible.
+            // FlatList accounts for its header when forwarding the minimum to ScrollView.
+            // The first message is eligible even while the paging button is present.
             maintainVisibleContentPosition={
-              stableTranscript && !transcriptScroll.following
+              messages.length && !transcriptScroll.following
                 ? { minIndexForVisible: 0 }
                 : undefined
             }
             {...transcriptScroll.listProps}
             onScrollBeginDrag={() => {
+              pageAnchor.cancel();
               transcriptScroll.listProps.onScrollBeginDrag();
               frameMetrics.beginDrag();
             }}
@@ -1745,10 +1855,7 @@ export function AssistantScreen({
                         }
                   variant="secondary"
                   loading={assistant.loadingOlder}
-                  // Page a stable transcript so dynamic footer changes cannot
-                  // interfere with the native reading anchor.
                   disabled={
-                    running ||
                     assistant.loading ||
                     !assistant.online ||
                     !!assistant.deciding ||
@@ -1756,7 +1863,7 @@ export function AssistantScreen({
                   }
                   onPress={() => {
                     transcriptScroll.pause();
-                    void assistant.loadOlder();
+                    pageAnchor.load(assistant.loadOlder);
                   }}
                 />
               ) : null
@@ -1804,145 +1911,6 @@ export function AssistantScreen({
                         >
                     {contextResetCopy(conversation.context_reset_reason)}
                   </Label>
-                ) : null}
-                {(assistant.inputText ||
-                  assistant.inputAttachments.length > 0) &&
-                !optimisticUserPersisted ? (
-                  <View
-                    style={[
-                      styles.message,
-                      styles.userRow,
-                      styles.userMessage,
-                      {
-                        backgroundColor: bubble.background,
-                      },
-                    ]}
-                  >
-                    <Label
-                      style={[
-                        styles.messageLabel,
-                        { color: bubble.foreground },
-                      ]}
-                    >
-                            {translateApp("Sending…")}
-                          </Label>
-                    {assistant.inputText ? (
-                      <Text
-                        selectable
-                        style={[
-                          styles.messageText,
-                          { color: bubble.foreground },
-                        ]}
-                      >
-                        {assistant.inputText}
-                      </Text>
-                    ) : null}
-                    {assistant.inputAttachments.map((attachment) => (
-                      <AssistantAttachmentView
-                        key={attachment.id}
-                        attachment={attachment}
-                        captionColor={bubble.foreground}
-                        conversationId={
-                          assistant.conversationId ??
-                          assistant.live?.conversationId
-                        }
-                      />
-                    ))}
-                  </View>
-                ) : null}
-                {running && !streamPersisted ? (
-                  <View style={styles.message}>
-                    {conversation?.active_turn?.continued_after_restart && <Label muted>{translateApp("Continued after a restart.")}</Label>}
-                    <Label muted style={styles.messageLabel}>
-                      {agentName}
-                    </Label>
-                    <AssistantReplyBody
-                      text={liveText}
-                      onTextCommit={focused ? turnPerformance.current?.commitFor(liveTextTurnId) : undefined}
-                      onLinkPress={openSafeLink}
-                      activity={
-                        liveActivities.length ? (
-                          <>
-                            <AssistantActivityDisclosure
-                              key={
-                                conversation?.active_turn?.turn_id ??
-                                assistant.live?.turnId ??
-                                "pending-turn"
-                              }
-                              activities={liveActivities}
-                              activityTotal={
-                                conversation?.active_turn?.activity_total
-                              }
-                              turnLabel={translateApp("Working…")}
-                                    confirmationActivityIds={confirmationActivityIds}
-                              onToggle={() => {
-                                transcriptScroll.pause();
-                              }}
-                            />
-                            {conversation?.id &&
-                              liveActivities
-                                .filter((activity) => activity.machine)
-                                .map((activity) => (
-                                  <MachineToolCard
-                                    key={`machine:${activity.id}`}
-                                    receipt={activity.machine!}
-                          decision={activity.decision}
-                                    attachments={liveAttachments}
-                                    conversationId={conversation.id}
-                                    onOpenDesktop={(params) =>
-                                      navigation.navigate(
-                                        "MachineDesktop",
-                                        params,
-                                      )
-                                    }
-                                  />
-                                ))}
-                          </>
-                        ) : undefined
-                      }
-                    />
-                    {liveAttachments
-                      .filter(
-                        (a) =>
-                          !liveActivities.some(
-                            (tool) => tool.machine?.screenshot_id === a.id,
-                          ),
-                      )
-                      .map((a) => (
-                        <AssistantAttachmentView
-                          key={a.id}
-                          attachment={a}
-                          conversationId={
-                            assistant.conversationId ??
-                            assistant.live?.conversationId
-                          }
-                        />
-                      ))}
-                    <AssistantTurnStatus
-                      turn={conversation?.active_turn}
-                      live={assistant.live}
-                      pendingApproval={
-                        !!assistant.history?.approvals.length ||
-                        !!assistant.history?.acknowledgements.some(
-                          (row) => row.status === "pending",
-                        )
-                      }
-                      interrupted={assistant.interrupted}
-                    />
-                    {assistant.history?.cma_operations
-                      ?.filter(
-                        (operation) =>
-                          operation.turn_id ===
-                          (conversation?.active_turn?.turn_id ??
-                            assistant.live?.turnId),
-                      )
-                      .map((operation) => (
-                        <AssistantCmaOperation
-                          key={operation.id}
-                          operation={operation}
-                        />
-                      ))}
-                  </View>
                 ) : null}
                 <AssistantWaitingNote
                   items={assistant.history?.waiting ?? []}
@@ -1992,14 +1960,17 @@ export function AssistantScreen({
         )}
         <JumpToLatest
           visible={!homeVisible && transcriptScroll.showJump}
-          onPress={transcriptScroll.follow}
+          onPress={() => {
+            pageAnchor.cancel();
+            transcriptScroll.follow();
+          }}
         />
         <ScrollEdgeFades edges={transcriptEdges.edges} color={colors.bg} />
       </TranscriptViewport>
       <ChatComposerDock>
         {/* Voice mode slides up in place of the composer; the chat above stays
             on screen, so its cards and links work during the call. */}
-        {voiceThread && voiceThread === assistant.conversationId ? (
+        {voiceConversationVisible ? (
           <AssistantVoiceConversation
             key={`voice:${voiceThread}`}
             thread={voiceThread}
@@ -2095,13 +2066,8 @@ export function AssistantScreen({
               dictation={dictation}
               value={draft}
               onChangeText={updateDraft}
-              generation={`${draftKey}:${composerGeneration}`}
-              editable={
-                !destroyed &&
-                !assistant.recoveryRequired &&
-                !route?.params?.openLatest &&
-                (!running || guidance.canSteer)
-              }
+              generation={`${draftEpoch}:${draftKey}:${composerGeneration}`}
+              editable={composerEditable}
               accessibilityLabel={translateApp("Message to assistant")}
                     placeholder={
                 guidance.canSteer

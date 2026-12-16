@@ -1,6 +1,6 @@
 use super::*;
 use crate::models::{
-    assistant_conversation::ChannelOrigin,
+    assistant_conversation::{ChannelOrigin, ChannelTurnContext},
     execution_permission_channel::{COLLECTION_NAME as DELIVERIES, Delivery},
     nyxbot_channel::{ChannelTurnDelivery, NyxbotEvent},
 };
@@ -143,6 +143,7 @@ async fn channel_turn_transport_with_expiry(
         target_expires_at: None,
     };
     db.collection::<Document>("nyxbot_events").insert_one(doc!{"_id":&event,"channel_id":&id,"user_id":&f.owner,"partition":&partition,"event_id":"original-provider-event","delivery":bson::to_bson(&delivery).unwrap(),"status":"running","created_at":now,"expires_at":bson::DateTime::from_chrono(Utc::now()+lifetime.unwrap_or(chrono::Duration::hours(24)))}).await.unwrap();
+
     if sealed {
         let target = event_record::seal(
             keys,
@@ -588,6 +589,15 @@ async fn another_channel_turn(
     row: &AssistantConversation,
     event_id: &str,
 ) -> AssistantConversation {
+    another_channel_turn_with_context(f, row, event_id, false).await
+}
+
+async fn another_channel_turn_with_context(
+    f: &Fixture,
+    row: &AssistantConversation,
+    event_id: &str,
+    include_context: bool,
+) -> AssistantConversation {
     let mut event = f
         .state
         .db
@@ -676,6 +686,37 @@ async fn another_channel_turn(
         messages.insert_one(inbound).await.unwrap();
     }
     let origin = delivery.origin.clone();
+    let channel_context = if include_context {
+        let channel = f
+            .state
+            .db
+            .collection::<Document>("nyxbot_channels")
+            .find_one(doc! {"_id":&event.channel_id,"user_id":&f.owner})
+            .await
+            .unwrap()
+            .unwrap();
+        Some(ChannelTurnContext {
+            sender_id: None,
+            source_message: None,
+            source_attachment_ids: Vec::new(),
+            channel_guest: None,
+            meta_grant: None,
+            text_completeness: None,
+            org_origin: None,
+            display_name: None,
+            conversation_label: None,
+            followed: origin.thread.is_some(),
+            source_event_id: id.clone(),
+            channel_id: event.channel_id.clone(),
+            channel_bot_id: channel.get_str("channel_bot_id").unwrap().into(),
+            conversation_kind: "private".into(),
+            sender_kind: delivery.sender_kind.unwrap(),
+            guest: delivery.guest,
+            original_message: true,
+        })
+    } else {
+        None
+    };
     f.state
         .db
         .collection::<NyxbotEvent>("nyxbot_events")
@@ -696,6 +737,7 @@ async fn another_channel_turn(
     start.origin = TurnOrigin::Channel;
     start.execution_enrollment = true;
     start.channel_event_id = Some(id);
+    start.channel_context = channel_context;
     start.reply_channel = Some(origin);
     engine::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
         .await
@@ -2779,5 +2821,738 @@ async fn execution_result_unsupported_plan_retires_without_provider_effect_or_re
         .await
         .unwrap();
     assert!(server.received_requests().await.unwrap().is_empty());
+    f.cleanup().await;
+}
+
+async fn lark_private_channel_turn(
+    name: &str,
+) -> (
+    Fixture,
+    AssistantConversation,
+    String,
+    String,
+    wiremock::MockServer,
+) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (mut f, previous) = assistant_for_cohort(name, true).await;
+    channel::deliveries::ensure_indexes(&f.state.db)
+        .await
+        .unwrap();
+    finish(&f, &previous, "Prior web turn").await;
+    let id = Uuid::new_v4().to_string();
+    let bot = Uuid::new_v4().to_string();
+    let route = Uuid::new_v4().to_string();
+    let thread = Uuid::new_v4().to_string();
+    let event = Uuid::new_v4().to_string();
+    let partition =
+        crate::handlers::nyxbot::chats::direct_partition("oc_private_chat", "ou_owner", None);
+    let now = bson::DateTime::now();
+    let db = &f.state.db;
+    let keys = &f.state.encryption_keys;
+    let mut token_versions = Default::default();
+    let field = channel_credential_continuity::TOKEN;
+    credential_record_service::mark_version(&mut token_versions, keys, field);
+    let token = channel_bot_record::encrypt(keys, &bot, &f.owner, field, "cli_app:cli_secret")
+        .await
+        .unwrap();
+    db.collection::<Document>("channel_bots")
+        .insert_one(doc! {
+            "_id": &bot,
+            "user_id": &f.owner,
+            "platform": "lark",
+            "platform_bot_id": "cli_app",
+            "label": "Camera Lark bot",
+            "platform_bot_username": "camera_bot",
+            "webhook_registered": true,
+            "webhook_secret_hash": "hash",
+            "secret_context_versions": bson::to_bson(&token_versions).unwrap(),
+            "bot_token_encrypted": bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: token,
+            },
+            "is_active": true,
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+        })
+        .await
+        .unwrap();
+    // Wildcard private route (`*`) matching the issue setup; concrete chat ID lives on channel_messages.
+    db.collection::<Document>("channel_conversations")
+        .insert_one(doc! {
+            "_id": &route,
+            "user_id": &f.owner,
+            "channel_bot_id": &bot,
+            "platform": "lark",
+            "platform_conversation_id": "*",
+            "platform_conversation_type": "private",
+            "agent_api_key_id": &f.key,
+            "is_active": true,
+            "created_at": now,
+            "updated_at": now,
+        })
+        .await
+        .unwrap();
+    let agent_key = channel_key::seal(keys, &id, &f.owner, &f.key, &f.raw)
+        .await
+        .unwrap();
+    let mut versions = Default::default();
+    credential_record_service::mark_version(&mut versions, keys, channel_key::FIELD);
+    db.collection::<Document>("nyxbot_channels")
+        .insert_one(doc! {
+            "_id": &id,
+            "user_id": &f.owner,
+            "channel_bot_id": &bot,
+            "platform": "lark",
+            "bot_label": "Camera Lark bot",
+            "status": "active",
+            "transport": "direct",
+            "route_api_key_id": &f.key,
+            "route_id": &route,
+            "agent_api_key_id": &f.key,
+            "secret_context_versions": bson::to_bson(&versions).unwrap(),
+            channel_key::FIELD: bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: agent_key,
+            },
+            "owner_sender_ids": ["ou_owner"],
+            "agent_id": &previous.agent_id,
+            "created_at": now,
+            "updated_at": now,
+        })
+        .await
+        .unwrap();
+    db.collection::<Document>("nyxbot_threads")
+        .insert_one(doc! {
+            "_id": &thread,
+            "user_id": &f.owner,
+            "channel_id": &id,
+            "partition": &partition,
+            "conversation_id": &previous.id,
+            "platform_chat_id": "oc_private_chat",
+            "kind": "private",
+            "owner_chat": true,
+            "created_at": now,
+            "updated_at": now,
+        })
+        .await
+        .unwrap();
+    let origin = ChannelOrigin {
+        org_execution: None,
+        native_event_id: None,
+        thread: None,
+        nyxbot_channel_id: id.clone(),
+        partition: partition.clone(),
+        platform: "lark".into(),
+    };
+    let inbound_id = format!("om_inbound_{}", Uuid::new_v4());
+    let delivery = ChannelTurnDelivery {
+        restart_owner_verified: false,
+        notice_language: None,
+        execution_source_bound: false,
+        execution_owner_verified: true,
+        sender_kind: Some(crate::models::channel_thread::ThreadSenderKind::Human),
+        version: 1,
+        state: "sent".into(),
+        origin: origin.clone(),
+        sender_id: "ou_owner".into(),
+        guest: false,
+        addressed: true,
+        transport: "direct".into(),
+        source_route_id: Some(route.clone()),
+        source_route_api_key_id: Some(f.key.clone()),
+        stream_deadline: Utc::now() + chrono::Duration::seconds(570),
+        checked_at: Utc::now(),
+        claim_id: None,
+        target_context_version: None,
+        target_ciphertext: None,
+        target_expires_at: None,
+    };
+    db.collection::<Document>("nyxbot_events")
+        .insert_one(doc! {
+            "_id": &event,
+            "channel_id": &id,
+            "user_id": &f.owner,
+            "partition": &partition,
+            "event_id": &inbound_id,
+            "relay_message_id": &inbound_id,
+            "delivery": bson::to_bson(&delivery).unwrap(),
+            "status": "running",
+            "created_at": now,
+            "expires_at": bson::DateTime::from_chrono(Utc::now() + chrono::Duration::hours(24)),
+        })
+        .await
+        .unwrap();
+    db.collection::<Document>("channel_messages")
+        .insert_one(doc! {
+            "_id": &inbound_id,
+            "conversation_id": &route,
+            "channel_bot_id": &bot,
+            "user_id": &f.owner,
+            "direction": "inbound",
+            "platform": "lark",
+            "platform_conversation_id": "oc_private_chat",
+            "platform_message_id": "om_lark_msg_1",
+            "sender_platform_id": "ou_owner",
+            "agent_api_key_id": &f.key,
+            "content_type": "text",
+            "created_at": now,
+        })
+        .await
+        .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/open-apis/auth/v3/tenant_access_token/internal"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"code": 0, "tenant_access_token": "tenant-tok", "expire": 7200}),
+            ),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open-apis/im/v1/images"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"code": 0, "data": {"image_key": "img_camera_1"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open-apis/im/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"code": 0, "data": {"message_id": "om_reply_1"}})),
+        )
+        .mount(&server)
+        .await;
+    crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+        .lock()
+        .unwrap()
+        .insert(
+            bot.clone(),
+            std::sync::Arc::new(
+                crate::services::channel_adapters::lark::LarkFamilyAdapter::media_test_adapter(
+                    &server.uri(),
+                    "lark",
+                ),
+            ),
+        );
+
+    let request = engine::TurnRequest {
+        conversation_id: Some(previous.id.clone()),
+        text: "Show me the latest front door camera snapshot".into(),
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: vec![],
+        agent_id: None,
+        model: None,
+        access_mode: None,
+    };
+    let mut start: engine::TurnStart = (&request).into();
+    start.origin = TurnOrigin::Channel;
+    start.execution_enrollment = true;
+    start.channel_event_id = Some(event.clone());
+    start.reply_channel = Some(origin);
+    refresh_test_replica_heartbeat(db).await;
+    let row = engine::begin_turn(db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+    f.key = row.credential_api_key_id.clone();
+    assert!(row.channel.is_none(), "specialist uses its home thread");
+    assert!(row.reply_channel.is_some());
+    assert!(
+        row.active_turn
+            .as_ref()
+            .unwrap()
+            .execution_task
+            .as_ref()
+            .unwrap()
+            .channel_source
+            .is_some()
+    );
+    (f, row, event, bot, server)
+}
+
+async fn continue_after_approved_card(
+    f: &Fixture,
+    turn1_row: &AssistantConversation,
+) -> AssistantConversation {
+    let db = &f.state.db;
+    let card_id = Uuid::new_v4().to_string();
+    let task = turn1_row
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .execution_task
+        .clone()
+        .unwrap();
+    let now = bson::DateTime::now();
+    let expires = bson::DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(15));
+    db.collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+        .insert_one(doc! {
+            "_id": &card_id,
+            "user_id": &f.owner,
+            "conversation_id": &turn1_row.id,
+            "api_key_id": &turn1_row.credential_api_key_id,
+            "kind": "action",
+            "status": "allowed",
+            "confirmation": {
+                "risk": "read",
+                "reason": "policy",
+            },
+            "service_id": "camera-service",
+            "service_slug": "camera",
+            "service_name": "Camera",
+            "tool_name": "nyxid.service_execution",
+            "summary": "Read front door camera snapshot",
+            "execution_task": bson::to_bson(&task).unwrap(),
+            "eligibility_revision": turn1_row.member_use.eligibility_revision,
+            "created_at": now,
+            "decided_at": now,
+            "decided_by": "user",
+            "expires_at": expires,
+        })
+        .await
+        .unwrap();
+    finish(
+        f,
+        turn1_row,
+        "Please approve the camera snapshot card in NyxID.",
+    )
+    .await;
+
+    // Browser continuation after owner approves card: TurnOrigin::User + acknowledgement_id.
+    let request = engine::TurnRequest {
+        conversation_id: Some(turn1_row.id.clone()),
+        text: "Continue with the approved action.".into(),
+        acknowledgement_id: Some(card_id),
+        retry_of: None,
+        attachment_ids: vec![],
+        agent_id: None,
+        model: None,
+        access_mode: None,
+    };
+    let start: engine::TurnStart = (&request).into();
+    assert_eq!(start.origin, TurnOrigin::User);
+    refresh_test_replica_heartbeat(db).await;
+    let continued = engine::begin_turn(db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+    assert!(continued.reply_channel.is_none());
+    assert_eq!(
+        continued.active_turn.as_ref().unwrap().origin,
+        TurnOrigin::User
+    );
+    continued
+}
+
+#[tokio::test]
+async fn lark_private_continuation_after_approved_card_delivers_tool_image_before_text() {
+    let (f, turn1_row, _event, bot, server) =
+        lark_private_channel_turn("lark_continuation_image_delivery").await;
+    let continued = continue_after_approved_card(&f, &turn1_row).await;
+
+    // Produce a camera snapshot JPEG (chat_delivery: true) and a computer-use screenshot (chat_delivery: false).
+    let jpeg_bytes = b"\xff\xd8\xff\xe0camera-snapshot-jpeg-bytes";
+    let attached = engine::attach_routed_image(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &continued.id,
+        "camera_snapshot",
+        "image/jpeg",
+        jpeg_bytes,
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("camera JPEG attached");
+    let desktop = engine::attach_routed_image(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &continued.id,
+        "Machine screenshot",
+        "image/png",
+        b"\x89PNGcomputer-use-screenshot",
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("computer-use screenshot attached");
+
+    let (destination, supported) = crate::handlers::mcp_transport::resolved_image_destination(
+        &f.state,
+        &f.owner,
+        &attached.routing,
+    )
+    .await;
+    assert_eq!(
+        destination,
+        crate::handlers::mcp_transport::ImageNoteDestination::Chat {
+            platform: "lark".into(),
+            threads: 1,
+        },
+        "continuation turn tool image must know NyxID will send it to Lark"
+    );
+    assert!(supported, "Lark supports outbound image delivery");
+
+    let continued = engine::get(&f.state.db, &f.owner, &continued.id)
+        .await
+        .unwrap();
+    finish(&f, &continued, "Front door camera snapshot attached.").await;
+
+    let d = delivery(&f).await;
+    crate::handlers::nyxbot::execution_delivery::process(&f.state, &d.id)
+        .await
+        .unwrap();
+    assert_eq!(delivery(&f).await.state, "confirmed");
+
+    let requests = server.received_requests().await.unwrap();
+    let image_uploads: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path() == "/open-apis/im/v1/images")
+        .collect();
+    let messages: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path() == "/open-apis/im/v1/messages")
+        .collect();
+    assert_eq!(
+        image_uploads.len(),
+        1,
+        "camera JPEG must be uploaded once and computer-use screenshot must stay in app"
+    );
+    assert_eq!(
+        messages.len(),
+        2,
+        "Lark must receive image message before text reply"
+    );
+    let first: Value = serde_json::from_slice(&messages[0].body).unwrap();
+    let second: Value = serde_json::from_slice(&messages[1].body).unwrap();
+    assert_eq!(first["msg_type"], "image");
+    assert_eq!(first["receive_id"], "oc_private_chat");
+    assert_eq!(second["msg_type"], "text");
+    assert_eq!(second["receive_id"], "oc_private_chat");
+    let text_content = second["content"].as_str().unwrap_or_default();
+    assert!(text_content.contains("Front door camera snapshot attached."));
+    assert!(
+        !text_content.contains("Attachments are available in the NyxID thread."),
+        "deliverable image should not emit text-only attachment fallback: {text_content}"
+    );
+
+    // v2 claim recorded for JPEG, none for computer-use screenshot.
+    let claims = f
+        .state
+        .db
+        .collection::<crate::models::nyxbot_image_delivery::NyxbotImageDelivery>(
+            crate::models::nyxbot_image_delivery::COLLECTION_NAME,
+        );
+    let camera_claim = claims
+        .find_one(doc! {"attachment_id": &attached.attachment.id})
+        .await
+        .unwrap()
+        .expect("v2 claim must be written for delivered camera image");
+    assert_eq!(
+        camera_claim.state,
+        crate::models::nyxbot_image_delivery::ImageDeliveryState::Sent
+    );
+    assert!(
+        claims
+            .find_one(doc! {"attachment_id": &desktop.attachment.id})
+            .await
+            .unwrap()
+            .is_none(),
+        "chat_delivery:false image must never be claimed for chat delivery"
+    );
+
+    // Re-running delivery must not resend either image or text.
+    crate::handlers::nyxbot::execution_delivery::process(&f.state, &d.id)
+        .await
+        .unwrap();
+    let after = server.received_requests().await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|req| req.url.path() == "/open-apis/im/v1/images")
+            .count(),
+        1
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|req| req.url.path() == "/open-apis/im/v1/messages")
+            .count(),
+        2
+    );
+
+    crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+        .lock()
+        .unwrap()
+        .remove(&bot);
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn lark_private_continuation_image_never_resends_uncertain_or_revoked() {
+    // 1. Pre-existing uncertain v2 claim must never be resent on retry.
+    let (f, turn1_row, _event, bot, server) =
+        lark_private_channel_turn("lark_continuation_uncertain_claim").await;
+    let continued = continue_after_approved_card(&f, &turn1_row).await;
+    let attached = engine::attach_routed_image(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &continued.id,
+        "camera_snapshot",
+        "image/jpeg",
+        b"\xff\xd8\xff\xe0uncertain-camera-bytes",
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let audience = crate::services::channel_image_audience::resolve(
+        &bot,
+        "lark",
+        "oc_private_chat",
+        &crate::services::channel_platform::OutboundReply {
+            text: None,
+            metadata: None,
+            attachments: vec![],
+            reply_to_platform_message_id: Some("om_lark_msg_1".into()),
+        },
+    );
+    let claim_id = crate::services::channel_image_delivery::image_delivery_id(
+        &f.owner,
+        &attached.attachment.id,
+        &audience,
+    );
+    f.state
+        .db
+        .collection::<crate::models::nyxbot_image_delivery::NyxbotImageDelivery>(
+            crate::models::nyxbot_image_delivery::COLLECTION_NAME,
+        )
+        .insert_one(crate::models::nyxbot_image_delivery::NyxbotImageDelivery {
+            id: claim_id,
+            user_id: f.owner.clone(),
+            conversation_id: continued.id.clone(),
+            attachment_id: attached.attachment.id.clone(),
+            audience_key: audience,
+            state: crate::models::nyxbot_image_delivery::ImageDeliveryState::Unknown,
+            attempt: Some("prior-attempt".into()),
+            code: None,
+            created_at: Utc::now(),
+            preparation: None,
+        })
+        .await
+        .unwrap();
+    let continued = engine::get(&f.state.db, &f.owner, &continued.id)
+        .await
+        .unwrap();
+    finish(&f, &continued, "Snapshot ready.").await;
+    let d = delivery(&f).await;
+    crate::handlers::nyxbot::execution_delivery::process(&f.state, &d.id)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.url.path() == "/open-apis/im/v1/images")
+            .count(),
+        0,
+        "uncertain prior v2 claim must never be resent"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|req| req.url.path() == "/open-apis/im/v1/messages")
+            .count(),
+        1,
+        "text still delivers once"
+    );
+    crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+        .lock()
+        .unwrap()
+        .remove(&bot);
+    f.cleanup().await;
+
+    // 2. Cancelled execution task must refuse both image and text delivery.
+    let (f, turn1_row, _event, bot, server) =
+        lark_private_channel_turn("lark_continuation_revoked_authority").await;
+    let continued = continue_after_approved_card(&f, &turn1_row).await;
+    engine::attach_routed_image(
+        &f.state.db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &continued.id,
+        "camera_snapshot",
+        "image/jpeg",
+        b"\xff\xd8\xff\xe0revoked-camera-bytes",
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let continued = engine::get(&f.state.db, &f.owner, &continued.id)
+        .await
+        .unwrap();
+    finish(&f, &continued, "Snapshot ready.").await;
+    let d = delivery(&f).await;
+    let root_collection =
+        crate::services::execution_permission_dispatch::tasks::collection(&d.task.task);
+    f.state
+        .db
+        .collection::<Document>(root_collection)
+        .update_one(
+            doc! {"_id": &d.task.task.root_id},
+            doc! {"$set": {"execution_task.cancelled": true}},
+        )
+        .await
+        .unwrap();
+    crate::handlers::nyxbot::execution_delivery::process(&f.state, &d.id)
+        .await
+        .unwrap();
+    assert_eq!(delivery(&f).await.state, "refused");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "cancelled task must not upload image or send text"
+    );
+    crate::handlers::channel_relay::TEST_REPLY_ADAPTERS
+        .lock()
+        .unwrap()
+        .remove(&bot);
+    f.cleanup().await;
+}
+
+/// Constructor-level regression with two independently admitted channel sources.
+/// A pending review retains the original task; the later live owner turn is the
+/// product assignment constructor's parent. The child shell tests source capture,
+/// not delegation admission or a synthetic decision-event transition.
+#[tokio::test]
+async fn migration_channel_supervisor_assignment_constructor_retains_independent_proofs() {
+    use crate::models::assistant_conversation::AgentRole;
+    use crate::services::supervisor_write;
+
+    let (f, original, original_event) =
+        channel_turn("migration_channel_assignment_constructor", true).await;
+    let task = original
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .execution_task
+        .clone()
+        .unwrap();
+    let root_source = task.channel_source.as_ref().unwrap();
+    assert!(!root_source.audience_label.is_empty());
+    let (status, _) = write_call(&f).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let waiting = channel_proposal(&f).await;
+    assert_eq!(waiting.status, "pending");
+    assert_eq!(proposals::proposal(&waiting).unwrap().task, task);
+    finish(&f, &original, "Original task waits").await;
+    tasks::check(&f.state.db, &task).await.unwrap();
+    let parent = another_channel_turn_with_context(&f, &original, &original_event, true).await;
+    let later_source = parent
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .execution_task
+        .as_ref()
+        .unwrap()
+        .channel_source
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_ne!(root_source.event_id, later_source.event_id);
+    assert_ne!(root_source.original_turn_id, later_source.original_turn_id);
+    let assigning = parent.active_turn.as_ref().unwrap();
+    assert_eq!(assigning.origin, TurnOrigin::Channel);
+    let later_task = assigning.execution_task.as_ref().unwrap();
+    assert_ne!(later_task.task, task.task);
+    tasks::check(&f.state.db, later_task).await.unwrap();
+    let chat = acks::chat_for_conversation(&f.state.db, &parent)
+        .await
+        .unwrap()
+        .unwrap();
+    let causal = supervisor_write::parent(&chat).unwrap();
+    // assign only mutates the engine's not-yet-persisted child. A child shell is
+    // sufficient to exercise that constructor without launching another model.
+    let mut child = parent.clone();
+    child.id = Uuid::new_v4().to_string();
+    child.role = AgentRole::Subagent;
+    let turn = child.active_turn.as_mut().unwrap();
+    turn.origin = TurnOrigin::Orchestrator;
+    turn.report_to = Some(parent.id.clone());
+    turn.execution_task = Some(task.clone());
+    turn.channel_event_id = None;
+    turn.channel_context = None;
+    turn.supervisor_source = None;
+    let mut tx = f.state.db.client().start_session().await.unwrap();
+    tx.start_transaction().await.unwrap();
+    supervisor_write::assign(&f.state.db, &mut tx, &mut child, Some(&causal))
+        .await
+        .unwrap();
+    tx.commit_transaction().await.unwrap();
+    let assigned = child
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .supervisor_source
+        .as_ref()
+        .unwrap();
+    assert_eq!(assigned.channel.event_id, later_source.event_id);
+    assert_eq!(
+        assigned.channel.original_turn_id,
+        later_source.original_turn_id
+    );
+    assert_eq!(assigned.assigning_turn, assigning.turn_id);
+    assert_eq!(assigned.channel.original_turn_id, assigned.assigning_turn);
+    assert_ne!(assigned.assigning_turn, root_source.original_turn_id);
+    assert_ne!(assigned.channel.policy_digest, root_source.policy_digest);
+    assert_ne!(assigned.channel.expires_at, root_source.expires_at);
+    assert!(assigned.channel.audience_label.is_empty());
+    assert_eq!(
+        child.active_turn.as_ref().unwrap().execution_task.as_ref(),
+        Some(&task)
+    );
+    tasks::check(&f.state.db, &task).await.unwrap();
+    channel::validate_supervisor(&f.state.db, &mut tx, &assigned.channel, false)
+        .await
+        .unwrap();
+    // Each proof's own deadline and event binding remains mandatory.
+    let mut expired_assignment = assigned.channel.clone();
+    expired_assignment.expires_at = Utc::now() - chrono::Duration::seconds(1);
+    assert!(
+        channel::validate_supervisor(&f.state.db, &mut tx, &expired_assignment, false)
+            .await
+            .is_err()
+    );
+    let mut expired_task = task.clone();
+    expired_task.hard_deadline = Utc::now() - chrono::Duration::seconds(1);
+    assert!(tasks::check(&f.state.db, &expired_task).await.is_err());
+    let mut drift = assigned.channel.clone();
+    drift.original_turn_id = root_source.original_turn_id.clone();
+    assert!(
+        channel::validate_supervisor(&f.state.db, &mut tx, &drift, false)
+            .await
+            .is_err()
+    );
+    // Revoking the root event leaves the later assignment proof independently
+    // readable; it still revokes this task and cannot substitute that proof.
+    f.state.db.collection::<Document>("nyxbot_events").update_one(
+        doc! {"_id":&root_source.event_id},
+        doc! {"$set":{"expires_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::seconds(1))}}
+    ).await.unwrap();
+    assert!(tasks::check(&f.state.db, &task).await.is_err());
+    channel::validate_supervisor(&f.state.db, &mut tx, &assigned.channel, false)
+        .await
+        .unwrap();
+    assert!(f.server.received_requests().await.unwrap().is_empty());
+    finish(&f, &parent, "Constructor regression complete").await;
     f.cleanup().await;
 }

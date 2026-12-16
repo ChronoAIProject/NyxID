@@ -217,7 +217,7 @@ pub(in crate::services::billing) async fn resolve(
     }
     // Refresh before accepting a decision. Stripe can change a pending refund
     // or dispute while an operator has the review open.
-    reconcile_order(db, lago, stripe, &order).await?;
+    reconcile_order(db, lago, stripe, &order, audit.key).await?;
     let mut session = db.client().start_session().await?;
     session.start_transaction().await?;
     let decision_id = resolution.decision_id.to_string();
@@ -292,7 +292,7 @@ pub(in crate::services::billing) async fn resolve(
         .find_one(doc! {"_id": order_id})
         .await?
         .ok_or_else(unavailable)?;
-    reconcile_order(db, lago, stripe, &current).await
+    reconcile_order(db, lago, stripe, &current, audit.key).await
 }
 
 pub(crate) fn requires_finance_correction(reversal: &StripeReversal) -> bool {

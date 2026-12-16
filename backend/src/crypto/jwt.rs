@@ -178,15 +178,7 @@ pub struct Claims {
     pub assistant_forward: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cnf {
-    /// SHA-256 thumbprint of the DPoP proof JWK (RFC 7638).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jkt: Option<String>,
-    /// SHA-256 thumbprint of the client certificate DER (RFC 8705).
-    #[serde(default, rename = "x5t#S256", skip_serializing_if = "Option::is_none")]
-    pub x5t_s256: Option<String>,
-}
+pub use crate::models::oauth_broker_binding::Cnf;
 
 pub const RELAY_REPLY_AUDIENCE: &str = "channel-relay/reply";
 pub(crate) const GUEST_RELAY_REPLY_AUDIENCE: &str = "channel-relay/guest-reply-v1";
@@ -1761,6 +1753,7 @@ mod tests {
             admin_mfa_enforcement: Default::default(),
             auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
+            metrics_bind_addr: None,
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
             internal_auth_max_skew_secs: 30,
@@ -1820,8 +1813,11 @@ mod tests {
             cloud_response_cache_max_entry_bytes: 1024 * 1024,
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
+            sandbox_usage: Default::default(),
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
+            billing_stripe_checkout_buyer_details: false,
+            billing_country_tax: Default::default(),
             lago_api_url: None,
             lago_wallet_transfer_v1: false,
             lago_api_key: None,

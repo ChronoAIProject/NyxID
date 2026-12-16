@@ -385,7 +385,7 @@ async fn org_group_threads_keys_billing_uploads_and_single_auth_resolution() {
         )
         .await
         .unwrap();
-        assert_eq!(data, b"Request-local file");
+        assert_eq!(data.as_slice(), b"Request-local file");
         uploaded.push(upload.id);
         rows.push(row);
     }
@@ -1884,7 +1884,7 @@ async fn org_group_tool_images_are_shared_only_through_authorized_transcript_ref
     .await
     .unwrap();
     assert_eq!(mime, "image/png");
-    assert_eq!(bytes, b"\x89PNG\r\n\x1a\ntool image");
+    assert_eq!(bytes.as_slice(), b"\x89PNG\r\n\x1a\ntool image");
     for user in [&f.viewer, &f.outsider] {
         assert!(matches!(
             engine::read_group_tool_attachment(

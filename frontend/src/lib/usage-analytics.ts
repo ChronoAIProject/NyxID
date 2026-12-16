@@ -230,11 +230,24 @@ export function filterError(filters: AnalyticsFilters): string | null {
     ? usageRangeError(filters.from ?? undefined, filters.to ?? undefined)
     : null;
 }
-export function analyticsPath(
+/** Matches the backend's per-request panel cap on `/admin/usage/analytics/batch`. */
+export const ANALYTICS_BATCH_MAX_PANELS = 12;
+
+export type AnalyticsPanelSpec = Pick<
+  AnalyticsPanel,
+  "measure" | "metric" | "breakdown" | "top" | "interval"
+>;
+
+export interface AnalyticsBatchPlan {
+  chunks: string[][];
+  locations: Map<string, { chunkIndex: number; itemIndex: number }>;
+  representatives: Map<string, AnalyticsPanel>;
+}
+
+function appendAnalyticsFilterParams(
+  query: URLSearchParams,
   filters: AnalyticsFilters,
-  panel: AnalyticsPanel,
-): string {
-  const query = new URLSearchParams();
+) {
   if (filters.period === "custom") {
     if (filters.from) query.set("from", filters.from);
     if (filters.to) query.set("to", filters.to);
@@ -243,6 +256,77 @@ export function analyticsPath(
     if (filters[key].length)
       query.set(key, [...new Set(filters[key])].sort().join(","));
   }
+}
+
+export function analyticsPanelSpecKey(panel: AnalyticsPanelSpec): string {
+  const base = `${panel.measure}:${panel.metric}:${panel.breakdown}:${panel.top}`;
+  return panel.interval && panel.interval !== "auto"
+    ? `${base}:${panel.interval}`
+    : base;
+}
+
+export function summaryPanelSpec(view: AnalyticsView): AnalyticsPanel {
+  const base = view.panels[0]!;
+  const matching = view.panels.find(
+    (panel) =>
+      panel.measure === "cost" &&
+      panel.metric === "tokens" &&
+      panel.breakdown === "service" &&
+      panel.top === 5,
+  );
+  return {
+    ...base,
+    measure: "cost",
+    metric: "tokens",
+    breakdown: "service",
+    top: 5,
+    interval: matching ? matching.interval : base.interval,
+  };
+}
+
+export function buildAnalyticsBatchPlan(
+  panels: readonly AnalyticsPanel[],
+): AnalyticsBatchPlan {
+  const representatives = new Map<string, AnalyticsPanel>();
+  for (const panel of panels) {
+    const key = analyticsPanelSpecKey(panel);
+    if (!representatives.has(key)) representatives.set(key, panel);
+  }
+  const intervalOf = (key: string) => {
+    const interval = representatives.get(key)?.interval;
+    return interval && interval !== "auto" ? interval : "auto";
+  };
+  // Group identical intervals together and order canonically so panel
+  // reordering, resizing, or chart-type switches never invalidate the batch
+  // cache and split batches minimize distinct backend aggregations.
+  const uniqueKeys = [...representatives.keys()].sort((a, b) => {
+    const ia = intervalOf(a);
+    const ib = intervalOf(b);
+    if (ia !== ib) return ia < ib ? -1 : 1;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  const chunks: string[][] = [];
+  const locations = new Map<
+    string,
+    { chunkIndex: number; itemIndex: number }
+  >();
+  for (let i = 0; i < uniqueKeys.length; i += ANALYTICS_BATCH_MAX_PANELS) {
+    const chunkIndex = chunks.length;
+    const chunk = uniqueKeys.slice(i, i + ANALYTICS_BATCH_MAX_PANELS);
+    chunks.push(chunk);
+    chunk.forEach((key, itemIndex) =>
+      locations.set(key, { chunkIndex, itemIndex }),
+    );
+  }
+  return { chunks, locations, representatives };
+}
+
+export function analyticsPath(
+  filters: AnalyticsFilters,
+  panel: AnalyticsPanel,
+): string {
+  const query = new URLSearchParams();
+  appendAnalyticsFilterParams(query, filters);
   query.set("measure", panel.measure);
   query.set("metric", panel.metric);
   query.set("breakdown", panel.breakdown);
@@ -250,6 +334,16 @@ export function analyticsPath(
   if (panel.interval && panel.interval !== "auto")
     query.set("interval", panel.interval);
   return `/admin/usage/analytics?${query}`;
+}
+
+export function analyticsBatchPath(
+  filters: AnalyticsFilters,
+  specs: readonly string[],
+): string {
+  const query = new URLSearchParams();
+  appendAnalyticsFilterParams(query, filters);
+  query.set("panels", specs.join(","));
+  return `/admin/usage/analytics/batch?${query}`;
 }
 export function formatAnalyticsValue(
   value: string | number | null,

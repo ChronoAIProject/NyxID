@@ -3,6 +3,7 @@ import { useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { cn } from "@/lib/utils";
 import {
   SIDEBAR_WIDTH,
+  ASSISTANT_SIDEBAR_DEFAULT,
   clampSidebarWidth,
   useThemeStore,
   type SidebarId,
@@ -80,7 +81,7 @@ export function SidebarResizeHandle({
       onPointerMove={handlePointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
-      onDoubleClick={() => setSidebarWidth(sidebar, SIDEBAR_WIDTH.default)}
+      onDoubleClick={() => setSidebarWidth(sidebar, sidebar === "assistant" ? ASSISTANT_SIDEBAR_DEFAULT : SIDEBAR_WIDTH.default)}
       onKeyDown={handleKeyDown}
       className={cn(
         "group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize touch-none outline-none",

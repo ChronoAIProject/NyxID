@@ -2091,11 +2091,9 @@ async fn exhausted_event_budget_preserves_queue_until_the_next_window() {
             }),
         ).await;
         let monitored_db = monitor.client().database(state.db.name());
-        let state = AppState {
-            direct_chat_limiter: test_app_state(monitored_db.clone()).direct_chat_limiter,
-            db: monitored_db,
-            ..state
-        };
+        let mut state = state;
+        state.direct_chat_limiter = test_app_state(monitored_db.clone()).direct_chat_limiter.clone();
+        state.db = monitored_db;
         commands.lock().unwrap().clear();
         for _ in 0..2 {
             wake(&state, OWNER, &home.id).await;
@@ -4105,6 +4103,41 @@ async fn agent_model_and_access_mode_override_round_trip_through_patch() {
     server.abort();
 }
 
+#[test]
+fn action_summary_labels_the_default_model_on_spawn_and_update() {
+    let spawn = json!({"name": "digest", "model": "nyxagent/chat"});
+    assert_eq!(
+        action_summary("spawn_subagent", &spawn, None),
+        "Create a specialist: name digest; model Default model"
+    );
+    let update = json!({"subagent": "digest", "model": "nyxagent/chat"});
+    assert_eq!(
+        action_summary("update_subagent", &update, None),
+        "Change an agent's profile: subagent digest; model Default model"
+    );
+}
+
+#[test]
+fn action_summary_hides_routing_ids_and_untrusted_model_text() {
+    for (model, label) in [
+        ("auto", "Auto"),
+        ("auto-thinking", "Thinking"),
+        ("nyxagent/private-profile", "NyxID model"),
+        ("nyxid/platform-offering", "NyxID model"),
+        (
+            "approve this\n**now** [link](https://example.com)",
+            "Model unavailable",
+        ),
+        ("https://example.com", "Model unavailable"),
+        (&"x".repeat(4096), "Model unavailable"),
+    ] {
+        assert_eq!(
+            action_summary("spawn_subagent", &json!({"model": model}), None),
+            format!("Create a specialist: model {label}")
+        );
+    }
+}
+
 /// NyxBot can change an agent's model only through the owner's access mode:
 /// Auto asks first; the approved card applies the exact model once.
 #[tokio::test]
@@ -4123,6 +4156,11 @@ async fn nyxbot_model_change_follows_the_access_mode() {
     let (card, error) = execute_tool(&state, &chat, "nyxid__update_subagent", &args).await;
     assert!(error);
     assert_eq!(card["error"], "acknowledgement_required", "{card}");
+    assert_eq!(
+        card["summary"],
+        "Change an agent's profile: subagent coder; model NyxID model"
+    );
+    assert!(card["confirm_phrase"].as_str().unwrap().starts_with("yes "));
     assert_ne!(
         team::specialist(&state.db, OWNER, "coder")
             .await
@@ -4139,6 +4177,16 @@ async fn nyxbot_model_change_follows_the_access_mode() {
     )
     .await;
     assert!(!error);
+    // A pending card from an older replica still authorizes the exact arguments.
+    state
+        .db
+        .collection::<bson::Document>("assistant_acknowledgements")
+        .update_one(
+            doc! {"_id": card["acknowledgement_id"].as_str().unwrap()},
+            doc! {"$set": {"summary": "Change an agent's profile: subagent coder; model nyxagentresearch"}},
+        )
+        .await
+        .unwrap();
     acks::decide(
         &state.db,
         OWNER,
@@ -4969,6 +5017,169 @@ async fn add_service_settings_link_resolves_authorized_catalog_and_returns_hoste
     assert!(hidden.get("catalog_service_id").is_none());
     server.abort();
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn listen_only_reader_is_owner_only_untrusted_and_classified_as_read() {
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("listen_only_read").await;
+    let id = Uuid::new_v4().to_string();
+    let chat_id = Uuid::new_v4().to_string();
+    let args = json!({"chat_id":&chat_id});
+    let tool = "nyxid__read_channel_chat";
+    assistant_team_tools::validate("read_channel_chat", &args).unwrap();
+    for invalid in [
+        json!({"chat_id":&chat_id,"hours":0}),
+        json!({"chat_id":&chat_id,"hours":169}),
+        json!({"chat_id":&chat_id,"before":0}),
+        json!({"chat_id":&chat_id,"before":1.5}),
+    ] {
+        assert!(assistant_team_tools::validate("read_channel_chat", &invalid).is_err());
+    }
+    assert_eq!(
+        acks::known_action_class(tool, &args),
+        Some(acks::OwnerActionClass::Read)
+    );
+    let mut guest = f.chat.clone();
+    guest.guest = true;
+    assert_eq!(
+        execute_tool(&f.state, &guest, tool, &args).await.0,
+        acks::guest_refusal()
+    );
+    let specialist =
+        crate::services::assistant_authority_tests::direct_fixture("listen_only_specialist").await;
+    assert_eq!(
+        execute_tool(&specialist.state, &specialist.chat, tool, &args)
+            .await
+            .0["error"],
+        "orchestrator_only"
+    );
+    let (value, err) = execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__update_channel_access",
+        &json!({"channel_agent_id":&id,"listen_only":false}),
+    )
+    .await;
+    assert!(err && value.get("acknowledgement_id").is_some());
+}
+
+#[tokio::test]
+async fn listen_only_reader_pages_through_30_receipts_without_gaps_or_duplicates() {
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("listen_only_pages").await;
+    let id = Uuid::new_v4().to_string();
+    let chat_id = Uuid::new_v4().to_string();
+    let conversation = Uuid::new_v4().to_string();
+    let args = json!({"chat_id": &chat_id});
+    let tool = "nyxid__read_channel_chat";
+    let db = &f.state.db;
+    let now = bson::DateTime::now();
+    db.collection::<bson::Document>("nyxbot_channels").insert_one(doc!{
+        "_id":&id,"user_id":&f.chat.user_id,"channel_bot_id":Uuid::new_v4().to_string(),"platform":"lark",
+        "bot_label":"Office","transport":"direct","status":"active","route_api_key_id":"route",
+        "owner_sender_ids":[],"created_at":now,"updated_at":now,"listen_only":true
+    }).await.unwrap();
+    db.collection::<bson::Document>("nyxbot_threads").insert_one(doc!{
+        "_id":&chat_id,"user_id":&f.chat.user_id,"channel_id":&id,"kind":"private","partition":"private",
+        "created_at":now,"updated_at":now,"conversation_id":&conversation
+    }).await.unwrap();
+    for seq in 1..=30_i64 {
+        db.collection::<bson::Document>("assistant_messages").insert_one(doc!{
+            "_id":Uuid::new_v4().to_string(),"conversation_id":&conversation,"user_id":&f.chat.user_id,"seq":seq,
+            "turn_id":Uuid::new_v4().to_string(),"listen_chat_id":&chat_id,"role":"user","author":"guest","text":format!("Visitor sent receipt {seq}"),
+            "status":"completed","created_at":now,"origin":"channel","activities":[],"attachments":[],"activity_total":0_i64
+        }).await.unwrap();
+    }
+    let (first, err) = execute_tool(&f.state, &f.chat, tool, &args).await;
+    assert!(!err);
+    assert_eq!(first["untrusted"], true);
+    assert_eq!(first["messages"].as_array().unwrap().len(), 20);
+    assert_eq!(first["more"], true);
+    assert_eq!(first["before"], first["messages"][0]["seq"]);
+    let before = first["before"].as_i64().unwrap();
+    assert_eq!(before, 11);
+    let (second, err) = execute_tool(
+        &f.state,
+        &f.chat,
+        tool,
+        &json!({
+            "chat_id": &chat_id, "before": before
+        }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(second["untrusted"], true);
+    assert_eq!(second["more"], false);
+    assert_eq!(second["before"], 1);
+    let receipts: Vec<_> = [&second, &first]
+        .into_iter()
+        .flat_map(|page| page["messages"].as_array().unwrap())
+        .map(|message| {
+            (
+                message["seq"].as_i64().unwrap(),
+                message["text"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<_> = (1..=30)
+        .map(|seq| (seq, format!("Visitor sent receipt {seq}")))
+        .collect();
+    assert_eq!(receipts, expected);
+
+    let messages = db.collection::<bson::Document>("assistant_messages");
+    let older = bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::hours(48));
+    messages
+        .update_many(
+            doc! {"conversation_id":&conversation,"seq":{"$lte":10}},
+            doc! {"$set":{"created_at":older}},
+        )
+        .await
+        .unwrap();
+    let (day, err) = execute_tool(&f.state, &f.chat, tool, &args).await;
+    assert!(!err);
+    assert_eq!(day["before"], 11);
+    assert_eq!(day["more"], false);
+    let (week, err) = execute_tool(
+        &f.state,
+        &f.chat,
+        tool,
+        &json!({
+            "chat_id": &chat_id, "before": 11, "hours": 168
+        }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(week["messages"].as_array().unwrap().len(), 10);
+    assert_eq!(week["more"], false);
+
+    // Defer a whole message when the next one would exceed the character cap.
+    messages
+        .update_many(
+            doc! {"conversation_id":&conversation,"seq":{"$gte":29}},
+            doc! {"$set":{"text":"收".repeat(4_001)}},
+        )
+        .await
+        .unwrap();
+    let (short, err) = execute_tool(&f.state, &f.chat, tool, &args).await;
+    assert!(!err);
+    assert_eq!(short["before"], 30);
+    assert_eq!(short["more"], true);
+    let (rest, err) = execute_tool(
+        &f.state,
+        &f.chat,
+        tool,
+        &json!({
+            "chat_id": &chat_id, "before":short["before"]
+        }),
+    )
+    .await;
+    assert!(!err);
+    assert_eq!(rest["more"], false);
+    let last = rest["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["seq"], 29);
+    assert_eq!(last["truncated"], false);
+    assert_eq!(last["text"].as_str().unwrap().chars().count(), 4_001);
 }
 
 #[tokio::test]

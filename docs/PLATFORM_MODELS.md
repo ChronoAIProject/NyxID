@@ -316,7 +316,8 @@ consumption. An HTTP status alone does not prove zero consumption. Never retry
 after stream commitment, ambiguous dispatch, caller cancellation, lost authority
 or lost funding lease. Known consumption settles its attempt and normally ends
 the request. Missing final usage remains a recoverable hold, never a zero-cost
-success or guessed final charge. Provider and Lago failures retry through the
+success or guessed final charge. The [review policy](#pr-3-execution-contract)
+governs release of these holds. Provider and Lago failures retry through the
 existing recovery machinery without releasing an unsettled debit.
 
 ### Public/private boundary
@@ -655,6 +656,8 @@ separately; it neither impersonates that person nor calls a model.
 
 Price revisions show exact decimal-string credits per base unit, explicit free
 components, TTL-qualified cache units, sync errors and active/pending readiness.
+Admin previews and customer quotes follow the shared
+[price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices).
 A new revision takes an administrator-supplied certified usage contract, fixture
 digest and request bounds (advanced JSON fields), verification source, finite
 public price variant, and editable components. No certification is invented by
@@ -810,21 +813,88 @@ cumulative-floor residue. No native routing identity enters those records.
 Streaming uses bounded SSE framing, cumulative snapshots (never sums snapshots),
 sequence duplicate checks where the protocol provides them, and final-usage
 validation. Text may be delivered incrementally; function arguments are released
-only when complete. Native identifiers, headers, reasoning state, signatures and
-error bodies are omitted. Cancel/disconnect drops transport. Authoritative final
-usage already received still settles; absent, malformed, truncated or
+only when complete. Gemini v2 commits signed function-call state before sending
+the tool-calls chunk. Public chunks omit native identifiers, headers, reasoning
+state, signatures and error bodies. With serving readiness for
+`billing:model-resolution-v1`, caller cancellation or disconnection after stream
+acceptance stops delivery. The executor continues decoding and checkpointing
+within the original dispatch deadline, byte and lease limits. It discards output
+and settles final evidence normally. Authority loss, lease loss and shutdown
+still stop transport. Without readiness, cancellation drops transport.
+Authoritative final usage already received still settles. Absent, malformed, truncated or
 out-of-contract evidence leaves a hold with `model_usage_pending`.
 
-`platform_model_attempts` is private recovery metadata, not another billing
-system. It retains the immutable routing revision/route reference and a
-credential-version digest for reviewed investigation; these never enter public
-usage or response DTOs. The existing reconcile tick CAS-claims at most 100 expired attempts,
-recognizes persisted component intents and otherwise flags `pending_review` in
-Integrity. These stateless providers do not guarantee a recoverable usage lookup:
-there is no inference redispatch, guessed charge, automatic zero or timed hold
-release. Operators must obtain authoritative evidence or authorize a reviewed
-write-off; PR 3 does not expose an automated write-off endpoint. Prompts,
-completions and raw provider errors are never retained in recovery rows.
+`platform_model_attempts` retains the immutable routing revision, route reference
+and credential-version digest privately. Dispatch also records the public model
+ID, target kind, provider or publisher, and streaming flag. The provider HTTP
+status is recorded when available. These optional fields support older attempts
+and mixed-version workers. A successful transition to `pending_review` emits one
+`platform_model_usage_pending` warning with the attempt UUID, reason and those
+optional fields. It excludes private route references, credential metadata,
+account, project, location, native identifiers and payloads.
+
+The reconcile tick CAS-claims at most 100 expired attempts, recognizes persisted
+component intents and otherwise flags `pending_review` with reason `executor_lost`.
+Integrity shows counts by reason and the oldest and newest creation times across
+pending attempts. Details list up to 20 oldest attempts by creation time and UUID
+with reason, public model ID, HTTP status, age in seconds and outstanding holds.
+Wallet and grant credits are summed exactly and allowance units stay separate by
+metric. Unavailable fields and unrecognized reasons appear as `unknown`.
+The hold sample retries only `SnapshotTooOld` (239) and `SnapshotUnavailable`
+(246), starting from fresh totals each time. Up to eight attempts share one
+two-second deadline. If the read fails, a warning records the failure category
+and database code when available. Details show `held_credits=unknown`.
+The billing reconciler requires the same serving readiness before automatic
+resolution. It gives durable final evidence priority and never repeats inference
+or invents a usage quantity. It checks the complete forwarded component set
+and serializes resolution with the evidence writer. A write-off releases the
+reservation, records the exact wallet and grant credits in a platform write-off
+ledger movement, and appends one metadata-only chained audit. Allowance
+units return separately. Integrity reports counts and credits by category.
+Final usage persisted first follows ordinary funded settlement. If a validated
+final report arrives after a committed write-off, the coordinator retains the
+exact usage vector and digest at platform expense. The release stays final,
+the executor withholds delivery and a conflicting report cannot replace it.
+
+* A provider refusal outside 2xx or an executor lost during a verified process
+  shutdown qualifies for uncapped release only with a durable no-output marker.
+  Dispatch initializes the marker. Streaming delivery sets it before exposing
+  output. A missing marker or an expired lease alone cannot establish this case.
+* All other uncertainty, including missing final evidence after disconnect,
+  uses the paying owner's shared cap of three releases and five held credits per
+  UTC day. Either limit can be reached exactly. A hold records the database
+  timestamp and UTC day. The indexed sweep rechecks up to 100 eligible attempts
+  in last-review and UUID order. It retries daily holds on a later UTC day,
+  including legacy holds without a recorded day. A single hold above five
+  credits stays in review across days.
+* After more than 50 uncapped releases in a rolling hour, both categories pause
+  until the window contains at most 50. The `platform_model_usage_pending`
+  Action diagnostic reports the pause and the uncapped count in that hour,
+  even when the queue is empty. It separates holds awaiting another day's
+  budget, holds above five credits and other waiting attempts, without
+  identifying owners. No elapsed time by itself releases a reservation.
+
+First-party human admins and operators can page pending attempts with
+`GET /api/v1/admin/billing/model-attempts?limit=20&cursor=...` (1–20, oldest
+first, UUID tie-breaker). The response contains `items` with the same public
+fields as Integrity, exact held credits, separate allowance units and status
+(`waiting`, `daily_cap` or `over_cap`), plus a nullable `next_cursor`.
+Integrity offers **Write off** on held rows to admins only.
+
+`POST /api/v1/admin/billing/model-attempts/{id}/write-off` requires a first-party
+human admin and a JSON `reason` (nonblank, at most 256 characters, no control
+characters). With [fleet support](SECURITY_ROLLOUT_READINESS.md#platform-model-foundation),
+it resolves a pending attempt through the same evidence and reservation checks.
+The reviewed release bypasses both automatic limits and consumes neither.
+The chained `platform_model_usage_written_off` audit records the admin,
+reviewed category, attempt ID, exact credits and decision reason. Supply only
+administrative metadata. A repeat returns the recorded attempt ID and exact
+held credits. Evidence or settlement winning first returns HTTP 409.
+The CLI provides `nyxid admin billing model-attempts list [--cursor ...] [--limit N]`
+and `nyxid admin billing model-attempts write-off <ID> --reason <text>`.
+The latter prompts for confirmation unless given `--yes`.
+
+Prompts, completions and raw provider errors are never retained in recovery rows.
 
 The MaaS model ID, output parameter and aggregate usage shape were rechecked on
 2026-11-07 against [the gpt-oss model card](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/maas/openai/gpt-oss-120b)
@@ -943,6 +1013,8 @@ are not real runtime certification. Enable only after paired long-conversation,
 function-loop, image delivery, stop/revocation and compaction tests pass on the
 actual NyxAgent release, with support on every live replica and recorded activation.
 
+The [NyxBot model policy](chat/14-model-policy.md) governs assistant model choices and Auto routes.
+
 ### Selection and public discovery
 
 `GET /api/v1/assistant/nyxagent/platform-models` is a first-party human companion
@@ -962,9 +1034,13 @@ enforces every readiness gate; database failures remain errors.
 
 Thread changes, specialist defaults and turn admissions use the same live
 entitlement and offering-grant validator. Invocation admissions use that same
-turn path. Specialists explicitly grant logical offerings using their public
-`nyxid/…` names in the existing service editor; choosing a model does not add a
-grant. Internal provider routes cannot be granted as tools. An org admin's
+turn path. The service editor grants logical offerings by public `nyxid/…`
+name. The model setting alone requires the grant to exist.
+[NyxBot's personal specialist tools](chat/09-nyxbot-orchestrator.md#7-native-tools)
+combine the offering grant and selection under one owner action. Their
+roster uses the owner's NyxBot picker policy, entitlement, serving and
+paired bridge readiness, capabilities and available base price. Unavailable
+rows are omitted. Internal provider routes cannot be granted as tools. An org admin's
 selection confers no entitlement or funding on a different executing person.
 
 ### Exact turn binding and paired protocol
@@ -1036,6 +1112,80 @@ then readiness and per-person flag activation. Disable the flag to stop new
 platform execution; retained legacy histories and legacy model selections remain
 readable. Drain platform turns and replace saved platform selections before
 returning old workers: old replicas cannot execute the new `nyxid/` contract.
+
+### Personal model keys
+
+The web picker and agent defaults use the assistant list's optional
+`own_key_providers` on the first page. Each provider has a catalog slug, a
+name and choices for eligible personal connections. An empty provider offers
+**Connect your key** through hosted personal setup. On completion the picker
+refreshes and labels each choice **Your key**. Management and removal use the
+existing connection editor. Setup never changes the model automatically.
+NyxBot can link to its own agent overview. It never asks for a secret in chat.
+The same availability gate applies to [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
+
+In an empty web chat with a non-personal model, **Use your own key** opens
+the same picker. A visible credit notice takes precedence. Dismissal of
+the hint is local to the person on that browser. Home uses the
+[reserved recommendation](NYXBOT_FIRST_RUN.md#recommendations).
+
+When personal keys are available, the web New agent form shows the model
+for a personal specialist. It starts with NyxBot's preference, including
+a personal key, and offers NyxID models and **Connect your key**.
+The form includes the selected connection or offering in the specialist's
+visible grants and saves an explicit choice through the agent model setting.
+
+The assistant reserves `nyxid/own-<connection-uuid>.<digest>.<provider>` for explicit
+picks. The digest binds destination, protocol, limits and native model.
+The picker, declaration saves and live resolution require an active public
+catalog service with `inference.wire_protocol` and
+[`inference.accepts_own_keys`](PLATFORM_KEYS_AND_INFERENCE.md#inference-defaults-and-transports)
+enabled. Private model routes and offerings remain excluded. An ordinary
+platform key can coexist with personal keys. Disabling personal keys leaves
+saved declarations in place. Their threads show **Check your model key**.
+Server presets supply known model IDs. People can declare IDs for any qualifying
+connection. Custom HTTP services use `POST /keys` with a base URL, bearer
+or x-api-key credential or no authentication, then save the model declaration
+through the first-party `PUT /assistant/nyxagent/own-models/{connection_id}`.
+This writes optional `own_model` metadata on the caller's user service.
+The three supported protocols are OpenAI Chat Completions,
+OpenAI Responses and Anthropic Messages. The ordinary exact-connection proxy
+owns DNS pinning, public HTTPS, node routing, credential injection, approval
+and billing. No model request uses a provider listing to infer limits.
+
+Declarations allow 1 to 32 distinct IDs, a context window of 4,096 to
+128,000 tokens and 16 to 8,192 output tokens below the context window.
+Defaults are 16,384 and 2,048, text only. Requests requiring undeclared
+tools or image input are refused. Image declarations retain the bridge's
+decode and provenance bounds. NyxAgent uses the same v1 context protocol,
+including compaction. The generic LLM registry does not offer personal models.
+
+The actor, agent owner, conversation owner, connection owner, key owner and
+personal payer must agree. Specialists require the exact connection grant.
+Guest, guest setup, delegated, shared-recipient, organization and different-payer
+work cannot use a personal model. The turn pins the connection state and
+credential generation. Callbacks and dispatch recheck these, live scopes,
+approvals, policy and the original turn. Only enabled personal connections
+qualify. Missing, replaced during a turn, disabled or refused
+credentials fail with `model_unavailable` (12103). The web client uses the
+saved provider to offer repair, without displaying provider errors. There
+is no alternate key, Auto route or platform retry.
+
+Each occurrence uses ordinary catalog UserOwned metering and the provider's
+BYOK pricing if configured. Otherwise usage is metering-only. No platform
+model tariff applies. Outer orchestration follows the bridge rules above.
+Existing conversation and agent exports include the saved ID. Admission
+metadata shares the execution TTL and erasure path. Connection credentials,
+usage retention and account deletion follow their existing owners. There is
+no additional credential store or export of key material.
+
+Deploy compatible API and worker readers and web first. Require the paired
+bridge, platform-model flag and serving gates, v2 contracts and hosted intent,
+then enable `assistant:own-model-keys` (default off) by cohort. Disabling
+stops discovery and execution. Stored IDs remain readable and fail closed.
+Old workers cannot resolve these IDs in the platform registry. Drain active
+work and keep compatible admission readers while any personal picks remain,
+since older policy workers can displace unknown models to Auto.
 
 ## Current models through versioned API contracts (#2274 follow-up)
 
@@ -1114,7 +1264,8 @@ including intermediate stream snapshots and zero-consumption refusal envelopes. 
 class is rejected even when zero. Missing final evidence, missing priced
 counters, fractional/negative/overflowing values or inconsistent totals retain
 the forwarded obligation as `model_usage_pending`; recovery never redispatches,
-releases an uncertain hold or invents a free class. Existing component admission,
+invents a free class or releases a hold outside the
+[review policy](#pr-3-execution-contract). Existing component admission,
 allowance/grant/wallet funding, tax, ledger, Lago residue and reconciliation stay
 in use. There is no legacy/base rate fallback. A zero aggregate cache-write
 counter can prove zero for its nonnegative TTL partitions; nonzero writes need
@@ -1138,28 +1289,46 @@ the exact configured TTL breakdown.
   subset, bounded by output; pricing remains aggregate output. Image input is
   aggregate. Standard speed/tier and known inference geography are metadata;
   fast/priority service and paid hosted web-search/fetch counts are not certified.
-- **Gemini:** [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
-  still defines total = prompt + candidates + thoughts + tool-use prompt tokens.
+- **Gemini:** Final [UsageMetadata](https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/rest/v1/GenerateContentResponse)
+  requires `promptTokenCount` and `totalTokenCount`. Under proto3 JSON, an omitted
+  `cachedContentTokenCount`, `candidatesTokenCount`, `thoughtsTokenCount` or
+  `toolUsePromptTokenCount` represents zero. An explicit null is invalid.
+  Total must equal prompt + candidates + thoughts + tool-use prompt tokens
+  exactly, and cached tokens must fit within the prompt.
   Thoughts remain separately reported output, priced once aggregate or split.
   Exact image pricing requires complete prompt/cache modality partitions and
   their intersection. Tool input is charged in ordinary input only when
   `bill_tool_input` is enabled; positive tool input under a contract without that
-  selector remains pending. Audio/video/new modalities are not accepted. Missing
-  zero-looking counters are not guessed. Final stream usage must occur at or
-  after the terminal candidate, not just on an earlier partial snapshot. A
-  usage-only final frame may have no candidates or an empty array; additional
+  selector remains pending. Audio/video/new modalities are not accepted.
+  Settlement requires one terminal candidate. Historical v1 accepts any
+  non-null finish reason except `FINISH_REASON_UNSPECIFIED`. V2 requires a
+  recognized finish reason. Final stream usage must occur at or after that
+  candidate. A usage-only final frame may have no candidates or an empty array; additional
   candidate output after a finish signal, contradictory terminal frames,
   regressing sequence numbers and incomplete SSE tails retain the hold.
 
 Current Claude thinking blocks and Gemini text-part signatures are private and
 may be omitted from public text output without changing aggregate billing.
-**Signed tool continuations remain a gap:** [Gemini thought signatures](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
-can be mandatory for function-call continuation; Claude thinking plus tool calls
-also needs a separately reviewed state bridge. NyxID refuses those outputs rather
-than fabricating state or silently dropping a required signature. Valid final
-usage still settles; without final evidence the hold remains pending. Admins
-must not advertise those continuation capabilities as verified by this contract.
+For Gemini, including `gemini.generate.v2`, NyxID encrypts each function-call signature and
+commits it before returning the public call in a response body or stream. It
+binds the signature to the authenticated acting person, the public model ID
+and the generated tool call ID. Records expire one hour after capture, allowing
+a 35-minute tool turn to finish with scheduling margin. A continuation looks
+up the request's call IDs together and restores each unexpired signature on
+its original function-call part, including signed steps before the latest step.
+A parallel call with no signature stays unsigned. A missing or expired record
+leaves validation to Vertex. NyxID never fabricates a signature and refuses
+client-supplied signature fields. V2 discards text-part signatures and historical
+contracts retain their text-part refusal.
+[Gemini thought signatures](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
+
+During a rolling upgrade, an old replica neither stores nor reattaches
+signatures. When a new replica issues a signed call and an old replica handles
+its continuation, Vertex can return its existing missing-signature refusal.
+Claude thinking combined with tool use remains unsupported. Failure to retain
+a signature withholds the call. Valid final usage settles and missing final
+evidence leaves the hold pending.
 Provider-hosted tools (including Responses `tool_usage`), new TTLs, fast/priority
-pricing, audio/video/generated-image classes, variant-specific prices and native
+pricing, audio/video/generated-image classes, variant-specific prices and other native
 continuation state require further adapters/contracts. Unsupported client request
 features refuse before dispatch; unexpected usage after send remains held.

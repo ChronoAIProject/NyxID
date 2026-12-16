@@ -1,18 +1,18 @@
-import { defineConfig, devices } from "@playwright/test";
+import { defineConfig } from "@playwright/test";
+import { desktopChrome, sharedPlaywright } from "./playwright.shared";
 
 // This suite runs the real app against browser-intercepted fixture APIs only.
 // A dead proxy target also protects against accidental ingress outside routing.
 export default defineConfig({
+  ...sharedPlaywright,
   testDir: "./e2e",
   testMatch: "machine-detail.spec.ts",
   workers: 1,
-  retries: 0,
   timeout: 30000,
   expect: { timeout: 6000 },
-  reporter: [["list"]],
   outputDir: process.env.P4_E2E_OUTPUT_DIR ?? "./test-results/machine-detail",
   use: {
-    ...devices["Desktop Chrome"],
+    ...desktopChrome,
     baseURL: "http://localhost:4628",
     channel: process.env.P4_E2E_CHANNEL ?? "chrome",
     serviceWorkers: "block",

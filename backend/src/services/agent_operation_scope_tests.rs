@@ -1584,3 +1584,737 @@ async fn receipt_bot_recipe_saves_real_lark_operations_and_checks_final_inputs()
     ));
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn operation_scope_http_rejects_unenforced_inputs_with_400_and_keeps_revision() {
+    use crate::models::assistant_agent::AgentGrants;
+    use crate::services::{
+        assistant_authority_tests::{connected, direct_fixture},
+        assistant_team_service as team, key_service,
+    };
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let f = direct_fixture("op_scope_reject_unenforced_inputs").await;
+    let db = &f.state.db;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+
+    // Custom spec-mounted style connection: zero service_endpoints rows.
+    let service_id = connected(
+        db,
+        &f.owner,
+        "on-prem-cameras",
+        "https://cameras.example.test",
+    )
+    .await;
+
+    // Grant service to specialist (and allow guest access so guest-operations endpoint is eligible).
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Add(AgentGrants {
+            service_ids: vec![service_id.clone()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    team::set_grants(
+        db,
+        &f.owner,
+        &f.chat.agent_id,
+        team::GrantChange::Guests(std::collections::BTreeMap::from([(
+            service_id.clone(),
+            crate::models::assistant_agent::GuestAccess::Use,
+        )])),
+    )
+    .await
+    .unwrap();
+
+    // Standalone API key granted the same service.
+    let created_key = key_service::create_api_key(
+        db,
+        &f.owner,
+        "camera-key",
+        "proxy",
+        None,
+        None,
+        Some(std::slice::from_ref(&service_id)),
+        None,
+        Some(false),
+        Some(false),
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let token = crate::crypto::jwt::generate_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &uuid::Uuid::parse_str(&f.owner).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(f.state.clone());
+    let app = private.with_state(f.state.clone());
+
+    let put_json = |uri: String, payload: Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let parsed = serde_json::from_slice::<Value>(&body)
+                .unwrap_or(json!({"raw": String::from_utf8_lossy(&body)}));
+            (status, parsed)
+        }
+    };
+
+    let rule_with_inputs = json!({
+        "expected_revision": 0,
+        "rules": [{
+            "method": "GET",
+            "path_template": "/api/{camera}/latest.jpg",
+            "inputs": {
+                "path": {
+                    "camera": {"type": "exact", "value": "front_door"}
+                }
+            }
+        }]
+    });
+    let rule_with_unknown_field = json!({
+        "expected_revision": 0,
+        "rules": [{
+            "method": "GET",
+            "path_template": "/api/{camera}/latest.jpg",
+            "camera_limit": "front_door"
+        }]
+    });
+    let all_ops_with_inputs = json!({
+        "expected_revision": 0,
+        "all_operations": true,
+        "inputs": {
+            "ep-1": {
+                "path": {
+                    "camera": {"type": "exact", "value": "front_door"}
+                }
+            }
+        }
+    });
+
+    // Direct deserialization (used by MCP tools too) must refuse rules[].inputs.
+    assert!(
+        serde_json::from_value::<OperationSelection>(rule_with_inputs.clone()).is_err(),
+        "OperationSelection must never silently drop rules[].inputs"
+    );
+
+    let agent_uri = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/operations/{}",
+        f.chat.agent_id, service_id
+    );
+    let guest_uri = format!(
+        "/api/v1/assistant/nyxagent/agents/{}/guest-operations/{}",
+        f.chat.agent_id, service_id
+    );
+    let key_uri = format!(
+        "/api/v1/api-keys/{}/operations/{}",
+        created_key.id, service_id
+    );
+
+    for (label, uri) in [
+        ("agent", agent_uri.clone()),
+        ("guest", guest_uri.clone()),
+        ("key", key_uri.clone()),
+    ] {
+        for (case, payload) in [
+            ("rule_with_inputs", rule_with_inputs.clone()),
+            ("rule_with_unknown_field", rule_with_unknown_field.clone()),
+            ("all_ops_with_inputs", all_ops_with_inputs.clone()),
+        ] {
+            let (status, body) = put_json(uri.clone(), payload).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{label}/{case}: unenforced input limit must fail with 400, got {status}: {body}"
+            );
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(
+                !message.is_empty(),
+                "{label}/{case}: 400 response must explain why: {body}"
+            );
+        }
+    }
+
+    // Confirm revisions did NOT advance and no scope was stored.
+    let agent = team::agent(db, &f.owner, &f.chat.agent_id).await.unwrap();
+    assert_eq!(
+        agent
+            .operation_scope_revisions
+            .get(&service_id)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert!(!agent.operation_scopes.contains_key(&service_id));
+    assert_eq!(
+        agent
+            .guest_operation_scope_revisions
+            .get(&service_id)
+            .copied()
+            .unwrap_or(0),
+        0
+    );
+    assert!(!agent.guest_operation_scopes.contains_key(&service_id));
+    let key = key_service::get_api_key(db, &f.owner, &created_key.id)
+        .await
+        .unwrap();
+    assert!(!key.assistant_operation_scopes.contains_key(&service_id));
+
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn literal_rule_reveals_matching_templated_spec_endpoint_and_hides_mismatches() {
+    use crate::models::downstream_service::ProxyPathConstraint;
+    use crate::services::mcp_service::{
+        McpDurableEndpointMetadata, McpToolEndpoint, McpToolService, McpToolSource,
+    };
+    use std::collections::{BTreeMap, HashMap};
+
+    let make_endpoint = |id: &str, method: &str, path: &str| McpToolEndpoint {
+        attachment_input: None,
+        async_operation: None,
+        target_id: None,
+        endpoint_id: id.into(),
+        name: "op".into(),
+        description: None,
+        method: method.into(),
+        path: path.into(),
+        parameters: None,
+        request_body_schema: None,
+        request_content_type: None,
+        request_body_required: false,
+        response_description: None,
+        response: Default::default(),
+    };
+    let make_service = |endpoint: McpToolEndpoint, generation: i64, generic: bool| {
+        let mut durable = HashMap::new();
+        durable.insert(
+            endpoint.endpoint_id.clone(),
+            McpDurableEndpointMetadata {
+                operation_generation: generation,
+                ..Default::default()
+            },
+        );
+        McpToolService {
+            workspace_destinations_pending: false,
+            service_id: "cameras-svc".into(),
+            service_name: "Cameras".into(),
+            service_slug: "cameras".into(),
+            description: None,
+            service_category: "connection".into(),
+            endpoints: vec![endpoint],
+            durable_endpoint_metadata: durable,
+            source: McpToolSource::UserManaged {
+                user_service_id: "cameras-svc".into(),
+                catalog_service_id: None,
+                effective_owner_id: "owner".into(),
+                node_id: None,
+                has_server_credential: false,
+            },
+            executable: true,
+            is_generic_proxy: generic,
+            invalid_openapi_contract: false,
+            recommended_skills: vec![],
+            recommended_skill_refs: None,
+            skills_revision: None,
+            proxy_operation_policy: None,
+        }
+    };
+    let explicit_scope = |rule: ProxyOperationRule| {
+        OperationScopes::from([(
+            "cameras-svc".into(),
+            AgentOperationScope {
+                revision: 1,
+                catalog_service_id: None,
+                operations: vec![ScopedOperation {
+                    endpoint_id: None,
+                    rule,
+                    ..Default::default()
+                }],
+            },
+        )])
+    };
+
+    let camera_ep = make_endpoint("spec-op-1", "GET", "/api/{camera}/latest.jpg");
+    let camera_service = make_service(camera_ep.clone(), 0, false);
+
+    // Explicit literal rule reveals the matching templated spec endpoint.
+    let front_door_scopes = explicit_scope(ProxyOperationRule {
+        method: "GET".into(),
+        path_template: "/api/front_door/latest.jpg".into(),
+        ..Default::default()
+    });
+    assert!(
+        endpoint_visible(&front_door_scopes, &camera_service, &camera_ep),
+        "literal explicit rule must reveal the matching templated spec endpoint"
+    );
+    assert!(
+        route_visible(
+            &front_door_scopes,
+            "cameras-svc",
+            None,
+            "GET",
+            "/api/{camera}/latest.jpg"
+        ),
+        "route_visible must also reveal the matching templated spec route"
+    );
+    let mut catalog = vec![make_service(camera_ep.clone(), 0, false)];
+    filter_catalog(&front_door_scopes, &mut catalog);
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].endpoints.len(), 1);
+
+    // Multi-variable templates support narrowing one or all single-use variables.
+    let multi_ep = make_endpoint("spec-multi", "GET", "/api/{site}/{camera}/latest.jpg");
+    let multi_service = make_service(multi_ep.clone(), 0, false);
+    for rule_path in [
+        "/api/hq/{camera}/latest.jpg",
+        "/api/hq/front_door/latest.jpg",
+    ] {
+        let scopes = explicit_scope(ProxyOperationRule {
+            method: "GET".into(),
+            path_template: rule_path.into(),
+            ..Default::default()
+        });
+        assert!(
+            endpoint_visible(&scopes, &multi_service, &multi_ep),
+            "{rule_path} should reveal {multi_path}",
+            multi_path = multi_ep.path
+        );
+    }
+
+    // Stored endpoint_id entries keep identity + generation checks and apply the same path test.
+    let stored_scopes = OperationScopes::from([(
+        "cameras-svc".into(),
+        AgentOperationScope {
+            revision: 1,
+            catalog_service_id: None,
+            operations: vec![ScopedOperation {
+                endpoint_id: Some("stored-ep".into()),
+                rule: ProxyOperationRule {
+                    method: "GET".into(),
+                    path_template: "/api/front_door/latest.jpg".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        },
+    )]);
+    let matching_stored = make_endpoint("stored-ep", "GET", "/api/{camera}/latest.jpg");
+    assert!(endpoint_visible(
+        &stored_scopes,
+        &make_service(matching_stored.clone(), 1, false),
+        &matching_stored
+    ));
+    let other_stored = make_endpoint("other-ep", "GET", "/api/{camera}/latest.jpg");
+    assert!(
+        !endpoint_visible(
+            &stored_scopes,
+            &make_service(other_stored.clone(), 1, false),
+            &other_stored
+        ),
+        "mismatched endpoint_id with nonzero producer generation stays hidden"
+    );
+    assert!(
+        endpoint_visible(
+            &stored_scopes,
+            &make_service(other_stored.clone(), 0, false),
+            &other_stored
+        ),
+        "without producer generation, identity fallback still applies the path test"
+    );
+
+    // Stored endpoint with exact path and parameter constraint (e.g. Google Sheets range) stays visible.
+    let sheets_ep = make_endpoint(
+        "sheets-read",
+        "GET",
+        "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+    );
+    let sheets_scopes = OperationScopes::from([(
+        "cameras-svc".into(),
+        AgentOperationScope {
+            revision: 1,
+            catalog_service_id: None,
+            operations: vec![ScopedOperation {
+                endpoint_id: Some("sheets-read".into()),
+                rule: ProxyOperationRule {
+                    method: "GET".into(),
+                    path_template: "/v4/spreadsheets/{spreadsheetId}/values/{range}".into(),
+                    path_parameter_constraints: BTreeMap::from([(
+                        "range".into(),
+                        ProxyPathConstraint::SheetsA1Range,
+                    )]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        },
+    )]);
+    assert!(endpoint_visible(
+        &sheets_scopes,
+        &make_service(sheets_ep.clone(), 1, false),
+        &sheets_ep
+    ));
+
+    // Hidden cases against GET /api/{camera}/latest.jpg:
+    let hidden_rules: &[(&str, ProxyOperationRule)] = &[
+        (
+            "different literal in trailing fixed segment",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door/thumb.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "different literal in leading fixed segment",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/v2/front_door/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "different method",
+            ProxyOperationRule {
+                method: "POST".into(),
+                path_template: "/api/front_door/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "literal rejected by segment grammar (colon)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door:reboot/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "literal rejected by segment grammar (whitespace)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front door/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "literal rejected by segment grammar (percent encoding)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front%20door/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "literal rejected by segment grammar (dotdot traversal)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/../latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "literal rejected by segment grammar (empty segment)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api//latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "renamed path variable instead of literal",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/{cam}/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "segment-count mismatch (extra segment)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door/sub/latest.jpg".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "segment-count mismatch (fewer segments)",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "rule carrying target_id",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/front_door/latest.jpg".into(),
+                target_id: Some("edge".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "explicit rule carrying path_parameter_constraints on exact path",
+            ProxyOperationRule {
+                method: "GET".into(),
+                path_template: "/api/{camera}/latest.jpg".into(),
+                path_parameter_constraints: BTreeMap::from([(
+                    "camera".into(),
+                    ProxyPathConstraint::MultiSegment,
+                )]),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (label, rule) in hidden_rules {
+        let scopes = explicit_scope(rule.clone());
+        assert!(
+            !endpoint_visible(&scopes, &camera_service, &camera_ep),
+            "{label} must stay hidden in endpoint_visible"
+        );
+        assert!(
+            !route_visible(
+                &scopes,
+                "cameras-svc",
+                None,
+                &camera_ep.method,
+                &camera_ep.path
+            ),
+            "{label} must stay hidden in route_visible"
+        );
+    }
+
+    // Narrowed rule carrying path_parameter_constraints stays hidden.
+    let constrained_narrow = explicit_scope(ProxyOperationRule {
+        method: "GET".into(),
+        path_template: "/api/hq/{camera}/latest.jpg".into(),
+        path_parameter_constraints: BTreeMap::from([(
+            "camera".into(),
+            ProxyPathConstraint::MultiSegment,
+        )]),
+        ..Default::default()
+    });
+    assert!(!endpoint_visible(
+        &constrained_narrow,
+        &multi_service,
+        &multi_ep
+    ));
+
+    // Repeated variables stay hidden even when narrowed with matching literals.
+    let repeated_ep = make_endpoint("rep", "GET", "/{a}/x/{a}");
+    let repeated_service = make_service(repeated_ep.clone(), 0, false);
+    for rule_path in ["/front/x/front", "/front/x/{a}"] {
+        let scopes = explicit_scope(ProxyOperationRule {
+            method: "GET".into(),
+            path_template: rule_path.into(),
+            ..Default::default()
+        });
+        assert!(
+            !endpoint_visible(&scopes, &repeated_service, &repeated_ep),
+            "repeated variable template must stay hidden for {rule_path}"
+        );
+    }
+    let repeated_verb_ep = make_endpoint("rep-verb", "GET", "/{a}/x/{a}:run");
+    let repeated_verb_service = make_service(repeated_verb_ep.clone(), 0, false);
+    let repeated_verb_scopes = explicit_scope(ProxyOperationRule {
+        method: "GET".into(),
+        path_template: "/front/x/{a}:run".into(),
+        ..Default::default()
+    });
+    assert!(!endpoint_visible(
+        &repeated_verb_scopes,
+        &repeated_verb_service,
+        &repeated_verb_ep
+    ));
+
+    // Direction is not reversed: a templated rule does not reveal a concrete spec endpoint.
+    let concrete_ep = make_endpoint("concrete", "GET", "/api/front_door/latest.jpg");
+    let concrete_service = make_service(concrete_ep.clone(), 0, false);
+    let templated_rule_scopes = explicit_scope(ProxyOperationRule {
+        method: "GET".into(),
+        path_template: "/api/{camera}/latest.jpg".into(),
+        ..Default::default()
+    });
+    assert!(!endpoint_visible(
+        &templated_rule_scopes,
+        &concrete_service,
+        &concrete_ep
+    ));
+
+    // Generic proxy discovery is unchanged.
+    let generic_ep = make_endpoint("generic", "POST", "/");
+    let generic_service = make_service(generic_ep.clone(), 0, true);
+    assert!(endpoint_visible(
+        &front_door_scopes,
+        &generic_service,
+        &generic_ep
+    ));
+    let empty_scopes = OperationScopes::from([(
+        "cameras-svc".into(),
+        AgentOperationScope {
+            revision: 1,
+            catalog_service_id: None,
+            operations: vec![],
+        },
+    )]);
+    assert!(!endpoint_visible(
+        &empty_scopes,
+        &generic_service,
+        &generic_ep
+    ));
+}
+
+#[test]
+fn multiple_applicable_scopes_require_every_scope_to_allow_templated_endpoint() {
+    use crate::services::mcp_service::{
+        McpDurableEndpointMetadata, McpToolEndpoint, McpToolService, McpToolSource,
+    };
+    use std::collections::HashMap;
+
+    let endpoint = McpToolEndpoint {
+        attachment_input: None,
+        async_operation: None,
+        target_id: None,
+        endpoint_id: "spec-cam".into(),
+        name: "camera_snapshot".into(),
+        description: None,
+        method: "GET".into(),
+        path: "/api/{camera}/latest.jpg".into(),
+        parameters: None,
+        request_body_schema: None,
+        request_content_type: None,
+        request_body_required: false,
+        response_description: None,
+        response: Default::default(),
+    };
+    let service = McpToolService {
+        workspace_destinations_pending: false,
+        service_id: "conn-1".into(),
+        service_name: "Cameras".into(),
+        service_slug: "cameras".into(),
+        description: None,
+        service_category: "connection".into(),
+        endpoints: vec![endpoint.clone()],
+        durable_endpoint_metadata: HashMap::from([(
+            endpoint.endpoint_id.clone(),
+            McpDurableEndpointMetadata {
+                operation_generation: 0,
+                ..Default::default()
+            },
+        )]),
+        source: McpToolSource::UserManaged {
+            user_service_id: "conn-1".into(),
+            catalog_service_id: Some("cat-1".into()),
+            effective_owner_id: "owner".into(),
+            node_id: None,
+            has_server_credential: false,
+        },
+        executable: true,
+        is_generic_proxy: false,
+        invalid_openapi_contract: false,
+        recommended_skills: vec![],
+        recommended_skill_refs: None,
+        skills_revision: None,
+        proxy_operation_policy: None,
+    };
+    let rule_scope = |path: &str| AgentOperationScope {
+        revision: 1,
+        catalog_service_id: Some("cat-1".into()),
+        operations: vec![ScopedOperation {
+            endpoint_id: None,
+            rule: ProxyOperationRule {
+                method: "GET".into(),
+                path_template: path.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    };
+
+    // Both applicable scopes allow the templated endpoint -> visible.
+    let both_allow = OperationScopes::from([
+        ("conn-1".into(), rule_scope("/api/front_door/latest.jpg")),
+        ("cat-1".into(), rule_scope("/api/front_door/latest.jpg")),
+    ]);
+    assert!(endpoint_visible(&both_allow, &service, &endpoint));
+    assert!(route_visible(
+        &both_allow,
+        "conn-1",
+        Some("cat-1"),
+        "GET",
+        "/api/{camera}/latest.jpg"
+    ));
+
+    // Only instance scope allows it -> hidden.
+    let only_instance = OperationScopes::from([
+        ("conn-1".into(), rule_scope("/api/front_door/latest.jpg")),
+        ("cat-1".into(), rule_scope("/api/front_door/thumb.jpg")),
+    ]);
+    assert!(!endpoint_visible(&only_instance, &service, &endpoint));
+    assert!(!route_visible(
+        &only_instance,
+        "conn-1",
+        Some("cat-1"),
+        "GET",
+        "/api/{camera}/latest.jpg"
+    ));
+
+    // Only catalog scope allows it -> hidden.
+    let only_catalog = OperationScopes::from([
+        (
+            "conn-1".into(),
+            AgentOperationScope {
+                revision: 1,
+                catalog_service_id: Some("cat-1".into()),
+                operations: vec![],
+            },
+        ),
+        ("cat-1".into(), rule_scope("/api/front_door/latest.jpg")),
+    ]);
+    assert!(!endpoint_visible(&only_catalog, &service, &endpoint));
+    assert!(!route_visible(
+        &only_catalog,
+        "conn-1",
+        Some("cat-1"),
+        "GET",
+        "/api/{camera}/latest.jpg"
+    ));
+}

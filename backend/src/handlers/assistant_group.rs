@@ -245,6 +245,12 @@ async fn group_response_for(
     Ok(response)
 }
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_group_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Start (or keep queued) the members a group has addressed.
 pub(crate) async fn advance(state: &AppState, owner: &str, group_id: &str) {
     advance_inner(state, owner, group_id, false).await;
@@ -274,7 +280,10 @@ async fn advance_inner(state: &AppState, owner: &str, group_id: &str, background
                 } else {
                     None
                 };
-                run_member_with_work(state, owner, &current, &agent_id, Some(work), false).await?;
+                box_group_future(|| {
+                    run_member_with_work(state, owner, &current, &agent_id, Some(work), false)
+                })
+                .await?;
             }
         }
         let durable = crate::services::assistant_wake_service::enabled(&state.db).await?;
@@ -300,7 +309,11 @@ async fn advance_inner(state: &AppState, owner: &str, group_id: &str, background
             }
             #[cfg(test)]
             crate::services::durable_wake_tests::after("member_taken").await;
-            match run_member_with_work(state, owner, &group, agent_id, None, durable).await {
+            match box_group_future(|| {
+                run_member_with_work(state, owner, &group, agent_id, None, durable)
+            })
+            .await
+            {
                 Ok(()) => {}
                 Err(AppError::Conflict(reason))
                     if durable
@@ -336,7 +349,7 @@ async fn advance_inner(state: &AppState, owner: &str, group_id: &str, background
     if let Err(error) = result {
         tracing::debug!(%error, "Group advance deferred");
     }
-    notify_followers(state, owner, group_id).await;
+    box_group_future(|| notify_followers(state, owner, group_id)).await;
 }
 
 /// Once a group is quiet, wake the NyxBot threads that posted work into it
@@ -487,6 +500,7 @@ async fn run_member_with_work(
         automation_work: work.clone(),
         automation_parent: None,
         execution_enrollment: false,
+        supervisor_parent: None,
         execution_parent: None,
         channel_context: None,
         capacity: None,
@@ -541,7 +555,7 @@ async fn run_member_with_work(
         since,
         newest,
         start.text.clone(),
-        start_server_turn(state, owner, start, Pool::Team { owner, limit }),
+        box_group_future(|| start_server_turn(state, owner, start, Pool::Team { owner, limit })),
     );
     let org_revision = if work.is_none() && agent.user_id != owner {
         Some(crate::models::org_membership::MemberUse {
@@ -1009,7 +1023,7 @@ async fn post_with_uploads(
     // stay bounded by NyxBot's event-turn guards and the hourly cap.
     groups::reset_hops(&state.db, owner, group_id).await?;
     groups::address_members(&state.db, owner, group_id, &addressed, &members).await?;
-    advance(state, owner, group_id).await;
+    box_group_future(|| advance(state, owner, group_id)).await;
     Ok((message, addressed))
 }
 

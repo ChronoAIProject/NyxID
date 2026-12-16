@@ -78,6 +78,12 @@ Endpoints marked **Auth: Required** require one of the above, subject to the rou
 Endpoints marked **Auth: Admin** require an authenticated user with `is_admin = true`.
 Endpoints marked **Auth: None** may still require a grant-specific credential in the request body, such as a refresh token.
 
+General-purpose Agent Keys can authenticate to [GET /api/v1/users/me?view=identity](#get-apiv1usersme)
+with `Authorization: Bearer <key>` or `X-API-Key: <key>`. This self-read
+has a dedicated minimal response. Delegated `account:read` GETs receive the
+existing account profile under the delegated-read policy. Other methods and
+subroutes under `/users/me` retain their own credential restrictions.
+
 **Service accounts** authenticate via OAuth2 Client Credentials Grant at `POST /oauth/token` and receive a Bearer token. Service account tokens include an `sa: true` claim and are restricted to proxy, LLM gateway, connections, providers, and delegation endpoints.
 
 ### Registered apps and account management
@@ -153,6 +159,13 @@ CLI text errors preserve the existing `Error: ...` line and append the accepted 
 ---
 
 ## Error Codes
+
+The [backend error registry](../nyxid-core/src/errors/mod.rs) owns numeric
+assignments, HTTP statuses and stable error keys. Use the response `error`
+key to distinguish assigned numeric collisions. In particular, billing and
+connect links share 11300–11304, and OAuth authority and security readiness
+share 12900. See [Machine error codes](MACHINE_NODES.md#d10-errors) for machine
+operations and live desktop control refusals.
 
 | Code | Key                        | HTTP Status | Description                              |
 |------|----------------------------|-------------|------------------------------------------|
@@ -324,7 +337,7 @@ See also [API_DISCOVERY.md](./API_DISCOVERY.md) for the operator workflow around
 
 #### POST /api/v1/auth/register
 
-Create a new user account.
+Create a password account when `EMAIL_AUTH_ENABLED` is enabled. With SMTP delivery configured and `AUTO_VERIFY_EMAIL` disabled, a newly created account receives a verification link. Duplicate registrations and already-redeemed invite codes receive the same response shape and guidance as a new registration.
 
 **Auth:** None
 
@@ -335,6 +348,8 @@ Create a new user account.
 | `email`        | string | Yes      | Valid email address                       |
 | `password`     | string | Yes      | 8-128 characters                          |
 | `display_name` | string | No       | User display name                         |
+| `invite_code`  | string | Conditional | Required when the invitation-code feature flag is enabled |
+| `from_mobile`  | boolean | No | Adds an app-return action to the verification page for the standard NyxID app |
 
 ```json
 {
@@ -349,12 +364,14 @@ Create a new user account.
 ```json
 {
   "user_id": "550e8400-e29b-41d4-a716-446655440000",
-  "message": "Registration successful. Please verify your email."
+  "message": "If a new account was created, check your inbox for a verification link.",
+  "email_verification_enabled": true
 }
 ```
 
+`email_verification_enabled` describes the instance's verification delivery mode. Delivery runs after account creation and may fail independently of registration. When the field is false, sign-in guidance is returned.
+
 **Errors:**
-- `1004 conflict` -- Email already registered
 - `1008 validation_error` -- Invalid email format or password length
 
 **Example:**
@@ -803,7 +820,7 @@ one transaction; concurrent redemption has one winner and failures leave no
 orphan grant. Mint/redeem are limited by source and issuer, including invalid-code
 attempts. Terminal status is `redeemed`, `cancelled`, `expired` or `revoked`;
 `can_revoke` indicates delivered credentials. The numeric error definitions are
-authoritative in `backend/src/errors/mod.rs`. Codes belong in neither URLs, logs,
+authoritative in `nyxid-core/src/errors/mod.rs`. Codes belong in neither URLs, logs,
 telemetry nor persistent browser storage.
 
 First-party access JWTs carry `sid`. Protected requests and refresh validate the
@@ -815,9 +832,51 @@ Legacy first-party tokens without `sid` retain their existing compatibility beha
 
 ---
 
+#### POST /api/v1/auth/resend-verification
+
+Request a fresh password-account verification email. This public recovery route
+accepts `email` (a valid address, at most 254 characters) and optional
+`from_mobile` (boolean, default false). It is available independently of the
+registration feature flag; delivery requires the configured registration SMTP
+mode. Unknown, inactive, verified, passwordless, deleting, and ineligible accounts
+receive the same HTTP 200 response:
+
+```json
+{"message":"If this account needs verification, a new link will be sent. Check your inbox."}
+```
+
+The route consumes shared MongoDB rate windows before looking up an account:
+five attempts per source IP per fixed minute, one per normalized email address
+per fixed minute, and five per normalized email address per fixed hour. Address
+normalization trims outer whitespace and lowercases the address. The same
+budgets apply to unknown addresses; rate-limited requests return HTTP 429,
+`rate_limited` (1005), with `Retry-After`. Only hashed keys enter the rate-window
+records. Invalid email addresses return HTTP 400 validation errors with the fixed
+message `Invalid email address`; diagnostics omit the submitted address.
+
+For an eligible active password account, issuance atomically replaces the hashed
+verifier and gives the new verifier a 24-hour expiry. Older links stop working;
+the new link is single-use. SMTP delivery remains asynchronous and best effort.
+A failed or lost delivery, or an expired link, can be recovered by requesting a
+new link after the rate limit permits it. Responses never disclose account
+existence, verification state, a verifier, or delivery success. Verification and
+sign-in remain separate actions.
+
 #### POST /api/v1/auth/verify-email
 
-Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute.
+Verify a user's email address by redeeming a one-time registration token. Newly issued tokens expire after 24 hours. Each source IP may attempt verification five times per minute. The verification link opens the frontend's `/verify-email/confirm` page. Confirming there sends the token to this endpoint. Sign-in remains a separate step using the ordinary browser or native session flow.
+
+The confirmation page reads the token fragment on arrival and when a different
+link opens in the same tab. It retains the fragment until verification succeeds,
+so reloading before confirmation preserves the link, and removes it after success.
+Each link resets confirmation and recovery feedback and requires an explicit
+**Verify email** click. Responses from an earlier link cannot update the current
+confirmation, its pending state or its URL.
+
+The browser's registration inbox guidance and unverified account settings offer
+**Resend verification email** through the public recovery endpoint above.
+Invalid or expired verification links offer an email-address form for the same
+recovery action. Requesting another message does not verify the email or sign in.
 
 **Auth:** None
 
@@ -842,8 +901,8 @@ Verify a user's email address by redeeming a one-time registration token. Newly 
 ```
 
 **Errors:**
-- `1000 bad_request` -- Missing or invalid token
-- `1003 not_found` -- Token not found or already used
+- `1000 bad_request` -- Invalid, expired or already-used token
+- `1005 rate_limited` -- Verification attempt budget exceeded
 
 **Example:**
 
@@ -1251,11 +1310,27 @@ new personal-data collection is required.
 
 #### GET /api/v1/users/me
 
-Returns the profile of the currently authenticated user.
+Returns the account profile or the explicitly requested Agent Key identity.
 
-**Auth:** Required
+**Auth:** Human session, permitted access token, delegated token with the exact
+`account:read` scope, or general-purpose Agent Key with `view=identity`.
 
-**Response (200):**
+Relying parties use a successful plain GET /users/me as proof of a human
+account, so Agent Keys keep the documented 403 there. For an Agent Key,
+specify `view=identity` exactly once. Other values and duplicate `view`
+parameters receive the same 403 as the plain GET. Send the Agent Key by
+itself, using a single authentication header.
+
+Allowed session and access-token requests, including delegated `account:read`
+GETs, receive the same full account profile for any value of `view` or with
+the parameter omitted. The delegated scope applies only
+to eligible non-upgrade GETs. A missing scope returns HTTP 403 with
+`details.reason: insufficient_scope`. Delegated HEAD, PUT and DELETE on this
+path return HTTP 403 with `details.reason: credential_type_unsupported`.
+When an account credential authenticates and `X-API-Key` is also present,
+the endpoint returns the existing HTTP 403 API-key credential refusal.
+
+**Account profile response (200), excerpt:**
 
 ```json
 {
@@ -1280,6 +1355,35 @@ independently of any linked social provider. Password hashes are never returned.
 curl http://localhost:3001/api/v1/users/me \
   -H "Authorization: Bearer <access_token>"
 ```
+
+**Agent Key response with `view=identity` (200, `Cache-Control: private, no-store`):**
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "credential_type": "agent_key",
+  "agent_key_id": "c6209c2b-13d8-4d1d-924a-af4f1ecfb230",
+  "scopes": ["proxy"],
+  "allow_all_services": false,
+  "allowed_service_ids": ["dc709071-a65e-428f-870e-9fd0e4aa29cc"],
+  "status": "active"
+}
+```
+
+The seven fields are required. `id` is the parent key's owner subject,
+including the organization subject for organization-owned keys.
+`agent_key_id` identifies the parent even when a login child authenticates.
+`scopes` and restricted `allowed_service_ids` summarize the live grants in
+sorted, deduplicated arrays. An unrestricted key returns
+`allow_all_services: true` with an empty ID array. This summary leaves the
+operation, approval and live-turn requirements in force. `active` describes
+admission for the current request.
+
+The opted-in GET returns HTTP 401 for invalid, expired or revoked Agent Keys.
+Credential-purpose and live-authority restrictions still apply. A configured
+per-agent rate limit uses the parent bucket for both parent and child credentials and returns HTTP
+429 when exhausted. Agent Key PUT, DELETE and profile subroutes retain their
+existing denials.
 
 ---
 
@@ -1510,6 +1614,9 @@ curl -X POST http://localhost:3001/api/v1/api-keys/a1b2c3d4-e5f6-7890-abcd-ef123
 #### GET /api/v1/services
 
 List all active downstream services. Supports optional filtering by service category.
+
+`services[].auth_method` returns the stored service value, and the effective
+template value follows the rules in [Catalog Endpoint Discovery](API_DISCOVERY.md#catalog-endpoint-discovery).
 
 **Auth:** Required
 
@@ -1835,6 +1942,7 @@ When `base_url`, `openapi_spec_url`, or `asyncapi_spec_url` changes on an HTTP s
 **Errors:**
 - `1002 forbidden` -- User is not admin and not the service creator
 - `1003 not_found` -- Service does not exist
+- `1004 conflict` -- Concurrent modification, pending identity reconciliation, or attempting to reactivate (`is_active: true`) while `deactivation_cleanup_pending_at` is still present
 - `1008 validation_error` -- Name empty or too long, description too long, base_url too long or SSRF-blocked, spec URL invalid, or no fields provided
 
 **Example:**
@@ -1851,6 +1959,8 @@ curl -X PUT http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890
 #### DELETE /api/v1/services/{service_id}
 
 Deactivate a downstream service (soft delete). Only admins or the original service creator can perform this action.
+
+In one `WriteConcern::majority()` transaction, deactivation sets `downstream_services.is_active = false`, records the durable `deactivation_cleanup_pending_at` marker on the service row, deactivates the associated OIDC `oauth_clients` row (when `oauth_client_id` is set, also incrementing `machine_external_security_revision`), and enqueues the `service_deleted` audit intent. Immediately after commit, NyxID drains active legacy `user_service_connections` rows for that service in bounded 500-row batches (clearing `credential_encrypted`, `secret_context_versions`, `credential_type`, and `credential_label`, setting `is_active = false`, and incrementing `state_version`) and clears `deactivation_cleanup_pending_at` once no active connections remain. If the process stops before the drain finishes, the periodic lifecycle cleanup worker resumes from `deactivation_cleanup_pending_at` automatically across replicas (stopping between batches on shutdown drain). Reactivating the service (`PUT /api/v1/services/{service_id}` with `is_active: true`) returns `409 Conflict` until `deactivation_cleanup_pending_at` is cleared. Calling `DELETE` on an already-inactive service returns the same `200` response, drains any pending cleanup marker, and records no additional `service_deleted` audit entry.
 
 **Auth:** Admin (or service creator)
 
@@ -2773,8 +2883,8 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `provider_config_id` | string   | Yes      | ID of the provider configuration                                         |
 | `required`           | boolean  | Yes      | If `true`, proxy fails when user has no token for this provider          |
 | `scopes`             | string[] | No       | Specific OAuth scopes this service needs from the provider               |
-| `injection_method`   | string   | Yes      | How to inject the token: `bearer`, `header`, or `query`                  |
-| `injection_key`      | string   | No       | Header name or query param. Defaults: `Authorization` (bearer), `X-API-Key` (header), `api_key` (query) |
+| `injection_method`   | string   | Yes      | Token injection method. Accepts `bearer`, `header`, `query`, or `path`.   |
+| `injection_key`      | string   | For `path` except `telegram-bot` | Header name, query parameter, or path prefix. |
 
 **Injection Method Defaults:**
 
@@ -2783,6 +2893,11 @@ Add a provider requirement to a service. The proxy will inject the user's token 
 | `bearer`            | `Authorization`         | Adds `Authorization: Bearer <token>`  |
 | `header`            | `X-API-Key`             | Adds `<injection_key>: <token>`       |
 | `query`             | `api_key`               | Appends `?<injection_key>=<token>`    |
+| `path`              | None (`bot` for `telegram-bot`) | Prepends `<injection_key><token>` as a segment of the forwarded path. |
+
+For `path`, supply a nonblank `injection_key` without whitespace, `/`, `\`, `?`,
+`#`, NUL, `..`, or `%`. NyxID sets the method to `path` and the key to `bot` for
+`telegram-bot` requirements.
 
 **Blocked Injection Keys:** The following header names are blocked for security: `host`, `authorization`, `cookie`, `set-cookie`, `transfer-encoding`, `content-length`, `connection`, `x-forwarded-for`, `x-forwarded-host`, `x-real-ip`.
 
@@ -3719,6 +3834,12 @@ List all user's keys (combined endpoint + key + service view) for existing human
 
 Get a single key's combined view for existing human/API-key/delegated callers. Service accounts receive a smaller nonsecret metadata response. CatalogEditor must use a catalog UUID returned by its `/keys` list; General/Curation must use an exact UserService UUID.
 
+For a [gated conversation Agent Key](AGENT_ISOLATION.md), the exact single-segment
+GET requires a live, non-stopped turn. The response is 200 when the key has the
+connection grant, 403 with `error_code: 9000` when the owner can read the
+connection but the key lacks the grant, and 404 when the connection is missing
+or invisible to the owner. The exception covers only the detail GET.
+
 **CatalogEditor auth:** platform-admin scope grant plus token/live `catalog:skills:read`. Existing role-based editors additionally require token/live `user-services:read` and global role permission `nyxid:catalog:skills:read` until an admin saves catalog scopes. The response contains `resource_type: "catalog_service"`. See [Platform catalog editors](SERVICE_ACCOUNTS.md#platform-catalog-editors) for scope setup and compatibility.
 
 **General/Curation SA auth:** `user-services:read` in both the token and live account scopes, an unexpired exact key read grant, and current SA-owner access. Curation accounts also require their live Curation grant. Slug access, HEAD, upgrades, and key writes are not included.
@@ -3930,7 +4051,7 @@ List user's service bindings.
 | `forward_access_token` | boolean | Forward the caller's access token |
 | `inject_delegation_token` | boolean | Inject a delegated NyxID token |
 | `delegation_token_scope` | string | Delegated token scope string |
-| `custom_user_agent` | string, omitted | Per-service User-Agent override |
+| `custom_user_agent` | string, omitted | Per-service User-Agent override; visible ASCII, spaces and tabs only, and writes containing other characters are refused |
 | `default_request_headers` | array, omitted | User-owned default request headers |
 | `ws_frame_injections` | array | WebSocket frame injection rules |
 | `created_at` | RFC 3339 string | Creation timestamp |
@@ -3979,6 +4100,14 @@ Deactivate a service binding.
 
 ### Third-party Connector Integration
 
+Service connect links are single use. `connect_links` stores string UUIDs
+and SHA-256 hashes of link tokens. Raw tokens appear only in the hosted URL
+and stay out of audit and logs. `expires_in` defaults to 900 seconds and is
+clamped to 60–3,600 seconds. Preview is public, rate-limited and read-only.
+Completion requires a human session with write authority for the link's owner. Provision through `unified_key_service` and serialize
+completion. OAuth state carries the link ID. Activate tools and emit
+`tools/list_changed` only after successful completion.
+
 Registered developer apps should use connect links for browser-based connector setup instead of inferring an attempt from changes to `/user-services`.
 
 For channel bot setup, see [Bot connection links](#bot-connection-links). Bot links use the same create-link, human-setup, and signed-notification pattern through separate endpoints.
@@ -4018,6 +4147,57 @@ Content-Type: application/json
 ```
 
 Treat `connect_url` as a single-use secret and hand it only to the browser. The authenticated app ID and display name are recorded on the link; a request-body `requested_by` value cannot override that identity.
+
+**Custom HTTP connections**
+
+Sessions, Agent Keys with `write` or `admin` scope and developer-app user tokens can supply exactly one of
+`service_slug` and `custom`. Delegated, relay and service-account tokens cannot
+create links. For a service outside the catalog, send a request like this.
+
+```http
+POST /api/v1/connect-links
+Authorization: Bearer <agent-key>
+Content-Type: application/json
+Idempotency-Key: 25a25f81-62a4-4308-a4ec-97c433a89c55
+
+{"custom":{"name":"Orders","endpoint_url":"https://api.example.com/v1","auth_method":"header","auth_key_name":"X-API-Key"}}
+```
+
+`name` is a nonempty display name up to 200 bytes. The endpoint follows the
+direct HTTP `POST /keys` destination policy, including DNS checks, and must be
+an absolute HTTP(S) URL without credentials, query or fragment. Use `bearer`,
+`basic`, `header`, `query` or `none`. Only `header` and `query` require and accept
+`auth_key_name`. The only other request fields are `requested_by`, `callback_url`
+and `expires_in`. Keep secrets out of this request. SSH, node routing and
+OpenAPI setup are available in Studio.
+
+Supply a unique `Idempotency-Key` for each custom attempt (1–128 visible ASCII
+characters). Reuse it with the same JSON on a lost response. NyxID derives
+the same token for that owner and calling key or app, stores only its hash and
+a body digest, and returns the original URL, ID and expiry even after a race.
+Changing the body returns 409. A replay never reopens a terminal link.
+Without the header each request starts an independent attempt.
+
+```sh
+nyxid connect --custom --name Orders --endpoint https://api.example.com/v1 \
+  --auth header --auth-key-name X-API-Key --idempotency-key 25a25f81-62a4-4308-a4ec-97c433a89c55
+```
+
+The CLI prints the hosted URL and waits unless given `--no-wait`. It generates
+a fresh key if omitted. Custom previews have `connect_method: "custom"`,
+`service_name`, `endpoint_url`, `auth_method`, `auth_key_name`, requester and app
+attribution and expiry. Treat all supplied text as untrusted. Review the host
+before submitting a credential. The human calls `POST /api/v1/connect-links/complete`
+with `token`, optional edited `name` and `credential` (omit for `none`). A different
+endpoint or auth method requires another link. Decline with
+`POST /api/v1/connect-links/cancel` and `token`. Only a human with write access to
+the original personal or organization owner can complete or decline.
+
+Custom links use `custom:<link-id>` in the catalog ID and slug slots, including
+lifecycle events. Use the completed `connected_service.id` and `.slug` for the
+actual connection. Creating a link grants no access. To authorize a restricted
+key, edit its allowed services in Studio and add the connection, preserving
+existing selections in `allowed_service_ids`.
 
 `scopes` is an optional array of additional OAuth scopes (default `[]`). Each entry may contain comma- or whitespace-separated scopes; NyxID trims and deduplicates them in order, preserving case. The shared OAuth scope limits apply across the entire request: at most 16 KiB before trimming or deduplication (including the spaces inserted between array entries), at most 256 bytes per scope, and only `[A-Za-z0-9._:/~+*=-]` characters. There is no scope-count cap. Scopes supplement the provider defaults for OAuth and RFC 8628 device-code flows; they do not replace defaults, and the provider decides which permissions to grant. Stored scopes survive provider denial and retry. OAuth initiation uses query parameters; proxy request-line limits and upstream authorization-URL limits can reject large scope lists below the parser's byte bound.
 
@@ -4215,13 +4395,20 @@ Read-only catalog of available service templates for users.
 
 #### GET /api/v1/catalog
 
-List all available service templates from the admin-managed catalog.
+List available service templates from the admin-managed catalog. See
+[catalog filters and pagination](API_DISCOVERY.md#catalog-endpoint-discovery).
 
 **Auth:** Session cookie, human access token, general `nyx_` or scoped/platform `nyxid_ag_` API key (via `X-API-Key` or `Authorization: Bearer`; no proxy scope required). Scheduled-invocation keys, service accounts, and relay tokens are rejected. Delegated tokens retain the existing exact `account:read` GET exception.
 
 #### GET /api/v1/catalog/{slug}
 
 Get a specific catalog template by slug.
+
+For a [gated conversation Agent Key](AGENT_ISOLATION.md), the exact single-segment
+GET requires a live, non-stopped turn. A visible template returns 200 and an
+invisible private template returns 404. Public templates are readable without a
+connection grant. Catalog listing, endpoint listing, and HEAD remain outside
+this exception.
 
 **Auth:** Session cookie, human access token, general `nyx_` or scoped/platform `nyxid_ag_` API key (via `X-API-Key` or `Authorization: Bearer`; no proxy scope required). Scheduled-invocation keys, service accounts, and relay tokens are rejected. Delegated tokens retain the existing exact `account:read` GET exception.
 
@@ -4385,7 +4572,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Connection enforcement:** An active `UserServiceConnection` is always required before proxying. For `connection` category services, the per-user encrypted credential is used. For `internal` category services, the service-level master credential is used. `provider` services are not proxyable.
 
-**Path validation:** Paths containing `..` or `//` are rejected to prevent path traversal attacks.
+**Path validation:** Proxy paths allow colons in path segments and percent-encoded valid UTF-8 text, and reject raw or nested percent-encoded traversal (`.`, `..`), `//`, `%2f`, backslashes, `?`, `#`, NUL/control characters, invalid UTF-8 sequences, and scheme/host injection (see [Path Traversal Prevention](SECURITY.md#path-traversal-prevention)).
 
 **Auth:** Required
 
@@ -6809,6 +6996,19 @@ curl -X DELETE http://localhost:3001/api/v1/admin/users/550e8400-e29b-41d4-a716-
 
 Query the audit log with server-side pagination, sorting, scoped search, and filtering. Entries default to reverse chronological order.
 
+Unfiltered lists include MongoDB's estimated total. Filtered lists use
+`has_more` and may omit a total. Set `include_total=true` to request an exact
+filtered count alongside the page, or use `GET /api/v1/admin/audit-log/count`.
+Global-search-only counts use one collection pass and the page uses the
+existing sort index. Exact turn queries scan only that turn in the same
+partial index for every sort. MongoDB sorts nonchronological results in
+memory and can spill to disk. Other narrowed queries retain normal index
+selection. The 30-second process-local cache holds event-type display options.
+
+If MongoDB reaches the query time limit, the list and count endpoints return
+HTTP 503 with `admin_usage_query_timeout` (12200). Retry the affected request.
+A separate count timeout leaves the displayed page available.
+
 **Auth:** Admin or operator
 
 **Query Parameters:**
@@ -6829,6 +7029,7 @@ Query the audit log with server-side pagination, sorting, scoped search, and fil
 | `created_to`     | string  | --            | Inclusive `YYYY-MM-DD` upper bound (UTC)                                                          |
 | `user_id`        | string  | --            | Legacy exact-match filter on the acting user ID                                                   |
 | `api_key_id`     | string  | --            | Legacy exact-match filter on the agent API key ID                                                 |
+| `turn_id`        | string  | --            | Exact [turn UUID](TURN_TRACE.md) for the list and count. All sort options apply to the list. |
 
 **Response (200):**
 
@@ -7696,8 +7897,8 @@ curl -X DELETE http://localhost:3001/api/v1/admin/users/user-uuid-here/roles/rol
 
 Platform-wide usage reports live under `/api/v1/admin/usage`
 (`GET /admin/usage`, `GET /admin/usage/analytics`,
-`GET /admin/usage/identities`, and `GET`/`PUT /admin/usage/workspace`). The
-full query and response contract is in
+`GET /admin/usage/analytics/batch`, `GET /admin/usage/identities`, and
+`GET`/`PUT /admin/usage/workspace`). The full query and response contract is in
 [BILLING_ANALYTICS.md](BILLING_ANALYTICS.md#api-and-reporting-semantics).
 
 **Auth:** Admin or Operator, or any user holding the
@@ -9267,17 +9468,20 @@ Public messages use `post:<conversation_id>` addresses. Agents use `POST /api/v1
 
 ## Channel bot health
 
-`GET /api/v1/channel-bots/{id}/health` returns metadata-only delivery diagnostics for anyone who can read the bot:
-- `diagnostics`: inbound, reply and webhook timestamps and errors, `subscription_state`, `consecutive_errors` and the stable `failure_reason`;
-- `mode` (`webhook` or `poll`);
-- the stable `recommended_action` (`none`, `reconnect`, `resubscribe`, `verify`, `wait_rate_limit`, `enable_billing`, `contact_admin`, `gateway`) and `recommended_action_text`;
-- `can_write`.
+`GET /api/v1/channel-bots/{id}/health` uses the caller's live owner access to
+select its response. Owners and organization Admins receive management
+diagnostics and recovery advice; Members and Viewers receive the status
+allowlist. The fields and authorization contract are defined in
+[Read projections](CHANNEL_BOT_RELAY.md#read-projections).
+Both platform-admin Health routes retain the full projection independently of
+`can_write`, which only indicates permission to perform owner recovery actions.
 
-Discord responses also include optional `discord_intake`: receiving side
+Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last
-authenticated inbound (binding-scoped for native intake). The admin health/list endpoints and
-NyxBot channel listing expose the same evidence. Native `selected` without a
+authenticated inbound (binding-scoped for native intake). The admin health/list endpoints
+retain this evidence. NyxBot channel listing includes its own Discord intake
+evidence under that listing's access rules. Native `selected` without a
 confirmed event is unconfirmed, not healthy; see [Discord intake health](CHANNEL_BOT_RELAY.md#discord-intake-health-and-failed-hand-overs-2328-2323).
 
 Unauthorized callers get the not-found shape.
@@ -9419,8 +9623,9 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `DELETE /api/v1/triggers/{id}`
 - `POST /api/v1/triggers/{id}/rotate-secret`
 - `POST /api/v1/triggers/{id}/rotate-delivery-secret` for webhook targets; returns a replacement `delivery_signing_secret` and `key_id` once.
-- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100).
-- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` to replay a retained encrypted envelope.
+- `GET /api/v1/triggers/{id}/deliveries?page=1&per_page=20` for metadata-only delivery history, newest first (`per_page` maximum 100). For a webhook destination, `webhook` contains the trigger label, destination origin, configuration `revision`, and `can_redeliver` for the current actor. The owner and organization admins can replay. Organization members and viewers can read delivery history.
+- `POST /api/v1/triggers/{id}/deliveries/{event_id}/redeliver` sends a retained encrypted envelope and returns the recorded result. Replay rejects expired records even before MongoDB removes them.
+- `POST /api/v1/triggers/{id}/deliveries/replay` is the first-party human replay operation used by native clients. It accepts `event_id`, `expected_revision` from `webhook.revision`, and `expected_attempts` from the selected delivery. Admission atomically fences the displayed configuration revision while claiming the selected attempt. Both replay routes return HTTP 409 for a retained pending envelope, including one claimed for automatic recovery. The first-party replay also returns HTTP 409 for a changed configuration or stale attempt count. After recovery settles, refresh the history to obtain the current attempt count. Replay preserves the configuration generation used by active automation runs, and a refused claim leaves its admission fence unchanged. Configuration changes after admission do not cancel its captured send. The response is the same recorded delivery result as `redeliver`.
 - `POST /api/v1/triggers/preview` with `{"schedule": ...}` returns a `description` and `next_runs` for a schedule specification.
 - `GET /api/v1/triggers/setup/{id}` returns the owner's pending NyxBot setup-link prefill for an automation form.
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
@@ -9507,7 +9712,8 @@ Event identity is taken from `X-NyxID-Event-Id`, then a top-level payload `event
 
 Delivery and dedup semantics depend on the target:
 
-- `webhook`: an atomic `trigger_deliveries` insert provides unique admission and durable dedup across replicas and restarts for as long as the delivery record is retained (`TRIGGER_DELIVERY_RETENTION_HOURS`, or 72 hours when retention is `0`); once MongoDB's TTL monitor has removed the expired record, the same event ID is admitted again. NyxID then returns `{"status":"accepted","event_id":"..."}` immediately and performs up to three bounded delivery attempts in the background. A sender retry returns `duplicate` even when delivery failed; use the delivery history and replay endpoint for recovery. Final failure creates a metadata-only audit event.
+- `webhook` records the event and reserves its first dispatch cycle in one transaction, then returns `{"status":"accepted","event_id":"..."}`. Sender retries return `duplicate` until MongoDB removes the record at expiry. Each cycle makes up to three bounded HTTP attempts. A completed failure is recorded immediately. Once the fleet is serving-ready for `triggers:webhook-outbox-v1`, the sweep can reclaim an interrupted pending row after 120 seconds and send the retained envelope with the current active webhook URL, signing secret and key ID. The claim fences the trigger configuration and the owner's erasure state. Delivery is at least once. A crash after the receiver accepts the request can produce a duplicate with the same event ID and `X-NyxID-Delivery-Id`. Receivers can use the [webhook delivery signing](#webhook-delivery-signing) contract to deduplicate.
+  The limit is five automatic dispatch cycles per event, including the initial reservation. An interrupted fifth cycle ends as `failed` with reason `abandoned`. Interrupted metadata-only rows end with `delivery_interrupted`. A missing, disabled or reconfigured non-webhook trigger yields `trigger_unavailable`, and accepted owner erasure yields `owner_erasure`. A retained envelope that fails decryption or validation yields `invalid_envelope`. Each terminal failure records a metadata-only audit. Owners can explicitly replay a retained terminal delivery.
 - `agent` and `notification`: ingress first takes a claim on the trigger and event ID in a shared MongoDB collection, so it applies across replicas. The claim lasts `CHANNEL_EVENT_DEDUP_TTL_SECS` (300 seconds by default). Delivery completes before the ingress response. On success the claim is committed and the event ID stays deduplicated for another `CHANNEL_EVENT_DEDUP_TTL_SECS`; on failure the claim is released so a retry can deliver. A repeat that arrives while a claim or committed entry is live returns `duplicate`, even if the claimed attempt later fails. Concurrent or cross-replica duplicates are possible, so senders should retry failures and consumers should remain idempotent.
 - `assistant`: ingress takes the same shared claim, then admits the run in one MongoDB transaction under a run ID derived from the trigger and event ID. A repeat returns `duplicate` while the claim or committed entry is live; after that, a repeat whose run is still retained in run history returns `accepted` without a second run or transcript event. Admission therefore does not depend on the claim lasting. See [Automations](NYXBOT_SCHEDULES.md#implementation-and-operations) for run-history retention.
 
@@ -9609,6 +9815,16 @@ again. With the authoring flag off or fleet readiness blocked, PUT returns
 HTTP 403 `org_agent_access_authoring_unavailable`. The Admin can still read
 the saved lists. See [organization specialist agents](ORG_AGENTS.md).
 
+## Assistant credit notice
+
+`GET /api/v1/assistant/nyxagent/credit-notice` requires a first-party human.
+Supply `agent_id` and either the existing `conversation_id` or a draft
+`model`. The private, non-cacheable response contains `level` (low,
+exhausted, sufficient or null), `available` (exact decimal string when low),
+`valid_for_ms` and `own_key`. A null level supplies no balance evidence.
+An ineligible route returns null. The read creates no financial state.
+See [personal credit notices](chat/08-nyxagent-engine.md#personal-credit-notices).
+
 ## Assistant setup handoff presentation
 
 The assistant conversation DTO and client-capability header are defined in the
@@ -9681,76 +9897,64 @@ turns with the flag enabled. Upgrade all replicas before enabling the flag.
 
 ## Remote Machines
 
-Owner routes require a first-party human session; API-key, service-account,
-delegated and relay credentials are rejected. Quote, create, resume and rekey
-also require the `experimental:remote-machines` flag and a ready platform
-configuration (see [ENV.md](ENV.md#remote-machine-runtime-funding-and-bootstrap-verification));
-pause and delete do not. A create, resume or rekey whose exact request was
-already accepted (same idempotency key and body) can be recovered while platform
-probes are unavailable; the flag check still applies.
-
-Create always requires an `Idempotency-Key` and the current policy
-acknowledgements (`policy_version`, `data_policy_version`,
-`acknowledge_shared_environment`). A free-slot create (`free_slot: true`) needs
-nothing more. A paid create or resume additionally requires an accepted
-`quote_id` and `accept_account_balance: true`.
-Request and response fields, profile/rate rules, bounded reads and deletion are
-specified in
-[Remote Machine source recovery and owner read contracts](REMOTE_NYX_MACHINE_FINAL_READ_CONTRACTS.md).
+Hosted Remote Machines are retired. Only the mobile compatibility list route
+remains mounted so released mobile clients do not error on boot; every other
+hosted Remote Machine and runtime-billing route is absent.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/v1/remote-machine-entitlement` | Entitlement and advisory billing preflight for a profile. |
-| POST | `/api/v1/remote-machine-quotes` | Quote a new Machine or the resume of an existing one. |
-| GET | `/api/v1/remote-machines` | Owner Machines, cursor-paged; `include_deleted=true` adds retained records. |
-| POST | `/api/v1/remote-machines` | Create a Machine: free slot, or paid from an accepted quote (`Idempotency-Key` required; see above). |
-| GET | `/api/v1/remote-machines/{machine_id}` | Machine detail. |
-| DELETE | `/api/v1/remote-machines/{machine_id}` | Delete the Machine and its workspace (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/actions` | Owner lifecycle action: `pause`, `resume`, `rekey` or `delete` (`Idempotency-Key` required). |
-| POST | `/api/v1/remote-machines/{machine_id}/rekey` | Fenced owner-authorized credential recovery (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/events` | Lifecycle events, `(created_at, _id)` seek cursor. |
-| GET | `/api/v1/remote-machines/{machine_id}/operations` | Lifecycle operations for the Machine. |
-| GET | `/api/v1/remote-machine-operations/{operation_id}` | One lifecycle operation. |
-| POST | `/api/v1/remote-machine-operations/{operation_id}/retry-delete` | Retry a failed deletion (`Idempotency-Key` required). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing` | Runtime billing detail (optional `run_id`, `offset`). |
-| GET | `/api/v1/remote-machines/{machine_id}/billing/runs` | Funded runtime runs. |
-| GET | `/api/v1/remote-machines/{machine_id}/usage` | Storage usage observations. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs` | External execution jobs on this Machine. |
-| GET | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/output` | Job output. |
-| POST | `/api/v1/remote-machines/{machine_id}/jobs/{job_id}/cancel` | Cancel a job. |
-| GET | `/api/v1/remote-machines/{machine_id}/grants` | External execution grants for this Machine. |
-| POST | `/api/v1/remote-machines/{machine_id}/confirmations/{id}/decision` | Decide a pending execution confirmation bound to this Machine. |
+| GET | `/api/v1/remote-machines` | First-party human session only. Always returns `200 {"machines":[],"next_cursor":null}` (query parameters are ignored). |
 
-Admin routes require a first-party human admin or operator for reads and an
-admin for writes; runtime rate writes also require the flag for the acting admin.
+### Saved logins
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/api/v1/admin/remote-machines/platform` | Platform configuration, controller health and investigations. |
-| GET | `/api/v1/admin/billing/runtime` | Runtime rates and their synchronization state. |
-| POST | `/api/v1/admin/billing/runtime/rates` | Stage a runtime rate. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/resync` | Retry rate synchronization. |
-| POST | `/api/v1/admin/billing/runtime/rates/{id}/retire` | Retire a rate. |
+`POST /api/v1/saved-logins/creations[?owner_id=…]` requires a first-party
+human acting for their active account or as a live admin of the selected
+active organization. The body is `{ "request_id": "...", "login": { ... } }`.
+The login object is the same write-only input used by
+`POST /api/v1/saved-logins`. The request ID has the form
+`v1.<issued-unix-ms>.<canonical UUIDv4>`. Issue times can be at most five
+minutes ahead of database time. See [D16](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password)
+for retry lifetime and form behavior.
 
-The managed workload calls `POST /api/v1/machines/managed/prepare` and
-`POST /api/v1/machines/managed/bootstrap` without a user credential; they accept
-only workload authentication (72 KiB body limit).
+| Status | Meaning |
+| --- | --- |
+| 201 | Created. Returns saved-login metadata. |
+| 200 | Exact replay. Returns current metadata for the original login. |
+| 400 or 403 | Invalid request or current authority refused. |
+| 409 `saved_login_create_conflict` | The request ID is already bound to a different input. |
+| 410 `saved_login_create_unavailable` | The ID is expired or its login has been deleted. |
+| 503 `saved_login_create_retry` | New authoring is unavailable or the outcome is unresolved. Retry with the same request ID. |
+
+During rollout an older replica can return 404 or 405. Retry the keyed route
+with the original request ID. The legacy POST creates an independent login per
+call. The ID-specific PUT atomically replaces a login.
 
 ## NyxBot CMA Sandbox management scope
 
-`GET /api/v1/assistant/nyxagent/sandboxes` lists only Sandboxes with a
-server-written creation record in this NyxID database. It requires a first-party
-human owner and the CMA feature flag. The response includes `sandboxes`,
-`next_cursor`, `occupied`, `limit`, `conflict`, and `inventory_complete`.
-`occupied` counts the owner's allocation across all pages, chats, roles, keys,
-and connection aliases; `limit` is `1`. Creating or logging into a Sandbox
-directly in CMA does not make it a NyxID-created resource.
+`GET /api/v1/assistant/nyxagent/sandboxes` lists both Sandboxes with a
+server-written creation record in this NyxID database (`created_via: "nyxid"`)
+and active personal Sandboxes verified live on the active catalog CMA deployment
+(`created_via: "cma"`). It requires a first-party human owner and the CMA
+feature flag. The response includes `sandboxes`, `next_cursor`, `occupied`,
+`limit`, `conflict`, and `inventory_complete`. `occupied` counts only the
+owner's NyxID-created allocation across all pages, chats, roles, keys, and
+connection aliases; `limit` is `1`. Personal Sandboxes created directly at CMA
+are linked without consuming this NyxID creation slot (`occupies_account_slot:
+false`). Foreign, shared, and organization Sandboxes are excluded.
 
-All management paths below use the prefix `/api/v1/assistant/nyxagent`; `{id}`
-is NyxID's local reference ID. Handlers require a first-party human, an active
-personal owner and `assistant:cma-sandboxes`. Delegated `account:read` is denied
-for every read, stream and upgrade path. Accepted lifecycle commands return
-`202` while pending; acknowledgement alone is not completion.
+All management paths below use the prefix `/api/v1/assistant/nyxagent`. For
+NyxID-created Sandboxes `{id}` is NyxID's local reference UUID; for linked CMA
+Sandboxes read routes (`GET /sandboxes/{id}` and `GET /sandboxes/{id}/events`)
+accept the remote CMA Sandbox ID after a live owner-authenticated personal
+ownership check. Handlers require a first-party human, an active personal owner
+and `assistant:cma-sandboxes`. Delegated `account:read` is denied for every
+read, stream and upgrade path. Accepted lifecycle commands return `202` while
+pending; acknowledgement alone is not completion. Mutating management routes
+(`PATCH /sandboxes/{id}`, `POST /sandboxes/{id}/commands`, `DELETE
+/sandboxes/{id}`) apply only to NyxID-created Sandboxes; targeting a live
+personal linked CMA Sandbox returns HTTP 409 (`Conflict: This Sandbox was
+created at CMA; manage it there`), while unknown, foreign, shared, or
+organization IDs stay concealed as HTTP 404 (`Sandbox not found`).
 
 Owner Sandbox DTOs on list, detail, label and command responses include the
 non-secret boolean `cancel_creation_available`. It is true only for a held,
@@ -9764,15 +9968,17 @@ treat an omitted field as false. List pages use one batched local creation
 lookup, and an unavailable upstream observation retains local eligibility in
 the unknown projection. No covered key or recovery material is returned.
 Commands revalidate current durable authority and generation before execution.
+For the optional `setup_requirement` on a pending creation, see
+[automatic reservation reconciliation](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
 
 | Method | Path | Behavior |
 | --- | --- | --- |
-| GET | `/sandboxes` | NyxID-created resources and account allocation status |
-| GET | `/sandboxes/{id}` | Live detail with durable unknown/pending facts |
-| PATCH | `/sandboxes/{id}` | Local label change bound to generation |
-| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity |
-| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation |
-| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events |
+| GET | `/sandboxes` | NyxID-created resources (`created_via: "nyxid"`), active linked personal CMA Sandboxes (`created_via: "cma"`), and NyxID account allocation status |
+| GET | `/sandboxes/{id}` | Live detail for a NyxID-created Sandbox (by local UUID, with durable unknown/pending facts) or a linked personal CMA Sandbox (by remote CMA Sandbox ID) |
+| PATCH | `/sandboxes/{id}` | Local label change bound to generation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| POST | `/sandboxes/{id}/commands` | `pause` or `revive`, bound to generation and one stable `Idempotency-Key`; `recover_creation` or eligible `cancel_creation`, bound to generation and the original creation identity (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| DELETE | `/sandboxes/{id}` | Retirement intent bound to generation and one stable `Idempotency-Key`; release only after exact retirement observation (NyxID-created Sandboxes only; linked CMA Sandboxes return HTTP 409) |
+| GET | `/sandboxes/{id}/events` | Bounded Sandbox lifecycle events for a NyxID-created or linked personal CMA Sandbox |
 | GET | `/cma-agents/{id}` | Exact Agent detail and safe profile |
 | GET | `/cma-agents/{id}/transcript` | Authoritative conversation turns and compatible flat messages |
 | GET | `/cma-agents/{id}/events/snapshot` | Agent event snapshot; the `cursor` query maps to CMA's `page_cursor` |
@@ -9785,12 +9991,36 @@ Commands revalidate current durable authority and generation before execution.
 `GET /api/v1/assistant/nyxagent/cma-sessions` is the read-only session-card
 projection described in [CMA session status cards](chat/12-cma-sessions.md).
 
-The same scope applies to Sandbox detail, label, lifecycle and event routes,
-Agent parent bindings, `nyxid__list_cma_resources`, and cached assistant context.
-External `discovered`, `claimed`, or `conflict` references are hidden and cannot
-be used to manage an external Sandbox. There are no Sandbox `claim` or
+`nyxid__list_cma_resources` lists both NyxID-created and active linked personal
+CMA Sandboxes (each tagged with `created_via: "nyxid" | "cma"`) and their live
+Agents (each tagged with `created_via`), bounded to 64 KiB per page (linked
+Sandboxes use a compact summary in this tool response and trailing linked
+entries are trimmed with `inventory_complete: false` if needed to stay within
+the bound). Agent registration, execution views, Desktop access, and
+`nyxid__cma_save_attachment` accept Agents in both NyxID-created Sandboxes and
+live-verified personal linked CMA Sandboxes, rechecking personal ownership on
+every effect without caching ownership across requests. Legacy local
+`discovered`, `claimed`, or `conflict` references remain hidden and cannot be
+used to manage an external Sandbox. There are no Sandbox `claim` or
 `unregistered` management endpoints. Raw CMA catalog proxy reads retain CMA's
-own response and may list other resources in the upstream account.
+own response and may list other resources in the upstream account. Mutating and
+creation calls on `/api/v1/proxy/s/cma/...` targeting an existing parent (`POST
+/api/v1/agents` with `sandbox_id` or `workspace_id`,
+`POST /api/v1/workspaces/{id}/agents`, `POST /api/v2/responses`,
+`POST /api/v2/agents/{id}/responses`, and Sandbox or Agent lifecycle, file,
+input, and control commands) accept either a NyxID-created Sandbox or any
+Sandbox on the active catalog CMA deployment whose live owner-authenticated read
+proves personal ownership by the caller. Missing, unauthorized, foreign, shared,
+organization, or unverified resources remain concealed as HTTP 404 `not_found`
+(`error_code: 1003`, `Not found: Sandbox not found`). Eligible Responses v2
+calls forward the body, `Idempotency-Key`, and `text/event-stream` response
+untouched (including `stream: false`, which CMA answers with HTTP 422
+`stream_required`). Parentless `POST /api/v1/sandboxes` and `POST /api/v1/agents`
+calls refused for a held NyxID account slot return HTTP 409 `conflict`
+(`error_code: 1004`) with the byte-pinned message `Conflict:
+cma_sandbox_account_slot_occupied` and `details` (`reservation_id`, `holding`,
+`created_at`, `release_condition`, `reason`, and per-holding `hint`). See [CMA
+refusal reference](chat/12-cma-sessions.md#refusal-reference).
 
 The Agent summaries in `nyxid__list_cma_resources` include nullable
 `last_known_response_id`, taken from an existing observed
@@ -9983,12 +10213,32 @@ activity agents, voice agents) carries `avatar` (or `null`). See
 
 ## Assistant skill review and image input
 
+The native personal-agent skill editor uses these staging routes:
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /api/v1/assistant/nyxagent/agents/{id}/skills/{skill_id}/draft` | Create or resume a draft for the selected attached pin. |
+| `PUT /api/v1/assistant/nyxagent/agents/{id}/learning/proposals/{proposal_id}/draft` | Save an edited draft at its expected revision. |
+
+See [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and-routes)
+for request fields, authorization, validation limits, revision fences and
+publication-review behavior.
+
 `GET /api/v1/assistant/nyxagent/conversations/{id}` accepts an optional `card`
 UUID alongside the existing `limit` and `before_seq` pagination parameters.
 It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+
+History `activities[]` entries (on both `conversation.active_turn.activities`
+and `messages[].activities`) include an optional, additive metadata-only
+`service_outcome` object (`{stage, downstream_status?, error_code?, operation?, connection_id?}`)
+for service tool calls. `connection_id` is omitted on personal and organization
+channel guest turns and otherwise included only when the caller's
+`nyx__search_tools` would show that connection's ID. See
+[Service tool outcomes](chat/08-nyxagent-engine.md#service-tool-outcomes) and
+[Activity history compatibility](chat/activity-history-compat.md).
 
 Authored skill tool results and proposal listings include `review_url`, an
 absolute link to `/assistant?c={conversation_id}&card={acknowledgement_id}`.
@@ -10022,7 +10272,7 @@ Tool service writes and publication require platform admin authority in Phase 1.
 
 Tools updates distinguish omission from JSON `null` for `supplier` and `import_source`: omit to retain, null to clear. `GET /api/v1/keys?include_tool_bindings=true` includes otherwise-hidden platform Tool bindings with the existing KeyResponse shape; default listing still hides them and includes BYOK rows. Owner, membership, restricted API-key and delegated read semantics are unchanged. Tools `limits` is null when `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND=0`, otherwise `{ rate_limit_per_second, burst }`.
 
-CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output formats prices as `Free` or `<credits> credits / <metric>`, limits as `<n>/s, burst <b>` or `none`, and topics as a comma-separated list. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
+CLI catalog creation requires `--endpoint-url` or `--twin-of` (otherwise the local error is `Catalog creation requires --endpoint-url or --twin-of`). Catalog updates support `--clear-supplier`, conflicting with `--supplier`. Tools table output follows the [price display rules](PLATFORM_KEYS_AND_INFERENCE.md#displaying-prices), formats limits as `<n>/s, burst <b>` or `none`, and lists topics separated by commas. `tools show` prints rows for each operation (name, method, path, risk, data scope, cost class). JSON output remains the raw response.
 
 ## Oracle pool lifecycle (unreleased)
 
@@ -10267,7 +10517,8 @@ native schemes (including reverse-DNS schemes with a path) are accepted;
 browser execution, content, local-file, and opaque schemes are rejected with
 the normal invalid-redirect error.
 Registration trims surrounding whitespace and stores the trimmed exact string;
-embedded tab/CR/LF are rejected. Execution requires the exact registered string
+embedded tab/CR/LF, other control characters and non-ASCII characters are
+rejected (percent-encode non-ASCII characters). Execution requires the exact registered string
 and rejects browser-normalized whitespace/control variants.
 
 An ordinary approval preserves the live consent's existing scopes, service
@@ -10626,8 +10877,7 @@ supplies execution authority. Existing default/built-in skills remain separate.
 ### Assistant built-in skills
 
 Platform administrators manage the ordered public Ornn default skill set. These
-configuration endpoints follow the admin-only profile-routes posture and are
-independent of the rollout flag. Mutations require a first-party human session;
+configuration endpoints are independent of the rollout flag. Mutations require a first-party human session;
 API keys, service accounts, delegated/relay tokens and OAuth-client tokens are
 refused.
 

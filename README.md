@@ -299,7 +299,7 @@ With a NyxID account, pick the workflow that matches what you want to build and 
 | Health / Readiness | [docs/HEALTH_READINESS.md](docs/HEALTH_READINESS.md) | Independent frontend/backend probe contracts and rollout |
 | AI Agent Playbook | [docs/AI_AGENT_PLAYBOOK.md](docs/AI_AGENT_PLAYBOOK.md) | Start here for agent integration |
 | Architecture | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System design and data flows |
-| Service Monitoring | [docs/SERVICE_MONITORING.md](docs/SERVICE_MONITORING.md) | Scoped chrono-probe status, owner configuration, and explicit checks |
+| Service Monitoring | [docs/SERVICE_MONITORING.md](docs/SERVICE_MONITORING.md) | Scoped chrono-probe checks and private per-Pod background-worker metrics |
 | API Reference | [docs/API.md](docs/API.md) | Full endpoint documentation |
 | Credential Nodes | [docs/NODE_PROXY.md](docs/NODE_PROXY.md) | NAT traversal setup |
 | MCP Integration | [docs/MCP_DELEGATION_FLOW.md](docs/MCP_DELEGATION_FLOW.md) | MCP protocol details |

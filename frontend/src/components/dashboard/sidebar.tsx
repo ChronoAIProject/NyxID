@@ -91,6 +91,7 @@ export const ADMIN_NAV = [
   { to: "/admin/users", icon: Users, label: "Users" },
   { to: "/admin/invite-codes", icon: Ticket, label: "Invite Codes" },
   { to: "/admin/feature-flags", icon: Flag, label: "Feature Flags" },
+  { to: "/admin/assistant/model-policy", icon: Bot, label: "Model policy" },
   { to: "/admin/assistant/system-skills", icon: Bot, label: "Built-in skills" },
   { to: "/admin/assistant/skill-templates", icon: Bot, label: "Learn catalog" },
   { to: "/admin/upload-retention", icon: HardDrive, label: "Upload retention" },
@@ -142,7 +143,7 @@ export function getVisibleAdminNav(
         (item.to === "/admin/feature-flags" && canReadFeatureFlags(user)),
     );
   }
-  return ADMIN_NAV.filter(
+  return ADMIN_NAV.filter((item) => item.to !== "/admin/assistant/model-policy" || (canAdminWrite(user) && userHasFeature(user, FEATURE_FLAG.ASSISTANT_MODEL_POLICY))).filter(
     (item) =>
       ![
         "/admin/platform-credentials",

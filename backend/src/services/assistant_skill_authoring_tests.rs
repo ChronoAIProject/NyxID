@@ -1,6 +1,9 @@
 #[path = "assistant_skill_authoring_tests/historical.rs"]
 mod historical;
 
+#[path = "assistant_skill_authoring_tests/runtime_chain.rs"]
+pub(crate) mod runtime_chain;
+
 use super::*;
 use crate::{
     models::{
@@ -27,6 +30,9 @@ pub(crate) mod recovery;
 
 #[path = "assistant_skill_authoring_meta_lifecycle_tests.rs"]
 mod meta_lifecycle;
+
+#[path = "assistant_skill_authoring_tests/editor.rs"]
+mod editor;
 
 pub(crate) fn input(agent: &str) -> Value {
     json!({"scope":{"status":"complete","omissions":[]},"agent":agent,"name":"weekly-review","description":"Prepare a weekly review", "skill_md":"# Weekly review\n1. Check outstanding work.\n2. Write a concise report.","files":[{"path":"references/checklist.md","content":"Verify dates before publishing."}]})

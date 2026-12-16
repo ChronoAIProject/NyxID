@@ -15,6 +15,17 @@ selection and organization model consent cannot be borrowed by an idle request.
 An admission captured in a live turn always retains its same-turn and Stop
 fence through final dispatch, independently of the rollout flag.
 
+While the live-turn gate applies, a conversation Agent Key can read one
+connection with `GET /api/v1/keys/{id}` and one catalog template with
+`GET /api/v1/catalog/{slug}`. Each route requires a live, non-stopped turn and
+one non-empty path segment after the collection name. The connection read
+requires the key's effective service grant. Catalog visibility applies to the
+template, and public templates are readable without a connection grant.
+HEAD, writes, catalog listing, connection authorization, catalog endpoint
+listing, trailing slashes, and deeper paths remain outside these exceptions.
+See the [connection detail](API.md#get-apiv1keysid) and
+[catalog detail](API.md#get-apiv1catalogslug) contracts.
+
 ## Login Credentials Bound to a Key
 
 `nyxid login --agent-key` enrolls a CLI profile through explicit human approval in the web console or the mobile app's QR flow. The operator chooses an existing eligible personal/org key or creates a limited key. Each login receives its own `api_key_credentials` child secret; the parent key's primary secret is never recovered, displayed, or silently rotated. New keys also use child credentials, with their undisclosed primary secret discarded.
@@ -24,6 +35,19 @@ Authentication resolves the live parent key for scopes, service/node restriction
 `whoami` and `status` identify Agent Key authentication. `logout` revokes only the calling child and clears the profile; individual credentials can also be revoked in the key detail page's Login credentials section. The profile holds a protected `token`, an `auth_kind` marker, and safe `agent_key.json` metadata, with no human refresh token. Rejected credentials never refresh or prompt for account login. Abandoned approved exchanges are revoked after their 60-second delivery window by poll/preview cleanup or the configured background sweep.
 
 Login credential labels combine the sanitized client hostname and requested profile (up to 96 characters), so separate profiles on one machine remain identifiable. Public preview exposes request context and status only; key metadata is available through authenticated selection and self routes or credential delivery. Approval, denial, and delivery audits retain the actor's IP and user agent, with the request ID linking the events. A failed expiry cleanup is logged and retained for retry while the sweep continues processing other exchanges.
+
+### Agent Key self identity
+
+`GET /users/me?view=identity` accepts authenticated general-purpose Agent Keys
+and their login children. Plain `GET /users/me` and other `view` values return
+HTTP 403 for Agent Keys. The [minimal response](API.md#get-apiv1usersme)
+identifies the parent and its owning subject. It reports the effective grants
+of that key only. Allow-all mode omits service IDs, and the scope and service lists remain
+ceilings on execution. The exact GET exception for conversation keys still
+requires the applicable organization and live-turn authority.
+
+Eligible delegated `account:read` GETs continue to receive the full account
+profile described in the [API reference](API.md#get-apiv1usersme).
 
 ### Channel list credential boundaries
 
@@ -147,11 +171,9 @@ The indexed expansion query only runs for restricted, opted-in keys.
 
 Ownership remains authoritative: a personal platform row cannot be selected for
 an org key, and expansion never includes a different owner's rows. Version 0.20
-includes explicit platform bindings in the auto-connected grant. Human and delegated key listing,
-Agent Key login delivery (login options), and device-code approval/onboarding for
-the acting person's own account invoke shared provisioning, which may idempotently
-create org-owned auto-connected rows only through that person's own active
-Member/Admin memberships with `can_proxy()` and explicit platform-key grants.
+includes explicit platform bindings in the auto-connected grant. See
+[personal and org provisioning](PLATFORM_KEYS_AND_INFERENCE.md#personal-and-org-provisioning)
+for the callers of shared provisioning and the owner boundary for each flow.
 The 0.19.0 guarantee remains: org-targeted device approval/onboarding resolves
 existing org services and never provisions rows for the target org as a side effect
 of targeting. These rows appear as
@@ -417,7 +439,7 @@ All changes are additive. No breaking changes for existing users:
 |---|---|
 | `backend/src/mw/auth.rs` | AuthUser with api_key_id, scopes, rate limits |
 | `backend/src/mw/rate_limit.rs` | PerAgentRateLimiter (token bucket) |
-| `backend/src/models/agent_service_binding.rs` | Credential override model |
+| `nyxid-core/src/models/agent_service_binding.rs` | Credential override model |
 | `backend/src/services/agent_binding_service.rs` | Binding CRUD + lookup |
 | `backend/src/services/proxy_service.rs` | resolve_agent_credential_override() |
 | `backend/src/handlers/agent_bindings.rs` | Binding REST endpoints |

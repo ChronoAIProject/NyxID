@@ -29,6 +29,8 @@ import { Notice, WorkspacePage } from "../../components/workspace/WorkspaceUI";
 import { ApiError } from "../../lib/api/ApiError";
 import { servicesApi } from "../../lib/api/servicesApi";
 import { getFrontendUrl } from "../../lib/env";
+import { getAuthEpoch } from "../../lib/auth/authEpoch";
+import { localizedError } from "../../i18n/localizedError";
 import type { WorkspaceNavigationProp } from "../../app/navigationTypes";
 import { useWorkspaceBack } from "../../app/WorkspaceHeader";
 import { radius, spacing, typeScale } from "../../theme/designTokens";
@@ -55,6 +57,9 @@ import { PluginConnectionHistory } from "../plugins/PluginConnectionHistory";
 
 import { useServiceOAuth } from "./useServiceOAuth";
 import { oauthOutcomeCopy } from "./serviceOAuthModel";
+import { ServiceMonitoringCard } from "./console/ServiceMonitoringCard";
+import { createConsoleActivation } from "./console/consoleActivation";
+import { advancedConnectionDestination } from "./console/advancedConnectionDestination";
 
 const ROOT = ["workspace", "services"] as const;
 const messageOf = (cause: unknown) =>
@@ -88,7 +93,10 @@ export function ServicesScreen({
     initialConnectionId,
   );
   const [adding, setAdding] = useState<CatalogEntry>();
-  const [busy, setBusy] = useState(false);
+  const [connectionBusy, setBusy] = useState(false);
+  const [monitoringBusy, setMonitoringBusyState] = useState(false);
+  const [monitoringEditing, setMonitoringEditing] = useState(false);
+  const busy = connectionBusy || monitoringBusy;
   const [writing, setWriting] = useState(false);
   const [error, setError] = useLocalizedState<string>();
   const [notice, setNotice] = useLocalizedState<string>();
@@ -102,6 +110,13 @@ export function ServicesScreen({
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [credentialEditorOpen, setCredentialEditorOpen] = useState(false);
   const actionLock = useRef(false);
+  const monitoringLock = useRef(false);
+  const setMonitoringBusy = useCallback((value: boolean) => {
+    monitoringLock.current = value;
+    setMonitoringBusyState(value);
+  }, []);
+  const screenAuthority = useRef(createConsoleActivation(getAuthEpoch, false));
+  screenAuthority.current.update(focused && AppState.currentState === "active");
   const launchedCatalog = useRef(false);
   const connections = useQuery({
     queryKey: [...ROOT, "connections"],
@@ -123,6 +138,22 @@ export function ServicesScreen({
     retry: false,
   });
   const detailSlug = detail.data?.catalog_service_slug;
+  useEffect(() => {
+    const activation = screenAuthority.current;
+    activation.mount();
+    const removeBlur = navigation.addListener("blur", () =>
+      activation.update(false),
+    );
+    const subscription = AppState.addEventListener("change", (state) =>
+      activation.update(state === "active" && navigation.isFocused()),
+    );
+    return () => {
+      removeBlur();
+      subscription.remove();
+      activation.dispose();
+    };
+  }, [navigation]);
+
   useEffect(() => {
     navigation.setOptions({
       title: selectedId
@@ -175,7 +206,7 @@ export function ServicesScreen({
   }, [focused]);
 
   function closeDetail() {
-    if (actionLock.current) return;
+    if (actionLock.current || monitoringLock.current) return;
     setSelectedId(undefined);
     setAdding(undefined);
     setError(undefined);
@@ -186,11 +217,18 @@ export function ServicesScreen({
   useWorkspaceBack({
     // A dedicated setup route already has native history. Guard it only while
     // writing; a local detail screen must instead consume its own Back action.
-    active: onClose ? busy : Boolean(selectedId) || Boolean(adding),
+    active: onClose
+      ? busy || monitoringEditing
+      : Boolean(selectedId) || Boolean(adding),
     defaultRole: onClose ? "back" : "menu",
-    disabled: writing,
+    disabled: writing || monitoringBusy,
     discardOnClose:
-      formDirty || Boolean(replacement)
+      monitoringEditing
+        ? {
+            title: translateApp("Discard monitoring changes?"),
+            message: translateApp("Your unsaved monitoring changes will be lost."),
+          }
+        : formDirty || Boolean(replacement)
         ? {
             title: translateApp("Discard connection changes?"),
             message: translateApp(
@@ -206,7 +244,7 @@ export function ServicesScreen({
   });
 
   async function run(action: () => Promise<void>, criticalWrite = true) {
-    if (actionLock.current) return;
+    if (actionLock.current || monitoringLock.current) return;
     actionLock.current = true;
     setBusy(true);
     setWriting(criticalWrite);
@@ -373,16 +411,59 @@ export function ServicesScreen({
       (!entry ||
         (supportsCredentialForm(entry) &&
           !entry.token_exchange_credential_fields?.length));
-    const openWeb = (target: "overview" | "advanced") =>
+    const openWebOverview = () =>
       run(async () => {
         const url = new URL(
           `/keys/${encodeURIComponent(selectedId)}`,
           validateBrowserUrl(getFrontendUrl()),
         );
-        url.searchParams.set("tab", target);
+        url.searchParams.set("tab", "overview");
         await WebBrowser.openBrowserAsync(url.href);
         await reload();
       }, false);
+    const advanced = connection && advancedConnectionDestination(connection);
+    function openAdvanced() {
+      if (!advanced || !connection) return;
+      const guard = screenAuthority.current.capture();
+      const epoch = getAuthEpoch();
+      const frontend = getFrontendUrl();
+      void run(async () => {
+        guard();
+        const latest = await servicesApi.connection(
+          connection.id,
+          undefined,
+          guard,
+        );
+        guard();
+        if (
+          advancedConnectionDestination(latest) !== advanced ||
+          getFrontendUrl() !== frontend
+        ) {
+          throw localizedError(
+            "Connection permissions changed. Refresh the connection before continuing.",
+          );
+        }
+        const url = new URL(
+          `/keys/${encodeURIComponent(latest.id)}`,
+          validateBrowserUrl(frontend),
+        );
+        url.searchParams.set(
+          "tab",
+          advanced === "details" ? "overview" : "advanced",
+        );
+        const result = await WebBrowser.openBrowserAsync(url.href);
+        // iOS can dismiss its in-app browser without a foreground transition.
+        // For Android the AppState listener refreshes when the app returns.
+        if (
+          result.type !== "opened" &&
+          getAuthEpoch() === epoch &&
+          AppState.currentState === "active" &&
+          navigation.isFocused()
+        ) {
+          await reload();
+        }
+      }, false);
+    }
     // Removal is irreversible, so it is confirmed in a system alert. A shared
     // provider grant (11500) switches the next confirmation to token-only.
     const confirmRemoval = (target: ServiceConnection) =>
@@ -487,11 +568,31 @@ export function ServicesScreen({
           disabled={busy}
           onPress={(index) => {
             const value = managementTabs[index]?.id;
-            if (!value) return;
-            setManagementTab(value);
-            setReplacement("");
-            setCredentialEditorOpen(false);
-            setTokenOnlyRemoval(false);
+            if (
+              !value ||
+              value === managementTab ||
+              actionLock.current ||
+              monitoringLock.current
+            )
+              return;
+            const select = () => {
+              setManagementTab(value);
+              setReplacement("");
+              setCredentialEditorOpen(false);
+              setTokenOnlyRemoval(false);
+            };
+            if (!monitoringEditing) {
+              select();
+              return;
+            }
+            Alert.alert(
+              t("Discard monitoring changes?"),
+              t("Your unsaved monitoring changes will be lost."),
+              [
+                { text: t("Cancel"), style: "cancel" },
+                { text: t("Discard"), style: "destructive", onPress: select },
+              ],
+            );
           }}
           style={styles.tabs}
         />
@@ -570,7 +671,7 @@ export function ServicesScreen({
                     supportsManagedOAuth(entry) &&
                     !connection.credential_missing
                       ? void run(() => authorize(connection, entry, true))
-                      : void openWeb("overview")
+                      : void openWebOverview()
                   }
                 />
               ) : null}
@@ -582,12 +683,28 @@ export function ServicesScreen({
                   label={translateApp("Repair connection in Web")}
                   tone="action"
                   disabled={busy}
-                  onPress={() => void openWeb("overview")}
+                  onPress={() => void openWebOverview()}
                 />
               ) : null}
             </SettingsGroup>
             {connection.error_message && (
               <Notice message={connection.error_message} tone="error" />
+            )}
+            {connection.service_type === "http" && !restricted && !detail.isError && (
+              <ServiceMonitoringCard
+                key={connection.id}
+                serviceId={connection.id}
+                active={focused && foreground}
+                parentBusy={connectionBusy}
+                canAct={() =>
+                  !actionLock.current &&
+                  navigation.isFocused() &&
+                  AppState.currentState === "active"
+                }
+                captureScreenAuthority={() => screenAuthority.current.capture()}
+                onEditingChange={setMonitoringEditing}
+                onBusyChange={setMonitoringBusy}
+              />
             )}
             {connection.service_type === "ssh" && (
               <SettingsGroup
@@ -754,7 +871,7 @@ export function ServicesScreen({
                       "Review or change these permissions in NyxID Web, then return here.",
                     )}
                     disabled={busy}
-                    onPress={() => void openWeb("overview")}
+                    onPress={() => void openWebOverview()}
                   />
                 ) : null}
               </SettingsGroup>
@@ -871,14 +988,20 @@ export function ServicesScreen({
               title={translateApp("More settings")}
               inset={false}
               footer={translateApp(
-                "Configure routing, endpoints, request headers and other service settings in NyxID Web. These settings are not edited in the mobile app yet.",
+                "Review routing, endpoints, request headers and other settings for this connection in NyxID Web.",
               )}
             >
               <SettingsRow
-                label={translateApp("Open advanced settings in Web")}
+                label={
+                  advanced === "details"
+                    ? t("View connection details in Web")
+                    : advanced === "edit"
+                      ? t("Edit advanced settings in Web")
+                      : t("View advanced settings in Web")
+                }
                 tone="action"
-                disabled={busy}
-                onPress={() => void openWeb("advanced")}
+                disabled={busy || !focused || !foreground || detail.isError}
+                onPress={openAdvanced}
               />
             </SettingsGroup>
             {replaceable && (

@@ -58,6 +58,10 @@ commands. Upgrade all admission replicas for those forms to work consistently.
 
 ## Protected organization use and connecting a personal account
 
+`assistant_service_execution::instruction::owner_instruction` verifies the
+server-issued instruction provenance. Keep `ConfirmationNeed.org_instruction`
+independent of the mode and webhook floors.
+
 The org rule activates with `assistant:org-instruction-v1` after deployment readiness. It covers NyxBot and personal specialists, including shared personal-specialist execution after its existing sharing ACL. Agent ownership comes from the agent owner's actual UserType; org-owned specialists retain their existing contract. Platform bindings, auto-provisioned services and NyxBot's model transport, including initial generation and compaction, retain their existing behavior.
 
 A new server-owned `owner_instruction_version: 1` is minted only at first-party owner UI admission or verified private owner-channel admission. It binds the exact connection, actor, key, conversation, live turn and expiry. Existing `explicit` and `selection_source: owner` records alone are insufficient. API/delegated input, automation text, guest/group/channel-group messages and model `_nyxid_via` never mint it. A card-derived selection must still consume its exact single-use card. Selecting one org connection never authorizes its sibling or a pool's other members.
@@ -125,7 +129,11 @@ provider file, response-management or other resource routes.
 ## Model bootstrap and turn consent
 
 Raw stateless inference on a conversation key has one honest bounded contract:
-an organization card says **Use connection / model for this turn**. Allow consumes
+an organization card says **Use connection / model for this turn**. It uses
+the [NyxBot card labels](chat/09-nyxbot-orchestrator.md#7-native-tools) for
+NyxID profiles and authorized platform display names and preserves punctuation
+in bounded provider model names.
+Allow consumes
 the card once and installs a server-persisted grant for the current resumed turn,
 exact connection/owner/provider/model/endpoint, semantic headers, configuration,
 credential generation and original server-admitted input. Model/tool/model rounds

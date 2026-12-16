@@ -366,8 +366,24 @@ Deploy a node agent on a machine that can reach the SSH target. The node agent c
 5. Raw SSH bytes flow through `ssh_tunnel_data` messages between client and node
 
 **Web terminal:**
+
+The web connection and service detail pages and the direct terminal route check
+that the linked catalog SSH service is active and has at least one allowed
+principal. Terminal sessions support certificate mode with certificate
+authentication enabled and [node-key mode](SSH_NODE_KEY_AUTH.md) with a key on
+the credential node. Proxy-only mode supports CLI tunneling. The browser uses
+the known connection's mode when available, and reads certificate settings
+and allowed principals from the catalog service. The Terminal action explains
+loading, lookup failures, and unavailable configurations on hover, focus, or
+tap. NyxID resolves routing and access when the session opens.
+
+A terminal bookmark can include a return link to Connection Details. If that
+optional connection is missing or inaccessible, the terminal uses the catalog
+configuration and its Close action returns to AI Services. A connection
+identified by the service configuration still requires a successful lookup.
+
 1. Browser opens WebSocket to `GET /api/v1/ssh/{service_id}/terminal`
-2. NyxID generates ephemeral credentials and sends `web_terminal_open` to the node
+2. NyxID sends `web_terminal_open` to the node with ephemeral credentials in certificate mode or the service slug in node-key mode
 3. The node agent spawns `ssh` inside a PTY and bridges PTY I/O through WebSocket
 4. Terminal input/output flows as `web_terminal_data` messages
 

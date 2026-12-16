@@ -131,3 +131,25 @@ it("refreshes pristine settings and retains a dirty confirmation choice", async 
   view.rerender(<MachineSettings node={{ ...node, machine_confirm: "none" }} canManage />);
   expect(confirmation).toHaveTextContent("Confirm changes");
 });
+
+it("discards the confirmation and saved-login drafts together, including after a refresh", async () => {
+  const view = render(<MachineSettings node={node} canManage />);
+  const confirmation = screen.getByRole("combobox", { name: "Owner confirmation" });
+  const typing = screen.getByRole("switch", { name: "Allow saved-login typing on this machine" });
+  const user = (await import("@testing-library/user-event")).default.setup();
+  await user.click(confirmation);
+  await user.click(screen.getByRole("option", { name: "Confirm every operation" }));
+  await user.click(typing);
+  view.rerender(<MachineSettings node={{ ...node, machine_confirm: "changes" }} canManage />);
+  expect(confirmation).toHaveTextContent("Confirm every operation");
+  await user.click(screen.getByRole("button", { name: "Discard" }));
+  expect(confirmation).toHaveTextContent("Confirm changes");
+  expect(typing).not.toBeChecked();
+  expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("omits the desktop link from the overview of a browser-only node", () => {
+  render(<MachineNodeOverview node={{ ...node, machine: { ...node.machine!, computer: false, browser: true } }} />);
+  expect(screen.queryByRole("link", { name: "Open live desktop" })).toBeNull();
+});

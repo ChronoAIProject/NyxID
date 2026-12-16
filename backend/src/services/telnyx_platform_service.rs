@@ -731,12 +731,12 @@ mod tests {
             None,
             reqwest::header::HeaderMap::new(),
             ProxyBody::Buffered(Some(Bytes::from_static(b"{}"))),
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &super::super::provider_token_exchange_service::TokenExchangeCache::new(),
             &super::super::cloud_response_cache::CloudResponseCache::new(0),
-            vec![],
+            vec![].into(),
             permit,
         )
         .await;

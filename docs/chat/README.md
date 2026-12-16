@@ -12,6 +12,7 @@ Each verified upstream contract wins over prose. If the deployed or pinned upstr
 1. [Architecture](01-architecture.md) defines default NyxAgent, retained typed `NyxIdChat`, flag-gated stateless Direct, legacy history-only compatibility, ownership, authentication, and the Aevatar cutover gate.
 2. [Wire contract](02-wire-contract.md) specifies every browser call for all implemented engines, strict bodies, legacy read/delete resources, actor `/state`, fences, and retries.
 3. [NyxAgent engine](08-nyxagent-engine.md) is the normative request, persistence, credential, recovery, and Stop contract, verified against NxyAgent `58f647e4`.
+   - [Model policy](14-model-policy.md) defines model choices and Auto routes.
    - [NyxBot orchestrator](09-nyxbot-orchestrator.md): three existing permission modes, personal-first service priority and explicit organization-use confirmation, an orchestrator with persistent, key-scoped specialists that ask it for permission for work it assigned (a specialist you talk to directly handles the request itself and reports missing access to you), and NyxBot as the agent behind channel bots through the Agent Event Gateway (0.31.0).
    - [Notifications](12-notifications.md): per-person background updates, unread markers, optional mobile push and read-only NyxBot digests, behind `assistant:notifications`.
    - [Activity history compatibility](activity-history-compat.md): tolerant client metadata, duplicate-retry presentation, and strict decision boundaries.

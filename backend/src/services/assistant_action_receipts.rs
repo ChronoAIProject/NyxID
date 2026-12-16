@@ -166,6 +166,34 @@ pub fn init_action_fingerprint_hmac_key(key: zeroize::Zeroizing<[u8; 32]>) {
     }
 }
 
+const CHANNEL_SENDER_ID_SUBKEY_DOMAIN: &[u8] = b"nyxid:channel-sender-id:v1";
+
+fn derive_channel_sender_id_subkey(action_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(action_key).expect("HMAC accepts a 32-byte key");
+    mac.update(CHANNEL_SENDER_ID_SUBKEY_DOMAIN);
+    let mut subkey = zeroize::Zeroizing::new([0u8; 32]);
+    subkey.copy_from_slice(&mac.finalize().into_bytes());
+    subkey
+}
+
+/// Derive a domain-separated HMAC subkey for opaque channel sender identifiers
+/// from the initialized assistant-action fingerprint key, returning `None` when
+/// that key was never initialized.
+pub(crate) fn channel_sender_id_key() -> Option<zeroize::Zeroizing<[u8; 32]>> {
+    ACTION_FINGERPRINT_HMAC_KEY
+        .get()
+        .map(|key| derive_channel_sender_id_subkey(key))
+}
+
+#[cfg(test)]
+pub(crate) fn channel_sender_id_key_from(
+    action_key: &zeroize::Zeroizing<[u8; 32]>,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    derive_channel_sender_id_subkey(action_key)
+}
+
 /// Fingerprint caller-supplied material that may be low-entropy.
 ///
 /// A receipt fingerprint is a plain SHA-256 over the canonical request, which

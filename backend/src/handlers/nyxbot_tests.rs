@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 mod fence_tests;
 #[path = "nyxbot_private_handoff_tests.rs"]
 mod private_handoff_tests;
+#[path = "nyxbot_supervisor_write_tests.rs"]
+mod supervisor_write_tests;
 
 #[path = "nyxbot_provider_refusal_tests.rs"]
 mod provider_refusal_tests;
@@ -70,6 +72,10 @@ const LEGACY_PROVENANCE: crate::services::nyxbot_watch_service::ReportProvenance
     crate::services::nyxbot_watch_service::ReportProvenance::LEGACY;
 const OWNER: &str = "12345678-1234-4123-8123-1234567890ab";
 const PARTITION: &str = "conv_0123456789abcdef0123456789abcdef";
+
+// Only ignored live-browser fixtures install these TCP endpoints.
+static LIVE_HTTP: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 type Calls = Arc<Mutex<Vec<Value>>>;
 
@@ -531,6 +537,7 @@ async fn channel(state: &AppState, transport: &str) -> (NyxbotChannel, String) {
         agent_id: None,
         private_chats: None,
         private_chat_posts: None,
+        listen_only: None,
         delivery_status: None,
         delivery_error: None,
         delivery_failed_at: None,
@@ -688,6 +695,26 @@ async fn respond(state: &AppState, agent_key: &str, body: &Value, idempotency: &
                 "direction":"inbound","sender_platform_id":activity["actor"]["id"].as_str().unwrap(),
                 "original_message":original
             }}).upsert(true).await.unwrap();
+    }
+    let live = LIVE_HTTP.lock().unwrap().get(state.db.name()).cloned();
+    if let Some(base) = live {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/api/v1/nyxbot/responses"))
+            .bearer_auth(agent_key)
+            .header("idempotency-key", idempotency)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "live gateway route: {}",
+            response.status()
+        );
+        return Response::builder()
+            .status(response.status())
+            .body(Body::from_stream(response.bytes_stream()))
+            .unwrap();
     }
     let mut headers = bearer(agent_key);
     headers.insert("idempotency-key", idempotency.parse().unwrap());
@@ -898,6 +925,176 @@ async fn channel_service_selection_failure_returns_actionable_reply_without_mode
     assert!(body.contains("Reconnect it or restore access"), "{body}");
     assert!(body.contains("response.completed"), "{body}");
     assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn listen_only_private_relay_and_gateway_record_once_without_reply_or_post() {
+    let (state, calls, server) = setup("listen_only_private").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (gateway, key) = channel(&state, "gateway").await;
+    let (relay, _) = channel(&state, "direct").await;
+    for row in [&gateway, &relay] {
+        state
+            .db
+            .collection::<bson::Document>(CHANNELS)
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$set":{"listen_only":true,"private_chat_posts":true}},
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        put_binding(
+            State(state.clone()),
+            Path("listen-binding".into()),
+            bearer(&key),
+            Json(binding_body(&key, OWNER))
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_conversation(
+            State(state.clone()),
+            Path(("listen-binding".into(), PARTITION.into())),
+            bearer(&key)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    for _ in 0..2 {
+        let body = body_text(
+            respond(
+                &state,
+                &key,
+                &event("invoice 17", "42", "listen-id"),
+                "listen-id",
+            )
+            .await,
+        )
+        .await;
+        assert!(body.contains("response.completed"));
+        for forbidden in [
+            "response.output_item",
+            "answers only its owner",
+            "Working on",
+            "busy",
+            "queued for",
+            "card_code",
+        ] {
+            assert!(!body.contains(forbidden));
+        }
+    }
+    let message = Uuid::new_v4().to_string();
+    assert!(
+        direct_private(&state, &relay, &message, "ou_alice", "invoice 17")
+            .await
+            .is_success()
+    );
+    for row in [&relay, &gateway] {
+        let threads = state.db.collection::<NyxbotThread>(THREADS);
+        let (thread, lines) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(chat) = threads
+                    .find_one(doc! {"channel_id":&row.id,"kind":"private"})
+                    .await
+                    .unwrap()
+                {
+                    let lines =
+                        crate::services::channel_listening::recent(&state.db, &chat, None, None)
+                            .await
+                            .unwrap()
+                            .messages;
+                    if !lines.is_empty() {
+                        break (chat, lines);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let transcript = state
+            .db
+            .collection::<crate::models::assistant_conversation::AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":thread.conversation_id.as_deref().unwrap()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(transcript.message_count, 1);
+        assert!(transcript.active_turn.is_none());
+        assert_eq!(transcript.channel.unwrap().nyxbot_channel_id, row.id);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["author"], "guest");
+        assert!(lines[0]["text"].as_str().unwrap().contains("invoice 17"));
+        assert!(thread.allow_posts);
+        assert!(
+            chats::validate_post(&state, OWNER, &thread.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .db
+                .collection::<bson::Document>(EVENTS)
+                .count_documents(doc! {"channel_id":&row.id,"turn_id":{"$type":"string"}})
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    assert!(calls.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn listen_only_requires_every_replica_for_writes_but_never_for_enforcement() {
+    use crate::services::{
+        channel_listening as listening, security_readiness_service as readiness,
+    };
+    let (state, _, server) = setup("listen_only_gate").await;
+    let _server = tokio_util::task::AbortOnDropHandle::new(server);
+    let (mut row, _) = channel(&state, "direct").await;
+    readiness::ready_test_replica(&state.db).await;
+    let settings = crate::services::nyxbot_chat_settings_service::AccessSettings {
+        listen_only: Some(true),
+        ..Default::default()
+    };
+    chats::update_access(&state, OWNER, &row.id, &settings)
+        .await
+        .unwrap();
+    row.listen_only = Some(true);
+    let mut chat = thread_conversation(&state, &row, "listen-party")
+        .await
+        .unwrap()
+        .0;
+    let old = readiness::overlapping_test_replica(&state.db).await;
+    readiness::remove_test_replica_capability(&state.db, &old, listening::READINESS).await;
+    assert!(
+        chats::update_access(&state, OWNER, &row.id, &settings)
+            .await
+            .is_err()
+    );
+    assert!(
+        chats::update_chat(
+            &state,
+            OWNER,
+            &chat.id,
+            &chats::ChatSettings {
+                listen_only: Some(Some(false)),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(listening::enabled(&row, &chat));
+    chat.listen_only = Some(false);
+    assert!(!listening::enabled(&row, &chat));
 }
 
 #[tokio::test]
@@ -1112,6 +1309,15 @@ async fn gateway_creator_check_accepts_the_owner_bearer_nyxid_sends() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let me: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(me["id"], OWNER);
+    assert!(me.get("credential_type").is_none());
+    for path in [
+        "/api/v1/users/me?view=identity",
+        "/api/v1/users/me?view=profile",
+    ] {
+        let (status, body) = call("GET", path.into(), creator.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), me);
+    }
     let (status, body) = call(
         "GET",
         format!("/api/v1/orgs/{OWNER}/authorization"),
@@ -1129,6 +1335,24 @@ async fn gateway_creator_check_accepts_the_owner_bearer_nyxid_sends() {
         .unwrap();
     let (status, _) = call("GET", "/api/v1/users/me".into(), agent.full_key.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(
+        "GET",
+        "/api/v1/users/me?view=profile".into(),
+        agent.full_key.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = call(
+        "GET",
+        "/api/v1/users/me?view=identity".into(),
+        agent.full_key.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["credential_type"],
+        "agent_key"
+    );
     server.abort();
 }
 
@@ -3132,6 +3356,7 @@ async fn group_chats_share_one_thread_and_members_talk_as_guests() {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             channel_context: None,
             capacity: None,
@@ -3721,6 +3946,7 @@ fn telegram_mentions_and_replies_to_the_bot_are_recognised() {
             agent_id: None,
             private_chats: None,
             private_chat_posts: None,
+            listen_only: None,
             delivery_status: None,
             delivery_error: None,
             delivery_failed_at: None,
@@ -4255,6 +4481,7 @@ async fn the_owners_private_chats_share_the_agents_own_thread() {
             automation_work: None,
             automation_parent: None,
             execution_enrollment: false,
+            supervisor_parent: None,
             execution_parent: None,
             channel_context: None,
             capacity: None,
@@ -4848,6 +5075,9 @@ async fn mock_gateway_with_creator_auth(
                 "endpoints":{"nyxid_callback_url":format!("{callback_base}/callbacks/{channel_id}")},"provider":{"slug":"nyxbot","binding_id":binding},
                 "definition":{"owner":{"kind":"human","subject":claims.sub},"sources":body["sources"],
                     "reply":body["reply"],"partition":body["partition"],"profile":body["profile"]}});
+                if create_behavior.mutation_custody.load(Ordering::SeqCst) {
+                    response["version"] = json!(2);
+                }
                 if body["sources"][0]["type"] == "discord" {
                     response["native_discord_activation"] = json!({"state":"pending_discovery"});
                     // Creation seeds its own default-only policy, not NyxID's policy.
@@ -4866,6 +5096,7 @@ async fn mock_gateway_with_creator_auth(
     };
     let attach = {
         let (calls, remote) = (calls.clone(), remote.clone());
+        let behavior = routing_behavior.clone();
         move |Path(id): Path<String>, Json(body): Json<Value>| async move {
             if !routing_tests::request_matches_schema("ChannelUpdateRequest", &body) {
                 return (
@@ -4896,11 +5127,25 @@ async fn mock_gateway_with_creator_auth(
             if current["version"] != expected {
                 return (StatusCode::CONFLICT, Json(json!({"code":"conflict"})));
             }
-            current["version"] = json!(expected + 1);
+            current["version"] = json!(
+                expected
+                    + if behavior.mutation_custody.load(Ordering::SeqCst) {
+                        4
+                    } else {
+                        1
+                    }
+            );
             for field in ["sources", "reply", "profile", "partition"] {
                 current["definition"][field] = body[field].clone();
             }
-            (StatusCode::OK, Json(current.clone()))
+            if behavior.channel_unacknowledged.load(Ordering::SeqCst) {
+                current["definition"]["reply"]["ack_after_ms"] = json!(100);
+            }
+            let mut response = current.clone();
+            if let Some(version) = behavior.channel_response_version.lock().unwrap().as_ref() {
+                response["version"] = version.clone();
+            }
+            (StatusCode::OK, Json(response))
         }
     };
     let routing = {
@@ -5781,6 +6026,7 @@ async fn org_group_bots_moved_to_a_specialist_keep_answering() {
     catalog.base_url = model_url.clone();
     catalog.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiResponses,
+        accepts_own_keys: true,
         model_list: false,
         realtime: false,
         voice: None,
@@ -5827,6 +6073,7 @@ async fn org_group_bots_moved_to_a_specialist_keep_answering() {
             inference.then_some(crate::models::downstream_service::ServiceInference {
                 wire_protocol:
                     crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+                accepts_own_keys: true,
                 model_list: false,
                 realtime: false,
                 voice: None,
@@ -7968,6 +8215,7 @@ async fn onboarding_2318_human_patch_reports_the_final_linked_agent() {
             agent_id: Some(specialist.id.clone()),
             private_chats: Some("everyone".into()),
             private_chat_posts: None,
+            listen_only: None,
             apply_to_existing: false,
         }),
     )

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { safeCmaUrl } from "@/lib/assistant/cma-url";
 
 const optionalTime = z.string().nullable();
 export const cmaSandboxSchema = z.object({
@@ -7,7 +8,15 @@ export const cmaSandboxSchema = z.object({
   cma_sandbox_id: z.string().nullable(),
   generation: z.number().int().positive(),
   occupies_account_slot: z.boolean(),
+  created_via: z.enum(["nyxid", "cma"]).optional().default("nyxid"),
   cancel_creation_available: z.boolean().optional().default(false),
+  setup_requirement: z
+    .object({
+      kind: z.literal("cma_credentials"),
+      login_url: z.string().refine((url) => safeCmaUrl(url)?.endsWith("/auth/login")),
+    })
+    .optional()
+    .catch(undefined),
   admission_state: z.enum([
     "reserved",
     "creating",

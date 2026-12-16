@@ -534,6 +534,7 @@ async fn registered_members_receive_spendable_credits_even_after_a_missed_enroll
             &ctx,
             &wallet,
             vec![LayerReservation {
+                country_tax_required: false,
                 layer: BillingLayer::Platform,
                 metric: BillingMetric::Requests,
                 lago_metric_code: ctx.platform_lago_metric_code.clone(),

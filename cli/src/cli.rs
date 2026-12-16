@@ -253,7 +253,26 @@ pub enum MonitoringCommands {
 #[derive(Args, Clone)]
 pub struct ConnectArgs {
     /// Catalog service slug to connect
-    pub service_slug: String,
+    #[arg(required_unless_present = "custom", conflicts_with = "custom")]
+    pub service_slug: Option<String>,
+    /// Request a custom HTTP connection for human review
+    #[arg(long, requires_all = ["name", "endpoint", "custom_auth"], conflicts_with_all = ["label", "endpoint_url", "scopes"])]
+    pub custom: bool,
+    /// Suggested display name for the custom connection
+    #[arg(long, requires = "custom")]
+    pub name: Option<String>,
+    /// Fixed HTTP(S) destination for the custom connection
+    #[arg(long, requires = "custom")]
+    pub endpoint: Option<String>,
+    /// Authentication method. Enter credentials only on the hosted page.
+    #[arg(long = "auth", requires = "custom", value_parser = ["bearer", "basic", "header", "query", "none"])]
+    pub custom_auth: Option<String>,
+    /// Header or query parameter name
+    #[arg(long, requires = "custom", required_if_eq_any = [("custom_auth", "header"), ("custom_auth", "query")])]
+    pub auth_key_name: Option<String>,
+    /// Reuse this key when retrying the same custom request
+    #[arg(long, requires = "custom")]
+    pub idempotency_key: Option<String>,
     /// Human-readable label shown on the hosted connection page
     #[arg(long)]
     pub label: Option<String>,
@@ -1381,6 +1400,9 @@ pub struct CatalogServiceArgs {
     pub inference_protocol: Option<String>,
     #[arg(long)]
     pub inference_model_list: Option<bool>,
+    /// Allow personal model keys in NyxBot for this catalog service
+    #[arg(long)]
+    pub inference_accepts_own_keys: Option<bool>,
     #[arg(long)]
     pub inference_realtime: Option<bool>,
     #[arg(long)]
@@ -2971,13 +2993,6 @@ pub enum NodeCommands {
     /// Internal bounded access observation; emits no credential or provider data.
     #[command(hide = true)]
     CustodyProbe,
-    /// Prepare the protected recipient request for managed platform attestation.
-    #[command(hide = true)]
-    ManagedPrepare(crate::node::managed_runtime::Prepare),
-    /// Internal fixed-image bootstrap; credentials are delivered sealed to this
-    /// Pod's private key and never accepted from an ordinary registration token.
-    #[command(hide = true)]
-    ManagedStart(crate::node::managed_runtime::Start),
     /// Register, enable machine access and start its daemon in one step.
     Setup(crate::node::machine::setup::Setup),
     #[command(hide = true)]
@@ -2985,6 +3000,8 @@ pub enum NodeCommands {
         #[arg(long)]
         port: u16,
     },
+    #[command(hide = true)]
+    MachineBrowserPin,
     /// Manage this node's opt-in machine capabilities.
     Machine {
         #[command(subcommand)]
@@ -3001,6 +3018,8 @@ pub enum NodeCommands {
         profile: std::path::PathBuf,
         #[arg(long)]
         force: bool,
+        #[arg(long = "clear-id")]
+        clear_ids: Vec<String>,
     },
     /// Install or run the independent verified machine updater.
     MachineUpdater {

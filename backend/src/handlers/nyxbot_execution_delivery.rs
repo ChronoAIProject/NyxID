@@ -59,16 +59,11 @@ pub(crate) async fn process(state: &AppState, id: &str) -> AppResult<()> {
         if injected_failure(TestProcessFailure::Preparation) {
             return Err(AppError::Internal("test preparation failure".into()));
         }
-        let source=d.task.channel_source.as_ref().ok_or_else(channel::refused)?;
-        let mut session=state.db.client().start_session().await?;
-        let rows=channel::validate(&state.db,&mut session,source,false).await?;
-        engine::get(&state.db,&d.user_id,&d.conversation_id).await?;
+        let rows = deliveries::prepare_authority(&state.db, &d).await?;
+        let conversation = engine::get(&state.db,&d.user_id,&d.conversation_id).await?;
         let message=state.db.collection::<AssistantMessage>("assistant_messages").find_one(doc!{
             "_id":&d.message_id,"user_id":&d.user_id,"conversation_id":&d.conversation_id,"turn_id":&d.turn_id,"role":"assistant"
         }).await?.ok_or_else(channel::refused)?;
-        // Text-only receipt. The web thread retains attachment access under its ACL.
-        let mut text=late_delivery::answer(&message.text,message.status!="completed");
-        if !message.attachments.is_empty() {text.push_str("\n\nAttachments are available in the NyxID thread.");}
         let delivery=rows.event.delivery.as_ref().ok_or_else(channel::refused)?;
         if rows.channel.transport=="gateway"
             && delivery.target_expires_at.is_none_or(|t|t<=Utc::now())
@@ -84,9 +79,9 @@ pub(crate) async fn process(state: &AppState, id: &str) -> AppResult<()> {
             if decrypt_agent_key(state, &rows.channel).await?.is_none() { return Err(channel::refused()); }
             Some(anchor)
         } else { None };
-        Ok((rows,text,anchor))
+        Ok((rows,conversation,message,anchor))
     }.await;
-    let (rows, text, anchor) = match preparation {
+    let (rows, conversation, message, anchor) = match preparation {
         Ok(p) => p,
         Err(
             AppError::Forbidden(_) | AppError::NotFound(_) | AppError::SecurityReadinessUnavailable,
@@ -110,6 +105,78 @@ pub(crate) async fn process(state: &AppState, id: &str) -> AppResult<()> {
     #[cfg(test)]
     crate::services::durable_wake_tests::after("execution_result_transport_preparation").await;
     let delivery = rows.event.delivery.as_ref().ok_or_else(channel::refused)?;
+    let mut text = late_delivery::answer(&message.text, message.status != "completed");
+    if message
+        .attachments
+        .iter()
+        .any(|a| !a.content_type.starts_with("image/"))
+    {
+        text.push_str("\n\nAttachments are available in the NyxID thread.");
+    }
+    let blocked_side_message =
+        d.version == deliveries::SIDE_MESSAGE_VERSION && rows.channel.gateway_source.is_none();
+    let (notice, report) = if let Some(saved) = d.preparation.as_ref() {
+        let notice = saved.notice.clone();
+        let report = notice.as_ref().map(report_from_notice).unwrap_or_default();
+        (notice, report)
+    } else if !blocked_side_message
+        && (message.status == "completed" || !message.text.trim().is_empty())
+    {
+        let image_plan = images::ImageSendPlan {
+            attachments: message.attachments.clone(),
+            delegated: message.delegated_images.references.clone(),
+        };
+        let report = crate::services::channel_reply_notice::supplemental(execution_images(
+            state,
+            &d,
+            &rows,
+            &conversation,
+            anchor.as_deref(),
+            &image_plan,
+        ))
+        .await;
+        let notice = (report.failed > 0 || report.unknown > 0 || report.skipped > 0).then_some(
+            crate::models::channel_text_delivery::TextDeliveryNotice {
+                attempted: report.attempted,
+                sent: report.sent,
+                failed: report.failed,
+                unknown: report.unknown,
+                skipped: report.skipped,
+                unsupported: report.unsupported,
+                app_visible: report.app_visible,
+                automation: report.automation,
+                omitted: 0,
+            },
+        );
+        (notice, report)
+    } else {
+        (None, images::ImageReport::default())
+    };
+    text = images::append_failure(&text, &report);
+    if text.trim().is_empty() {
+        let outcome = if report.unknown == 0 && report.failed == 0 {
+            "confirmed"
+        } else {
+            "unknown"
+        };
+        if deliveries::finish_empty(&state.db, &d, outcome).await? {
+            decision.outcome(outcome);
+            decision
+                .record_ids(state, &d.user_id, &d.conversation_id, Some(&d.turn_id))
+                .await;
+            tracing::info!(
+                outcome,
+                transport = rows.channel.transport,
+                images_attempted = report.attempted,
+                images_sent = report.sent,
+                images_failed = report.failed,
+                images_unknown = report.unknown,
+                images_skipped = report.skipped,
+                "Execution permission channel result delivery settled"
+            );
+        }
+        return Ok(());
+    }
     let outbound = OutboundReply {
         text: Some(text),
         attachments: vec![],
@@ -154,7 +221,15 @@ pub(crate) async fn process(state: &AppState, id: &str) -> AppResult<()> {
         }
     };
     let total = parts.len() as u32;
-    let prepared = match deliveries::plan(&state.db, &d, &plan::fingerprint(&parts), total).await {
+    let prepared = match deliveries::plan_with_notice(
+        &state.db,
+        &d,
+        &plan::fingerprint(&parts),
+        total,
+        notice,
+    )
+    .await
+    {
         Ok(plan) => plan,
         Err(error @ AppError::Conflict(_)) => {
             // A changed plan cannot safely continue an accepted prefix. An old
@@ -283,11 +358,87 @@ pub(crate) async fn process(state: &AppState, id: &str) -> AppResult<()> {
         tracing::info!(
             outcome,
             transport = rows.channel.transport,
+            images_attempted = report.attempted,
+            images_sent = report.sent,
+            images_failed = report.failed,
+            images_unknown = report.unknown,
+            images_skipped = report.skipped,
             "Execution permission channel result delivery settled"
         );
         return Ok(());
     }
     Ok(())
+}
+
+fn report_from_notice(
+    notice: &crate::models::channel_text_delivery::TextDeliveryNotice,
+) -> images::ImageReport {
+    images::ImageReport {
+        attempted: notice.attempted,
+        sent: notice.sent,
+        failed: notice.failed,
+        unknown: notice.unknown,
+        skipped: notice.skipped,
+        unsupported: notice.unsupported,
+        app_visible: notice.app_visible,
+        automation: notice.automation,
+        ..Default::default()
+    }
+}
+
+async fn execution_images(
+    state: &AppState,
+    d: &Delivery,
+    rows: &channel::SourceRows,
+    conversation: &crate::models::assistant_conversation::AssistantConversation,
+    anchor: Option<&str>,
+    plan: &images::ImageSendPlan,
+) -> images::ImageReport {
+    let Some(delivery) = rows.event.delivery.as_ref() else {
+        return images::ImageReport::default();
+    };
+    let Some(source) = d.task.channel_source.as_ref() else {
+        return images::ImageReport::default();
+    };
+    let image_anchor =
+        if rows.channel.gateway_source.is_some() || rows.event.custom_binding_id.is_some() {
+            images::ImageAnchor::NoAnchor
+        } else if delivery.origin.thread.is_some() {
+            images::ImageAnchor::Thread {
+                origin: delivery.origin.clone(),
+            }
+        } else if let Some(message_id) = anchor {
+            images::ImageAnchor::Inbound {
+                message_id: message_id.to_owned(),
+            }
+        } else {
+            images::event_anchor(&rows.event, delivery)
+        };
+    Box::pin(images::report_or_failure(
+        state,
+        images::ImageSendContext {
+            source: crate::models::image_preparation::Source::Event {
+                event_id: source.event_id.clone(),
+            },
+            owner: &d.user_id,
+            conversation_id: &d.conversation_id,
+            turn_id: &d.turn_id,
+            channel: &rows.channel,
+            thread: &rows.thread,
+            anchor: image_anchor,
+            audience: images::ImageAudience {
+                owner_private: !conversation.guest_turn
+                    && (conversation.channel.is_none()
+                        || (rows.thread.kind.as_deref() == Some("private")
+                            && rows.thread.owner_chat)),
+            },
+            deadline: None,
+            initiated: None,
+            fence: None,
+        },
+        plan,
+    ))
+    .await
 }
 
 async fn send_part(

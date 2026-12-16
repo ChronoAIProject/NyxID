@@ -75,6 +75,7 @@ pub(super) async fn fixture(
         completion_cause: None,
     });
     let layers = vec![LayerReservation {
+        country_tax_required: false,
         layer: BillingLayer::Platform,
         metric: BillingMetric::Tokens,
         lago_metric_code: "platform_tokens".into(),

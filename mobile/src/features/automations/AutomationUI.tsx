@@ -8,6 +8,7 @@ import { useNetworkStatus } from "../../hooks/useNetworkStatus";
 import { SkeletonRows } from "../../components/Skeleton";
 
 export const AUTOMATIONS = ["workspace", "automations"] as const;
+export const AUTOMATION_SETTINGS = [...AUTOMATIONS, "settings"] as const;
 export function automationError(error: unknown): string {
   if (error instanceof z.ZodError)
     return (
@@ -41,7 +42,9 @@ export { usePullRefresh } from "../../hooks/usePullRefresh";
 export function AutomationLoading() {
   useAppLanguage();
   return (
-    <SkeletonRows rows={3} accessibilityLabel={translateApp("Loading automations")}
+    <SkeletonRows
+      rows={3}
+      accessibilityLabel={translateApp("Loading automations")}
     />
   );
 }

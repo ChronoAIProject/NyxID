@@ -448,81 +448,6 @@ async fn healthy_plan_request_command_count() {
 }
 
 #[tokio::test]
-async fn machine_price_request_contending_for_plan_preserves_pending() {
-    let f = Fixture::new("plan_runtime_contended").await;
-    let rate = f
-        .billing
-        .stage_initial_machine_runtime_rate()
-        .await
-        .unwrap();
-    let held = cluster_lease_runtime()
-        .acquire(&f.db, "billing:plan:standard")
-        .await
-        .unwrap()
-        .unwrap();
-    f.commands.store(0, Ordering::SeqCst);
-    f.billing.sync_machine_runtime_rate(&rate.id).await.unwrap();
-    println!(
-        "contended machine-price request MongoDB commands: {}",
-        f.commands.load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        f.db.collection::<crate::models::machine_runtime_billing::MachineRuntimeRate>(
-            crate::models::machine_runtime_billing::RATE_COLLECTION
-        )
-        .find_one(doc! {"_id":&rate.id})
-        .await
-        .unwrap()
-        .unwrap()
-        .sync_status,
-        PricingSyncStatus::Pending
-    );
-    assert!(f.provider.updates.lock().unwrap().is_empty());
-    LeaseStore::release(&f.db, &held).await.unwrap();
-    f.billing.sync_machine_runtime_rate(&rate.id).await.unwrap();
-    assert_eq!(
-        f.db.collection::<crate::models::machine_runtime_billing::MachineRuntimeRate>(
-            crate::models::machine_runtime_billing::RATE_COLLECTION
-        )
-        .find_one(doc! {"_id":&rate.id})
-        .await
-        .unwrap()
-        .unwrap()
-        .sync_status,
-        PricingSyncStatus::Synced
-    );
-    f.db.drop().await.unwrap();
-}
-
-#[tokio::test]
-async fn healthy_machine_price_request_command_count() {
-    let f = Fixture::new("plan_runtime_commands").await;
-    let rate = f
-        .billing
-        .stage_initial_machine_runtime_rate()
-        .await
-        .unwrap();
-    f.commands.store(0, Ordering::SeqCst);
-    f.billing.sync_machine_runtime_rate(&rate.id).await.unwrap();
-    println!(
-        "healthy machine-price request MongoDB commands: {}",
-        f.commands.load(Ordering::SeqCst)
-    );
-    assert_eq!(
-        f.db.collection::<crate::models::machine_runtime_billing::MachineRuntimeRate>(
-            crate::models::machine_runtime_billing::RATE_COLLECTION
-        )
-        .find_one(doc! {"_id":&rate.id})
-        .await
-        .unwrap()
-        .unwrap()
-        .sync_status,
-        PricingSyncStatus::Synced
-    );
-    f.db.drop().await.unwrap();
-}
-
-#[tokio::test]
 async fn cancelled_request_late_put_keeps_dirty_plan_repairable() {
     let f = Fixture::new("plan_cancelled_put").await;
     let a = f.service("a").await;
@@ -706,13 +631,8 @@ pub(super) async fn expire_plan_lease(db: &Database, plan: &str) {
         .unwrap();
 }
 
-async fn interrupted_resync_repairs_invalidation(machine: bool) {
-    let f = Fixture::new(if machine {
-        "plan_runtime_resync"
-    } else {
-        "plan_service_resync"
-    })
-    .await;
+async fn interrupted_resync_repairs_invalidation() {
+    let f = Fixture::new("plan_service_resync").await;
     let a = f.service("a").await;
     f.billing.sync_service_price(&a).await.unwrap();
     let a =
@@ -721,17 +641,6 @@ async fn interrupted_resync_repairs_invalidation(machine: bool) {
             .await
             .unwrap()
             .unwrap();
-    let runtime = if machine {
-        let rate = f
-            .billing
-            .stage_initial_machine_runtime_rate()
-            .await
-            .unwrap();
-        assert!(f.billing.sync_machine_runtime_rate(&rate.id).await.unwrap());
-        Some(rate)
-    } else {
-        None
-    };
     // No pending price can drive recovery of this explicit resync.
     assert_eq!(f.status(&a).await, PricingSyncStatus::Synced);
     f.db.collection::<Document>("billing_tax_profiles")
@@ -741,13 +650,7 @@ async fn interrupted_resync_repairs_invalidation(machine: bool) {
         .await
         .unwrap();
     f.provider.put_gate.arm();
-    let mut request = Box::pin(async {
-        if let Some(rate) = &runtime {
-            f.billing.sync_machine_runtime_rate(&rate.id).await
-        } else {
-            f.billing.sync_service_price(&a).await
-        }
-    });
+    let mut request = Box::pin(f.billing.sync_service_price(&a));
     tokio::select! {
         result=&mut request => panic!("resync completed before held PUT: {result:?}"),
         ()=f.provider.put_gate.entered()=>{}
@@ -809,16 +712,6 @@ async fn interrupted_resync_repairs_invalidation(machine: bool) {
             .unwrap()
             .unwrap();
     assert_eq!(state.get_bool("dirty"), Ok(false));
-    if let Some(rate) = runtime {
-        assert_eq!(
-            f.db.collection::<Document>("billing_rate_cache")
-                .count_documents(doc! {"lago_metric_code":rate.lago_metric_code})
-                .await
-                .unwrap(),
-            0,
-            "machine sync retains its existing cache behavior"
-        );
-    }
     f.provider.put_gate.resume();
     // Allow the deliberately detached mock provider job to finish before drop.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -827,12 +720,7 @@ async fn interrupted_resync_repairs_invalidation(machine: bool) {
 
 #[tokio::test]
 async fn already_synced_service_resync_retries_dirty_tax_and_cache_completion() {
-    Box::pin(interrupted_resync_repairs_invalidation(false)).await;
-}
-
-#[tokio::test]
-async fn already_synced_machine_resync_retries_dirty_tax_and_cache_completion() {
-    Box::pin(interrupted_resync_repairs_invalidation(true)).await;
+    Box::pin(interrupted_resync_repairs_invalidation()).await;
 }
 
 #[path = "plan_sync_audit_tests.rs"]

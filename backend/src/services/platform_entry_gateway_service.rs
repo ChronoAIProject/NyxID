@@ -1355,7 +1355,7 @@ async fn dispatch_setup(
                 .bearer_auth(creator.as_str())
                 .header("idempotency-key", &row.id)
                 .header("content-type", "application/json")
-                .body(bytes.to_vec()),
+                .body(bytes::Bytes::from_owner(bytes)),
         )
         .await
     })

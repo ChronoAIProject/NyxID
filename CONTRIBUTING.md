@@ -33,7 +33,7 @@ Be respectful, constructive, and inclusive. Harassment, discrimination, and bad-
 
 | Tool       | Version   | Purpose                              |
 |------------|-----------|--------------------------------------|
-| Rust       | 1.85+     | Backend and node-agent compiler      |
+| Rust       | 1.100+    | Backend and node-agent compiler      |
 | Node.js    | 20+       | Frontend build tooling               |
 | MongoDB    | 8.0       | Primary database                     |
 | Docker     | 24+       | Run MongoDB and Mailpit via Compose  |
@@ -56,7 +56,7 @@ docker compose up -d
 cargo run
 
 # In a separate terminal, start the frontend
-cd frontend && npm install && npm run dev
+cd frontend && npm ci && npm run dev
 ```
 
 The backend starts on `http://localhost:3001`, frontend on `http://localhost:3000`, and Mailpit web UI on `http://localhost:8025`.
@@ -124,12 +124,12 @@ NyxID follows a strict layered architecture. Understand these boundaries before 
 handlers/ --> services/ --> models/
 ```
 
-- **models/** -- Plain structs with serde derive macros and a `COLLECTION_NAME` constant. No business logic.
+- **nyxid-core/src/models/** -- Plain structs with serde derive macros and a `COLLECTION_NAME` constant. No business logic.
 - **services/** -- Business logic. Takes `&mongodb::Database` and `&str` for IDs. No HTTP types.
 - **handlers/** -- HTTP layer only. Converts `AuthUser.user_id` (Uuid) to `String` before calling services. Uses **dedicated response structs** -- never serialize model structs directly to API responses.
 - **crypto/** -- Cryptographic operations (JWT, AES, password hashing, token generation).
 - **mw/** -- Axum middleware (auth extraction, rate limiting, security headers).
-- **errors/** -- Centralized error types (`AppError` enum with `thiserror`).
+- **nyxid-core/src/errors/** -- Centralized error types (`AppError` enum with `thiserror`).
 
 ### Adding a New Endpoint
 
@@ -225,6 +225,10 @@ If your change touches authentication, encryption, or credential handling, it wi
 ## Testing
 
 ### Running Tests
+
+For Docker-backed domain regression, full-schema checks, representative capacity
+tests and reproducible fixture measurements, see [Backend testing](docs/BACKEND_TESTING.md).
+The helper creates its own MongoDB replica set; a host MongoDB installation is optional.
 
 Plain Cargo builds watch this worktree's Git HEAD and HEAD reflog, so unchanged
 builds remain fresh and commits, checkouts, resets, rebases and pulls refresh

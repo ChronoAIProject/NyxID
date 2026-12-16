@@ -202,7 +202,7 @@ function setup({
         },
       },
       Pressable: "Pressable",
-      StyleSheet: { create: <T,>(styles: T) => styles, hairlineWidth: 0.5 },
+      StyleSheet: { create: <T>(styles: T) => styles, hairlineWidth: 0.5 },
       useWindowDimensions: () => ({ width: 402, height: 874, fontScale: 1 }),
     },
     "lucide-react-native": { ChevronLeft: "ChevronLeft", Menu: "Menu", X: "X" },
@@ -225,7 +225,7 @@ function setup({
       }),
     },
     "use-latest-callback": {
-      default: <T,>(callback: T) => {
+      default: <T>(callback: T) => {
         const current = react.useRef(callback);
         current.current = callback;
         return react.useCallback(
@@ -913,6 +913,27 @@ test("a dirty native leaf route confirms POP once and replays the exact action w
   }
 });
 
+test("a dirty settings leaf confirms its own stack Back without calling local history", () => {
+  for (const type of ["GO_BACK", "POP"]) {
+    const env = setup({
+      inSheet: true,
+      active: false,
+      defaultRole: "back",
+      discardOnClose: { title: "Discard?", message: "Unsaved preferences" },
+    });
+    const action = { type, source: "editor-route", target: "settings-stack" };
+    env.attempt(action);
+    assert.equal(env.alerts.length, 1);
+    env.choose("Keep editing");
+    assert.equal(env.dispatched.length, 0);
+    env.attempt(action);
+    env.choose("Discard");
+    assert.equal(env.dispatched.at(-1), action);
+    assert.equal(env.counts().localBacks, 0);
+    env.unmount();
+  }
+});
+
 test("the real dirty leave guard reports Keep editing to the sidebar but never cancels an accepted Discard", () => {
   const x = setup({
     inSheet: false,
@@ -927,7 +948,6 @@ test("the real dirty leave guard reports Keep editing to the sidebar but never c
   assert.deepEqual(x.dispatched.at(-1), x.rootAction);
   x.unmount();
 });
-
 
 test("critical guard releases on settle, blur, session loss and unmount even when a dirty editor remains", () => {
   for (const boundary of ["settle", "blur", "signout", "unmount"] as const) {

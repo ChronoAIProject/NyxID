@@ -5,7 +5,9 @@ import {
   automationRunsCursorSchema,
   automationSchema,
   automationSettingsSchema,
+  type CreateAutomationInput,
 } from "./automationContracts";
+import type { RequestOptions } from "../../lib/api/authenticatedTransport";
 import { createAutomationsApi } from "../../lib/api/automationsTransport";
 
 const id = "12345678-1234-4123-8123-123456789abc";
@@ -109,7 +111,7 @@ test("display settings read only the saved timezone and fall back when absent", 
   );
 });
 
-test("every native automation API operation is GET-only, with exact cursor paths and cancellation", async () => {
+test("automation reads use GET with exact cursor paths and request cancellation", async () => {
   const controller = new AbortController();
   const calls: { path: string; options: any }[] = [];
   const responses = [
@@ -127,12 +129,6 @@ test("every native automation API operation is GET-only, with exact cursor paths
     calls.push({ path, options });
     return responses.shift();
   });
-  assert.deepEqual(Object.keys(api).sort(), [
-    "detail",
-    "list",
-    "runs",
-    "settings",
-  ]);
   await api.list(controller.signal);
   await api.list(controller.signal, otherId);
   await api.detail(id, controller.signal);
@@ -168,4 +164,217 @@ test("API rejects invalid identifiers and cursors before dispatch and fences wro
   await assert.rejects(api.runs(id, { before: "invalid", before_id: id }));
   assert.equal(calls, 0);
   await assert.rejects(api.detail(id), /different automation/);
+});
+
+test("create, edit, status changes, manual runs, cancellation and delete match web without auth replay", async () => {
+  const calls: { path: string; options?: RequestOptions }[] = [];
+  const scheduledInput: CreateAutomationInput = {
+    label: "Report",
+    source: "schedule",
+    schedule: { kind: "at", at: "2026-10-01T00:00:00Z" },
+    verification: { mode: "schedule" },
+    delivery: { type: "notification" },
+  };
+  const webhookInput: CreateAutomationInput = {
+    label: "Webhook report",
+    source: "webhook",
+    verification: { mode: "hmac_sha256", header_name: "X-Example-Signature" },
+    delivery: { type: "webhook", url: "https://example.com/reports" },
+  };
+  const metadata = {
+    execution_outcome: "waiting",
+    coordinator_deadline: run.scheduled_at,
+    wait_kind: "coordinator",
+    can_cancel: true,
+    notification_delivery: {
+      state: "pending",
+      attempts: 0,
+      reason: null,
+      message: null,
+      http_status: null,
+      retry_at: null,
+    },
+  };
+  const responses = [
+    { trigger, secret: null, delivery_signing_secret: null },
+    {
+      trigger: { ...trigger, ...webhookInput, schedule: null },
+      secret: "fixture-inbound",
+      delivery_signing_secret: "fixture-outbound",
+    },
+    {
+      trigger: { ...trigger, label: "New name" },
+      delivery_signing_secret: null,
+    },
+    {
+      trigger: { ...trigger, status: "disabled" },
+      delivery_signing_secret: null,
+    },
+    { trigger, delivery_signing_secret: null },
+    { ...run, ...metadata },
+    {
+      ...run,
+      id: otherId,
+      outcome: "skipped",
+      reason: "cancelled",
+      can_cancel: false,
+    },
+    { message: "Trigger deleted" },
+  ];
+  const api = createAutomationsApi(async (path, options) => {
+    calls.push({ path, options });
+    return responses.shift();
+  });
+  const context = {
+    expectedAccountId: "owner",
+    signal: new AbortController().signal,
+    authorityGuard() {},
+  };
+  assert.equal((await api.create(scheduledInput, context)).trigger.id, id);
+  const createdWebhook = await api.create(webhookInput, context);
+  assert.equal(createdWebhook.secret, "fixture-inbound");
+  assert.equal(createdWebhook.delivery_signing_secret, "fixture-outbound");
+  assert.equal(
+    (await api.update(id, { label: "New name" }, context)).trigger.label,
+    "New name",
+  );
+  assert.equal(
+    (await api.update(id, { status: "disabled" }, context)).trigger.status,
+    "disabled",
+  );
+  assert.equal(
+    (await api.update(id, { status: "active" }, context)).trigger.status,
+    "active",
+  );
+  const queued = await api.runNow(id, context);
+  assert.equal(queued.can_cancel, true);
+  assert.equal(queued.execution_outcome, "waiting");
+  assert.deepEqual(
+    queued.notification_delivery,
+    metadata.notification_delivery,
+  );
+  assert.equal((await api.cancelRun(id, otherId, context)).reason, "cancelled");
+  assert.equal((await api.remove(id, context)).message, "Trigger deleted");
+  assert.deepEqual(
+    calls.map(({ path, options }) => [path, options?.method, options?.body]),
+    [
+      ["/triggers", "POST", scheduledInput],
+      ["/triggers", "POST", webhookInput],
+      [`/triggers/${id}`, "PATCH", { label: "New name" }],
+      [`/triggers/${id}`, "PATCH", { status: "disabled" }],
+      [`/triggers/${id}`, "PATCH", { status: "active" }],
+      [`/triggers/${id}/run`, "POST", undefined],
+      [`/triggers/${id}/runs/${otherId}/cancel`, "POST", undefined],
+      [`/triggers/${id}`, "DELETE", undefined],
+    ],
+  );
+  for (const { options } of calls) {
+    assert.equal(options?.retryOnAuthFailure, false);
+    assert.equal(options.expectedAccountId, context.expectedAccountId);
+    assert.equal(options.signal, context.signal);
+    assert.equal(options.authorityGuard, context.authorityGuard);
+  }
+});
+
+test("automation writes reject wrong automation or run identity and exclude immutable fields", async () => {
+  let calls = 0;
+  const api = createAutomationsApi(async (path) => {
+    calls++;
+    return path.endsWith("/cancel")
+      ? { ...run, id: otherId }
+      : { trigger: { ...trigger, id: otherId }, delivery_signing_secret: null };
+  });
+  const invalid = { label: "New name", source: "webhook" as const };
+  await assert.rejects(api.update(id, invalid));
+  await assert.rejects(api.remove("../elsewhere"));
+  await assert.rejects(api.cancelRun(id, "../elsewhere"));
+  assert.equal(calls, 0);
+  await assert.rejects(
+    api.update(id, { label: "New name" }),
+    /different automation/,
+  );
+  await assert.rejects(api.cancelRun(id, id), /different run/);
+  assert.equal(calls, 2);
+});
+
+test("schedule previews and chat choices use existing authenticated web endpoints", async () => {
+  const calls: { path: string; options?: RequestOptions }[] = [];
+  const canPost = {
+    id: "chat-postable",
+    bot_label: "Work bot",
+    title: "QA",
+    allow_posts: true,
+  };
+  const cannotPost = {
+    id: "chat-hidden",
+    bot_label: "Work bot",
+    title: "Private",
+    allow_posts: false,
+  };
+  const api = createAutomationsApi(async (path, options) => {
+    calls.push({ path, options });
+    if (path === "/triggers/preview")
+      return { next_runs: [trigger.schedule.at], description: "Once" };
+    if (path.endsWith("/chats"))
+      return {
+        chats: [canPost, cannotPost, { id: "legacy", bot_label: "Bot" }],
+      };
+    return { channel_agents: [{ id: "work/bot" }] };
+  });
+  const signal = new AbortController().signal;
+  const schedule = { kind: "at", at: trigger.schedule.at } as const;
+  assert.deepEqual(await api.preview(schedule, signal), {
+    next_runs: [trigger.schedule.at],
+    description: "Once",
+  });
+  assert.deepEqual(await api.chats({ signal, expectedAccountId: "owner" }), [
+    { ...canPost, kind: null },
+  ]);
+  assert.deepEqual(calls, [
+    {
+      path: "/triggers/preview",
+      options: {
+        signal,
+        method: "POST",
+        body: { schedule },
+        retryOnAuthFailure: false,
+      },
+    },
+    {
+      path: "/assistant/nyxagent/channels",
+      options: { signal, method: "GET", expectedAccountId: "owner" },
+    },
+    {
+      path: "/assistant/nyxagent/channels/work%2Fbot/chats",
+      options: { signal, method: "GET", expectedAccountId: "owner" },
+    },
+  ]);
+});
+
+test("webhook setup sends only the exact watch identity and binds the authenticated read", async () => {
+  const calls: { path: string; options?: RequestOptions }[] = [];
+  const prefill = {
+    label: "Webhook",
+    instruction: "Send a reminder",
+    agent_id: "fixture-agent",
+    confirmation_policy: "changes",
+    thread_policy: null,
+  };
+  const api = createAutomationsApi(async (path, options) => {
+    calls.push({ path, options });
+    return path.startsWith("/triggers/setup/")
+      ? { ...prefill, secret: "unrecognized value" }
+      : trigger;
+  });
+  const context = {
+    expectedAccountId: "owner",
+    signal: new AbortController().signal,
+  };
+  await assert.rejects(api.setup("../elsewhere", context));
+  assert.deepEqual(await api.setup(id, context), prefill);
+  await api.detail(id, context);
+  assert.deepEqual(calls, [
+    { path: `/triggers/setup/${id}`, options: { ...context, method: "GET" } },
+    { path: `/triggers/${id}`, options: { ...context, method: "GET" } },
+  ]);
 });

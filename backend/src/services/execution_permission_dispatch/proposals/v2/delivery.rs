@@ -123,6 +123,7 @@ pub(super) async fn claim_inner(
     }
     Ok(Some((
         Resume {
+            supervisor_assignment: false,
             turn_authority: None,
             connected_wait,
             version: 2,

@@ -4,10 +4,10 @@ import "./lib/platform-personal-handoff";
 import "./lib/platform-onboarding-handoff";
 import { preserveTelegramClaimForLogin } from "./lib/telegram-claim-handoff";
 import { StrictMode, useState, useEffect, useRef } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type RootOptions } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
-import { router } from "./router";
+import { isVerifyEmailPath, router } from "./router";
 import { useAuthStore } from "./stores/auth-store";
 import { useConsentStore } from "./stores/consent-store";
 import { usePublicConfig } from "./hooks/use-public-config";
@@ -23,9 +23,11 @@ import { shouldRetryQuery } from "./lib/query-retry";
 import { BuildUpdateBanner } from "./components/build-update-banner";
 import "./app.css";
 import { installNyxbotErrorFallback } from "./lib/assistant/error-telemetry";
-import { installCrashReporting, crashRootOptions } from "./lib/crash-reporting/install";
+import { installCrashReporting, crashRootOptions, reportingRootOptions } from "./lib/crash-reporting/install";
 import { subscribeCrashPermission } from "./lib/crash-reporting/permission-refresh";
 import { hasAppEntryHint } from "./lib/app-entry-hint";
+import { AppErrorBoundary } from "./components/shared/app-error-boundary";
+import { recoverFromAssetError } from "./lib/chunk-recovery";
 import { SessionRestore } from "./components/auth/session-restore";
 
 installCrashReporting();
@@ -44,6 +46,10 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+function isPublicBrowserEntry(path: string): boolean {
+  return isVerifyEmailPath(path) || isPublicPath(path);
+}
 subscribeCrashPermission(queryClient);
 
 subscribeAssistantIdentity((userId) => {
@@ -186,7 +192,7 @@ function Root() {
       const pathMatchesRoute = Boolean(
         router.getMatchedRoutes(path).foundRoute,
       );
-      if (pathMatchesRoute && !isPublicPath(path)) {
+      if (pathMatchesRoute && !isPublicBrowserEntry(path)) {
         preserveTelegramClaimForLogin();
         router.navigate({
           to: "/login",
@@ -200,7 +206,7 @@ function Root() {
 
   // Only block rendering on auth for protected routes.
   // Public routes (landing, login, register, etc.) render immediately.
-  const protectedEntry = !isPublicPath(window.location.pathname);
+  const protectedEntry = !isPublicBrowserEntry(window.location.pathname);
   if ((!ready && (protectedEntry || isSessionResumeLogin(window.location))) ||
       (protectedEntry && !isAuthenticated && hasAppEntryHint())) {
     return <SessionRestore failed={ready} retrying={retryingSession} onRetry={() => {
@@ -218,6 +224,23 @@ function Root() {
   );
 }
 
+// Preserve the uncaught-error report and browser notification for failures
+// caught by the app boundary. Inner boundaries keep their own reporting kind.
+const appRootOptions: RootOptions = {
+  ...crashRootOptions,
+  onCaughtError(error, info) {
+    if (info.errorBoundary instanceof AppErrorBoundary) {
+      try {
+        if (info.errorBoundary.state.failure?.asset) recoverFromAssetError();
+      } finally {
+        reportingRootOptions.onUncaughtError(error, info);
+      }
+    } else {
+      crashRootOptions.onCaughtError(error, info);
+    }
+  },
+};
+
 const rootElement = document.getElementById("root");
 if (!rootElement) {
   throw new Error("Root element not found");
@@ -226,10 +249,12 @@ if (!rootElement) {
 // QueryClientProvider must wrap Root — `usePublicConfig()` (and every
 // other TanStack Query hook used inside Root) throws without a provider
 // above it in the tree.
-void appLanguageReady.then(() => createRoot(rootElement, crashRootOptions).render(
+void appLanguageReady.then(() => createRoot(rootElement, appRootOptions).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <Root />
+      <AppErrorBoundary>
+        <Root />
+      </AppErrorBoundary>
     </QueryClientProvider>
   </StrictMode>,
 ));

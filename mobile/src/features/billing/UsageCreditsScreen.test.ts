@@ -17,7 +17,7 @@ function elements(root: Element): Element[] {
 const text = (root: Element) => elements(root).flatMap((item) => [item.props.children, item.props.message, item.props.label].flat(Infinity)).filter((value) => typeof value === "string").join(" ");
 const ready = (data: unknown) => ({ data: { kind: "ready", data } });
 
-function setup({ params = {}, states = {} }: { params?: { period?: string; ownerId?: string }; states?: Record<string, State> } = {}) {
+function setup({ params = {}, states = {}, accountId = null }: { params?: { period?: string; ownerId?: string }; states?: Record<string, State>; accountId?: string | null } = {}) {
   let online = true;
   let authenticated = true;
   let focused = true;
@@ -34,6 +34,7 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
   } };
   const queryClient = { cancelQueries: async ({ queryKey }: { queryKey: unknown[] }) => { cancelled.push(plain(queryKey)); } };
   const defaults: Record<string, State> = {
+    organizations: ready([]),
     readiness: ready({ status: "ready", reason: null, retryable: false, retryAfterSeconds: null }),
     wallet: ready(contracts.walletSchema.parse(walletFixture)),
     usage: ready(contracts.usageSchema.parse(usageFixture)),
@@ -48,22 +49,24 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
     "@tanstack/react-query": {
       useQueryClient: () => queryClient,
       useQuery: (query: Query) => {
-        const kind = String(query.queryKey[3]);
+        const kind = String(query.queryKey[3] === "organization" ? query.queryKey[6] : query.queryKey[3]);
         queries.set(kind, query);
         const state = states[kind] ?? defaults[kind]!;
-        return { isPending: false, isFetching: false, isError: false, ...state, refetch: async () => { refreshed.push(kind); } };
+        return { dataUpdatedAt: 1, isPending: false, isFetching: false, isError: false, ...state, refetch: async () => { refreshed.push(kind); } };
       },
     },
     "../../components/workspace/WorkspaceUI": Object.fromEntries(["ActionButton", "Card", "Label", "Notice", "WorkspacePage"].map((name) => [name, name])),
     "../../components/SegmentControl": { SegmentControl: "SegmentControl" },
-    "../../components/settings/SettingsList": { SettingsPage: "SettingsPage", SettingsGroup: "SettingsGroup", SettingsRow: "SettingsRow" },
+    "../../components/settings/SettingsList": { SettingsPage: "SettingsPage", SettingsGroup: "SettingsGroup", SettingsRow: "SettingsRow", SettingsMenuRow: "SettingsMenuRow" },
     "../../hooks/useNetworkStatus": { useNetworkStatus: () => ({ isConnected: online, recheckConnection: () => recheck() }) },
     "../../lib/auth/authEpoch": { getAuthEpoch: () => epoch },
+    "../../lib/auth/authAccount": { getAuthAccountId: () => accountId },
     "../auth/AuthSessionContext": { useAuthSession: () => ({ isAuthenticated: authenticated }) },
     "../../lib/api/ApiError": { ApiError },
     "../../lib/api/billingApi": { billingApi: Object.fromEntries(["readiness", "wallet", "organizations", "usage", "grants", "allowances"].map((method) => [method, async (...args: unknown[]) => { reads.push({ method, args }); }])) },
     "./billingContracts": contracts,
     "./credits": credits,
+    "./BillingRecords": { BillingRecords: "BillingRecords", useBillingRecords: () => ({ fetching: false, refresh: () => [], setInvoicePage: () => {}, setTopupPage: () => {} }) },
     "./BillingPresentation": Object.fromEntries(["BillingHistoryRow", "BillingServiceCard", "BillingWalletCard"].map((name) => [name, name])),
     "../../components/Skeleton": { SkeletonRows: "SkeletonRows" },
   };
@@ -99,7 +102,7 @@ function setup({ params = {}, states = {} }: { params?: { period?: string; owner
 }
 
 test("personal balance alone is visible, without headings, account selectors or eager usage", async (t) => {
-  const screen = setup({ params: { ownerId: ORG_ADMIN } });
+  const screen = setup();
   t.after(screen.harness.unmount);
   assert.equal(screen.harness.value().type, "SettingsPage");
   assert.equal(screen.find("BillingWalletCard").props.wallet.balance, "-0.000000000001");
@@ -113,10 +116,38 @@ test("personal balance alone is visible, without headings, account selectors or 
   assert.equal(screen.all().some((item) => item.props.accessibilityRole === "link" || item.props.href || item.props.url), false);
   assert.equal(screen.all().some((item) => item.type === "ActionButton" && /top.?up|buy|purchase|checkout|add credits/i.test(item.props.label)), false);
   await screen.readEnabled();
-  assert.deepEqual(screen.reads.map((read) => read.method).sort(), ["allowances", "grants", "readiness", "wallet"]);
+  assert.deepEqual(screen.reads.map((read) => read.method).sort(), ["allowances", "grants", "organizations", "readiness", "wallet"]);
   for (const method of ["grants", "allowances"]) assert.equal(screen.reads.find((read) => read.method === method)!.args[0], undefined);
   await screen.refresh();
-  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
+  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "organizations", "readiness", "wallet"]);
+});
+
+test("an organization route follows live roles and never substitutes personal financial reads", async (t) => {
+  const organization = { id: ORG_ADMIN, slug: "fixture", your_role: "admin" };
+  const states: Record<string, State> = { organizations: ready([organization]) };
+  const screen = setup({ params: { ownerId: ORG_ADMIN }, states, accountId: "fixture-person" });
+  t.after(screen.harness.unmount);
+  assert.equal(screen.find("BillingWalletCard").props.wallet, undefined);
+  assert.equal(screen.find("SettingsMenuRow").props.value, ORG_ADMIN);
+  assert.ok(screen.find("SettingsRow", "Billing records"));
+  screen.toggle();
+  await screen.readEnabled();
+  assert.deepEqual(screen.reads.map(({ method }) => method).sort(), ["allowances", "grants", "organizations", "usage"]);
+  assert.equal(screen.reads.find(({ method }) => method === "grants")?.args[0], ORG_ADMIN);
+  assert.equal((screen.reads.find(({ method }) => method === "usage")?.args[2] as { organizationId?: string }).organizationId, ORG_ADMIN);
+
+  states.organizations = { ...ready([organization]), isFetching: true };
+  screen.harness.render();
+  assert.equal(screen.all().some(({ type }) => type === "BillingWalletCard"), false);
+  assert.equal(screen.queries.get("usage")?.enabled, false);
+
+  states.organizations = ready([{ ...organization, your_role: "member" }]);
+  screen.harness.render();
+  assert.equal(screen.queries.get("usage")?.enabled, false);
+  assert.equal(screen.queries.get("grants")?.enabled, true);
+  assert.match(screen.text(), /Organization admins can view/);
+  await screen.refresh();
+  assert.deepEqual(screen.refreshed, ["organizations"]);
 });
 
 test("history expansion enables usage and period selection; collapse cancels and excludes it from refresh", async (t) => {
@@ -151,7 +182,7 @@ for (const state of ["unsupported", "disabled"] as const) {
     assert.equal(screen.all().some((item) => item.type === "BillingWalletCard"), false);
     await screen.find("ActionButton", "Retry").props.onPress();
     await screen.harness.settle();
-    assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
+    assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "organizations", "readiness", "wallet"]);
     screen.states.readiness = { data: { kind: "unsupported" } };
     screen.states.wallet = ready(null);
     screen.states.grants = ready({ grants: [] });
@@ -195,7 +226,7 @@ test("only a pull shows the refresh spinner, never a background fetch", async (t
   assert.equal(screen.harness.value().props.refreshing, true);
   await screen.harness.settle();
   assert.equal(screen.harness.value().props.refreshing, false);
-  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "readiness", "wallet"]);
+  assert.deepEqual(screen.refreshed.sort(), ["allowances", "grants", "organizations", "readiness", "wallet"]);
 });
 
 test("explicit wallet absence remains distinct even when benefit routes are unsupported", (t) => {

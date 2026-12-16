@@ -273,6 +273,7 @@ fn first_byte_outcome_legacy_uncertain_and_truncated_evidence() {
             digest: Some("digest".into()),
             machine: None,
             failure: None,
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: Some(Utc::now()),
         });

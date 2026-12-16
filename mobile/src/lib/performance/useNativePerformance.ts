@@ -1,14 +1,16 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import {
   beginPerformanceSample,
   getPerformanceConsentEpoch,
   hydratePerformanceConsent,
+  submitMemoryPressure,
   submitPerformanceSample,
   subscribePerformanceConsent,
 } from "./metrics";
 import { nativePerformance } from "./nativePerformance";
 import { beginFrameWindow, createChatFrameObserver } from "./frameWindow";
+import { createMemoryPressureObserver } from "./memoryPressure";
 import { createJsTaskObserver } from "./jsTaskWindow";
 /** App owns foreground state; cleanup never reports a partially observed flow. */
 export function usePerformanceLifecycle() {
@@ -20,16 +22,22 @@ export function usePerformanceLifecycle() {
       submit: (epoch, result) =>
         submitPerformanceSample(epoch, "mobile.perf_js_tasks", result),
     });
+    const pressure = createMemoryPressureObserver(
+      nativePerformance, Platform.OS, getPerformanceConsentEpoch, submitMemoryPressure,
+    );
+    pressure.update(AppState.currentState === "active");
     jsTasks.update();
     void hydratePerformanceConsent().catch(() => {});
     const subscription = AppState.addEventListener("change", (state) => {
       const active = state === "active";
       jsTasks.update();
+      pressure.update(active);
       if (!active) void nativePerformance?.cancelFrames().catch(() => {});
     });
     let previousEpoch = getPerformanceConsentEpoch();
     const unsubscribe = subscribePerformanceConsent(() => {
       const epoch = getPerformanceConsentEpoch();
+      pressure.update(AppState.currentState === "active");
       jsTasks.update();
       if (previousEpoch !== null && epoch !== previousEpoch) {
         void nativePerformance?.cancelFrames().catch(() => {});
@@ -40,6 +48,7 @@ export function usePerformanceLifecycle() {
       subscription.remove();
       unsubscribe();
       jsTasks.cancel();
+      pressure.dispose();
       void nativePerformance?.cancelFrames().catch(() => {});
     };
   }, []);

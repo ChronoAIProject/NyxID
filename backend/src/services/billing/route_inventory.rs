@@ -150,6 +150,11 @@ pub const BILLING_ROUTE_INVENTORY: &[BillingRouteSpec] = &[
         policy: BillingRoutePolicy::Metered(BillingIngress::Proxy),
     },
     BillingRouteSpec {
+        handler: "handlers::model_credit_eligibility::observe",
+        route: "/api/v1/llm/credit-eligibility",
+        policy: BillingRoutePolicy::Exempt("Read-only funding observation; no downstream request"),
+    },
+    BillingRouteSpec {
         handler: "handlers::llm_gateway::gateway_request",
         route: "/api/v1/llm/gateway/v1/{*path}",
         policy: BillingRoutePolicy::Metered(BillingIngress::LlmGateway),

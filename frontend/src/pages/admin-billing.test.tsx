@@ -98,12 +98,6 @@ vi.mock("@/hooks/use-admin-billing", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-machine-runtime-rates", () => ({
-  useMachineRuntimeRates: () => ({ data: { rates: [] }, isLoading: false, error: null }),
-  useStageMachineRuntimeRate: () => ({ mutate: vi.fn(), isPending: false }),
-  useMachineRuntimeRateAction: () => ({ mutate: vi.fn(), isPending: false }),
-}));
-
 const service: BillingService = {
   id: "svc-1",
   slug: "svc",
@@ -214,6 +208,24 @@ beforeEach(() => {
 });
 
 describe("AdminBillingPage", () => {
+  it("previews only identified token prices in effective billing and the rate cache", async () => {
+    const tokenService = structuredClone(service);
+    const price = tokenService.effective.classes[0]!.prices[0]!;
+    price.metric = "input_tokens";
+    price.credits_per_unit = "0.0000046";
+    mock.overview = [tokenService];
+    mock.rates = [rate, {
+      ...rate, id: "svc_byok:*", lago_metric_code: "svc_byok",
+      credits_per_unit: "0.0000046", retired_at: null,
+    }];
+    render(<AdminBillingPage />);
+    expect(screen.getByText(/0\.0000046 credits \/ input token \(4\.60 credits \/ 1M tokens\)/)).toBeVisible();
+    await userEvent.click(screen.getByRole("tab", { name: "Rate cache" }));
+    expect(await screen.findByText("4.60 credits / 1M tokens")).toBeVisible();
+    expect(screen.getByText("0.000000000001")).toBeVisible();
+    expect(screen.queryByText("0.000001 credits / 1M tokens")).toBeNull();
+  });
+
   it("shows every class's effective price with its source, sync state and reason", () => {
     render(<AdminBillingPage />);
     const row = screen.getByText("Search API").closest("tr")!;

@@ -148,9 +148,8 @@ pub fn ensure_person_user(user: &User) -> AppResult<()> {
 /// Result of a successful registration.
 pub struct RegisterResult {
     pub user_id: String,
-    /// Raw material is exposed only to verification regressions, never handlers.
-    #[cfg(test)]
-    pub email_verification_token: Zeroizing<String>,
+    /// Delivery material for a newly created account that still needs verification.
+    pub(crate) email_verification_token: Option<Zeroizing<String>>,
     /// `true` when a new user was actually inserted; `false` when the email
     /// already existed and a fake success was returned for email-enumeration
     /// protection. Callers that hold a reserved invite code must use this to
@@ -224,16 +223,15 @@ pub async fn register_user(
         tracing::warn!(email = %email, "Registration attempt for existing email");
         return Ok(RegisterResult {
             user_id: Uuid::new_v4().to_string(), // Fake ID, not stored
-            #[cfg(test)]
-            email_verification_token: Zeroizing::new(generate_random_token()),
+            email_verification_token: None,
             actually_created: false,
         });
     }
 
     let password_hash = password::hash_password(password_raw)?;
-    let verification_token = Zeroizing::new(generate_random_token());
+    let verification_token = (!auto_verify_email).then(|| Zeroizing::new(generate_random_token()));
     // Store the hash of the verification token, not the raw token
-    let verification_token_hash = hash_token(&verification_token);
+    let verification_token_hash = verification_token.as_ref().map(|token| hash_token(token));
     let now = Utc::now();
     let user_id = Uuid::new_v4().to_string();
 
@@ -249,11 +247,7 @@ pub async fn register_user(
         slug: None,
         avatar_url: None,
         email_verified: auto_verify_email,
-        email_verification_token: if auto_verify_email {
-            None
-        } else {
-            Some(verification_token_hash)
-        },
+        email_verification_token: verification_token_hash,
         email_verification_expires_at: (!auto_verify_email).then_some(now + Duration::hours(24)),
         password_reset_token: None,
         password_reset_expires_at: None,
@@ -285,7 +279,6 @@ pub async fn register_user(
 
     Ok(RegisterResult {
         user_id,
-        #[cfg(test)]
         email_verification_token: verification_token,
         actually_created: true,
     })
@@ -817,7 +810,7 @@ mod tests {
 
         assert!(result.actually_created);
         assert!(!result.user_id.is_empty());
-        assert!(!result.email_verification_token.is_empty());
+        assert!(result.email_verification_token.is_some());
 
         let stored = db
             .collection::<User>(USERS)
@@ -1188,11 +1181,11 @@ mod tests {
             .await
             .expect("register");
 
-        verify_email(&db, &reg.email_verification_token, None)
+        verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None)
             .await
             .expect("first verify");
 
-        let err = verify_email(&db, &reg.email_verification_token, None)
+        let err = verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None)
             .await
             .expect_err("already verified");
         assert!(matches!(err, AppError::BadRequest(_)));
@@ -1233,7 +1226,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            verify_email(&db, &reg.email_verification_token, None)
+            verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None)
                 .await
                 .is_err()
         );
@@ -1246,13 +1239,17 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            verify_email(&db, &reg.email_verification_token, Some(past))
-                .await
-                .is_err()
+            verify_email(
+                &db,
+                reg.email_verification_token.as_deref().unwrap(),
+                Some(past)
+            )
+            .await
+            .is_err()
         );
         let (a, b) = tokio::join!(
-            verify_email(&db, &reg.email_verification_token, None),
-            verify_email(&db, &reg.email_verification_token, None),
+            verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None),
+            verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None),
         );
         assert_ne!(a.is_ok(), b.is_ok());
     }
@@ -1272,7 +1269,7 @@ mod tests {
             .expect("register");
         assert!(reg.actually_created);
 
-        let user_id = verify_email(&db, &reg.email_verification_token, None)
+        let user_id = verify_email(&db, reg.email_verification_token.as_deref().unwrap(), None)
             .await
             .expect("verify");
         assert_eq!(user_id, reg.user_id);

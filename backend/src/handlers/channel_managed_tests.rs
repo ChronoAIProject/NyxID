@@ -288,6 +288,10 @@ async fn managed_completion_success_encrypts_pin_and_reuses_registration() {
     )
     .await
     .unwrap();
+    let detail = match detail {
+        super::channel_bots::ChannelBotReadResponse::Management(detail) => detail,
+        _ => panic!("owner must receive management detail"),
+    };
     assert!(detail.setup_instructions.is_empty());
     let bot = state
         .db

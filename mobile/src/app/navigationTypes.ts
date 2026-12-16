@@ -27,7 +27,7 @@ export type AssistantParams = {
 
 export type WorkspaceParamList = {
   Assistant: AssistantParams | undefined;
-  Automations: { agentId?: string } | undefined;
+  Automations: { agentId?: string; setupId?: string } | undefined;
   Machines: { machine?: string; tab?: "logins" } | undefined;
   Services: undefined;
   Plugins: { tab?: "connectors" | "skills"; agentId?: string } | undefined;
@@ -54,6 +54,12 @@ export type AuthoredSkillPageParams = {
   agentId: string;
   conversationId: string;
   acknowledgementId: string;
+};
+
+export type SkillDraftPageParams = {
+  agentId: string;
+  proposalId: string;
+  basePin?: { skill_id: string; version: string; sha256: string };
 };
 
 type SharedEntryParamList = {
@@ -98,6 +104,7 @@ export type WorkspaceContentParamList = Omit<
   SkillDetail: SkillPageParams;
   SkillVersions: SkillPageParams;
   SkillHistory: SkillPageParams;
+  SkillDraft: SkillDraftPageParams;
   AuthoredSkillReview: AuthoredSkillPageParams;
   AgentMachines: { agentId: string };
   AgentMachineEditor: { agentId: string; machineId: string };
@@ -125,6 +132,7 @@ export type WorkspaceContentParamList = Omit<
   };
   MachineSavedLogin: { loginId: string; ownerLabel: string };
   AutomationDetail: { id: string };
+  AutomationWebhookDeliveries: { id: string };
   AutomationRuns: { id: string };
   AutomationRunDetail: { id: string; runId: string };
   AutomationAgentFilter: { agentId?: string } | undefined;
@@ -137,6 +145,8 @@ export type WorkspaceSheetParamList = SharedEntryParamList & {
   AccountSecurity: undefined;
   UsageCredits: UsageCreditsRouteParams | undefined;
   NotificationSettings: undefined;
+  AutomationPreferences: undefined;
+  NyxbotLimits: undefined;
   DisplaySettings: undefined;
   LanguageSettings: undefined;
   /** The Duo rail's quick-access list (saved to the account). */
@@ -211,6 +221,7 @@ export const workspaceContentRouteNames: (keyof WorkspaceContentParamList)[] = [
   "SkillDetail",
   "SkillVersions",
   "SkillHistory",
+  "SkillDraft",
   "AuthoredSkillReview",
   "AgentMachines",
   "AgentMachineEditor",
@@ -224,6 +235,7 @@ export const workspaceContentRouteNames: (keyof WorkspaceContentParamList)[] = [
   "MachineActivityDetail",
   "MachineSavedLogin",
   "AutomationDetail",
+  "AutomationWebhookDeliveries",
   "AutomationRuns",
   "AutomationRunDetail",
   "AutomationAgentFilter",
@@ -234,6 +246,8 @@ export const workspaceSettingsRouteNames: (keyof WorkspaceSheetParamList)[] = [
   "AccountSecurity",
   "UsageCredits",
   "NotificationSettings",
+  "AutomationPreferences",
+  "NyxbotLimits",
   "DisplaySettings",
   "LanguageSettings",
   "QuickAccessSettings",

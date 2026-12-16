@@ -1,5 +1,8 @@
 mod contract_tests;
 pub(crate) mod images_tests;
+mod resolution;
+mod review;
+mod signed_calls;
 use super::adapters::Native;
 use super::*;
 use crate::{

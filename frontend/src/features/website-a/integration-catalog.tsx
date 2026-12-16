@@ -1,14 +1,13 @@
 import { useState } from "react";
 import { Search } from "lucide-react";
+import type { CSSProperties } from "react";
 import {
-  StoryDetails,
-  StoryHero,
   StoryLink,
   StoryNext,
   StoryPage,
 } from "./story-page";
 import { SiteLink } from "./site-link";
-import { ToolConnectionMap } from "./tool-connection-map";
+import { ToolOrbit } from "./tool-orbit";
 import { useWebsite } from "./website-context";
 import {
   catalogEntries,
@@ -17,8 +16,11 @@ import {
 } from "./nyx-home/catalog-data";
 import "./commercial-story.css";
 
+// Each hero line rises in turn; the CSS reads --i for its delay.
+const order = (index: number) => ({ "--i": index }) as CSSProperties;
+
 /* The directory is the page: search and category sit directly under a short
-   introduction and stay in reach while you scroll the list. */
+   introduction and stay in reach while you scroll the list. Each tool is a logo tile. */
 export function IntegrationCatalog() {
   const s = useWebsite();
   const chinese = s.language === "zh";
@@ -41,26 +43,27 @@ export function IntegrationCatalog() {
 
   return (
     <StoryPage className="st-commercial stc-catalog">
-      <StoryHero
-        title={chinese ? "查找你的智能体可以使用的工具" : "Find the tools your agent can use"}
-        visual={<ToolConnectionMap />}
-        description={
-          chinese
-            ? "连接应用、AI 提供商与语音服务。使用自己的账号或凭据，决定智能体可以执行哪些操作。"
-            : "Connect your apps, AI providers and voice services. Use your own accounts or credentials and choose what your agent can do."
-        }
-      >
-        <StoryDetails summary={chinese ? "连接前需要准备什么" : "What you need to connect"}>
-          <p>
-            {chinese
-              ? "连接需要相应账号或凭据及权限。自定义连接还需配置自己的 API 地址。"
-              : "An account or credentials and the required permissions are needed. Custom connections also need your own API endpoint."}
-          </p>
-          <StoryLink href={s.siteHref("/docs/cli/guides/connect-a-service")}>
-            {chinese ? "连接指南" : "Connection guide"}
-          </StoryLink>
-        </StoryDetails>
-      </StoryHero>
+      {/* The shared story ground: the violet glow, a mono label and a staggered entrance, with the orbit as its object. */}
+      <section className="st-hero st-ground stc-hero">
+        <div className="st-ground-glow" aria-hidden="true" />
+        <div className="st-wrap st-hero-grid">
+          <div className="st-hero-copy">
+            <p className="st-ground-label st-rise" style={order(0)}>{chinese ? "工具" : "Tools"}</p>
+            <h1 className="st-rise" style={order(1)}>{chinese ? "查找你的智能体可以使用的工具" : "Find the tools your agent can use"}</h1>
+            <p className="st-lead st-rise" style={order(2)}>
+              {chinese
+                ? "连接应用、AI 提供商与语音服务。使用自己的账号或凭据，决定智能体可以执行哪些操作。"
+                : "Connect your apps, AI providers and voice services. Use your own accounts or credentials and choose what your agent can do."}
+            </p>
+            <div className="st-hero-actions st-rise" style={order(3)}>
+              <StoryLink href={s.siteHref("/docs/cli/guides/connect-a-service")}>
+                {chinese ? "连接指南" : "Connection guide"}
+              </StoryLink>
+            </div>
+          </div>
+          <div className="st-hero-visual st-rise" style={order(3)}><ToolOrbit /></div>
+        </div>
+      </section>
 
       <section
         className="stc-directory"

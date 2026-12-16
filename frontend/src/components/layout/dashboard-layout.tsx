@@ -5,7 +5,7 @@ import { Outlet, Link, useNavigate, useRouterState } from "@tanstack/react-route
 import { Sidebar, AssistantNavEntry, APPROVALS_NAV, DEVELOPER_NAV, getVisibleAdminNav, getVisibleMainNav, isNavActive } from "@/components/dashboard/sidebar";
 import {
   CommandPalette,
-  ALL_ITEMS as SEARCH_ITEMS,
+  getVisibleCommandItems,
   type CommandItem,
 } from "@/components/navigation/command-palette";
 import { AmbientStatusLine } from "@/components/chrome/ambient-status-line";
@@ -134,7 +134,7 @@ export function DashboardLayout() {
             className="relative flex-1 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain shell-page-content"
             style={{ paddingBottom: "max(2rem, var(--sab))" }}
           >
-            <div className="w-full">
+            <div className="w-full has-[>[data-page-viewport]]:h-full">
               <Suspense>
                 <Outlet />
               </Suspense>
@@ -434,12 +434,12 @@ function MobileNav({
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return null;
     const q = searchQuery.toLowerCase();
-    return SEARCH_ITEMS.filter(
+    return getVisibleCommandItems(user).filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
         (item.to?.toLowerCase().includes(q) ?? false),
     );
-  }, [searchQuery]);
+  }, [searchQuery, user]);
 
   async function handleLogout() {
     onClose();

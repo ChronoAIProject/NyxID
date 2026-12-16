@@ -551,13 +551,15 @@ fn apply_outbound_headers(
 
 pub(crate) fn build_effective_outbound_headers(
     target: &ProxyTarget,
-    outbound_headers: Vec<(String, String)>,
+    outbound_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated_headers: &[(String, String)],
     extra_outbound_headers: &[(String, String)],
 ) -> SecretHeaders {
-    let mut outbound_headers = SecretHeaders::from(outbound_headers);
-    if let Some(ref user_agent) = target.service.custom_user_agent {
+    let mut outbound_headers = outbound_headers.into();
+    if let Some(ref user_agent) = target.service.custom_user_agent
+        && reqwest::header::HeaderValue::from_str(user_agent).is_ok()
+    {
         outbound_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("user-agent"));
         outbound_headers.push(("user-agent".to_string(), user_agent.clone()));
     } else if !outbound_headers
@@ -1153,10 +1155,10 @@ fn contains_dot_segment(value: &str) -> bool {
 
 fn contains_raw_path_breaker(value: &str) -> bool {
     value.contains('\\')
-        || value.contains('\0')
         || value.contains('?')
         || value.contains('#')
         || value.contains("//")
+        || value.chars().any(char::is_control)
         || contains_dot_segment(value)
 }
 
@@ -1178,28 +1180,33 @@ fn contains_nested_percent_encoded_path_breaker(value: &str) -> bool {
 
     // Axum decodes one layer before handlers see the wildcard path. Some
     // downstream routers and proxies decode additional layers, so walk a few
-    // more rounds and reject anything that would later collapse into a path
-    // separator, fragment/query delimiter, null byte, or dot-segment.
+    // more rounds and reject anything that decodes to invalid UTF-8, exceeds
+    // the nesting bound, or collapses into a path separator, fragment/query
+    // delimiter, control character, or dot-segment.
     for _ in 0..8 {
         if contains_percent_encoded_path_breaker(&current) {
             return true;
         }
 
         let std::borrow::Cow::Owned(bytes) = urlencoding::decode_binary(current.as_bytes()) else {
-            break;
+            return false;
         };
         let Ok(decoded) = crate::crypto::guarded_utf8(Zeroizing::new(bytes)) else {
-            break;
+            return true;
         };
 
         if contains_raw_path_breaker(&decoded) {
             return true;
         }
 
+        if decoded.as_str() == current.as_str() {
+            return false;
+        }
+
         current = decoded;
     }
 
-    false
+    true
 }
 
 pub(crate) fn validate_requested_proxy_path(path: &str) -> AppResult<()> {
@@ -1378,12 +1385,13 @@ pub(crate) fn prepare_node_request(
     target: &ProxyTarget,
     path: &str,
     query: Option<&str>,
-    mut base_headers: Vec<(String, String)>,
+    base_headers: impl Into<SecretHeaders>,
     identity_headers: &[(String, String)],
     delegated: &[DelegatedCredential],
     caller_token: Option<&str>,
     extra_outbound_headers: &[(String, String)],
 ) -> AppResult<PreparedNodeRequest> {
+    let mut base_headers = base_headers.into();
     target.require_credential_materialized()?;
     if target.apex_binding.is_some() {
         return Err(super::apex_oauth_service::reconnect());
@@ -1398,7 +1406,10 @@ pub(crate) fn prepare_node_request(
         SecretText::concat(&["/", &prepared.path])
     };
     if let Some(token) = forwarded_caller_token(target, caller_token, extra_outbound_headers) {
-        base_headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        base_headers.push_secret((
+            "authorization".into(),
+            nyxid_service_adapters::SecretText::concat(&["Bearer ", token]).into_zeroizing(),
+        ));
     }
     let mut headers = build_effective_outbound_headers(
         target,
@@ -3059,6 +3070,43 @@ pub async fn find_effective_service_owner(
     Ok(None)
 }
 
+#[derive(serde::Deserialize)]
+struct ApprovalIdentity {
+    #[serde(rename = "_id")]
+    id: String,
+    user_id: String,
+    catalog_service_id: Option<String>,
+    source: Option<String>,
+}
+
+async fn personal_approval_hint(
+    db: &mongodb::Database,
+    actor: &str,
+    slug: Option<&str>,
+    catalog_id: Option<&str>,
+) -> AppResult<Option<ApprovalResolutionHint>> {
+    let mut filter = doc! { "user_id": actor, "is_active": true };
+    if let Some(slug) = slug {
+        filter.insert("slug", slug);
+    } else if let Some(id) = catalog_id {
+        filter.insert("catalog_service_id", id);
+    } else {
+        return Ok(None);
+    }
+    let row = super::service_history::collection::<ApprovalIdentity>(
+        db,
+        crate::models::user_service::COLLECTION_NAME,
+    )
+    .find_one(filter)
+    .projection(doc! { "_id": 1, "user_id": 1, "catalog_service_id": 1, "source": 1 })
+    .await?;
+    Ok(row.map(|row| ApprovalResolutionHint {
+        service_id: row.catalog_service_id.unwrap_or(row.id),
+        service_owner_id: row.user_id,
+        is_auto_connected: row.source.as_deref() == Some(AUTO_PROVISION_SOURCE),
+    }))
+}
+
 /// Metadata-only mirror of `resolve_proxy_target_from_user_service` for
 /// approval deny preflight. It does not decrypt credentials or load endpoints.
 pub async fn find_approval_resolution_hint(
@@ -3067,8 +3115,8 @@ pub async fn find_approval_resolution_hint(
     slug: Option<&str>,
     catalog_service_id: Option<&str>,
 ) -> AppResult<Option<ApprovalResolutionHint>> {
-    if let Some(svc) = lookup_user_service(db, actor_user_id, slug, catalog_service_id).await? {
-        return Ok(Some(approval_hint_from_user_service(&svc)));
+    if let Some(hint) = personal_approval_hint(db, actor_user_id, slug, catalog_service_id).await? {
+        return Ok(Some(hint));
     }
     if catalog_service_id.is_none()
         && let Some(slug) = slug
@@ -3145,9 +3193,24 @@ pub async fn find_approval_resolution_hint_by_user_service_id(
     expected_catalog_service_id: Option<&str>,
     shared_access: Option<&super::shared_agent_service::RequestAccess>,
 ) -> AppResult<Option<ApprovalResolutionHint>> {
-    let svc = match user_service_service::find_user_service_by_id(db, user_service_id).await? {
-        Some(svc) => svc,
-        None => return Ok(None),
+    // Execution loads the complete live row after preflight. Retain all fields
+    // for the separate shared-agent resolution predicate.
+    let candidate = if shared_access.is_some() {
+        user_service_service::find_user_service_by_id(db, user_service_id).await?
+    } else {
+        super::service_history::collection::<UserService>(
+            db,
+            crate::models::user_service::COLLECTION_NAME,
+        )
+        .find_one(doc! { "_id": user_service_id, "is_active": true })
+        .projection(doc! {
+            "created_by": 0, "last_change": 0, "icon_url": 0,
+            "default_request_headers": 0, "ws_frame_injections": 0,
+        })
+        .await?
+    };
+    let Some(svc) = candidate else {
+        return Ok(None);
     };
 
     let allowed = if let Some(shared) = shared_access {
@@ -3414,30 +3477,37 @@ async fn finish_resolution(
     let header_source = user_service.default_request_headers.clone();
     let header_record = user_service.id.clone();
     let header_owner = user_service.user_id.clone();
-    let header_catalog = user_service.catalog_service_id.clone();
-    let mut resolution = box_resolution_future(|| async move {
-
     let defer_org = if let Some(chat) = credential_resolution.assistant_chat {
         super::assistant_service_execution::instruction::covered(db, chat, &user_service).await?
-    } else { false };
+    } else {
+        false
+    };
+    box_resolution_future(|| {
+        verify_auto_provision_eligibility(db, &user_service, effective_owner_id)
+    })
+    .await?;
+
+    // One live catalog row per resolution. Keep the encrypted header sources
+    // until the credential and verification gates below have succeeded.
+    let endpoint = async {
+        crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
+            .find_one(doc! { "_id": &user_service.endpoint_id })
+            .await?
+            .ok_or_else(|| {
+                tracing::error!(
+                    endpoint_id = %user_service.endpoint_id,
+                    "UserService references missing endpoint"
+                );
+                AppError::Internal("Data integrity error: endpoint not found".to_string())
+            })
+    };
+    let (mut endpoint, catalog) =
+        tokio::try_join!(endpoint, load_linked_catalog(db, &user_service))?;
+    let apex_catalog = catalog.as_ref();
+    let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
     let connection_expiry_notifier = credential_resolution.connection_expiry_notifier;
     let platform_user_rate_limit = credential_resolution.platform_user_rate_limit;
-    // For auto-provisioned services, verify the catalog entry is still eligible
-    // before allowing the proxy request through.
-    box_resolution_future(|| verify_auto_provision_eligibility(db, &user_service, effective_owner_id)).await?;
-
-    // Load the endpoint
-    let mut endpoint = crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
-        .find_one(doc! { "_id": &user_service.endpoint_id })
-        .await?
-        .ok_or_else(|| {
-            tracing::error!(
-                endpoint_id = %user_service.endpoint_id,
-                "UserService references missing endpoint"
-            );
-            AppError::Internal("Data integrity error: endpoint not found".to_string())
-        })?;
 
     // Resolve default request headers from the catalog DownstreamService
     // once up-front; all branches below need them. Empty when the
@@ -3448,37 +3518,41 @@ async fn finish_resolution(
     // this bounded local decode and never provider credential effects.
     let catalog_default_headers = CatalogHeaders::default();
     let catalog_proxy_authorization =
-        box_resolution_future(|| load_catalog_proxy_authorization_for_user_service(db, &user_service, Some(&endpoint))).await?;
+        box_resolution_future(|| catalog_proxy_authorization(db, &user_service, Some(&endpoint), apex_catalog)).await?;
     if let Some((catalog_id, url, spec)) = &catalog_proxy_authorization.managed_target {
         super::catalog_endpoint_service::apply_live_target(&user_service, &mut endpoint, catalog_id, url, spec);
     }
     let catalog_billing = catalog_proxy_authorization.billing.clone();
     let catalog_service_slug = catalog_proxy_authorization.catalog_slug.clone();
-    let catalog_ws_frame_injections =
-        box_resolution_future(|| load_catalog_ws_frame_injections_for_user_service(db, &user_service)).await?;
     let effective_ws_frame_injections = if user_service.ws_frame_injections.is_empty() {
-        catalog_ws_frame_injections
+        apex_catalog.map(|catalog| catalog.ws_frame_injections.clone()).unwrap_or_default()
     } else {
         user_service.ws_frame_injections.clone()
     };
     let user_service_default_headers: Vec<DefaultRequestHeader> = Vec::new();
 
-    let apex_catalog = if user_service.catalog_service_id.is_some() { Some(box_resolution_future(|| load_catalog_service_for_user_service(db,&user_service)).await?) } else { None };
-    if let Some(catalog)=&apex_catalog
-        && let Some(provider_id)=&catalog.provider_config_id
-        && let Some(provider)=db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME).find_one(doc!{"_id":provider_id}).await?
+    let catalog_provider = if let Some(provider_id) = apex_catalog.and_then(|c| c.provider_config_id.as_deref()) {
+        db.collection::<crate::models::provider_config::ProviderConfig>(crate::models::provider_config::COLLECTION_NAME)
+            .find_one(doc!{"_id":provider_id}).await?.map(Box::new)
+    } else {
+        None
+    };
+    if let Some(catalog)=apex_catalog
+        && let Some(provider)=catalog_provider.as_deref()
         && provider.apex_profile.is_some() {
             if pool_selection.is_some() || credential_resolution.pool { return Err(super::apex_oauth_service::pool_refused()); }
-            super::apex_oauth_service::validate_catalog(&provider,catalog)?;
+            super::apex_oauth_service::validate_catalog(provider,catalog)?;
             if user_service.node_id.is_some() || user_service.credential_binding.as_deref()==Some("platform") { return Err(super::apex_oauth_service::reconnect()); }
     }
     if uses_catalog_platform_target(&user_service,
         catalog_proxy_authorization.platform_key_configured,
         catalog_proxy_authorization.no_auth_platform_service)
     {
-        let catalog_service = box_resolution_future(|| load_catalog_service_for_user_service(db, &user_service)).await?;
-        let no_auth = super::platform_key_service::no_auth_platform_service(&catalog_service);
-        if !no_auth && !super::platform_key_service::has_platform_key(&catalog_service) {
+        let catalog_service = apex_catalog.ok_or_else(|| {
+            AppError::Internal("Data integrity error: catalog service missing".to_string())
+        })?;
+        let no_auth = super::platform_key_service::no_auth_platform_service(catalog_service);
+        if !no_auth && !super::platform_key_service::has_platform_key(catalog_service) {
             return Err(AppError::NotFound(
                 "Service is no longer available".to_string(),
             ));
@@ -3492,7 +3566,7 @@ async fn finish_resolution(
         let (auth_method, auth_key_name) = if no_auth {
             ("none".into(), String::new())
         } else {
-            box_resolution_future(|| super::platform_key_service::effective_auth(db, &catalog_service)).await?
+            box_resolution_future(|| super::platform_key_service::effective_auth(db, catalog_service)).await?
         };
         // Catalog material belongs to the exact connection owner. Sharing adds
         // the recipient's audience ceiling; neither principal can lend the
@@ -3504,21 +3578,21 @@ async fn finish_resolution(
         let actor = EffectiveActor::from_user_id(credential_actor);
         if credential_resolution.shared_access.is_some() && platform_actor != credential_actor {
             if no_auth {
-                box_resolution_future(|| super::platform_key_service::require(db, &catalog_service, platform_actor)).await?;
+                box_resolution_future(|| super::platform_key_service::require(db, catalog_service, platform_actor)).await?;
             } else {
                 let recipient = EffectiveActor::from_user_id(platform_actor);
-                box_resolution_future(|| authorize_master_credential(db, &catalog_service,
+                box_resolution_future(|| authorize_master_credential(db, catalog_service,
                     &recipient)).await?;
             }
         }
         let authorized = if no_auth {
             box_resolution_future(|| {
-                super::platform_key_service::require(db, &catalog_service, credential_actor)
+                super::platform_key_service::require(db, catalog_service, credential_actor)
             })
             .await?;
             None
         } else {
-            Some(box_resolution_future(|| authorize_master_credential(db, &catalog_service, &actor)).await?)
+            Some(box_resolution_future(|| authorize_master_credential(db, catalog_service, &actor)).await?)
         };
         let credential = if let Some(authorized) = authorized.filter(|_| materialize_credentials) {
             crate::mw::rate_limit::enforce_platform_user_limit(
@@ -3664,9 +3738,18 @@ async fn finish_resolution(
         })?;
 
     if pool_selection.is_some() || credential_resolution.pool {
-        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog.as_ref(), Some(&api_key))).await?;
+        box_resolution_future(|| super::apex_oauth_service::refuse_pool_service_with_rows(db, &user_service, apex_catalog, Some(&api_key))).await?;
     }
-    let apex_binding = if let Some(catalog)=&apex_catalog {
+    // Reuse the live catalog provider only for a key linked to that same row.
+    let linked_provider = catalog_provider.as_deref().filter(|provider|
+        api_key.provider_config_id.as_deref() == Some(provider.id.as_str())
+    );
+    let apex_binding = if let (Some(catalog), Some(provider)) = (apex_catalog, linked_provider) {
+        box_resolution_future(|| super::apex_oauth_service::resource_binding_for_provider(
+            db, if materialize_credentials { encryption_keys } else { None },
+            &api_key, &user_service, catalog, &endpoint.url, provider,
+        )).await?
+    } else if let Some(catalog)=apex_catalog {
         box_resolution_future(|| super::apex_oauth_service::resource_binding(db, if materialize_credentials {encryption_keys} else {None}, &api_key,&user_service,catalog,&endpoint.url)).await?
     } else {
         if api_key.oauth_app_observation.as_ref().and_then(|o|o.issuing_app.as_ref()).is_some() {return Err(super::apex_oauth_service::reconnect());}
@@ -3674,10 +3757,18 @@ async fn finish_resolution(
             && super::apex_oauth_service::provider_is_managed(db,provider_id).await? {return Err(super::apex_oauth_service::reconnect());}
         None
     };
-    box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
-        db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
-        &endpoint.url, user_service.node_id.as_deref(),
-    )).await?;
+    if let Some(provider) = linked_provider {
+        if provider.slug == super::ifttt_oauth_service::PROVIDER_SLUG {
+            super::ifttt_oauth_service::validate_ifttt_route(
+                &user_service.auth_method, &endpoint.url, user_service.node_id.as_deref(),
+            )?;
+        }
+    } else {
+        box_resolution_future(|| super::ifttt_oauth_service::validate_credential_route(
+            db, api_key.provider_config_id.as_deref(), &user_service.auth_method,
+            &endpoint.url, user_service.node_id.as_deref(),
+        )).await?;
+    }
     let api_key = if materialize_credentials {
         let keys = encryption_keys.ok_or_else(||AppError::Internal("Credential materialization requires encryption keys".into()))?;
         box_resolution_future(|| maybe_refresh_provider_backed_api_key(
@@ -3839,12 +3930,10 @@ async fn finish_resolution(
     if !resolve_header_values {
         return Ok(resolution);
     }
-    resolution.target.catalog_default_headers = load_catalog_default_headers_for_user_service(
-        db,
-        encryption_keys,
-        header_catalog.as_deref(),
-    )
-    .await?;
+    if let Some(service) = &catalog {
+        resolution.target.catalog_default_headers =
+            CatalogHeaders::load(encryption_keys, service).await?;
+    }
     resolution.target.user_service_default_headers = super::default_header_service::decode(
         encryption_keys,
         crate::models::user_service::COLLECTION_NAME,
@@ -3854,31 +3943,6 @@ async fn finish_resolution(
     )
     .await?;
     Ok(resolution)
-}
-
-async fn load_catalog_service_for_user_service(
-    db: &mongodb::Database,
-    user_service: &crate::models::user_service::UserService,
-) -> AppResult<DownstreamService> {
-    let catalog_id = user_service.catalog_service_id.as_deref().ok_or_else(|| {
-        tracing::error!(
-            user_service_id = %user_service.id,
-            "Auto-provisioned platform service missing catalog_service_id"
-        );
-        AppError::Internal("Data integrity error: catalog service missing".to_string())
-    })?;
-
-    db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! { "_id": catalog_id })
-        .await?
-        .ok_or_else(|| {
-            tracing::error!(
-                user_service_id = %user_service.id,
-                catalog_service_id = %catalog_id,
-                "UserService references missing catalog DownstreamService"
-            );
-            AppError::Internal("Data integrity error: catalog service not found".to_string())
-        })
 }
 
 #[derive(Clone, Default)]
@@ -3915,37 +3979,42 @@ fn uses_catalog_platform_target(
         || (no_auth_platform_service && platform_key_configured)
 }
 
+#[cfg(test)]
 async fn load_catalog_proxy_authorization_for_user_service(
     db: &mongodb::Database,
     user_service: &crate::models::user_service::UserService,
     endpoint: Option<&UserEndpoint>,
 ) -> AppResult<CatalogProxyAuthorization> {
-    let Some(catalog_id) = user_service.catalog_service_id.as_deref() else {
+    let service = load_linked_catalog(db, user_service).await?;
+    catalog_proxy_authorization(db, user_service, endpoint, service.as_ref()).await
+}
+
+async fn catalog_proxy_authorization(
+    db: &mongodb::Database,
+    user_service: &UserService,
+    endpoint: Option<&UserEndpoint>,
+    service: Option<&DownstreamService>,
+) -> AppResult<CatalogProxyAuthorization> {
+    let Some(service) = service else {
         return Ok(CatalogProxyAuthorization::default());
     };
-    let service = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! { "_id": catalog_id })
-        .await?;
-    let service =
-        service.ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    super::catalog_service::require_connection_access(db, &user_service.user_id, &service).await?;
-    super::destination_routing::validate_credential_source(&service)?;
-    super::platform_key_service::require_ordinary_use(&service)?;
-    super::retired_service_service::require_available(&service)?;
+    super::catalog_service::require_connection_access(db, &user_service.user_id, service).await?;
+    super::destination_routing::validate_credential_source(service)?;
+    super::platform_key_service::require_ordinary_use(service)?;
+    super::retired_service_service::require_available(service)?;
     // Matching snapshots add no reads. Platform-key resolution already takes
     // the live catalog target and performs its own provider checks below;
     // never duplicate those checks for that branch, even on a mismatch.
     let platform_target = uses_catalog_platform_target(
         user_service,
         service.platform_key.is_some(),
-        super::platform_key_service::no_auth_platform_service(&service),
+        super::platform_key_service::no_auth_platform_service(service),
     );
     let managed_target = if endpoint.is_some_and(|endpoint| {
         endpoint.url != service.base_url || endpoint.openapi_spec_url != service.openapi_spec_url
     }) && !platform_target
         && super::catalog_endpoint_service::owned(user_service)
-        && super::catalog_endpoint_service::catalog_owns_url(db, &service).await?
+        && super::catalog_endpoint_service::catalog_owns_url(db, service).await?
     {
         Some((
             service.id.clone(),
@@ -3959,9 +4028,9 @@ async fn load_catalog_proxy_authorization_for_user_service(
         && service.approved_private_base_url.as_ref() == Some(&service.base_url)
         && (platform_target
             || endpoint.is_some_and(|endpoint| {
-                super::catalog_endpoint_service::linked(user_service, endpoint, &service)
+                super::catalog_endpoint_service::linked(user_service, endpoint, service)
             }))
-        && super::catalog_endpoint_service::catalog_owns_url(db, &service).await?
+        && super::catalog_endpoint_service::catalog_owns_url(db, service).await?
     {
         service.approved_private_base_url.clone()
     } else {
@@ -3972,21 +4041,21 @@ async fn load_catalog_proxy_authorization_for_user_service(
         managed_target,
         catalog_id: Some(service.id.clone()),
         catalog_slug: Some(service.slug.clone()),
-        catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(&service),
+        catalog_is_public: super::catalog_service::is_public_unowned_discovery_entry(service),
         billing: service.billing.clone(),
         auth_scheme: service.auth_scheme.clone(),
         platform_key: service.platform_key.clone(),
         platform_key_configured: service.platform_key.is_some(),
-        no_auth_platform_service: super::platform_key_service::no_auth_platform_service(&service),
+        no_auth_platform_service: super::platform_key_service::no_auth_platform_service(service),
         offering_kind: service.offering_kind,
         concurrency_policy: service.concurrency_policy.clone(),
         inference: service.inference.clone(),
         workspace_destinations_pending: super::destination_routing::workspace_destinations_pending(
-            &service,
+            service,
         ),
-        destination_targets: service.destination_targets,
-        policy: service.proxy_operation_policy,
-        service_category: Some(service.service_category),
+        destination_targets: service.destination_targets.clone(),
+        policy: service.proxy_operation_policy.clone(),
+        service_category: Some(service.service_category.clone()),
         requires_user_credential: Some(service.requires_user_credential),
     })
 }
@@ -4016,38 +4085,19 @@ fn apply_catalog_proxy_authorization(
     }
 }
 
-/// Load the authoritative catalog defaults. A custom endpoint has no catalog
-/// layer. A configured link that cannot be read must fail closed rather than
-/// execute without the administrator's required headers.
-async fn load_catalog_default_headers_for_user_service(
-    db: &mongodb::Database,
-    encryption_keys: Option<&EncryptionKeys>,
-    catalog_id: Option<&str>,
-) -> AppResult<CatalogHeaders> {
-    let Some(catalog_id) = catalog_id else {
-        return Ok(CatalogHeaders::default());
-    };
-    let service = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find_one(doc! {"_id":catalog_id})
-        .await?
-        .ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    CatalogHeaders::load(encryption_keys, &service).await
-}
-
-async fn load_catalog_ws_frame_injections_for_user_service(
+async fn load_linked_catalog(
     db: &mongodb::Database,
     user_service: &crate::models::user_service::UserService,
-) -> AppResult<Vec<WsFrameInjection>> {
+) -> AppResult<Option<DownstreamService>> {
     let Some(catalog_id) = user_service.catalog_service_id.as_deref() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let service = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
         .find_one(doc! {"_id":catalog_id})
         .await?
         .ok_or_else(|| AppError::Conflict("Catalog service is unavailable".into()))?;
-    Ok(service.ws_frame_injections)
+    Ok(Some(service))
 }
 
 /// Resolve a per-agent credential override for the given API key + service.
@@ -4581,6 +4631,7 @@ fn build_minimal_downstream_service(
         },
         requires_user_credential: !platform_managed_catalog_service,
         is_active: true,
+        deactivation_cleanup_pending_at: None,
         created_by: "system".to_string(),
         caller_token_approved_destinations: Default::default(),
         approved_private_base_url: None,
@@ -4706,7 +4757,7 @@ pub async fn forward_request(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     // The caller's raw NyxID access token, used when auth_method is "nyxid_token".
     caller_token: Option<&str>,
@@ -4729,7 +4780,7 @@ pub async fn forward_request(
         caller_token,
         token_exchange_cache,
         cloud_response_cache,
-        Vec::new(),
+        Vec::new().into(),
         _billing_egress_permit,
     )
     .await
@@ -4823,12 +4874,12 @@ pub(crate) fn forward_request_with_extra_outbound_headers<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     _billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
     forward_request_with_egress_guard(
@@ -4859,12 +4910,12 @@ pub(crate) fn forward_request_with_egress_guard<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
 ) -> futures::future::BoxFuture<'a, Result<reqwest::Response, ForwardRequestError>> {
@@ -4900,12 +4951,12 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
     query: Option<&'a str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&'a str>,
     token_exchange_cache: &'a TokenExchangeCache,
     cloud_response_cache: &'a CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&'a super::assistant_service_execution::HttpEgressGuard<'a>>,
     resource_proof: Option<&'a super::resource_request_proof::ReadProofIssuer<'a>>,
@@ -5047,12 +5098,12 @@ async fn forward_request_with_egress_guard_inner(
     query: Option<&str>,
     headers: reqwest::header::HeaderMap,
     body: ProxyBody,
-    identity_headers: Vec<(String, String)>,
+    identity_headers: SecretHeaders,
     delegated_credentials: Vec<DelegatedCredential>,
     caller_token: Option<&str>,
     token_exchange_cache: &TokenExchangeCache,
     cloud_response_cache: &CloudResponseCache,
-    extra_outbound_headers: Vec<(String, String)>,
+    extra_outbound_headers: SecretHeaders,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
     resource_proof: Option<&super::resource_request_proof::ReadProofIssuer<'_>>,
@@ -5144,7 +5195,10 @@ async fn forward_request_with_egress_guard_inner(
         ForwardRequestError::PreDispatchRejected(failure.into())
     })?;
     let clients = target.http_clients(&url, method.as_str(), path, false).map_err(ForwardRequestError::PreDispatchRejected)?;
-    let client = if fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
+    let capacity_retry = target.service.slug == super::assistant_nyxagent::SERVICE_SLUG
+        && method == reqwest::Method::POST && path == "v1/responses"
+        && super::assistant_nyxagent_runtime::CAPACITY_RETRY.try_with(|retry| *retry).unwrap_or(false);
+    let client = if capacity_retry || fixed_upload || dispatch_guard.is_some_and(|guard| guard.requires_single_attempt()) {
         clients.single_attempt()?
     } else if super::credential_verification::checking() {
         clients.verification()?
@@ -5298,7 +5352,9 @@ async fn forward_request_with_egress_guard_inner(
     // but different `x-amz-target` headers don't replay each other
     // (BLOCKER 2).
     let cache_key: Option<SecretText> =
-        if cloud_response_cache::is_cacheable_auth_method(&target.auth_method) {
+        if !cloud_response_cache.ttl().is_zero()
+            && cloud_response_cache::is_cacheable_auth_method(&target.auth_method)
+        {
             let body_bytes_for_key: &[u8] = match &body {
                 ProxyBody::Buffered(Some(b)) => b.as_ref(),
                 ProxyBody::Buffered(None) => &[][..],
@@ -5515,7 +5571,11 @@ async fn forward_request_with_egress_guard_inner(
             .await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
-    let response = if let Some(guard) = egress_guard.filter(|guard| guard.has_guest_data()) {
+    // Finish local preparation before any one-use dispatch barrier. A refused
+    // supervisor occurrence cannot mark another permit or request as dispatched.
+    let mut request = request.build()?;
+    let guest_guard = egress_guard.filter(|guard| guard.has_guest_data());
+    if let Some(guard) = guest_guard {
         if dispatch_guard.is_some() || resource_proof.is_some()
             || target.execution_permission.is_some() || target.execution_request.is_some()
         {
@@ -5523,108 +5583,51 @@ async fn forward_request_with_egress_guard_inner(
                 super::channel_guest_access::policy::denied(),
             ));
         }
-        let request = request.build()?;
-        guard.authorize_guest_request(&request)
-            .await
+        guard.authorize_guest_request(&request).await
             .map_err(ForwardRequestError::PreDispatchRejected)?;
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await?
-    } else if let Some(guard) = dispatch_guard {
-        let mut request = request.build()?;
-        if let Some(proof) = resource_proof {
-            proof
-                .attach(&mut request)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        guard
-            .prepare_request(&mut request)
-            .await
-            .map_err(ForwardRequestError::PreDispatchRejected)?;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        if let Some(context) = &target.execution_request {
-            context.native_dispatched();
-        }
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        let response = result?;
-        guard
-            .observe_response(response)
-            .await
-            .map_err(|_| ForwardRequestError::OutcomeUnknown)?
     } else if let Some(proof) = resource_proof {
-        let mut request = request.build()?;
-        proof
-            .attach(&mut request)
-            .await
-            .map_err(ForwardRequestError::PreDispatchRejected)?;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        if let Some(context) = &target.execution_request {
-            context.native_dispatched();
-        }
-        begin_fixed_transfer_dispatch(egress_guard).await?;
-        let result = { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await;
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        result?
+        proof.attach(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(origin) = target.execution_request.as_ref().and_then(|c| c.supervisor())
+        && egress_guard.and_then(|g|g.supervisor_occurrence()) != Some(origin.marked.operation_id.as_str())
+    {
+        return Err(ForwardRequestError::PreDispatchRejected(AppError::Forbidden(
+            "The independent original-chat write decision is required".into()
+        )));
+    }
+    if let Some(guard) = egress_guard {
+        guard.claim_supervisor(&request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(guard) = dispatch_guard.as_ref() {
+        guard.prepare_request(&mut request).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(permit) = &target.execution_permission {
+        permit.before_send(target).await.map_err(ForwardRequestError::PreDispatchRejected)?;
+    }
+    if let Some(context) = &target.execution_request {
+        context.native_dispatched();
+    }
+    begin_fixed_transfer_dispatch(egress_guard).await?;
+    let follow = guest_guard.is_none() && dispatch_guard.is_none() && resource_proof.is_none()
+        && target.execution_permission.is_none()
+        && !egress_guard.is_some_and(|g| g.has_supervisor()) && redirects == Redirects::SameOrigin
+        && target.target_id.is_none() && target.auth_method != "github_git"
+        && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
+        && !super::telegram_new_api::original_bot_api_request(request.url());
+    let result = if follow {
+        return_or_follow_same_origin(target, client, request, path, egress_guard).await
     } else {
-        let result = if let Some(permit) = &target.execution_permission {
-            // A local builder failure is not a provider attempt. Finish all
-            // request preparation before committing the one-use send barrier.
-            let request = request.build()?;
-            permit
-                .before_send(target)
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-            if let Some(context) = &target.execution_request {
-                context.native_dispatched();
-            }
-            begin_fixed_transfer_dispatch(egress_guard).await?;
-            { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
-        } else {
-            let request = request.build()?;
-            if let Some(context) = &target.execution_request {
-                context.native_dispatched();
-            }
-            if redirects == Redirects::SameOrigin
-                && target.target_id.is_none() && target.auth_method != "github_git"
-                && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
-                && !super::telegram_new_api::original_bot_api_request(request.url())
-            {
-                return_or_follow_same_origin(target, client, request, path, egress_guard).await
-            } else {
-                begin_fixed_transfer_dispatch(egress_guard).await?;
-                { super::assistant_nyxagent_runtime::upstream_dispatched(); client.execute(request) }.await.map_err(ForwardRequestError::from)
-            }
-        };
-        if let Some(permit) = &target.execution_permission {
-            permit
-                .complete(result.is_ok())
-                .await
-                .map_err(ForwardRequestError::Application)?;
-        }
-        result?
+        super::assistant_nyxagent_runtime::upstream_dispatched();
+        client.execute(request).await.map_err(ForwardRequestError::from)
+
     };
+    if let Some(permit) = &target.execution_permission {
+        permit.complete(result.is_ok()).await.map_err(ForwardRequestError::Application)?;
+    }
+    let response = result?;
+    let response = if let Some(guard) = dispatch_guard {
+        guard.observe_response(response).await.map_err(|_| ForwardRequestError::OutcomeUnknown)?
+    } else { response };
 
     if super::credential_verification::checking() {
         return super::credential_verification::observe(response).await.map_err(ForwardRequestError::Application);
@@ -5895,11 +5898,7 @@ mod tests {
             .await
             .unwrap();
         let keys = test_encryption_keys();
-        assert!(
-            load_catalog_ws_frame_injections_for_user_service(&db, &instance)
-                .await
-                .is_err()
-        );
+        assert!(load_linked_catalog(&db, &instance).await.is_err());
         assert!(
             resolve_proxy_target_by_user_service_id(
                 &db,
@@ -5922,7 +5921,7 @@ mod tests {
         .unwrap()
         .database(db.name());
         assert!(matches!(
-            load_catalog_ws_frame_injections_for_user_service(&unreachable, &instance).await,
+            load_linked_catalog(&unreachable, &instance).await,
             Err(AppError::DatabaseError(_))
         ));
         let mut catalog = dummy_service();
@@ -5933,22 +5932,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            load_catalog_ws_frame_injections_for_user_service(&db, &instance)
+            load_linked_catalog(&db, &instance)
                 .await
                 .unwrap()
+                .unwrap()
+                .ws_frame_injections
                 .len(),
             1
         );
         let mut custom = instance;
         custom.catalog_service_id = None;
         assert!(
-            load_catalog_ws_frame_injections_for_user_service(&unreachable, &custom)
+            load_linked_catalog(&unreachable, &custom)
                 .await
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
         db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn guarded_identity_headers_keep_direct_duplicates_and_node_bearer_bytes() {
+        let dummy = "nyx1955-dummy-proxy-identity";
+        let mut target = make_proxy_target("https://example.test".into());
+        target.auth_method = "none".into();
+        target.service.forward_access_token = true;
+        let identity = SecretHeaders::from(vec![
+            ("X-NyxID-Identity-Token".into(), "first".into()),
+            ("x-nyxid-identity-token".into(), dummy.into()),
+        ]);
+        let direct = build_effective_outbound_headers(&target, vec![], &identity, &[], &[]);
+        let request = apply_outbound_headers(Client::new().get("https://example.test"), &direct)
+            .unwrap()
+            .build()
+            .unwrap();
+        let values: Vec<_> = request
+            .headers()
+            .get_all("x-nyxid-identity-token")
+            .iter()
+            .collect();
+        assert_eq!(
+            values
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert!(values.iter().all(|value| value.is_sensitive()));
+        assert!(!format!("{request:?}").contains(dummy));
+        let node = prepare_node_request(
+            &target,
+            "/operation",
+            None,
+            SecretHeaders::default(),
+            &identity,
+            &[],
+            Some(dummy),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            node.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["first", dummy]
+        );
+        assert_eq!(
+            node.headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .unwrap()
+                .1,
+            "Bearer nyx1955-dummy-proxy-identity"
+        );
+        assert!(!format!("{:?}", node.headers).contains(dummy));
     }
 
     #[test]
@@ -6007,12 +6067,12 @@ mod tests {
                 None,
                 HeaderMap::new(),
                 ProxyBody::Buffered(None),
-                vec![],
+                vec![].into(),
                 vec![],
                 None,
                 &empty_token_cache(),
                 &empty_response_cache(),
-                vec![],
+                vec![].into(),
                 crate::services::billing::route_inventory::enforce_billing_egress_classification(
                     Some(
                         crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
@@ -6639,7 +6699,7 @@ mod tests {
             query,
             headers,
             body,
-            identity_headers,
+            identity_headers.into(),
             delegated_credentials,
             caller_token,
             token_exchange_cache,
@@ -8426,6 +8486,7 @@ mod tests {
                 service_category: "internal".to_string(),
                 requires_user_credential: false,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -9313,6 +9374,51 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn forward_request_falls_back_when_legacy_custom_user_agent_is_non_ascii() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let app = Router::new()
+            .route("/api/v1/test", post(capture_request))
+            .with_state(sender);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve test app");
+        });
+
+        let mut target = make_proxy_target(format!("http://{addr}"));
+        target.service.custom_user_agent = Some("LegacyApp/1.0 (café)".to_string());
+
+        let response = forward_request(
+            &Client::new(),
+            &target,
+            reqwest::Method::POST,
+            "api/v1/test",
+            None,
+            reqwest::header::HeaderMap::new(),
+            ProxyBody::Buffered(Some(Bytes::from_static(b"{}"))),
+            vec![],
+            vec![],
+            None,
+            &empty_token_cache(),
+            &empty_response_cache(),
+        )
+        .await
+        .expect("legacy non-ASCII custom_user_agent must not fail with 500");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let captured = receiver.recv().await.expect("captured request");
+        assert_eq!(
+            captured.user_agent.as_deref(),
+            Some(DEFAULT_PROXY_USER_AGENT)
+        );
+
+        server.abort();
+    }
+
     /// NyxID#514: when the caller sends no User-Agent and the service
     /// has no `custom_user_agent`, the proxy must inject
     /// `NyxID-Proxy/{CARGO_PKG_VERSION}` so UA-required APIs
@@ -9476,7 +9582,7 @@ mod tests {
                     None,
                     reqwest::header::HeaderMap::new(),
                     ProxyBody::Buffered(None),
-                    vec![],
+                    vec![].into(),
                     vec![],
                     None,
                     &empty_token_cache(),
@@ -9559,12 +9665,12 @@ mod tests {
             None,
             reqwest::header::HeaderMap::new(),
             ProxyBody::Buffered(None),
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &empty_token_cache(),
             &empty_response_cache(),
-            vec![],
+            vec![].into(),
             crate::services::billing::route_inventory::internal_node_dispatch_permit(),
             None,
             None,
@@ -10149,6 +10255,7 @@ mod tests {
                 service_category: "external".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -10404,6 +10511,69 @@ mod tests {
         assert_eq!(hint.service_owner_id, "user-1");
     }
 
+    #[tokio::test]
+    async fn approval_preflight_and_catalog_presence_follow_the_active_connection() {
+        let Some(db) = connect_test_database("approval_preflight_identity").await else {
+            return;
+        };
+        let mut service = make_user_service_token_exchange();
+        service.source = Some(AUTO_PROVISION_SOURCE.into());
+        let rows = db.collection::<UserService>(USER_SERVICES);
+        rows.insert_one(&service).await.unwrap();
+        let owner = &service.user_id;
+        let catalog = service.catalog_service_id.as_deref().unwrap();
+        let expected = approval_hint_from_user_service(&service);
+        for (slug, id) in [
+            (Some(service.slug.as_str()), Some("other")),
+            (None, Some(catalog)),
+        ] {
+            assert_eq!(
+                personal_approval_hint(&db, owner, slug, id).await.unwrap(),
+                Some(expected.clone())
+            );
+        }
+        assert!(
+            personal_approval_hint(&db, "other", None, Some(catalog))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            user_service_service::has_active_catalog_connection(&db, owner, catalog)
+                .await
+                .unwrap()
+        );
+        let selected = || {
+            find_approval_resolution_hint_by_user_service_id(
+                &db,
+                owner,
+                &service.id,
+                Some(&service.slug),
+                Some(catalog),
+                None,
+            )
+        };
+        assert_eq!(selected().await.unwrap(), Some(expected));
+        rows.update_one(
+            doc! {"_id": &service.id},
+            doc! {"$set": {"is_active": false}},
+        )
+        .await
+        .unwrap();
+        assert!(selected().await.unwrap().is_none());
+        assert!(
+            personal_approval_hint(&db, owner, None, Some(catalog))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !user_service_service::has_active_catalog_connection(&db, owner, catalog)
+                .await
+                .unwrap()
+        );
+    }
+
     #[test]
     fn approval_hint_uses_user_service_id_for_custom_services() {
         let mut user_service = make_user_service_token_exchange();
@@ -10562,6 +10732,7 @@ mod tests {
                 service_category: "external".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -10815,6 +10986,7 @@ mod tests {
                 service_category: "connection".to_string(),
                 requires_user_credential: true,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "test".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,
@@ -11079,6 +11251,7 @@ mod tests {
             service_category: "connection".into(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".into(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -11166,6 +11339,118 @@ mod tests {
     fn validate_requested_proxy_path_rejects_traversal() {
         assert!(validate_requested_proxy_path("a/../etc/passwd").is_err());
         assert!(validate_requested_proxy_path("v1/models").is_ok());
+    }
+
+    #[test]
+    fn validate_requested_proxy_path_allows_colons_and_valid_utf8_percent_encoding() {
+        for path in [
+            "v4/spreadsheets/book/values/A1",
+            "v4/spreadsheets/book/values/A1:E2",
+            "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "v4/spreadsheets/book/values/Sheet1!A1:append",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+            "/v4/spreadsheets/book/values/A1%3AE2",
+            "/v1/documents/doc1:batchUpdate",
+            "/v1/events/2026-12-01T10%3A00%3A00Z",
+            "/users/alice%253Brole=viewer",
+            "/v1/foo..bar/foo%2ebar",
+        ] {
+            validate_requested_proxy_path(path)
+                .unwrap_or_else(|err| panic!("expected '{path}' to be allowed, got: {err}"));
+        }
+    }
+
+    #[test]
+    fn validate_requested_proxy_path_rejects_invalid_utf8_controls_deep_nesting_and_scheme_injection()
+     {
+        for path in [
+            // Invalid UTF-8 percent sequences and nested-breaker bypass attempts.
+            "/v1/%FF",
+            "/v1/%C0%AF",
+            "/v1/%C0%AE%C0%AE",
+            "/v1/%E8%B4",
+            "/v1/%ED%A0%80",
+            "/v1/%FF/%252e%252e",
+            "/v1/%FF/%252f",
+            "/v1/%FF/%255c",
+            "/v1/%FF/%2500",
+            // Raw, percent-encoded, and double-encoded control characters.
+            "/v1/a\nb",
+            "/v1/a\rb",
+            "/v1/a\tb",
+            "/v1/a\x01b",
+            "/v1/a\x1fb",
+            "/v1/a\x7fb",
+            "/v1/a\u{85}b",
+            "/v1/a%0ab",
+            "/v1/a%0db",
+            "/v1/a%09b",
+            "/v1/a%01b",
+            "/v1/a%1fb",
+            "/v1/a%7fb",
+            "/v1/a%C2%85b",
+            "/v1/a%250ab",
+            "/v1/a%250db",
+            "/v1/a%257fb",
+            "/v1/a%25C2%2585b",
+            // Nesting beyond the 8-round bound.
+            "/v1/%25252525252525252f",
+            "/v1/%25252525252525252e%25252525252525252e",
+            // Absolute URLs, scheme/host injection, traversal, and separators.
+            "http://evil.com/x",
+            "https://evil.com/x",
+            "//evil.com/x",
+            "https:%2f%2fevil.com/x",
+            "%2f%2fevil.com/x",
+            "https:%252f%252fevil.com/x",
+            "/\\evil.com/x",
+            "https:%5c%5cevil.com/x",
+            "/a/../b",
+            "/a/%2e%2e/b",
+            "/a/%2E%2e/b",
+            "/a/%252e%252e/b",
+            "/a/%2f/b",
+            "/a/%252f/b",
+            "/a/%00/b",
+        ] {
+            let err = validate_requested_proxy_path(path)
+                .expect_err(&format!("expected '{path:?}' to be rejected"));
+            assert!(
+                matches!(err, AppError::BadRequest(ref msg) if msg == "Invalid proxy path"),
+                "unexpected error for '{path:?}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_node_request_preserves_colons_and_percent_encoded_utf8_and_rejects_breakers() {
+        let target = make_proxy_target("https://sheets.googleapis.com".to_string());
+        for path in [
+            "v4/spreadsheets/book/values/A1:E2",
+            "v4/spreadsheets/book/values/A1%3AE2",
+            "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+            "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "v4/spreadsheets/book/values/Sheet1%21A1:append",
+            "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+        ] {
+            let prepared =
+                prepare_node_request(&target, path, None, vec![], &[], &[], None, &[]).unwrap();
+            assert_eq!(prepared.path.as_str(), format!("/{path}"));
+        }
+        for bad in [
+            "v4/%FF/%252e%252e",
+            "v4/a%0ab",
+            "https://evil.com/x",
+            "v4/a/../b",
+        ] {
+            assert!(
+                prepare_node_request(&target, bad, None, vec![], &[], &[], None, &[]).is_err(),
+                "expected node request path '{bad}' to be rejected"
+            );
+        }
     }
 
     #[test]

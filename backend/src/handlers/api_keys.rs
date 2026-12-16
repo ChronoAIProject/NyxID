@@ -1918,6 +1918,16 @@ pub async fn list_key_operations(
 ///
 /// Save the operations this key may call on one service. `all_operations`
 /// removes the restriction; an empty selection denies every operation.
+pub async fn set_key_operations_http(
+    state: State<AppState>,
+    auth_user: AuthUser,
+    path: Path<(String, String)>,
+    payload: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<Json<serde_json::Value>> {
+    let body = crate::services::agent_operation_scope_service::parse_selection_json(payload)?;
+    set_key_operations(state, auth_user, path, Json(body)).await
+}
+
 pub async fn set_key_operations(
     State(state): State<AppState>,
     auth_user: AuthUser,

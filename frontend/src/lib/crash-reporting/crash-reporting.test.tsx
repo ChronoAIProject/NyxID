@@ -61,6 +61,65 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/dashboard");
 });
 afterEach(() => vi.restoreAllMocks());
+
+it("puts one reload notice in an empty page root and preserves existing content", async () => {
+  const { crashRootOptions } = await import("./install");
+  vi.stubGlobal("reportError", vi.fn());
+  const reload = vi.spyOn(window.location, "reload").mockImplementation(() => {});
+  const target = document.createElement("div");
+  target.id = "root";
+  document.body.append(target);
+  const content = document.createTextNode("Public page");
+  target.append(content);
+  const error = new TypeError(sentinel);
+  try {
+    crashRootOptions.onUncaughtError(error);
+    await Promise.resolve();
+    expect([...target.childNodes]).toEqual([content]);
+    content.remove();
+    crashRootOptions.onUncaughtError(error);
+    crashRootOptions.onUncaughtError(error);
+    await Promise.resolve();
+    expect(target.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(target.textContent).toContain("TypeError");
+    expect(target.textContent).not.toContain(sentinel);
+    const buttons = target.querySelectorAll("button");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toHaveTextContent("Reload");
+    buttons[0]!.click();
+    expect(reload).toHaveBeenCalledOnce();
+  } finally {
+    target.remove();
+    vi.unstubAllGlobals();
+  }
+});
+it("keeps consent-root failures out of the public page and hides custom error names", async () => {
+  const { crashRootOptions, reportingRootOptions } = await import("./install");
+  const { appI18n } = await import("@/i18n/instance");
+  const language = appI18n.language;
+  vi.stubGlobal("reportError", vi.fn());
+  const target = document.createElement("div");
+  target.id = "root";
+  document.body.append(target);
+  const error = new Error(sentinel);
+  error.name = sentinel;
+  try {
+    reportingRootOptions.onUncaughtError(error);
+    await Promise.resolve();
+    expect(target).toBeEmptyDOMElement();
+    await appI18n.changeLanguage("zh-TW");
+    crashRootOptions.onUncaughtError(error);
+    await Promise.resolve();
+    expect(target.textContent).toContain("Other");
+    expect(target.textContent).not.toContain(sentinel);
+    expect(target.querySelector("button")).toHaveTextContent("重新載入");
+  } finally {
+    target.remove();
+    vi.unstubAllGlobals();
+    await appI18n.changeLanguage(language);
+  }
+});
+
 async function boot() {
   const reporter = await import("./reporter");
   await reporter.refreshCrashPermission(true);

@@ -137,7 +137,9 @@ async function sha256Base64Url(input: string): Promise<string> {
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/g, "");
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl.charCodeAt(end - 1) === 47) end--;
+  return end === baseUrl.length ? baseUrl : baseUrl.slice(0, end);
 }
 
 export class NyxIDClient {

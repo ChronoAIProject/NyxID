@@ -19,7 +19,7 @@ const timing: FrameTiming = {
   over_budget_count: 1,
   dropped_callback_count: 2,
 };
-function setup() {
+function setup(getPeakRssBytes?: () => Promise<number | null>) {
   let epoch: number | null = 7,
     visible = true;
   const started = deferred<boolean>(),
@@ -29,6 +29,7 @@ function setup() {
     reports: unknown[] = [];
   const deps = {
     native: {
+      getPeakRssBytes,
       startFrames: async (id: string) => {
         starts.push(id);
         return started.promise;
@@ -171,6 +172,67 @@ test("older native builds can return peak memory but only frame measurements are
     safeFrameTiming({ ...timing, observed_fps: Infinity }),
     timing,
   );
+});
+test("only valid per-source severe stall counts are forwarded, including a measured zero", () => {
+  const android = { ...timing, over_budget_count: 3, interval_max_ms: 1100 };
+  const { dropped_callback_count, ...common } = android;
+  const ios = { ...common, measurement_source: "ios_display_link" } as const;
+  const both = { frozen_frame_count: 2, long_display_link_interval_count: 3 };
+  assert.deepEqual(safeFrameTiming({ ...android, ...both }), { ...android, frozen_frame_count: 2 });
+  assert.deepEqual(safeFrameTiming({ ...ios, ...both }), { ...ios, long_display_link_interval_count: 3 });
+  for (const invalid of [-1, 0.5, Infinity, android.sample_count + 1]) {
+    assert.deepEqual(safeFrameTiming({ ...android, frozen_frame_count: invalid }), android);
+    assert.deepEqual(safeFrameTiming({ ...ios, long_display_link_interval_count: invalid }), ios);
+  }
+  assert.equal(safeFrameTiming({ ...timing, frozen_frame_count: 0 })?.frozen_frame_count, 0);
+  assert.equal(safeFrameTiming(timing)?.frozen_frame_count, undefined);
+});
+test("a valid completed window reads process peak RSS once and tags its platform source", async () => {
+  for (const [source, expected] of [
+    ["android_frame_metrics", "android_proc_status_vmhwm"],
+    ["ios_display_link", "ios_getrusage_maxrss"],
+  ] as const) {
+    let reads = 0;
+    const x = setup(async () => { reads++; return 84_934_656; });
+    beginFrameWindow("chat_streaming", x.deps).stop();
+    x.started.resolve(true);
+    x.stopped.resolve({ ...timing, measurement_source: source });
+    await tick();
+    const report = x.reports[0] as [number, string, FrameTiming];
+    assert.equal(reads, 1);
+    assert.equal(report[2].peak_rss_bytes, 84_934_656);
+    assert.equal(report[2].peak_rss_source, expected);
+  }
+});
+
+test("discarded windows skip RSS, and permission withdrawal during the OS read drops the sample", async () => {
+  const pending = deferred<number | null>();
+  let reads = 0;
+  const x = setup(() => { reads++; return pending.promise; });
+  const canceled = beginFrameWindow("chat_drag", x.deps);
+  canceled.stop(false);
+  x.started.resolve(true);
+  x.stopped.resolve(timing);
+  await tick();
+  assert.equal(reads, 0);
+  beginFrameWindow("chat_drag", x.deps).stop();
+  await tick();
+  assert.equal(reads, 1);
+  x.consent(null);
+  pending.resolve(84_934_656);
+  await tick();
+  assert.deepEqual(x.reports, []);
+});
+
+test("unavailable and invalid RSS still submit valid frame observations without memory properties", async () => {
+  for (const read of [async () => null, async () => 0, async () => Infinity, async () => { throw Error("unavailable"); }]) {
+    const x = setup(read);
+    beginFrameWindow("chat_drag", x.deps).stop();
+    x.started.resolve(true);
+    x.stopped.resolve(timing);
+    await tick();
+    assert.deepEqual(x.reports, [[7, "chat_drag", timing]]);
+  }
 });
 test("regrant on the same focused chat permits the next drag without restarting a live stream midway", () => {
   const events: unknown[][] = [];

@@ -158,6 +158,20 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         Some(provider.clone()),
         Arc::new(billing_enabled_config()),
     );
+    assert!(flags::cma_sandbox_rate_sync_enabled(&db).await.unwrap());
+    let assert_command_budget = |reason| {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 54, "{reason}");
+        assert_eq!(
+            seen.iter()
+                .filter(|(kind, command)| {
+                    kind == "findAndModify" && command.get_str(kind).ok() == Some(CARDS)
+                })
+                .count(),
+            1,
+            "the default rate-sync pass attempts to claim a rate card"
+        );
+    };
     db.collection::<Document>(USAGE)
         .insert_one(doc! {
             "_id": "metering-counted", "status": "finalized", "quantity": 1_i64,
@@ -214,10 +228,8 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         "BILLING_PASS_CLEAN commands={} names={commands:?}",
         commands.len()
     );
-    assert_eq!(
-        commands.len(),
-        55,
-        "comparison and organization funding retain bounded discovery reads while unactivated"
+    assert_command_budget(
+        "comparison and organization funding retain bounded discovery reads while unactivated",
     );
     assert_eq!(
         commands.iter().filter(|c| c.as_str() == "delete").count(),
@@ -235,11 +247,7 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
     seen.lock().unwrap().clear();
     let error = r.run_once().await.unwrap_err().to_string();
     assert!(error.contains("schedules:") && error.contains("grant_expiry:"));
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        55,
-        "failure publication adds no extra command beyond the holdless reads"
-    );
+    assert_command_budget("failure publication adds no extra command beyond the holdless reads");
     let count = |command: &str| {
         seen.lock()
             .unwrap()
@@ -263,19 +271,12 @@ async fn billing_pass_isolation_prerequisite_and_clean_commands() {
         .unwrap();
     seen.lock().unwrap().clear();
     r.run_once().await.unwrap();
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        55,
-        "clearing status adds no command"
-    );
+    assert_command_budget("clearing status adds no command");
     assert_eq!(count("update"), 1);
     assert_eq!(
         count("delete"),
         0,
         "clearing failures retains the informational warming timestamp"
-    );
-    println!(
-        "BILLING_PASS_STATUS failure_commands=55 clear_commands=55 failed_updates=1 clear_updates=1 added_commands=0"
     );
     db.drop().await.unwrap();
 }
@@ -481,3 +482,6 @@ async fn billing_pass_isolation_unreadable_status_does_not_block_work_or_expose_
 
 #[path = "reconcile_isolation_round2_tests.rs"]
 mod round2;
+
+#[path = "reconcile_isolation_rate_sync_tests.rs"]
+mod rate_sync;

@@ -63,19 +63,18 @@ pub struct SystemSkill {
 }
 ```
 
-Why a dedicated collection, not `PlatformSettings`: assistant-domain data,
-mirrors `assistant_profile_routes`, and old replicas never deserialize it.
+Why a dedicated collection, not `PlatformSettings`: assistant-domain data that old replicas never deserialize.
 Follow Critical Rule 1 (no `skip_serializing`, bson datetime helper). Custom
 redacting `Debug` is not required (no secrets) but keep Debug compact.
 
 ### 2. Admin API
 
-Mounted next to `/admin/assistant/profile-routes` in `routes.rs`:
+Mounted under the assistant admin routes in `routes.rs`:
 
 - `GET /api/v1/admin/assistant/system-skills` -> `{revision, skills: [{skill_id,
   name, version, sha256, dependencies, description, size_bytes}], updated_by,
   updated_at}` (revision 0 / empty list when no row). Admin only
-  (`admin_helpers::require_admin`), same as profile routes.
+  (`admin_helpers::require_admin`).
 - `PUT /api/v1/admin/assistant/system-skills` body (`deny_unknown_fields`)
   `{expected_revision: i64, skills: [{skill: "<uuid or name>", version: "<literal>"}]}`.
   - `login_client_context::require_first_party_human` + `require_admin`.

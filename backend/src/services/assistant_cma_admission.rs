@@ -15,7 +15,7 @@ use super::{
     assistant_cma_gateway::{
         CatalogCmaGateway, CmaGateway, validate_idempotency_key, validate_remote_id,
     },
-    assistant_cma_legacy_service as legacy, assistant_cma_sandbox_service as sandboxes,
+    assistant_cma_sandbox_service as sandboxes,
     proxy_service::ProxyTarget,
 };
 use crate::{
@@ -57,7 +57,7 @@ enum Operation {
 fn invalid() -> AppError {
     AppError::BadRequest("Invalid CMA execution request".into())
 }
-fn unsupported() -> AppError {
+pub(super) fn unsupported() -> AppError {
     AppError::Forbidden(
         "cma_operation_not_supported: use the published personal Agent and Sandbox operations"
             .into(),
@@ -153,9 +153,6 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
             if value.get("conversation").is_some() && conversation != Some(*agent) {
                 return Err(invalid());
             }
-            if value.get("stream").and_then(Value::as_bool) != Some(true) {
-                return Err(AppError::BadRequest("CMA tasks require stream=true".into()));
-            }
             Ok(Operation::Agent {
                 id: (*agent).into(),
                 admission: true,
@@ -186,9 +183,6 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
                 .and_then(|v| v.as_str().or_else(|| v.get("id")?.as_str()))
                 .ok_or_else(unsupported)?;
             validate_remote_id(agent)?;
-            if value.get("stream").and_then(Value::as_bool) != Some(true) {
-                return Err(AppError::BadRequest("CMA tasks require stream=true".into()));
-            }
             Ok(Operation::Agent {
                 id: agent.into(),
                 admission: true,
@@ -485,6 +479,7 @@ enum CreationChange {
         agent_id: Option<String>,
     },
     Checked,
+    CredentialWait(bool),
 }
 fn receipt_for(operation: &Operation, value: &Value) -> AppResult<CreationReceipt> {
     let id = value
@@ -645,6 +640,24 @@ fn apply_creation_change(
             row.request_context_version = None;
         }
         CreationChange::Checked => row.recovery_checked_at = Some(Utc::now()),
+        CreationChange::CredentialWait(waiting) => {
+            if !row.creates_sandbox
+                || row.operation_id.is_none()
+                || row.operation_id != parent.operation_id
+                || parent.admission_state != SandboxAdmissionState::Creating
+                || !parent.occupies_account_slot
+                || parent.cma_sandbox_id.is_some()
+                || parent.idempotency_key.as_ref() != Some(&row.idempotency_key)
+                || parent.request_hash.as_ref() != Some(&row.request_hash)
+                || row.submission_state != "submitted"
+            {
+                return Err(drift());
+            }
+            row.waiting_for_cma_credentials = *waiting;
+        }
+    }
+    if row.cma_agent_id.is_some() || row.cma_sandbox_id.is_some() {
+        row.waiting_for_cma_credentials = false;
     }
     row.updated_at = Utc::now();
     row.revision = row.revision.checked_add(1).ok_or_else(drift)?;
@@ -665,6 +678,9 @@ async fn change_creation(
                 .session(&mut *tx)
                 .await?
                 .ok_or_else(drift)?;
+            if matches!(change, CreationChange::CredentialWait(_)) && current.revision != expected.revision {
+                return Ok(current);
+            }
             // A refusal before CMA consults its key ledger proves only this HTTP attempt.
             // Each dispatch increments revision in this same transaction protocol.
             if matches!(change, CreationChange::Refused { evidence: RefusalEvidence::ThisAttempt, .. })
@@ -983,6 +999,7 @@ pub async fn admit(
             released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
+            waiting_for_cma_credentials: false,
             cma_agent_id: None,
             cma_sandbox_id: sandbox.cma_sandbox_id.clone(),
             revision: 0,
@@ -1080,6 +1097,7 @@ fn parent_read_error(error: super::assistant_cma_gateway::CmaGatewayError) -> Ap
     use super::assistant_cma_gateway::CmaGatewayError;
     match error {
         CmaGatewayError::Forbidden
+        | CmaGatewayError::ResourceNotOwned
         | CmaGatewayError::NotFound
         | CmaGatewayError::UpstreamAuthorizationUnavailable => sandboxes::missing_creation(),
         error => error.into(),
@@ -1135,16 +1153,17 @@ async fn resolve_proxy_parent(
             Ok(Some(row))
         };
     }
-    legacy::verify(
-        &permit.db,
-        &permit.gateway,
-        owner,
-        &sandbox_id,
-        evidence,
-        &permit.method,
-        &permit.path,
-    )
-    .await?;
+    let observed = match evidence {
+        Some(observed) => observed,
+        None => permit
+            .gateway
+            .get_sandbox_provenance(owner, &sandbox_id)
+            .await
+            .map_err(|_| sandboxes::missing_creation())?,
+    };
+    if observed.id != sandbox_id || !observed.is_owned_personal(owner) {
+        return Err(sandboxes::missing_creation());
+    }
     Ok(None)
 }
 
@@ -1592,6 +1611,51 @@ fn lifecycle_agent<'a>(operation: &str, value: &'a Value) -> AppResult<Option<&'
         _ => Err(invalid()),
     }
 }
+async fn observe_creation_operation(
+    db: &Database,
+    gateway: &dyn CmaGateway,
+    creation: &AssistantCmaCreation,
+    operation: &str,
+) -> AppResult<&'static str> {
+    let value = gateway.get_lifecycle(&creation.user_id, operation).await?;
+    let agent = lifecycle_agent(operation, &value)?;
+    verify_creation(gateway, creation).await?;
+    record_lifecycle(db, gateway, creation, agent, &value).await
+}
+
+async fn record_lifecycle(
+    db: &Database,
+    gateway: &dyn CmaGateway,
+    creation: &AssistantCmaCreation,
+    agent: Option<&str>,
+    value: &Value,
+) -> AppResult<&'static str> {
+    if creation.path != "/api/v1/agents" || creation.submission_state == "confirmed_not_created" {
+        return Err(drift());
+    }
+    let reason = super::assistant_cma_reservation_service::operation_without_resource(value);
+    let waiting = agent.is_none()
+        && reason == "operation_waiting_for_connection"
+        && value
+            .pointer("/connection/services")
+            .and_then(Value::as_array)
+            .is_some_and(|services| services.iter().any(|service| service == "cma-credentials"));
+    if creation.creates_sandbox
+        && creation.submission_state == "submitted"
+        && creation.cma_sandbox_id.is_none()
+        && creation.cma_agent_id.is_none()
+        && creation.waiting_for_cma_credentials != waiting
+    {
+        change_creation(db, creation, CreationChange::CredentialWait(waiting)).await?;
+    }
+    if let Some(agent) = agent {
+        finish_agent(db, gateway, creation, agent).await?;
+        return Ok("creation_confirmed");
+    }
+    // A lifecycle without an Agent never proves absence. Keep the slot and request.
+    Ok(reason)
+}
+
 pub async fn record_creation_observation(
     db: &Database,
     gateway: &dyn CmaGateway,
@@ -1609,15 +1673,8 @@ pub async fn record_creation_observation(
     else {
         return Ok(());
     };
-    if creation.path != "/api/v1/agents" || creation.submission_state == "confirmed_not_created" {
-        return Err(drift());
-    }
     verify_creation(gateway, &creation).await?;
-    if let Some(agent_id) = agent_id {
-        finish_agent(&db, gateway, &creation, agent_id).await?;
-    }
-    // A failed/unknown lifecycle without an Agent is not absence proof. Keep
-    // both the slot and encrypted request, independent of chat/watch retention.
+    record_lifecycle(&db, gateway, &creation, agent_id, value).await?;
     Ok(())
 }
 
@@ -1782,16 +1839,7 @@ async fn recover_creation_core(
         "confirmed" | "confirmed_not_created"
     ) {
         if let Some(operation) = &creation.operation_id {
-            let value = gateway.get_lifecycle(owner, operation).await?;
-            record_creation_observation(
-                db,
-                gateway,
-                owner,
-                &creation.cma_service_id,
-                operation,
-                &value,
-            )
-            .await?;
+            observe_creation_operation(db, gateway, &creation, operation).await?;
         } else if let Some(agent) = &creation.cma_agent_id {
             finish_agent(db, gateway, &creation, agent).await?;
         } else if let Some(sandbox) = &creation.cma_sandbox_id {
@@ -1845,7 +1893,7 @@ async fn recover_creation_core(
     let parent = sandboxes::get_owned(db, owner, id).await?;
     require_parent(&current, &parent)?;
     Ok(sandboxes::SandboxCommandDto {
-        sandbox: sandboxes::dto_with_creation(&parent, &current),
+        sandbox: sandboxes::dto_with_creation(db, &parent, &current).await,
         pending: !matches!(
             current.submission_state.as_str(),
             "confirmed" | "confirmed_not_created"
@@ -1908,8 +1956,8 @@ pub async fn recover_owner(db: &Database, gateway: &dyn CmaGateway, owner: &str)
             verify_creation(gateway, &creation).await?;
             let creation = change_creation(&db, &creation, CreationChange::Checked).await?;
             if let Some(operation) = &creation.operation_id {
-                let value = gateway.get_lifecycle(owner, operation).await?;
-                record_creation_observation(&db, gateway, owner, &service, operation, &value).await
+                observe_creation_operation(&db, gateway, &creation, operation).await?;
+                Ok(())
             } else if let Some(agent) = &creation.cma_agent_id {
                 finish_agent(&db, gateway, &creation, agent).await
             } else if let Some(sandbox) = &creation.cma_sandbox_id {
@@ -1968,6 +2016,11 @@ mod tests {
         mod trust_confirmation {
             use super::*;
             include!("assistant_cma_trust_tests.rs");
+        }
+
+        mod responses_proxy {
+            use super::*;
+            include!("assistant_cma_responses_proxy_tests.rs");
         }
     }
 
@@ -2144,6 +2197,7 @@ mod tests {
             released_by_inventory: false,
             submission_state: "pending".into(),
             operation_id: None,
+            waiting_for_cma_credentials: false,
             cma_agent_id: None,
             cma_sandbox_id: None,
             revision: 0,
@@ -2475,17 +2529,26 @@ mod tests {
                 memory_mib: None,
                 capacity_source: None,
                 last_activity_at: None,
+                created_at: None,
+                updated_at: None,
+                retired_at: None,
             }
         }
     }
     use super::super::assistant_cma_gateway::{
         CmaAgent, CmaDesktopDescriptor, CmaEventSnapshot, CmaGatewayError, CmaLifecycleResult,
-        CmaResponse, CmaResult, CmaSandbox, CmaTranscript,
+        CmaPage, CmaResponse, CmaResult, CmaSandbox, CmaTranscript,
     };
     #[async_trait::async_trait]
     impl CmaGateway for RecoveryGateway {
         async fn service_id(&self, _: &str) -> CmaResult<String> {
             Ok("service".into())
+        }
+        async fn list_sandboxes(&self, _: &str, _: Option<&str>) -> CmaResult<CmaPage<CmaSandbox>> {
+            Ok(CmaPage {
+                items: Vec::new(),
+                next_cursor: None,
+            })
         }
         async fn get_lifecycle(&self, owner: &str, id: &str) -> CmaResult<Value> {
             assert_eq!(owner, "owner");

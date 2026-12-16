@@ -143,6 +143,45 @@ The catalog API exposes parsed OpenAPI endpoint metadata for any service that ha
 | `GET /api/v1/catalog/{slug}` | Full catalog entry with rich metadata |
 | `GET /api/v1/catalog/{slug}/endpoints` | Parsed API endpoints from the service's OpenAPI spec |
 
+The list returns `{"entries":[...]}` in ascending name and ID order. Omitting
+`limit` and `cursor` returns every match. To browse in pages, pass `limit`
+(1–60) and repeat the same filters with the opaque `next_cursor` as `cursor`.
+A cursor without a limit uses 24. The last page omits `next_cursor`. Each
+request checks live visibility and platform grants before counting rows.
+
+- `q` matches a literal substring of name, slug, service category (legacy
+  default `connection`) or description, ignoring case. Surrounding whitespace
+  is removed, blank searches match everything, and the maximum is 100 Unicode
+  characters after trimming. [Analytics](TELEMETRY.md#event-data-and-limits)
+  records only the filter kind `search` and page result count.
+- `slugs` selects up to 24 comma-separated exact catalog slugs. `models_only=true`
+  selects templates with inference metadata or the `chrono-llm` slug. These
+  filters narrow the same catalog as the ordinary list. The Plugins page
+  uses them for connected apps and the model picker independently of search.
+- Invalid limits, malformed cursors, oversized searches and invalid slug lists
+  return HTTP 400. `include_all=true` includes system services and tools.
+  Otherwise `offering_kind=tool` selects tools alone and the default excludes them.
+
+The catalog returns the stored `auth_method` string verbatim in
+`entries[].auth_method` unless it is exactly `"none"` and the catalog selects a
+service provider requirement. In that case, the catalog returns the selected
+requirement's stored `injection_method`.
+
+For a service with a stored `provider_config_id`, the catalog selects the first
+requirement for that service with the same `provider_config_id`. If none
+matches, the catalog selects no requirement. If the service has no stored
+`provider_config_id`, the catalog selects the first requirement returned for the
+service, when one exists. Requirement order is unspecified.
+
+The catalog fills `entries[].auth_key_name` independently. It uses the stored key
+name when nonempty, then the selected requirement's `injection_key` when present
+(even if empty), and otherwise `"Authorization"`.
+
+These fields describe the service template. A specific connection can resolve a
+different auth method or key name. Keep the stored method from
+`GET /api/v1/services` and the effective template method from
+`GET /api/v1/catalog` as separate facts for the same service.
+
 The `/endpoints` response includes structured endpoint data:
 
 ```json
@@ -168,6 +207,8 @@ The `/endpoints` response includes structured endpoint data:
 }
 ```
 
+OpenAPI and Swagger endpoint discovery charges inline values and local reference targets against an expansion budget of 4,096 JSON values per parameter, request body, or response and 65,536 per parse. Discovery keeps the `$ref` object and continues parsing when a target exceeds the remaining budget or would require more than 16 nested references.
+
 The parsed endpoint view applies declarative MCP projections: `x-nyxid-mcp-enum` on a path/query parameter narrows its declared enum, and `x-nyxid-mcp-media` on requestBody selects a declared media type. The complete hosted HTTP OpenAPI document retains all declared choices. Google upload tools therefore advertise media/base64 only while the HTTP spec also documents multipart/related.
 
 Published stored catalog Binary operations have a chat-only rendered schema
@@ -177,9 +218,13 @@ UUID `attachment_id`, requiring exactly one via `oneOf` and dispatch validation.
 Use body for model-authored content and attachment_id for existing uploaded or
 downloaded files; declared parameters remain unchanged. Lookup errors log a warning
 and preserve unchanged schemas, and ineligible callers or listings without
-candidates perform no attachment-schema reads. Both system overlays and
-Catalog-Manager-created rows qualify; instance-mounted specs, generic proxy,
-node routes and async operations do not. This does not set `attachment_input`
+candidates perform no attachment-schema reads. Both system overlays (including connections that inherit an active system
+catalog's own default hosted overlay URL, whose matching published `Binary`
+operations rebind to their stored `ServiceEndpoint` rows) and
+Catalog-Manager-created rows qualify; custom or remote instance-mounted specs,
+generic proxy, node routes and async operations do not. Binary MCP uploads refuse
+empty decoded base64 bodies and empty resolved attachment payloads before
+dispatch. This does not set `attachment_input`
 or change the stored schema, contract digest, `/mcp/config`, exact descriptors
 or ordinary MCP discovery. Direct and meta dispatch inject authorized bytes
 server-side, bind owner confirmation to the file and request, and revalidate at
@@ -498,6 +543,12 @@ nyxid catalog endpoints <slug>          # parsed OpenAPI endpoints
 ---
 
 ## Hosted Catalog Overlay Specs
+
+Startup migration `migrate_legacy_api_spec_url` removes the obsolete
+`api_spec_url` field when both fields exist and renames it where only the
+legacy field exists. Catalog updates clear the legacy stored field. The API
+continues to accept the legacy alias on input. See the
+[database migration](../backend/src/db.rs).
 
 Most official upstream APIs either publish no OpenAPI document, publish one far broader than agents need, or publish one far above the 5MB fetch limit. For those, NyxID ships small hand-curated OpenAPI 3.1 overlays in-tree under `backend/specs/catalog/` and serves them publicly at:
 

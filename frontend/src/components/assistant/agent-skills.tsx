@@ -1,4 +1,5 @@
 import { AttachedSkillsets } from "./attached-skillsets";
+import { SkillPreviewResult } from "./skill-preview-result";
 import { Label } from "@/components/ui/label";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -45,6 +46,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { SkillPreloadSettings } from "./skill-preload-settings";
 import { SkillTemplateCard } from "./skill-template-card";
+import { SkillInstructions } from "./skill-instructions";
 
 const HISTORY_LABELS: Record<string, string> = {
   get assistant_skillsets_updated() { return translateUi("Attached skillsets changed"); },
@@ -118,48 +120,6 @@ function NyxBotSkillSettingsButton() {
       className="text-primary underline"
     >
       {translateUi("NyxBot settings")} </button>
-  );
-}
-
-/** The outcome of an explicit Test of one pin, read as its agent reads it. */
-function TestResult({
-  result,
-}: {
-  readonly result: UseQueryResult<AttachedSkillPreview>;
-}) {
-  useUiTranslation();
-  if (result.isFetching) {
-    return (
-      <p role="status" className="text-13 text-text-tertiary">{translateUi("Checking skill access…")}</p>
-    );
-  }
-  if (result.error) {
-    return (
-      <p role="alert" className="text-13 text-destructive">{translateUi("Could not read skill: ")}{result.error.message}
-      </p>
-    );
-  }
-  const data = result.data;
-  if (!data) return null;
-  if (!data.readable) {
-    return (
-      <p role="status" className="text-13 text-warning">
-        {data.name} {data.version}{translateUi(" is disabled, so the agent does not read it. Enable it to use it again.")}</p>
-    );
-  }
-  return (
-    <div role="status" className="space-y-1">
-      <p className="text-13 text-foreground">{translateUi("Package readable: the agent reads ")}{data.name} {data.version} (
-        {data.size_bytes.toLocaleString(getFormattingLocale())}{translateUi(" bytes).")}</p>
-      {data.excerpt ? (
-        <pre
-          aria-label={`${data.name} SKILL.md excerpt`}
-          className="max-h-60 overflow-auto whitespace-pre-wrap break-words py-2 text-14"
-        >
-          {data.excerpt}
-        </pre>
-      ) : null}
-    </div>
   );
 }
 
@@ -256,7 +216,7 @@ function AttachedSkill({
               {versions.error ? (
                 <p>{translateUi("Could not check for updates. Your pinned version is unchanged.")}</p>
               ) : null}
-              {testResult ? <TestResult result={testResult} /> : null}
+              {testResult ? <SkillPreviewResult result={testResult} /> : null}
             </>
           }
         >
@@ -278,10 +238,10 @@ function AttachedSkill({
             <GroupedRow asChild interactive>
               <button
                 type="button"
-                aria-label={translateUi("Edit {{value1}}", { value1: skill.name })}
+                aria-label={translateUi("Create improvement draft for {{name}}", { name: skill.name })}
                 disabled={disabled}
                 onClick={edit}
-              >{translateUi("Edit skill")}</button>
+              >{translateUi("Create improvement draft")}</button>
             </GroupedRow>
           ) : null}
           {canDisable ? (
@@ -508,7 +468,7 @@ export function AgentSkills({
               {testing === skill.skill_id &&
               !skill.shadowed_by_pin &&
               skill.enabled ? (
-                <TestResult result={tested} />
+                <SkillPreviewResult result={tested} />
               ) : null}
             </div>
           ))}
@@ -582,6 +542,11 @@ export function AgentSkills({
               )
             }
           >
+            <SkillInstructions
+              key={`${skill.skill_id}:${skill.version}:${skill.sha256}`}
+              agentId={agentId}
+              pin={skill}
+            />
             <SkillPreloadSettings
               agentId={agentId}
               skillId={skill.skill_id}

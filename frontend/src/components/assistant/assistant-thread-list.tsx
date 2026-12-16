@@ -11,13 +11,17 @@ import type { Conversation } from "@/types/assistant";
 import { usePinnedConversationIds } from "@/hooks/use-conversation-pins";
 import { pinnedConversationsFirst } from "@/stores/assistant-pins-store";
 
-export function ThreadChannelSummary({ threads }: { readonly threads: readonly Conversation[] }) {
+export function ThreadChannelSummary({ threads, reserveSpace = false }: {
+  readonly threads: readonly Conversation[];
+  readonly reserveSpace?: boolean;
+}) {
   useUiTranslation();
   const channels = conversationChannelCounts(threads);
-  if (!channels.length) return null;
+  if (!channels.length && !reserveSpace) return null;
   return (
-    <div aria-label={translateUi("Thread channels")} className="mt-3 flex flex-wrap items-center gap-2 type-secondary text-text-tertiary">
-      <span className="shrink-0">{translateUi("Channels")}:</span>
+    <div aria-label={channels.length ? translateUi("Thread channels") : undefined} aria-hidden={!channels.length || undefined}
+      className="assistant-thread-channels mt-3 flex min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap type-secondary text-text-tertiary [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      {channels.length ? <span className="shrink-0">{translateUi("Channels")}:</span> : null}
       {channels.map(({ platform, name, count }) => {
         const label = translateUi("{{channel}} ({{count}})", { channel: name, count });
         return (
@@ -104,7 +108,7 @@ export function AssistantThreadList({
           <AgentAvatar agent={agent} size="lg" />
           <div className="min-w-0 flex-1">
             <h2 className="truncate type-card-title text-foreground">{name}</h2>
-            <p className="mt-0.5 text-12 text-text-tertiary">
+            <p className="text-12 text-faint">
               {translateUi("{{count}} threads", { count: availableThreads.length })}
             </p>
           </div>
@@ -123,32 +127,34 @@ export function AssistantThreadList({
             </button> : null}
           </div>
         </div>
-        <ThreadChannelSummary threads={availableThreads} />
+        <ThreadChannelSummary threads={availableThreads} reserveSpace />
         <div className="mt-3 flex items-center justify-between gap-2">
-          <span className="type-group-label text-text-tertiary">{translateUi("Threads")}</span>
+          <span className="type-secondary text-muted-foreground">{translateUi("Threads")}</span>
           {canChat ? (
             <button type="button" onClick={() => model.onNewThread(agent.id)}
               aria-label={translateUi("New chat with {{value1}}", { value1: name })}
-              className="assistant-thread-new flex items-center gap-1.5 rounded-md px-2 py-1 type-button transition-colors">
+              className="assistant-thread-new assistant-ui -mr-[9px] flex h-7 items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis transition-[background-color,transform,translate,scale] duration-150 ease-out-strong active:scale-[0.97]">
               <Plus aria-hidden="true" className="h-3.5 w-3.5" />{translateUi("New chat")}
             </button>
           ) : null}
         </div>
-        <div className="relative mt-2">
-          <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-tertiary" />
+        {/* The frame holds the 36px height: the app-wide control rule resets an
+            input's own height, so the input only fills the frame. */}
+        <div className="mt-2 flex h-9 items-center gap-2 rounded-[10px] border border-line-strong bg-field px-3 text-faint focus-within:border-violet-deep focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--color-violet-deep)_18%,transparent)]">
+          <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
           <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
             aria-label={translateUi("Search threads")} placeholder={translateUi("Search threads")}
-            className="assistant-thread-search w-full rounded-lg border border-hairline bg-background/40 py-2 pl-8 pr-8 text-13 text-foreground outline-none placeholder:text-text-tertiary focus:border-ring" />
+            className="assistant-thread-search min-w-0 flex-1 bg-transparent text-13 text-foreground outline-none placeholder:text-faint" />
           {query ? (
             <button type="button" data-keep-drawer-open="" onClick={() => setQuery("")} aria-label={translateUi("Clear search")}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded text-text-tertiary hover:text-foreground">
+              className="shrink-0 rounded text-text-tertiary hover:text-foreground">
               <X aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
           ) : null}
         </div>
       </header>
       <nav aria-label={translateUi("Threads with {{value1}}", { value1: name })}
-        data-scroll-fade="" className="assistant-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-4">
+        data-scroll-fade="" className="assistant-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-4">
         {notice}
         {model.guestThreadsError ? <p role="alert" className="px-2 py-1 type-secondary text-destructive">
           {translateUi("Could not load guest conversations.")}

@@ -40,7 +40,7 @@ pub(crate) async fn guest_tool_definition(
     Some(crate::services::mcp_service::McpToolDefinition {
         name: GUEST_TOOL_NAME.into(),
         description: crate::services::assistant_team_tools::description("skill_read").into(),
-        input_schema: crate::services::assistant_team_tools::schema("skill_read"),
+        input_schema: crate::services::assistant_team_tools::skill_read_schema(true),
     })
 }
 
@@ -207,7 +207,11 @@ pub(crate) async fn guest_tool(
     chat: &ChatAuthority,
     args: &Value,
 ) -> AppResult<Value> {
-    crate::services::assistant_team_tools::validate("skill_read", args)?;
+    crate::services::assistant_team_tools::validate_against(
+        "skill_read",
+        args,
+        &crate::services::assistant_team_tools::skill_read_schema(true),
+    )?;
     let agent = guest_skills::visible_agent(&state.db, chat).await?;
     let root = arg(args, "skill");
     if !agent.skills.iter().any(|pin| pin.skill_id == root) {
@@ -311,7 +315,7 @@ struct OrnnFetch<'a> {
     method: http::Method,
     body: Body,
     publication_request: Option<PublicationRequest>,
-    bound_skill_read: Option<OrnnSkillRead>,
+    bound_skill_read: Option<BoundDownload>,
     owner_access: Option<(
         std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
         crate::models::assistant_agent::AssistantAgent,
@@ -407,6 +411,7 @@ impl Reader<'_> {
             agent,
             root: None,
             skillset: None,
+            acknowledgement_id: None,
         }
     }
 
@@ -415,7 +420,7 @@ impl Reader<'_> {
         method: http::Method,
         path: &str,
         body: Vec<u8>,
-        bound_skill_read: Option<OrnnSkillRead>,
+        bound_skill_read: Option<BoundDownload>,
         owner_access: Option<(
             std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
             crate::models::assistant_agent::AssistantAgent,
@@ -490,7 +495,7 @@ impl AgentOwnerReader<'_> {
         method: http::Method,
         path: &str,
         body: Vec<u8>,
-        bound: Option<OrnnSkillRead>,
+        bound: Option<BoundDownload>,
     ) -> OrnnOutcome {
         let access = match crate::services::org_agent_service::resolve_agent_access(
             &self.reader.state.db,
@@ -534,6 +539,7 @@ impl OrnnReader for AgentOwnerReader<'_> {
                 agent: self.agent,
                 root: None,
                 skillset: None,
+                acknowledgement_id: None,
             }
             .get(path)
             .await;
@@ -541,6 +547,20 @@ impl OrnnReader for AgentOwnerReader<'_> {
         self.fetch(http::Method::GET, path, Vec::new(), None)
             .await
             .into_skill_read_result()
+    }
+}
+
+struct BoundDownload {
+    binding: OrnnSkillRead,
+    acknowledgement_id: Option<http::HeaderValue>,
+}
+
+impl BoundDownload {
+    fn skillset(agent: &str, reference: crate::models::ornn_skillset::SkillsetReference) -> Self {
+        Self {
+            binding: OrnnSkillRead::skillset(agent, reference),
+            acknowledgement_id: None,
+        }
     }
 }
 
@@ -553,6 +573,7 @@ struct BoundSkillReader<'a> {
     agent: &'a crate::models::assistant_agent::AssistantAgent,
     root: Option<&'a crate::models::catalog_skill_revision::SkillReference>,
     skillset: Option<&'a crate::models::ornn_skillset::SkillsetReference>,
+    acknowledgement_id: Option<http::HeaderValue>,
 }
 
 #[async_trait::async_trait]
@@ -597,7 +618,7 @@ impl skills::OrnnReader for BoundSkillReader<'_> {
                 method,
                 path,
                 body,
-                Some(OrnnSkillRead::skillset(&self.agent.id, reference.clone())),
+                Some(BoundDownload::skillset(&self.agent.id, reference.clone())),
             )
             .await;
         }
@@ -626,13 +647,16 @@ impl skills::OrnnReader for BoundSkillReader<'_> {
             };
             root.clone()
         };
-        let binding = OrnnSkillRead::new(&self.agent.id, root);
+        let download = BoundDownload {
+            binding: OrnnSkillRead::new(&self.agent.id, root),
+            acknowledgement_id: self.acknowledgement_id.clone(),
+        };
         AgentOwnerReader {
             bound_downloads: true,
             reader: self.reader,
             agent: self.agent,
         }
-        .fetch(method, path, body, Some(binding))
+        .fetch(method, path, body, Some(download))
         .await
     }
 
@@ -773,8 +797,15 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
         .extensions_mut()
         .insert(super::assistant_nyxagent::SERVER_TURN_POLICY);
     request.extensions_mut().insert(OrnnIdentityRead);
-    if let Some(binding) = skill_binding {
-        request.extensions_mut().insert(binding);
+    if let Some(download) = skill_binding {
+        // The proxy removes this control header and checks the exact action.
+        // Without it the gate resolves the server-validated continuation.
+        if let Some(id) = download.acknowledgement_id {
+            request
+                .headers_mut()
+                .insert(crate::services::assistant_service_execution::ACK_HEADER, id);
+        }
+        request.extensions_mut().insert(download.binding);
     }
     if publication {
         request.extensions_mut().insert(OrnnSkillPublication);
@@ -802,6 +833,17 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
         Ok(response) => response,
         // The caller separately proves a refusal while the fence is still available.
         Err(_) if reviewed_write => return OrnnOutcome::ProxyError,
+        Err(AppError::AssistantActionRefusal(refusal)) => {
+            if bound_skill_read {
+                let reason = if refusal["error"] == "acknowledgement_required" {
+                    "acknowledgement_required"
+                } else {
+                    "policy_refused"
+                };
+                audit_skill_read_refusal(state, person, reason);
+            }
+            return OrnnOutcome::LocalError(AppError::AssistantActionRefusal(refusal));
+        }
         Err(error @ AppError::SkillRead(_)) => return OrnnOutcome::LocalError(error),
         Err(AppError::CredentialUnavailable(_) | AppError::NotFound(_)) if via.is_some() => {
             return OrnnOutcome::LocalError(AppError::SkillRead(
@@ -1660,6 +1702,41 @@ pub async fn history(
     Ok(Json(skills::history(&state.db, &agent).await?))
 }
 
+/// Inspect an attached pin without entering the authoring lifecycle.
+pub async fn instructions(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> AppResult<Json<skills::SkillInstructions>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let person = auth.user_id.to_string();
+    crate::services::assistant_nyxagent::require_enabled(&state.db, &person).await?;
+    let agent = team::agent(&state.db, &person, &id).await?;
+    let pin = agent
+        .skills
+        .iter()
+        .find(|pin| pin.skill_id == skill_id)
+        .ok_or_else(|| AppError::NotFound("Attached skill not found".into()))?;
+    let reader = Reader {
+        state: &state,
+        person: &person,
+        thread_key: None,
+        scopes: None,
+        chat: None,
+    };
+    Ok(Json(
+        skills::inspect_pinned(
+            &AgentOwnerReader {
+                bound_downloads: !pin.disabled,
+                reader: &reader,
+                agent: &agent,
+            },
+            pin,
+        )
+        .await?,
+    ))
+}
+
 #[derive(Debug, Serialize)]
 pub struct ImproveResponse {
     pub proposal_id: String,
@@ -1903,6 +1980,7 @@ pub(crate) async fn dispatch(
                     agent: &agent,
                     root: None,
                     skillset: Some(reference),
+                    acknowledgement_id: None,
                 },
                 &agent,
                 reference,
@@ -1969,12 +2047,24 @@ pub(crate) async fn dispatch(
                 }
             };
             if let Some(root) = root {
+                let acknowledgement_id = args["acknowledgement_id"]
+                    .as_str()
+                    .map(|id| {
+                        http::HeaderValue::from_str(id)
+                            .ok()
+                            .filter(|value| value.to_str().is_ok())
+                            .ok_or_else(|| {
+                                AppError::ValidationError("Invalid acknowledgement_id".into())
+                            })
+                    })
+                    .transpose()?;
                 Box::pin(read_attached(
                     &BoundSkillReader {
                         reader: &reader,
                         agent: &agent,
                         root: Some(root),
                         skillset: None,
+                        acknowledgement_id,
                     },
                     &view,
                     args,

@@ -2742,3 +2742,6 @@ mod model_tariff_accounting_tests;
 
 #[path = "credit_hold_tests.rs"]
 mod credit_hold_tests;
+
+#[path = "eligibility_tests.rs"]
+mod eligibility_review_tests;

@@ -72,7 +72,10 @@ class CoverageArchiveCacheTests(unittest.TestCase):
             sources("old-binary", "removed")
             old = archive("old")
             measure(old)
-            old_objects = list((target / "llvm-cov-target/debug/deps").glob("old_binary-*"))
+            old_objects = [
+                path for path in (target / "llvm-cov-target/debug").rglob("old_binary-*")
+                if path.is_file() and path.parent.name in ("out", "deps")
+            ]
             self.assertTrue(old_objects)
             subprocess.run([sys.executable, str(ROOT / ".github/scripts/incremental_cache.py"), "mark"],
                            cwd=root, env=env, check=True)
@@ -103,8 +106,9 @@ class CoverageArchiveCacheTests(unittest.TestCase):
             self.assertEqual(cached_inventory, clean_inventory)
             self.assertEqual(cached_report, clean_report)
             # Reader misses and memory retries compile non-incrementally. Cargo
-            # changes symbol disambiguators, but all coverage fields other than
-            # those internal names, and every test ID, must stay identical.
+            # changes symbol disambiguators and CGU emission order, but all
+            # coverage fields other than those internal names, and every test
+            # ID, must stay identical.
             env['CARGO_INCREMENTAL'] = '0'
             nonincremental_inventory, nonincremental_report = measure(archive("nonincremental"))
             self.assertEqual(cached_inventory, nonincremental_inventory)
@@ -112,6 +116,7 @@ class CoverageArchiveCacheTests(unittest.TestCase):
                 for data in report['data']:
                     for function in data['functions']:
                         del function['name']
+                    data['functions'].sort(key=lambda f: (f['filenames'], f['regions']))
             self.assertEqual(clean_report, nonincremental_report)
 
 

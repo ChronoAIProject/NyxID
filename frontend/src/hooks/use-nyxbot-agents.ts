@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 import type { AvatarConfig } from "@/lib/assistant/agent-avatar-model";
 import { avatarPatch } from "@/schemas/agent-avatar";
@@ -19,7 +19,9 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import type { NyxAgentModel } from "@/schemas/assistant-nyxagent";
-import { componentLabel } from "@/schemas/platform-models";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { formatBillingPrice } from "@/lib/billing-price";
+import { componentLabel, type OwnProvider, type RetailComponent } from "@/schemas/platform-models";
 import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
@@ -50,6 +52,8 @@ export const nyxBotQueryKeys = {
     ["assistant", "nyxagent", userId, "channels"] as const,
   channelChats: (userId: string | undefined, channelAgentId: string) =>
     ["assistant", "nyxagent", userId, "channels", channelAgentId, "chats"] as const,
+  histories: (userId: string | undefined) =>
+    ["assistant", "nyxagent", userId, "history"] as const,
   history: (userId: string | undefined, conversationId: string | null | undefined) =>
     ["assistant", "nyxagent", userId, "history", conversationId] as const,
 };
@@ -128,10 +132,95 @@ export function useCreateNyxBotAgent() {
   return useAgentsMutation((body: AssistantAgentCreate) => nyxBotApi.createAgent(body));
 }
 
+function patchAgentRecord(agent: AssistantAgent, id: string, body: AssistantAgentUpdate): AssistantAgent {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+    ...(body.description !== undefined ? { description: body.description } : {}),
+    ...(body.persona !== undefined ? { persona: body.persona.trim() || null } : {}),
+    ...(body.voice_instructions !== undefined ? { voice_instructions: body.voice_instructions.trim() || null } : {}),
+    ...(body.model !== undefined ? { model: body.model.trim() || undefined } : {}),
+    ...(body.access_mode_override !== undefined ? { access_mode_override: body.access_mode_override } : {}),
+    ...(body.channel_checking_notice !== undefined ? { channel_checking_notice: body.channel_checking_notice } : {}),
+    ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
+  };
+}
+
+function patchGroupIdentity<T extends { id: string; name: string; display_name?: string | null }>(
+  agent: T,
+  id: string,
+  body: AssistantAgentUpdate,
+): T {
+  if (agent.id !== id) return agent;
+  return {
+    ...agent,
+    ...(body.name !== undefined ? { name: body.name } : {}),
+    ...(body.display_name !== undefined ? { display_name: body.display_name.trim() || null } : {}),
+  };
+}
+
+type CachedIdentity = { id: string; name: string; display_name?: string | null };
+
+/**
+ * Write one agent's confirmed change into the caches that hold a copy of it: the roster, its
+ * detail, the group list and group transcripts. Other caches under the same prefixes (machine
+ * access, operation scopes, group tasks) have different shapes and must not be patched.
+ */
+function patchAgentCaches(
+  client: QueryClient,
+  owner: string,
+  id: string,
+  patchAgent: (agent: AssistantAgent) => AssistantAgent,
+  patchIdentity: <T extends CachedIdentity>(agent: T) => T,
+) {
+  client.setQueryData<AssistantAgentList>(nyxBotQueryKeys.agents(owner), (data) =>
+    data && { ...data, agents: data.agents.map(patchAgent) });
+  client.setQueryData<AssistantAgentDetail>(nyxBotQueryKeys.agent(owner, id), (data) =>
+    data && { ...data, agent: patchAgent(data.agent) });
+  const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+  const patchGroup = (group: AssistantGroup): AssistantGroup => ({ ...group, members: group.members.map(patchIdentity) });
+  client.setQueryData<AssistantGroup[]>([...groupsKey, "list"], (data) => data?.map(patchGroup));
+  client.setQueriesData<AssistantGroupMessages>({ queryKey: [...groupsKey, "messages"] }, (data) =>
+    data && {
+      ...data,
+      group: patchGroup(data.group),
+      messages: data.messages.map((message) =>
+        message.agent ? { ...message, agent: patchIdentity(message.agent) } : message),
+    });
+}
+
 export function useUpdateNyxBotAgent() {
-  return useAgentsMutation(({ id, ...body }: AssistantAgentUpdate & { id: string }) =>
-    nyxBotApi.updateAgent(id, body),
-  );
+  const client = useQueryClient();
+  return useAgentOwnerMutation({
+    mutationFn: async ({ id, ...body }: AssistantAgentUpdate & { id: string }, guard) => {
+      const owner = useAuthStore.getState().user!.id;
+      await nyxBotApi.updateAgent(id, body, guard);
+      guard();
+      const agentsKey = nyxBotQueryKeys.agents(owner);
+      const groupsKey = [...nyxBotQueryKeys.root(owner), "groups"];
+      // Discard reads admitted before the write so they cannot restore stale profile values.
+      await Promise.all([
+        client.cancelQueries({ queryKey: agentsKey }),
+        client.cancelQueries({ queryKey: groupsKey }),
+      ]);
+      guard();
+      patchAgentCaches(
+        client,
+        owner,
+        id,
+        (agent) => patchAgentRecord(agent, id, body),
+        (agent) => patchGroupIdentity(agent, id, body),
+      );
+    },
+    onSettled: (owner) => Promise.all([
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
+      client.invalidateQueries({ queryKey: [...nyxBotQueryKeys.root(owner), "groups"] }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.orgLimits(owner) }),
+      client.invalidateQueries({ queryKey: nyxBotQueryKeys.guestReadiness(owner) }),
+    ]),
+  });
 }
 
 /** Save (object) or clear (null) an agent's avatar; human-only PATCH. */
@@ -153,21 +242,7 @@ export function useUpdateAgentAvatar() {
       guard();
       const appearance = <T extends { id: string; avatar?: AvatarConfig | null }>(agent: T): T =>
         agent.id === id ? { ...agent, avatar: body.avatar } : agent;
-      client.setQueriesData<AssistantAgentList | AssistantAgentDetail>({ queryKey: agentsKey }, (data) => {
-        if (!data) return data;
-        return "agents" in data
-          ? { ...data, agents: data.agents.map(appearance) }
-          : { ...data, agent: appearance(data.agent) };
-      });
-      const groupAppearance = (group: AssistantGroup): AssistantGroup => ({ ...group, members: group.members.map(appearance) });
-      client.setQueriesData<AssistantGroup[] | AssistantGroupMessages>({ queryKey: groupsKey }, (data) => {
-        if (!data) return data;
-        return Array.isArray(data) ? data.map(groupAppearance) : {
-          ...data,
-          group: groupAppearance(data.group),
-          messages: data.messages.map((message) => ({ ...message, agent: message.agent ? appearance(message.agent) : message.agent })),
-        };
-      });
+      patchAgentCaches(client, owner, id, appearance, appearance);
     },
     onSettled: (owner) => Promise.all([
       client.invalidateQueries({ queryKey: nyxBotQueryKeys.agents(owner) }),
@@ -274,6 +349,32 @@ export function useSetNyxBotPrivateChats() {
   );
 }
 
+export function useSetChannelListening() {
+  return useAgentsMutation(
+    ({ id, enabled }: { id: string; enabled: boolean }) => nyxBotApi.setListenOnly(id, enabled),
+    true,
+  );
+}
+
+export function useChannelForwarding(id: string, enabled: boolean) {
+  const userId = useAuthStore((state) => state.user?.id);
+  const client = useQueryClient();
+  const queryKey = ["channel-forwarding", userId, id];
+  const current = useQuery({
+    queryKey,
+    enabled: enabled && Boolean(userId),
+    queryFn: () => nyxBotApi.channelForwarding(id),
+    retry: false,
+  });
+  const save = useMutation({
+    mutationFn: (read: () => string) => nyxBotApi.channelForwarding(id, read()),
+    onSuccess: (origin) => client.setQueryData(queryKey, origin),
+    gcTime: 0,
+    retry: false,
+  });
+  return { current, save };
+}
+
 export function useSetNyxBotPrivateChatPosts() {
   return useAgentsMutation(
     ({ channelAgentId, enabled, applyToExisting }: {
@@ -373,11 +474,14 @@ export function useStopNyxBotChannelThread() {
 
 /** The models NyxAgent offers this owner. */
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
+  useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
+  const ownEnabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
   const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
+  const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const legacy = useQuery({
-    queryKey: nyxBotQueryKeys.models(userId),
-    queryFn: () => nyxBotApi.models(),
+    queryKey: policy ? [...nyxBotQueryKeys.models(userId), "policy", context] : nyxBotQueryKeys.models(userId),
+    queryFn: () => nyxBotApi.models(policy ? context : undefined),
     enabled: enabled && Boolean(userId),
     retry: false,
     staleTime: 60_000,
@@ -385,28 +489,29 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
   const platform = useQuery({
     queryKey: [...nyxBotQueryKeys.models(userId), "platform", context?.conversationId ?? null, context?.agentId ?? null],
     queryFn: async () => {
-      const rows: NyxAgentModel[] = [];
+      const rows: (NyxAgentModel & { components: RetailComponent[] })[] = [];
+      let providers: OwnProvider[] | undefined;
       const seen = new Set<string>();
       let after: string | undefined;
       do {
         const page = await nyxBotApi.platformModels(context, after);
+        if (!after) providers = page.own_key_providers;
         for (const model of page.models) {
           // The assistant manifest selects the default tariff; other variants
           // cannot advertise prices or image support for this selection.
           const prices = model.retail_prices.filter((price) => price.available && Object.keys(price.variant).length === 0);
           rows.push({
-            id: model.id, label: model.display_name,
+            id: model.id, label: model.display_name, policy_order: model.policy_order,
             available: model.availability !== "unavailable" && prices.length > 0,
             input_modalities: prices.some((price) => price.image_input) ? ["text", "image"] : ["text"],
-            description: ["Model usage billed to you", ...prices.flatMap((price) => price.components.map((part) =>
-              `${componentLabel(part)}: ${part.explicit_free ? "Free" : `${part.credits_per_unit} credits / unit`}`))].join(" · "),
+            components: prices.flatMap((price) => price.components),
           });
         }
         after = page.next_after ?? undefined;
         if (after && seen.has(after)) throw new Error("Model pagination did not advance");
         if (after) seen.add(after);
       } while (after);
-      return rows;
+      return {rows, providers};
     },
     enabled: enabled && Boolean(userId) && platformEnabled,
     retry: false,
@@ -414,7 +519,28 @@ export function useNyxAgentModels(enabled = true, context?: { agentId?: string; 
   });
   // A platform outage never hides or authorizes legacy profiles. Cached platform
   // names cannot survive flag-off, actor changes or a failed live refresh.
-  return { ...legacy, data: legacy.data ? [...legacy.data, ...(platformEnabled && !platform.isError ? platform.data ?? [] : [])] : legacy.data };
+  const page = platformEnabled && !platform.isError ? platform.data : undefined;
+  const ownProviders = ownEnabled ? page?.providers : undefined;
+  const personal: NyxAgentModel[] = ownProviders?.flatMap(p => p.connections.flatMap(c => c.models.map(m => ({
+    id:m.id, label:[m.name,c.label,translateUi("Your key")].join(" · "),available:true,
+    input_modalities:c.declaration?.images ? ["text","image"] : ["text"],
+  })))) ?? [];
+  const models = page?.rows.map(({ components, ...model }) => ({
+    ...model,
+    description: [
+      translateUi("Model usage billed to you"),
+      ...components.map((part) => translateUi("{{metric}}: {{price}}", {
+        metric: componentLabel(part),
+        price: part.explicit_free ? translateUi("Free") : formatBillingPrice(part.metric, part.credits_per_unit, "row"),
+      })),
+    ].join(" · "),
+  }));
+  const data = legacy.data && [...legacy.data, ...(models ?? []), ...personal];
+  if (data && policy) {
+    const order = (row: NyxAgentModel) => row.id === "auto" ? -1 : row.policy_order ?? Number.MAX_SAFE_INTEGER;
+    data.sort((a, b) => order(a) - order(b));
+  }
+  return { ...legacy, data, ownProviders };
 }
 
 /** Select a thread's model; refreshes the thread and its agent's thread list. */

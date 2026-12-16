@@ -200,7 +200,7 @@ fn without_owner_mark(text: &str) -> String {
 /// kept on one line, so no one can pass for the owner.
 /// A person's name as shared threads show it: one line, without the marks
 /// NyxID uses for attribution (`(owner)`, `Name:`).
-fn plain_name(name: &str) -> Option<String> {
+pub(super) fn plain_name(name: &str) -> Option<String> {
     let name = name
         .chars()
         .map(|c| {
@@ -698,11 +698,17 @@ async fn wanted_groups(state: &AppState, row: &NyxbotChannel) -> AppResult<&'sta
     let all = state
         .db
         .collection::<NyxbotThread>(THREADS)
-        .find_one(doc! {"channel_id": &row.id, "reply_mode": "all",
-        "kind": {"$in": ["group", "channel"]}})
+        .find_one(
+            doc! {"channel_id": &row.id, "$or":[{"reply_mode":"all"},{"listen_only":true}],
+            "kind": {"$in": ["group", "channel"]}},
+        )
         .await?
         .is_some();
-    Ok(if all { "all" } else { GATEWAY_GROUPS_DEFAULT })
+    Ok(if all || row.listen_only == Some(true) {
+        "all"
+    } else {
+        GATEWAY_GROUPS_DEFAULT
+    })
 }
 
 /// How long the sweep waits before retrying an update the gateway refused.
@@ -833,7 +839,7 @@ async fn push_gateway_groups(
     let mut operation = "channel_update";
     let response = match response {
         Ok(response) if response.status == 200 && update.get("routing").is_some() => {
-            if let Some(version) = crate::services::nyxbot_gateway_policy::next_version(
+            if let Some(version) = crate::services::nyxbot_gateway_policy::committed_version(
                 &response.body,
                 expected_version,
             ) {
@@ -1216,6 +1222,7 @@ pub struct ChannelChatResponse {
     /// Private chats: the owner's own chat with the bot.
     owner: bool,
     allow_posts: bool,
+    listen_only: Option<bool>,
     conversation_id: Option<String>,
     last_message_at: Option<chrono::DateTime<Utc>>,
     /// An authenticated platform message registered this chat, independently of a reply.
@@ -1279,6 +1286,7 @@ fn chat_response(row: &NyxbotChannel, chat: &NyxbotThread) -> ChannelChatRespons
         owner_seen: chat.owner_seen,
         owner: chat.owner_chat,
         allow_posts: chat.allow_posts,
+        listen_only: chat.listen_only,
         conversation_id: chat.conversation_id.clone(),
         last_message_at: chat.last_message_at,
         registration_evidence: if chat.last_message_at.is_some() {
@@ -1423,7 +1431,7 @@ pub(crate) async fn list_chats(
     Ok(responses)
 }
 
-async fn load_chat(
+pub(crate) async fn load_chat(
     state: &AppState,
     owner: &str,
     chat_id: &str,
@@ -1441,10 +1449,27 @@ async fn load_chat(
     Ok((row, chat))
 }
 
+/// Best-effort display metadata (`platform`, `label`) for an owner's chat
+/// destination when rendering an owner-only automation update review card.
+pub(crate) async fn chat_display(
+    state: &AppState,
+    owner: &str,
+    chat_id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let (row, chat) = load_chat(state, owner, chat_id).await.ok()?;
+    let label = chat
+        .title
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!row.bot_label.trim().is_empty()).then_some(row.bot_label));
+    Some((Some(row.platform), label))
+}
+
 /// New per-chat settings; absent fields keep their value.
 #[derive(Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatSettings {
+    #[serde(default, deserialize_with = "listen_override")]
+    pub listen_only: Option<Option<bool>>,
     pub notice_language: Option<String>,
     #[serde(default, deserialize_with = "non_null_threads")]
     pub threads: Option<String>,
@@ -1453,6 +1478,12 @@ pub struct ChatSettings {
     pub allow_posts: Option<bool>,
     /// An agent ID, or `default` for the channel's agent.
     pub agent_id: Option<String>,
+}
+
+fn listen_override<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<bool>>, D::Error> {
+    <Option<bool> as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 fn non_null_threads<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -1481,6 +1512,10 @@ pub(crate) async fn update_chat(
     }
     let mut set = doc! {"updated_at": bson::DateTime::now()};
     let mut unset = doc! {};
+    if let Some(value) = settings.listen_only {
+        crate::services::channel_listening::require_ready(&state.db).await?;
+        set.insert("listen_only", value);
+    }
     if let Some(language) = &settings.notice_language {
         match language.as_str() {
             "en" | "zh-CN" | "zh-TW" => {
@@ -1599,7 +1634,7 @@ pub(crate) async fn update_chat(
         agent_changed.is_some(),
     )
     .await?;
-    let gateway_error = if settings.reply_mode.is_some() {
+    let gateway_error = if settings.reply_mode.is_some() || settings.listen_only.is_some() {
         sync_gateway_groups(state, &row, true).await?
     } else {
         None
@@ -1609,7 +1644,7 @@ pub(crate) async fn update_chat(
         owner,
         "nyxbot_channel_chat_updated",
         json!({"channel_agent_id": &row.id, "chat_id": &chat.id,
-            "reply_mode": settings.reply_mode, "members": settings.members,
+            "listen_only":settings.listen_only, "reply_mode": settings.reply_mode, "members": settings.members,
             "notice_language":settings.notice_language,"allow_posts": settings.allow_posts, "threads":settings.threads, "agent_changed": agent_changed.is_some()}),
     )
     .await;
@@ -1705,8 +1740,15 @@ pub(crate) async fn update_access(
     channel_id: &str,
     settings: &crate::services::nyxbot_chat_settings_service::AccessSettings,
 ) -> AppResult<Value> {
-    crate::services::nyxbot_channel_setup_service::update_access(state, owner, channel_id, settings)
-        .await
+    let result = crate::services::nyxbot_channel_setup_service::update_access(
+        state, owner, channel_id, settings,
+    )
+    .await?;
+    if settings.listen_only.is_some() {
+        let row = load_channel(state, owner, channel_id).await?;
+        Box::pin(sync_gateway_groups(state, &row, true)).await?;
+    }
+    Ok(result)
 }
 
 /// Validate an automation destination with the same posting ACL as native tools.
@@ -1742,7 +1784,7 @@ async fn validate_post_rows(
             ));
         }
     }
-    if !chat.allow_posts {
+    if !chat.allow_posts || crate::services::channel_listening::enabled(row, chat) {
         return Err(AppError::Forbidden(
             "Posting is off for this chat; the owner can allow it".into(),
         ));
@@ -2082,7 +2124,7 @@ pub(super) async fn load_post_with(
                 ));
             }
         }
-        if !chat.allow_posts {
+        if !chat.allow_posts || crate::services::channel_listening::enabled(&row, &chat) {
             return Err(AppError::Forbidden(
                 "Posting is off for this chat; the owner can allow it".into(),
             ));

@@ -2,19 +2,6 @@ use super::*;
 use nyxid_machine::authority::ExternalAuthority;
 
 impl Runtime {
-    pub fn bind_managed_runtime(&self, binding: &nyxid_machine::managed::Binding) -> Result<()> {
-        binding.validate().map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(binding.node_id == self.node_id, "managed Node mismatch");
-        if let Some(current) = self.managed_binding.get() {
-            anyhow::ensure!(current == binding, "managed runtime binding changed");
-        } else {
-            self.managed_binding
-                .set(binding.clone())
-                .map_err(|_| anyhow::anyhow!("managed runtime already bound"))?;
-        }
-        Ok(())
-    }
-
     pub(super) fn external_envelope_valid(&self, request: &Request, _replay: bool) -> bool {
         let Some(authority) = request.external_authority.as_ref() else {
             return false;
@@ -39,15 +26,8 @@ impl Runtime {
         } else {
             authority.valid(&self.node_id, &self.runtime_id, now)
         }) && (stop || !self.external_authority.revoked(&authority.lease_id))
-            && match self.managed_binding.get() {
-                Some(binding) => {
-                    authority.runtime_generation == Some(binding.runtime_generation)
-                        && authority.credential_epoch == Some(binding.credential_epoch)
-                }
-                None => {
-                    authority.runtime_generation.is_none() && authority.credential_epoch.is_none()
-                }
-            }
+            && authority.runtime_generation.is_none()
+            && authority.credential_epoch.is_none()
             && (matches!(
                 request.operation,
                 Operation::AuthorityRenew | Operation::AuthorityRevoke
@@ -242,7 +222,7 @@ impl Runtime {
             | Operation::WriteFile
             | Operation::EditFile => {
                 if operation == Operation::WriteFile {
-                    enforce_managed_write_limit(&parameters)?;
+                    enforce_external_write_limit(&parameters)?;
                 }
                 let roots = self.roots.restricted(&authority.file_roots)?;
                 self.file_operation_with_roots(operation, parameters, roots.paths().to_vec())
@@ -774,94 +754,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_cutoff_blocks_external_cached_receipts_and_queued_output() {
-        let (_root, runtime, mut a, _rx) = fixture().await;
-        let id = || uuid::Uuid::new_v4().to_string();
-        let binding = nyxid_machine::managed::Binding {
-            node_id: runtime.node_id.clone(),
-            sandbox_uid: id(),
-            pod_uid: id(),
-            runtime_generation: 1,
-            credential_epoch: 1,
-            writer_fence: id(),
-            operation_id: id(),
-            delivery_id: id(),
-        };
-        runtime.bind_managed_runtime(&binding).unwrap();
-        a.runtime_generation = Some(binding.runtime_generation);
-        a.credential_epoch = Some(binding.credential_epoch);
-        let now = chrono::Utc::now().timestamp_millis();
-        let window = nyxid_machine::managed::SignedRuntimeWindow::sign(
-            nyxid_machine::managed::RuntimeWindow {
-                binding,
-                control_revision: 1,
-                run_not_after_ms: now + 1_000,
-                issued_at_ms: now,
-            },
-            &[7; 32],
-        )
-        .unwrap();
-        runtime.apply_managed_window(&window, &[7; 32]).unwrap();
-        let request = signed(
-            &runtime,
-            Operation::Exec,
-            json!({"job_id":a.job_id,"command":"printf cached-external-output","background":false}),
-            a.clone(),
-        );
-        let output = runtime.handle(request.clone(), b"external-node-test").await;
-        assert_eq!(output["stdout"], "cached-external-output", "{output}");
-        let replay = runtime.handle(request.clone(), b"external-node-test").await;
-        assert!(replay.get("error").is_none(), "{replay}");
-        assert_eq!(replay["output_omitted_on_replay"], true);
-        assert!(replay.get("stdout").is_none());
-        let mut parameters = request.parameters.clone();
-        parameters["_signed_external_authority"] = serde_json::to_value(&a).unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        sender
-            .send(crate::node::ws_client::NodeWsMessage::Text(
-                "occupied".into(),
-            ))
-            .await
-            .unwrap();
-        let active = runtime.clone();
-        let request_id = request.request_id.clone();
-        let sending = tokio::spawn(async move {
-            active
-                .send_result(
-                    &sender,
-                    &request_id,
-                    Operation::Exec,
-                    0,
-                    &parameters,
-                    output,
-                )
-                .await;
-        });
-        tokio::task::yield_now().await;
-        assert!(!sending.is_finished());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while runtime.managed_window_live() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let denied = runtime.handle(request, b"external-node-test").await;
-        assert_eq!(denied["error"]["code"], 12421, "{denied}");
-        assert!(denied.get("stdout").is_none());
-        receiver.recv().await.unwrap();
-        sending.await.unwrap();
-        let crate::node::ws_client::NodeWsMessage::Text(message) = receiver.recv().await.unwrap()
-        else {
-            panic!("expected fenced external result");
-        };
-        let result: Value = serde_json::from_str(&message).unwrap();
-        assert_eq!(result["result"]["error"]["code"], 12421, "{result}");
-        assert!(!message.contains("cached-external-output"));
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
     async fn signed_roots_limit_cwd_without_changing_shared_shell_authority() {
         let (root, runtime, mut a, _rx) = fixture().await;
         let granted = root.path().join("workspace/granted");
@@ -911,6 +803,102 @@ mod tests {
                 .admit(&older, &runtime.node_id, &runtime.runtime_id, true)
                 .is_err()
         );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_and_owner_job_and_file_paging_keep_utf8_characters_intact() {
+        let (root, runtime, mut a, _rx) = fixture().await;
+        let file_text = format!("{}中tail", "a".repeat(4095));
+        let job_text = format!("{}🌿 END", "x".repeat(2999));
+        std::fs::write(
+            root.path().join("workspace/shift.txt"),
+            file_text.as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("workspace/job.txt"), job_text.as_bytes()).unwrap();
+
+        let mut file_auth = a.clone();
+        file_auth.job_id = None;
+        let mut offset = 0u64;
+        let mut joined_file = String::new();
+        loop {
+            file_auth.lease_id = uuid::Uuid::new_v4().to_string();
+            let page = runtime
+                .handle(
+                    signed(
+                        &runtime,
+                        Operation::ReadFile,
+                        json!({"path":"shift.txt","encoding":"text","limit":4096,"offset":offset}),
+                        file_auth.clone(),
+                    ),
+                    b"external-node-test",
+                )
+                .await;
+            assert!(page.get("error").is_none(), "{page}");
+            joined_file.push_str(page["content"].as_str().unwrap());
+            offset = page["offset"].as_u64().unwrap();
+            if page["has_more"] != true {
+                break;
+            }
+        }
+        assert_eq!(joined_file, file_text);
+        assert_eq!(offset, file_text.len() as u64);
+
+        let started = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Exec,
+                    json!({"job_id":a.job_id,"command":"cat job.txt; cat job.txt >&2","background":true,"timeout_secs":10}),
+                    a.clone(),
+                ),
+                b"external-node-test",
+            )
+            .await;
+        assert!(started.get("error").is_none(), "{started}");
+
+        // Wait via external Operation::Job, then page both streams through external and owner paths.
+        a.lease_id = uuid::Uuid::new_v4().to_string();
+        let first = runtime
+            .handle(
+                signed(
+                    &runtime,
+                    Operation::Job,
+                    json!({"job_id":a.job_id,"wait_secs":10,"output_offset":0,"stderr_offset":0}),
+                    a.clone(),
+                ),
+                b"external-node-test",
+            )
+            .await;
+        assert_eq!(first["status"], "finished", "{first}");
+        assert_eq!(first["output_offset"], 2999);
+        assert_eq!(first["stderr_offset"], 2999);
+
+        let mut owner_req = signed_owner(&runtime, &a, Operation::Job);
+        owner_req.parameters["output_offset"] = json!(2999);
+        owner_req.parameters["stderr_offset"] = json!(2999);
+        owner_req.signature = nyxid_machine::signing::sign(&owner_req, b"external-node-test");
+        let second = runtime.handle(owner_req, b"external-node-test").await;
+        assert!(second.get("error").is_none(), "{second}");
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["stdout"].as_str().unwrap(),
+                second["stdout"].as_str().unwrap()
+            ),
+            job_text
+        );
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["stderr"].as_str().unwrap(),
+                second["stderr"].as_str().unwrap()
+            ),
+            job_text
+        );
+        assert_eq!(second["output_offset"], job_text.len() as u64);
+        assert_eq!(second["stderr_offset"], job_text.len() as u64);
         runtime.shutdown().await;
     }
 }

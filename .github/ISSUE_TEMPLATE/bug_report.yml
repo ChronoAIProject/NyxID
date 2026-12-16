@@ -54,7 +54,7 @@ body:
         - NyxID version: v0.5.0
         - OS: macOS 15.3 / Ubuntu 24.04 / Windows 11
         - Browser: Chrome 131 (if frontend)
-        - Rust: 1.93.0 (if backend)
+        - Rust: 1.100.1 (if backend)
         - Node: 22 (if frontend/SDK)
 
   - type: textarea

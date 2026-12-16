@@ -157,7 +157,7 @@ impl AppConfig {
                 .all(|(a, b)| self.same_base_url(a, b))
     }
     pub fn trusted_return_to(&self, value: &str) -> bool {
-        if value.contains('\\') {
+        if value.contains('\\') || value.bytes().any(|b| b <= 0x1F || b >= 0x7F) {
             return false;
         }
         let Ok(parsed) = url::Url::parse(value) else {
@@ -204,6 +204,7 @@ mod tests {
             );
             for allowed in [
                 "https://nyxid.example/home",
+                "https://nyxid.example/services?q=caf%C3%A9",
                 "https://api.nyxid.example/home",
                 "https://old-api.nyxid.example/home",
             ] {
@@ -217,6 +218,10 @@ mod tests {
                 "https://nyxid.example.evil/home",
                 "https://nyxid.example:444/home",
                 "//nyxid.example/home",
+                "https://nyxid.example/services?q=café",
+                "https://nyxid.example/home\t",
+                "https://nyxid.example/home\r\nX-Injected: 1",
+                "https://nyxid.example/home\x7f",
             ] {
                 assert!(!config.trusted_return_to(bad), "{bad}");
             }

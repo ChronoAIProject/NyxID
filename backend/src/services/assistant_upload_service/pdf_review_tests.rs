@@ -363,7 +363,8 @@ async fn pdf_shared_parent_real_write_conflict_retries_and_group_specialists_sha
             pdf::bytes(&state.db, &state.encryption_keys, chat, &first.id)
                 .await
                 .unwrap()
-                .1,
+                .1
+                .as_slice(),
             bytes
         );
     }

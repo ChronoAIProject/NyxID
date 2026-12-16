@@ -5,8 +5,6 @@ export type MachineDetailSection = "overview" | "access" | "activity" | "setting
 export function parseMachinesSearch(search: Record<string, unknown>): {
   tab?: "logins";
   machine?: string;
-  operation?: string;
-  confirmation?: string;
   section?: MachineDetailSection;
 } {
   return {
@@ -17,25 +15,16 @@ export function parseMachinesSearch(search: Record<string, unknown>): {
     /^[a-zA-Z0-9-]{1,128}$/.test(search.machine)
       ? { machine: search.machine }
       : {}),
-    ...(typeof search.operation === "string" &&
-    /^[a-zA-Z0-9-]{1,128}$/.test(search.operation)
-      ? { operation: search.operation }
-      : {}),
-    ...(typeof search.confirmation === "string" &&
-    /^[a-zA-Z0-9-]{1,128}$/.test(search.confirmation)
-      ? { confirmation: search.confirmation }
-      : {}),
   };
 }
 
 export function parseMachineSetupSearch(search: Record<string, unknown>): {
   setup?: string;
-  where?: "hosted" | "this_computer" | "vm" | "docker";
+  where?: "this_computer" | "vm" | "docker";
 } {
   return {
     setup: parseAutomationSearch(search).setup,
     where:
-      search.where === "hosted" ||
       search.where === "this_computer" ||
       search.where === "vm" ||
       search.where === "docker"

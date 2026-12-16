@@ -457,13 +457,11 @@ it("2183 distinguishes native selection from confirmed delivery", () => {
   expect(screen.queryByRole("button", { name: "Retry native gateway now" })).toBeNull();
 });
 
-it("2183 disables retry for an unverified owner and shows actionable refusal", async () => {
+it("2183 allows retry for an unverified owner and shows actionable refusal", async () => {
   const row = nyxAgentChannelAgentSchema.parse({ ...connection("active"), platform: "discord", transport: "direct", owner_linked: false, gateway_native_activation: "gateway_rejected_request" });
   data.channels = [row];
-  const view = render(<ChannelBotsManager agents={[]} />);
-  expect(screen.getByRole("button", { name: "Retry native gateway now" })).toBeDisabled();
-  data.channels = [{ ...row, owner_linked: true }];
-  view.rerender(<ChannelBotsManager agents={[]} />);
+  render(<ChannelBotsManager agents={[]} />);
+  expect(screen.getByRole("button", { name: "Retry native gateway now" })).toBeEnabled();
   data.retryGateway.mockRejectedValueOnce(new Error("native_gateway_retry_rate_limited"));
   await userEvent.setup().click(screen.getByRole("button", { name: "Retry native gateway now" }));
   expect(screen.getByText(/Wait ten minutes after the last gateway attempt/)).toBeVisible();
@@ -602,4 +600,65 @@ it("cancels contextual registration without changing any connection", async () =
   await userEvent.click(screen.getByRole("button", { name: "Cancel registration" }));
   expect(screen.getByRole("button", { name: "Connect another bot" })).toBeVisible();
   expect(data.connect).not.toHaveBeenCalled();
+});
+
+it("3176 allows retrying native gateway without verified owner for personal and org-specialist Discord rows", async () => {
+  const personal = nyxAgentChannelAgentSchema.parse({
+    ...connection("active"),
+    platform: "discord",
+    transport: "direct",
+    owner_linked: false,
+    gateway_native_activation: "discord_message_content_required",
+  });
+  data.channels = [personal];
+  render(<ChannelBotsManager agents={[]} />);
+  const retryButton = screen.getByRole("button", { name: "Retry native gateway now" });
+  expect(retryButton).toBeEnabled();
+  await userEvent.setup().click(retryButton);
+  expect(data.retryGateway).toHaveBeenCalledWith({ channelAgentId: "channel" });
+  cleanup();
+
+  data.orgChannels = true;
+  data.orgs = [{ id: "team", your_role: "admin" }];
+  const specialist = { ...agent("org-specialist", "idle", "org"), owner_id: "team", can_maintain: true };
+  data.channels = [
+    nyxAgentChannelAgentSchema.parse({
+      ...connection("active"),
+      id: "org-chan",
+      platform: "discord",
+      transport: "direct",
+      owner_linked: false,
+      agent_id: specialist.id,
+      org_id: "team",
+      can_manage: true,
+      org_specialist: { org_id: "team", guest_enabled: false, delegated_service_ids: [] },
+      gateway_native_activation: "discord_message_content_required",
+    }),
+  ];
+  render(<ChannelBotsManager agents={[specialist]} />);
+  expect(screen.getByRole("button", { name: "Retry native gateway now" })).toBeEnabled();
+});
+
+it("3176 shows Message Content refusal on Discord rows with discord_intake", () => {
+  const row = nyxAgentChannelAgentSchema.parse({
+    ...connection("active"),
+    platform: "discord",
+    transport: "direct",
+    owner_linked: false,
+    gateway_native_activation: "discord_message_content_required",
+    gateway_fallback_reason: "For bot chat, open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes. Verified apps need Discord approval.",
+    discord_intake: {
+      receiving_side: "interactions_only",
+      state: "message_content_required",
+      code: "discord_message_content_required",
+      block_reason: "message_content_required",
+      handed_over_at: null,
+      last_inbound_at: null,
+    },
+  });
+  expect(row.gateway_fallback_reason).toContain("Message Content Intent");
+  data.channels = [row];
+  render(<ChannelBotsManager agents={[]} />);
+  expect(screen.getByText(/Discord Developer Portal > Bot > Privileged Gateway Intents/)).toBeVisible();
+  expect(screen.getByText(/enable Message Content Intent/)).toBeVisible();
 });

@@ -301,14 +301,16 @@ pub(crate) fn image_delivery_uncertain(error: &AppError) -> bool {
         | GRAPH_MISSING_MESSAGE_ID_MESSAGE))
 }
 
-pub(super) async fn graph_send(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(super) async fn graph_send(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     graph_send_with_timeout(request, GRAPH_TIMEOUT).await
 }
 
 async fn graph_send_with_timeout(
     request: reqwest::RequestBuilder,
     timeout: std::time::Duration,
-) -> AppResult<Value> {
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     graph_request(request, timeout)
         .await
         .map_err(|failure| failure.error)
@@ -330,7 +332,7 @@ impl From<AppError> for GraphRequestFailure {
 async fn graph_request(
     request: reqwest::RequestBuilder,
     timeout: std::time::Duration,
-) -> Result<Value, GraphRequestFailure> {
+) -> Result<crate::crypto::secret_json::SecretJson, GraphRequestFailure> {
     crate::services::channel_platform::mark_provider_attempt().await?;
     let response = request
         .timeout(timeout)
@@ -342,7 +344,7 @@ async fn graph_request(
 
 async fn classified_graph_response(
     mut response: reqwest::Response,
-) -> Result<Value, GraphRequestFailure> {
+) -> Result<crate::crypto::secret_json::SecretJson, GraphRequestFailure> {
     let status = response.status();
     let retry_after = response
         .headers()
@@ -356,16 +358,18 @@ async fn classified_graph_response(
     {
         return Err(too_large().into());
     }
-    let mut bytes = Vec::new();
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(GRAPH_JSON_LIMIT));
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(initial_capacity));
     while let Some(chunk) = response.chunk().await.map_err(graph_transport_error)? {
-        if chunk.len() > GRAPH_JSON_LIMIT - bytes.len() {
-            return Err(too_large().into());
-        }
-        bytes.extend_from_slice(&chunk);
+        super::meta::append_guarded_chunk(&mut bytes, &chunk, GRAPH_JSON_LIMIT)
+            .map_err(|()| too_large())?;
     }
-    let body = serde_json::from_slice::<Value>(&bytes);
+    let body = serde_json::from_slice::<crate::crypto::secret_json::SecretJson>(&bytes);
     if !status.is_success() || body.as_ref().is_ok_and(|body| body.get("error").is_some()) {
-        let body = body.unwrap_or(Value::Null);
+        let body = body.unwrap_or_else(|_| crate::crypto::secret_json::SecretJson(Value::Null));
         let code = body["error"]["code"].as_i64();
         let confirmed_refusal = status.is_client_error()
             && (status == StatusCode::TOO_MANY_REQUESTS
@@ -392,6 +396,76 @@ async fn classified_graph_response(
     let body =
         body.map_err(|_| AppError::ChannelPlatformError(GRAPH_INVALID_JSON_MESSAGE.into()))?;
     Ok(body)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guarded_graph_reader_handles_split_chunked_growth_and_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for oversized in [false, true] {
+        let (first, second) = if oversized {
+            let mut first = b"{\"access_token\":\"nyx1955-dummy-wa-over\",".to_vec();
+            first.resize(64, b' ');
+            (first, vec![b'b'; GRAPH_JSON_LIMIT - 63])
+        } else {
+            (
+                b"{\"access_token\":\"nyx1955-dummy-wa-split-token\",".to_vec(),
+                format!("\"pad\":\"{}\"}}", "b".repeat(2048)).into_bytes(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let mut received = 0;
+            while !request[..received].ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut request[received..]).await.unwrap();
+                assert!(read > 0, "incomplete HTTP request headers");
+                received += read;
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream
+                .write_all(format!("{:x}\r\n", first.len()).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&first).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let tail = [
+                format!("{:x}\r\n", second.len()).as_bytes(),
+                &second,
+                b"\r\n0\r\n\r\n",
+            ]
+            .concat();
+            // The bounded reader may close the socket as soon as it rejects the body.
+            let _ = stream.write_all(&tail).await;
+            let _ = stream.flush().await;
+        });
+        let response = graph_send(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}")),
+        )
+        .await;
+        if oversized {
+            assert!(response.unwrap_err().to_string().contains("size limit"));
+        } else {
+            let value = response.unwrap();
+            assert_eq!(value["access_token"], "nyx1955-dummy-wa-split-token");
+            assert!(!format!("{value:?}").contains("nyx1955-dummy-wa-split-token"));
+        }
+        server.await.unwrap();
+    }
 }
 
 pub(crate) async fn fetch_media_at(

@@ -6,18 +6,6 @@ use crate::services::nyxbot_event_record as record;
 
 pub(crate) const READINESS: &str = "nyxbot:accepted-answer-receipts-v1";
 
-impl AcceptedAnswer {
-    pub(crate) fn matches_channel(&self, channel: &NyxbotChannel) -> bool {
-        channel.status == "active"
-            && channel.transport == "gateway"
-            && channel.gateway_setup_release_id.is_none()
-            && channel.pending_agent_api_key_id.is_none()
-            && channel.gateway_channel_id.as_ref() == Some(&self.answer.channel_id)
-            && channel.binding_id.as_ref() == Some(&self.answer.binding_id)
-            && channel.agent_api_key_id.as_ref() == Some(&self.agent_key_id)
-    }
-}
-
 impl Payload {
     pub(crate) fn mark_primary(&mut self, answer: &AnswerIdentity) -> AppResult<()> {
         if self.snapshot["id"] != answer.response_id

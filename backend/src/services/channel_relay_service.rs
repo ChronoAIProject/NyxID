@@ -477,6 +477,20 @@ pub(crate) async fn store_outbound_with_guest_turn(
             .await?;
     }
 
+    // The send and its history row have succeeded. A summary write failure must
+    // not trigger another send; management reads also consult retained history.
+    if db
+        .collection::<bson::Document>(crate::models::channel_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": conversation_id, "user_id": user_id, "channel_bot_id": channel_bot_id },
+            doc! { "$max": { "last_message_at": bson::DateTime::from_chrono(message.created_at) } },
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!(%conversation_id, "Could not update route last message time");
+    }
+
     Ok(message)
 }
 
@@ -2467,6 +2481,7 @@ mod tests {
             admin_mfa_enforcement: Default::default(),
             auth_verification_legacy_cutoff_at: None,
             internal_bind_addr: "127.0.0.1:3002".to_string(),
+            metrics_bind_addr: None,
             internal_advertise_url: "http://127.0.0.1:3002".to_string(),
             internal_dispatch_hmac_key: None,
             internal_auth_max_skew_secs: 30,
@@ -2524,8 +2539,11 @@ mod tests {
             cloud_response_cache_max_entry_bytes: 1024 * 1024,
             cloud_response_cache_max_entries: 256,
             billing_enabled: false,
+            sandbox_usage: Default::default(),
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
+            billing_stripe_checkout_buyer_details: false,
+            billing_country_tax: Default::default(),
             lago_api_url: None,
             lago_wallet_transfer_v1: false,
             lago_api_key: None,

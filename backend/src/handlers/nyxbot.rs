@@ -606,6 +606,7 @@ pub struct ChannelAgentResponse {
     /// Who may talk to the agent in private chats: `owner` or `everyone`.
     private_chats: String,
     private_chat_posts: bool,
+    listen_only: bool,
     /// `ok` or `failing` once a message has been judged; `None` before.
     delivery_status: Option<String>,
     /// Stable code of the newest lost message (see `delivery_reason`).
@@ -615,12 +616,25 @@ pub struct ChannelAgentResponse {
     delivery_failed_at: Option<chrono::DateTime<Utc>>,
     created_at: chrono::DateTime<Utc>,
 }
+impl ChannelAgentResponse {
+    fn with_org_amounts(mut self, row: &NyxbotChannel) -> Self {
+        if let (Some(binding), Some(view)) = (&row.org_specialist, self.org_specialist.as_mut()) {
+            view["daily_credits"] = json!(binding.guests.daily_credits);
+            view["default_daily_credits"] = json!(
+                crate::services::org_channel_service::management::default_daily_credits()
+                    .to_string()
+            );
+        }
+        self
+    }
+}
 impl From<&NyxbotChannel> for ChannelAgentResponse {
     fn from(row: &NyxbotChannel) -> Self {
         Self {
-            org_specialist: row.org_specialist.as_ref().map(|b|json!({"org_id":b.org_id,"guest_enabled":b.guests.enabled,
-                "delegated_service_ids":b.guests.service_ids,"daily_credits":b.guests.daily_credits,
-                "guest_revision":b.guests.revision,"default_daily_credits":crate::services::org_channel_service::management::default_daily_credits().to_string()})),
+            org_specialist: row.org_specialist.as_ref().map(|b| json!({
+                "org_id": b.org_id, "guest_enabled": b.guests.enabled,
+                "delegated_service_ids": b.guests.service_ids, "guest_revision": b.guests.revision,
+            })),
             guest_access_description: if row.org_specialist.is_some() {
                 crate::services::org_channel_service::management::ORG_GUEST_EXPLANATION
             } else {
@@ -652,6 +666,7 @@ impl From<&NyxbotChannel> for ChannelAgentResponse {
             org_id: row.bot_owner_id.clone(),
             private_chats: row.private_chats.clone().unwrap_or_else(|| "owner".into()),
             private_chat_posts: row.private_chat_posts.unwrap_or(false),
+            listen_only: row.listen_only.unwrap_or(false),
             delivery_status: row.delivery_status.clone(),
             delivery_error: row.delivery_error.clone(),
             delivery_reason: row
@@ -1041,7 +1056,7 @@ async fn connect_gateway(
         Ok(response) if response.status == 200 => {
             if row.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
@@ -1605,7 +1620,7 @@ async fn move_to_gateway(state: &AppState, row: &NyxbotChannel) -> Result<(), &'
         Ok(response) if response.status == 200 => {
             if next.gateway_source.is_some()
                 && (!chats::gateway_policy_acknowledged(&response.body, &update)
-                    || crate::services::nyxbot_gateway_policy::next_version(
+                    || crate::services::nyxbot_gateway_policy::committed_version(
                         &response.body,
                         version,
                     )
@@ -1817,7 +1832,7 @@ async fn connect_tool_inner(
         )
         .await?;
     let mut value = json!({
-        "channel_agent": ChannelAgentResponse::from(&row),
+        "channel_agent": ChannelAgentResponse::from(&row).with_org_amounts(&row),
         "agent": agent.name,
         "link": link_json(&row, &link),
         "note": if row.org_specialist.is_some() {
@@ -2715,20 +2730,30 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
     }
     let mut readiness_by_agent = std::collections::HashMap::new();
     let on = thread_follow::enabled(state, owner).await?;
-    let manageable = crate::services::org_channel_service::management::manageable_agents(
+    let rights = crate::services::org_channel_service::management::channel_page_rights(
         &state.db, owner, &rows,
     )
     .await?;
     let mut channel_agents = Vec::with_capacity(rows.len());
     for row in &rows {
-        let mut value = serde_json::to_value(ChannelAgentResponse::from(row))
+        let response = ChannelAgentResponse::from(row);
+        let response = if row
+            .org_specialist
+            .as_ref()
+            .is_some_and(|binding| rights.amount_owners.contains(&binding.org_id))
+        {
+            response.with_org_amounts(row)
+        } else {
+            response
+        };
+        let mut value = serde_json::to_value(response)
             .map_err(|error| AppError::Internal(error.to_string()))?;
         if row.org_specialist.is_some() {
-            value["can_manage"] = json!(
-                row.agent_id
-                    .as_ref()
-                    .is_some_and(|id| manageable.contains(id))
-            );
+            let can_manage = row
+                .agent_id
+                .as_ref()
+                .is_some_and(|id| rights.manageable_agents.contains(id));
+            value["can_manage"] = json!(can_manage);
         }
         if let Some(intake) = intake.get(&row.channel_bot_id) {
             value["discord_intake"] = json!(intake);
@@ -2748,7 +2773,10 @@ async fn channel_listing(state: &AppState, owner: &str, with_readiness: bool) ->
                 });
                 value["delivery_error"] = json!(intake.code);
                 value["delivery_reason"] = json!(advice.text);
-                if row.transport == "direct" {
+                if row.transport == "direct"
+                    && row.gateway_native_activation.as_deref()
+                        != Some(crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED)
+                {
                     value["gateway_fallback_reason"] = json!(
                         "NyxID relay selected; intake is not confirmed. Check channel health."
                     );
@@ -2931,7 +2959,7 @@ pub async fn connect_channel(
     let agent = requested_agent(&state, &owner, body.agent_id.as_deref()).await?;
     let (row, link) = connect(&state, &owner, None, &body.bot_id, &agent).await?;
     Ok(Json(json!({
-        "channel_agent": ChannelAgentResponse::from(&row),
+        "channel_agent": ChannelAgentResponse::from(&row).with_org_amounts(&row),
         "link": link_json(&row, &link),
     })))
 }
@@ -2944,6 +2972,7 @@ pub struct LinkRequest {
     /// `owner` or `everyone`: who may talk to the agent in private chats.
     private_chats: Option<String>,
     private_chat_posts: Option<bool>,
+    listen_only: Option<bool>,
     #[serde(default)]
     apply_to_existing: bool,
 }
@@ -2957,7 +2986,10 @@ pub async fn link_channel(
     crate::handlers::login_client_context::require_first_party_human(&auth)?;
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
-    if body.agent_id.is_none() && body.private_chats.is_none() && body.private_chat_posts.is_none()
+    if body.agent_id.is_none()
+        && body.private_chats.is_none()
+        && body.private_chat_posts.is_none()
+        && body.listen_only.is_none()
     {
         return Err(AppError::ValidationError(
             "Nothing to change: pass agent_id, private_chats or private_chat_posts".into(),
@@ -2967,10 +2999,12 @@ pub async fn link_channel(
     let settings = crate::services::nyxbot_chat_settings_service::AccessSettings {
         private_chats: body.private_chats,
         private_chat_posts: body.private_chat_posts,
+        listen_only: body.listen_only,
         apply_to_existing: body.apply_to_existing,
     };
     let has_settings = settings.private_chats.is_some()
         || settings.private_chat_posts.is_some()
+        || settings.listen_only.is_some()
         || settings.apply_to_existing;
     let combined = has_settings && body.agent_id.is_some();
     let mut committed_meta_audience = false;
@@ -3135,6 +3169,31 @@ impl Sender<'_> {
 const PRIVATE_REFUSAL: &str = "This bot answers only its owner. If this is your bot, ask NyxBot \
     in NyxID for a link and open it here.";
 
+async fn listen(
+    state: &AppState,
+    row: &NyxbotChannel,
+    chat: &NyxbotThread,
+    sender: &Sender<'_>,
+    text: &str,
+    event: &str,
+    attachments: &Value,
+) -> AppResult<Inbound> {
+    let guest = !(sender.owner_eligible
+        && sender.kind == crate::models::channel_thread::ThreadSenderKind::Human
+        && row.owner_sender_ids.iter().any(|id| id == sender.id));
+    let fallback = chats::unnamed_sender(&row.platform, sender.id);
+    let mut line = chats::attributed(Some(sender.display_name.unwrap_or(&fallback)), text, guest);
+    line.push_str(&crate::services::channel_listening::attachment_note(
+        attachments,
+    ));
+    let (thread, _) = thread_conversation(state, row, &chat.partition).await?;
+    Box::pin(crate::services::channel_listening::append(
+        &state.db, row, &thread, event, guest, &line,
+    ))
+    .await?;
+    Ok(Inbound::Silent("listen_only"))
+}
+
 /// Decide what an inbound chat message leads to: the owner verifying their
 /// account, a turn (as the owner or a guest), a short reply, or nothing.
 /// `addressed`: whether the message mentions or replies to the bot, `None`
@@ -3154,6 +3213,18 @@ async fn inbound_message(
         &row.channel_bot_id,
     )
     .await?;
+    if crate::services::channel_listening::enabled(row, chat) {
+        return Box::pin(listen(
+            state,
+            row,
+            chat,
+            sender,
+            text,
+            event_key,
+            &Value::Null,
+        ))
+        .await;
+    }
     if row.org_specialist.is_some() {
         return Box::pin(org_channels::inbound(
             state, row, chat, sender, text, addressed, event_key,
@@ -3924,6 +3995,28 @@ async fn start_chat_turn(
     } else {
         engine::question_key(text)
     };
+    if crate::services::supervisor_write::parse(text).is_some() {
+        if !exists
+            || !private
+            || guest
+            || had_media
+            || !sender.original_message
+            || !sender.owner_eligible
+            || sender.execution_kind() != crate::models::channel_thread::ThreadSenderKind::Human
+            || execution.is_some()
+            || row.org_specialist.is_some()
+            || row.bot_owner_id.is_some()
+        {
+            return Ok(Inbound::Reply(
+                "This ledger-write decision is unavailable in this chat.".into(),
+            ));
+        }
+        return Ok(Inbound::Reply(match crate::services::supervisor_write::decide(&state.db, &actor, &origin, sender.id, text).await {
+            Ok(Some(true)) => "Write approval saved for the original waiting request. The specialist must read the record before confirming its final value.".into(),
+            Ok(Some(false)) => "Write rejected. This decision authorizes no write.".into(),
+            _ => "This ledger-write decision is expired, already used, or unavailable. No new write is authorized.".into(),
+        }));
+    }
     // A chat app cannot show NyxID's confirmation cards: the verified owner
     // answers one in words (see `decide_reply` for which card it decides).
     // Nobody else can.
@@ -3940,16 +4033,33 @@ async fn start_chat_turn(
         }
     }
     let original_bytes = sender.truncated_original_bytes.unwrap_or(text.len());
-    let unnamed = (!private && guest && sender.display_name.is_none())
+    let attribution_name = sender.display_name.and_then(chats::plain_name);
+    let unnamed = (!private && guest && attribution_name.is_none())
         .then(|| chats::unnamed_sender(&row.platform, sender.id));
-    let attributed = (!private)
-        .then(|| chats::attributed(sender.display_name.or(unnamed.as_deref()), text, guest));
+    let attributed = (!private).then(|| {
+        chats::attributed(
+            attribution_name.as_deref().or(unnamed.as_deref()),
+            text,
+            guest,
+        )
+    });
     let (message, completeness) = crate::services::channel_turn_context::bounded_message(
         attributed.as_deref().unwrap_or(text),
         engine::MAX_MESSAGE_CHARS,
         original_bytes,
         sender.truncated_original_bytes.is_some(),
     );
+    let sender_id = (sender.owner_eligible
+        || sender.kind != crate::models::channel_thread::ThreadSenderKind::Human
+        || sender.id != "custom-event")
+        .then(|| {
+            crate::services::channel_turn_context::sender_identity(
+                &row.platform,
+                &row.channel_bot_id,
+                sender.id,
+            )
+        })
+        .flatten();
     let mut source_context = crate::models::assistant_conversation::ChannelTurnContext {
         source_message: sender.source_message.clone(),
         source_attachment_ids: Vec::new(),
@@ -3957,14 +4067,13 @@ async fn start_chat_turn(
         text_completeness: Some(completeness),
         channel_guest: channel_guest.clone(),
         org_origin: execution.is_some().then(|| Box::new(origin.clone())),
+        sender_id,
         source_event_id: event_key.to_owned(),
         channel_id: row.id.clone(),
         channel_bot_id: row.channel_bot_id.clone(),
         conversation_kind: chats::chat_kind(chat.kind.as_deref().unwrap_or("group")).into(),
         followed: origin.thread.is_some(),
-        display_name: sender
-            .display_name
-            .map(crate::services::channel_turn_context::display),
+        display_name: sender.display_name.and_then(chats::clean_title),
         conversation_label: chat
             .title
             .as_deref()
@@ -4102,6 +4211,7 @@ async fn start_chat_turn(
             && crate::services::execution_permission_enrollment::snapshot::channel_candidate(
                 &state.db, &actor,
             ),
+        supervisor_parent: None,
         execution_parent: None,
         channel_context: Some(source_context.clone()),
         capacity: None,
@@ -4121,16 +4231,7 @@ async fn start_chat_turn(
         conversation_id: exists.then(|| conversation_id.clone()),
         new_id: (!exists).then(|| conversation_id.clone()),
         text: message,
-        model: Some(
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Channel,
-                &crate::services::assistant_team_service::agent(&state.db, &actor, &agent_id)
-                    .await?
-                    .model,
-            )
-            .await,
-        ),
+        model: None,
         origin: TurnOrigin::Channel,
         // The owner's own thread is not a channel thread: it only remembers
         // which chat to answer asynchronously.
@@ -4420,6 +4521,12 @@ async fn final_reply(
                             .to_owned();
                     }
                     Some("turn.completed") => {
+                        if let Some(line) = event["turn_metadata"]["channel_credit_notice"].as_str()
+                        {
+                            return Ok(crate::services::assistant_credit_notice::append(
+                                &text, line,
+                            ));
+                        }
                         return if event["status"] == "completed" {
                             Ok(text)
                         } else if !text.trim().is_empty() {
@@ -6382,6 +6489,7 @@ async fn dispatch_relay_response(
         .to_owned();
     let display = activity["actor"]["display_name"]
         .as_str()
+        .filter(|name| !name.trim().is_empty())
         .map(str::to_owned);
     let sender_kind = match activity["actor"]["kind"].as_str() {
         Some("human") => crate::models::channel_thread::ThreadSenderKind::Human,
@@ -6786,12 +6894,16 @@ async fn gateway_inbound_inner(
     } else {
         None
     };
+    let display_name = native_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.sender_display_name.as_deref())
+        .or_else(|| sender.display_name.filter(|name| !name.trim().is_empty()));
     if let Some(evidence) = &native_evidence
         && let Some(message) = evidence.source_message.as_deref()
         && let Some(result) = Box::pin(thread_follow::inbound_impl(
             state,
             row,
-            &json!({"conversation":{"type":kind}}),
+            &json!({"conversation":{"type":kind},"sender":{"display_name":display_name}}),
             message,
             text,
             None,
@@ -6851,13 +6963,28 @@ async fn gateway_inbound_inner(
                 thread_id: thread_id.map(str::to_owned),
                 owner: human && row.owner_sender_ids.iter().any(|id| id == sender.id),
                 title: (kind == "private")
-                    .then(|| chats::private_title(row, sender.id, sender.display_name)),
+                    .then(|| chats::private_title(row, sender.id, display_name)),
             },
             None,
             relay_message_id.as_deref(),
         ))
         .await?
     };
+    if crate::services::channel_listening::enabled(row, &chat) {
+        let attachments = activity
+            .pointer("/kind/attachments")
+            .unwrap_or(&activity["attachments"]);
+        return Box::pin(listen(
+            state,
+            row,
+            &chat,
+            sender,
+            text,
+            event_key,
+            attachments,
+        ))
+        .await;
+    }
     if human {
         chats::spawn_title_lookup(state, row, &chat);
     }
@@ -6931,6 +7058,7 @@ async fn gateway_inbound_inner(
         )
     };
     let mut sender = sender.clone();
+    sender.display_name = display_name;
     sender.source_message = if activity["source"]["type"] == "nyxid_relay"
         && activity["source"]["route_id"].as_str() == row.route_id.as_deref()
         && activity["source"]["platform"]
@@ -7181,6 +7309,77 @@ pub(super) async fn deliver_to_for_turn(
     let _ = deliver_from_source(state, row, origin, text, images, decision, source).await;
 }
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_nyxbot_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
+pub(crate) async fn deliver_supervisor_review(
+    state: &AppState,
+    request: &crate::models::approval_request::ApprovalRequest,
+    review: &crate::services::supervisor_write::PreparedReview,
+) -> AppResult<bool> {
+    use crate::services::supervisor_write;
+    supervisor_write::before_review(&state.db, request).await?;
+    let binding = request
+        .supervisor_write
+        .as_deref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let text = supervisor_write::review_text(request, review);
+    match box_nyxbot_future(|| {
+        supervisor_review(state, &binding.source.channel, &request.id, &text)
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(AppError::Conflict(reason)) if reason == "supervisor_review_not_sent" => {
+            supervisor_write::before_review(&state.db, request).await?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    supervisor_write::confirm_review(&state.db, request).await?;
+    Ok(true)
+}
+
+/// Complete reviews use a fixed authenticated event, never a latest-chat fallback.
+pub(crate) async fn supervisor_review(
+    state: &AppState,
+    source: &crate::models::execution_permission_channel::ChannelSource,
+    request_id: &str,
+    text: &str,
+) -> AppResult<()> {
+    let mut session = state.db.client().start_session().await?;
+    let rows = crate::services::execution_permission_channel::validate_supervisor(
+        &state.db,
+        &mut session,
+        source,
+        false,
+    )
+    .await?;
+    let origin = &rows
+        .event
+        .delivery
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?
+        .origin;
+    let row = engine::get(&state.db, &source.actor_user_id, &source.conversation_id).await?;
+    let mut decision = supplemental::Decision::new(supplemental::Purpose::SupervisorReview);
+    decision.saved_result = true;
+    decision.supervisor_occurrence = Some(format!("supervisor-write-review:{request_id}"));
+    deliver_from_source(
+        state,
+        &row,
+        origin,
+        text,
+        None,
+        decision,
+        Some(crate::services::channel_supplemental_delivery::ResultSource::supervisor(source)),
+    )
+    .await
+}
+
 async fn deliver_from_source(
     state: &AppState,
     row: &crate::models::assistant_conversation::AssistantConversation,
@@ -7191,6 +7390,15 @@ async fn deliver_from_source(
     source: Option<crate::services::channel_supplemental_delivery::ResultSource>,
 ) -> AppResult<()> {
     if crate::services::channel_guest_access::is_hosted_conversation(&row.id) {
+        return Ok(());
+    }
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &origin.nyxbot_channel_id,
+        &origin.partition,
+    )
+    .await?
+    {
         return Ok(());
     }
     let purpose = decision.purpose;
@@ -7269,6 +7477,10 @@ async fn deliver_from_source(
                         }
                     }
                     Source::Missing => {
+                        decision.skip(supplemental::Reason::MissingAnchor);
+                        return Ok(());
+                    }
+                    Source::Unbound if decision.supervisor_occurrence.is_some() => {
                         decision.skip(supplemental::Reason::MissingAnchor);
                         return Ok(());
                     }
@@ -7390,6 +7602,33 @@ async fn deliver_from_source(
         })
         .await;
         decision.result(&result);
+        let result = if matches!(purpose, supplemental::Purpose::SupervisorReview)
+            && !decision.confirmed()
+        {
+            let previous = if let Some(occurrence) = decision.supervisor_occurrence.as_deref() {
+                crate::services::channel_text_delivery::load(&state.db, occurrence).await?
+            } else {
+                None
+            };
+            let possibly_sent = previous.is_some_and(|plan| {
+                plan.parts.iter().any(|part| {
+                    matches!(
+                        part.state,
+                        crate::models::channel_text_delivery::TextPartState::Sending
+                            | crate::models::channel_text_delivery::TextPartState::Sent
+                    )
+                })
+            });
+            if decision.not_sent() && !possibly_sent {
+                Err(AppError::Conflict("supervisor_review_not_sent".into()))
+            } else {
+                Err(AppError::Forbidden(
+                    "The complete ledger-write review was not confirmed delivered".into(),
+                ))
+            }
+        } else {
+            result
+        };
         if let Err(error) = &result {
             tracing::debug!(
                 error_code = error.error_code(),
@@ -8017,16 +8256,29 @@ pub async fn relay_callback(
                 id: &sender_id,
                 display_name: display.as_deref(),
             };
-            let outcome = Box::pin(inbound_message(
-                &state,
-                &row,
-                &chat,
-                &sender,
-                &text,
-                addressed,
-                &admitted.id,
-            ))
-            .await;
+            let outcome = if crate::services::channel_listening::enabled(&row, &chat) {
+                Box::pin(listen(
+                    &state,
+                    &row,
+                    &chat,
+                    &sender,
+                    &text,
+                    &admitted.id,
+                    &payload["content"]["attachments"],
+                ))
+                .await
+            } else {
+                Box::pin(inbound_message(
+                    &state,
+                    &row,
+                    &chat,
+                    &sender,
+                    &text,
+                    addressed,
+                    &admitted.id,
+                ))
+                .await
+            };
             if track_admission {
                 admission_diagnostics::outcome(
                     &state,
@@ -8352,15 +8604,62 @@ async fn machine_control_watch(state: &AppState, watch: &NyxbotWatch) -> AppResu
     if row.user_id != watch.user_id
         || row.conversation_id.as_deref() != Some(watch.conversation_id.as_str())
         || row.status != "agent"
+        || row.task_note_until.is_some_and(|until| until > Utc::now())
     {
         return Ok(());
     }
+    let message = machine_control_return_text(&row);
+    machine_wake(state, watch, "machine_control_returned", message, None).await
+}
+
+pub(crate) async fn wake_returned_desktop(
+    state: &AppState,
+    desktop: &crate::models::machine_desktop::MachineDesktop,
+) -> AppResult<()> {
+    let Some(conversation) = desktop.conversation_id.as_deref() else {
+        return Ok(());
+    };
+    let mut watches = state
+        .db
+        .collection::<NyxbotWatch>(WATCHES)
+        .find(doc! {
+            "user_id": &desktop.user_id, "conversation_id": conversation,
+            "kind": "machine_control", "status": "pending", "connect_link_id": &desktop.id,
+            "desktop_session_id": {"$in": [&desktop.session_id, bson::Bson::Null]},
+            "desktop_control_revision": {"$in": [desktop.revision - 1, bson::Bson::Null]},
+            "expires_at": {"$gt": bson::DateTime::now()},
+        })
+        .await?;
+    while let Some(watch) = watches.try_next().await? {
+        if crate::services::machine_service::settle_returned_desktop_watch(
+            &state.db,
+            &watch,
+            desktop,
+            machine_control_return_text(desktop),
+        )
+        .await?
+        {
+            Box::pin(super::assistant_team::wake(
+                state,
+                &watch.user_id,
+                &watch.conversation_id,
+            ))
+            .await;
+        }
+    }
+    Ok(())
+}
+
+fn machine_control_return_text(row: &crate::models::machine_desktop::MachineDesktop) -> String {
     let display = match row.display {
         nyxid_machine::desktop::Display::Secure => "secure browser",
         nyxid_machine::desktop::Display::Dev => "dev browser",
     };
-    machine_wake(state,watch,"machine_control_returned",format!("The owner handed machine {} ({display}) back. Observe its state fresh, then continue. Owner note: {}",row.node_id,row.handback_note.unwrap_or_default()),None).await?;
-    Ok(())
+    format!(
+        "The owner handed machine {} ({display}) back. Observe its state fresh, then continue. Owner note: {}",
+        row.node_id,
+        row.handback_note.as_deref().unwrap_or_default()
+    )
 }
 
 async fn machine_wake(

@@ -73,6 +73,7 @@ pub struct SkillCommit {
     pub state: SkillState,
     pub revision: i64,
     pub replayed: bool,
+    #[allow(dead_code)]
     pub changed: bool,
     pub mutated: bool,
 }
@@ -374,13 +375,19 @@ fn duplicate_key(error: &AppError) -> bool {
     }
 }
 
+pub struct SkillAudit<'a> {
+    pub actor: &'a super::audit_service::AuditActor,
+    pub extra_intents: &'a [crate::models::security_effect_intent::SecurityEffectIntent],
+}
+
 /// Replace references against one server-observed revision. Transaction retries
 /// retain that revision so a competing writer produces a conflict, not a rebase.
-pub async fn replace_refs_at_current_revision(
+pub async fn replace_refs_at_current_revision_with_audit(
     db: &Database,
     service_id: &str,
     actor: &SkillActor,
     refs: Vec<SkillReference>,
+    audit_actor: Option<&super::audit_service::AuditActor>,
 ) -> AppResult<(SkillCommit, String)> {
     let revision = super::catalog_editor_catalog_service::read(db, service_id)
         .await?
@@ -390,7 +397,7 @@ pub async fn replace_refs_at_current_revision(
         recommended_skill_refs: Some(refs),
         ..Default::default()
     };
-    let committed = commit(
+    let committed = commit_with_intents(
         db,
         service_id,
         actor,
@@ -401,11 +408,18 @@ pub async fn replace_refs_at_current_revision(
         &Document::new(),
         None,
         None,
+        None,
+        None,
+        audit_actor.map(|actor| SkillAudit {
+            actor,
+            extra_intents: &[],
+        }),
     )
     .await?;
     Ok((committed, request_id))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn commit(
     db: &Database,
@@ -419,7 +433,7 @@ pub async fn commit(
     restore_revision: Option<i64>,
     fingerprint_input: Option<&serde_json::Value>,
 ) -> AppResult<SkillCommit> {
-    commit_with_audit(
+    commit_with_intents(
         db,
         service_id,
         actor,
@@ -432,6 +446,42 @@ pub async fn commit(
         fingerprint_input,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_skill_audit(
+    db: &Database,
+    service_id: &str,
+    actor: &SkillActor,
+    input: &SkillUpdate,
+    base_revision: i64,
+    request_id: &str,
+    metadata: &Document,
+    identity_filter: &Document,
+    restore_revision: Option<i64>,
+    fingerprint_input: Option<&serde_json::Value>,
+    audit_actor: &super::audit_service::AuditActor,
+) -> AppResult<SkillCommit> {
+    commit_with_intents(
+        db,
+        service_id,
+        actor,
+        input,
+        base_revision,
+        request_id,
+        metadata,
+        identity_filter,
+        restore_revision,
+        fingerprint_input,
+        None,
+        None,
+        Some(SkillAudit {
+            actor: audit_actor,
+            extra_intents: &[],
+        }),
     )
     .await
 }
@@ -454,6 +504,43 @@ pub async fn commit_with_audit(
         &super::catalog_mutation_service::Authority,
     )>,
 ) -> AppResult<SkillCommit> {
+    commit_with_intents(
+        db,
+        service_id,
+        actor,
+        input,
+        base_revision,
+        request_id,
+        metadata,
+        identity_filter,
+        restore_revision,
+        fingerprint_input,
+        audit,
+        mutation,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_with_intents(
+    db: &Database,
+    service_id: &str,
+    actor: &SkillActor,
+    input: &SkillUpdate,
+    base_revision: i64,
+    request_id: &str,
+    metadata: &Document,
+    identity_filter: &Document,
+    restore_revision: Option<i64>,
+    fingerprint_input: Option<&serde_json::Value>,
+    audit: Option<(&super::audit_service::AuditActor, &[u8])>,
+    mutation: Option<(
+        &DownstreamService,
+        &super::catalog_mutation_service::Authority,
+    )>,
+    skill_audit: Option<SkillAudit<'_>>,
+) -> AppResult<SkillCommit> {
     // Duplicate receipt keys do not have MongoDB's transient-transaction label.
     // A fresh transaction rechecks current authority and resolves the winner.
     for attempt in 0..2 {
@@ -470,6 +557,7 @@ pub async fn commit_with_audit(
             fingerprint_input,
             audit,
             mutation,
+            skill_audit.as_ref(),
         )
         .await;
         if result.as_ref().err().is_some_and(duplicate_key) {
@@ -504,6 +592,7 @@ async fn commit_once(
         &DownstreamService,
         &super::catalog_mutation_service::Authority,
     )>,
+    skill_audit: Option<&SkillAudit<'_>>,
 ) -> AppResult<SkillCommit> {
     if base_revision < 0
         || Uuid::parse_str(request_id).is_err()
@@ -542,6 +631,7 @@ async fn commit_once(
         doc! {"actor_kind": kind, "actor_id": actor_id, "request_id": request_id};
     let audit = audit.map(|(actor, key)| (actor.clone(), zeroize::Zeroizing::new(key.to_vec())));
     let mutation = mutation.map(|(row, authority)| (row.clone(), authority.clone()));
+    let skill_audit = skill_audit.map(|sa| (sa.actor.clone(), sa.extra_intents.to_vec()));
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let service_id = service_id.to_owned();
@@ -552,7 +642,11 @@ async fn commit_once(
     let request_id = request_id.to_owned();
     let kind = kind.to_owned();
     let actor_id = actor_id.to_owned();
-    session.start_transaction().and_run2(async move |session| {
+    session
+        .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
         let db = &db;
         let service_id = service_id.as_str();
         let actor = &actor;
@@ -656,6 +750,22 @@ async fn commit_once(
                 id: Uuid::new_v4().to_string(), actor_kind: kind.into(), actor_id: actor_id.into(), request_id: request_id.into(),
                 service_id: service_id.into(), fingerprint: fingerprint.clone(), revision, state: desired.clone(), created_at: now,
             }).session(&mut *session).await?;
+            if let Some((audit_actor, extra_intents)) = &skill_audit {
+                let mut intents = Vec::with_capacity(usize::from(changed) + extra_intents.len());
+                if changed {
+                    intents.push(super::audit_service::required::intent_preserving_actor(
+                        audit_actor,
+                        "catalog_skills_updated",
+                        Some(serde_json::json!({
+                            "service_id": service_id,
+                            "skills_revision": revision,
+                            "request_id": request_id,
+                        })),
+                    )?);
+                }
+                intents.extend(extra_intents.iter().cloned());
+                super::security_effect_service::enqueue_in_session(db, session, &intents).await?;
+            }
             Ok(SkillCommit { service, state: desired, revision, replayed: false, changed, mutated: true })
         }.await;
         transactions::transaction_result(result)
@@ -704,6 +814,12 @@ pub struct CreateIntent<'a> {
     pub fingerprint: &'a str,
 }
 
+pub struct CreateCommit {
+    pub service: DownstreamService,
+    pub replayed: bool,
+}
+
+#[cfg(test)]
 pub async fn create(
     db: &Database,
     service: &DownstreamService,
@@ -726,6 +842,7 @@ pub async fn create(
     .await
 }
 
+#[cfg(test)]
 pub async fn create_with_endpoints(
     db: &Database,
     service: &DownstreamService,
@@ -734,13 +851,30 @@ pub async fn create_with_endpoints(
     intent: CreateIntent<'_>,
     endpoints: &[crate::models::service_endpoint::ServiceEndpoint],
 ) -> AppResult<DownstreamService> {
+    create_with_endpoints_and_intents(db, service, actor_id, input, intent, endpoints, &[])
+        .await
+        .map(|commit| commit.service)
+}
+
+pub async fn create_with_endpoints_and_intents(
+    db: &Database,
+    service: &DownstreamService,
+    actor_id: &str,
+    input: &SkillUpdate,
+    intent: CreateIntent<'_>,
+    endpoints: &[crate::models::service_endpoint::ServiceEndpoint],
+    audit_intents: &[crate::models::security_effect_intent::SecurityEffectIntent],
+) -> AppResult<CreateCommit> {
     let CreateIntent {
         request_id,
         fingerprint,
     } = intent;
     let desired = resolve_update(&SkillState::default(), input)?;
     if let Some(replay) = replay_create(db, actor_id, request_id, fingerprint).await? {
-        return Ok(replay);
+        return Ok(CreateCommit {
+            service: replay,
+            replayed: true,
+        });
     }
     let changed = desired != SkillState::default();
     let mut service = service.clone();
@@ -753,6 +887,7 @@ pub async fn create_with_endpoints(
     let transaction_request = request_id.to_owned();
     let transaction_fingerprint = fingerprint.to_owned();
     let endpoints = endpoints.to_vec();
+    let audit_intents = audit_intents.to_vec();
     let context = (
         &transaction_db,
         &transaction_actor,
@@ -762,163 +897,189 @@ pub async fn create_with_endpoints(
         &endpoints,
         &desired,
         changed,
+        &audit_intents,
     );
-    let committed = super::transaction_service::run_db_only(db, &context, |session, context| {
-        let &(db, actor, request, fingerprint, service, endpoints, desired, changed) = context;
-        Box::pin(async move {
-            let actor_id = actor.as_str();
-            let request_id = request.as_str();
-            let fingerprint = fingerprint.as_str();
-            #[cfg(test)]
-            if let Ok(hook) = COLLISION.try_with(Clone::clone) {
-                hook.begin_attempt();
-                hook.after_reads().await;
-            }
-
-            {
-                let mut endpoints = endpoints.to_vec();
-                if service.offering_kind == crate::models::downstream_service::OfferingKind::Tool {
-                    let admin =
-                        super::tools_manager_service::fence_authority(db, session, actor_id)
-                            .await?;
-                    if !service.tools_manager_created && !admin {
-                        return Err(AppError::Forbidden(
-                            "Tool creation requires live Admin authority".into(),
-                        ));
-                    }
+    let committed =
+        super::transaction_service::run_db_only(db, &context, |session, context| {
+            let &(
+                db,
+                actor,
+                request,
+                fingerprint,
+                service,
+                endpoints,
+                desired,
+                changed,
+                audit_intents,
+            ) = context;
+            Box::pin(async move {
+                let actor_id = actor.as_str();
+                let request_id = request.as_str();
+                let fingerprint = fingerprint.as_str();
+                #[cfg(test)]
+                if let Ok(hook) = COLLISION.try_with(Clone::clone) {
+                    hook.begin_attempt();
+                    hook.after_reads().await;
                 }
-                if service.tools_manager_created
-                    && let Some(source) = service.import_source.as_ref().filter(|s| {
-                        matches!(
-                            s.kind,
-                            crate::models::downstream_service::CatalogImportKind::CatalogTwin
-                        )
-                    })
+
                 {
-                    let live = db
-                        .collection::<DownstreamService>(SERVICES)
-                        .find_one(doc! {"slug":&source.reference,"is_active":true})
-                        .session(&mut *session)
-                        .await?
-                        .ok_or_else(|| AppError::Conflict("Twin source changed".into()))?;
-                    if source.version.as_deref() != Some(live.updated_at.to_rfc3339().as_str())
-                        || (live.visibility == "private"
-                            && live.owner_user_id.as_deref().unwrap_or(&live.created_by)
-                                != actor_id)
+                    let mut endpoints = endpoints.to_vec();
+                    if service.offering_kind
+                        == crate::models::downstream_service::OfferingKind::Tool
                     {
-                        return Err(AppError::Conflict(
-                            "Twin source changed or is no longer visible".into(),
-                        ));
-                    }
-                    use futures::TryStreamExt;
-                    endpoints = db
-                        .collection::<crate::models::service_endpoint::ServiceEndpoint>(
-                            crate::models::service_endpoint::COLLECTION_NAME,
-                        )
-                        .find(doc! {"service_id":&live.id})
-                        .session(&mut *session)
-                        .await?
-                        .stream(&mut *session)
-                        .try_collect()
-                        .await?;
-                    for row in &mut endpoints {
-                        if row.target_id.is_some() {
-                            return Err(AppError::ValidationError(
-                                "Manager twins cannot inherit destination-bound operations".into(),
+                        let admin =
+                            super::tools_manager_service::fence_authority(db, session, actor_id)
+                                .await?;
+                        if !service.tools_manager_created && !admin {
+                            return Err(AppError::Forbidden(
+                                "Tool creation requires live Admin authority".into(),
                             ));
                         }
-                        row.id = Uuid::new_v4().to_string();
-                        row.service_id = service.id.clone();
-                        row.publication = crate::models::service_endpoint::PublicationState::Draft;
-                        row.is_active = false;
-                        row.operation_generation = 1;
-                        row.created_at = service.created_at;
-                        row.updated_at = service.created_at;
-                        row.async_operation = None;
-                        row.execution = Default::default();
                     }
-                    db.collection::<mongodb::bson::Document>(SERVICES)
-                        .update_one(
-                            doc! {"_id":&live.id},
-                            doc! {"$inc":{"tools_twin_fence":1_i64}},
+                    if service.tools_manager_created
+                        && let Some(source) = service.import_source.as_ref().filter(|s| {
+                            matches!(
+                                s.kind,
+                                crate::models::downstream_service::CatalogImportKind::CatalogTwin
+                            )
+                        })
+                    {
+                        let live = db
+                            .collection::<DownstreamService>(SERVICES)
+                            .find_one(doc! {"slug":&source.reference,"is_active":true})
+                            .session(&mut *session)
+                            .await?
+                            .ok_or_else(|| AppError::Conflict("Twin source changed".into()))?;
+                        if source.version.as_deref() != Some(live.updated_at.to_rfc3339().as_str())
+                            || (live.visibility == "private"
+                                && live.owner_user_id.as_deref().unwrap_or(&live.created_by)
+                                    != actor_id)
+                        {
+                            return Err(AppError::Conflict(
+                                "Twin source changed or is no longer visible".into(),
+                            ));
+                        }
+                        use futures::TryStreamExt;
+                        endpoints = db
+                            .collection::<crate::models::service_endpoint::ServiceEndpoint>(
+                                crate::models::service_endpoint::COLLECTION_NAME,
+                            )
+                            .find(doc! {"service_id":&live.id})
+                            .session(&mut *session)
+                            .await?
+                            .stream(&mut *session)
+                            .try_collect()
+                            .await?;
+                        for row in &mut endpoints {
+                            if row.target_id.is_some() {
+                                return Err(AppError::ValidationError(
+                                    "Manager twins cannot inherit destination-bound operations"
+                                        .into(),
+                                ));
+                            }
+                            row.id = Uuid::new_v4().to_string();
+                            row.service_id = service.id.clone();
+                            row.publication =
+                                crate::models::service_endpoint::PublicationState::Draft;
+                            row.is_active = false;
+                            row.operation_generation = 1;
+                            row.created_at = service.created_at;
+                            row.updated_at = service.created_at;
+                            row.async_operation = None;
+                            row.execution = Default::default();
+                        }
+                        db.collection::<mongodb::bson::Document>(SERVICES)
+                            .update_one(
+                                doc! {"_id":&live.id},
+                                doc! {"$inc":{"tools_twin_fence":1_i64}},
+                            )
+                            .session(&mut *session)
+                            .await?;
+                    }
+                    if let Some(provider_id) = service.provider_config_id.as_deref() {
+                        super::provider_link_service::link_in_session(
+                            db,
+                            provider_id,
+                            &service.id,
+                            Some(service),
+                            session,
                         )
+                        .await?;
+                    } else {
+                        db.collection::<DownstreamService>(SERVICES)
+                            .insert_one(service)
+                            .session(&mut *session)
+                            .await?;
+                    }
+                    if !endpoints.is_empty() {
+                        db.collection::<crate::models::service_endpoint::ServiceEndpoint>(
+                            crate::models::service_endpoint::COLLECTION_NAME,
+                        )
+                        .insert_many(&endpoints)
                         .session(&mut *session)
                         .await?;
-                }
-                if let Some(provider_id) = service.provider_config_id.as_deref() {
-                    super::provider_link_service::link_in_session(
-                        db,
-                        provider_id,
-                        &service.id,
-                        Some(service),
-                        session,
-                    )
-                    .await?;
-                } else {
-                    db.collection::<DownstreamService>(SERVICES)
-                        .insert_one(service)
-                        .session(&mut *session)
-                        .await?;
-                }
-                if !endpoints.is_empty() {
-                    db.collection::<crate::models::service_endpoint::ServiceEndpoint>(
-                        crate::models::service_endpoint::COLLECTION_NAME,
-                    )
-                    .insert_many(&endpoints)
-                    .session(&mut *session)
-                    .await?;
-                }
-                if changed {
-                    db.collection::<CatalogSkillRevision>(HISTORY)
-                        .insert_one(CatalogSkillRevision {
+                    }
+                    if changed {
+                        db.collection::<CatalogSkillRevision>(HISTORY)
+                            .insert_one(CatalogSkillRevision {
+                                id: Uuid::new_v4().to_string(),
+                                service_id: service.id.clone(),
+                                previous_revision: 0,
+                                revision: service.skills_revision,
+                                previous: SkillState::default(),
+                                current: desired.clone(),
+                                actor_kind: "human".into(),
+                                actor_id: actor_id.into(),
+                                grant_id: None,
+                                request_id: request_id.into(),
+                                fingerprint: fingerprint.into(),
+                                created_at: service.created_at,
+                            })
+                            .session(&mut *session)
+                            .await?;
+                    }
+                    db.collection::<CatalogSkillOperation>(OPERATIONS)
+                        .insert_one(CatalogSkillOperation {
                             id: Uuid::new_v4().to_string(),
-                            service_id: service.id.clone(),
-                            previous_revision: 0,
-                            revision: service.skills_revision,
-                            previous: SkillState::default(),
-                            current: desired.clone(),
                             actor_kind: "human".into(),
                             actor_id: actor_id.into(),
-                            grant_id: None,
                             request_id: request_id.into(),
+                            service_id: service.id.clone(),
                             fingerprint: fingerprint.into(),
+                            revision: service.skills_revision,
+                            state: desired.clone(),
                             created_at: service.created_at,
                         })
                         .session(&mut *session)
                         .await?;
+                    super::security_effect_service::enqueue_in_session(db, session, audit_intents)
+                        .await?;
+                    Ok(())
                 }
-                db.collection::<CatalogSkillOperation>(OPERATIONS)
-                    .insert_one(CatalogSkillOperation {
-                        id: Uuid::new_v4().to_string(),
-                        actor_kind: "human".into(),
-                        actor_id: actor_id.into(),
-                        request_id: request_id.into(),
-                        service_id: service.id.clone(),
-                        fingerprint: fingerprint.into(),
-                        revision: service.skills_revision,
-                        state: desired.clone(),
-                        created_at: service.created_at,
-                    })
-                    .session(&mut *session)
-                    .await?;
-                Ok(())
-            }
+            })
         })
-    })
-    .await;
+        .await;
     if let Err(error) = committed {
         if duplicate_key(&error) {
             if let Some(replay) = replay_create(db, actor_id, request_id, fingerprint).await? {
-                return Ok(replay);
+                return Ok(CreateCommit {
+                    service: replay,
+                    replayed: true,
+                });
             }
             return Err(AppError::Conflict("Catalog service already exists".into()));
         }
         return Err(error);
     }
-    db.collection::<DownstreamService>(SERVICES)
+    let service = db
+        .collection::<DownstreamService>(SERVICES)
         .find_one(doc! { "_id": &created.id })
         .await?
-        .ok_or_else(|| AppError::NotFound("Created service no longer exists".into()))
+        .ok_or_else(|| AppError::NotFound("Created service no longer exists".into()))?;
+    Ok(CreateCommit {
+        service,
+        replayed: false,
+    })
 }
 
 pub async fn has_human_operation(

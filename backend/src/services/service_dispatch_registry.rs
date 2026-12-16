@@ -71,6 +71,23 @@ fn policy_for(target: &ProxyTarget) -> Option<Policy> {
     }
 }
 
+/// The gateway represents even a bodyless download as an upload stream.
+/// CMA requires a buffered request. Only convert a verified empty GET, never
+/// discard upload bytes or trust a caller-supplied Content-Length.
+pub(crate) async fn machine_upload(
+    target: &ProxyTarget,
+    method: &http::Method,
+    body: axum::body::Body,
+) -> AppResult<Option<axum::body::Body>> {
+    if method == http::Method::GET && policy_for(target) == Some(Policy::Cma) {
+        axum::body::to_bytes(body, 0)
+            .await
+            .map_err(|_| super::assistant_cma_admission::unsupported())?;
+        return Ok(None);
+    }
+    Ok(Some(body))
+}
+
 fn refused() -> AppError {
     AppError::Forbidden("This service requires matching dispatch admission".into())
 }
@@ -342,12 +359,12 @@ mod tests {
             Some("selected=1"),
             headers,
             body,
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &TokenExchangeCache::new(),
             &CloudResponseCache::new(0),
-            vec![],
+            vec![].into(),
             crate::services::billing::route_inventory::internal_node_dispatch_permit(),
             None,
             None,

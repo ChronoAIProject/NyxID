@@ -52,6 +52,13 @@ pub(super) fn source_companions(entry: &Entry) -> Option<&'static [&'static str]
             "state",
             "secret_context_versions",
         ],
+        Adapter::GeminiCallSignature => &[
+            "user_id",
+            "public_model",
+            "call_id",
+            "encryption_version",
+            "expires_at",
+        ],
         Adapter::ToolResult => &[
             "user_id",
             "actor_id",
@@ -189,6 +196,20 @@ impl Source<'_> {
                     marked(identity.version),
                     &identity.ciphertext,
                     |p| assistant::validate_attachment_plain(&identity, p),
+                )
+                .await
+            }
+            Adapter::GeminiCallSignature => {
+                let row: crate::models::gemini_call_signature::GeminiCallSignature =
+                    bson::from_document(self.row.clone()).map_err(|_| invalid())?;
+                self.record(
+                    out,
+                    field,
+                    &row.user_id,
+                    &crate::services::platform_model_execution::signatures::field_path(&row),
+                    marked(row.encryption_version),
+                    &row.signature_encrypted,
+                    |plain| require(std::str::from_utf8(plain).is_ok_and(|s| !s.is_empty())),
                 )
                 .await
             }

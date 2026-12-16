@@ -256,7 +256,10 @@ export function AgentLearningReview({
             />
             {proposal.published_version ? (
               <GroupedRow
-                title={translateUi("Published version")}
+                title={translateUi(
+                  proposal.status === "pinned" || proposal.status === "published_unpinned"
+                    ? "Published version" : "Proposed version",
+                )}
                 accessory={proposal.published_version}
               />
             ) : null}

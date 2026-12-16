@@ -1,6 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
+import { getAuthRevision } from "@/lib/auth-revision";
 import {
   agentSkillsSchema,
   skillSearchSchema,
@@ -10,6 +11,7 @@ import {
   attachedSkillPreviewSchema,
   agentSkillHistorySchema,
   skillImproveSchema,
+  skillInstructionsSchema,
 } from "@/schemas/agent-skills";
 const base = "/assistant/nyxagent";
 
@@ -78,16 +80,32 @@ export function useSetSkillPreload(agentId: string, skillId: string) {
       ]),
   });
 }
+async function skillPage(query: string, page: number, signal: AbortSignal) {
+  return skillSearchSchema.parse(
+    await assistantJson(
+      `${base}/skills/catalog?q=${encodeURIComponent(query)}&page=${page}`,
+      { signal },
+    ),
+  );
+}
+
+export function useSkillPages(query: string) {
+  const owner = useAuthStore((s) => s.user?.id);
+  return useInfiniteQuery({
+    queryKey: ["ornn-skills", owner, query, "pages"],
+    initialPageParam: 1,
+    queryFn: ({ pageParam, signal }) => skillPage(query, pageParam, signal),
+    getNextPageParam: (page) => page.page < page.total_pages ? page.page + 1 : undefined,
+    enabled: Boolean(owner),
+    retry: false,
+  });
+}
+
 export function useSkillSearch(query: string | null, page: number) {
   const owner = useAuthStore((s) => s.user?.id);
   return useQuery({
     queryKey: ["ornn-skills", owner, query, page],
-    queryFn: async () =>
-      skillSearchSchema.parse(
-        await assistantJson(
-          `${base}/skills/catalog?q=${encodeURIComponent(query ?? "")}&page=${page}`,
-        ),
-      ),
+    queryFn: ({ signal }) => skillPage(query ?? "", page, signal),
     enabled: Boolean(owner) && query !== null,
     retry: false,
   });
@@ -180,7 +198,7 @@ export function useAttachLatestSkill(agentId: string) {
     },
   });
 }
-/** Explicit per-pin test: reads the pinned version the way the agent does. */
+/** Reads a pinned package as the signed-in owner without verifying agent runtime access. */
 export function useAttachedSkillPreview(agentId: string, skillId: string) {
   const owner = useAuthStore((s) => s.user?.id);
   return useQuery({
@@ -192,6 +210,34 @@ export function useAttachedSkillPreview(agentId: string, skillId: string) {
         ),
       ),
     enabled: Boolean(owner && agentId && skillId),
+    retry: false,
+  });
+}
+
+/** Fetch instructions only while the exact pin's read-only viewer is open. */
+export function useSkillInstructions(agentId: string, pin: AgentSkill) {
+  const owner = useAuthStore((s) => s.user?.id);
+  return useQuery({
+    queryKey: ["skill-instructions", owner, agentId, pin],
+    queryFn: async ({ signal }) => {
+      const authRevision = getAuthRevision();
+      const data = skillInstructionsSchema.parse(await assistantJson(
+        `${agentSkillsPath(agentId)}/${encodeURIComponent(pin.skill_id)}/files`,
+        { signal, authorityGuard: () => {
+          if (signal.aborted || !owner || useAuthStore.getState().user?.id !== owner || getAuthRevision() !== authRevision) {
+            throw new DOMException("Your session changed. Reopen the instructions to try again.", "AbortError");
+          }
+        } },
+      ));
+      if (data.reference.skill_id !== pin.skill_id || data.reference.version !== pin.version || data.reference.sha256 !== pin.sha256) {
+        throw new Error("The attached skill changed. Close this view and reload the skills.");
+      }
+      return data;
+    },
+    enabled: Boolean(owner && agentId),
+    // Instructions must not inherit the app's one-minute freshness window.
+    staleTime: 0,
+    gcTime: 0,
     retry: false,
   });
 }

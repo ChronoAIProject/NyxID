@@ -78,6 +78,8 @@ Discord each require an end-to-end acceptance run.
 
 Enrolled hosted guest turns in v1 accept text. Personal channels with guest
 media enabled lose guest image and document processing while enrolled.
+Enrollment also precludes the personal
+[guest file handoff](MACHINE_NODES.md#guest-file-handoff), including text.
 Setup and the enrollment inventory surface this change. Off and outside-pilot
 requests retain the existing per-channel media and readiness checks.
 

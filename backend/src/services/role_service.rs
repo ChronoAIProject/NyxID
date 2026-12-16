@@ -83,6 +83,10 @@ async fn ensure_unclaimed_system_role(
         "name":spec.name,"description":spec.description,"permissions":permissions_vec(spec.permissions),"is_default":spec.is_default,"updated_at":bson::DateTime::from_chrono(now)
     }}).return_document(mongodb::options::ReturnDocument::After).await? { return Ok(Some(role)); }
     if roles.find_one(doc! {"slug":spec.slug}).await?.is_some() {
+        tracing::warn!(
+            slug = spec.slug,
+            "Role slug collision; skipping system-role seeding"
+        );
         return Ok(None);
     }
     let role = Role {
@@ -102,9 +106,16 @@ async fn ensure_unclaimed_system_role(
         Err(error) if matches!(error.kind.as_ref(),mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(e)) if e.code == 11000) =>
         {
             // A winner's assignments retain their original meaning.
-            Ok(roles
+            let winner = roles
                 .find_one(doc! {"slug":spec.slug,"is_system":true,"client_id":null})
-                .await?)
+                .await?;
+            if winner.is_none() {
+                tracing::warn!(
+                    slug = spec.slug,
+                    "Role slug collision; skipping system-role seeding"
+                );
+            }
+            Ok(winner)
         }
         Err(error) => Err(error.into()),
     }
@@ -196,6 +207,36 @@ pub async fn get_platform_role_ids(db: &mongodb::Database) -> AppResult<Platform
     })
 }
 
+pub(crate) async fn profile_role(db: &mongodb::Database, user: &User) -> AppResult<PlatformRole> {
+    let roles = db
+        .collection::<Role>(ROLES)
+        .find(doc! {
+            "slug": {"$in": [PLATFORM_ADMIN_ROLE_SLUG, PLATFORM_OPERATOR_ROLE_SLUG]},
+            "client_id": null, "is_system": true,
+        })
+        .await?
+        .try_collect::<Vec<_>>()
+        .await?;
+    let id = |slug: &str| {
+        roles
+            .iter()
+            .find(|r| r.slug == slug)
+            .map(|r| r.id.clone())
+            .ok_or_else(|| {
+                AppError::Internal(format!(
+                    "Platform system role '{slug}' is missing; startup seed did not complete"
+                ))
+            })
+    };
+    Ok(resolve_platform_role_from_ids(
+        user,
+        &PlatformRoleIds {
+            admin: id(PLATFORM_ADMIN_ROLE_SLUG)?,
+            operator: id(PLATFORM_OPERATOR_ROLE_SLUG)?,
+        },
+    ))
+}
+
 pub fn resolve_platform_role_from_ids(user: &User, role_ids: &PlatformRoleIds) -> PlatformRole {
     if user
         .role_ids
@@ -272,9 +313,22 @@ async fn operator_holds(
                 &user.group_ids,
             )
             .await?;
-            Ok(rbac.permissions.iter().any(|held| held == permission))
+            Ok(operator_has_permission(
+                platform_role,
+                &rbac.permissions,
+                permission,
+            ))
         }
     }
+}
+
+pub(crate) fn operator_has_permission(
+    role: PlatformRole,
+    permissions: &[String],
+    permission: &str,
+) -> bool {
+    role.is_admin()
+        || (role == PlatformRole::Operator && permissions.iter().any(|held| held == permission))
 }
 
 /// Whether the user may read platform-wide admin usage: every Admin and
@@ -310,30 +364,42 @@ pub async fn feature_flag_access(
     user: &User,
     platform_role: PlatformRole,
 ) -> AppResult<FeatureFlagAccess> {
-    if platform_role.is_admin() {
-        return Ok(FeatureFlagAccess {
-            read_all: true,
-            manage_all: true,
-            manage_own: true,
-        });
+    let permissions = profile_permissions(db, user, platform_role).await?;
+    Ok(feature_flags_for_permissions(platform_role, &permissions))
+}
+
+pub(crate) async fn profile_permissions(
+    db: &mongodb::Database,
+    user: &User,
+    role: PlatformRole,
+) -> AppResult<Vec<String>> {
+    if role.is_admin() {
+        return Ok(Vec::new());
     }
-    let rbac =
+    Ok(
         crate::services::rbac_helpers::resolve_rbac_from_ids(db, &user.role_ids, &user.group_ids)
-            .await?;
-    let manage_all = rbac
-        .permissions
-        .iter()
-        .any(|p| p == FEATURE_FLAGS_ADMIN_PERMISSION);
+            .await?
+            .permissions,
+    )
+}
+
+pub(crate) fn feature_flags_for_permissions(
+    platform_role: PlatformRole,
+    permissions: &[String],
+) -> FeatureFlagAccess {
+    let manage_all = platform_role.is_admin()
+        || permissions
+            .iter()
+            .any(|p| p == FEATURE_FLAGS_ADMIN_PERMISSION);
     let manage_own = manage_all
-        || rbac
-            .permissions
+        || permissions
             .iter()
             .any(|p| p == FEATURE_FLAGS_OWN_WRITE_PERMISSION);
-    Ok(FeatureFlagAccess {
+    FeatureFlagAccess {
         read_all: platform_role.has_admin_read() || manage_all,
         manage_all,
         manage_own,
-    })
+    }
 }
 
 pub fn add_platform_role_id(
@@ -1139,7 +1205,23 @@ mod tests {
             .await
             .expect("insert custom role");
 
-        seed_system_roles(&db).await.expect("seed roles");
+        let log = tempfile::NamedTempFile::new().expect("collision log");
+        let writer = log.reopen().expect("log writer");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().expect("clone log writer"))
+            .finish();
+        use tracing::instrument::WithSubscriber;
+        seed_system_roles(&db)
+            .with_subscriber(subscriber)
+            .await
+            .expect("seed roles");
+        let warning = std::fs::read_to_string(log.path()).expect("read collision warning");
+        assert!(warning.contains("WARN"));
+        assert!(warning.contains(USAGE_VIEWER_ROLE_SLUG));
+        assert!(warning.contains("Role slug collision; skipping system-role seeding"));
+        assert!(!warning.contains(&custom.id));
 
         let stored = db
             .collection::<Role>(ROLES)

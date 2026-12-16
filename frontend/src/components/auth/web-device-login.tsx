@@ -26,7 +26,9 @@ import { resolveTrustedAuthReturnTo } from "@/lib/return-url";
 import { copyToClipboard } from "@/lib/utils";
 import { formatWebAuthDeviceRemaining } from "@/lib/auth-device-time";
 import { useWebAuthDeviceLogin, type WebAuthDeviceTransport } from "@/hooks/use-auth-device";
-import { LOGIN_PROVIDER_ROW_CLASS } from "./login-provider-row";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import { LOGIN_PROVIDER_ROW_CLASS, SIGNIN_ROW_CLASS, type LoginAppearance } from "./login-provider-row";
+import { useLoginAppearance } from "./signin-look";
 
 interface WebDeviceLoginProps {
   readonly returnTo?: string;
@@ -39,6 +41,8 @@ interface WebDeviceLoginProps {
   readonly onVerified?: () => void;
   /** Only LoginPage opts into native QR payloads and mobile handoff confirmation. */
   readonly allowAppHandoff?: boolean;
+  /** "signin" is the sign-in pages' look (DESIGN.md "Sign-in pages"); other screens keep the default. */
+  readonly appearance?: LoginAppearance;
 }
 
 interface HandoffSelection {
@@ -56,7 +60,9 @@ export function WebDeviceLogin({
   transport,
   onVerified,
   allowAppHandoff = false,
+  appearance: own,
 }: WebDeviceLoginProps) {
+  const signin = useLoginAppearance(own) === "signin";
   useUiTranslation();
   const navigate = useNavigate();
   const [internalOpen, setInternalOpen] = useState(false);
@@ -186,7 +192,7 @@ export function WebDeviceLogin({
         type="button"
         onClick={openPanel}
         disabled={disabled}
-        className={LOGIN_PROVIDER_ROW_CLASS}
+        className={signin ? SIGNIN_ROW_CLASS : LOGIN_PROVIDER_ROW_CLASS}
         aria-label={triggerLabel}
       >
         {triggerIcon ?? (
@@ -195,7 +201,7 @@ export function WebDeviceLogin({
           </span>
         )}
         {triggerLabel}
-        <ChevronRight className="ml-auto size-4 text-muted-foreground" />
+        <ChevronRight className={signin ? "ml-auto size-4 text-faint" : "ml-auto size-4 text-muted-foreground"} />
       </button>
     );
   }
@@ -220,7 +226,9 @@ export function WebDeviceLogin({
       <button
         type="button"
         onClick={closePanel}
-        className="mb-5 flex cursor-pointer items-center gap-1.5 type-row-title unthemed:text-12 text-muted-foreground transition-colors hover:text-foreground"
+        className={signin
+          ? "assistant-ui -ml-[9px] mb-[calc(var(--signin-gap)+4px)] inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-[9px] type-secondary-emphasis text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+          : "mb-5 flex cursor-pointer items-center gap-1.5 type-row-title unthemed:text-12 text-muted-foreground transition-colors hover:text-foreground"}
         aria-label={translateUi("Back to all sign-in options")}
       >
         <ArrowLeft className="size-3.5" />{translateUi("Back to all sign-in options")}</button>
@@ -230,30 +238,106 @@ export function WebDeviceLogin({
           id="nyxid-app-login-heading"
           ref={headingRef}
           tabIndex={-1}
-          className="type-section-heading outline-none"
+          className={signin ? "type-assistant-section outline-none" : "type-section-heading outline-none"}
         >{translateUi("Continue with the NyxID app")}</h2>
-        <p className="mx-auto mt-1.5 max-w-[340px] text-14 text-muted-foreground">{translateUi("Approve this sign-in from a phone that's already signed in to NyxID.")}</p>
+        <p className={signin ? "mx-auto mt-2 max-w-[380px] type-body text-muted-foreground" : "mx-auto mt-1.5 max-w-[340px] text-14 text-muted-foreground"}>{translateUi("Approve this sign-in from a phone that's already signed in to NyxID.")}</p>
       </div>
 
       {deviceLogin.phase === "requesting" && (
         <div
-          className="mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground"
+          className={signin ? SIGNIN_STATUS : "mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground"}
           role="status"
         >
           <RefreshCw className="size-3.5 animate-spin" />{translateUi("Generating a sign-in code...")}</div>
       )}
 
       {deviceLogin.phase === "restoring" && (
-        <div className="mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground" role="status">
+        <div className={signin ? SIGNIN_STATUS : "mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground"} role="status">
           <RefreshCw className="size-3.5 animate-spin" />{translateUi("Loading your approved account...")}</div>
       )}
 
       {pending && (!deviceLogin.request || deviceLogin.remainingSeconds === 0) && (
-        <div className="mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground" role="status">
+        <div className={signin ? SIGNIN_STATUS : "mt-8 flex items-center justify-center gap-2 text-14 unthemed:text-12 text-muted-foreground"} role="status">
           <RefreshCw className="size-3.5 animate-spin" />{translateUi("Checking your request…")}</div>
       )}
 
-      {deviceLogin.request && pending && deviceLogin.remainingSeconds !== 0 && (
+      {signin && deviceLogin.request && pending && deviceLogin.remainingSeconds !== 0 && (
+        <div className="mt-6 space-y-4">
+          <div className="signin-qr">
+            <Dialog open={handoffOpen} onOpenChange={changeHandoffOpen}>
+              <QrFrame interactive={canHandoff} signin>
+                {qrDataUrl ? (
+                  <img
+                    src={qrDataUrl}
+                    alt={translateUi("QR code to continue with the NyxID app")}
+                    className="size-[156px] rounded-md object-contain"
+                  />
+                ) : (
+                  <div className="flex size-[156px] items-center justify-center gap-2 type-secondary text-[#4A505C]">
+                    <ScanLine className="size-4" />{translateUi("Preparing QR code...")}</div>
+                )}
+              </QrFrame>
+              {handoffOpen && handoff && (
+                <DialogContent>
+                  <DialogHeader>
+                    <DialogTitle>{translateUi("Open NyxID app?")}</DialogTitle>
+                    <DialogDescription>{translateUi("Open this login in the app without scanning. Review and approve it, then return to this browser tab.")}</DialogDescription>
+                  </DialogHeader>
+                  <DialogFooter>
+                    <DialogClose asChild><Button variant="outline">{translateUi("Cancel")}</Button></DialogClose>
+                    <Button asChild variant="primary" className="flex-1 whitespace-normal md:flex-none">
+                      <a
+                        href={handoff.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        referrerPolicy="no-referrer"
+                        onClick={confirmHandoff}
+                      >
+                        {translateUi("Open NyxID app")}
+                      </a>
+                    </Button>
+                  </DialogFooter>
+                </DialogContent>
+              )}
+            </Dialog>
+            <div className="signin-qr-info">
+              {canHandoff && <p className="type-secondary text-muted-foreground">{translateUi("Tap the QR code to open NyxID, or scan it with another device.")}</p>}
+              <div>
+                <p className="type-secondary text-faint">{translateUi("Manual code")}</p>
+                <div className="mt-1.5 flex items-center gap-2">
+                  <span className="font-mono type-assistant-section text-foreground">
+                    {formattedCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyCode()}
+                    className="assistant-ui grid size-8 cursor-pointer place-items-center rounded-lg border border-line-strong text-muted-foreground transition-colors duration-150 hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+                    aria-label={copied ? translateUi("Sign-in code copied") : translateUi("Copy sign-in code")}
+                  >
+                    {copied ? (
+                      <Check className="size-3.5 text-done" />
+                    ) : (
+                      <Copy className="size-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+              <p className="type-body text-muted-foreground">{translateUi("Scan the code, or open")}{" "}
+                <span className="signin-qr-url break-all font-mono type-secondary text-foreground">
+                  {deviceLogin.request.verification_uri}
+                </span>{" "}{translateUi("on your phone and enter the manual code.")}</p>
+              <p className="inline-flex items-center gap-1.5 type-secondary-emphasis text-ask tabular-nums">
+                <span className="size-1.5 rounded-full bg-ask-dot" aria-hidden="true" />{translateUi("Expires in")}{" "}
+                {formatWebAuthDeviceRemaining(
+                  deviceLogin.remainingSeconds ?? deviceLogin.request.expires_in,
+                )}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!signin && deviceLogin.request && pending && deviceLogin.remainingSeconds !== 0 && (
         <div className="mt-6 space-y-5">
           <div className="flex justify-center">
             <Dialog open={handoffOpen} onOpenChange={changeHandoffOpen}>
@@ -331,7 +415,31 @@ export function WebDeviceLogin({
         </div>
       )}
 
-      {terminalMessage && (
+      {signin && terminalMessage && (
+        <div
+          className={deviceLogin.phase === "expired"
+            ? "mt-6 flex flex-col items-center gap-2.5 rounded-[14px] bg-overlay px-4 py-5 text-center"
+            : "mt-6 flex flex-col items-center gap-2.5 rounded-[14px] bg-stop-soft px-4 py-5 text-center"}
+          role="status"
+        >
+          {deviceLogin.phase === "expired"
+            ? <Clock3 className="size-5 text-muted-foreground" />
+            : <AlertTriangle className="size-5 text-stop" />}
+          <p className={deviceLogin.phase === "expired" ? "type-assistant-row-title text-foreground" : "type-assistant-row-title text-stop"}>
+            {translateUi(terminalMessage)}
+          </p>
+          <AssistantButton
+            variant="quiet"
+            onClick={deviceLogin.phase === "restore_error" ? deviceLogin.retryProfile : generateNew}
+            disabled={deviceLogin.phase === "requesting"}
+          >
+            <RefreshCw />
+            {deviceLogin.phase === "restore_error" ? translateUi("Retry loading account") : translateUi("Generate new code")}
+          </AssistantButton>
+        </div>
+      )}
+
+      {!signin && terminalMessage && (
         <div
           className="mt-6 rounded-md border border-destructive/30 bg-destructive/10 p-4 text-center"
           role="status"
@@ -357,8 +465,8 @@ export function WebDeviceLogin({
 
       {deviceLogin.phase === "restricted" && deviceLogin.loginCode && (
         <section className="mt-6 space-y-3 text-center" aria-live="polite">
-          <CheckCircle2 className="mx-auto size-6 text-success" />
-          <h3 className="type-card-title">{translateUi("Restricted terminal login")}</h3>
+          <CheckCircle2 className={signin ? "mx-auto size-6 text-done" : "mx-auto size-6 text-success"} />
+          <h3 className={signin ? "type-assistant-row-title" : "type-card-title"}>{translateUi("Restricted terminal login")}</h3>
           <p className="text-14 unthemed:text-12 text-muted-foreground">{translateUi("This browser remains signed out.")}</p>
           <code data-sensitive className="block font-mono text-14">{deviceLogin.loginCode.code}</code>
           <p className="text-14 unthemed:text-12">{translateUi("Terminal command: ")}<code>nyxid login --code</code></p>
@@ -368,7 +476,7 @@ export function WebDeviceLogin({
 
       {deviceLogin.phase === "success" && (
         <div
-          className="mt-8 flex items-center justify-center gap-2 text-15 unthemed:text-13 text-success"
+          className={signin ? "mt-8 flex items-center justify-center gap-2 type-assistant-row-title text-done" : "mt-8 flex items-center justify-center gap-2 text-15 unthemed:text-13 text-success"}
           role="status"
         >
           <CheckCircle2 className="size-4" />
@@ -379,14 +487,20 @@ export function WebDeviceLogin({
   );
 }
 
-function QrFrame({ interactive, children }: {
+const SIGNIN_STATUS = "mt-8 flex items-center justify-center gap-2 type-body text-muted-foreground";
+
+function QrFrame({ interactive, signin = false, children }: {
   readonly interactive: boolean;
+  readonly signin?: boolean;
   readonly children: ReactNode;
 }) {
-  const className = "relative flex size-[216px] items-center justify-center rounded-lg border border-border bg-[#0c0b14] p-1";
+  // the sign-in pages' QR sits on a light ground in both themes so phones always read it
+  const className = signin
+    ? "relative flex size-[176px] shrink-0 items-center justify-center rounded-[18px] bg-[var(--signin-qr-ground)] shadow-[0_0_0_1px_var(--color-line),0_12px_30px_-18px_rgba(20,30,50,0.35)]"
+    : "relative flex size-[216px] items-center justify-center rounded-lg border border-border bg-[#0c0b14] p-1";
   return interactive ? (
     <DialogTrigger asChild>
-      <button type="button" className={`${className} cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`} aria-label={translateUi("Open NyxID app from QR code")}>
+      <button type="button" className={`${className} cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${signin ? "focus-visible:ring-violet-deep" : "focus-visible:ring-ring"}`} aria-label={translateUi("Open NyxID app from QR code")}>
         {children}
       </button>
     </DialogTrigger>

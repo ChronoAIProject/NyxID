@@ -1,37 +1,46 @@
 import { BILLING_FIELD_LABELS } from "@/lib/billing-sections";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ChevronDown, Search } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { AnalyticsSelect } from "@/components/billing-analytics/filter-picker";
 import { type BillingCatalog } from "@/lib/billing-display";
 import { dimensions, groupRows, type Dimension } from "@/lib/billing-usage";
-import type { BillingUsageRow, BillingUsageTotals } from "@/schemas/billing";
+import { billingUsageGroupSchema, type BillingUsageRow, type BillingUsageTotals } from "@/schemas/billing";
 import {
   ExpandableUsage,
   ServiceUsage,
   UsageMetricsDisclosure,
 } from "./billing-usage-details";
 import { usageGroupCount } from "./usage-group-count";
-import { BillingQuantityChart } from "./billing-quantity-chart";
+import { BillingQuantityChart, type QuantityChartSelection } from "./billing-quantity-chart";
 import { BillingFundingChart } from "./billing-funding-chart";
 
 export function BillingUsageExplorer({
   catalog,
   rows,
   totals,
+  dimension,
+  onDimensionChange,
   view,
+  fallback,
 }: {
   catalog: BillingCatalog;
   rows: BillingUsageRow[];
   totals?: BillingUsageTotals;
+  dimension: Dimension;
+  onDimensionChange: (value: Dimension) => void;
   view: "charts" | "explorer";
+  fallback?: ReactNode;
 }) {
   useUiTranslation();
-  const [dimension, setDimension] = useState<Dimension>("service");
-  const [query, setQuery] = useState("");
+  const [groupSearch, setGroupSearch] = useState({ dimension, query: "" });
+  const query = groupSearch.dimension === dimension ? groupSearch.query : "";
+  if (groupSearch.dimension !== dimension) setGroupSearch({ dimension, query: "" });
+  const [chartSelection, setChartSelection] = useState<QuantityChartSelection>({});
+  if (fallback) return fallback;
   const groups = groupRows(catalog, rows, dimension);
   const needle = query.trim().toLowerCase();
   const detailRows = needle
@@ -58,7 +67,7 @@ export function BillingUsageExplorer({
         )}
         {rows.length > 0 && view !== "explorer" && (
           <div className="usage-overview-visuals">
-            <BillingQuantityChart rows={rows} catalog={catalog} overview />
+            <BillingQuantityChart selection={chartSelection} onSelectionChange={setChartSelection} rows={rows} catalog={catalog} overview />
             <BillingFundingChart rows={rows} />
           </div>
         )}
@@ -80,8 +89,8 @@ export function BillingUsageExplorer({
                   inline
                   value={dimension}
                   onChange={(value) => {
-                    setDimension(value as Dimension);
-                    setQuery("");
+                    const group = billingUsageGroupSchema.safeParse(value);
+                    if (group.success) onDimensionChange(group.data);
                   }}
                   options={Object.entries(dimensions).map(([value, label]) => ({
                     value,
@@ -94,7 +103,7 @@ export function BillingUsageExplorer({
                     aria-label={translateUi(BILLING_FIELD_LABELS.searchUsageGroups)}
                     placeholder={translateUi("Search {{value1}}s", { value1: dimensions[dimension].toLowerCase() })}
                     value={query}
-                    onChange={(event) => setQuery(event.target.value)}
+                    onChange={(event) => setGroupSearch({ dimension, query: event.target.value })}
                   />
                 </div>
               </div>

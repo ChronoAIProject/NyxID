@@ -37,6 +37,7 @@ use crate::services::{
 // ---------------------------------------------------------------------------
 
 /// How the service was resolved -- carries enough identity for unambiguous execution.
+#[derive(Clone)]
 #[allow(dead_code)]
 pub enum McpToolSource {
     /// Native account tools dispatched through the service layer.
@@ -207,6 +208,7 @@ pub struct McpExecContext<'a> {
 }
 
 /// A downstream service with its active endpoints, ready for MCP tool generation.
+#[derive(Clone)]
 pub struct McpToolService {
     pub workspace_destinations_pending: bool,
     pub service_id: String,
@@ -900,7 +902,7 @@ pub enum ServiceScope<'a> {
 }
 
 impl ServiceScope<'_> {
-    fn permits(&self, service: &McpToolService) -> bool {
+    pub(crate) fn permits(&self, service: &McpToolService) -> bool {
         match self {
             ServiceScope::Unrestricted => true,
             ServiceScope::Allowed(ids) => {
@@ -1040,9 +1042,10 @@ async fn load_operation_catalog_inner(
     authorization_targets: Option<&[String]>,
 ) -> AppResult<McpOperationCatalog> {
     let node_scope_restricted = matches!(node_scope, NodeScope::Allowed(_));
-    let grants =
-        crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id).await?;
-    let providers = crate::services::platform_key_service::load_providers(db).await?;
+    let (grants, providers) = tokio::try_join!(
+        crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id),
+        crate::services::platform_key_service::load_providers(db),
+    )?;
     let options = UserToolLoadOptions {
         providers: &providers,
         service_scope,
@@ -1062,32 +1065,45 @@ async fn load_operation_catalog_inner(
     // A boolean reason is safe for services already visible through service
     // authorization, while counts or IDs would disclose node topology. The
     // unrestricted comparison is internal and uses the same canonical loader.
-    let node_scope_excluded_service_ids: HashSet<String> = if node_scope_restricted {
-        let scoped_execution: HashMap<String, bool> = visible
+    // Removing the node filter cannot add an executable ID when every
+    // connection in the exact service allowlist already executes.
+    let all_allowed_executable = if let ServiceScope::Allowed(ids) = service_scope {
+        let executable: HashSet<_> = visible
             .iter()
-            .map(|service| (service.service_id.clone(), service.executable))
+            .filter(|s| s.executable)
+            .map(|s| s.service_id.as_str())
             .collect();
-        let (before_node_scope, _) = load_user_tools_with_grants(
-            db,
-            node_ws_manager,
-            user_id,
-            true,
-            NodeScope::Unrestricted,
-            &grants,
-            &options,
-        )
-        .await?;
-        before_node_scope
-            .iter()
-            .filter(|service| {
-                service.executable
-                    && scoped_execution.get(&service.service_id).copied() != Some(true)
-            })
-            .map(|service| service.service_id.clone())
-            .collect()
+        ids.iter().all(|id| executable.contains(id.as_str()))
     } else {
-        HashSet::new()
+        false
     };
+    let node_scope_excluded_service_ids: HashSet<String> =
+        if node_scope_restricted && !all_allowed_executable {
+            let scoped_execution: HashMap<String, bool> = visible
+                .iter()
+                .map(|service| (service.service_id.clone(), service.executable))
+                .collect();
+            let (before_node_scope, _) = load_user_tools_with_grants(
+                db,
+                node_ws_manager,
+                user_id,
+                true,
+                NodeScope::Unrestricted,
+                &grants,
+                &options,
+            )
+            .await?;
+            before_node_scope
+                .iter()
+                .filter(|service| {
+                    service.executable
+                        && scoped_execution.get(&service.service_id).copied() != Some(true)
+                })
+                .map(|service| service.service_id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
     let node_scope_exclusions_present = !node_scope_excluded_service_ids.is_empty();
 
     let no_visible_connections = visible.is_empty() && !node_scope_exclusions_present;
@@ -1528,7 +1544,11 @@ async fn load_user_tools_with_grants(
     // Phase 2: Load UserService tools (personal + org-shared)
     // -----------------------------------------------------------------------
 
-    let (all_user_services, shadowed_connections) = load_callable_user_services(
+    let CallableUserServices {
+        selected: all_user_services,
+        shadowed_connections,
+        catalogs,
+    } = load_callable_user_services(
         db,
         node_ws_manager,
         user_id,
@@ -1675,20 +1695,6 @@ async fn load_user_tools_with_grants(
     endpoint_service_ids.sort_unstable();
     endpoint_service_ids.dedup();
 
-    let catalog_policy_services: Vec<DownstreamService> = if endpoint_service_ids.is_empty() {
-        Vec::new()
-    } else {
-        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-            .find(doc! { "_id": { "$in": &endpoint_service_ids } })
-            .await?
-            .try_collect()
-            .await?
-    };
-    let catalog_policy_by_id: HashMap<&str, &DownstreamService> = catalog_policy_services
-        .iter()
-        .map(|service| (service.id.as_str(), service))
-        .collect();
-
     let all_endpoints: Vec<ServiceEndpoint> = if endpoint_service_ids.is_empty() {
         vec![]
     } else {
@@ -1764,7 +1770,7 @@ async fn load_user_tools_with_grants(
         let catalog_policy = us
             .catalog_service_id
             .as_deref()
-            .and_then(|id| catalog_policy_by_id.get(id).copied());
+            .and_then(|id| catalogs.get(id));
         // Hidden model infrastructure must not leak through ordinary tools or
         // unavailable-connection diagnostics, even for stale own-key bindings.
         if catalog_policy.is_some_and(crate::services::platform_key_service::model_only) {
@@ -1901,6 +1907,14 @@ async fn load_user_tools_with_grants(
                         &[row],
                         catalog_policy.map(|catalog| catalog.slug.as_str()),
                     ));
+            }
+            if let Some(catalog_rows) = eps_by_svc.get(catalog_id) {
+                super::raw_attachment_tool::rebind_catalog_operations(
+                    &mut published,
+                    catalog_rows,
+                    catalog_policy,
+                    user_spec_url,
+                );
             }
         }
         if let Some(catalog) = catalog_policy {
@@ -2053,7 +2067,7 @@ fn stored_service_endpoints_to_mcp(
     endpoints
 }
 
-fn service_endpoint_durable_metadata(
+pub(crate) fn service_endpoint_durable_metadata(
     eps: &[&ServiceEndpoint],
     catalog_slug: Option<&str>,
 ) -> HashMap<String, McpDurableEndpointMetadata> {
@@ -2123,9 +2137,9 @@ fn mark_catalog_operations(published: &mut ParsedMcpEndpoints, catalog_slug: &st
     }
 }
 
-struct ParsedMcpEndpoints {
-    endpoints: Vec<McpToolEndpoint>,
-    durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
+pub(crate) struct ParsedMcpEndpoints {
+    pub(crate) endpoints: Vec<McpToolEndpoint>,
+    pub(crate) durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
 }
 
 fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
@@ -2158,9 +2172,24 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
 async fn fetch_and_parse_user_spec(
     spec_url: &str,
     owner_id: &str,
+    user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let spec = api_docs_service::fetch_spec_json_scoped(spec_url, owner_id).await?;
-    let mut parsed = openapi_parser::parse_openapi_spec_for_url(&spec, spec_url)?;
+    let fetched = api_docs_service::fetch_spec_with_size_scoped(spec_url, owner_id).await?;
+    let spec = fetched.value;
+    let started = std::time::Instant::now();
+    let (mut parsed, budget_exhausted) =
+        openapi_parser::parse_openapi_spec_for_url_with_stats(&spec, spec_url)?;
+    let duration = started.elapsed();
+    if budget_exhausted || duration >= std::time::Duration::from_millis(100) {
+        tracing::info!(
+            user_service_id,
+            spec_bytes = fetched.byte_len,
+            endpoint_count = parsed.len(),
+            parse_ms = duration.as_millis() as u64,
+            budget_exhausted,
+            "Parsed user OpenAPI spec"
+        );
+    }
     let hosted = api_docs_service::hosted_catalog_spec_for_url(spec_url)?
         .filter(|hosted| hosted.as_ref() == spec.as_ref());
     if hosted.is_some() {
@@ -2290,7 +2319,7 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
-    match fetch_and_parse_user_spec(spec_url, owner_id).await {
+    match fetch_and_parse_user_spec(spec_url, owner_id, user_service_id).await {
         Ok(mut parsed) if !parsed.endpoints.is_empty() => {
             // A hosted catalog overlay is served from NyxID's own copy, never
             // fetched: it is as much a catalog contract as a stored row.
@@ -2351,6 +2380,13 @@ struct ResolvedUserService {
     executable: bool,
 }
 
+struct CallableUserServices {
+    selected: Vec<ResolvedUserService>,
+    shadowed_connections: usize,
+    // Classification and tool projection share the same live rows for this load.
+    catalogs: HashMap<String, DownstreamService>,
+}
+
 /// Load all callable UserServices for the user: personal + org-shared (where
 /// the membership allows proxy access). Filters out services with unsatisfied
 /// credentials unless they are node-routed with an online node.
@@ -2362,7 +2398,7 @@ async fn load_callable_user_services(
     node_scope: NodeScope<'_>,
     grants: &crate::services::platform_key_service::OwnerGrants,
     options: &UserToolLoadOptions<'_, '_>,
-) -> AppResult<(Vec<ResolvedUserService>, usize)> {
+) -> AppResult<CallableUserServices> {
     let providers = options.providers;
     let service_scope = options.service_scope;
     // -- Personal services --
@@ -2470,8 +2506,7 @@ async fn load_callable_user_services(
             .try_collect()
             .await?
     };
-    let catalog_map: HashMap<&str, &DownstreamService> =
-        catalogs.iter().map(|c| (c.id.as_str(), c)).collect();
+    let catalog_map: HashMap<_, _> = catalogs.into_iter().map(|c| (c.id.clone(), c)).collect();
 
     // Batch-load active API keys
     all_api_key_ids.sort_unstable();
@@ -2688,7 +2723,11 @@ async fn load_callable_user_services(
     if !include_non_executable {
         selected.retain(|candidate| candidate.executable);
     }
-    Ok((selected, shadowed_connections))
+    Ok(CallableUserServices {
+        selected,
+        shadowed_connections,
+        catalogs: catalog_map,
+    })
 }
 
 struct CredentialClassification {
@@ -2706,7 +2745,7 @@ struct CredentialClassification {
 fn platform_credential_classification(
     service: &UserService,
     principal: &str,
-    catalogs: &HashMap<&str, &DownstreamService>,
+    catalogs: &HashMap<String, DownstreamService>,
     providers: &HashMap<String, crate::models::provider_config::ProviderConfig>,
     grants: &crate::services::platform_key_service::OwnerGrants,
 ) -> Option<CredentialClassification> {
@@ -4199,8 +4238,16 @@ impl AutomaticReceipt {
     }
 }
 
-type ServiceApprovalWait =
-    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+type ServiceApprovalWait = Box<
+    dyn FnOnce(
+            Option<super::supervisor_write::Effect>,
+            String,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Option<super::supervisor_write::Permit>, String>,
+        > + Send
+        + Sync,
+>;
 
 pub struct PreparedProxyCall {
     /// Create the connected approval only after this exact action passes assistant admission.
@@ -4220,6 +4267,9 @@ pub struct PreparedProxyCall {
     endpoint_target: Option<Option<String>>,
     method: reqwest::Method,
     path: String,
+    /// Pre-policy literal path for generic proxy calls whose outbound `path`
+    /// was percent-encoded by `authorize_proxy_operation_fields`.
+    literal_path: Option<String>,
     query: Option<String>,
     parameter_headers: Vec<(String, String)>,
     server_owned_headers: Vec<(String, String)>,
@@ -4233,8 +4283,13 @@ pub struct PreparedProxyCall {
 impl PreparedProxyCall {
     pub(crate) fn defer_service_approval(
         &mut self,
-        wait: impl FnOnce() -> futures::future::BoxFuture<'static, Result<(), String>>
-        + Send
+        wait: impl FnOnce(
+            Option<super::supervisor_write::Effect>,
+            String,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Option<super::supervisor_write::Permit>, String>,
+        > + Send
         + Sync
         + 'static,
     ) {
@@ -4349,7 +4404,7 @@ impl PreparedProxyCall {
             &mut resolved.target,
             self.method.as_str(),
             &self.path,
-            None,
+            self.literal_path.as_deref(),
             self.query.as_deref(),
             self.body.as_deref().unwrap_or_default(),
             &headers,
@@ -4401,6 +4456,18 @@ impl PreparedProxyCall {
         self
     }
 
+    fn destination_canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
+        let canonical =
+            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        if let Some(literal) = self.literal_path.as_deref()
+            && crate::services::proxy_authorization::CanonicalPath::from_mcp_literal(literal)?
+                != canonical
+        {
+            return Err(AppError::BadRequest("Invalid proxy path".to_string()));
+        }
+        Ok(canonical)
+    }
+
     pub(crate) fn resolve_destination(
         &self,
         target: &mut proxy_service::ProxyTarget,
@@ -4411,8 +4478,7 @@ impl PreparedProxyCall {
         {
             return Ok(());
         }
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        let canonical = self.destination_canonical_path()?;
         crate::services::destination_routing::resolve_target(
             target,
             self.method.as_str(),
@@ -4426,8 +4492,7 @@ impl PreparedProxyCall {
         if target.service.destination_targets.is_empty() && target.target_id.is_none() {
             return Ok(());
         }
-        let canonical =
-            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?;
+        let canonical = self.destination_canonical_path()?;
         let (_, id) = crate::services::destination_routing::select_target(
             &target.service,
             self.method.as_str(),
@@ -4665,7 +4730,15 @@ impl PreparedProxyCall {
 
     pub(crate) fn canonical_path(&self) -> AppResult<super::proxy_authorization::CanonicalPath> {
         if self.is_generic_proxy_endpoint {
-            super::proxy_authorization::CanonicalPath::from_mcp_literal(&self.path)
+            let literal = self.literal_path.as_deref().unwrap_or(&self.path);
+            let canonical = super::proxy_authorization::CanonicalPath::from_mcp_literal(literal)?;
+            if self.literal_path.is_some()
+                && super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)?
+                    != canonical
+            {
+                return Err(AppError::BadRequest("Invalid proxy path".to_string()));
+            }
+            Ok(canonical)
         } else {
             super::proxy_authorization::CanonicalPath::from_mcp_built(&self.path)
         }
@@ -4743,6 +4816,24 @@ impl PreparedProxyCall {
     }
 
     fn carries_override(&self, exact: bool) -> bool {
+        Self::request_carries_override(
+            &self.method,
+            self.parameter_headers.iter().map(|(name, _)| name.as_str()),
+            self.query.as_deref(),
+            self.body.as_deref(),
+            self.body_content_type.as_deref().unwrap_or_default(),
+            exact,
+        )
+    }
+
+    fn request_carries_override<'a>(
+        method: &reqwest::Method,
+        mut header_names: impl Iterator<Item = &'a str>,
+        query: Option<&str>,
+        body: Option<&[u8]>,
+        content_type: &str,
+        exact: bool,
+    ) -> bool {
         fn normalized(key: &str) -> String {
             key.split(|c: char| c.is_control() || c == '[')
                 .next()
@@ -4755,7 +4846,7 @@ impl PreparedProxyCall {
                 })
                 .collect()
         }
-        let sent = self.method.as_str();
+        let sent = method.as_str();
         let override_field = |key: &str, value: Option<&str>| {
             let key = normalized(key);
             if key.starts_with("_method") || key == "_httpmethod" {
@@ -4793,19 +4884,13 @@ impl PreparedProxyCall {
                 })
             })
         };
-        let content_type = self.body_content_type.as_deref().unwrap_or_default();
         let sent_as_json = super::content_type::is_json_content_type(content_type);
         let sent_as_form = content_type
             .to_ascii_lowercase()
             .contains("application/x-www-form-urlencoded");
-        self.parameter_headers
-            .iter()
-            .any(|(name, _)| override_header(name))
-            || self
-                .query
-                .as_deref()
-                .is_some_and(|query| form(query.as_bytes()))
-            || self.body.as_deref().is_some_and(|body| {
+        header_names.any(override_header)
+            || query.is_some_and(|query| form(query.as_bytes()))
+            || body.is_some_and(|body| {
                 // An empty body carries nothing.
                 if body.iter().all(u8::is_ascii_whitespace) {
                     false
@@ -4831,42 +4916,17 @@ pub(crate) fn http_carries_method_override(
     let Ok(method) = reqwest::Method::from_bytes(method.as_bytes()) else {
         return true;
     };
-    PreparedProxyCall {
-        lark_message: None,
-        managed_base: None,
-        base_attachment_read: None,
-        image_publication: None,
-        attachment_binding: None,
-        resource_source: None,
-        service_approval: None,
-        channel_guest_approval: None,
-        automatic_receipt: None,
-        async_submission: None,
-        async_continuation: None,
-        acknowledgement_id: None,
-        endpoint_target: None,
-        method,
-        path: String::new(),
-        query: query.map(str::to_owned),
-        parameter_headers: headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.to_string(),
-                    value.to_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect(),
-        server_owned_headers: Vec::new(),
-        body: Some(bytes::Bytes::copy_from_slice(body)),
-        body_content_type: headers
+    PreparedProxyCall::request_carries_override(
+        &method,
+        headers.keys().map(|name| name.as_str()),
+        query,
+        Some(body),
+        headers
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-        is_generic_proxy_endpoint: true,
-        approval_metadata: Default::default(),
-    }
-    .carries_override(true)
+            .unwrap_or_default(),
+        true,
+    )
 }
 
 /// Build and authorize the exact request before any approval, billing, node,
@@ -4921,7 +4981,7 @@ fn prepare_proxy_tool_call_inner(
             return Err(AppError::WorkspaceDestinationsNotActivated);
         }
     }
-    let path = if service.proxy_operation_policy.is_some() {
+    let (path, literal_path) = if service.proxy_operation_policy.is_some() {
         let canonical_path = if is_generic_proxy_endpoint {
             crate::services::proxy_authorization::CanonicalPath::from_mcp_literal(&path)?
         } else {
@@ -4954,9 +5014,9 @@ fn prepare_proxy_tool_call_inner(
                 ));
             }
         }
-        forwarding_path
+        (forwarding_path, is_generic_proxy_endpoint.then_some(path))
     } else {
-        path
+        (path, None)
     };
 
     let mut body = body;
@@ -4992,6 +5052,7 @@ fn prepare_proxy_tool_call_inner(
         .then(|| endpoint.target_id.clone()),
         method,
         path,
+        literal_path,
         query,
         parameter_headers,
         server_owned_headers: Vec::new(),
@@ -5061,6 +5122,11 @@ pub fn prepare_chat_proxy_tool_call<'a>(
             super::raw_attachment_tool::uses_handle(db, chat, service, endpoint, args).await?
         {
             let materialized = super::raw_attachment_tool::materialize(db, keys, validated).await?;
+            if materialized.body.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Resolved attachment content is empty; no file was uploaded".into(),
+                ));
+            }
             let mut route = endpoint.clone();
             route.request_content_type = None;
             route.request_body_schema = None;
@@ -5305,6 +5371,12 @@ fn build_request_body(
                         request_content_type_or_default(endpoint)
                     ))
                 })?;
+
+            if decoded.is_empty() {
+                return Err(AppError::BadRequest(format!(
+                    "Binary upload body in `{body_field_name}` must not be empty; no file was uploaded. Supply non-empty base64 file bytes, or use `attachment_id` when uploading a chat attachment."
+                )));
+            }
 
             Ok(Some(bytes::Bytes::from(decoded)))
         }
@@ -6134,11 +6206,16 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
                     endpoint.attachment_input,
                     Some(super::lark_attachment_tool::Projection::Stored(_))
                 ) && matches!(response.origin, ToolResponseOrigin::Downstream)
-                {
-                    super::lark_attachment_tool::validate_response(
+                    && let Err(error) = super::lark_attachment_tool::validate_response(
                         response.status,
                         &response.text,
-                    )?;
+                    )
+                {
+                    return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                        status: response.wire_downstream_status().unwrap_or(response.status),
+                        error_code: "response_validation_failed",
+                        error,
+                    });
                 }
                 Ok(McpToolExecutionOutcome::Response(response))
             }
@@ -6191,12 +6268,16 @@ pub struct ToolResponse {
     html_error_page: bool,
     origin: ToolResponseOrigin,
     body_error: Option<ToolResponseBodyError>,
+    raw_downstream_status: Option<u16>,
+    product_error_code: Option<&'static str>,
+    receipt_body_error_code: Option<&'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum ToolResponseBodyError {
     TooLarge,
     MalformedUtf8,
+    SupervisorWriteUnconfirmed,
 }
 
 #[derive(Debug)]
@@ -6217,6 +6298,9 @@ impl ToolResponse {
             html_error_page: false,
             origin: ToolResponseOrigin::Downstream,
             body_error: None,
+            raw_downstream_status: Some(status),
+            product_error_code: None,
+            receipt_body_error_code: None,
         }
     }
 
@@ -6233,6 +6317,20 @@ impl ToolResponse {
             html_error_page: false,
             origin: ToolResponseOrigin::AssistantPolicy,
             body_error: None,
+            raw_downstream_status: None,
+            product_error_code: None,
+            receipt_body_error_code: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_policy_refusal_for_test(
+        status: u16,
+        refusal: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            status,
+            ..Self::policy_refusal(refusal)
         }
     }
 
@@ -6246,6 +6344,50 @@ impl ToolResponse {
 
     pub(crate) fn is_policy_refusal(&self) -> bool {
         matches!(self.origin, ToolResponseOrigin::AssistantPolicy)
+    }
+
+    pub(crate) fn is_supervisor_write_unconfirmed(&self) -> bool {
+        self.body_error == Some(ToolResponseBodyError::SupervisorWriteUnconfirmed)
+    }
+
+    /// Exact HTTP wire status received from the downstream service, kept
+    /// independent of synthetic receipt overrides and always `None` for
+    /// server-authored policy refusals.
+    pub(crate) fn wire_downstream_status(&self) -> Option<u16> {
+        if self.is_policy_refusal() {
+            None
+        } else {
+            self.raw_downstream_status
+        }
+    }
+
+    /// Closed allowlisted product error code extracted from the raw non-2xx
+    /// downstream JSON body before any response-text projection.
+    pub(crate) fn product_error_code(&self) -> Option<&'static str> {
+        if self.is_policy_refusal() {
+            None
+        } else {
+            self.product_error_code
+        }
+    }
+
+    /// Closed body-handling failure code when a wire status line was received
+    /// but the response body failed size, UTF-8, or receipt checks.
+    pub(crate) fn response_body_error_code(&self) -> Option<&'static str> {
+        if self.is_policy_refusal() {
+            return None;
+        }
+        if let Some(code) = self.receipt_body_error_code {
+            return Some(code);
+        }
+        match self.body_error {
+            Some(ToolResponseBodyError::TooLarge) => Some("response_body_too_large"),
+            Some(ToolResponseBodyError::MalformedUtf8) => Some("response_body_malformed"),
+            Some(ToolResponseBodyError::SupervisorWriteUnconfirmed) => {
+                Some("response_validation_failed")
+            }
+            None => None,
+        }
     }
 
     fn has_html_error_page(&self) -> bool {
@@ -6332,6 +6474,9 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 }
 
 pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]) -> ToolResponse {
+    let is_html = html_error_page(status, content_type);
+    let product_error_code =
+        super::service_tool_outcome::safe_downstream_error_code(status, is_html, body);
     ToolResponse {
         provider_detail: None,
         resources: None,
@@ -6339,9 +6484,12 @@ pub(crate) fn tool_response(status: u16, content_type: Option<&str>, body: &[u8]
         status,
         text: String::from_utf8_lossy(body).to_string(),
         media: tool_media(status, content_type, body),
-        html_error_page: html_error_page(status, content_type),
+        html_error_page: is_html,
         origin: ToolResponseOrigin::Downstream,
         body_error: None,
+        raw_downstream_status: Some(status),
+        product_error_code,
+        receipt_body_error_code: None,
     }
 }
 
@@ -6373,6 +6521,12 @@ fn owned_tool_response(
             }
         }
     };
+    let is_html = html_error_page(status, content_type);
+    let product_error_code = if body_error.is_none() {
+        super::service_tool_outcome::safe_downstream_error_code(status, is_html, text.as_bytes())
+    } else {
+        None
+    };
     ToolResponse {
         provider_detail: None,
         resources: None,
@@ -6380,14 +6534,22 @@ fn owned_tool_response(
         status,
         text,
         media: None,
-        html_error_page: html_error_page(status, content_type),
+        html_error_page: is_html,
         origin: ToolResponseOrigin::Downstream,
         body_error,
+        raw_downstream_status: Some(status),
+        product_error_code,
+        receipt_body_error_code: None,
     }
 }
 
 pub enum McpToolExecutionOutcome {
     Response(ToolResponse),
+    ProviderResponseBodyError {
+        status: u16,
+        error_code: &'static str,
+        error: AppError,
+    },
     ProviderOutcomeUnknown(AppError),
     ProviderUnreachable(AppError),
 }
@@ -6396,7 +6558,9 @@ impl McpToolExecutionOutcome {
     pub(crate) fn into_response(self) -> AppResult<ToolResponse> {
         match self {
             Self::Response(response) => Ok(response),
-            Self::ProviderOutcomeUnknown(error) | Self::ProviderUnreachable(error) => Err(error),
+            Self::ProviderResponseBodyError { error, .. }
+            | Self::ProviderOutcomeUnknown(error)
+            | Self::ProviderUnreachable(error) => Err(error),
         }
     }
 }
@@ -6435,14 +6599,25 @@ async fn read_bounded_tool_body(
     Ok((bytes, received))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn collect_node_stream_response(
     stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
     limit: Option<usize>,
 ) -> AppResult<(u16, Vec<(String, String)>, Vec<u8>, usize)> {
+    collect_node_stream_response_with_status(stream, limit)
+        .await
+        .map_err(|(_, error)| error)
+}
+
+async fn collect_node_stream_response_with_status(
+    stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
+    limit: Option<usize>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, usize), (Option<u16>, AppError)> {
     let mut stream = stream.into();
     use crate::services::node_ws_manager::StreamChunk;
 
     let mut status = 200u16;
+    let mut seen_status = None;
     let mut headers = Vec::new();
     let mut body = Vec::new();
     let mut received = 0usize;
@@ -6453,6 +6628,7 @@ async fn collect_node_stream_response(
                 headers: stream_headers,
             } => {
                 status = stream_status;
+                seen_status = Some(stream_status);
                 headers = stream_headers;
             }
             StreamChunk::Data(data) => {
@@ -6469,15 +6645,17 @@ async fn collect_node_stream_response(
             StreamChunk::End => return Ok((status, headers, body, received)),
             StreamChunk::Error(error) => {
                 tracing::error!(%error, "Node stream failed after provider dispatch");
-                return Err(AppError::Internal(
-                    "Node stream failed after provider dispatch".to_string(),
+                return Err((
+                    seen_status,
+                    AppError::Internal("Node stream failed after provider dispatch".to_string()),
                 ));
             }
         }
     }
 
-    Err(AppError::Internal(
-        "Node stream closed before its terminal frame".to_string(),
+    Err((
+        seen_status,
+        AppError::Internal("Node stream closed before its terminal frame".to_string()),
     ))
 }
 
@@ -6503,9 +6681,10 @@ struct NodeFileResponse {
 async fn collect_file_node_stream_response(
     stream: impl Into<crate::services::node_ws_manager::NodeProxyStream>,
     ordinary_limit: Option<usize>,
-) -> AppResult<NodeFileResponse> {
+) -> Result<NodeFileResponse, (Option<u16>, AppError)> {
     use crate::services::node_ws_manager::StreamChunk;
     let mut stream = stream.into();
+    let mut seen_status = None;
     let mut result = NodeFileResponse {
         received: 0,
         status: 200,
@@ -6517,6 +6696,7 @@ async fn collect_file_node_stream_response(
         match chunk {
             StreamChunk::Start { status, headers } => {
                 result.status = status;
+                seen_status = Some(status);
                 result.headers = headers;
                 let mime = header_value(&result.headers, "content-type").unwrap_or_default();
                 if super::assistant_tool_files::candidate(status, mime)
@@ -6547,14 +6727,16 @@ async fn collect_file_node_stream_response(
             StreamChunk::End => return Ok(result),
             StreamChunk::Error(error) => {
                 tracing::error!(%error,"Node stream failed after provider dispatch");
-                return Err(AppError::Internal(
-                    "Node stream failed after provider dispatch".into(),
+                return Err((
+                    seen_status,
+                    AppError::Internal("Node stream failed after provider dispatch".into()),
                 ));
             }
         }
     }
-    Err(AppError::Internal(
-        "Node stream closed before its terminal frame".into(),
+    Err((
+        seen_status,
+        AppError::Internal("Node stream closed before its terminal frame".into()),
     ))
 }
 
@@ -7188,14 +7370,53 @@ async fn execute_tool_resolved_inner(
                 ToolResponse::policy_refusal(refusal),
             ));
         }
-        if let Some(wait) = deferred
-            && let Err(message) = wait().await
+        let supervisor_permit = if let Some(wait) = deferred {
+            let effect = if node_route.is_none()
+                && prepared.managed_base.is_none()
+                && prepared.attachment_binding.is_none()
+                && prepared.async_submission.is_none()
+                && prepared.async_continuation.is_none()
+                && prepared.server_owned_headers.is_empty()
+            {
+                super::supervisor_write::effect(
+                    catalog_service_slug.unwrap_or_default(),
+                    prepared.method.as_str(),
+                    &prepared.path,
+                    prepared.query(),
+                    prepared.body.as_deref().unwrap_or_default(),
+                    !prepared.parameter_headers.is_empty(),
+                )
+            } else {
+                None
+            };
+            match wait(effect, target.base_url.clone()).await {
+                Ok(permit) => permit,
+                Err(message) => {
+                    return Ok(McpToolExecutionOutcome::Response(
+                        ToolResponse::policy_refusal(message),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if target
+            .execution_request
+            .as_ref()
+            .is_some_and(|c| c.supervisor().is_some())
+            && supervisor_permit.is_none()
         {
-            return Ok(McpToolExecutionOutcome::Response(
-                ToolResponse::policy_refusal(message),
+            return Err(AppError::Forbidden(
+                "The independent original-chat write decision is required".into(),
+            ));
+        }
+        if supervisor_permit.is_some() && decision.admission.is_none() {
+            return Err(AppError::Forbidden(
+                "Exact write admission is unavailable".into(),
             ));
         }
         if let Some(mut admission) = decision.admission {
+            admission.bind_supervisor(supervisor_permit);
             if let Some(watch) = prepared.async_submission.as_deref() {
                 admission.bind_async_submission(db, watch, &target).await?;
             }
@@ -7272,6 +7493,7 @@ async fn execute_tool_resolved_inner(
             endpoint_target: _,
             method,
             path,
+            literal_path: _,
             query,
             parameter_headers,
             mut server_owned_headers,
@@ -7315,7 +7537,7 @@ async fn execute_tool_resolved_inner(
         )?;
 
         // Build identity headers if configured on the service (CR-8)
-        let mut identity_headers = Vec::new();
+        let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
         if target.service.identity_propagation_mode != "none" {
             // Resolve the propagation principal — a human user OR a service account.
             // MCP tool calls are reachable by SA tokens (authenticate_mcp accepts
@@ -7358,7 +7580,7 @@ async fn execute_tool_resolved_inner(
                     .await
                     {
                         Ok(assertion) => {
-                            identity_headers.push(("X-NyxID-Identity-Token".to_string(), assertion));
+                            identity_headers.push_secret(("X-NyxID-Identity-Token".to_string(), assertion));
                         }
                         Err(e) => {
                             tracing::warn!(
@@ -7423,7 +7645,7 @@ async fn execute_tool_resolved_inner(
                 catalog_service_slug,
                 Some(&exec_ctx.delegation_restrictions),
             ) {
-                Ok(token) => identity_headers.push(("X-NyxID-Delegation-Token".into(), token)),
+                Ok(token) => identity_headers.push_secret(("X-NyxID-Delegation-Token".into(), token)),
                 Err(_) => tracing::warn!(service_id = %service.service_id,
                     "Failed to generate delegation token for MCP tool"),
             }
@@ -7765,9 +7987,9 @@ async fn execute_tool_resolved_inner(
                         admission.receipt(db, chat, assistant_auto).await;
                     }
                 }
-                Ok(McpToolExecutionOutcome::Response(tool_response(
-                    status.tool, Some("application/json"), &text,
-                )))
+                let mut response = tool_response(status.tool, Some("application/json"), &text);
+                response.raw_downstream_status = evidence.status();
+                Ok(McpToolExecutionOutcome::Response(response))
             }).await;
         }
         if let Some(base)=managed_base.as_ref() {
@@ -7812,7 +8034,7 @@ async fn execute_tool_resolved_inner(
         if let Some(ref nr) = node_route {
             let method_str = method.to_string();
 
-            let base_headers = req_headers
+            let base_headers: crate::models::default_request_header::SecretHeaders = req_headers
                 .iter()
                 .filter_map(|(name, value)| {
                     value
@@ -7820,7 +8042,8 @@ async fn execute_tool_resolved_inner(
                         .ok()
                         .map(|value| (name.to_string(), value.to_string()))
                 })
-                .collect();
+                .collect::<Vec<_>>()
+                .into();
             super::destination_routing::validate_node_outbound_destination(
                 &target,
                 method.as_str(),
@@ -8020,7 +8243,7 @@ async fn execute_tool_resolved_inner(
                         let collected = if node_file_chat.is_some() {
                             collect_file_node_stream_response(rx, response_body_limit).await
                         } else {
-                            collect_node_stream_response(rx, response_body_limit).await
+                            collect_node_stream_response_with_status(rx, response_body_limit).await
                                 .map(|(status, headers, body, received)| NodeFileResponse {
                                     status, headers, body, received, reservation: None,
                                 })
@@ -8031,7 +8254,14 @@ async fn execute_tool_resolved_inner(
                                 super::llm_usage_service::warn_node_usage_encoding(&target.service.id, response.status, &response.headers);
                                 response
                             },
-                            Err(error) => return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(error)),
+                            Err((Some(status), error)) => {
+                                return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                                    status,
+                                    error_code: "response_body_read_failed",
+                                    error,
+                                });
+                            }
+                            Err((None, error)) => return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(error)),
                         };
                         box_mcp_forwarding(|| billing.settle(
                                 &metered,
@@ -8175,7 +8405,7 @@ async fn execute_tool_resolved_inner(
             caller_bearer,
             token_exchange_cache,
             cloud_response_cache,
-            server_owned_headers,
+            server_owned_headers.into(),
             billing_egress_permit,
             egress_guard.as_ref(),
             resource_proof.as_ref(),
@@ -8312,7 +8542,16 @@ async fn execute_tool_resolved_inner(
         }) };
         let read = if let Some((receipt_status, reason)) = cma_download_failed {
             let usage = mcp_artifact_usage(&[], 0, request_len, &target.service, &path, status);
-            Ok((ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason)), Some(usage)))
+            let mut receipt = ToolResponse::execution_receipt(receipt_status, super::assistant_tool_files::omitted(reason));
+            receipt.raw_downstream_status = Some(status);
+            if (200..300).contains(&status) {
+                receipt.receipt_body_error_code = Some(if reason == "file_exceeds_20_mib" {
+                    "response_body_too_large"
+                } else {
+                    "response_validation_failed"
+                });
+            }
+            Ok((receipt, Some(usage)))
         } else if let Some(agent) = cma_receipt_agent.filter(|_| (200..300).contains(&status) && is_sse) {
             match super::cma_operation::submission::read_receipt(
                 response.bytes_stream(), &agent, exec_ctx.response_body_limit.unwrap_or(64 * 1024),
@@ -8353,13 +8592,19 @@ async fn execute_tool_resolved_inner(
                     }
                 }
                 if let Some(name) = cma_mp4 {
-                    let (receipt_status, text) = if let Some(reservation) = file_reservation.take() {
-                        super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await
+                    let (receipt_status, text, oversized) = if let Some(reservation) = file_reservation.take() {
+                        let (receipt_status, text) = super::assistant_tool_files::retain_cma_mp4(db, encryption_keys, chat, &name, bytes, reservation).await;
+                        (receipt_status, text, false)
                     } else {
-                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"))
+                        (413, super::assistant_tool_files::omitted("file_exceeds_20_mib"), true)
                     };
+                    let mut receipt = ToolResponse::execution_receipt(receipt_status, text);
+                    receipt.raw_downstream_status = Some(status);
+                    if oversized {
+                        receipt.receipt_body_error_code = Some("response_body_too_large");
+                    }
                     let usage = mcp_artifact_usage(&[], received, request_len, &target.service, &path, status);
-                    return Ok((ToolResponse::execution_receipt(receipt_status, text), Some(usage)));
+                    return Ok((receipt, Some(usage)));
                 }
                 if file_reservation.is_some() {
                     let legacy_text = if std::str::from_utf8(&bytes).is_ok()
@@ -8441,12 +8686,24 @@ async fn execute_tool_resolved_inner(
                     decode = error.is_decode(),
                     "Failed to read downstream response"
                 );
-                return Ok(McpToolExecutionOutcome::ProviderOutcomeUnknown(
-                    AppError::Internal("Failed to read downstream response".to_string()),
-                ));
+                return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                    status,
+                    error_code: "response_body_read_failed",
+                    error: AppError::Internal("Failed to read downstream response".to_string()),
+                });
             }
         };
         response.html_error_page = html_error_page(status, Some(&response_mime));
+        if response.product_error_code.is_none()
+            && response.body_error.is_none()
+            && response.receipt_body_error_code.is_none()
+        {
+            response.product_error_code = super::service_tool_outcome::safe_downstream_error_code(
+                status,
+                response.html_error_page,
+                response.text.as_bytes(),
+            );
+        }
         box_mcp_forwarding(|| billing.settle(
                 &metered,
                 raw_usage.unwrap_or_else(|| mcp_platform_usage_for_path(
@@ -8461,12 +8718,40 @@ async fn execute_tool_resolved_inner(
             ))
             .await?;
 
-        destination_audit.complete(status);
-        if lark_fields {
-            super::lark_attachment_tool::validate_field_response(status, &response.text)?;
+        if egress_guard.as_ref().is_some_and(|guard| guard.has_supervisor()) {
+            use super::supervisor_write::{ProviderResult, provider_result};
+            match provider_result(&path, status, response.text.as_bytes()) {
+                ProviderResult::Succeeded => {}
+                ProviderResult::Rejected => {
+                    response.body_error = Some(ToolResponseBodyError::SupervisorWriteUnconfirmed);
+                    response.text = format!("The provider rejected this write (HTTP {status}); this attempt is not confirmed as successful. An independent read reports observed state only. Do not repeat the write.");
+                }
+                ProviderResult::Unconfirmed => {
+                    response.body_error = Some(ToolResponseBodyError::SupervisorWriteUnconfirmed);
+                    response.text = format!("The provider response (HTTP {status}) did not confirm this exact record update. The write outcome and final row state are unconfirmed. Do not repeat the write.");
+                }
+            }
         }
-        if attachment_binding.is_some() && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_))) {
-            super::lark_attachment_tool::validate_response(status, &response.text)?;
+
+        destination_audit.complete(status);
+        if lark_fields
+            && let Err(error) = super::lark_attachment_tool::validate_field_response(status, &response.text)
+        {
+            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                status,
+                error_code: "response_validation_failed",
+                error,
+            });
+        }
+        if attachment_binding.is_some()
+            && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_)))
+            && let Err(error) = super::lark_attachment_tool::validate_response(status, &response.text)
+        {
+            return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
+                status,
+                error_code: "response_validation_failed",
+                error,
+            });
         }
         request_audit.response(status).await;
         if (200..300).contains(&status)
@@ -9407,6 +9692,20 @@ pub async fn unpublished_tool(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn supervisor_unconfirmed_outcome_preserves_wire_status_and_response_validation_failure() {
+        let mut response = super::tool_response(200, Some("application/json"), br#"{"code":999}"#);
+        response.body_error = Some(super::ToolResponseBodyError::SupervisorWriteUnconfirmed);
+        assert!(response.is_supervisor_write_unconfirmed());
+        assert!(!response.is_policy_refusal());
+        assert_eq!(response.wire_downstream_status(), Some(200));
+        assert_eq!(
+            response.response_body_error_code(),
+            Some("response_validation_failed")
+        );
+        assert_eq!(response.product_error_code(), None);
+    }
+
+    #[test]
     fn structured_policy_origin_cannot_be_inferred_from_downstream_json() {
         let refusal = serde_json::json!({"error":"acknowledgement_required","acknowledgement_id":"server-card"});
         let downstream = super::tool_response(
@@ -10285,6 +10584,338 @@ mod tests {
                 prepare_exact_proxy_tool_call(&service, &endpoint, &args, None),
                 Err(AppError::NotFound(_))
             ));
+        }
+    }
+
+    #[test]
+    fn generic_proxy_policy_encoded_paths_preserve_canonical_scope_effects_and_admission() {
+        use crate::models::agent_operation_scope::{
+            AgentOperationScope, OperationScopes, ScopedOperation,
+        };
+        use crate::services::google_workspace::GoogleProduct;
+        use nyxid_permissions::{ValueRule, values::InputRules};
+        use std::collections::BTreeMap;
+
+        let mut service = make_service("drive-svc", "Google Drive", "api-google-drive", vec![]);
+        service.is_generic_proxy = true;
+        service.proxy_operation_policy = Some(GoogleProduct::Drive.operation_policy().unwrap());
+        service.durable_endpoint_metadata.insert(
+            GENERIC_PROXY_ENDPOINT_ID.to_string(),
+            McpDurableEndpointMetadata {
+                generic_spec_key: Some("google-drive"),
+                ..Default::default()
+            },
+        );
+        let generic = build_generic_proxy_endpoint("Google Drive");
+
+        for (method, raw_path, expected_wire, expected_policy, expected_destructive) in [
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/A1:E2",
+                "v4/spreadsheets/book/values/A1%3AE2",
+                "/v4/spreadsheets/book/values/A1:E2",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/费用!A1:Q3",
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+                "/v4/spreadsheets/book/values/费用!A1:Q3",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/跟进",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B",
+                "/v4/spreadsheets/book/values/跟进",
+                false,
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/'Sheet'!A1:E2",
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                "/v4/spreadsheets/book/values/'Sheet'!A1:E2",
+                false,
+            ),
+            (
+                "PUT",
+                "/v4/spreadsheets/book/values/A1:E2",
+                "v4/spreadsheets/book/values/A1%3AE2",
+                "/v4/spreadsheets/book/values/A1:E2",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append?insertDataOption=INSERT_ROWS",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+                "/v4/spreadsheets/book/values/Sheet1!A1:append",
+                false,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/跟进:append",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+                "/v4/spreadsheets/book/values/跟进:append",
+                true,
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/跟进:append?insertDataOption=INSERT_ROWS",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+                "/v4/spreadsheets/book/values/跟进:append",
+                false,
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &generic,
+                &serde_json::json!({"method": method, "path": raw_path}),
+            )
+            .unwrap_or_else(|err| panic!("{method} {raw_path}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            let canonical = prepared.canonical_path().unwrap_or_else(|err| {
+                panic!("canonical_path failed for {method} {raw_path}: {err}")
+            });
+            assert_eq!(canonical.as_policy_path(), expected_policy);
+            assert_eq!(
+                prepared.operation_scope_path().unwrap().as_policy_path(),
+                expected_policy
+            );
+            assert_eq!(
+                prepared.effects().destructive,
+                expected_destructive,
+                "destructive classification mismatch for {method} {raw_path}"
+            );
+            let admitted = crate::services::execution_permission_dispatch::effect_path(
+                &prepared.path,
+                Some(GENERIC_PROXY_ENDPOINT_ID),
+                None,
+                prepared.literal_path.as_deref(),
+            )
+            .unwrap()
+            .expect("policy-encoded generic MCP path must retain canonical admission identity");
+            assert_eq!(admitted, canonical);
+            assert!(
+                crate::services::execution_permission_dispatch::effect_path(
+                    &format!("{}-tampered", prepared.path),
+                    Some(GENERIC_PROXY_ENDPOINT_ID),
+                    None,
+                    prepared.literal_path.as_deref(),
+                )
+                .is_err(),
+                "mismatched wire and literal paths must be refused"
+            );
+        }
+
+        // Operation scopes + exact input limits must work on policy-encoded generic paths.
+        let rule = crate::services::proxy_authorization::rule_from_endpoint(
+            "GET",
+            "/v4/spreadsheets/{spreadsheetId}/values/{range}",
+            Some(&serde_json::json!([
+                {"name": "spreadsheetId", "in": "path", "required": true},
+                {"name": "range", "in": "path", "required": true, "x-nyxid-path-constraint": "sheets_a1_range"}
+            ])),
+        )
+        .unwrap();
+        let scopes = OperationScopes::from([(
+            "drive-svc".to_string(),
+            AgentOperationScope {
+                revision: 1,
+                catalog_service_id: None,
+                operations: vec![ScopedOperation {
+                    endpoint_id: None,
+                    rule,
+                    inputs: Some(InputRules {
+                        path: BTreeMap::from([(
+                            "range".to_string(),
+                            ValueRule::Exact {
+                                value: serde_json::json!("费用!A1:Q3"),
+                            },
+                        )]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            },
+        )]);
+        let allowed = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v4/spreadsheets/book/values/费用!A1:Q3"}),
+        )
+        .unwrap();
+        allowed
+            .authorize_agent_operations(&scopes, &service, &generic)
+            .expect("matching literal Chinese range must pass generic operation scope");
+        let denied = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v4/spreadsheets/book/values/费用!A1:Q4"}),
+        )
+        .unwrap();
+        assert!(
+            denied
+                .authorize_agent_operations(&scopes, &service, &generic)
+                .is_err(),
+            "different range must be refused by generic operation scope"
+        );
+
+        // Caller-supplied percent signs remain refused for literal MCP generic paths.
+        for encoded in [
+            "/v4/spreadsheets/book/values/A1%3AE2",
+            "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8!A1:Q3",
+            "/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            "/v4/spreadsheets/book/values/A1%253AE2",
+        ] {
+            let Err(err) = prepare_proxy_tool_call(
+                &service,
+                &generic,
+                &serde_json::json!({"method": "GET", "path": encoded}),
+            ) else {
+                panic!("percent-encoded generic MCP path must remain rejected: {encoded}");
+            };
+            assert!(
+                matches!(err, AppError::BadRequest(ref msg) if msg == "Invalid proxy path"),
+                "unexpected error for {encoded}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_proxy_non_policy_encoded_path_preserves_destination_routing() {
+        use crate::models::downstream_service::{
+            ProxyOperationPolicy, ProxyOperationRule, ProxyPathConstraint,
+        };
+        use std::collections::BTreeMap;
+
+        let mut service = make_service("files-svc", "Files", "files-svc", vec![]);
+        service.is_generic_proxy = true;
+        service.proxy_operation_policy = None;
+        let generic = build_generic_proxy_endpoint("Files");
+
+        let prepared = prepare_proxy_tool_call(
+            &service,
+            &generic,
+            &serde_json::json!({"method": "GET", "path": "/v1/files/a%20b"}),
+        )
+        .expect("non-policy generic proxy call with %20 should prepare");
+        assert_eq!(prepared.path, "v1/files/a%20b");
+        assert!(prepared.literal_path.is_none());
+
+        let mut downstream = crate::models::downstream_service::test_helpers::dummy_service();
+        downstream.auth_method = "bearer".into();
+        downstream.base_url = "https://api.example.test".into();
+        downstream.destination_targets =
+            BTreeMap::from([("files".into(), "https://files.example.test".into())]);
+        downstream.proxy_operation_policy = Some(ProxyOperationPolicy {
+            rules: vec![ProxyOperationRule {
+                method: "GET".into(),
+                target_id: Some("files".into()),
+                path_template: "/v1/files/{path}".into(),
+                path_parameter_constraints: BTreeMap::from([(
+                    "path".into(),
+                    ProxyPathConstraint::MultiSegment,
+                )]),
+            }],
+        });
+
+        let mut target = proxy_service::ProxyTarget {
+            apex_binding: None,
+            catalog_is_public: false,
+            catalog_slug: None,
+            execution_request: None,
+            execution_permission: None,
+            credential_deferred: false,
+            workspace_destinations_pending: false,
+            target_id: None,
+            base_url: downstream.base_url.clone(),
+            auth_method: downstream.auth_method.clone(),
+            auth_key_name: downstream.auth_key_name.clone(),
+            credential: Default::default(),
+            service: downstream,
+            catalog_default_headers: Default::default(),
+            user_service_default_headers: Vec::new(),
+            ws_frame_injections: Vec::new(),
+            connection_id: None,
+        };
+
+        prepared
+            .resolve_destination(&mut target)
+            .expect("non-policy generic MCP call with %20 must resolve destination");
+        assert_eq!(target.target_id.as_deref(), Some("files"));
+        assert_eq!(target.base_url, "https://files.example.test");
+        prepared
+            .validate_destination(&target)
+            .expect("non-policy generic MCP call with %20 must validate destination");
+    }
+
+    #[test]
+    fn typed_sheets_mcp_handles_colons_quoted_and_utf8_ranges() {
+        use crate::services::google_workspace::GoogleProduct;
+
+        let mut service = make_service("drive-svc", "Google Drive", "api-google-drive", vec![]);
+        service.proxy_operation_policy = Some(GoogleProduct::Drive.operation_policy().unwrap());
+
+        let get_ep = google_editor_endpoint("api-google-drive", "sheets_get_values");
+        for (range, expected_wire) in [
+            ("A1:E2", "v4/spreadsheets/book/values/A1%3AE2"),
+            (
+                "费用!A1:Q3",
+                "v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+            ),
+            ("跟进", "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B"),
+            (
+                "'Sheet'!A1:E2",
+                "v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &get_ep,
+                &serde_json::json!({"spreadsheetId": "book", "range": range}),
+            )
+            .unwrap_or_else(|err| panic!("sheets_get_values {range}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            assert_eq!(
+                prepared.canonical_path().unwrap().as_policy_path(),
+                format!("/v4/spreadsheets/book/values/{range}")
+            );
+        }
+
+        let append_ep = google_editor_endpoint("api-google-drive", "sheets_append_values");
+        for (range, expected_wire) in [
+            (
+                "Sheet1!A1",
+                "v4/spreadsheets/book/values/Sheet1%21A1:append",
+            ),
+            (
+                "跟进",
+                "v4/spreadsheets/book/values/%E8%B7%9F%E8%BF%9B:append",
+            ),
+        ] {
+            let prepared = prepare_proxy_tool_call(
+                &service,
+                &append_ep,
+                &serde_json::json!({
+                    "spreadsheetId": "book",
+                    "range": range,
+                    "valueInputOption": "RAW",
+                    "body": {"values": [["row"]]}
+                }),
+            )
+            .unwrap_or_else(|err| panic!("sheets_append_values {range}: {err}"));
+            assert_eq!(prepared.path, expected_wire);
+            assert_eq!(
+                prepared.canonical_path().unwrap().as_policy_path(),
+                format!("/v4/spreadsheets/book/values/{range}:append")
+            );
         }
     }
 
@@ -11923,6 +12554,31 @@ mod tests {
         assert!(!prepared("Body=please+remove+it&To=1"));
     }
 
+    #[tokio::test]
+    async fn mounted_spec_lists_operation_with_a_partially_resolved_body() {
+        use serde_json::json;
+        let _cache_guard = crate::services::api_docs_service::SpecCacheTestGuard::acquire();
+        let url = "https://example.com/referenced-body.json";
+        let mut spec = json!({
+            "openapi": "3.0.3",
+            "paths": {"/entry": {"post": {"operationId": "save_entry",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/alias0"}}}}
+            }}}
+        });
+        for index in 0..24 {
+            spec[format!("alias{index}")] = json!({"$ref": format!("#/alias{}", index + 1)});
+        }
+        spec["alias24"] = json!({"type": "string"});
+        crate::services::api_docs_service::cache_test_spec(url, Some("owner"), spec);
+        let parsed = try_user_spec_endpoints(url, "owner", "service")
+            .await
+            .unwrap();
+        assert_eq!(parsed.endpoints.len(), 1);
+        let endpoint = &parsed.endpoints[0];
+        assert_eq!(endpoint.name, "save_entry");
+        assert!(endpoint.request_body_schema.as_ref().unwrap()["$ref"].is_string());
+    }
+
     /// A service that mounts NyxID's hosted overlay by URL gets it from the
     /// compiled overlay, as a catalog contract: its read-only POST searches
     /// are reads for guests.
@@ -12837,7 +13493,7 @@ mod tests {
             authorization_targets: None,
         };
 
-        let (visible_while_disabled, _) = load_callable_user_services(
+        let visible_while_disabled = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -12848,8 +13504,8 @@ mod tests {
         )
         .await
         .expect("load member-callable services");
-        assert_eq!(visible_while_disabled.len(), 1);
-        assert_eq!(visible_while_disabled[0].service.id, service_id);
+        assert_eq!(visible_while_disabled.selected.len(), 1);
+        assert_eq!(visible_while_disabled.selected[0].service.id, service_id);
 
         db.collection::<UserService>(USER_SERVICES)
             .update_one(
@@ -12859,7 +13515,7 @@ mod tests {
             .await
             .expect("enable admin-only policy");
 
-        let (hidden_while_enabled, _) = load_callable_user_services(
+        let hidden_while_enabled = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -12872,7 +13528,7 @@ mod tests {
         .expect("reload member-callable services after enabling policy");
 
         assert!(
-            hidden_while_enabled.is_empty(),
+            hidden_while_enabled.selected.is_empty(),
             "admin-only org services must not be advertised as callable to regular members"
         );
 
@@ -12884,7 +13540,7 @@ mod tests {
             .await
             .expect("disable admin-only policy");
 
-        let (visible_again, _) = load_callable_user_services(
+        let visible_again = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -12895,8 +13551,8 @@ mod tests {
         )
         .await
         .expect("reload member-callable services after disabling policy");
-        assert_eq!(visible_again.len(), 1);
-        assert_eq!(visible_again[0].service.id, service_id);
+        assert_eq!(visible_again.selected.len(), 1);
+        assert_eq!(visible_again.selected[0].service.id, service_id);
     }
 
     #[tokio::test]
@@ -17249,6 +17905,7 @@ mod tests {
                 service_category: "internal".to_string(),
                 requires_user_credential: false,
                 is_active: true,
+                deactivation_cleanup_pending_at: None,
                 created_by: "admin".to_string(),
                 caller_token_approved_destinations: Default::default(),
                 approved_private_base_url: None,

@@ -63,8 +63,12 @@ pub enum PersonalCommandReply {
     },
 }
 
-impl ChatLoginStatus {
-    pub(crate) fn text(self, entry: &EntryIdentity) -> AppResult<String> {
+pub(crate) trait ChatStatusText {
+    fn text(self, entry: &EntryIdentity) -> AppResult<String>;
+}
+
+impl ChatStatusText for ChatLoginStatus {
+    fn text(self, entry: &EntryIdentity) -> AppResult<String> {
         let chat = super::platform_chat_presentation::ChatPresentation::for_entry(entry)?;
         if chat != super::platform_chat_presentation::ChatPresentation::Telegram {
             return Ok(match self {
@@ -258,10 +262,14 @@ pub(crate) async fn fence_effect_in_session(
     }
 }
 
-impl ManagerCommandEffect {
+pub(crate) trait CommandEffectReply {
+    fn static_reply(&self) -> Option<PersonalCommandReply>;
+}
+
+impl CommandEffectReply for ManagerCommandEffect {
     /// Link bodies contain a one-use bearer and only exist in the current call.
     /// All other command prose is generated from typed committed metadata.
-    pub(crate) fn static_reply(&self) -> Option<PersonalCommandReply> {
+    fn static_reply(&self) -> Option<PersonalCommandReply> {
         Some(match self {
             Self::Link { .. } => return None,
             Self::Confirmed { .. } => PersonalCommandReply::Confirmed,
@@ -337,7 +345,7 @@ pub async fn execute(
         claim_id: uuid::Uuid::new_v4().to_string(),
     };
     let mut session = db.client().start_session().await?;
-    let result=session.start_transaction().and_run((db,key,audit_key,command,kind,lifecycle,claim), |session,(db,key,audit_key,command,kind,lifecycle,claim)| Box::pin(async move {
+    let result=session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run((db,key,audit_key,command,kind,lifecycle,claim), |session,(db,key,audit_key,command,kind,lifecycle,claim)| Box::pin(async move {
         let result:AppResult<_>=async {
             let update=command.update();
             if ingress::find_in_session(db,session,update).await?.is_some(){return Ok(None);}

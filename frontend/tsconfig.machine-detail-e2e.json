@@ -6,8 +6,6 @@
   "include": [
     "e2e/machine-detail.spec.ts",
     "e2e/machine-detail-fixtures.ts",
-    "e2e/remote-machines.spec.ts",
-    "playwright.machine-detail.config.ts",
-    "playwright.remote-machine.config.ts"
+    "playwright.machine-detail.config.ts"
   ]
 }

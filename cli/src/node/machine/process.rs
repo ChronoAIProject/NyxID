@@ -507,6 +507,16 @@ pub fn pin_cwd(command: &mut Command, directories: Vec<std::fs::File>) {
 mod tests {
     use super::*;
 
+    fn read_complete_pid(path: &std::path::Path) -> Option<i32> {
+        let text = std::fs::read_to_string(path).ok()?;
+        // `echo $$ > "$1"` creates the file before writing and terminates it
+        // with a newline; require the newline so an empty or partial file is
+        // never treated as ready.
+        text.ends_with('\n')
+            .then(|| text.trim().parse::<i32>().ok())
+            .flatten()
+    }
+
     #[tokio::test]
     async fn live_probe_sweeps_on_observation_and_timeout() {
         for ready in [true, false] {
@@ -516,20 +526,34 @@ mod tests {
             command
                 .args(["-c", "echo $$ > \"$1\"; exec /bin/sleep 30", "probe"])
                 .arg(&pid_file);
-            let result = probe_running(command, std::time::Duration::from_millis(200), |_, _| {
-                Ok(ready && pid_file.exists())
+            // Observation returns as soon as the complete PID is written, so a
+            // generous bound avoids spurious timeouts under heavy load; the
+            // timeout branch keeps a short bound so the test stays fast.
+            let bound = if ready {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            let mut observed_pid = None;
+            let result = probe_running(command, bound, |pid, _| {
+                observed_pid = Some(pid as i32);
+                Ok(ready && read_complete_pid(&pid_file) == Some(pid as i32))
             })
             .await;
-            if ready {
+            let pid = if ready {
                 result.unwrap();
+                let pid =
+                    read_complete_pid(&pid_file).expect("ready probe must observe a complete pid");
+                assert_eq!(Some(pid), observed_pid);
+                pid
             } else {
                 assert!(result.unwrap_err().is::<ProbeTimeout>());
-            }
-            let pid: i32 = std::fs::read_to_string(&pid_file)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+                let pid = observed_pid.expect("timeout probe must observe child pid");
+                if let Some(file_pid) = read_complete_pid(&pid_file) {
+                    assert_eq!(file_pid, pid);
+                }
+                pid
+            };
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             assert_eq!(
                 std::io::Error::last_os_error().raw_os_error(),

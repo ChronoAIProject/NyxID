@@ -523,7 +523,10 @@ pub async fn inventory(
     service::live(&state.db, state.auth_device_hmac_key.as_slice(), &row).await?;
     Ok(private(Inventory {
         options,
-        catalog: super::catalog::CatalogListResponse { entries },
+        catalog: super::catalog::CatalogListResponse {
+            entries,
+            next_cursor: None,
+        },
     }))
 }
 #[derive(Deserialize)]

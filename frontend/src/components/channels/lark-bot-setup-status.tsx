@@ -63,7 +63,7 @@ export function LarkBotSetupStatusView({
         : "No incoming route check observed yet";
   const connectionState = connection
     ? connection.status === "active" ? "Agent connected" : `Connection ${connection.status}`
-    : bot.conversations_count > 0 ? "Route configured"
+    : (bot.conversations_count ?? 0) > 0 ? "Route configured"
       : connectionsLoaded ? "Connect an agent or configure a route" : "Connection status unavailable";
   const setupUrl = connection
     ? `/assistant?${new URLSearchParams({ ...(connection.agent_id ? { agent: connection.agent_id } : {}), details: "channels", connection: connection.id })}`

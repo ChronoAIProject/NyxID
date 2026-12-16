@@ -1,6 +1,6 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,6 +9,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { canRestoreFocus } from "@/lib/assistant/panel-focus";
 import { cn } from "@/lib/utils";
 
 export interface BillingMultiSelectOption {
@@ -34,10 +35,15 @@ export interface BillingMultiSelectProps {
   className?: string;
 }
 
+type PickerOpening = {
+  id: number;
+  opener: HTMLButtonElement | null;
+};
+
 export function BillingMultiSelect({
   label,
   itemLabel,
-  emptyLabel = "None",
+  emptyLabel = translateUi("None"),
   description,
   disabled = false,
   limit,
@@ -51,11 +57,38 @@ export function BillingMultiSelect({
   onOpenChange,
 }: BillingMultiSelectProps) {
   useUiTranslation();
-  const [internalOpen, setInternalOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const chipEditButtons = useRef<(HTMLButtonElement | null)[]>([]);
+  const [request, setRequest] = useState<{ open: boolean; opener: HTMLButtonElement | null }>({
+    open: false,
+    opener: null,
+  });
   const [search, setSearch] = useState("");
-  const open = controlledOpen ?? internalOpen;
-  const setOpen = (next: boolean) => {
-    setInternalOpen(next);
+  const open = controlledOpen ?? request.open;
+  const [observed, setObserved] = useState<{
+    open: boolean;
+    request: typeof request;
+    opening: PickerOpening;
+  }>({
+    open,
+    request,
+    opening: { id: 0, opener: null },
+  });
+  const { opening } = observed;
+  if (open !== observed.open || request !== observed.request) {
+    setObserved({
+      open,
+      request,
+      opening: open && !observed.open
+        ? { id: opening.id + 1, opener: request !== observed.request ? request.opener : null }
+        : opening,
+    });
+  }
+  const latestOpening = useRef(opening);
+  const outsideDismissal = useRef<PickerOpening>(null);
+  useLayoutEffect(() => { latestOpening.current = opening; }, [opening]);
+  const setOpen = (next: boolean, opener: HTMLButtonElement | null = null) => {
+    setRequest({ open: next, opener });
     setSearch("");
     onOpenChange?.(next);
   };
@@ -74,6 +107,7 @@ export function BillingMultiSelect({
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger asChild>
             <Button
+              ref={triggerRef}
               variant="outline"
               aria-label={translateUi("Filter {{value1}}", { value1: label.toLowerCase() })}
               disabled={disabled}
@@ -87,6 +121,18 @@ export function BillingMultiSelect({
             </Button>
           </PopoverTrigger>
           <PopoverContent
+            key={opening.id}
+            onInteractOutside={() => { outsideDismissal.current = opening; }}
+            onCloseAutoFocus={(event) => {
+              if (latestOpening.current !== opening) {
+                event.preventDefault();
+                return;
+              }
+              if (outsideDismissal.current !== opening && canRestoreFocus(opening.opener)) {
+                opening.opener.focus();
+                if (document.activeElement === opening.opener) event.preventDefault();
+              }
+            }}
             align="start"
             aria-label={translateUi("Choose {{value1}}", { value1: label.toLowerCase() })}
             className="w-72 space-y-3 p-3"
@@ -151,7 +197,8 @@ export function BillingMultiSelect({
                 );
               })}
               {!filtered.length && (
-                <p className="p-2 text-14 text-muted-foreground">{translateUi("No matching ")}{label.toLowerCase()}.
+                <p className="p-2 text-14 text-muted-foreground">
+                  {translateUi("No matching {{items}}.", { items: label.toLowerCase() })}
                 </p>
               )}
             </div>
@@ -177,16 +224,17 @@ export function BillingMultiSelect({
           className="flex flex-wrap items-center gap-1.5"
           aria-label={translateUi("Selected {{value1}}", { value1: label.toLowerCase() })}
         >
-          {values.map((value) => (
+          {values.map((value, index) => (
             <div
               key={value}
               className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-border px-2.5 py-1 text-13"
             >
               <button
+                ref={(button) => { chipEditButtons.current[index] = button; }}
                 type="button"
                 className="min-w-0 break-words rounded text-left type-row-title outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Edit {{value1}} filter: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
-                onClick={() => setOpen(true)}
+                onClick={(event) => setOpen(true, event.currentTarget)}
               >
                 <span className="text-muted-foreground">{itemLabel}:</span>{" "}
                 <span className={cn("break-words", capitalize && "capitalize")}>
@@ -198,7 +246,15 @@ export function BillingMultiSelect({
                 type="button"
                 className="shrink-0 rounded p-1 text-muted-foreground hover:bg-overlay-strong hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={translateUi("Remove {{value1}}: {{value2}}", { value1: itemLabel.toLowerCase(), value2: nameOf(value) })}
-                onClick={() => remove(value)}
+                onClick={(event) => {
+                  if (event.detail === 0) {
+                    const target = chipEditButtons.current[index + 1]
+                      ?? chipEditButtons.current[index - 1]
+                      ?? triggerRef.current;
+                    target?.focus();
+                  }
+                  remove(value);
+                }}
               >
                 <X className="size-3" aria-hidden="true" />
               </button>

@@ -240,7 +240,7 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
       const { appI18n } = await import(modulePath);
       const { translateUi } = await import(uiModulePath);
       await appI18n.changeLanguage(language);
-      return Object.fromEntries(["Back to Access", "Agent details", "Saved logins on this machine", "None allowed on this machine", "Changing saved logins on a separated machine resets its browser profile and signs out existing browser sessions.", "Save changes", "Review changes", "Saved logins", "Switch to shared legacy access (advanced)", "I explicitly choose shared legacy access and acknowledge this warning.", "Request shared legacy owner approval", "Open owner approval card", "Remove saved logins that are no longer granted to this agent before saving machine changes."].map(key => [key, translateUi(key)]).concat([["Search details", translateUi("Search {{agent}} agent details", { agent: "researcher" })]]));
+      return Object.fromEntries(["Back to Access", "Agent details", "Saved logins on this machine", "None allowed on this machine", "Changing saved logins on a separated machine resets its browser profile and signs out existing browser sessions.", "Save changes", "Review changes", "Saved logins", "Switch to shared legacy access (advanced)", "I choose shared access and understand the risk of running commands.", "Request approval for shared access", "Approval requested. Review the request to continue.", "Review machine access approval", "Remove saved logins that are no longer granted to this agent before saving machine changes."].map(key => [key, translateUi(key)]).concat([["Search details", translateUi("Search {{agent}} agent details", { agent: "researcher" })]]));
     }, scenario.language);
     sheet = page.getByRole("dialog", { name: labels["Agent details"], exact: true });
     await expect(sheet.getByText(labels["None allowed on this machine"], { exact: true })).toBeVisible();
@@ -265,9 +265,10 @@ for (const scenario of [{ width: 390, language: "en" }, { width: 1280, language:
     await sheet.getByText(labels["Saved logins on this machine"], { exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath(`machine-logins-${scenario.width}-${scenario.language}.png`) });
     await sheet.getByText(labels["Switch to shared legacy access (advanced)"], { exact: true }).click();
-    await sheet.getByRole("switch", { name: labels["I explicitly choose shared legacy access and acknowledge this warning."] }).check();
-    await sheet.getByRole("button", { name: labels["Request shared legacy owner approval"], exact: true }).click();
-    await expect(sheet.getByRole("link", { name: labels["Open owner approval card"], exact: true })).toHaveAttribute("href", /c=fixture-conversation.*card=11111111-1111-4111-8111-111111111111/);
+    await sheet.getByRole("switch", { name: labels["I choose shared access and understand the risk of running commands."] }).check();
+    await sheet.getByRole("button", { name: labels["Request approval for shared access"], exact: true }).click();
+    await expect(sheet.getByText(labels["Approval requested. Review the request to continue."], { exact: true })).toBeVisible();
+    await expect(sheet.getByRole("link", { name: labels["Review machine access approval"], exact: true })).toHaveAttribute("href", /c=fixture-conversation.*card=11111111-1111-4111-8111-111111111111/);
     const form = sheet.getByRole("form", { name: /Review workstation/ });
     await form.evaluate(element => { const scroll = element.closest(".assistant-scrollbar"); scroll?.scrollTo({ top: 0 }); });
     await page.screenshot({ path: testInfo.outputPath(`machine-owner-card-${scenario.width}-${scenario.language}.png`) });

@@ -633,3 +633,44 @@ pub(crate) async fn migrate_snapshot(
 pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn record_field_owners_and_invalid_utf8_errors_redact_plaintext() {
+    let dummy = "nyx1955-dummy-record-field";
+    for contextual in [false, true] {
+        let mut keys = crate::test_utils::test_encryption_keys();
+        keys.set_contextual_record_writes(contextual);
+        let collection = crate::models::user_api_key::COLLECTION_NAME;
+        let field = "credential_encrypted";
+        let mut versions = BTreeMap::new();
+        mark_version(&mut versions, &keys, field);
+        let record = CredentialRecord::captured_key("record", "owner", &versions);
+        let ciphertext = encrypt(
+            &keys,
+            collection,
+            "record",
+            "owner",
+            field,
+            dummy.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let bytes: zeroize::Zeroizing<Vec<u8>> =
+            record.decrypt(&keys, field, &ciphertext).await.unwrap();
+        let text: zeroize::Zeroizing<String> =
+            record.text(&keys, field, &ciphertext).await.unwrap();
+        assert_eq!(bytes.as_slice(), dummy.as_bytes());
+        assert_eq!(text.as_str(), dummy);
+        let debug = format!("{bytes:?} {text:?}");
+        assert!(!debug.contains(dummy));
+        assert!(!debug.contains(&format!("{:?}", dummy.as_bytes())));
+        let mut invalid = zeroize::Zeroizing::new(dummy.as_bytes().to_vec());
+        invalid.push(0xff);
+        let ciphertext = encrypt(&keys, collection, "record", "owner", field, &invalid)
+            .await
+            .unwrap();
+        let error = record.text(&keys, field, &ciphertext).await.unwrap_err();
+        crate::api_docs::secret_trait_tests::assert_error_redacted(error, dummy).await;
+    }
+}

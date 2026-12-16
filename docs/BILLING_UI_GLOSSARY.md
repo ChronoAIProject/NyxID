@@ -80,15 +80,15 @@ previous user-token price lane.
 ## 1. Billing & Usage tabs and filters
 
 `/billing` is the actual application page. **Billing** contains Wallet, Credit grants &
-free usage, and Top-up history. **Usage** contains the filters, Spend / Activity / Tokens
-summary, daily agent activity, and a single interactive breakdown. The page uses
+free usage, Top-up history, and personal agent Activity. **Usage** contains the filters,
+Spend / Activity / Tokens summary, Usage charts, and Usage explorer. The page uses
 live APIs and inherits the application's fonts and theme.
 
 Daily agent activity reuses the AI Services request data from
 `GET /api/v1/api-keys/usage?days=7|30`. It shows request and error lines, with an
 independent time range and personal-agent selector. Dates are UTC. This chart
-covers agent requests across all services; billing service and period filters
-apply to the breakdown, not to the activity chart. Agent activity is based on
+and its daily table cover agent requests across all services. Open Usage to filter
+metered quantities by service and billing period. Agent activity is based on
 request audit records, while billing reflects finalized metered usage, so the
 counts can differ. Exact daily values remain available below the chart.
 
@@ -101,7 +101,18 @@ Clear filters removes the complete selection. An empty service filter includes a
 services; an empty metric filter plots no metrics. Compatible metrics have separate lines;
 images, bytes, requests and voice seconds use separate graphs with their original units.
 Token quantities may overlap and are never added into a combined total. Missing
-metric/category combinations are gaps, not inferred zeroes.
+metric/category combinations are gaps, not inferred zeroes. Changing the period
+retains the chosen chart metrics, comparison dimension and explorer grouping.
+The chart plots selected metrics with measurements in the current period.
+
+The Usage explorer stores **Group by** as `usageGroup` on `/billing` and
+`panelUsageGroup` in the assistant Billing panel. The supported values are
+`service`, `operation`, `model`, `agent`, `layer`, and `metric`. Missing or
+invalid values display Service. A grouping change replaces the current
+history entry. Direct links, reloads, and Back or Forward restore the
+entry's grouping. Changing billing owner clears the grouping for the new
+owner. Closing the Billing panel removes its grouping and preserves the
+assistant's own URL state.
 
 The horizontal axis is categorical, not time. Up to eight categories appear per graph
 page, with a consistent vertical scale across pages and exact hover values. Clearing
@@ -125,9 +136,9 @@ separate agent-activity endpoint described above.
 | UI element                                                         | Meaning                                                                                                                                                                                                                     | Source                                         |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | **Billing / Usage**                                                | Defaults to Billing. Tab, usage period and service selection persist in the URL and browser history.                                                                                                                        | `schemas/billing.ts`, `pages/billing.tsx`      |
-| **Service filter**                                                 | Defaults to All active services: services with recorded usage in the selected period. Options use catalog display names. Unused catalog services are excluded. A selection absent from a newly loaded period resets to all. | `lib/billing-usage.ts`, `pages/billing.tsx`    |
+| **Service filter**                                                 | Defaults to All active services: services with recorded usage in the selected period. Options use catalog display names. Unused catalog services are excluded. Selected services stay in the URL across periods. A selection with no matching rows yields empty usage. | `lib/billing-usage.ts`, `pages/billing.tsx`    |
 | **Time filter** (24 hours / 7 days / 30 days / 90 days / All time) | Rolling windows measured back from the server's current UTC time. Filters usage summaries and all usage details. Defaults to 30 days.                                                                                       | `pages/billing.tsx`, `handlers/billing.rs`     |
-| **Top-up history period**                                          | Independent from Usage, defaults to 30 days. Changing it resets history to page 1.                                                                                                                                          | `components/billing/billing-topup-history.tsx` |
+| **Top-up history period**                                          | Independent from Usage, defaults to 30 days. Changing it resets history to page 1 and returns focus to the period selector.                                                                                                                                          | `components/billing/billing-topup-history.tsx` |
 | **All time**                                                       | Usage means the last 3,650 days; Top-up history drops the date filter.                                                                                                                                                      | `handlers/billing.rs`                          |
 
 Wallet and benefits always show current balances, independently of either history filter.
@@ -348,10 +359,18 @@ keeps the disclosure open and never derives the headline from the loaded rows.
 
 Free usage groups by service. Only identical metrics, recurrence and period
 boundaries share a subtotal. Different units and windows retain separate balances.
-The existing Metrics selector and allowance gauges remain inside the breakdown.
+The Metrics selector and allowance gauges remain inside the breakdown. Escape
+and Done return focus to the Edit button that opened the current picker, or to
+the main filter if that button cannot receive focus. An outside dismissal keeps
+focus on the outside target. Reopening the picker gives focus to Search, and
+only the current opening can restore focus when it closes.
 Each selected metric/window shows independent frozen-period limits, consumed,
 effectively held and remaining units, plus reset/expiry. Patterned holds remain
 distinct from consumption; at most five allowances appear per group page.
+Selected allowance groups remain selected when their periods refresh while the
+service, metric, recurrence and constituent allowance IDs remain the same.
+Period dates and response order do not affect selection. Clearing the selection
+leaves it empty after refresh.
 
 Queries are scoped to the signed-in identity and selected billing owner. Benefit
 and organization wallet reads refresh every 30 seconds while the page is visible.
@@ -363,6 +382,23 @@ partial total. Failed refreshes label retained balances stale and expose Retry;
 authorization denial clears protected balance details. Balances remain independent
 of historical usage filters. Funding stays matching allowances first, then eligible
 grants in expiry order, then wallet credits.
+
+### NyxBot credit notices
+
+For a person's own NyxBot or specialist using a paid platform or NyxID
+default model, **low** means less than 2 spendable credits. Add the current
+wallet availability to active, unreserved grants usable for that service,
+respecting service limits. A positive allowance for a paid metric on the
+same service suppresses the reminder while it has room. Allowance units
+never count as credits. An exhausted wallet with spendable grants can
+still fund a turn.
+
+The composer says “Your credits are running low (N left)” for a positive
+balance and “You're out of credits” for confirmed exhaustion. It offers
+**Add credits** and, where enabled, **Use your own model key**. Dismissing
+the notice lasts until the level changes or 24 hours pass for that person
+in this browser. Unknown, stale, suspended and unconfigured balances show
+no notice. See [turn reporting](chat/08-nyxagent-engine.md#personal-credit-notices).
 
 ### Empty / error states
 
@@ -393,7 +429,8 @@ not "you have no wallet", since `GET /billing/wallet` auto-provisions when Lago 
 | UI element                                 | Meaning                                                                                                                                                                                                                                                            |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **"Add credits through hosted checkout."** | Enrolled wallets open Stripe for an untaxed prepayment; other wallets use Lago-managed checkout. NyxID never touches card data.                                                                                                                                                                                      |
-| **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. |
+| **Credits input** | Whole credits to buy = whole USD at the wallet rate of USD 1 per credit. New checkouts accept **10 to 10,000,000** credits, step 1. Stripe offers convert dollar budgets at their unit price and share these bounds. The default is **USD 20**, selected on each opening, with **USD 20 / 50 / 100 / 500** budget presets. Each preset is labeled in US dollars; the form shows the actual purchased credit quantity and USD subtotal. Cancel/reopen and externally triggered opening reset to 20 credits; a failed submission keeps the amount editable. The exact decimal value must represent a whole credit before conversion to a JavaScript number. Fractional text is invalid even when floating-point conversion rounds it to a whole credit. Invalid input has no subtotal and cannot continue to payment. |
+| **Over-limit amount** | The field preserves the entered amount and exposes an invalid state at either the global or offer maximum. Its accessible description gives the current maximum. A valid edit, preset or restored offer clears the correction and restores the subtotal description. |
 | **Continue to payment**                    | `POST /billing/topup` with a fresh browser-generated UUID as `idempotency_key`, then **navigates the current tab** to the hosted `checkout_url` (`openExternal` = `window.location.assign`, `lib/navigation.ts:4-6`). Clicking it does not mean payment succeeded. |
 
 | Concept                     | Meaning                                                                                                                                                                                                |
@@ -431,7 +468,7 @@ never sent to Lago, and render **Free** with **—** cost.
 | Group                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                  |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Spend**                 | Estimated credits, covered by benefits (grants + allowances), and wallet-funded cost. When some records cannot be priced, the total is shown as a lower bound (`≥`) over the priced records with a note counting the unpriced ones; it reads Unavailable only when no charged record is priced (free records contribute zero but never make a total known). Empty usage totals are zero. |
-| **Activity**              | Metered request quantity, services used, images and bytes. These are metric quantities, not unique HTTP request counts.                                                                                                                                                                                                                                                                  |
+| **Activity**              | Metered requests, services used, images and bytes. Request quantity counts metered units and can differ from the number of unique HTTP requests. A missing image or byte metric reads **Not metered**. A measured zero appears as 0.                                                                                                                                                    |
 | **Tokens**                | Total-token metric plus separate input/output and cache-read/write metrics. Missing classes show a dash, not a fabricated count. Token totals and classes may overlap and are never added together.                                                                                                                                                                                      |
 | **All metrics & funding** | Exact quantities grouped into Tokens, Cache, and Requests & other units. Funding shows all three sources; allowance-covered units stay separate by metric. All-service API request/byte/event totals remain available here.                                                                                                                                                              |
 | **Grouped exploration**   | Optional collapsed explorer for service, model, agent, billing-layer or metric groups. Service rows retain catalog names, quantities, estimated cost and settlement status.                                                                                                                                                                                                              |
@@ -635,8 +672,10 @@ timeouts return HTTP 503 and the client does not automatically retry.
 ## 6. Top-up history card
 
 Backed by `GET /api/v1/billing/topups?page=&per_page=&period=` (`handlers/billing.rs:429-558`),
-newest first, 10 per page, with its own period selector and server pagination. Loading
-failures show a retry action rather than an empty history. On phones, the same fields
+newest first, 10 per page, with its own period selector and server pagination. The
+results are marked busy while a request is pending, including on retry. The period
+selector stays available outside the results. Loading failures show a retry
+action rather than an empty history. On phones, the same fields
 stack into purchase rows. For an enrolled wallet the purchase row records Stripe's
 confirmed untaxed prepayment amount, with no purchase-tax line. The Credits column shows the quantity ordered.
 After payment clears, **Paid, credits pending** becomes **Credits available**

@@ -111,6 +111,10 @@ struct Entry {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to its generated boxed futures"
+)]
 pub(super) trait TokenProvider: Send + Sync {
     async fn bearer(&self, identity: &str, credential: &str) -> AppResult<Zeroizing<String>>;
 }
@@ -385,3 +389,8 @@ mod tests {
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 }
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Cached, std::fmt::Debug);
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(Cached, std::fmt::Display);

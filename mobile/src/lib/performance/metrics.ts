@@ -10,6 +10,7 @@ import type { PerformancePostHog } from "./posthogTransport";
 import type { FrameScenario, FrameTiming } from "./nativePerformance";
 import type { ChatTurnTimings } from "../../features/assistant/assistantTurnPerformance";
 
+import type { MemorySignal } from "./memoryPressure";
 import type { JsTaskTiming } from "./jsTaskWindow";
 
 type PerformanceEvents = {
@@ -140,26 +141,39 @@ export function submitPerformanceSample<K extends keyof PerformanceEvents>(
     pending >= 8
   )
     return;
-  const target = destination;
   pending++;
-  void import("./posthogTransport")
-    .then(async ({ PerformancePostHog }) => {
-      if (epoch !== consent.current()) return;
-      client ??= new PerformancePostHog(target);
-      await client.ready();
-      if (epoch !== consent.current()) return;
-      const platform = Platform.OS;
-      await client.send(event, {
-        ...properties,
-        platform,
-        client_version: nativeApplicationVersion ?? "unknown",
-        build_number: nativeBuildVersion ?? "unknown",
-        environment: extra?.APP_ENV === "dev" ? "dev" : "prod",
-        surface: "mobile",
-      });
-    })
-    .catch(() => {})
-    .finally(() => {
-      pending--;
+  void sendPerformanceEvent(epoch, event, properties).finally(() => {
+    pending--;
+  });
+}
+
+// The native signal observer awaits one send at a time. Its single slot is
+// independent of the eight in-flight interaction samples.
+export function submitMemoryPressure(epoch: number, row: MemorySignal) {
+  return sendPerformanceEvent(epoch, "mobile.perf_memory_pressure", row);
+}
+
+async function sendPerformanceEvent(
+  epoch: number,
+  event: keyof PerformanceEvents | "mobile.perf_memory_pressure",
+  properties: PerformanceEvents[keyof PerformanceEvents] | MemorySignal,
+): Promise<void> {
+  if (!destination || epoch !== consent.current()) return;
+  try {
+    const { PerformancePostHog } = await import("./posthogTransport");
+    if (epoch !== consent.current()) return;
+    client ??= new PerformancePostHog(destination);
+    await client.ready();
+    if (epoch !== consent.current()) return;
+    await client.send(event, {
+      ...properties,
+      platform: Platform.OS,
+      client_version: nativeApplicationVersion ?? "unknown",
+      build_number: nativeBuildVersion ?? "unknown",
+      environment: extra?.APP_ENV === "dev" ? "dev" : "prod",
+      surface: "mobile",
     });
+  } catch {
+    // No offline queue: a failed send cannot outlive the local grant.
+  }
 }

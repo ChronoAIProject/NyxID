@@ -27,6 +27,8 @@ export const agentSkillsSchema = z.object({
     z.object({
       description: z.string(),
       size_bytes: z.number(),
+      preload_paths: z.array(z.string()).default([]),
+      preload_bytes: z.number().int().nonnegative().default(0),
     }),
   ),
 });
@@ -96,7 +98,8 @@ export type SkillChange =
       selected: SkillVersion;
       preview: SkillPreview;
     }
-  | { type: "detach"; skillId: string };
+  | { type: "detach"; skillId: string }
+  | { type: "activation"; skillId: string; disabled: boolean };
 
 /** An exact package selection and a server revision fence are both required. */
 export function buildSkillSelection(current: AgentSkills, change: SkillChange) {
@@ -131,10 +134,36 @@ export function buildSkillSelection(current: AgentSkills, change: SkillChange) {
   }
   if (!existing)
     throw localizedError("This skill is no longer attached. Reload the agent's skills.");
+  if (change.type === "activation") {
+    return {
+      expected_revision: current.revision,
+      skills: current.skills.map((pin) =>
+        pin.skill_id === change.skillId ? { ...pin, disabled: change.disabled } : pin,
+      ),
+    };
+  }
   return {
     expected_revision: current.revision,
     skills: current.skills.filter((pin) => pin.skill_id !== change.skillId),
   };
+}
+
+export function parsePreloadPaths(input: string): string[] {
+  const paths = input.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
+  if (
+    paths.length > 8 ||
+    new Set(paths).size !== paths.length ||
+    (paths.length > 0 && !paths.includes("SKILL.md")) ||
+    paths.some((path) =>
+      path.length > 256 ||
+      !/\.(md|txt)$/.test(path) ||
+      /[\\:\p{Cc}]/u.test(path) ||
+      path.split("/").some((part) => !part || part === "." || part === ".."),
+    )
+  ) {
+    throw localizedError("Use up to 8 unique package paths ending in .md or .txt, including SKILL.md.");
+  }
+  return paths;
 }
 
 export function assertSkillRevision(

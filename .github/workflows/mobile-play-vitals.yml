@@ -1,0 +1,44 @@
+name: Google Play Android vitals
+
+on:
+  schedule:
+    - cron: "37 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    if: >-
+      !github.event.repository.fork && github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' || vars.PLAY_VITALS_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.17.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: mobile/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Import daily crash and ANR rates
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          PROD_ANDROID_PACKAGE: ${{ vars.PROD_ANDROID_PACKAGE }}
+          PROD_PERFORMANCE_POSTHOG_HOST: ${{ vars.PROD_PERFORMANCE_POSTHOG_HOST }}
+          PROD_PERFORMANCE_POSTHOG_TOKEN: ${{ secrets.PROD_PERFORMANCE_POSTHOG_TOKEN }}
+        run: |
+          : "${PLAY_SERVICE_ACCOUNT_JSON:?Configure the read-only Play reporting service account}"
+          : "${PROD_PERFORMANCE_POSTHOG_HOST:?Configure the production PostHog ingest origin}"
+          : "${PROD_PERFORMANCE_POSTHOG_TOKEN:?Configure the production PostHog project token}"
+          node scripts/play-vitals.js

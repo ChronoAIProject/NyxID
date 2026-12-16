@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { PreparedMicrophone } from "@/lib/microphone-capture";
@@ -11,6 +12,7 @@ import { voiceOption, voicePreferences } from "@/test/voice-fixture";
 import { QueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/auth-store";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { appI18n } from "@/i18n";
 import type { VoicePreferences } from "@/schemas/assistant-voice";
 import { VoicePanel } from "./voice-panel";
 vi.mock("@/lib/api-client", async (importOriginal) => ({
@@ -26,6 +28,7 @@ const mock = vi.hoisted(() => ({
   connectionStatus: "ready",
   error: null as string | null,
   connected: true,
+  hasConnected: false,
   options: [] as unknown[],
   end: vi.fn(),
   start: vi.fn(),
@@ -58,6 +61,7 @@ vi.mock("@tanstack/react-query", async (original) => ({
 vi.mock("@/hooks/use-assistant-voice", () => ({
   useAssistantVoice: () => ({
     connected: mock.connected,
+    hasConnected: mock.hasConnected,
     inputAccepting: mock.connected,
     activity: { input: 0, output: 0 },
     restoredEvent: null,
@@ -106,6 +110,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mock.queryClient = new QueryClient();
   mock.connected = true;
+  mock.hasConnected = false;
   mock.options = [];
   mock.optionsError = false;
   mock.starting = false;
@@ -243,12 +248,11 @@ it("starts with a catalog-added model and voice and keeps payer and tariff in Cr
   ).toBeInTheDocument();
   expect(screen.getByText(/Paid by the organization/)).not.toBeVisible();
   fireEvent.click(screen.getByText("Credit usage"));
-  expect(screen.getByText(/Paid by the organization/)).toHaveTextContent(
-    "0.01 credits per second",
-  );
-  expect(screen.getByText(/Paid by the organization/)).toHaveTextContent(
-    "0.00002",
-  );
+  expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+    "Call duration: 0.01 credits per second",
+    "Input: 20 credits / 1M tokens",
+  ]);
+  expect(screen.getByText("Paid by the organization.")).toBeVisible();
   expect(screen.getByText(/Charges are recorded/)).toHaveTextContent(
     "the organization's credits",
   );
@@ -266,6 +270,62 @@ it("starts with a catalog-added model and voice and keeps payer and tariff in Cr
       expect.any(Function),
     ),
   );
+});
+
+it.each([
+  ["en", "Credit usage", "Call duration: 0.00084 credits per second",
+    "Input: 0.000001 credits / 1M tokens", "Call start: 1,234.5 credits per start",
+    "Cache read: Free", "Paid by you."],
+  ["zh-CN", "额度用量", "通话时长：每秒 0.00084 额度",
+    "输入：每 100 万 Token 0.000001 额度", "通话启动：每次 1,234.5 额度",
+    "缓存读取：免费", "付款方：你。"],
+  ["zh-TW", "額度用量", "通話時長：每秒 0.00084 額度",
+    "輸入：每 100 萬 Token 0.000001 額度", "通話啟動：每次 1,234.5 額度",
+    "快取讀取：免費", "付款方：你。"],
+])("localizes duration and applicable voice rates in %s", async (
+  language, summary, duration, input, start, cache, payer,
+) => {
+  await appI18n.changeLanguage(language);
+  try {
+    mock.connected = false;
+    mock.options = [{
+      ...voiceOption,
+      pricing: { ...voiceOption.pricing!, credits_per_unit: "0.00084" },
+    }, {
+      ...voiceOption,
+      model: "multi",
+      model_label: "Multi",
+      voice: {
+        ...voiceOption.voice,
+        billing_metrics: ["voice_seconds", "input_tokens", "cache_read_tokens", "cache_write_tokens"],
+      },
+      pricing: {
+        metric: "voice_seconds",
+        credits_per_unit: "0.00084",
+        sync_status: "synced",
+        components: [
+          { metric: "input_tokens", credits_per_unit: "0.000000000001", sync_status: "synced" },
+          { metric: "requests", credits_per_unit: "1234.5", sync_status: "synced" },
+          { metric: "cache_read_tokens", credits_per_unit: "0", sync_status: "synced" },
+          { metric: "output_tokens", credits_per_unit: "0.00001", sync_status: "synced" },
+          { metric: "cache_write_tokens", credits_per_unit: "0.00002", sync_status: "pending" },
+        ],
+      },
+    }];
+    render(<VoicePanel threadId="thread" onClose={vi.fn()} />);
+    const details = screen.getByText(summary).closest("details")!;
+    fireEvent.click(within(details).getByText(summary));
+    const rates = () => within(details).getAllByRole("listitem").map((row) => row.textContent);
+    expect(rates()).toEqual([duration]);
+    const multiOption = screen.getByRole("option", { name: /^Multi · / });
+    fireEvent.change(multiOption.closest("select")!, { target: { value: multiOption.getAttribute("value") } });
+    expect(rates()).toEqual([duration, input, start, cache]);
+    const payerLine = within(details).getByText(payer);
+    expect(details.querySelector("ul")?.nextElementSibling).toBe(payerLine);
+    expect(payerLine.parentElement?.nextElementSibling).toBeVisible();
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
 });
 
 it("allows lane-less own-key voice and discloses metering-only pricing", async () => {
@@ -347,8 +407,9 @@ it("labels Grok PTT, gates automatic mode, and discloses tokens when seconds are
   expect(screen.getByRole("option", { name: /Automatic/ })).toBeDisabled();
   expect(screen.getByLabelText("Microphone mode")).toHaveValue("push_to_talk");
   fireEvent.click(screen.getByText("Credit usage"));
-  expect(screen.getByText(/No NyxID duration charge/)).toHaveTextContent(
-    "0.0001 credits per reported",
+  expect(screen.getByText(/No NyxID duration charge/)).toBeVisible();
+  expect(screen.getByRole("listitem")).toHaveTextContent(
+    "Input: 100 credits / 1M reported tokens",
   );
   fireEvent.click(screen.getByRole("button", { name: "Start voice" }));
   await waitFor(() =>
@@ -397,9 +458,11 @@ it("discloses configured Grok token prices even when catalog summary omits token
     },
   ];
   render(<VoicePanel threadId="thread" onClose={vi.fn()} />);
-  expect(screen.getByText(/0.02 credits per second/)).toHaveTextContent(
-    "0.0001",
-  );
+  fireEvent.click(screen.getByText("Credit usage"));
+  expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual([
+    "Call duration: 0.02 credits per second",
+    "Input: 100 credits / 1M tokens",
+  ]);
 });
 
 it("integrated active call is compact with accessible details and all media controls", () => {
@@ -422,9 +485,8 @@ it("integrated active call is compact with accessible details and all media cont
   fireEvent.click(screen.getByRole("button", { name: "Voice settings" }));
   expect(screen.getByLabelText("Voice source")).toBeInTheDocument();
   fireEvent.click(screen.getByText("Credit usage"));
-  expect(screen.getByText(/credits per second/)).toHaveTextContent(
-    "Paid by you",
-  );
+  expect(screen.getByText(/credits per second/)).toBeVisible();
+  expect(screen.getByText("Paid by you.")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Voice settings" }));
   expect(screen.queryByText(/credits per second/)).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Mute speaker" }));
@@ -907,6 +969,26 @@ it.each([
     expect(mock.hold).toHaveBeenLastCalledWith(true);
   },
 );
+
+it("shows Reconnecting and keeps End call available in the composer", () => {
+  mock.starting = true;
+  mock.connected = false;
+  mock.connectionStatus = "reconnecting";
+  render(<VoicePanel threadId="thread" onClose={vi.fn()} onViewChange={vi.fn()} />);
+  expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "End call" }));
+  expect(mock.end).toHaveBeenCalledOnce();
+});
+
+it("offers an explicit new call after an established call loses its connection", () => {
+  mock.connected = false;
+  mock.hasConnected = true;
+  mock.error = "Voice connection lost. Start a new call to reconnect.";
+  mock.options = [voiceOption];
+  render(<VoicePanel threadId="thread" onClose={vi.fn()} onViewChange={vi.fn()} />);
+  expect(screen.getByRole("button", { name: "Start a new call" })).toBeEnabled();
+  expect(mock.start).not.toHaveBeenCalled();
+});
 
 it("2142 distinguishes a failed task from a user cancellation", () => {
   mock.tasks = [

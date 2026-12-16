@@ -5,6 +5,10 @@ import {
   allowancesSchema, billingOrganizationsSchema, billingPeriodSchema,
   grantsSchema, usageSchema, walletSchema, walletReadinessSchema, type BillingPeriod,
 } from "./billingContracts";
+import {
+  billSchema, billingDocumentPath, billingOwnerPath, billingPageSize, invoicesSchema, topupsSchema,
+  type BillingDocument, type BillingOwner,
+} from "./billingRecordContracts";
 
 export type BillingRead<T> =
   | { kind: "ready"; data: T } | { kind: "disabled" } | { kind: "unsupported" };
@@ -33,8 +37,24 @@ export function createBillingApi(request: BillingRequest) {
       throw cause;
     }
   }
-  function benefitPath(path: "grants" | "allowances", ownerId?: string) {
-    return `/billing/${path}${ownerId ? `?owner_id=${encodeURIComponent(z.string().uuid().parse(ownerId))}` : ""}`;
+  async function readOwner<T extends { owner_id: string }>(
+    path: string, schema: z.ZodType<T>, owner: BillingOwner, signal?: AbortSignal,
+  ) {
+    const result = await read(billingOwnerPath(path, owner.organizationId), schema, signal);
+    if (result.kind === "ready" && result.data.owner_id !== (owner.organizationId ?? owner.accountId)) {
+      throw localizedError("The server returned a different billing account");
+    }
+    return result;
+  }
+  async function readPage<T extends { owner_id: string; page: number; per_page: number }>(
+    path: string, schema: z.ZodType<T>, owner: BillingOwner, page: number, signal?: AbortSignal,
+  ) {
+    const pageNumber = z.number().int().positive().max(100_000).parse(page);
+    const result = await readOwner(`${path}?page=${pageNumber}&per_page=${billingPageSize}`, schema, owner, signal);
+    if (result.kind === "ready" && (result.data.page !== pageNumber || result.data.per_page !== billingPageSize)) {
+      throw localizedError("The server returned a different billing page");
+    }
+    return result;
   }
   return {
     readiness(signal?: AbortSignal) {
@@ -45,19 +65,37 @@ export function createBillingApi(request: BillingRequest) {
       // 404 for this distinct read route; never fall back to the legacy GET.
       return read("/billing/wallet/view", walletSchema.nullable(), signal);
     },
-    async usage(period: BillingPeriod, signal?: AbortSignal) {
-      const result = await read(`/billing/usage?period=${billingPeriodSchema.parse(period)}`, usageSchema, signal);
+    async usage(period: BillingPeriod, signal?: AbortSignal, owner?: BillingOwner) {
+      const path = `/billing/usage?period=${billingPeriodSchema.parse(period)}`;
+      const result = owner ? await readOwner(path, usageSchema, owner, signal) : await read(path, usageSchema, signal);
       if (result.kind === "ready" && result.data.period !== period) throw localizedError("The server returned a different usage period");
       return result;
     },
     grants(ownerId?: string, signal?: AbortSignal) {
-      return read(benefitPath("grants", ownerId), grantsSchema, signal);
+      return read(billingOwnerPath("/billing/grants", ownerId), grantsSchema, signal);
     },
     allowances(ownerId?: string, signal?: AbortSignal) {
-      return read(benefitPath("allowances", ownerId), allowancesSchema, signal);
+      return read(billingOwnerPath("/billing/allowances", ownerId), allowancesSchema, signal);
     },
     organizations(signal?: AbortSignal) {
       return read("/orgs", billingOrganizationsSchema, signal);
+    },
+    bill(owner: BillingOwner, signal?: AbortSignal) {
+      return readOwner("/billing/bill", billSchema, owner, signal);
+    },
+    invoices(owner: BillingOwner, page: number, signal?: AbortSignal) {
+      return readPage("/billing/invoices", invoicesSchema, owner, page, signal);
+    },
+    topups(owner: BillingOwner, page: number, signal?: AbortSignal) {
+      return readPage("/billing/topups", topupsSchema, owner, page, signal);
+    },
+    documentLink(document: BillingDocument & { kind: "originalInvoice" | "stripeReceipt" }, owner: BillingOwner, signal?: AbortSignal) {
+      return read(billingDocumentPath(document, owner), z.object({
+        file_url: z.url({ protocol: /^https$/ }).refine((value) => {
+          const url = new URL(value);
+          return !url.username && !url.password;
+        }),
+      }), signal);
     },
   };
 }

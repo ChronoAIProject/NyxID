@@ -2,6 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useService } from "@/hooks/use-services";
 import { usePublicConfig } from "@/hooks/use-public-config";
+import { useCatalogSshTerminalAvailability } from "@/hooks/use-catalog-ssh-terminal-availability";
 import { SshWebTerminal } from "@/components/dashboard/ssh-web-terminal";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -18,71 +19,56 @@ export function SshTerminalPage() {
   };
   const navigate = useNavigate();
 
-  const { data: service, isLoading, error } = useService(serviceId);
+  const serviceQuery = useService(serviceId);
+  const { availability, returnKeyId } = useCatalogSshTerminalAvailability(serviceQuery, search.returnKeyId);
   const { data: publicConfig } = usePublicConfig();
 
-  const isSshService = service?.service_type === "ssh";
-  const hasCertAuth = service?.ssh_config?.certificate_auth_enabled === true;
-  const principal =
-    search.principal ?? service?.ssh_config?.allowed_principals[0] ?? "ubuntu";
-  const targetHost = service?.ssh_config
-    ? `${service.ssh_config.host}:${String(service.ssh_config.port)}`
-    : null;
-
   const handleBack = useCallback(() => {
-    if (search.returnKeyId) {
+    if (returnKeyId) {
       void navigate({
         to: "/keys/$keyId",
-        params: { keyId: search.returnKeyId },
+        params: { keyId: returnKeyId },
       });
     } else {
       void navigate({ to: "/keys" });
     }
-  }, [navigate, search.returnKeyId]);
+  }, [navigate, returnKeyId]);
 
   const handleDisconnect = useCallback(() => {
     // No-op for now; the terminal shows its own reconnect button.
   }, []);
 
-  if (isLoading) {
+  if (availability.status === "loading") {
     return (
       <div className="flex h-dvh flex-col bg-[#0f172a]">
         <div className="flex items-center gap-3 border-b border-border/30 bg-[#0f172a] px-4 py-2">
           <Skeleton className="h-8 w-8" />
           <Skeleton className="h-5 w-48" />
         </div>
-        <div className="flex flex-1 items-center justify-center">
+        <div className="flex flex-1 flex-col items-center justify-center gap-3">
+          <p role="status" className="text-12 text-slate-300">{availability.reason}</p>
           <Skeleton className="h-96 w-full max-w-4xl" />
         </div>
       </div>
     );
   }
 
-  if (error || !service) {
-    return (
-      <div className="flex h-dvh flex-col items-center justify-center bg-background">
-        <AlertCircle className="mb-4 h-12 w-12 text-muted-foreground/50" />
-        <h3 className="mb-2 text-lg font-semibold">{t("Service not found")}</h3>
-        <p className="mb-4 text-12 text-muted-foreground">{t("The service you are looking for does not exist or has been deleted.")}</p>
-        <Button variant="outline" onClick={handleBack}>{t("Back to AI Services")}</Button>
-      </div>
-    );
-  }
-
-  if (!isSshService || !hasCertAuth) {
+  if (availability.status !== "available") {
     return (
       <div className="flex h-dvh flex-col items-center justify-center bg-background">
         <AlertCircle className="mb-4 h-12 w-12 text-muted-foreground/50" />
         <h3 className="mb-2 text-lg font-semibold">{t("Terminal not available")}</h3>
         <p className="mb-4 max-w-md text-center text-12 text-muted-foreground">
-          {!isSshService
-            ? t("This service is not an SSH service. The web terminal is only available for SSH services.")
-            : t("Certificate authentication is not enabled for this SSH service. Enable it to use the web terminal.")}
+          {availability.reason}
         </p>
         <Button variant="outline" onClick={handleBack}>{t("Back to Service")}</Button>
       </div>
     );
   }
+
+  const { config } = availability;
+  const principal = search.principal ?? availability.principal;
+  const targetHost = `${config.host}:${String(config.port)}`;
 
   return (
     <div className="flex h-dvh flex-col bg-[#0f172a]">
@@ -100,11 +86,9 @@ export function SshTerminalPage() {
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-slate-400" />
           <span className="text-12 font-medium text-slate-200">
-            {service.name}
+            {serviceQuery.data?.name}
           </span>
-          {targetHost !== null && (
-            <span className="text-xs text-slate-500">{targetHost}</span>
-          )}
+          <span className="text-xs text-slate-500">{targetHost}</span>
         </div>
 
         <Badge variant="accent" className="text-9 unthemed:text-9">

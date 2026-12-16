@@ -118,8 +118,7 @@ unknown/missing identifiers never trigger key probing or a fallback.
 
 For rollback during overlap, restore the old active pair while retaining the
 new public PEM, so tokens written by either signer still verify. Keep the same
-HMAC keyset. External remote-machine bootstrap/provider issuer and public-key
-configuration remains a separate trust root; it does not import this ring.
+HMAC keyset.
 
 Encryption rotation additionally requires the ordered dual-reader staging and
 full ciphertext migration/retirement readiness in

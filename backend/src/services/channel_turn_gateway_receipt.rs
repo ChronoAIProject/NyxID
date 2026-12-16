@@ -358,18 +358,3 @@ pub fn unknown(observation: Observation) -> Reply {
         observation,
     }
 }
-
-impl Failure {
-    fn health_reason(self, pending: bool) -> &'static str {
-        match (self, pending) {
-            (Self::NoResponse, true) => "gateway_reply_no_response_pending",
-            (Self::NoResponse, false) => "gateway_reply_no_response",
-            (Self::ServerError, true) => "gateway_reply_server_error_pending",
-            (Self::ServerError, false) => "gateway_reply_server_error",
-            (Self::UnreadableResponse, true) => "gateway_reply_unreadable_response_pending",
-            (Self::UnreadableResponse, false) => "gateway_reply_unreadable_response",
-            (Self::Interrupted, true) => "gateway_reply_interrupted_pending",
-            (Self::Interrupted, false) => "gateway_reply_interrupted",
-        }
-    }
-}

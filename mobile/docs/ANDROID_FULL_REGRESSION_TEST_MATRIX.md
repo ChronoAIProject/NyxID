@@ -39,7 +39,7 @@
 - Agent 管理通过聊天身份选择器或 drawer 的 Agent 列表进入；不能假定有旧版的 “Agents & Groups” 页签。
 - 群组在当前界面叫 **Crews**；内部路由和代码中的 Group 命名不代表 UI 仍有 Groups tab。
 - 服务连接通过 **Plugins → Connectors** 进入；Skills 是 Plugins 的另一个页签。Connector 的 Added/Available 分组及管理页以实际界面为准。
-- 原生 Automations 为只读列表、详情和运行记录；创建或更改通过 **Ask NyxBot → 带预填草稿的新聊天**。不存在旧矩阵中的原生 Task → When → Delivery → Review 创建向导，也不要求原生 pause/resume、Run now、edit、delete 控件。
+- 原生 Automations 支持创建、编辑、立即运行、暂停、恢复和删除，并在服务端允许时取消运行。按[原生路由规范](NATIVE_WORKSPACE_ROUTES.md)验证保存后回读和运行结果。
 - 原生设置不提供独立模型选择器或完整技能编辑器；测试不得把 Web 专属管理界面当作缺失的 Android 页面。
 
 ## 所有路径都应检查的横向规则
@@ -93,8 +93,8 @@ Android Back 应优先收键盘、关闭当前内层界面，再返回详情或�
 
 | ID | 当前用户路径 | 结果 | 已验证证据与剩余步骤 |
 | --- | --- | --- | --- |
-| OPS-01 | 只读 Automations 列表搜索、status/Agent 筛选、Ask NyxBot 草稿 | `PARTIAL` | 056–060 搜索无匹配后清空、Active 空态→All、Agent picker 打开/取消；064 Ask NyxBot 打开预填新聊天草稿。尚未实际应用 Agent 筛选后再清空；没有运行或修改已有自动化，也不存在旧版原生创建向导。 |
-| OPS-02 | Automation detail、run history/detail、目标线程链接、分页 | `PARTIAL` | 061–063 真实详情、运行历史和单次详情已访问；所有 run 状态、分页与目标线程跳转未完整执行。pause/resume、Run now、edit/delete 不属于当前原生界面。 |
+| OPS-01 | Automations 列表、筛选与原生创建 | `PARTIAL` | 056–060 已核对搜索、状态筛选和智能体选择器。待复测选择及清空智能体筛选，并用测试账号创建任务后回读。 |
+| OPS-02 | Automation 详情、编辑、运行管理、历史及目标线程跳转 | `PARTIAL` | 061–063 已进入详情、历史和单次运行。待复测原生保存、暂停／恢复、立即运行、取消、删除、分页和目标线程跳转。 |
 | OPS-03 | Activity Pending/History、Active grants、证据、Approve/Deny/revoke | `PARTIAL` | 071 refresh 后 Pending/History 空态，072 Active grants 空态。缺少待审批或可撤销的测试记录，未执行批准、拒绝或撤销。 |
 | OPS-04 | FCM 前台、后台/终止态通知点击、重复点击、challenge link | `BLOCKED` | 当前 dev profile 没有远程 FCM 配置及专用挑战记录；不能用普通页面导航替代真实推送验收。 |
 | OPS-05 | Account、Notifications/Telegram、Display、Voice、Privacy、Usage、法律页 | `PARTIAL` | 030–052 已逐页打开返回；033 Light→Dark→Automatic 恢复，034 composer 预览；036/037 语言/模式打开取消；204–205 设备中性文案已复验；038 通知已加载、039 Telegram link 打开取消，041 policy 不改。Telegram 实际绑定、远程推送与所有设置写入持久化未执行。 |

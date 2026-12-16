@@ -879,35 +879,48 @@ async fn owner_permission_resume_release_lookup_uses_installed_indexes_across_te
         .await
         .unwrap();
     let versions = proposals::v3::AssistantVersion::ALL;
+    let storage = |version: proposals::v3::AssistantVersion| {
+        if version == proposals::v3::AssistantVersion::V5 {
+            4
+        } else {
+            version.number()
+        }
+    };
     for version in versions {
-        let prefix = format!("execution_proposal.v{}", version.number());
+        let prefix = format!("execution_proposal.v{}", storage(version));
         collection.create_index(IndexModel::builder().keys(doc! {"execution_proposal.version":1,
             format!("{prefix}.delivered_turn_id"):1,format!("{prefix}.maintenance_at"):1,"created_at":1}).build()).await.unwrap();
-        collection
-            .create_index(
-                IndexModel::builder()
-                    .keys(doc! {format!("{prefix}.gap_key"):1,"created_at":-1})
-                    .options(
-                        IndexOptions::builder()
-                            .name(format!("competing_gap_v{}", version.number()))
-                            .build(),
-                    )
-                    .build(),
-            )
-            .await
-            .unwrap();
+        // V5 shares the existing v4 storage and its competing legacy index.
+        if version != proposals::v3::AssistantVersion::V5 {
+            collection
+                .create_index(
+                    IndexModel::builder()
+                        .keys(doc! {format!("{prefix}.gap_key"):1,"created_at":-1})
+                        .options(
+                            IndexOptions::builder()
+                                .name(format!("competing_gap_v{}", version.number()))
+                                .build(),
+                        )
+                        .build(),
+                )
+                .await
+                .unwrap();
+        }
     }
     let noise: Vec<_> = (0..3072).map(|i| {
-        let version = versions[i % versions.len()].number() as i32;
+        let arm = versions[i % versions.len()];
+        let version = arm.number() as i32;
+        let stored = storage(arm);
         doc! {"_id":format!("noise-{i}"),"user_id":format!("owner-{i}"),"status":"approved","created_at":bson::DateTime::now(),
-            "execution_proposal":{"version":version,format!("v{version}"):{"conversation_id":format!("conversation-{i}"),
+            "execution_proposal":{"version":version,format!("v{stored}"):{"conversation_id":format!("conversation-{i}"),
                 "gap_key":format!("gap-{i}"),"owner_continuation":{"version":1,"released_turn_id":format!("turn-{i}")}}}}
     }).collect();
     collection.insert_many(noise).await.unwrap();
     for version in versions {
         let n = version.number() as i32;
+        let stored = storage(version);
         collection.insert_one(doc! {"_id":format!("positive-v{n}"),"user_id":"foreign-owner","status":"approved",
-            "created_at":bson::DateTime::now(),"execution_proposal":{"version":n,format!("v{n}"):{
+            "created_at":bson::DateTime::now(),"execution_proposal":{"version":n,format!("v{stored}"):{
                 "conversation_id":"target-conversation","owner_continuation":{"version":if n==1 {1} else {3},"released_turn_id":format!("target-turn-v{n}")}}}})
             .await.unwrap();
     }
@@ -924,7 +937,7 @@ async fn owner_permission_resume_release_lookup_uses_installed_indexes_across_te
             .iter()
             .find(|index| index.options.as_ref().and_then(|o| o.name.as_ref()) == Some(&name))
             .unwrap();
-        let prefix = format!("execution_proposal.v{}", version.number());
+        let prefix = format!("execution_proposal.v{}", storage(version));
         assert_eq!(
             index.keys,
             doc! {format!("{prefix}.conversation_id"):1,format!("{prefix}.owner_continuation.released_turn_id"):1}

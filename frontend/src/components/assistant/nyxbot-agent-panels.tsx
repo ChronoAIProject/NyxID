@@ -10,6 +10,7 @@ import { channelSourceTitle } from "@/lib/assistant/channel-thread-presentation"
 import type { Conversation } from "@/types/assistant";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { AssistantButton } from "./ui/button";
 import type { AvatarConfig, AvatarMood } from "@/lib/assistant/agent-avatar-model";
 import { AgentAvatar } from "@/components/assistant/nyxbot-agent-avatar";
 import {
@@ -66,11 +67,11 @@ export function ChannelBadge({ platform }: { readonly platform: string }) {
 
 export function ThreadPanels({ children }: { readonly children: ReactNode }) {
   useUiTranslation();
-  const compact = useContext(ChatHeaderCompactContext);
+  // The header row carries its own 18 px top padding.
   return (
     <div
       data-chat-thread-panels=""
-      className={cn("shrink-0 px-4 sm:px-6", !compact && "pt-3")}
+      className="shrink-0 px-4 sm:px-6 md:px-10"
       style={{ width: "calc(100% - var(--assistant-content-inset, 0px))" }}
     >
       <div className="mx-auto w-full max-w-[var(--chat-content-width,758px)] space-y-2">{children}</div>
@@ -106,7 +107,7 @@ export function HeaderBar({ children }: { readonly children: ReactNode }) {
             // 12px from the top and from the column's edge: level with the
             // machine card's top and mirroring its inset across the divider.
             ? "absolute top-3 right-3 z-35 max-w-[calc(100%-1.5rem)] items-center gap-x-2 gap-y-1 border border-hairline bg-background/95 px-2 py-1 shadow-sm backdrop-blur-sm"
-            : "items-start gap-x-4 gap-y-3 py-2",
+            : "items-center gap-x-4 gap-y-3 pt-[18px] pb-3.5",
         )}
       >
         {children}
@@ -179,73 +180,85 @@ export function ThreadHeader({
   const channelContext = sourceChannel && !sourceChannel.thread_id
     ? [...new Set([sourceChannel.bot_label?.trim(), channelSourceTitle(sourceChannel)].filter(Boolean))].join(" · ")
     : null;
+  const detailsButton = onOpenDetails ? (
+    compact ? (
+      <Button
+        size="icon"
+        variant="ghost"
+        aria-label={translateUi("Agent details")}
+        title={translateUi("Agent details")}
+        onClick={onOpenDetails}
+      >
+        <PanelRightOpen aria-hidden="true" />
+        <span className="sr-only">{translateUi("Details")}</span>
+      </Button>
+    ) : (
+      <AssistantButton
+        variant="text"
+        className="-mr-[9px]"
+        aria-label={translateUi("Agent details")}
+        title={translateUi("Agent details")}
+        onClick={onOpenDetails}
+      >
+        <PanelRightOpen aria-hidden="true" />
+        <span>{translateUi("Details")}</span>
+      </AssistantButton>
+    )
+  ) : null;
+  const avatarAgent = { id: agentId ?? name, name, kind, avatar };
   return (
     <div className="space-y-2">
-      {/* The thread's title is the page heading, on a row of its own above
-          the agent it talks to; the pill the header becomes on scroll keeps
-          the agent name and channel. */}
-      {title && !compact ? (
-        <div className="flex min-w-0 items-center">
-          {onRenameTitle ? (
-            <ThreadTitle key={titleKey} title={title} displayTitle={displayTitle} onRename={onRenameTitle} heading />
-          ) : (
-            <h1 title={title} className="truncate type-card-title text-foreground">{displayTitle ?? title}</h1>
-          )}
-        </div>
-      ) : null}
       <HeaderBar>
-        <HeaderItem className="shrink-0">
-          {loading ? (
-            <span aria-hidden="true" className={cn("block rounded-full bg-overlay", compact ? "h-5 w-5" : "h-14 w-14")} />
-          ) : (
-            <AgentAvatar
-              agent={{ id: agentId ?? name, name, kind, avatar }}
-              size={compact ? "sm" : "2xl"}
-              mood={mood}
-              animated
-            />
-          )}
-        </HeaderItem>
-        <HeaderItem className="min-w-0">
-          {compact ? (
-            <div className="flex min-w-0 items-center gap-2">
-              <h2 className="truncate type-secondary-strong text-foreground">{name}</h2>
+        {compact ? (
+          <>
+            <HeaderItem className="shrink-0">
+              {loading ? (
+                <span aria-hidden="true" className="block h-5 w-5 rounded-full bg-overlay" />
+              ) : (
+                <AgentAvatar agent={avatarAgent} size="sm" mood={mood} animated />
+              )}
+            </HeaderItem>
+            <HeaderItem className="min-w-0">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="truncate type-secondary-strong text-foreground">{name}</h2>
+                {channelBadge}
+              </div>
+            </HeaderItem>
+          </>
+        ) : (
+          // "Title first" (DESIGN.md "Chat heading"): the thread title is
+          // the page heading, with one quiet line under it naming the agent.
+          // The agent's name appears once.
+          <HeaderItem className="min-w-0 flex-1 basis-64">
+            {title ? (
+              onRenameTitle ? (
+                <ThreadTitle key={titleKey} title={title} displayTitle={displayTitle} onRename={onRenameTitle} heading />
+              ) : (
+                <h1 title={title} className="truncate type-assistant-chat-title text-foreground">{displayTitle ?? title}</h1>
+              )
+            ) : null}
+            <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", title ? "mt-1 type-secondary text-faint" : "")}>
+              {loading ? (
+                <span aria-hidden="true" className={cn("block rounded-full bg-overlay", title ? "h-5 w-5" : "h-6 w-6")} />
+              ) : (
+                <AgentAvatar agent={avatarAgent} size={title ? "sm" : "md"} mood={mood} animated />
+              )}
+              {title ? <span>{translateUi("with")}</span> : null}
+              <h2 className={cn("truncate", title ? "type-secondary text-muted-foreground" : "type-assistant-chat-title text-foreground")}>{name}</h2>
+              {handle ? <span className="max-w-full type-secondary text-faint [overflow-wrap:anywhere]">{handle}</span> : null}
+              {loading ? null : <AgentKindBadge kind={kind} />}
               {channelBadge}
             </div>
-          ) : (
-            // The name line is as tall as the controls so both share one top
-            // line; the @handle sits under it.
-            <div className="min-w-0">
-              <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-2">
-                <h2 className="truncate type-card-title text-foreground">{name}</h2>
-                <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
-                  {loading ? null : <AgentKindBadge kind={kind} />}
-                  {channelBadge}
-                </span>
-              </div>
-              {handle ? <p className="max-w-full text-13 text-text-tertiary [overflow-wrap:anywhere]">{handle}</p> : null}
-              {channelContext ? <p className="max-w-full type-secondary text-text-tertiary [overflow-wrap:anywhere]">{channelContext}</p> : null}
-            </div>
-          )}
-        </HeaderItem>
-        {/* Pushes the controls right while they fit on the name line; when
+            {channelContext ? <p className="mt-0.5 max-w-full type-secondary text-faint [overflow-wrap:anywhere]">{channelContext}</p> : null}
+          </HeaderItem>
+        )}
+        {/* Pushes the controls right while they fit beside the title; when
             they wrap to their own line they start at the left. */}
-        {controls || onOpenDetails ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
+        {compact && (controls || onOpenDetails) ? <div aria-hidden="true" className="min-w-0 flex-1 basis-0" /> : null}
         {controls || onOpenDetails ? (
-          <HeaderItem className={cn("flex flex-wrap items-center gap-1.5", !compact && "min-h-7 self-start")}>
+          <HeaderItem className={cn("flex flex-wrap items-center gap-1.5", !compact && "min-h-8")}>
             {controls}
-            {onOpenDetails ? (
-              <Button
-                size={compact ? "icon" : "sm"}
-                variant="ghost"
-                aria-label={translateUi("Agent details")}
-                title={translateUi("Agent details")}
-                onClick={onOpenDetails}
-              >
-                <PanelRightOpen aria-hidden="true" />
-                <span className={compact ? "sr-only" : undefined}>{translateUi("Details")}</span>
-              </Button>
-            ) : null}
+            {detailsButton}
           </HeaderItem>
         ) : null}
       </HeaderBar>

@@ -1,7 +1,8 @@
-import { FileCheck2, KeyRound } from "lucide-react";
+import { ArrowDown, FileCheck2, KeyRound } from "lucide-react";
 import { useWebsite } from "./website-context";
 import { CodeExample } from "./code-example";
-import { AppPill, PermissionReceipt, StoryDetails, StoryHero, StoryLink, StoryNext, StoryPage, StorySection, StorySplit } from "./story-page";
+import { AppPill, StoryDetails, StoryHero, StoryLink, StoryNext, StoryPage, StorySection, StorySplit, type StoryChat, type StoryVault, type StoryWiring, type TrailStations } from "./story-page";
+import { CalendarEvent, ChatSlip, ChromeMark, LogSlip, PaperObject } from "./story-objects";
 import { NyxbotAppShowcase, NyxbotApprovalCapture, NyxbotMemoryCapture } from "./nyxbot-app-media";
 import "./product-story-pages.css";
 
@@ -22,8 +23,17 @@ export function HowItWorksStoryPage() {
     ["The apps do the work", "The booking goes into Calendar, guest details go into Sheets, and the confirmation returns to the original chat.", "Sarah’s table for four, 7:30 PM."],
     ["The call leaves a record", "Activity shows which key called which service and the result. You can review the record or change access when the job changes.", "Caller, service, time and result."],
   ];
+  const trail: TrailStations = [
+    { label: zh ? "请求" : "Request", object: <PaperObject><ChatSlip app="Telegram" icon="telegram" title={zh ? "明晚 7:30 订四人桌" : "Table for 4 at 7:30"} note={zh ? "Sarah，一位素食者" : "Sarah, one vegan"} /></PaperObject> },
+    { label: zh ? "检查" : "Check", object: <PaperObject><ChromeMark /></PaperObject> },
+    { label: zh ? "执行" : "Work", object: <PaperObject><CalendarEvent app={zh ? "Google 日历" : "Google Calendar"} icon="google-calendar" title={zh ? "四人桌" : "Table for four"} when={zh ? "明天 · 晚上 7:30" : "Tomorrow · 7:30 PM"} note={zh ? "Sarah · 一位素食者" : "Sarah · 1 vegan"} /></PaperObject> },
+    { label: zh ? "记录" : "Record", object: <PaperObject><LogSlip title={zh ? "活动记录" : "Activity"} time={zh ? "晚上 7:31" : "7:31 PM"} lines={["booking-agent", "→ calendar.create"]} status={zh ? "201 已创建" : "201 Created"} /></PaperObject> },
+  ];
   return <StoryPage className="st-product st-how">
-    <StoryHero title={zh ? "一次请求，如何变成完成的工作" : "How a request becomes work"} description={zh ? "连接应用和聊天渠道，让智能体在你设定的权限内做事。下面跟随一次预订请求，看看每一步发生了什么。" : "Connect your apps and chat channels, then let an agent act within the access you give it. Follow a booking request through the tools, checks and result."} />
+    <StoryHero eyebrow={zh ? "工作原理" : "How it works"} title={zh ? "一次请求，如何变成完成的工作" : "How a request becomes work"} description={zh ? "连接应用和聊天渠道，让智能体在你设定的权限内做事。下面跟随一次预订请求，看看每一步发生了什么。" : "Connect your apps and chat channels, then let an agent act within the access you give it. Follow a booking request through the tools, checks and result."} trail={trail} trailLabel={zh ? "一次预订请求的四个阶段，示例" : "A booking request in four stations, example"}>
+      <StoryLink primary href={s.authHref("register")}>{zh ? "开始使用" : "Get started"}</StoryLink>
+      <a className="st-link" href="#request-sequence">{zh ? "查看全部六个步骤" : "See all six steps"}<ArrowDown size={17} aria-hidden="true" /></a>
+    </StoryHero>
     <section className="st-journey" aria-label={zh ? "一次预订的完整流程，示例" : "A booking request from start to finish, example"}>
       <div className="st-wrap st-journey-layout"><div className="st-journey-context"><p>{zh ? "示例" : "Example"}</p><h2>{zh ? "预订一张四人桌" : "A table for four"}</h2><div className="st-apps"><AppPill name="Telegram" icon="telegram" /><AppPill name="Calendar" icon="google-calendar" /><AppPill name="Sheets" icon="google-sheets" /></div><StoryLink href={s.siteHref("/nyxbot")}>NyxBot</StoryLink></div>
       <div><h2 id="request-sequence" className="sr-only">{zh ? "从请求到结果" : "From request to result"}</h2><ol className="st-journey-steps" aria-labelledby="request-sequence">{steps.map(([title, body, detail], index) => <li key={title}><span className="st-journey-number">{index + 1}</span><div><h3>{title}</h3><p>{body}</p><div className="st-journey-detail">{detail}</div></div></li>)}</ol></div></div>
@@ -34,8 +44,19 @@ export function HowItWorksStoryPage() {
 
 export function NyxbotStoryPage() {
   const s = useWebsite(), zh = s.language === "zh";
+  const chat: StoryChat = {
+    label: zh ? "示例：NyxBot 在 Telegram 里订餐桌。它查看日历，在表格里找到餐厅，发邮件预订，然后回复已经订好。" : "Example: NyxBot books a table in Telegram. It checks Calendar, finds the restaurant in Sheets, emails it, then replies that the table is booked.",
+    app: "Telegram", icon: "telegram", name: "NyxBot", status: zh ? "机器人" : "bot",
+    request: zh ? "帮 Sarah 订明晚 7:30 的四人桌，其中一位吃素。" : "Book Sarah a table for four tomorrow at 7:30. One vegan.",
+    steps: [
+      { icon: "google-calendar", text: zh ? "查看了日历：7:30 有空" : "Checked Calendar: you’re free at 7:30" },
+      { icon: "google-sheets", text: zh ? "在你的餐厅表格里找到 Lucia：有素食菜单" : "Found Lucia in your Places sheet: vegan menu" },
+      { icon: "gmail", text: zh ? "已发邮件给 Lucia 预订四人桌" : "Emailed Lucia for a table for four" },
+    ],
+    reply: zh ? "好了。Lucia 确认了明晚 7:30 的四人桌。我已备注一位素食客人，并加到你的日历。" : "Done. Lucia confirmed a table for four tomorrow at 7:30 PM. I noted the vegan guest and added it to your calendar.",
+  };
   return <StoryPage className="st-product st-nyxbot">
-    <StoryHero title={zh ? "让 NyxBot 在你的应用里做事" : "NyxBot works with your apps"} description={zh ? "在 Telegram、X 或 NyxID 应用里交代预订、简报或回访任务。NyxBot 使用你连接的工具，也能把长期工作交给专属助手。" : "Ask for a booking, a brief or a callback on Telegram, X or the NyxID app. NyxBot uses your connected tools and can delegate recurring work to specialists."}>
+    <StoryHero eyebrow="NyxBot" chat={chat} title={zh ? "让 NyxBot 在你的应用里做事" : "NyxBot works with your apps"} description={zh ? "在 Telegram、X 或 NyxID 应用里交代预订、简报或回访任务。NyxBot 使用你连接的工具，也能把长期工作交给专属助手。" : "Ask for a booking, a brief or a callback on Telegram, X or the NyxID app. NyxBot uses your connected tools and can delegate recurring work to specialists."}>
       <StoryLink primary href={s.authHref("register")}>{zh ? "开始使用 NyxBot" : "Start with NyxBot"}</StoryLink>
     </StoryHero>
     <NyxbotAppShowcase />
@@ -49,8 +70,20 @@ export function NyxbotStoryPage() {
 
 export function SecurityStoryPage() {
   const s = useWebsite(), zh = s.language === "zh";
+  const vault: StoryVault = {
+    label: zh ? "Google 日历的令牌由 NyxID 保管。智能体发出的请求不带密钥，NyxID 在请求到达 Google 日历前加入密钥。" : "A Google Calendar token held by NyxID. The agent sends its request without the key; NyxID adds it before the call reaches Google Calendar.",
+    service: zh ? "Google 日历" : "Google Calendar",
+    kind: zh ? "OAuth 令牌" : "OAuth token",
+    secret: "gcal_oauth_7Hk2p9QxV4mNw8",
+    held: zh ? "由 NyxID 保管 · 不会发给智能体" : "Held by NyxID · never sent to the agent",
+    route: [
+      { who: "booking-agent", what: zh ? "取消 Sarah 7:30 的预订" : "Cancel Sarah’s 7:30 booking", key: zh ? "无密钥" : "no key", none: true },
+      { who: "NyxID", what: zh ? "检查权限，加入密钥" : "Checks access, adds the key", key: "••••", nyx: true },
+      { who: zh ? "Google 日历" : "Google Calendar", what: zh ? "接收这次调用" : "Receives the call", key: "••••" },
+    ],
+  };
   return <StoryPage className="st-product st-security">
-    <StoryHero title={zh ? "凭据由 NyxID 保管" : "Keep credentials out of the agent"} description={zh ? "智能体使用 NyxID 身份发起请求。真实凭据保留在 NyxID 或你的凭据节点中；服务、操作和审批规则决定它能做什么。" : "The agent makes calls with a NyxID identity. Real credentials stay in NyxID or your credential node. Service access, operation limits and approval rules determine what it can do."} visual={<PermissionReceipt />} />
+    <StoryHero eyebrow={zh ? "安全" : "Security"} vault={vault} title={zh ? "凭据由 NyxID 保管" : "Keep credentials out of the agent"} description={zh ? "智能体使用 NyxID 身份发起请求。真实凭据保留在 NyxID 或你的凭据节点中；服务、操作和审批规则决定它能做什么。" : "The agent makes calls with a NyxID identity. Real credentials stay in NyxID or your credential node. Service access, operation limits and approval rules determine what it can do."} />
     <StorySection id="approvals"><StorySplit><div><h2>{zh ? "一次确认，只授权这次操作" : "Approval applies to one action"}</h2><p className="st-lead">{zh ? "你可以允许创建预订，同时让取消操作等待确认。确认卡会说明具体请求；批准后才会继续执行。" : "You can allow bookings while requiring approval for cancellations. A confirmation card identifies the action; the agent waits for a decision before continuing."}</p><StoryLink href={s.siteHref("/docs/ai/guides/agent-isolation")}>{zh ? "权限与密钥指南" : "Permissions and keys guide"}</StoryLink></div><NyxbotApprovalCapture /></StorySplit></StorySection>
     <StorySection><StorySplit align="start"><div><h2>{zh ? "凭据在哪里使用" : "Where the credential is used"}</h2><p className="st-lead">{zh ? "你在服务商页面登录，或把 API 密钥连接到 NyxID。允许的请求发出时，代理层才加入真实凭据。模型不需要拿到它。" : "Sign in with the provider or connect an API key to NyxID. The proxy adds the real credential when an allowed request goes out. The model does not need to receive it."}</p></div><div><StoryDetails summary={zh ? "加密与身份" : "Encryption and identity"}><p>{zh ? "AES-256 信封加密，支持 AWS KMS 和 GCP Cloud KMS。身份层支持 OAuth 2.0、OpenID Connect、PKCE、MFA 和 SSO。" : "AES-256 envelope encryption with AWS KMS and GCP Cloud KMS support. Identity includes OAuth 2.0, OpenID Connect, PKCE, MFA and SSO."}</p></StoryDetails><StoryDetails summary={zh ? "自己的凭据节点" : "Your own credential node"}><p>{zh ? "凭据节点把密钥留在你自己的机器上，NyxID 把请求路由到相应节点。浏览器、文件、桌面与终端访问需要分别开启。" : "Credential nodes keep secrets on your own machines, with NyxID routing requests through the node. Browser, file, desktop and shell access must be enabled individually."}</p></StoryDetails><StoryDetails summary={zh ? "托管地点与认证" : "Hosting and certifications"}><p>{zh ? "联系团队，确认当前的托管地点和认证情况。" : "Contact the team to confirm current hosting and certification details."}</p><StoryLink href={s.siteHref("/contact")}>{zh ? "联系" : "Contact"}</StoryLink></StoryDetails></div></StorySplit></StorySection>
     <StorySection title={zh ? "检查记录，修改后续访问" : "Review calls and change future access"}><div className="st-security-records"><div><FileCheck2 size={21} /><h3>{zh ? "审计记录" : "Audit records"}</h3><p>{zh ? "活动日志标明发起请求的密钥、服务和结果。新记录使用 HMAC-SHA256 哈希链，管理员可以在 Integrity 页面验证记录完整性。" : "Activity identifies the key, service and result. New audit records use an HMAC-SHA256 hash chain; administrators can verify chain integrity in the Integrity page."}</p></div><div><KeyRound size={21} /><h3>{zh ? "暂停与撤销" : "Pause or revoke access"}</h3><p>{zh ? "工作改变时，可以暂停助手、撤销密钥或断开服务，控制之后的访问。Apache-2.0 开源实现可以检查，也可以自托管。" : "Pause an assistant, revoke its key or disconnect a service when the job changes. The Apache-2.0 source is available to inspect or self-host."}</p><StoryLink href="https://github.com/ChronoAIProject/NyxID">{zh ? "源代码" : "Source code"}</StoryLink></div></div></StorySection>
@@ -68,9 +101,16 @@ const agentCode = [
 export function AgentsStoryPage() {
   const s = useWebsite(), zh = s.language === "zh";
   const setup = zh ? [["连接服务商账号", "把智能体需要的账号添加到 NyxID。真正的服务商凭据保留在这里。"], ["连接客户端", "桌面 MCP 客户端通过浏览器登录。自己的代码或无人值守进程可以使用智能体密钥。"], ["检查访问范围", "新建密钥默认可访问所有服务。使用前选择所需服务，并关闭“允许所有服务”。"]] : [["Connect a provider account", "Add the accounts your agent needs to NyxID. Their real credentials stay here."], ["Connect the client", "Desktop MCP clients sign in through a browser. Your own code or an unattended process can use an Agent Key."], ["Review the service scope", "New keys allow all services by default. Select the services this agent needs and turn off Allow all services before using it."]];
+  const wiring: StoryWiring = {
+    label: zh ? "示意图：Claude Code、Cursor、Codex 和你自己的代码通过 MCP、REST 或模型网关连接 NyxID，每个客户端使用一把受限的智能体密钥。NyxID 保管凭据，并调用 Google 日历、Gmail、Slack 和 OpenAI 模型。" : "Diagram: Claude Code, Cursor, Codex and your own code connect to NyxID over MCP, REST or the model gateway, each with a scoped Agent Key. NyxID holds the credentials and calls Google Calendar, Gmail, Slack and OpenAI models.",
+    clients: [{ name: "Claude Code", icon: "claude" }, { name: "Cursor", icon: "cursor" }, { name: "Codex", icon: "openai" }, { name: zh ? "你的代码" : "Your code" }],
+    hub: { name: "NyxID", ways: zh ? "MCP · REST · 模型网关" : "MCP · REST · model gateway", key: zh ? "每个客户端一把智能体密钥，只能访问指定服务" : "Agent Key per client, scoped to its services", vault: zh ? "凭据保存在这里" : "Credentials stay here" },
+    services: [{ name: zh ? "Google 日历" : "Google Calendar", icon: "google-calendar" }, { name: "Gmail", icon: "gmail" }, { name: "Slack", icon: "slack" }, { name: zh ? "OpenAI 模型" : "OpenAI models", icon: "openai" }],
+  };
   return <StoryPage className="st-product st-agents">
-    <StoryHero title={zh ? "连接你已经在用的智能体" : "Connect the agent you already use"} description={zh ? "Claude、Cursor、Codex 和自己的代码，都能通过 NyxID 调用已连接的服务。使用 MCP、REST 或兼容 OpenAI 的模型接口。" : "Claude, Cursor, Codex and your own code can call connected services through NyxID. Use MCP, REST or the OpenAI-compatible model gateway."}>
+    <StoryHero eyebrow={zh ? "你的智能体" : "Your agent"} wiring={wiring} title={zh ? "连接你已经在用的智能体" : "Connect the agent you already use"} description={zh ? "Claude、Cursor、Codex 和自己的代码，都能通过 NyxID 调用已连接的服务。使用 MCP、REST 或兼容 OpenAI 的模型接口。" : "Claude, Cursor, Codex and your own code can call connected services through NyxID. Use MCP, REST or the OpenAI-compatible model gateway."}>
       <div className="st-apps"><AppPill name="Claude" icon="claude" /><AppPill name="Cursor" icon="cursor" /><AppPill name="Codex" icon="openai" /></div>
+      <a className="st-link" href="#connection-examples">{zh ? "查看连接代码" : "See the setup code"}</a>
     </StoryHero>
     <section className="st-agent-connect" id="connection-examples" aria-label={zh ? "连接代码示例" : "Connection examples"}><div className="st-wrap"><CodeExample labels={["MCP", "REST", "Models", "CLI"]} snippets={agentCode} /></div></section>
     <StorySection title={zh ? "第一次调用前" : "Before the first call"}><ol className="st-agent-setup">{setup.map(([title, text], index) => <li key={title}><span>{index + 1}</span><h3>{title}</h3><p>{text}</p></li>)}</ol></StorySection>

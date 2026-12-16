@@ -550,8 +550,10 @@ pub(super) async fn live_mixed_unsent(
         .await
         .unwrap()
         .unwrap();
-    let expected_b =
-        "The operation was not sent because its authority or source is no longer available.";
+    let expected_b = format!(
+        "Request {}: The operation was not sent because its authority or source is no longer available.",
+        b.id
+    );
     let expected = if a_first {
         format!("{a_notice}\n\n{expected_b}")
     } else {

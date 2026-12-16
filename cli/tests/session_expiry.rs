@@ -212,3 +212,41 @@ async fn in_flight_401_keeps_structured_refresh_reason_and_never_retries_other_i
     assert_eq!(body["error"], "session_expired");
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn whoami_refreshes_the_selected_human_session_before_fetching_identity() {
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let expired = jwt(now - 60);
+    let refresh = jwt(now + 3600);
+    let fresh = jwt(now + 1800);
+    let next_refresh = jwt(now + 7200);
+    seed(home.path(), &server, &expired, &refresh);
+    Mock::given(method("POST"))
+        .and(path("/api/v1/auth/refresh"))
+        .and(body_json(json!({"refresh_token": refresh})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": fresh, "refresh_token": next_refresh, "expires_in": 1800
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let profile = json!({"id": "human", "email": "human@example.test"});
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .and(header("authorization", format!("Bearer {fresh}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&profile))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run(home.path(), &server, &["whoami", "--output", "json"]).await;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        profile
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
+}

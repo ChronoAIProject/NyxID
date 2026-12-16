@@ -1,7 +1,10 @@
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, Bytes};
 use axum::http::{Request, header};
 
+use http_body_util::{BodyExt, Limited};
+
 use crate::errors::{AppError, AppResult};
+use crate::services::job_health::requests::{CURRENT, LARGE_BODY_BYTES};
 
 /// Bodies of at least this size are logged when they are declared and again
 /// once they are read, so a request that exhausts memory can be identified even
@@ -72,16 +75,35 @@ async fn read_body_for(
     context: &'static str,
     caller: Option<BodyCaller<'_>>,
 ) -> AppResult<Bytes> {
-    let bytes = to_bytes(body, max_bytes).await.map_err(|error| {
-        if caused_by_length_limit(&error) {
-            AppError::RequestBodyTooLarge {
-                max_bytes,
-                context: context.to_string(),
-            }
-        } else {
-            AppError::BadRequest(format!("Failed to read {context} request body"))
+    let mut bytes_read = 0;
+    let body = body.map_frame(|frame| {
+        if let Some(data) = frame.data_ref() {
+            let _ = CURRENT.try_with(|guard| {
+                let bytes = data.len() as u64;
+                let previous = bytes_read;
+                bytes_read += bytes;
+                guard.read(
+                    bytes,
+                    previous < LARGE_BODY_BYTES && bytes_read >= LARGE_BODY_BYTES,
+                );
+            });
         }
-    })?;
+        frame
+    });
+    let bytes = Limited::new(body, max_bytes)
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(|error| {
+            if caused_by_length_limit(error.as_ref()) {
+                AppError::RequestBodyTooLarge {
+                    max_bytes,
+                    context: context.to_string(),
+                }
+            } else {
+                AppError::BadRequest(format!("Failed to read {context} request body"))
+            }
+        })?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) >= LARGE_BODY_LOG_BYTES {
         tracing::info!(
             target: "nyxid::large_request",

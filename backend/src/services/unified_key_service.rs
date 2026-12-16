@@ -1,7 +1,12 @@
 mod platform;
-pub use platform::set_platform_connection_active;
 pub use platform::{
-    create_platform_key, switch_credential_binding, update_platform_connection_cosmetics,
+    create_platform_key, switch_credential_binding_for_actor,
+    update_platform_connection_cosmetics_for_actor,
+};
+#[cfg(test)]
+pub use platform::{
+    set_platform_connection_active, set_platform_connection_active_for_actor,
+    switch_credential_binding,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -860,6 +865,7 @@ pub async fn create_key(
         oauth_client_credentials,
         hosted_mode,
         None,
+        None,
     )
     .await
 }
@@ -911,12 +917,13 @@ pub async fn create_key_with_service_id(
         oauth_client_credentials,
         hosted_mode,
         Some(service_id),
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_key_inner(
+pub(super) async fn create_key_inner(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
@@ -937,6 +944,7 @@ async fn create_key_inner(
     oauth_client_credentials: OauthClientCredentialsInput<'_>,
     hosted_mode: bool,
     reserved_service_id: Option<&str>,
+    hosted_link: Option<&crate::models::connect_link::ConnectLink>,
 ) -> AppResult<CreateKeyResult> {
     let node_id = node_id.filter(|nid| !nid.is_empty());
     if let Some(rules) = ws_frame_injections {
@@ -1431,6 +1439,7 @@ async fn create_key_inner(
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                None,
             )
             .await
             {
@@ -1562,6 +1571,7 @@ async fn create_key_inner(
             service_category: "internal".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: user_id.to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -1670,6 +1680,7 @@ async fn create_key_inner(
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                None,
             )
             .await
             {
@@ -1747,15 +1758,13 @@ async fn create_key_inner(
         // Custom HTTP path: no catalog default exists, so the resolver
         // collapses Inherit/Clear to None and only a Set is stored.
         let custom_spec_url = resolve_openapi_spec_url(&openapi_spec_url, false, None);
-        let endpoint = user_endpoint_service::create_endpoint(
-            db,
+        let endpoint = user_endpoint_service::build_endpoint(
             user_id,
             label,
             ep_url,
             None,
             custom_spec_url.as_deref(),
-        )
-        .await?;
+        )?;
 
         // Skip api key creation for no-auth custom endpoints
         let api_key = if is_no_auth {
@@ -1768,8 +1777,7 @@ async fn create_key_inner(
             };
 
             Some(
-                user_api_key_service::create_api_key(
-                    db,
+                user_api_key_service::build_api_key(
                     encryption_keys,
                     user_id,
                     user_api_key_service::CreateApiKeyParams {
@@ -1793,6 +1801,22 @@ async fn create_key_inner(
             )
         };
 
+        // A hosted link must commit the backing rows and terminal claim together.
+        // Ordinary setup retains its existing independent writes.
+        if hosted_link.is_none() {
+            super::service_history::collection::<UserEndpoint>(
+                db,
+                crate::models::user_endpoint::COLLECTION_NAME,
+            )
+            .insert_one(&endpoint)
+            .await?;
+            if let Some(key) = &api_key {
+                super::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
+                    .insert_one(key)
+                    .await
+                    .map_err(super::api_key_mutation_service::map_transaction_error)?;
+            }
+        }
         let custom_identity = identity.unwrap_or_else(user_service_service::IdentityConfig::none);
         let endpoint_id = endpoint.id.clone();
         let api_key_id = api_key.as_ref().map(|k| k.id.clone());
@@ -1816,13 +1840,22 @@ async fn create_key_inner(
                 0,
                 "http",
                 SshAuthMode::ProxyOnly,
-                None,
-                None,
-                None,
+                hosted_link
+                    .and_then(|l| l.requesting_app_id.as_ref())
+                    .map(|_| "connect_link"),
+                hosted_link
+                    .filter(|l| l.requesting_app_id.is_some())
+                    .map(|l| l.id.as_str()),
+                hosted_link.and_then(|l| l.requesting_app_id.as_deref()),
                 &custom_identity,
                 ws_frame_injections,
                 admin_only,
                 reserved_service_id,
+                hosted_link.map(|link| user_service_service::HostedResources {
+                    link,
+                    endpoint: &endpoint,
+                    key: api_key.as_ref(),
+                }),
             )
             .await
             {
@@ -1907,6 +1940,20 @@ pub async fn auto_provision_no_auth_services(
     auto_provision_with_grants(db, user_id, &grants, &providers).await
 }
 
+/// Consent review may match existing shared connections but must never
+/// provision or reconcile an organization on the person's behalf.
+pub(crate) async fn auto_provision_personal_services(
+    db: &mongodb::Database,
+    user_id: &str,
+) -> AppResult<()> {
+    let (grants, actor) = OwnerGrants::from_memberships_with_actor(db, user_id, &[]).await?;
+    if !actor.is_some_and(|user| user.user_type.is_person()) {
+        return Ok(());
+    }
+    let providers = platform_key_service::load_providers(db).await?;
+    auto_provision_with_grants(db, user_id, &grants, &providers).await
+}
+
 pub(crate) async fn auto_provision_with_grants(
     db: &mongodb::Database,
     user_id: &str,
@@ -1959,7 +2006,13 @@ async fn auto_provision_owner_services(
     // applied in memory below.
     let all_candidates: Vec<DownstreamService> = db
         .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find(doc! { "is_active": true, "service_type": "http" })
+        .find(doc! {
+            "is_active": true, "service_type": "http",
+            "$or": [
+                { "platform_key": { "$ne": null } },
+                { "requires_user_credential": false },
+            ],
+        })
         .await?
         .try_collect()
         .await?;
@@ -2066,18 +2119,26 @@ async fn auto_provision_owner_services(
     // Delete leaves an inactive tombstone without an endpoint; only those
     // non-auto rows may be replaced. Keep disabled rows enableable on their slug.
     let catalog_ids: Vec<&str> = eligible.iter().map(|(s, _)| s.id.as_str()).collect();
-    let existing: Vec<crate::models::user_service::UserService> =
-        crate::services::service_history::collection::<crate::models::user_service::UserService>(
-            db,
-            crate::models::user_service::COLLECTION_NAME,
-        )
-        .find(doc! {
-            "user_id": user_id,
-            "catalog_service_id": { "$in": &catalog_ids },
-        })
-        .await?
-        .try_collect()
-        .await?;
+    #[derive(serde::Deserialize)]
+    struct ExistingConnection {
+        catalog_service_id: Option<String>,
+        endpoint_id: String,
+        is_active: bool,
+        source: Option<String>,
+    }
+    let existing: Vec<ExistingConnection> = crate::services::service_history::collection::<
+        ExistingConnection,
+    >(db, crate::models::user_service::COLLECTION_NAME)
+    .find(doc! {
+        "user_id": user_id,
+        "catalog_service_id": { "$in": &catalog_ids },
+    })
+    .projection(
+        doc! { "_id":0, "catalog_service_id":1, "endpoint_id":1, "is_active":1, "source":1 },
+    )
+    .await?
+    .try_collect()
+    .await?;
 
     let inactive_endpoint_ids: Vec<&str> = existing
         .iter()
@@ -2589,16 +2650,25 @@ pub async fn list_keys_read_only_with_grants(
 ) -> AppResult<Vec<KeyView>> {
     list_keys_read_only_with_tool_bindings(db, encryption_keys, user_id, grants, providers, false)
         .await
+        .map(|(views, _)| views)
 }
 
-pub async fn list_keys_read_only_with_tool_bindings(
+#[derive(Default)]
+pub(crate) struct KeyDiscoveryRows {
+    pub services: Vec<UserService>,
+    pub endpoints: Vec<UserEndpoint>,
+    pub credentials: Vec<UserApiKey>,
+    pub catalogs: Vec<DownstreamService>,
+}
+
+pub(crate) async fn list_keys_read_only_with_tool_bindings(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
     grants: &OwnerGrants,
     providers: &HashMap<String, ProviderConfig>,
     include_tool_bindings: bool,
-) -> AppResult<Vec<KeyView>> {
+) -> AppResult<(Vec<KeyView>, KeyDiscoveryRows)> {
     // Disabled services are included here and nowhere else: `/keys` is the
     // management surface that owns the Enable control, so a paused row has to
     // stay visible for the pause to be reversible. Each `KeyView` carries
@@ -2611,7 +2681,7 @@ pub async fn list_keys_read_only_with_tool_bindings(
     )
     .await?;
     if tagged.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], KeyDiscoveryRows::default()));
     }
 
     // Batch-load endpoints. Endpoints are looked up by `_id` only, so personal
@@ -2705,6 +2775,7 @@ pub async fn list_keys_read_only_with_tool_bindings(
             .await?,
         );
     }
+    let mut services = Vec::with_capacity(tagged.len());
     let mut views: Vec<KeyView> = tagged
         .into_iter()
         .filter_map(|t| {
@@ -2727,14 +2798,9 @@ pub async fn list_keys_read_only_with_tool_bindings(
                 .api_key_id
                 .as_deref()
                 .and_then(|id| ak_map.get(id).copied());
-            Some(build_key_view(
-                &t.service,
-                ep,
-                ak,
-                &cat_map,
-                &app_name_map,
-                t.source,
-            ))
+            let view = build_key_view(&t.service, ep, ak, &cat_map, &app_name_map, t.source);
+            services.push(t.service);
+            Some(view)
         })
         .collect();
 
@@ -2790,7 +2856,15 @@ pub async fn list_keys_read_only_with_tool_bindings(
         enrich_view_with_oauth_client_id(encryption_keys, view, key).await;
     }
 
-    Ok(views)
+    Ok((
+        views,
+        KeyDiscoveryRows {
+            services,
+            endpoints,
+            credentials: api_keys,
+            catalogs: catalog_services,
+        },
+    ))
 }
 
 /// GET /api/v1/keys/:id -- get single combined view.
@@ -5692,6 +5766,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: true,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "system".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,

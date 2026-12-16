@@ -1,6 +1,7 @@
 import { translateApp } from "../../i18n/appTranslation";
 export type AutomationLinkParams = {
   agentId?: string;
+  setupId?: string;
 };
 
 export type AutomationLink =
@@ -54,8 +55,8 @@ export function parseAutomationLink(
         ),
       };
     if (agent.length) params.agentId = agent[0]!;
-    // Setup authoring is not native. Only the read-only agent filter crosses.
-    // Instructions, secrets, and arbitrary return URLs never enter route state.
+    // Only the setup reference crosses. The owner-authorized API supplies the draft.
+    if (setup.length) params.setupId = setup[0]!;
     return { kind: "automation", params };
   } catch {
     return null;

@@ -4,6 +4,8 @@ use super::*;
 use crate::models::user::UserType;
 use crate::test_utils::{test_app_state, test_user};
 
+mod saved_login_receipts;
+
 async fn step(state: &crate::AppState) {
     state
         .db
@@ -56,12 +58,12 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 }
 
 #[tokio::test]
-async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 9);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 10);
+async fn prior_completed_jobs_reconcile_combined_inventory_once() {
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 12);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 13);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
-    for _ in 0..3 {
+    for _ in 0..6 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -71,7 +73,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip([6_i32, 7_i32, 8_i32, 9_i32]) {
+    for (owner, prior_revision) in owners.iter().zip(6_i32..=12) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -103,6 +105,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     }
     let other = uuid::Uuid::new_v4().to_string();
     let collections = [
+        crate::models::gemini_call_signature::COLLECTION_NAME,
         "browser_sso_enrollments",
         "browser_sso_codes",
         "browser_sso_grants",
@@ -146,6 +149,25 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     let setup_bystander = doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":&other};
     setups.insert_one(&setup_bystander).await.unwrap();
 
+    let mut country_bystanders = Vec::new();
+    for collection in ["billing_country_tax_states", "billing_lago_customer_claims"] {
+        for owner in &owners {
+            db.collection::<Document>(collection)
+                .insert_one(
+                    doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":owner,"country":"SG"},
+                )
+                .await
+                .unwrap();
+        }
+        let bystander =
+            doc! {"_id":uuid::Uuid::new_v4().to_string(),"owner_id":&other,"country":"US"};
+        db.collection::<Document>(collection)
+            .insert_one(&bystander)
+            .await
+            .unwrap();
+        country_bystanders.push((collection, bystander));
+    }
+
     // Each claim repairs exactly one historical job through the real worker.
     for _ in &owners {
         assert!(
@@ -181,6 +203,11 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
         profiles.find_one(doc! {"owner_id":&other}).await.unwrap(),
         Some(profile_bystander)
     );
+    for (collection, bystander) in country_bystanders {
+        let rows = db.collection::<Document>(collection);
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+        assert_eq!(rows.find_one(doc! {}).await.unwrap(), Some(bystander));
+    }
     for owner in &owners {
         assert_eq!(
             setups
@@ -199,7 +226,7 @@ async fn revisions_six_through_nine_completed_jobs_reconcile_combined_inventory_
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(10));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(13));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})
@@ -1080,20 +1107,15 @@ async fn registry_table_drives_worker_erasure_and_preserves_bystanders() {
                     format!("registry-retained-{index}-{field_index}-{person}")
                 };
                 let mut row = if entry.collection == "managed_machines" {
-                    use crate::models::remote_machine::{AuthorizationState, ResourceState};
-                    let mut machine =
-                        crate::services::remote_machine_service::CreateMachineInput::fixed(
-                            person,
-                            true,
-                            "sha256:fixture",
-                        )
-                        .preview(&id, chrono::Utc::now());
-                    machine.resource_state = ResourceState::Deleted;
-                    machine.authorization_state = AuthorizationState::Revoked;
-                    machine.writer_admitted = false;
-                    machine.cleanup_state = "complete".into();
-                    machine.cleanup_evidence_digest = Some("verified-cleanup".into());
-                    bson::to_document(&machine).unwrap()
+                    doc! {
+                        "_id": &id,
+                        "owner_id": person,
+                        "resource_state": "deleted",
+                        "authorization_state": "revoked",
+                        "writer_admitted": false,
+                        "cleanup_state": "complete",
+                        "cleanup_evidence_digest": "verified-cleanup",
+                    }
                 } else {
                     doc! {"_id": &id}
                 };

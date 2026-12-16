@@ -363,10 +363,17 @@ fn hosted_endpoint_inputs(service: &DownstreamService) -> AppResult<Vec<Endpoint
     destination_endpoint_inputs(service, &spec)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static HOSTED_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn destination_endpoint_inputs(
     service: &DownstreamService,
     spec: &serde_json::Value,
 ) -> AppResult<Vec<EndpointInput>> {
+    #[cfg(test)]
+    HOSTED_COMPILATIONS.set(HOSTED_COMPILATIONS.get() + 1);
     // Embedded nested servers select an exact origin. Reject invalid selectors
     // before parsing can discard a path, credentials, or an alternative host.
     if let Some(paths) = spec["paths"].as_object() {
@@ -397,7 +404,8 @@ pub(crate) fn destination_endpoint_inputs(
             }
         }
     }
-    let parsed = openapi_parser::parse_hosted_openapi_spec_value(spec)?;
+    let mut parsed = openapi_parser::parse_hosted_openapi_spec_value(spec)?;
+    let origins: Vec<_> = parsed.iter_mut().map(|ep| ep.origin.take()).collect();
     let mut inputs = Vec::new();
     let root_origin = spec["servers"][0]["url"]
         .as_str()
@@ -408,9 +416,12 @@ pub(crate) fn destination_endpoint_inputs(
     let recognized = super::destination_routing::workspace_targets();
     let mut missing_target_ids = std::collections::BTreeSet::new();
     let mut skipped_operation_count = 0;
-    for (mut input, parsed) in endpoint_inputs_from_spec(spec)?.into_iter().zip(parsed) {
-        if parsed.origin != root_origin {
-            let origin = parsed.origin.ok_or_else(|| {
+    for (mut input, origin) in endpoint_inputs_from_parsed(parsed)?
+        .into_iter()
+        .zip(origins)
+    {
+        if origin != root_origin {
+            let origin = origin.ok_or_else(|| {
                 crate::errors::AppError::ValidationError(
                     "Hosted operation has no exact origin".into(),
                 )
@@ -468,10 +479,6 @@ pub(crate) fn destination_endpoint_inputs(
 
 /// Parse and validate an OpenAPI document into endpoint inputs, applying
 /// the same per-endpoint validation as the admin discover-endpoints route.
-fn endpoint_inputs_from_spec(spec: &serde_json::Value) -> AppResult<Vec<EndpointInput>> {
-    endpoint_inputs_from_parsed(openapi_parser::parse_hosted_openapi_spec_value(spec)?)
-}
-
 fn endpoint_inputs_from_parsed(
     parsed: Vec<openapi_parser::ParsedEndpoint>,
 ) -> AppResult<Vec<EndpointInput>> {

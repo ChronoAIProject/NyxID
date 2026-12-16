@@ -205,7 +205,9 @@
 .website-a .code .bar{display:flex;gap:6px;align-items:center;padding:11px 14px;border-bottom:1px solid #1F1F23;font-size:12px;color:#8B8B95}
 .website-a .code .bar i{width:9px;height:9px;border-radius:50%;background:#2C2C30}
 .website-a .code .tabs{display:flex;gap:4px;margin-left:10px}
-.website-a .code .tabs button{padding:3px 9px;border-radius:6px;font-size:12px;color:#8B8B95}
+.website-a .code .tabs button{position:relative;padding:3px 9px;border-radius:6px;font-size:12px;color:#8B8B95}
+/* the pill stays small; an unseen area around it makes the target 45px tall, which a thumb can hit */
+.website-a .code .tabs button::after{content:"";position:absolute;inset:-10px -2px}
 .website-a .code .tabs button.on{background:#262626;color:#FAFAFA}
 .website-a .code pre{font:12.5px/1.75 var(--mono);padding:18px 20px;overflow:auto;white-space:pre}
 .website-a .code .c{color:#6B6B75}.website-a .code .s{color:#B59FF9}.website-a .code .k{color:#FCA5A5}.website-a .code .g{color:#34D399}

@@ -294,6 +294,8 @@ function VoiceConversation({
   const session = voice.snapshot?.session;
   const sessionTerminal =
     session?.state === "closed" || session?.state === "failed";
+  const userEndedCall =
+    session?.state === "closed" && session.end_reason === "user_ended";
   const conflictTerminal =
     voice.conflict?.state === "closed" || voice.conflict?.state === "failed";
   // A terminal session may retain end_requested; it has already finished.
@@ -341,11 +343,13 @@ function VoiceConversation({
   const avatarProcess = resolveProcess({
     surface: "voice",
     voice: { inputAccepting: listening, outputPlaying: outputActive },
-    connection: voice.starting
-      ? { status: "connecting" }
-      : voice.connected
-        ? { status: "ready" }
-        : undefined,
+    connection: voice.reconnecting
+      ? { status: "reconnecting" }
+      : voice.starting
+        ? { status: "connecting" }
+        : voice.connected
+          ? { status: "ready" }
+          : undefined,
   });
   const avatarMood =
     avatarProcess.state === "idle" && avatarProcess.connection
@@ -435,7 +439,9 @@ function VoiceConversation({
             ? translateApp("Call status unconfirmed")
             : conflict
               ? translateApp("Call already active")
-              : !isConnected
+              : voice.reconnecting
+                ? translateApp("Reconnecting")
+                : !isConnected
                 ? translateApp("Offline")
                 : voice.starting
                   ? translateApp("Connecting…")
@@ -646,7 +652,11 @@ function VoiceConversation({
     voice.recovery,
   ]);
   useEffect(() => {
-    if (!isConnected && active && !conflict && !uncertain) void requestEnd();
+    if (
+      !isConnected && active && !conflict && !uncertain &&
+      !voice.recoverControlConnection()
+    )
+      void requestEnd();
   }, [isConnected]);
   useEffect(() => {
     if (!focused && active && !conflict && !uncertain) void requestEnd();
@@ -654,7 +664,7 @@ function VoiceConversation({
   useEffect(() => {
     if (
       (endRequested ||
-        (confirmedEnd &&
+        ((confirmedEnd || userEndedCall) &&
           !restartIntent.current &&
           !restarting &&
           !restartNotice &&
@@ -671,6 +681,7 @@ function VoiceConversation({
   }, [
     endRequested,
     confirmedEnd,
+    userEndedCall,
     ending,
     checking,
     conflict,
@@ -911,6 +922,7 @@ function VoiceConversation({
   const quiet = { color: colors.textTertiary };
   const controlsBlocked =
     voice.starting ||
+    voice.reconnecting ||
     confirmingEnd ||
     !!conflict ||
     uncertain ||
@@ -969,7 +981,7 @@ function VoiceConversation({
   const auraPhase: VoiceAuraPhase =
     !focused || !isConnected || terminal || ending || showRecovery || restarting
       ? "resting"
-      : voice.starting
+      : voice.starting || voice.reconnecting
         ? "connecting"
         : !voice.connected
           ? "resting"
@@ -1170,7 +1182,7 @@ function VoiceConversation({
               </View>
             ) : (
               <View style={styles.meter}>
-                {voice.starting || checking || ending || restarting ? (
+                {voice.starting || voice.reconnecting || checking || ending || restarting ? (
                   <ActivityIndicator size="small" color={colors.textSecondary} />
                 ) : voice.connected ? (
                   <DictationWaveform
@@ -1415,7 +1427,11 @@ function VoiceConversation({
         (!voice.microphonePermission ||
           voice.microphonePermission.canAskAgain) ? (
           <ActionButton
-            label={translateApp("Try again")}
+            label={
+              voice.connectedAt === undefined
+                ? translateApp("Try again")
+                : translateApp("Start a new call")
+            }
             variant="secondary"
             compact
             disabled={!canStart}

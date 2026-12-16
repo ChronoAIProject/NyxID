@@ -613,6 +613,9 @@ async fn process_inner(state: &AppState, event_id: &str, gateway_only: bool) -> 
     let Some(mut d) = event.delivery.clone() else {
         return Ok(());
     };
+    if crate::services::channel_listening::suppressed(&state.db,&event.channel_id,&d.origin.partition).await? {
+        return refuse(state,event_id).await;
+    }
     if d.state == "sending" {
         if d.transport == "gateway"
             && let Some(recovered) = preparation::gateway::recover(&state.db,event_id).await?
@@ -880,6 +883,15 @@ pub(super) async fn eligible_with(
     conversation: &AssistantConversation,
     checked: Option<&crate::services::platform_bot_authority::PersonalRouteCheck>,
 ) -> AppResult<Option<(NyxbotChannel, NyxbotThread)>> {
+    if crate::services::channel_listening::suppressed(
+        &state.db,
+        &event.channel_id,
+        &d.origin.partition,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
     let (channel, thread) = if d.origin.thread.is_some() {
         // Each admitted native-thread turn has its own source binding. A newer
         // turn can update conversation.channel; never compare that full binding
@@ -1317,6 +1329,14 @@ pub(super) async fn dispatch_occurrence(
 }
 
 fn settled_answer(message: &AssistantMessage, d: &ChannelTurnDelivery) -> String {
+    if !d.guest
+        && let Some(line) = message
+            .turn_metadata
+            .as_ref()
+            .and_then(|m| m.channel_credit_notice.as_deref())
+    {
+        return crate::services::assistant_credit_notice::append(&message.text, line);
+    }
     if let Some(code) = message.error_code.as_deref() {
         let failure = if d.origin.org_execution.as_ref().is_some_and(|e| e.guest) {
             Notice::org_guest_failure(Some(code))

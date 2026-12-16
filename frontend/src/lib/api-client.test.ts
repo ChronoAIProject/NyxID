@@ -344,6 +344,7 @@ describe("401 auth state handling", () => {
       "/auth/forgot-password",
       "/auth/reset-password",
       "/auth/verify-email",
+      "/auth/resend-verification",
       "/auth/setup",
     ];
 

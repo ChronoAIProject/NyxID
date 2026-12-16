@@ -1,6 +1,7 @@
 import { SegmentedControl, SegmentedControlList, SegmentedControlTrigger } from "@/components/ui/segmented-control";
 import { useSectionSearchParam } from "@/hooks/use-section-search-param";
 import { ACCOUNT_FIELD_LABELS } from "@/lib/account-settings-sections";
+import { ResendVerification } from "@/components/auth/resend-verification";
 import { SectionPages } from "@/components/ui/section-pages";
 import { SectionWorkspace } from "@/components/ui/section-workspace";
 import { useSectionLayout } from "@/hooks/use-section-layout";
@@ -184,11 +185,11 @@ function SettingsContent({
     return <DisplayViews section={current?.startsWith("display/") ? current : "display"} navigate={go} />;
   }
   return <GroupedFormScope viewport>
-    <section aria-label={translateUi("Account settings")} className="flex min-h-0 flex-1 flex-col">
-      {presentation === "page" && <PageHeader title={translateUi("Account Settings")} description={translateUi("Manage your account settings and preferences.")} />}
+    <section aria-label={translateUi("Account settings")} data-page-viewport={presentation === "page" ? "" : undefined} className="flex min-h-0 flex-1 flex-col data-page-viewport:h-full">
+      {presentation === "page" && <PageHeader className="shrink-0" title={translateUi("Account Settings")} description={translateUi("Manage your account settings and preferences.")} />}
       {presentation === "panel" && !current && <CompactChrome className="shrink-0 pr-6"><h2 className="type-card-title">{translateUi("Account Settings")}</h2></CompactChrome>}
-      <FormViewport className="flex min-h-0 flex-1 flex-col">
-        <div ref={setLayoutContainer} className={`relative flex min-h-0 flex-1 flex-col${presentation === "page" ? " h-[min(48rem,80dvh)] min-h-96" : ""}`}>
+      <FormViewport className={`flex flex-1 flex-col ${presentation === "page" ? "min-h-120" : "min-h-0"}`}>
+        <div ref={setLayoutContainer} className="relative flex min-h-0 flex-1 flex-col">
           <SectionWorkspace wide={wide} selected={current} title={translateUi("Account Settings")} searchLabel={translateUi("Search settings")}
             groups={[["profile", "security", "sessions", "notifications", "privacy"], ["display", "mcp"]].map(group => group.map(value => {
               const section = value as keyof typeof icons;
@@ -334,15 +335,8 @@ function ProfileForm({ user }: { readonly user: User }) {
             />
           </GroupedRow>
           {!user.email_verified && (
-            <GroupedRow asChild interactive>
-              <button
-                type="button"
-                onClick={() =>
-                  toast.info(
-                    translateUi("Email resend is not yet available on this server."),
-                  )
-                }
-              >{translateUi("Resend verification email")}</button>
+            <GroupedRow>
+              <ResendVerification key={user.id} email={user.email} />
             </GroupedRow>
           )}
           <GroupedRow asChild interactive>

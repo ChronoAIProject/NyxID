@@ -97,10 +97,11 @@ async fn profile_before_wallet_readonly_retry_version_and_erasure_fence() {
     assert_eq!(p2.version, 2);
     assert!(p2.legal_name.is_none());
     assert!(p2.address.is_none());
-    assert_eq!(
-        p2.sync_claim_id, p.sync_claim_id,
-        "edit retains an uncertain provider claim"
+    assert!(
+        p.sync_claim_id.is_none(),
+        "unsupported sync is a definite pre-write failure"
     );
+    assert!(p2.sync_claim_id.is_none());
     let audits: Vec<Document> = db
         .collection::<Document>(AUDIT_LOG)
         .find(doc! {"event_type":"billing_profile_updated"})

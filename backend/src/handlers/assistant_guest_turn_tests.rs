@@ -240,7 +240,6 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
     let scenario_source = Arc::new(Mutex::new(String::new()));
     let current_scenario = scenario_source.clone();
     let setup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let setup_sink = setup_calls.clone();
     let callback_db = f.state.db.clone();
     let callback_conversation = f.row.id.clone();
     let agent = Router::new().route("/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -249,7 +248,6 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
         let input_source = input_source.clone();
         let scenario_source = scenario_source.clone();
         let db = callback_db.clone();
-        let setup_calls = setup_sink.clone();
         let conversation = callback_conversation.clone();
         async move {
             let scenario = scenario_source.lock().await.clone();
@@ -328,9 +326,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
                 let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
                 observations.push(json!({"stage":"guest_tool_call","body":serde_json::from_slice::<Value>(&bytes).unwrap()}));
             }
-            if setup {
-                if status==200 {setup_calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}
-            } else {sink.lock().await.push(json!({"calls":observations,"request":body}));}
+            if !setup {sink.lock().await.push(json!({"calls":observations,"request":body}));}
             let failed = status != 200;
             let event = json!({"type":if failed {"response.failed"} else {"response.completed"},"sequence_number":0,
                 "response":{"id":RESPONSE,"conversation":{"id":SESSION},"status":if failed {"failed"} else {"completed"},
@@ -352,11 +348,21 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
             },
         ));
     }
+    let accepted_setups = setup_calls.clone();
     provider_mock
-        .respond_with(
+        .respond_with(move |request: &wiremock::Request| {
+            let input: Value = request.body_json().unwrap();
+            if input["input"] == crate::services::assistant_guest_model_setup::INSTRUCTION {
+                assert_eq!(input["max_output_tokens"], 16);
+                assert_eq!(input["tools"], json!([]));
+                assert_eq!(input["tool_choice"], "none");
+                // Setup can cancel callback response IO after accepted headers.
+                // Count its real provider request before returning those headers.
+                accepted_setups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             wiremock::ResponseTemplate::new(200)
-                .set_body_json(json!({"id":"model-response","output":[]})),
-        )
+                .set_body_json(json!({"id":"model-response","output":[]}))
+        })
         .mount(&provider)
         .await;
     let mut model = crate::models::downstream_service::test_helpers::dummy_service();
@@ -706,7 +712,7 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
             let current = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
             assert!(
                 current.owner_model_route == row.owner_model_route,
-                "guest must not create or replace a thread route"
+                "{scenario}: guest must not create or replace a thread route"
             );
             let route_after = f
                 .state
@@ -718,12 +724,17 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
                 .unwrap()
                 .get("owner_model_route")
                 .cloned();
-            if setups_before == setup_calls.load(std::sync::atomic::Ordering::SeqCst) {
+            let route_changed = route_before != route_after;
+            if !route_changed
+                && setups_before == setup_calls.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 assert_eq!(
                     route_before, route_after,
-                    "guest may not establish or replace a model route"
+                    "{scenario}: guest may not establish or replace a model route"
                 );
             } else {
+                // Accepted headers can finish hidden owner setup before the
+                // cancelled callback body increments the stub's counter.
                 let setup = crate::services::assistant_guest_model_setup::record(
                     &f.state.db,
                     &f.owner,
@@ -732,12 +743,36 @@ async fn guest_pipeline(nyxbot: bool, scenarios: &[&str]) {
                 )
                 .await
                 .unwrap()
-                .unwrap();
-                assert_eq!(setup.get_str("status"), Ok("ready"));
-                assert!(
-                    setup.get_document("route").is_ok(),
-                    "only the separately authenticated owner setup recorded a route"
+                .unwrap_or_else(|| panic!("{scenario}: route publication needs owner setup proof"));
+                assert_eq!(
+                    setup.get_str("status"),
+                    Ok("ready"),
+                    "{scenario}: only completed owner setup can publish a route"
                 );
+                let setup_route = setup.get_document("route").unwrap_or_else(|error| {
+                    panic!("{scenario}: owner setup must retain its exact route: {error}")
+                });
+                assert_eq!(
+                    setup_route.get_str("profile"),
+                    Ok(row.model.as_str()),
+                    "{scenario}: owner setup belongs to the thread profile"
+                );
+                if route_changed {
+                    assert_eq!(
+                        Some(bson::Bson::Document(setup_route.clone())),
+                        route_after,
+                        "{scenario}: guest cannot publish a route outside the owner setup proof"
+                    );
+                    // Successful cleanup removes this identifier after deleting
+                    // the hidden owner thread; it never names the guest thread.
+                    if let Ok(cleanup_thread) = setup.get_str("cleanup_thread_id") {
+                        assert_ne!(
+                            cleanup_thread,
+                            row.id.as_str(),
+                            "{scenario}: route publication uses a separate owner setup thread"
+                        );
+                    }
+                }
             }
             assert_eq!(f.state.db.collection::<bson::Document>("assistant_service_execution")
                 .count_documents(doc! {"conversation_id":&row.id,"turn_id":completed["turn_id"].as_str(),"kind":"model_consent"})

@@ -130,6 +130,17 @@ it("group metadata cards expose neither private fetches nor preview consent", ()
   expect(assistantHttp).not.toHaveBeenCalled();
   expect(screen.queryByText("private-sentinel")).not.toBeInTheDocument();
 });
+it("explains a missing shared file on the action card", () => {
+  render(<MachineToolCard receipt={{ ...receipt, action: "file.share", status: "error", error_code: 12423 }} />);
+  expect(screen.getByRole("alert")).toHaveTextContent("File not found. Check the filename or relative path in this workspace.");
+});
+it("explains secure screenshot privacy and the available alternatives", () => {
+  render(<MachineToolCard receipt={{ ...receipt, action: "browser.screenshot", status: "error", error_code: 12424 }} />);
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(/passwords and private account data/);
+  expect(alert).toHaveTextContent(/developer browser/i);
+  expect(alert).toHaveTextContent(/Computer/);
+});
 it("shows file byte counts and existing screenshot expiry without fetching pixels", () => {
   render(
     <MachineToolCard

@@ -889,6 +889,7 @@ async fn delete_api_key_prepared(
         let intent = intent.cloned();
         transaction
             .start_transaction()
+            .write_concern(mongodb::options::WriteConcern::majority())
             .and_run2(async move |tx| {
                 key_mutations::transaction_result(
                     deactivate_with_children(
@@ -1130,6 +1131,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
 
     let transaction = session
         .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             #[cfg(test)]
             if let Some(hook) = collision_hook.as_ref() {

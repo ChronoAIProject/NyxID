@@ -3300,3 +3300,17 @@ mod scheduling_tests {
         db.drop().await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod guarded_secret_1955_tests {
+    use super::*;
+    #[test]
+    fn preserved_capability_debug_redacts_plaintext() {
+        let dummy = "nyx1955-dummy-revocation-material";
+        let value: RevocationMaterial=serde_json::from_value(serde_json::json!({"byo":false,"client_id":dummy,"client_secret":dummy,"access_token":dummy,"refresh_token":dummy})).unwrap();
+        assert!(!format!("{value:?} {value:#?}").contains(dummy));
+    }
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(RevocationMaterial, std::fmt::Display);

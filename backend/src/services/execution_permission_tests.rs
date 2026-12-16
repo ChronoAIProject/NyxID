@@ -313,6 +313,79 @@ fn window_boundaries_and_revocation() {
 }
 
 #[test]
+fn revoked_grant_prohibits_matching_effect_but_yields_gap_for_unrelated_scope() {
+    let row = fixture();
+    let path = path();
+    let mut revoked = row.clone();
+    revoked.revoked = true;
+    revoked.expires_at = terminal_expiry(now());
+
+    // Exact matching effect remains prohibited.
+    let base_req = request(&row, &path);
+    assert_eq!(
+        evaluate(&revoked, &base_req),
+        Ok(Decision::Prohibited(Prohibition::Revoked))
+    );
+
+    // Unrelated operation (method/path/query/body/endpoint) yields a requestable gap, not 403.
+    let mut other_op = request(&row, &path);
+    other_op.operation.method = "DELETE";
+    assert_eq!(
+        evaluate(&revoked, &other_op),
+        Ok(Decision::RequestableGap(Gap::Operation))
+    );
+    let other_path = CanonicalPath::from_mcp_literal("/documents/other").unwrap();
+    assert_eq!(
+        evaluate(&revoked, &request(&row, &other_path)),
+        Ok(Decision::RequestableGap(Gap::Operation))
+    );
+
+    // Unrelated conversation yields Gap::Context.
+    let mut other_conv = request(&row, &path);
+    other_conv.conversation_id = "other-conversation";
+    assert_eq!(
+        evaluate(&revoked, &other_conv),
+        Ok(Decision::RequestableGap(Gap::Context))
+    );
+
+    // Unrelated binding (reconnected credential epoch) yields Gap::Binding.
+    let mut other_binding = row
+        .execution
+        .as_ref()
+        .unwrap()
+        .v1
+        .as_ref()
+        .unwrap()
+        .binding
+        .clone();
+    other_binding.credential_epoch += 1;
+    let mut req_binding = request(&row, &path);
+    req_binding.binding = &other_binding;
+    assert_eq!(
+        evaluate(&revoked, &req_binding),
+        Ok(Decision::RequestableGap(Gap::Binding))
+    );
+
+    // Unrelated subject yields Gap::Subject.
+    let mut other_subject = row
+        .execution
+        .as_ref()
+        .unwrap()
+        .v1
+        .as_ref()
+        .unwrap()
+        .subject
+        .clone();
+    other_subject.principal = Principal::Agent("other-agent".into());
+    let mut req_subject = request(&row, &path);
+    req_subject.subject = &other_subject;
+    assert_eq!(
+        evaluate(&revoked, &req_subject),
+        Ok(Decision::RequestableGap(Gap::Subject))
+    );
+}
+
+#[test]
 fn operation_coverage_never_consumes_or_replays_a_claim() {
     let mut row = fixture();
     let path = path();

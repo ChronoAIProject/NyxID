@@ -83,7 +83,7 @@ impl BotRoute {
             async_operation: compiled.async_operation,
             ..Default::default()
         };
-        if inputs(endpoint) != inputs(&expected) || endpoint.response != expected.response {
+        if !same_inputs(endpoint, &expected) || endpoint.response != expected.response {
             return Ok(None);
         }
         let canonical = CanonicalPath::from_mcp_built(path)?;
@@ -364,12 +364,12 @@ mod tests {
                 Some("page_size=100"),
                 reqwest::header::HeaderMap::new(),
                 proxy::ProxyBody::Buffered(None),
-                vec![],
+                vec![].into(),
                 vec![],
                 None,
                 &TokenExchangeCache::new(),
                 &CloudResponseCache::new(0),
-                vec![],
+                vec![].into(),
                 crate::services::billing::route_inventory::internal_node_dispatch_permit(),
                 None,
                 None,

@@ -24,8 +24,10 @@ vi.mock("@/hooks/use-agent-grant-services", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [{ id: "machine-1", name: "Workspace VM", machine: { shell: true } }] }) }));
-vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [{ id: "login-1", label: "GitHub website" }] }) }));
+const retryNodes = vi.fn();
+let nodeError: Error | undefined;
+vi.mock("@/hooks/use-nodes", () => ({ useNodes: () => ({ data: [{ id: "machine-1", name: "Workspace VM", is_connected: true, machine: { shell: true } }], error: nodeError, isFetching: false, refetch: retryNodes }) }));
+vi.mock("@/hooks/use-saved-logins", () => ({ useSavedLogins: () => ({ data: [{ id: "login-1", label: "GitHub website", allowed_origins: ["https://github.com"], username_hint: "developer", confirm_each_sign_in: true }] }) }));
 vi.mock("@/hooks/use-platform-models", () => ({ usePlatformModels: () => ({ data: { pages: [{ models: [] }] } }) }));
 
 const openLimitPanel = vi.fn();
@@ -78,6 +80,8 @@ beforeEach(() => {
   listedAgents = [];
   orgLimit = undefined;
   openLimitPanel.mockClear();
+  retryNodes.mockClear();
+  nodeError = undefined;
   respond = () =>
     new Response(JSON.stringify({ id: "agent-new", name: "researcher", home_conversation_id: home }), {
       status: 201,
@@ -111,6 +115,87 @@ function renderDialog(owner: "personal" | "org" = "personal") {
   return { onCreated, onClose, user: userEvent.setup() };
 }
 
+const personalModel = "nyxid/own-example";
+
+function offerModels(model: string) {
+  orgEnabled = true;
+  listedAgents = [{ id: "parent", kind: "nyxbot", name: "NyxBot", status: "idle",
+    created_at: "2026-09-28T00:00:00Z", last_active_at: "2026-09-28T00:00:00Z", model }];
+  vi.spyOn(nyxBotApi, "models").mockResolvedValue([
+    { id: "nyxagent/chat", label: "Default model", available: true },
+    { id: "nyxid/example", label: "Platform example", available: true },
+  ]);
+  vi.spyOn(nyxBotApi, "platformModels").mockResolvedValue({
+    models: [], next_after: null, own_key_providers: [{
+      slug: null, name: "", protocol: null, connections: [{
+        id: "exact-id", label: "My endpoint", granted: true, declaration: null,
+        models: [{ id: personalModel, name: "Personal example" }],
+      }],
+    }],
+  });
+  vi.spyOn(nyxBotApi, "updateAgent").mockResolvedValue(undefined);
+  vi.spyOn(nyxBotApi, "changeModel").mockResolvedValue({} as Awaited<ReturnType<typeof nyxBotApi.changeModel>>);
+}
+
+it("preselects NyxBot's personal model and grants exactly its connection", async () => {
+  offerModels(personalModel);
+  const { user, onCreated } = renderDialog();
+  const picker = await screen.findByRole("combobox", { name: "Model" });
+  await waitFor(() => expect(picker).toHaveTextContent("Personal example"));
+  const grant = screen.getByRole("checkbox", { name: "My endpoint" });
+  expect(grant).toBeChecked();
+  expect(grant).toBeDisabled();
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["exact-id"] })]);
+});
+
+it("offers setup, saves the platform pick for the agent and home, and retries without another create", async () => {
+  offerModels("nyxagent/chat");
+  vi.mocked(nyxBotApi.updateAgent).mockRejectedValueOnce(new Error("Unavailable"));
+  const { user, onCreated } = renderDialog();
+  const picker = await screen.findByRole("combobox", { name: "Model" });
+  expect(picker).toHaveTextContent("Default model");
+  await user.click(screen.getByRole("button", { name: "Connect your key" }));
+  expect(await screen.findByText("Add endpoint")).toBeVisible();
+  await user.keyboard("{Escape}");
+  await user.click(picker);
+  expect(await screen.findByRole("option", { name: /Personal example/ })).toBeVisible();
+  await user.click(screen.getByRole("option", { name: /Platform example/ }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await user.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["nyxid/example"] })]);
+  expect(nyxBotApi.updateAgent).toHaveBeenCalledWith("agent-new", { model: "nyxid/example" }, expect.any(Function));
+  expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxid/example");
+});
+
+it("hides personal model selection for an organization", async () => {
+  offerModels(personalModel);
+  const { user } = renderDialog();
+  await screen.findByRole("combobox", { name: "Model" });
+  await user.click(screen.getByText("My organization"));
+  expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
+});
+
+it("drops only the model grant when switching back to NyxID", async () => {
+  offerModels(personalModel);
+  const { user, onCreated } = renderDialog();
+  await user.click(await screen.findByRole("checkbox", { name: "GitHub" }));
+  await user.click(await screen.findByRole("combobox", { name: "Model" }));
+  await user.click(await screen.findByRole("option", { name: /Default model/ }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(posts).toEqual([expect.objectContaining({ services: ["github"] })]);
+  expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxagent/chat");
+});
+
 it("describes a specialist as handling direct work itself, never as handing it to NyxBot", async () => {
   render(
     <QueryClientProvider client={client}>
@@ -118,8 +203,9 @@ it("describes a specialist as handling direct work itself, never as handing it t
     </QueryClientProvider>,
   );
   const dialog = await screen.findByRole("dialog", { name: "New agent" });
+  expect(screen.queryByRole("combobox", { name: "Model" })).toBeNull();
   expect(dialog).toHaveTextContent(
-    "When you talk to it directly it handles the work itself and tells you what it is missing; you add grants in its details.",
+    "A helper with its own job. It only uses the apps you pick here.",
   );
   expect(dialog).not.toHaveTextContent(/asks? NyxBot|ask NyxBot for access/);
 });
@@ -131,14 +217,15 @@ it("creates a specialist with its role, services and account read, then opens it
     within(dialog).queryByRole("button", { name: "Create agent" }),
   ).toBeDisabled();
   // Only connected, active services are offered.
-  const services = within(dialog).getByRole("group", { name: "Services" });
+  const services = within(dialog).getByRole("group", { name: "Apps it can use" });
   expect(services).not.toHaveTextContent("Old API");
   await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Researcher");
-  expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("researcher");
-  await user.type(within(dialog).getByRole("textbox", { name: "Role" }), "Finds urgent issues");
+  expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Researcher");
+  expect(within(dialog).getByText("@researcher · how you mention it in a chat")).toBeVisible();
+  await user.type(within(dialog).getByRole("textbox", { name: "What should it do?" }), "Finds urgent issues");
   await user.click(within(services).getByRole("checkbox", { name: /GitHub/ }));
-  await user.click(within(dialog).getByRole("switch", { name: "Read my account" }));
-  const create = within(dialog).getByRole("button", { name: "Create agent" });
+  await user.click(within(dialog).getByRole("switch", { name: "Let it read my account" }));
+  const create = within(dialog).getByRole("button", { name: /^Create / });
   expect(create).toBeEnabled();
   await user.click(create);
   await waitFor(() =>
@@ -149,6 +236,7 @@ it("creates a specialist with its role, services and account read, then opens it
   expect(posts).toEqual([
     {
       name: "researcher",
+      display_name: "Researcher",
       description: "Finds urgent issues",
       services: ["github"],
       account_read: true,
@@ -159,13 +247,16 @@ it("creates a specialist with its role, services and account read, then opens it
 it("sends an optional display name and persona", async () => {
   const { onCreated, user } = renderDialog();
   const dialog = screen.getByRole("dialog", { name: "New agent" });
-  await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "writer");
-  await user.type(within(dialog).getByRole("textbox", { name: /Display name/ }), "Luna");
-  await user.type(within(dialog).getByRole("textbox", { name: "Role" }), "Drafts notes");
-  const persona = within(dialog).getByRole("textbox", { name: /Persona/ });
+  await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "Luna");
+  await user.click(within(dialog).getByRole("button", { name: "More options" }));
+  const handle = within(dialog).getByRole("textbox", { name: "Handle" });
+  await user.clear(handle);
+  await user.type(handle, "writer");
+  await user.type(within(dialog).getByRole("textbox", { name: "What should it do?" }), "Drafts notes");
+  const persona = within(dialog).getByRole("textbox", { name: /How it talks/ });
   expect(persona).toHaveAttribute("placeholder", "e.g. warm, concise, uses emoji sparingly");
   await user.type(persona, "Warm, concise.");
-  await user.click(within(dialog).getByRole("button", { name: "Create agent" }));
+  await user.click(within(dialog).getByRole("button", { name: /^Create / }));
   await waitFor(() => expect(onCreated).toHaveBeenCalled());
   expect(posts).toEqual([
     {
@@ -182,9 +273,10 @@ it("sends an optional display name and persona", async () => {
 it("rejects an invalid name before calling the server and shows server refusals", async () => {
   const { onCreated, user } = renderDialog();
   const dialog = screen.getByRole("dialog", { name: "New agent" });
-  await user.type(within(dialog).getByRole("textbox", { name: "Name" }), "-bad");
-  await user.type(within(dialog).getByRole("textbox", { name: "Role" }), "Anything");
-  await user.click(within(dialog).getByRole("button", { name: "Create agent" }));
+  await user.click(within(dialog).getByRole("button", { name: "More options" }));
+  await user.type(within(dialog).getByRole("textbox", { name: "Handle" }), "-bad");
+  await user.type(within(dialog).getByRole("textbox", { name: "What should it do?" }), "Anything");
+  expect(within(dialog).getByRole("button", { name: /^Create / })).toBeDisabled();
   expect(await within(dialog).findByText(/Use 1 to 32 lowercase letters/)).toBeVisible();
   expect(posts).toEqual([]);
 
@@ -192,10 +284,10 @@ it("rejects an invalid name before calling the server and shows server refusals"
     new Response(JSON.stringify({ error: "conflict", message: "A live agent already uses that name" }), {
       status: 409,
     });
-  const name = within(dialog).getByRole("textbox", { name: "Name" });
+  const name = within(dialog).getByRole("textbox", { name: "Handle" });
   await user.clear(name);
   await user.type(name, "writer");
-  await user.click(within(dialog).getByRole("button", { name: "Create agent" }));
+  await user.click(within(dialog).getByRole("button", { name: /^Create / }));
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
     "A live agent already uses that name",
   );
@@ -205,10 +297,13 @@ it("rejects an invalid name before calling the server and shows server refusals"
 it("includes selected machines and saved logins when creating the specialist", async () => {
   const { onCreated, user } = renderDialog();
   await user.type(screen.getByRole("textbox", { name: "Name" }), "developer");
-  await user.type(screen.getByRole("textbox", { name: "Role" }), "Fixes code");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Fixes code");
+  await user.click(screen.getByRole("button", { name: "More options" }));
+  expect(screen.getByText("Connected")).toBeVisible();
+  expect(screen.getByText("https://github.com · developer · Confirms each sign-in")).toBeVisible();
   await user.click(screen.getByRole("checkbox", { name: /Workspace VM/ }));
-  await user.click(screen.getByRole("checkbox", { name: "GitHub website" }));
-  await user.click(screen.getByRole("button", { name: "Create agent" }));
+  await user.click(screen.getByRole("checkbox", { name: /^GitHub website/ }));
+  await user.click(screen.getByRole("button", { name: /^Create / }));
   await waitFor(() => expect(onCreated).toHaveBeenCalled());
   expect(posts[0]).toMatchObject({ machines: ["machine-1"], logins: ["login-1"] });
 });
@@ -216,13 +311,14 @@ it("includes selected machines and saved logins when creating the specialist", a
 it("gates org creation and offers Member organizations with org-only resource controls", async () => {
   orgEnabled = true;
   const { user, onCreated } = renderDialog();
-  await user.click(screen.getByRole("combobox", { name: "Ownership" }));
+  await user.click(screen.getByRole("button", { name: "My organization" }));
+  await user.click(screen.getByRole("combobox", { name: "Organization" }));
   expect(
     screen.queryByRole("option", { name: "View only" }),
   ).not.toBeInTheDocument();
   await user.click(screen.getByRole("option", { name: "Team" }));
   expect(
-    screen.queryByRole("switch", { name: "Read my account" }),
+    screen.queryByRole("switch", { name: "Let it read my account" }),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByRole("checkbox", { name: /GitHub/ }),
@@ -232,10 +328,10 @@ it("gates org creation and offers Member organizations with org-only resource co
   ).not.toBeInTheDocument();
   await user.type(screen.getByRole("textbox", { name: "Name" }), "researcher");
   await user.type(
-    screen.getByRole("textbox", { name: "Role" }),
+    screen.getByRole("textbox", { name: "What should it do?" }),
     "Research public topics",
   );
-  await user.click(screen.getByRole("button", { name: "Create agent" }));
+  await user.click(screen.getByRole("button", { name: /^Create / }));
   await waitFor(() => expect(onCreated).toHaveBeenCalled());
   expect(posts[0]).toMatchObject({
     org: "org-team",
@@ -255,10 +351,10 @@ it("starts on the first writable organization when opened for an organization ag
     </QueryClientProvider>,
   );
   const user = userEvent.setup();
-  expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Team");
+  expect(screen.getByRole("combobox", { name: "Organization" })).toHaveTextContent("Team");
   await user.type(screen.getByRole("textbox", { name: "Name" }), "researcher");
-  await user.type(screen.getByRole("textbox", { name: "Role" }), "Research public topics");
-  await user.click(screen.getByRole("button", { name: "Create agent" }));
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Research public topics");
+  await user.click(screen.getByRole("button", { name: /^Create / }));
   await waitFor(() => expect(onCreated).toHaveBeenCalled());
   expect(posts[0]).toMatchObject({ org: "org-team" });
 });
@@ -266,7 +362,7 @@ it("starts on the first writable organization when opened for an organization ag
 it("hides organization selection while rollout is disabled", () => {
   renderDialog();
   expect(
-    screen.queryByRole("combobox", { name: "Ownership" }),
+    screen.queryByRole("combobox", { name: "Organization" }),
   ).not.toBeInTheDocument();
   expect(
     screen.getByText(/Organization agents are not enabled yet/),
@@ -278,12 +374,13 @@ it("opens Ownership above the assistant dialog and preserves keyboard selection"
   const { user } = renderDialog();
   const dialog = screen.getByRole("dialog", { name: "New agent" });
   expect(dialog).toHaveStyle({ zIndex: "90" });
-  await user.click(screen.getByRole("combobox", { name: "Ownership" }));
+  await user.click(screen.getByRole("button", { name: "My organization" }));
+  await user.click(screen.getByRole("combobox", { name: "Organization" }));
   const menu = screen.getByRole("listbox");
   expect(menu).toHaveStyle({ zIndex: "100" });
   expect(dialog).not.toContainElement(menu);
   await user.click(screen.getByRole("option", { name: "Team" }));
-  expect(screen.getByRole("combobox", { name: "Ownership" })).toHaveTextContent("Team");
+  expect(screen.getByRole("combobox", { name: "Organization" })).toHaveTextContent("Team");
 });
 
 it.each([true,false])("prevents organization creation at capacity and offers the appropriate limit action (admin=%s)", async (admin) => {
@@ -292,8 +389,8 @@ it.each([true,false])("prevents organization creation at capacity and offers the
   const {user,onClose} = renderDialog("org");
   expect(await screen.findByText("Live specialists: 8 of 8")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   if (admin) {
     await user.click(screen.getByRole("button",{name:"Change limit"}));
     expect(onClose).not.toHaveBeenCalled();
@@ -311,8 +408,8 @@ it("prevents personal creation at capacity and opens personal NyxBot settings", 
   expect(screen.queryByRole("heading",{name:"Live specialists"})).not.toBeInTheDocument();
   expect(screen.getByRole("button",{name:"Change limit"})).toHaveClass("px-0", "h-auto");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   await user.click(screen.getByRole("button",{name:"Change limit"}));
   expect(onClose).not.toHaveBeenCalled();
   expect(openLimitPanel).toHaveBeenCalledWith("nyxbot",{panelTab:"tasks"},expect.any(HTMLElement));
@@ -330,8 +427,8 @@ it("excludes shared, organization and destroyed specialists from personal capaci
   const {user}=renderDialog();
   expect(await screen.findByText("Live specialists: 0 of 1")).toBeVisible();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeEnabled();
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeEnabled();
 });
 
 it.each([
@@ -348,10 +445,10 @@ it.each([
   const read=vi.spyOn(nyxBotApi,"organizationLimits");
   const {user}=renderDialog("org");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
   expect(await screen.findByText(`Live specialists: ${live} of ${cap}`)).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  const create=screen.getByRole("button",{name:"Create agent"});
+  const create=screen.getByRole("button",{name:"Create researcher"});
   if (atCap) expect(create).toBeDisabled();
   else expect(create).toBeEnabled();
 });
@@ -369,10 +466,10 @@ it.each([
   const read=vi.spyOn(nyxBotApi,"agents");
   const {user}=renderDialog();
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
   expect(await screen.findByText(`Live specialists: 0 of ${cap}`)).toBeVisible();
   expect(read).toHaveBeenCalledOnce();
-  const create=screen.getByRole("button",{name:"Create agent"});
+  const create=screen.getByRole("button",{name:"Create researcher"});
   if (atCap) expect(create).toBeDisabled();
   else expect(create).toBeEnabled();
 });
@@ -392,12 +489,12 @@ it.each(["personal","org"] as const)("refreshes both capacity queries after a 40
   const {user,onCreated,onClose}=renderDialog(owner);
   await screen.findByText("Live specialists: 0 of 1");
   await user.type(screen.getByRole("textbox",{name:"Name"}),"researcher");
-  await user.type(screen.getByRole("textbox",{name:"Role"}),"Research");
-  await user.click(screen.getByRole("button",{name:"Create agent"}));
+  await user.type(screen.getByRole("textbox",{name:"What should it do?"}),"Research");
+  await user.click(screen.getByRole("button",{name:"Create researcher"}));
   expect(await screen.findByText(refusal)).toBeVisible();
   expect(screen.getByText("The live-specialist limit has been reached. Reuse or destroy a specialist, or raise the limit.")).toBeVisible();
   expect(screen.getByText(owner === "org" ? "Live specialists: 1 of 1" : "Live specialists: 0 of 0")).toBeVisible();
-  expect(screen.getByRole("button",{name:"Create agent"})).toBeDisabled();
+  expect(screen.getByRole("button",{name:"Create researcher"})).toBeDisabled();
   expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.agents("owner")});
   expect(invalidate).toHaveBeenCalledWith({queryKey:nyxBotQueryKeys.orgLimits("owner")});
   expect(client.getQueryData(nyxBotQueryKeys.agents("owner"))).toMatchObject({limits:{max_live_subagents:0}});
@@ -405,4 +502,40 @@ it.each(["personal","org"] as const)("refreshes both capacity queries after a 40
   expect(posts).toHaveLength(1);
   expect(onCreated).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
+});
+
+
+it("reveals an explicit handle for a non-Latin name and preserves its display name", async () => {
+  const { user, onCreated } = renderDialog();
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "客服助手");
+  const handle = screen.getByRole("textbox", { name: "Handle" });
+  expect(handle).toBeVisible();
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Help customers");
+  expect(screen.getByRole("button", { name: "Create 客服助手" })).toBeDisabled();
+  await user.type(handle, "support");
+  await user.click(screen.getByRole("button", { name: "Create 客服助手" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  expect(posts[0]).toMatchObject({ name: "support", display_name: "客服助手" });
+});
+
+it("allows a valid explicit handle without a separate display name", async () => {
+  const { user, onCreated } = renderDialog();
+  await user.click(screen.getByRole("button", { name: "More options" }));
+  await user.type(screen.getByRole("textbox", { name: "Handle" }), "writer");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Draft notes");
+  await user.click(screen.getByRole("button", { name: "Create writer" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalled());
+  expect(posts[0]).toEqual({ name: "writer", description: "Draft notes", services: [], account_read: false });
+});
+
+it("retains selected machine details and offers retry after inventory refresh fails", async () => {
+  nodeError = new Error("fixture network failure");
+  const { user } = renderDialog();
+  await user.click(screen.getByRole("button", { name: "More options" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Machines could not be loaded. Your selections are kept.");
+  await user.click(screen.getByRole("checkbox", { name: /Workspace VM/ }));
+  expect(screen.getByRole("checkbox", { name: /Workspace VM/ })).toBeChecked();
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(retryNodes).toHaveBeenCalledOnce();
+  expect(screen.getByRole("checkbox", { name: /Workspace VM/ })).toBeChecked();
 });

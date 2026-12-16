@@ -519,6 +519,17 @@ Every direct add, including one initiated by a platform administrator with organ
 | POST | `/orgs/me/invitations/{id}/decline` | Remove the pending invitation. |
 | POST | `/orgs/{id}/email-invites` | Invite a verified email address without looking up its account. Takes `email`, `role` and optional scope. |
 | POST | `/orgs/{id}/leave` | Revoke the caller’s membership. A sole active administrator receives 409. |
+| GET | `/orgs/{id}/members/{member_id}/removal-impact` | Preview the effect of leaving or removing an active member. |
+
+The first-party member or an active organization administrator can preview
+the warning before confirming. `bots` lists active organization bot labels for
+live links to the member's personal specialists. `connections` lists active
+organization connection slugs in scope referenced by live personal agent
+grants, model routes or enabled triggers. Each list counts organization
+resources once regardless of the number of references. No private names,
+identifiers or counts are returned. The preview is advisory and may change
+before revocation. An unavailable preview is shown explicitly and does not
+prevent revocation.
 
 Targeted invitations use the existing `org_invites` collection. Their `targeted` field carries the recipient and issuer. The legacy issuer field is empty so older redemption code rejects these rows. A legacy demotion may conservatively cancel outstanding targeted invitations. Upgrade or drain the replicas serving member-add requests before relying on consent for every write.
 
@@ -811,7 +822,7 @@ The channel-bot blocker protects existing org-owned bots, including rows created
 
 Credential nodes are blocked for the same reason. `node_service::authenticate_node` consults the active node row on every WS reconnect, so a dangling org-owned node would keep accepting agent connections and proxying traffic on behalf of a non-existent org. The admin must call `DELETE /nodes/{id}` first; the node agent fails on its next heartbeat. The cascade also clears outstanding `node_registration_tokens` for the org so the WS registration path cannot mint a fresh node row out from under the about-to-be-deleted org. Bindings owned by the org are cleaned up regardless of which physical node they reference — org-shared services routed through a *personal* node create a `NodeServiceBinding` with `user_id = org_user_id` (so proxy resolution finds it under the effective owner), and those rows would otherwise leak after the org is gone.
 
-Custom catalog services (`POST /services` rows where `created_by = org_user_id`) are also blocked. An *active* row stays visible to every other authenticated user via the normal `/services` listing -- the visibility filter does not depend on the creator being alive -- and once the org user record is gone the built-in `services_helpers::require_admin_or_creator` cleanup gate fails for everyone except a global admin. The blocker forces the admin to call `DELETE /services/{id}` first, which soft-deletes the catalog row, wipes legacy user credentials, and **also deactivates the auto-generated OIDC OAuth client** when the service was registered with `auth_method == "oidc"` (the OAuth client id is captured on `service.oauth_client_id` at registration time). The cascade then removes the soft-deleted catalog row plus its child `service_endpoints` and `service_provider_requirements` rows (joined via the org's owned downstream service ids).
+Custom catalog services (`POST /services` rows where `created_by = org_user_id`) are also blocked. An *active* row stays visible to every other authenticated user via the normal `/services` listing -- the visibility filter does not depend on the creator being alive -- and once the org user record is gone the built-in `services_helpers::require_admin_or_creator` cleanup gate fails for everyone except a global admin. The blocker forces the admin to call `DELETE /services/{id}` first (see [DELETE /api/v1/services/{service_id}](API.md#delete-apiv1servicesservice_id)), which atomically soft-deletes the catalog row and deactivates the auto-generated OIDC OAuth client (when `auth_method == "oidc"`), commits a durable cleanup marker for bounded legacy `user_service_connections` wiping, and records `service_deleted`. The cascade then removes the soft-deleted catalog row plus its child `service_endpoints` and `service_provider_requirements` rows (joined via the org's owned downstream service ids).
 
 Without that OAuth client deactivation, deleting the OIDC service would leave the auto-generated `oauth_clients` row `is_active = true`, which both blocks `DELETE /orgs/{id}` (active OAuth client = blocker) and lets the supposedly-deleted OIDC service keep accepting OAuth authorize / token requests until someone separately discovered and deactivated the generated app. The OAuth authorize / token paths gate purely on `oauth_clients.is_active`, not on the parent service state, so the parent → child deactivation has to be explicit on the service-delete path.
 

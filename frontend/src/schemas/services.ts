@@ -64,6 +64,7 @@ const optionalString = z.string().optional().or(z.literal(""));
 // Mirrors SERVICE_DELEGATION_SCOPES in backend/src/mw/auth.rs, the allowlist
 // enforced by both handlers/services.rs and services/user_service_service.rs.
 export const DELEGATION_TOKEN_SCOPES = [
+  "billing:credits:read",
   "llm:proxy",
   "proxy:*",
   "llm:status",

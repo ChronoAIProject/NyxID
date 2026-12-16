@@ -1,27 +1,63 @@
 //! Human capture and input are independent of cua agent sessions.
 use super::{Runtime, native_desktop, string};
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
+use nyxid_machine::{Operation, Request};
 use nyxid_machine::{
-    Operation, Request,
     binary::{Frame, Kind},
     desktop::*,
 };
 use serde_json::{Value, json};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 use std::{sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod control;
+mod input_queue;
+mod native_input;
+mod owner_field;
+mod owner_input;
+
+use owner_field::OwnerField;
+
+use input_queue::QueuedInput;
+#[cfg(target_os = "linux")]
+pub(super) use native_input::NativeInputError;
+pub(super) use owner_input::DesktopInputFailure;
+#[cfg(any(target_os = "linux", test))]
+pub(super) use owner_input::OWNER_TYPE_TEXT_CHUNK_MAX_BYTES;
+#[cfg(test)]
+use owner_input::{OWNER_FIELD_TEXT_MAX_BYTES, OWNER_INPUT_ARGS_MAX_BYTES};
+
+#[cfg(test)]
+pub(super) type TestInputHook = Arc<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>;
 
 pub struct Session {
     pub id: Uuid,
     pub refreshed: Instant,
     pub controller: Option<String>,
     pub control_revision: u64,
-    pub owner_text: zeroize::Zeroizing<String>,
+    pub last_input_sequence: u64,
+    pub owner_field: OwnerField,
     pub frame_revision: u64,
     coordinates: Option<Coordinates>,
     pub budget: FrameBudget,
     sequence: u64,
     frame_sequence: u64,
+    #[cfg(target_os = "macos")]
+    last_hotkey_at: Option<Instant>,
+}
+
+impl Session {
+    fn input_recovery(&self, runtime: &Runtime) -> DesktopInputRecoveryV1 {
+        DesktopInputRecoveryV1::new(
+            runtime.runtime_id.clone(),
+            self.id,
+            self.owner_field.delivery_state(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -31,22 +67,32 @@ pub(super) fn custody_test_session() -> Session {
         refreshed: Instant::now(),
         controller: None,
         control_revision: 0,
-        owner_text: zeroize::Zeroizing::new(String::new()),
+        last_input_sequence: 0,
+        owner_field: OwnerField::default(),
         frame_revision: 0,
         coordinates: None,
         budget: FrameBudget::default(),
         sequence: 0,
         frame_sequence: 0,
+        #[cfg(target_os = "macos")]
+        last_hotkey_at: None,
     }
 }
 
 #[derive(Default)]
 pub struct Desktop {
     pub session: Mutex<Option<Session>>,
-    pub sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::node::ws_client::NodeWsMessage>>>,
+    pub sender: Mutex<Option<crate::node::ws_client::DesktopDelivery>>,
     pub capture: std::sync::OnceLock<tokio::task::JoinHandle<()>>,
+    pub input_serial: Mutex<()>,
+    pub input_queue: std::sync::OnceLock<(
+        tokio::sync::mpsc::Sender<QueuedInput>,
+        tokio::task::JoinHandle<()>,
+    )>,
     #[cfg(target_os = "linux")]
     input: Arc<std::sync::Mutex<Option<native_desktop::Input>>>,
+    #[cfg(test)]
+    pub(super) test_input: std::sync::Mutex<Option<TestInputHook>>,
 }
 struct CaptureState {
     capture: native_desktop::Capture,
@@ -80,7 +126,7 @@ impl Runtime {
         if let Ok(frame) = frame
             && let Some(sender) = desktop.sender.lock().await.as_ref()
         {
-            let _ = sender.try_send(crate::node::ws_client::NodeWsMessage::Binary(frame));
+            sender.try_activity(frame);
         }
     }
 
@@ -92,132 +138,56 @@ impl Runtime {
         } else {
             self.ensure_dev_browser().await?;
         }
+        self.open_display_session(id, display, parameters["refresh_frame"] == true)
+            .await
+    }
+
+    async fn open_display_session(
+        &self,
+        id: Uuid,
+        display: Display,
+        refresh_frame: bool,
+    ) -> Result<Value> {
         let desktop = self.desktop_for(display);
         let mut session = desktop.session.lock().await;
-        if session
-            .as_ref()
-            .is_some_and(|s| s.controller.is_none() && s.refreshed.elapsed() > IDLE_TIMEOUT)
-        {
+        if session.as_ref().is_some_and(|s| {
+            s.controller.is_none()
+                && s.owner_field.can_expire()
+                && s.refreshed.elapsed() > IDLE_TIMEOUT
+        }) {
             *session = None;
         }
-        if let Some(active) = session.as_mut() {
-            if active.id != id {
-                bail!("desktop session already open");
+        let active = match session.as_mut() {
+            Some(active) => {
+                if active.id != id {
+                    bail!("desktop session already open");
+                }
+                active.refreshed = Instant::now();
+                if refresh_frame {
+                    active.frame_revision += 1;
+                    active.budget.reset();
+                }
+                active
             }
-            active.refreshed = Instant::now();
-            if parameters["refresh_frame"] == true {
-                active.frame_revision += 1;
-                active.budget.reset();
-            }
-        } else {
-            *session = Some(Session {
+            None => session.insert(Session {
                 id,
                 refreshed: Instant::now(),
                 controller: None,
                 control_revision: 0,
-                owner_text: zeroize::Zeroizing::new(String::new()),
+                last_input_sequence: 0,
+                owner_field: OwnerField::default(),
                 frame_revision: 0,
                 coordinates: None,
                 budget: FrameBudget::default(),
                 sequence: 0,
                 frame_sequence: 0,
-            });
-        }
-        Ok(json!({"session_id":id,"streaming":true}))
-    }
-
-    pub(super) async fn desktop_input(&self, parameters: &Value) -> Result<Value> {
-        let display = Display::from_parameters(parameters).map_err(anyhow::Error::msg)?;
-        let desktop = self.desktop_for(display);
-        let mut session = desktop.session.lock().await;
-        let active = session.as_mut().context("desktop session closed")?;
-        if parameters["session_id"] != active.id.to_string()
-            || active.controller.as_deref() != parameters["viewer_id"].as_str()
-            || parameters["revision"].as_u64() != Some(active.control_revision)
-            || active.controller.is_none()
-        {
-            bail!("owner controller required");
-        }
-        let tool = string(parameters, "tool")?.to_owned();
-        if !matches!(
-            tool.as_str(),
-            "move_cursor" | "click" | "drag" | "scroll" | "type_text" | "press_key" | "hotkey"
-        ) {
-            bail!("unsupported desktop input");
-        }
-        let mut args = parameters["arguments"].clone();
-        if !args.is_object() || args.to_string().len() > 16384 {
-            bail!("desktop input limit exceeded");
-        }
-        if matches!(tool.as_str(), "move_cursor" | "click" | "drag" | "scroll") {
-            active
-                .coordinates
-                .as_ref()
-                .context("wait for the first desktop frame")?
-                .translate(&mut args)?;
-        }
-        let mut text = None;
-        if tool == "type_text" {
-            let value = string(&args, "text")?;
-            if active.owner_text.len() + value.len() > 16384 {
-                bail!("owner input field limit exceeded");
-            }
-            active.owner_text.push_str(value);
-        } else if tool == "press_key" && args["key"] == "BACKSPACE" {
-            active.owner_text.pop();
-        } else if matches!(tool.as_str(), "click" | "drag" | "press_key" | "hotkey") {
-            text = Some(std::mem::take(&mut active.owner_text));
-        }
-        active.refreshed = Instant::now();
-        let control = self.control_for(display).subscribe();
-        let revision = *control.borrow();
-        drop(session);
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            self.redactor
-                .lock()
-                .await
-                .register(&text)
-                .map_err(anyhow::Error::msg)?;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let input = desktop.input.clone();
-            let endpoint = self.display_endpoint(display);
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut input = input
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("owner input stopped"))?;
-                if *control.borrow() != revision {
-                    bail!("desktop controller changed");
-                }
-                if input.is_none() {
-                    *input = Some(native_desktop::Input::for_display(display, endpoint)?);
-                }
-                input
-                    .as_mut()
-                    .context("owner input unavailable")?
-                    .send(&tool, &args, control, revision)
-            })
-            .await??;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let mut control = control;
-            args["session"] = json!("nyxid-owner");
-            args["target"] = json!({"kind":"desktop","display_id":"primary"});
-            if tool == "click" {
-                args["delivery_mode"] = json!("foreground");
-            }
-            let result = tokio::select! {
-                biased;
-                _=control.changed()=>bail!("desktop controller changed"),
-                result=self.owner_driver.as_ref().context("cua unavailable")?.call(&tool,args)=>result?,
-            };
-            if *control.borrow() != revision || result["isError"] == true {
-                bail!("owner input refused");
-            }
-        }
-        Ok(json!({"accepted":true}))
+                #[cfg(target_os = "macos")]
+                last_hotkey_at: None,
+            }),
+        };
+        Ok(json!({
+            "session_id": id, "streaming": true, "input_recovery": active.input_recovery(self),
+        }))
     }
 
     pub(super) fn start_capture(self: &Arc<Self>, display: Display) {
@@ -249,6 +219,7 @@ impl Runtime {
             if let Some(active) = session.as_ref()
                 && active.refreshed.elapsed() > IDLE_TIMEOUT
                 && active.controller.is_none()
+                && active.owner_field.can_expire()
             {
                 *session = None;
             }
@@ -354,24 +325,6 @@ impl Runtime {
         }
         Ok(())
     }
-
-    pub(super) async fn input_frame(self: &Arc<Self>, frame: Frame<'_>) {
-        if frame.kind != Kind::Input {
-            return;
-        }
-        let Ok(request) = serde_json::from_slice::<Request>(frame.bytes) else {
-            return;
-        };
-        if request.operation != Operation::DesktopInput
-            || request.parameters["session_id"] != frame.id.to_string()
-        {
-            return;
-        }
-        let secret = self.desktop_secret.lock().await.clone();
-        if let Some(secret) = secret {
-            let _ = self.handle(request, &secret).await;
-        }
-    }
 }
 
 /// The browser sends capture pixels; cua accepts display points on Retina and
@@ -403,27 +356,4 @@ impl Coordinates {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn input_maps_downscaled_retina_frames_to_display_points() {
-        let coordinates = Coordinates {
-            image: [1280.0, 800.0],
-            screen: [2560.0, 1600.0],
-        };
-        let mut input =
-            json!({"x":640,"y":400,"from_x":0,"from_y":100,"to_x":1200,"to_y":700,"amount":3});
-        coordinates.translate(&mut input).unwrap();
-        assert_eq!(
-            input,
-            json!({"x":1280.0,"y":800.0,"from_x":0.0,"from_y":200.0,"to_x":2400.0,"to_y":1400.0,"amount":3})
-        );
-        for point in [-1.0, 1280.0, 1e30] {
-            assert!(
-                coordinates
-                    .translate(&mut json!({"x":point,"y":1}))
-                    .is_err()
-            );
-        }
-    }
-}
+mod tests;

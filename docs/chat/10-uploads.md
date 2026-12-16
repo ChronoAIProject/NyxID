@@ -212,7 +212,13 @@ base64 `body` for published, active, stored catalog operations whose request mod
 is Binary. This generic capability is always available and performs no feature-flag
 read; `assistant:attachment-writes` continues to gate only the separate managed
 Lark attachment/Base-write paths.
-This includes system overlays and Catalog-Manager-created catalog rows. The
+This includes system overlays (whether `UserEndpoint.openapi_spec_url` is unset
+or equals the active system catalog's own default hosted overlay URL with clean
+`http`/`https`, no userinfo/query/fragment, and exact compiled overlay path for
+that slug) and Catalog-Manager-created catalog rows. When a system catalog
+connection inherits its default hosted overlay URL, discovery rebinds matching
+published `Binary` operations to their stored `ServiceEndpoint` rows so they
+carry durable UUIDs, contract digests and target metadata. The
 override applies only when rendering MCP discovery and search; stored endpoint
 contracts, contract digests, `/mcp/config`, exact descriptors and non-chat
 discovery keep their existing base64 schema. Optional capability lookup errors
@@ -224,7 +230,10 @@ Supply exactly one of the two inputs. Use base64 `body` for content the assistan
 wrote itself, such as a note to save as `notes.txt`; use `attachment_id` to move an
 existing uploaded or downloaded file without reconstructing its bytes. Discovery
 expresses this choice with `oneOf`, and dispatch refuses both inputs together for
-eligible generic chat operations. Body-only calls retain the original byte parser
+eligible generic chat operations. Binary MCP uploads also refuse empty decoded
+base64 bodies and empty resolved attachment content with an error before any
+provider request is sent, so NyxID never creates a zero-byte file or reports a
+successful upload on empty bytes. Body-only calls retain the original byte parser
 and perform no attachment-capability lookups. When a declared parameter/body field
 owns `attachment_id`, or the caller is ineligible, NyxID preserves the original
 argument parser and never interprets that field as a file handle.
@@ -255,7 +264,7 @@ failover shares the same buffer; a post-dispatch failure remains an unknown prov
 and never triggers automatic resend. Audit records contain metadata only.
 
 This handle capability refuses guests, ordinary API keys, delegated/relay/service
-account callers, specialists outside their grants, mounted
+account callers, specialists outside their grants, custom or remote mounted
 instance specifications, generic proxy calls, Raw/Multipart modes and async,
 durable or exact execution. Node-routed uploads are refused because the final
 HTTP attachment egress guard cannot fence node transport. Lark's separate
@@ -341,6 +350,12 @@ This admits personal-agent guest media from authenticated relay selectors on
 Lark/Feishu, Discord, Slack, WhatsApp, X and Telegram, including relay-through-CMA.
 Native Discord/WhatsApp retrieval remains deferred to CMA#1402. Org-specialist
 guest media and org public transcript attachments are not enabled by this flag.
+
+The [guest file handoff](../MACHINE_NODES.md#guest-file-handoff) uses the
+exact admitted message's verified originals from this same ingestion. Missing
+or rejected selectors fail the whole item. It never fetches separately, adds
+retention or grants a guest attachment tools. Guest media must be enabled
+even for text-only delivery.
 
 Guest files bind after admission to the guest's private channel conversation or
 the existing shared group/topic conversation. They never bind to the owner's
@@ -940,7 +955,14 @@ NyxID uploads remain downloadable and machine-transferable but are explicitly
 marked unviewable by that agent. This protocol version, not a guessed package
 version, is the compatibility boundary. The shared byte budget admits four full
 browser uploads concurrently when otherwise idle; two parser workers may run
-concurrently per replica. Budget waits are cancellable.
+concurrently per replica. Budget waits are cancellable. Each upload inserts its
+encrypted root and chunks before updating the owner's erasure fence and the
+conversation or group in the same transaction. Other drafts can upload while
+MongoDB receives the bytes. If either check fails, the entire insert rolls back.
+A concurrent write can invalidate the transaction's snapshot. On a transient
+write conflict the upload retries with the same encrypted records, up to six
+attempts with at most 620 ms of total backoff. A persistent conflict returns
+HTTP 409 (1004) and the client can retry the upload.
 
 ### Retention rollout
 
@@ -985,7 +1007,12 @@ An ingress-generated HTTP 413 below these limits indicates that a proxy's body
 limit needs updating. Invalid/encrypted documents and extraction deadlines return
 HTTP 400 with a fixed actionable message. When the extraction worker cannot start,
 exits unexpectedly or fails to return a readable result, uploads return HTTP 503
-with `attachment_extraction_unavailable` and can be retried. No filenames or content are logged.
+with `attachment_extraction_unavailable` and can be retried. The backend logs a
+warning naming the failed step (`locate`, `spawn`, `exchange`, `wait`, `exit`,
+`protocol` or `decode`) with an error kind or the worker's exit status or signal;
+worker exit code 2 means extraction failed without a document refusal and 3 a
+parser panic; running out of the worker's memory limit usually ends it with a
+signal. No filenames or content are logged.
 
 
 ## Generated Sandbox files

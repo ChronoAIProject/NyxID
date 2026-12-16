@@ -718,8 +718,7 @@ pub(crate) fn validate_generated(value: &str) -> AppResult<Option<Vec<u8>>> {
     if count > 7_500 {
         return Err(Diagnostic::size("draft", "characters", 7_500, count).into());
     }
-    let draft: GeneratedProposal =
-        serde_json::from_str(value).map_err(|_| Diagnostic::at("invalid_shape", "draft"))?;
+    let draft = super::assistant_skill_authoring::validation::parse_proposal(value)?;
     if draft.schema_version != 1 {
         return Err(Diagnostic::at("unsupported_schema", "schema_version").into());
     }
@@ -1600,6 +1599,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn generated_proposal_requires_the_bounded_object_schema() {
+        let none = r#"{"schema_version":1,"kind":"none"}"#;
+        assert!(validate_generated(none).unwrap().is_none());
+        let valid = serde_json::json!({
+            "schema_version": 1,
+            "kind": "new",
+            "name": "weekly-checklist",
+            "skill_md": "Use the checklist.",
+            "files": [{"path":"references/guide.md", "content":"Review the schedule."}],
+        });
+        assert!(validate_generated(&valid.to_string()).unwrap().is_some());
+        for value in [
+            serde_json::json!([1, "none"]),
+            serde_json::json!({"schema_version":1, "kind":"none", "obsolete":true}),
+            serde_json::json!({"schema_version":1, "kind":"none", "files":[["guide.md", "text"]]}),
+        ] {
+            assert!(validate_generated(&value.to_string()).is_err());
+        }
+        let repeated_version = r#"{"schema_version":1,"schema_version":1,"kind":"none"}"#;
+        assert!(validate_generated(repeated_version).is_err());
+    }
+
+    #[test]
     fn generation_contract_refuses_invalid_fields_without_breaking_legacy_decode() {
         let value = serde_json::json!({"schema_version":1,"kind":"new","name":"safe","description":"Unsafe <description>","skill_md":"# Guidance","files":[{"path":"legacy.md","content":"Safe guidance"}]});
         let bytes = validate_generated(&value.to_string()).unwrap().unwrap();
@@ -1667,6 +1689,7 @@ pub(crate) mod tests {
             saved_login_ids: Vec::new(),
             created_by: "learning-test-owner".into(),
             model: "test".into(),
+            model_choice: None,
             owner_model_route: None,
             guest_model_notices: Default::default(),
             guest_approval_refusals: Default::default(),

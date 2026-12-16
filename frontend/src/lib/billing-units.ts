@@ -7,6 +7,18 @@ import type { DownstreamService } from "@/types/api";
 
 type AllowanceRecurrence = AllowanceForm["recurrence"];
 
+const RECURRENCE_LABELS: Record<AllowanceRecurrence, string> = {
+  one_time: "One time",
+  daily: "Daily",
+  weekly: "Weekly",
+  monthly: "Monthly",
+};
+
+export function allowanceRecurrenceLabel(recurrence: AllowanceRecurrence): string {
+  if (!Object.hasOwn(RECURRENCE_LABELS, recurrence)) return recurrence;
+  return translateUi(RECURRENCE_LABELS[recurrence]).toLowerCase();
+}
+
 const RECURRENCE_PHRASES: Readonly<Record<AllowanceRecurrence, string>> = {
   one_time: "{{quantity}} {{unit}}{{compact}} free once",
   daily: "{{quantity}} {{unit}}{{compact}} free each day",

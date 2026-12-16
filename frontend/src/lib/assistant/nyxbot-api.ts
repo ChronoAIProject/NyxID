@@ -109,8 +109,11 @@ export const nyxBotApi = {
     });
   },
   /** Models NyxAgent offers; `available: false` rows cannot be selected. */
-  async models() {
-    return z.array(nyxAgentModelSchema).parse(await assistantJson(`${ROOT}/models`));
+  async models(context?: { agentId?: string; conversationId?: string }) {
+    const query = new URLSearchParams();
+    if (context?.conversationId) query.set("conversation_id", context.conversationId);
+    else if (context?.agentId) query.set("agent_id", context.agentId);
+    return z.array(nyxAgentModelSchema).parse(await assistantJson(`${ROOT}/models${query.size ? "?" + query.toString() : ""}`));
   },
   async platformModels(context?: { agentId?: string; conversationId?: string }, after?: string) {
     const query = new URLSearchParams({ limit: "100" });
@@ -214,6 +217,18 @@ export const nyxBotApi = {
       method: "PATCH",
       body: { private_chat_posts: enabled, apply_to_existing: applyToExisting },
     });
+  },
+  async setListenOnly(id: string, enabled: boolean) {
+    await assistantJson(`${ROOT}/channels/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: { listen_only: enabled },
+    });
+  },
+  async channelForwarding(botId: string, url?: string) {
+    const result = await assistantJson(`/channel-bots/${encodeURIComponent(botId)}`,
+      url === undefined ? {} : { method: "PATCH", body: { forward_url: url } },
+    );
+    return z.object({ forward_url: z.string().nullish() }).parse(result).forward_url ?? null;
   },
   /** The bot's chats, most recent first. */
   async channelChats(channelAgentId: string) {

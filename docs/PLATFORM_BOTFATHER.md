@@ -52,6 +52,14 @@ entry flow. `/login` (also `/link`) creates a short-lived account-review link;
 `/status` reports live chat login state; `/logout` (also `/unlink`) disconnects
 the exact chat authority and cancels its pending proofs. An already-issued
 legacy onboarding confirmation remains a separate bounded compatibility flow.
+Telegram `/confirm` commits a metadata-only `platform_binding_confirmed`
+(`binding_id`, `binding_request_id`, `platform_config_id`, `generation`,
+`replaced_previous_owner`, `source: "telegram_chat"`) intent with the binding
+change; chat `/unlink` or `/logout` commits `platform_binding_revoked`
+(`source: "telegram_chat"`) and/or `platform_personal_binding_revoked`
+(`binding_id`, `generation`, `source: "manager_chat"`) in the same majority
+transaction only for bindings that transition from active to inactive, with no
+external chat or sender identifiers in the audit metadata.
 Telegram `/onboarding`, `/setups`, `/setup <id>`, `/bots` and `/bot <id>` use the
 current personal account, even if the legacy guide is disabled. Bot creation
 links require the same account in the browser. A selected setup supplies context

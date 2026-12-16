@@ -72,6 +72,29 @@ pub async fn get_analytics(
 }
 
 #[utoipa::path(
+    get, path = "/api/v1/admin/usage/analytics/batch", tag = "Admin",
+    params(admin_usage_service::analytics::AnalyticsBatchQuery),
+    responses(
+        (status = 200, description = "Batched bounded billing analytics", body = admin_usage_service::analytics::AnalyticsBatchResponse),
+        (status = 400, description = "Invalid window, filter, or panel specification"),
+        (status = 403, description = "Admin, operator, or nyxid:admin:usage:read role required"),
+        (status = 503, description = "Usage query timed out; narrow the window or filters"),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_analytics_batch(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<admin_usage_service::analytics::AnalyticsBatchQuery>,
+) -> AppResult<Json<admin_usage_service::analytics::AnalyticsBatchResponse>> {
+    require_admin_usage_read(&state, &auth, "admin.usage.analytics.batch").await?;
+    Ok(Json(
+        admin_usage_service::analytics::get_analytics_batch(&state.db, query.validate(Utc::now())?)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
     get, path = "/api/v1/admin/usage/identities", tag = "Admin",
     params(admin_usage_service::identities::IdentityQuery),
     responses((status = 200, description = "Actor/owner options for the usage filter pickers", body = admin_usage_service::identities::IdentityOptionsResponse)),

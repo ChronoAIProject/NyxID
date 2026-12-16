@@ -20,7 +20,10 @@ import {
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { ShieldCheck } from "lucide-react";
+import { AssistantButton } from "@/components/assistant/ui/button";
+import { ASSISTANT_FIELD } from "@/components/assistant/grant-pills";
+import { useLoginAppearance } from "./signin-look";
+import { AlertTriangle, ShieldCheck } from "lucide-react";
 
 interface MfaVerifyFormProps {
   readonly returnTo?: string;
@@ -99,13 +102,13 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col items-center space-y-2 text-center">
-        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
-          <ShieldCheck className="h-6 w-6 text-primary-text" aria-hidden="true" />
+    <div className="space-y-[calc(var(--signin-gap,16px)+8px)]">
+      <div className="flex flex-col items-center gap-2 text-center">
+        <div className="mb-1 flex size-12 items-center justify-center rounded-[14px] bg-lilac-soft">
+          <ShieldCheck className="size-[22px] text-violet-deep" aria-hidden="true" />
         </div>
-        <h1 className="type-metric tracking-tight">{translateUi("MFA verification")}</h1>
-        <p className="text-14 unthemed:text-12 text-muted-foreground">
+        <h1 className="type-assistant-dialog-title">{translateUi("MFA verification")}</h1>
+        <p className="type-body text-muted-foreground">
           {verifyMutation.sessionConfirmationPending
             ? translateUi("Verification was submitted. Confirm your session to continue.")
             : cookieChallenge
@@ -115,13 +118,14 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
       </div>
 
       <Form {...form}>
-        <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+        <form onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-[var(--signin-gap,16px)]">
           {form.formState.errors.root && (
             <div
               role="alert"
-              className="rounded-lg bg-destructive/10 p-3 text-14 unthemed:text-12 text-destructive"
+              className="flex items-start gap-2.5 rounded-[12px] bg-stop-soft px-3.5 py-2.5 type-body text-stop"
             >
-              {form.formState.errors.root.message}
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0">{form.formState.errors.root.message}</span>
             </div>
           )}
 
@@ -134,20 +138,19 @@ export function MfaVerifyForm({ returnTo, cookieChallenge = false }: MfaVerifyFo
           />
 
           <div className="flex flex-col gap-2">
-            <Button
-              variant="primary"
+            <AssistantButton
               type="submit"
               className="w-full"
               isLoading={verifyMutation.isPending}
             >
               {verifyMutation.sessionConfirmationPending ? translateUi("Retry session check") : translateUi("Verify")}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
+            </AssistantButton>
+            <AssistantButton
+              variant="quiet"
+              size="default"
               className="w-full"
               onClick={handleCancel}
-            >{translateUi("Back to Login")}</Button>
+            >{translateUi("Back to Login")}</AssistantButton>
           </div>
         </form>
       </Form>
@@ -162,14 +165,18 @@ export function MfaCodeFields({
   onToggleRecovery,
   disabled = false,
   inputRef,
+  appearance: own,
 }: {
   control: Control<MfaVerifyFormData>;
   recoveryMode: boolean;
   onToggleRecovery: () => void;
   disabled?: boolean;
   inputRef?: React.Ref<HTMLInputElement>;
+  /** "signin" is the sign-in pages' look (DESIGN.md "Sign-in pages"); step-up keeps the default. */
+  appearance?: "default" | "signin";
 }) {
   useUiTranslation();
+  const signin = useLoginAppearance(own) === "signin";
   return (
     <>
       <FormField
@@ -177,10 +184,25 @@ export function MfaCodeFields({
         name="code"
         render={({ field }) => (
           <FormItem>
-            <FormLabel>
+            <FormLabel data-label-size={signin ? "assistant" : undefined} className={signin ? "text-foreground" : undefined}>
               {recoveryMode ? translateUi("Recovery code") : translateUi("Authenticator code")}
             </FormLabel>
             <FormControl>
+              {signin ? (
+                <input
+                  placeholder={recoveryMode ? translateUi("Paste a recovery code") : "000000"}
+                  maxLength={32}
+                  autoComplete="one-time-code"
+                  inputMode={recoveryMode ? "text" : "numeric"}
+                  disabled={disabled}
+                  aria-label={
+                    recoveryMode ? translateUi("Recovery code") : translateUi("Authenticator code")
+                  }
+                  className={`${ASSISTANT_FIELD} font-mono tracking-[0.04em]`}
+                  {...field}
+                  ref={inputRef ?? field.ref}
+                />
+              ) : (
               <Input
                 placeholder={recoveryMode ? translateUi("Paste a recovery code") : "000000"}
                 maxLength={32}
@@ -194,12 +216,20 @@ export function MfaCodeFields({
                 {...field}
                 ref={inputRef ?? field.ref}
               />
+              )}
             </FormControl>
             <FormMessage />
           </FormItem>
         )}
       />
 
+      {signin ? (
+        <div>
+          <AssistantButton variant="text" className="-ml-[9px]" disabled={disabled} onClick={onToggleRecovery}>
+            {recoveryMode ? translateUi("Use an authenticator code") : translateUi("Use a recovery code")}
+          </AssistantButton>
+        </div>
+      ) : (
       <Button
         type="button"
         variant="link"
@@ -209,6 +239,7 @@ export function MfaCodeFields({
       >
         {recoveryMode ? translateUi("Use an authenticator code") : translateUi("Use a recovery code")}
       </Button>
+      )}
     </>
   );
 }

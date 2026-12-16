@@ -17,6 +17,8 @@ import { SettingsRow } from "../../../components/settings/SettingsList";
 import { matchesLanguage } from "./dictationLanguageLabels";
 import { manualDictationLocale } from "./recognitionLocales";
 import type { useDictationLanguage } from "./useDictationLanguage";
+import { useNativeSheetDismiss } from "../../../components/workspace/useNativeSheetDismiss";
+import { useLaunchSurfaceCover } from "../../../lib/performance/launchSurface";
 
 type LanguageState = ReturnType<typeof useDictationLanguage>;
 /** Full-screen transient choice; choosing changes only the next recording. */
@@ -31,6 +33,12 @@ export function DictationLanguagePicker({
 }) {
   const { t } = useAppLanguage();
   const { colors } = useTheme();
+  const sheet = useNativeSheetDismiss(onClose);
+  const close = () => sheet.close();
+  const releaseLaunchSurface = useLaunchSurfaceCover(
+    sheet.modalProps.visible,
+    sheet.modalProps.animationType,
+  );
   const [manual, setManual] = useState("");
   const [search, setSearch] = useState("");
   const automatic = language.options[0]!;
@@ -59,10 +67,13 @@ export function DictationLanguagePicker({
   ].filter((section) => section.data.length);
   return (
     <Modal
-      visible
+      {...sheet.modalProps}
       presentationStyle="fullScreen"
-      animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={close}
+      onDismiss={() => {
+        releaseLaunchSurface();
+        sheet.modalProps.onDismiss();
+      }}
     >
       <SafeAreaProvider style={styles.page}>
         <SafeAreaView style={[styles.page, { backgroundColor: colors.bg }]}>
@@ -78,7 +89,7 @@ export function DictationLanguagePicker({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("Close")}
-              onPress={onClose}
+              onPress={close}
               style={styles.close}
             >
               <X color={colors.textPrimary} size={22} />
@@ -140,7 +151,7 @@ export function DictationLanguagePicker({
                 }
                 onPress={() => {
                   language.choose(item.value);
-                  onClose();
+                  close();
                 }}
               />
             )}
@@ -188,7 +199,7 @@ export function DictationLanguagePicker({
                         const locale = manualDictationLocale(manual);
                         if (locale) {
                           language.choose(locale);
-                          onClose();
+                          close();
                         }
                       }}
                     />

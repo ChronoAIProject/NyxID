@@ -12,6 +12,12 @@ complete incident coverage.
 Web automatically observes window errors, same-origin app script/stylesheet/modulepreload failures, unhandled promise
 rejections, React root callbacks and router render failures. Existing browser
 error handling, React fallback rendering and chunk-recovery reloads continue.
+When a render failure escapes the app router, the page shows a reason, the finite
+exception class and a **Reload** button. These failures follow the root
+`js_error` reporting path. Asset failures use the same once-per-build recovery
+and explicit retry as route assets. If React unmounts the whole app or public
+page, an empty page root gets a static notice with the same controls. The
+separate public consent root only reports its failures.
 Cancellation, handled asset recovery and API refusals below HTTP 500 are excluded.
 Web keeps no persistent report buffer and makes no unload/beacon submissions.
 It permits at most ten reports per page, four concurrent admissions, and dedupes

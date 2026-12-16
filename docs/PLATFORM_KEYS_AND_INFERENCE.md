@@ -12,7 +12,10 @@ the credential used for execution.
 
 - `DownstreamService.inference` is optional. Its `wire_protocol` enum is
   `anthropic_messages`, `openai_responses`, or `openai_completions`; `model_list` and
-  `realtime` are defaulted booleans. The additive, defaulted `voice` block describes
+  `realtime` are defaulted booleans. `accepts_own_keys` defaults to true and
+  governs [personal model keys](PLATFORM_MODELS.md#personal-model-keys) in NyxBot.
+  It leaves ordinary connection and platform credential access unchanged.
+  The additive, defaulted `voice` block describes
   voice protocol, catalog models/voices, usage source and billing units; its presence
   makes the compatibility `realtime` response true. Unknown text protocols fail validation.
   The defaulted `inference_admin_modified` marker records explicit edits, including
@@ -103,7 +106,8 @@ when the person is in `allowed_owner_ids`, and an org row only when that org is 
 `allowed_owner_ids` and is reached through an active `can_proxy()` membership.
 Human grant inventory, human and delegated key listing, Agent Key login delivery (login options), and
 device-code approval/onboarding for the acting person's own account invoke this
-shared provisioning. The 0.19.0 guarantee remains: org-targeted device
+shared provisioning. [OAuth consent review](OIDC.md#oauth-consent-disclosure)
+uses only the personal part of this provisioning. The 0.19.0 guarantee remains: org-targeted device
 approval/onboarding resolves existing org services and never provisions rows for
 the target org as a side effect of targeting. Legacy no-auth provisioning remains
 personal-only during the org walk. Org views badge eligible rows
@@ -145,9 +149,18 @@ credential attached to a malformed legacy row.
 
 `PUT /services/{catalog-id}` accepts a write-only master `credential` through the same
 envelope encryption used at catalog creation; the user `/connections/{id}/credential`
-route remains a distinct connection operation. Credential and inference edits, and
-platform configuration creation/update, emit metadata-only audit-chain events.
-No secret value, ciphertext, length, or owner allowlist appears in those events.
+route remains a distinct connection operation. Catalog creation, update, skill-curation
+and deactivation events (`service_created`, `service_updated`, `service_deleted`,
+`service_platform_key_changed`, `service_credential_updated`,
+`service_inference_changed`, `service_default_headers_updated`,
+`service_lane_prices_changed`, `service_platform_price_set` / `_cleared`,
+`catalog_skills_updated`) and connection credential-binding / platform-connection events
+(`service_credential_binding_changed`, `service_enabled`, `service_disabled`,
+`service_updated`, `user_service_default_headers_updated`) commit metadata-only
+`security_effect_intents` inside the same `WriteConcern::majority()` transaction as the
+mutation, and the relay appends each to the hash-chained audit log once. No secret value,
+ciphertext, length, or owner allowlist appears in those events. `service_credential_updated`
+records only when a credential is encrypted and stored or explicitly cleared.
 
 ### Admin catalog editing
 
@@ -173,7 +186,9 @@ Key updates accept `use_platform_key`: true selects an available platform key; f
 requires a fresh credential or the existing OAuth setup path, including the existing
 raw/copy custom-app credential inputs. Explicit platform-bound rows may update
 `label`, `admin_only`, `recommended_skills`, `custom_user_agent`, and
-`default_request_headers`, plus Disable/Enable. Endpoint, auth, node, OpenAPI, identity,
+`default_request_headers`, plus Disable/Enable; multi-field updates commit the
+`UserService`, optional `UserEndpoint`, optional `OrgRoleScope` (`admin_only: false`),
+and audit intents in one transaction. Endpoint, auth, node, OpenAPI, identity,
 forward-token and delegation fields stay locked with a field-naming “Switch to your
 own key to change …” error. Automatic rows remain managed by reconciliation. Switching to platform
 retains the personal `UserApiKey`; it does not silently delete credentials or their
@@ -221,6 +236,17 @@ and additional components of each lane. Supported units are `tokens` (provider t
 `cache_write_tokens`, and `images`. Legacy `platform_metric` and `resale_metric` still
 accept only tokens/requests/bytes. Backend `BillingMetric` metadata and frontend
 `schemas/billing-metrics.ts` / CLI `commands/billing_units.rs` centralize unit names and labels.
+
+### Displaying prices
+
+Customer-facing prices on the web, mobile and CLI quote each token class in credits
+per 1M tokens. Shift the exact decimal point six places, group thousands and trim
+trailing fractional zeros. Fractional amounts below 100 retain at least two decimal
+places (for example, `0.0000046` displays as `4.60`, and `0.00000008625` as
+`0.08625`). Whole amounts have no decimal places. Free items display as **Free**.
+Other metrics retain their base unit. Admin summaries with a known token metric
+show the equivalent alongside the original unit price. Authoring, API and JSON
+fields, usage quantities and settlement all retain their base units.
 
 ### Operation prices
 
@@ -458,6 +484,14 @@ Startup fills only absent/null inference blocks whose `inference_admin_modified`
 marker is absent/false, including admin-created Chrono rows. It never replaces an
 admin-authored block or an explicit null clear.
 
+The defaults for `chrono-llm` and `chrono-llm-public` set `accepts_own_keys`
+to false. Startup also sets just this field to false on existing inference
+blocks for those two services where it is missing, including admin-modified
+blocks, because no earlier release could have chosen it. An explicit value and
+a cleared (null) inference block are never changed. Other services default to
+true. Older replicas ignore the field.
+Complete the rollout before editing inference or relying on this restriction.
+
 | Catalog slug                              | Protocol           | Model list | Realtime |
 | ----------------------------------------- | ------------------ | ---------- | -------- |
 | llm-openai                                | openai_responses   | true       | true     |
@@ -476,7 +510,8 @@ OpenAI uses cumulative `session.usage.updated` seconds and final `session.closed
 xAI measures duration on the server and records `response.done` tokens separately.
 
 Existing inference blocks receive a separate null-guarded update of only
-`inference.voice`; every seed/backfill checks `inference_admin_modified`.
+`inference.voice`; every seed/backfill except the missing `accepts_own_keys`
+fill above checks `inference_admin_modified`.
 Admin null clears survive restart. Seeded voice lists are append-only: a voice
 ID once seeded is never removed, because call admission, live revalidation,
 recovery and dictation all recheck the saved voice against the live catalog.
@@ -556,8 +591,9 @@ Admin catalog flags select catalog administration; `--catalog-admin` also permit
 credential-only or name/URL edits. Without catalog flags, add/update retain their
 existing user-connection routes. Owner arguments accept person/org UUIDs and the
 existing org slug/display-name resolver; the admin UI reuses the people/org picker.
-Admin inference flags are `--inference-protocol`, `--inference-model-list`, and
-`--inference-realtime`; `--inference-protocol none` clears metadata. Lane flags are
+Admin inference flags are `--inference-protocol`, `--inference-model-list`,
+`--inference-realtime` and `--inference-accepts-own-keys`.
+`--inference-protocol none` clears metadata. Lane flags are
 `--byok-metric`, `--byok-price`, `--byok-free`, `--platform-key-metric`,
 `--platform-key-price`, and `--platform-key-free`. Repeat `--byok-component <metric>=<price>` or
 `--platform-key-component <metric>=<price>` to add/update individual components.

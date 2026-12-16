@@ -299,3 +299,6 @@ pub(super) const BEFORE_CHANNEL_GUEST_DIGEST: &str =
 
 pub(super) const BEFORE_CLIENT_SIGNING_DIGEST: &str =
     "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
+
+pub(super) const BEFORE_GEMINI_SIGNATURES_DIGEST: &str =
+    "e10e41a9f780f6ae82f0c01c1436a18b64613932d2face23e83a4ac06cd265a8";

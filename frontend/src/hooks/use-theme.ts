@@ -3,6 +3,7 @@ import { buildCustomColorCss } from "@/lib/theme-colors";
 import {
   useThemeStore,
   DISPLAY_TEXT_BASE,
+  ASSISTANT_TEXT_BASE,
   resolveTheme,
   type ResolvedTheme,
 } from "@/stores/theme-store";
@@ -50,14 +51,16 @@ export function useApplyTheme(surface?: "assistant"): void {
   const customCss = useMemo(() => buildCustomColorCss(customColors), [customColors]);
 
   // Text size: a percentage root font size keeps the user's browser default
-  // as the baseline, rebased to 85%. Only rem text follows it; spacing is px.
+  // as the baseline, rebased to 85% (the assistant uses 100%, so its type
+  // matches the px in DESIGN.md). Only rem text follows it; spacing is px.
   useLayoutEffect(() => {
     const root = document.documentElement;
-    root.style.fontSize = `${textScale * DISPLAY_TEXT_BASE * 100}%`;
+    const base = surface === "assistant" ? ASSISTANT_TEXT_BASE : DISPLAY_TEXT_BASE;
+    root.style.fontSize = `${textScale * base * 100}%`;
     return () => {
       root.style.fontSize = "";
     };
-  }, [textScale]);
+  }, [textScale, surface]);
 
   // Density scales Tailwind's spacing step (4px by default in app.css).
   useLayoutEffect(() => {

@@ -61,7 +61,7 @@ it.each([[9, "9"], [10, "10"], [24, "24"], [99, "99"], [100, "99+"]])("shows %s 
   const bell = await screen.findByRole("button", { name: `Notifications, ${count} unread, 2 need you` });
   const countBadge = bell.querySelector("[data-notification-count]")!;
   expect(countBadge).toHaveTextContent(String(badge));
-  expect(countBadge).toHaveClass("absolute", "left-2", "-top-1.5", "h-3.5", "min-w-3.5", "px-[3px]", "type-count-badge", "ring-2", "ring-sidebar", "tabular-nums");
+  expect(countBadge).toHaveClass("absolute", "left-2", "-top-2", "h-4", "min-w-4", "px-1", "type-assistant-count", "ring-2", "ring-sidebar");
   expect(countBadge.className).not.toMatch(/bg-\S+\//);
   expect(countBadge.parentElement).toHaveClass("relative");
   expect(countBadge.parentElement?.querySelector("svg")).toHaveStyle({ width: "100%", height: "100%" });

@@ -36,6 +36,7 @@ import {
 } from "lucide-react-native";
 import type { WorkspaceChatTarget } from "../../app/workspaceChatNavigation";
 import type { AssistantAgent } from "../../features/agents/agentContracts";
+import { useChannelWebHandoff } from "../../features/agents/useChannelWebHandoff";
 import type { AssistantConversation } from "../../features/assistant/assistantTypes";
 import type { Group } from "../../features/groups/groupContracts";
 import { chatAgentLabel } from "../../features/assistant/assistantAgentContext";
@@ -110,6 +111,7 @@ export function WorkspaceChatList({
 }: WorkspaceChatListProps) {
   useAppLanguage();
   const { colors } = useTheme();
+  const channelWeb = useChannelWebHandoff();
   const epoch = getAuthEpoch();
   const { isConnected } = useNetworkStatus();
   const [foreground, setForeground] = useState(
@@ -532,6 +534,13 @@ export function WorkspaceChatList({
   if (sections.agents || mode === "picker") {
     rows.push(
       <View key="agent-status">
+        {mode === "drawer" && (
+          <MoreButton
+            label={translateApp("Manage channels on the web")}
+            disabled={disabled || !active || channelWeb.opening}
+            onPress={() => void channelWeb.openChannels()}
+          />
+        )}
         {mode === "drawer" &&
         current?.kind === "agent" &&
         current.conversationId &&

@@ -5,6 +5,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_conversation::{AssistantConversation, COLLECTION_NAME as CONVERSATIONS},
+        machine_desktop::{COLLECTION_NAME as DESKTOPS, MachineDesktop},
         machine_job::{COLLECTION_NAME as JOBS, MachineJob},
         node::{COLLECTION_NAME as NODES, Node, NodeStatus},
     },
@@ -39,14 +40,35 @@ pub async fn settle_watch_event(
     event: crate::models::assistant_conversation::AgentEvent,
     error: Option<&str>,
 ) -> AppResult<bool> {
+    settle_watch_event_for_release(db, watch, event, error, None).await
+}
+
+pub(crate) async fn settle_returned_desktop_watch(
+    db: &Database,
+    watch: &crate::models::nyxbot_channel::NyxbotWatch,
+    desktop: &MachineDesktop,
+    text: String,
+) -> AppResult<bool> {
+    let event = super::nyxbot_watch_service::watch_event(watch, "machine_control_returned", text);
+    settle_watch_event_for_release(db, watch, event, None, Some(desktop)).await
+}
+
+async fn settle_watch_event_for_release(
+    db: &Database,
+    watch: &crate::models::nyxbot_channel::NyxbotWatch,
+    event: crate::models::assistant_conversation::AgentEvent,
+    error: Option<&str>,
+    desktop: Option<&MachineDesktop>,
+) -> AppResult<bool> {
     use super::api_key_mutation_service as transactions;
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let watch = watch.clone();
     let error = error.map(str::to_owned);
+    let desktop = desktop.cloned();
     session
         .start_transaction()
-        .and_run((db, watch, error, event), |session, (db, watch, error, event)| Box::pin(async move {
+        .and_run((db, watch, error, event, desktop), |session, (db, watch, error, event, desktop)| Box::pin(async move {
             let result: AppResult<bool> = async {
                 if !super::assistant_invocation_service::fence_in_session(
                     db,
@@ -57,6 +79,21 @@ pub async fn settle_watch_event(
                 .await?
                 {
                     return Ok(false);
+                }
+                if let Some(desktop) = desktop {
+                    let mut filter = super::machine_desktop_service::returned_control_filter(desktop);
+                    filter.insert("task_note_until", bson::Bson::Null);
+                    // Write inside the watch transaction to fence a concurrent
+                    // takeover. Monotonic time also fences same-millisecond writes.
+                    let updated = db.collection::<MachineDesktop>(DESKTOPS)
+                        .update_one(filter, vec![doc! {"$set": {
+                            "updated_at": {"$max": ["$$NOW", {"$add": ["$updated_at", 1]}]},
+                        }}])
+                        .session(&mut *session)
+                        .await?;
+                    if updated.matched_count != 1 {
+                        return Ok(false);
+                    }
                 }
                 let update = db
                     .collection::<bson::Document>(
@@ -128,6 +165,9 @@ pub async fn visible_nodes(db: &Database, chat: &ChatAuthority) -> AppResult<Vec
                 "$in":owners
             },
             "is_active":true,
+            "metadata.provisioning_source": {
+                "$nin": node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+            },
             "machine.version":nyxid_machine::PROTOCOL_VERSION as i64,
             "$or":[{
                 "machine.shell":true
@@ -149,6 +189,9 @@ pub fn granted(chat: &ChatAuthority, node: &Node) -> bool {
 }
 
 pub fn capable(node: &Node, operation: Operation) -> AppResult<()> {
+    if node_service::is_retired_hosted_node(node) {
+        return Err(AppError::MachineNotAllowed);
+    }
     if node.status != NodeStatus::Online {
         return Err(AppError::NodeOffline(
             "Machine is offline; ask the owner to start its daemon".into(),
@@ -239,22 +282,10 @@ pub fn issue_job_with_id<'a>(
             .map(|profile| profile.runtime_id.clone())
             .filter(|id| uuid::Uuid::parse_str(id).is_ok())
             .ok_or_else(|| AppError::NodeOffline("Machine runtime has not connected".into()))?;
-        let runtime_generation = if super::remote_machine_runtime::is_managed(node) {
-            if timeout == 0 || timeout > 3600 {
-                return Err(AppError::ValidationError(
-                    "Managed command timeout must be 1 to 3600 seconds".into(),
-                ));
-            }
-            let machine = super::remote_machine_service::managed_machine_for_node(db, &node.id)
-                .await?
-                .ok_or(AppError::MachineNotAllowed)?;
-            Some(
-                u64::try_from(machine.runtime_generation)
-                    .map_err(|_| AppError::MachineAuthorityStale)?,
-            )
-        } else {
-            None
-        };
+        if node_service::is_retired_hosted_node(node) {
+            return Err(AppError::MachineNotAllowed);
+        }
+        let runtime_generation = None;
         let job = MachineJob {
             automation_run_id: chat.automation_work.as_ref().map(|w| w.run_id.clone()),
             execution_task: super::execution_permission_dispatch::tasks::child(chat),
@@ -447,6 +478,9 @@ pub async fn resolve_grant_change(
                     "$in":&owners
                 },
                 "is_active":true,
+                "metadata.provisioning_source": {
+                    "$nin": node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()
+                },
                 "machine.version":nyxid_machine::PROTOCOL_VERSION as i64
             })
             .await?

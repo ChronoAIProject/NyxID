@@ -3,27 +3,25 @@
 // macro recursion limit during test expansion.
 #![recursion_limit = "1024"]
 
-use axum::{extract::DefaultBodyLimit, extract::Extension, middleware as axum_mw};
+use axum::middleware as axum_mw;
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
-use tower_http::cors::{AllowCredentials, AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod api_docs;
+mod app_router;
 mod cleanup_cli;
 mod config;
 mod crypto;
 mod db;
 mod downstream_disconnect;
-mod errors;
+pub use nyxid_core::{errors, exact_credit_model, redaction};
 mod handlers;
 mod login_cli;
-mod models;
+pub mod models;
 mod mw;
 #[cfg(test)]
 mod pool_starvation_tests;
-mod redaction;
 mod routes;
 mod services;
 mod shutdown_servers;
@@ -149,16 +147,34 @@ impl From<BrokerPolicy> for CachedBrokerPolicy {
 }
 
 /// Shared application state available to all handlers via Axum's State extractor.
+/// Axum clones the state throughout the middleware stack and during extraction.
+/// Keep those clones independent of the size of the configuration and key set.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // A request-local override (e.g. MCP's database handle) stays local.
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStateInner {
     pub(crate) app_management_observations:
         Arc<mw::app_management_observations::AppManagementObservations>,
     pub(crate) refusal_throttle: Arc<mw::refusal_throttle::RefusalThrottle>,
     pub shutdown: services::shutdown::Runtime,
     pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
-    #[cfg(test)]
-    pub(crate) local_machine_platform: Option<Arc<crate::test_utils::LocalMachinePlatform>>,
     pub db: DbHandle,
     pub config: AppConfig,
     pub jwt_keys: JwtKeys,
@@ -182,10 +198,6 @@ pub struct AppState {
         Arc<services::developer_webhook_service::DeveloperWebhookDispatcher>,
     /// Versioned encryption keys for AES-256-GCM (current + optional previous for rotation)
     pub encryption_keys: Arc<EncryptionKeys>,
-    /// Trusted workload-ticket verification for managed Node bootstrap. The
-    /// default remains closed until a real provider is integrated and accepted.
-    pub managed_bootstrap_verifier:
-        Arc<dyn services::remote_machine_bootstrap::BootstrapTicketVerifier>,
     /// WebSocket connection manager for credential nodes
     pub node_ws_manager: Arc<NodeWsManager>,
     /// Process and address identity used to fence node ownership.
@@ -495,6 +507,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Install the additive Sandbox usage schema, then exit.
+    MigrateSandboxUsage,
     /// Create or disable the environment-managed browser SSO registration.
     BrowserSsoClient {
         #[arg(long)]
@@ -660,6 +674,14 @@ async fn server_run(cli: Cli) {
         .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();
     config.validate_cluster_runtime_config();
+    config.validate_metrics_config();
+    config
+        .sandbox_usage
+        .validate(
+            config.billing_enabled,
+            config.billing_reconcile_interval_secs,
+        )
+        .expect("Invalid Sandbox usage configuration");
     if config.trusted_proxy_ips.is_empty() {
         tracing::warn!(
             "TRUSTED_PROXY_IPS is empty; forwarded client IPs and Cloudflare country headers cannot be verified. Requester attribution will be unavailable when the observed peer is an internal proxy, and strict public per-IP limits may collapse to that proxy address."
@@ -676,6 +698,12 @@ async fn server_run(cli: Cli) {
     let db = db::create_connection(&config)
         .await
         .expect("Failed to connect to database");
+    if matches!(post_db_command, Some(Commands::MigrateSandboxUsage)) {
+        services::billing::sandbox_usage::schema::migrate(&db)
+            .await
+            .expect("Sandbox usage schema migration failed");
+        return;
+    }
     let browser_cutover = mw::browser_cookies::resolve_configuration(&db, &mut config)
         .await
         .expect("Failed to resolve browser cookie configuration");
@@ -1251,6 +1279,10 @@ async fn server_run(cli: Cli) {
         db.clone(),
         Arc::new(config.clone()),
     ));
+    billing
+        .prepare_sandbox_usage_debit()
+        .await
+        .expect("Sandbox usage debit prerequisites are not ready");
     let broker_policy_verified_at = tokio::time::Instant::now();
     let broker_policy = services::platform_settings_service::load_broker_policy(&db, &config)
         .await
@@ -1293,15 +1325,13 @@ async fn server_run(cli: Cli) {
     );
     let staging_qr = services::staging_qr::Peer::from_environment(&config)
         .expect("Invalid staging QR configuration");
-    let state = AppState {
+    let state = AppState(Arc::new(AppStateInner {
         jobs,
         app_management_observations: Arc::default(),
         staging_qr,
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: services::shutdown::process(),
         crash_reports: crash_reports.clone(),
-        #[cfg(test)]
-        local_machine_platform: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -1314,8 +1344,6 @@ async fn server_run(cli: Cli) {
         connection_expiry_notifier,
         developer_webhook_dispatcher,
         encryption_keys: encryption_keys.clone(),
-        managed_bootstrap_verifier:
-            services::remote_machine_bootstrap_verifier::configured_verifier(),
         node_ws_manager,
         replica_identity,
         node_dispatch,
@@ -1486,7 +1514,7 @@ async fn server_run(cli: Cli) {
         audit_event_types: Arc::default(),
         assistant_live: Arc::default(),
         execution_enrollment,
-    };
+    }));
 
     services::shutdown::process().spawn_worker(services::crash_report_service::public_config::run(
         db.clone(),
@@ -1524,6 +1552,8 @@ async fn server_run(cli: Cli) {
         state.jobs.billing_reconcile.clone(),
     );
     state.billing.spawn_refresh_worker();
+    let _sandbox_validation_worker =
+        services::billing::sandbox_usage::validation::spawn(&state.db, &state.config);
     services::billing::wallet_setup::spawn(state.billing.clone(), state.db.clone());
     services::assistant_upload_retention::refresh(&state.db, &state.upload_retention)
         .await
@@ -1546,6 +1576,14 @@ async fn server_run(cli: Cli) {
             {
                 tracing::warn!(%error, "Oracle lifecycle cleanup pass failed");
             }
+            if services::shutdown::process().is_draining() {
+                break;
+            }
+            if let Err(error) =
+                services::catalog_deactivation_service::sweep(&lifecycle_cleanup_db).await
+            {
+                tracing::warn!(%error, "Catalog service deactivation cleanup pass failed");
+            }
         }
     });
     let login_cleanup_db = state.db.clone();
@@ -1564,19 +1602,6 @@ async fn server_run(cli: Cli) {
         }
     });
 
-    // Create rate limiters
-    let global_rate_limiter = mw::rate_limit::create_rate_limiter(
-        state.db.clone(),
-        config.rate_limit_per_second,
-        config.rate_limit_burst,
-    );
-    let per_ip_rate_limiter = mw::rate_limit::create_per_ip_rate_limiter(
-        state.db.clone(),
-        "global_ip",
-        config.rate_limit_burst, // per-IP max requests per window
-        1,                       // 1-second window
-    );
-
     // NyxBot: destroy idle subagents and retry deferred team wake-ups.
     handlers::assistant_team::spawn_sweeps(state.clone());
     services::call_channels::coordinator::spawn_sweep(state.clone());
@@ -1594,7 +1619,6 @@ async fn server_run(cli: Cli) {
     handlers::nyxbot::spawn_live_dispatch(state.clone());
     handlers::machine_update::spawn(state.clone());
     services::machine_access_service::spawn(state.clone());
-    services::remote_machine_manager::spawn(state.clone());
     {
         let live = state.assistant_live.clone();
         let db = state.db.clone();
@@ -1661,6 +1685,30 @@ async fn server_run(cli: Cli) {
                 .await
                 {
                     tracing::warn!(%error, "Connect-link expiry sweep error");
+                }
+            }
+        });
+    }
+
+    if config.connect_link_expiry_sweep_interval_secs > 0 {
+        let db = state.db.clone();
+        let keys = state.encryption_keys.clone();
+        let interval_secs = config.connect_link_expiry_sweep_interval_secs;
+        let max_body_bytes = config
+            .trigger_payload_max_bytes
+            .saturating_add(services::trigger_service::TRIGGER_ENVELOPE_OVERHEAD_BYTES);
+        services::shutdown::process().spawn_worker(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+                if let Err(error) =
+                    services::trigger_service::sweep_webhook_deliveries(&db, &keys, max_body_bytes)
+                        .await
+                {
+                    tracing::warn!(
+                        error_code = error.error_code(),
+                        "Trigger webhook sweep failed"
+                    );
                 }
             }
         });
@@ -2096,85 +2144,14 @@ async fn server_run(cli: Cli) {
         }
     });
 
-    let allowed_origins = configured_cors_origins(&config);
-    tracing::info!(
-        origins = ?allowed_origins.iter().map(|h| h.to_str().unwrap_or("?")).collect::<Vec<_>>(),
-        "CORS allowed origins"
-    );
-
-    let cors = private_cors(allowed_origins);
-
-    // Build router — public OAuth routes get open CORS (per RFC 9207),
-    // private API routes get restricted CORS (FRONTEND_URL only).
     services::service_history::relay::start(state.db.clone());
     services::security_effect_service::start(state.db.clone(), state.encryption_keys.clone());
 
-    let (public_oauth, private_api) = routes::build_router_with_state(state.clone());
-
-    let csrf_state = state.clone();
-    let private_api = private_api.layer(cors).layer(axum_mw::from_fn_with_state(
-        csrf_state,
-        mw::csrf::browser_csrf_middleware,
-    ));
-    let device_code_rate_limiters = mw::rate_limit::DeviceCodeRateLimiters {
-        per_ip: state.device_code_ip_limiter.clone(),
-        per_pubkey: state.device_code_pubkey_limiter.clone(),
-        db: Some(state.db.clone()),
-        trusted_proxies: Arc::new(state.config.trusted_proxy_ips.clone()),
-    };
-    let trusted_proxy_ranges = Arc::new(state.config.trusted_proxy_ips.clone());
-    let rate_limit_exempt_ips =
-        mw::rate_limit::RateLimitExemptIps(Arc::new(state.config.rate_limit_exempt_ips.clone()));
-
-    // Global response-header policy (security headers + the SSE
-    // anti-buffering mark) wraps the FULLY MERGED router, so every route
-    // inherits it — public OAuth, `/api/v1`, proxy, LLM gateway, `/mcp`.
-    // Applying it to one branch, or merging a router after it, would
-    // silently exempt those routes.
     let internal_node_dispatch = state.node_dispatch.clone();
-    let public_backend_url = state.config.base_url.clone();
     let shutdown_state = state.clone();
-    let app = public_oauth
-        .merge(private_api)
-        .with_state(state)
-        .layer(DefaultBodyLimit::max(1_048_576))
-        .layer(axum_mw::from_fn_with_state::<
-            _,
-            _,
-            (
-                axum::extract::State<mw::rate_limit::DeviceCodeRateLimiters>,
-                axum::http::Request<axum::body::Body>,
-            ),
-        >(
-            device_code_rate_limiters,
-            mw::rate_limit::device_code_rate_limit_middleware,
-        ))
-        .layer(axum_mw::from_fn(mw::rate_limit::rate_limit_middleware))
-        // Derive `TelemetryContext` from the `X-NyxID-Client` headers on
-        // every request and stash it in request extensions so handlers
-        // can read it when they emit events. Header-only; the
-        // `surface="agent"` override for api-key auth happens at emit
-        // time in `emit_event` (see `docs/TELEMETRY.md` §5.1).
-        .layer(axum_mw::from_fn(mw::telemetry::telemetry_mw))
-        .layer(Extension(per_ip_rate_limiter))
-        .layer(Extension(global_rate_limiter))
-        .layer(Extension(trusted_proxy_ranges))
-        .layer(Extension(rate_limit_exempt_ips))
-        .layer(
-            TraceLayer::new_for_http().make_span_with(mw::request_trace::span::<axum::body::Body>),
-        )
-        .layer(axum_mw::from_fn(mw::assistant_trace::assistant_trace));
-    // Wrap last so early middleware errors (including rate limits) receive
-    // the same deployment-controlled policy as handler responses.
-    let app = mw::security_headers::with_response_headers_for_origin(app, &public_backend_url)
-        .expect("BASE_URL must be a valid public HTTP(S) URL without credentials")
-        .layer(axum_mw::from_fn_with_state(
-            shutdown_state.shutdown.clone(),
-            mw::shutdown::track,
-        ))
-        .layer(axum_mw::map_request(handlers::proxy::ingress::stamp));
+    let app = app_router::build(state);
 
-    // Bind both listeners before serving. Internal routes never enter the
+    // Bind all listeners before serving. Internal routes never enter the
     // public router and therefore cannot be exposed by an ingress path rule.
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("before_listeners").await;
@@ -2225,6 +2202,9 @@ async fn server_run(cli: Cli) {
     let internal_listener = TcpListener::bind(&config.internal_bind_addr)
         .await
         .expect("Failed to bind internal dispatch address");
+    let metrics_listener = services::job_health::metrics::bind(config.metrics_bind_addr.as_deref())
+        .await
+        .expect("Failed to bind private metrics address (METRICS_BIND_ADDR)");
     #[cfg(all(test, unix))]
     startup_signal_tests::listeners_bound();
     let listeners_bound_at = chrono::Utc::now();
@@ -2251,12 +2231,18 @@ async fn server_run(cli: Cli) {
         "Internal replica listener started"
     );
 
-    let _metrics = handlers::job_metrics::start(
-        std::env::var_os("METRICS_BIND_ADDR"),
-        shutdown_state.jobs.clone(),
-        shutdown_state.shutdown.clone(),
-    )
-    .await;
+    let _metrics_server = metrics_listener.map(|listener| {
+        let address = listener
+            .local_addr()
+            .expect("Read bound private metrics address");
+        tracing::info!(bind = %address, "Private metrics listener started");
+        services::job_health::metrics::Listener::serve(
+            listener,
+            shutdown_state.jobs.clone(),
+            shutdown_state.shutdown.clone(),
+        )
+    });
+
     let mut servers = shutdown_servers::Servers::new(
         shutdown_state.shutdown.clone(),
         listener,
@@ -2655,69 +2641,6 @@ async fn run_promote_admin(db: &mongodb::Database, email: &str) {
     }
 }
 
-fn configured_cors_origins(
-    config: &AppConfig,
-) -> std::collections::HashSet<axum::http::HeaderValue> {
-    // Build set of allowed CORS origins: frontend_url + any extra from CORS_ALLOWED_ORIGINS
-    let mut allowed_origins: std::collections::HashSet<axum::http::HeaderValue> =
-        std::collections::HashSet::new();
-    allowed_origins.insert(config.frontend_url.parse().expect("Invalid FRONTEND_URL"));
-    for origin in config
-        .cors_allowed_origins
-        .iter()
-        .chain(&config.domain_aliases.frontend_urls)
-    {
-        if let Ok(hv) = origin.parse() {
-            allowed_origins.insert(hv);
-        } else {
-            tracing::warn!(origin, "Ignoring invalid CORS_ALLOWED_ORIGINS entry");
-        }
-    }
-    allowed_origins
-}
-
-fn private_cors(allowed_origins: std::collections::HashSet<axum::http::HeaderValue>) -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin, _| {
-            allowed_origins.contains(origin)
-        }))
-        .allow_methods(AllowMethods::list([
-            axum::http::Method::GET,
-            axum::http::Method::POST,
-            axum::http::Method::PUT,
-            axum::http::Method::DELETE,
-            axum::http::Method::PATCH,
-            axum::http::Method::OPTIONS,
-        ]))
-        .allow_headers(AllowHeaders::list([
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::AUTHORIZATION,
-            axum::http::header::ACCEPT,
-            axum::http::header::ORIGIN,
-            axum::http::header::COOKIE,
-            "DPoP".parse().unwrap(),
-            "X-User-Email".parse().unwrap(),
-            "X-User-Display-Name".parse().unwrap(),
-            "X-API-Key".parse().unwrap(),
-            "X-NyxID-Client".parse().unwrap(),
-            "X-NyxID-Client-Version".parse().unwrap(),
-            "X-NyxID-Chat-Capabilities".parse().unwrap(),
-            "X-NyxID-Analytics".parse().unwrap(),
-            "X-NyxID-Analytics-Account".parse().unwrap(),
-            "DNT".parse().unwrap(),
-            "X-NyxID-Account-Deletion-Policy".parse().unwrap(),
-        ]))
-        .expose_headers([
-            axum::http::HeaderName::from_static(mw::assistant_trace::TRACE_HEADER),
-            axum::http::HeaderName::from_static(handlers::invocation_diagnostics::HANDLE_HEADER),
-            axum::http::HeaderName::from_static(handlers::invocation_diagnostics::EXPIRES_HEADER),
-            axum::http::HeaderName::from_static(turn_trace::REQUEST_HEADER),
-        ])
-        .allow_credentials(AllowCredentials::predicate(|_, request| {
-            request.uri.path() != "/api/v1/public/skill-templates"
-        }))
-}
-
 #[cfg(test)]
 mod tests {
     //! Tests for startup-time helpers that sit in `main.rs`.
@@ -2731,6 +2654,21 @@ mod tests {
     //! time.
 
     use super::*;
+    use crate::app_router::{configured_cors_origins, private_cors};
+
+    #[tokio::test]
+    async fn app_state_clones_share_request_state_until_mutated() {
+        let state = crate::test_utils::test_app_state_no_db().await;
+        let mut cloned = state.clone();
+        assert!(std::ptr::eq(&state.config, &cloned.config));
+        assert!(std::ptr::eq(&state.jwt_keys, &cloned.jwt_keys));
+
+        let original_port = state.config.port;
+        cloned.config.port = original_port.wrapping_add(1);
+        assert_eq!(state.config.port, original_port);
+        assert_ne!(cloned.config.port, original_port);
+        assert!(Arc::ptr_eq(&state.broker_policy, &cloned.broker_policy));
+    }
 
     #[tokio::test]
     async fn round2_broker_background_refresh_starts_immediately() {

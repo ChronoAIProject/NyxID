@@ -66,7 +66,7 @@ export const titles: Record<string, string> = {
   "/how-it-works": "NyxID 如何把 AI 安全地连接到你的世界",
   "/security": "你的密码， 永远不会交给 AI。",
   "/agents": "已经在用 AI 智能体？ 把它接入 NyxID。",
-  "/pricing": "按用量付费，统一加成 15%。",
+  "/pricing": "按用量付费，无需订阅。",
   "/integrations": "连接你 已经在用的工具。",
   "/blog": "指南、故事与更新",
   "/contact": "联系我们",
@@ -93,7 +93,7 @@ export const descriptions: Record<string, string> = {
   "/agents":
     "Claude、ChatGPT、Cursor、Codex 或你自己的脚本：把它指向 NyxID，就能获得对你的服务、AI 模型和机器的限权访问，而且永远不用持有密码。NyxID 是开源的：可自行部署，也可使用我们的托管服务。",
   "/pricing":
-    "由我们代付的服务统一加成 15%。接入你自己的服务商账号，我们不收平台费。",
+    "一个预付余额支付我们代付的模型、短信和通话；其他服务用你自己的账号连接。没有月费。",
   "/integrations":
     "使用自己的账号或凭据，连接应用、AI 提供商与语音服务。",
   "/blog": "让 AI 安全落地的实用思路。",

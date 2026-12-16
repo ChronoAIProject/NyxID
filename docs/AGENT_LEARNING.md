@@ -286,7 +286,10 @@ when present, must match an active `assistant_agent_learning_skill_roots` row,
 the current exact SHA-256 and the current agent owner; a proposal cannot
 improve an arbitrary attached B2 skill.
 
-The server validates JSON, UTF-8, size, path and base-pin constraints, then
+The server enforces the model-output byte limit before parsing and checks the
+proposal's JSON object shape. The raw proposal decoder rejects
+duplicate object keys and more than three nested containers, including the
+root object. It validates UTF-8, text, path and base-pin constraints, then
 computes a keyed fingerprint over the canonical draft plus agent and base
 revision. It does not trust model claims about Ornn IDs, visibility, versions
 or hashes. A malformed, oversized or policy-shaped response becomes a failed
@@ -588,6 +591,12 @@ option. If Ornn cannot represent the polymorphic org owner, approval stops in
 under a maintainer's personal account.
 
 ## Review and management
+
+On iOS and Android, maintainers open the agent's Skills list to toggle automatic
+learning at its current threshold and see proposals. Selecting an editable
+personal proposal opens its exact draft in the native file editor. Other
+proposals open in Web Skills. Threshold, self-consent, manual runs and
+publication review use the Web section.
 
 The Assistant agent detail page adds a Learning tab. A maintainer can enable
 or disable learning, choose a threshold from 1–50, start a bounded run, see
@@ -1110,6 +1119,19 @@ authorizes another write.
 ## Current HTTP editor contract
 
 The learning status response is flat and includes `enabled`, `threshold`, `org_owned`, `opted_in`, and `publication_blocked`. Organization members can update only their own learning consent with `PUT /assistant/nyxagent/agents/{id}/learning/consent`. Proposal edits use `{revision, draft}`; validation is a dry run and returns field diagnostics where available. Preview and history are metadata-bounded owner surfaces.
+
+The personal native editor uses the create/resume and save routes specified in
+[Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and-routes).
+These editor operations retain explicit publication review in every access mode.
+
+The editor save route captures the inner `draft` as raw JSON, applies the
+[authored byte ceiling](#owner-requested-skill-authoring), and checks duplicate
+keys and the proposal's three-container depth bound before constructing a JSON
+object. The enclosing `{revision, draft}` request is outside that inner depth
+budget. Repeated members, including nested or escaped-equivalent keys, are
+refused without changing the saved revision or text. The existing source-specific
+content rules and revision fence still apply after decoding. Legacy structured
+draft endpoints retain their existing input normalization.
 
 The durable skill-approval outbox and authored-draft generation claims require
 all backend replicas and assistant workers to run this version before enabling

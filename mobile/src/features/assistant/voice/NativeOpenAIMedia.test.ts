@@ -508,7 +508,7 @@ test("offer and answer operations time out without retaining capture or callback
   }
 });
 
-test("an ended microphone and failed peer each terminate media exactly once", async () => {
+test("an ended microphone, failed peer, or closed channel terminates media exactly once", async () => {
   for (const failure of ["track", "peer", "channel"]) {
     const h = harness();
     try {
@@ -520,6 +520,7 @@ test("an ended microphone and failed peer each terminate media exactly once", as
       }
       if (failure === "channel") h.createdPeer().channel.dispatch("close");
       assert.equal(h.errors().length, 1);
+      assert.equal(h.errors()[0]?.providerDisconnected, failure !== "track");
       assert.deepEqual(h.stream().releases, [true]);
       assert.equal(h.createdPeer().closes, 1);
       h.createdPeer().channel.dispatch("error");

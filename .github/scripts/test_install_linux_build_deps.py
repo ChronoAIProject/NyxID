@@ -40,7 +40,7 @@ timeout() {
   shift
   local budget="$1"
   shift
-  if [[ "$TEST_FAIL" == primary-timeout && "$budget" == 60s ]]; then
+  if [[ "$TEST_FAIL" == primary-timeout && "$4" == */primary/* ]]; then
     return 124
   fi
   "$@"

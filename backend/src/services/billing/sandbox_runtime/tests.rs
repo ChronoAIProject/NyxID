@@ -16,9 +16,11 @@ struct Provider {
     plan: String,
     rates: Mutex<Vec<PlanRate>>,
     available: AtomicBool,
+    tax_available: AtomicBool,
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
     attempts: AtomicUsize,
+    wallet_checks: AtomicUsize,
     events: Mutex<std::collections::BTreeMap<String, LagoEvent>>,
 }
 #[async_trait]
@@ -122,7 +124,21 @@ impl LagoApi for Provider {
         }])
     }
     async fn tax_config(&self, _: &str, _: &str) -> AppResult<LagoTaxConfig> {
+        if !self.tax_available.load(Ordering::SeqCst) {
+            return Err(unavailable("Tax read unavailable in this fixture"));
+        }
         Ok(super::super::taxes::zero_config())
+    }
+    async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
+        self.wallet_checks.fetch_add(1, Ordering::SeqCst);
+        if self.available.load(Ordering::SeqCst)
+            && customer_id == self.owner
+            && wallet_id == "test-wallet"
+        {
+            Ok(())
+        } else {
+            Err(unavailable("Sandbox wallet proof rejected by fixture"))
+        }
     }
     async fn sandbox_subscription(
         &self,
@@ -167,6 +183,9 @@ async fn fixture(name: &str) -> Fixture {
         super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
     ));
     crate::db::ensure_indexes(&db).await.unwrap();
+    crate::services::billing::sandbox_usage::schema::migrate(&db)
+        .await
+        .unwrap();
     let owner = Uuid::new_v4().to_string();
     db.collection::<crate::models::user::User>("users")
         .insert_one(crate::test_utils::test_user(&owner, UserType::Person))
@@ -259,9 +278,11 @@ async fn fixture(name: &str) -> Fixture {
         plan: config.lago_plan_code.clone(),
         rates: Mutex::new(rates),
         available: AtomicBool::new(true),
+        tax_available: AtomicBool::new(true),
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
         attempts: AtomicUsize::new(0),
+        wallet_checks: AtomicUsize::new(0),
         events: Mutex::new(Default::default()),
     });
     super::super::sandbox_rates::ensure_indexes(&db)
@@ -705,6 +726,15 @@ async fn catalog_identity_drift_and_expired_quote_do_not_admit_usage() {
 
 mod admission;
 mod ingestion;
+mod raw_custody;
+mod raw_delivery_classification;
+mod raw_eligibility;
+mod raw_finance;
+mod raw_golden;
+mod raw_mixed_version;
+mod raw_owner_registry;
+mod raw_readiness;
+mod raw_shadow;
 mod routes;
 mod settings;
 
@@ -738,4 +768,35 @@ async fn stripe_sandbox_admission_persists_usage_tax_for_each_component() {
         assert!(funding.tax_accounting);
         assert!(funding.applied_tax.is_some());
     }
+}
+
+#[tokio::test]
+async fn country_unresolved_sandbox_wallet_share_refuses_and_full_grant_share_admits() {
+    let mut f = fixture("sandbox_country_pending").await;
+    let input = request(&f, 30).await;
+    let mut config = (*f.billing.config).clone();
+    config.billing_country_tax.enabled = true;
+    f.billing.config = Arc::new(config);
+    assert!(
+        matches!(f.billing.reserve_sandbox_window(&f.producer,input.clone()).await,
+        Err(AppError::BillingProviderUnavailable(ref reason)) if reason=="Billing country tax readiness requires verification")
+    );
+    assert_eq!(wallet(&f).await.reserved_credits, Credits::ZERO);
+    let now = bson::DateTime::now();
+    f.db.collection::<Document>("credit_grants").insert_one(doc! {
+        "_id":Uuid::new_v4().to_string(),"batch_id":"country-sandbox","recipient_user_id":&f.owner,"target_kind":"selected_users",
+        "amount_credits":1000_i64,"amount":Credits::from_whole(1000),"remaining":Credits::from_whole(1000),"reserved":Credits::ZERO,
+        "scope":{"all_services":true,"service_ids":[],"service_slugs":[]},"status":"active","issued_ledgered_at":now,
+        "granted_by":"admin","terminal_amount":Credits::ZERO,"created_at":now,"updated_at":now,
+    }).await.unwrap();
+    f.billing
+        .reserve_sandbox_window(&f.producer, input)
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet(&f).await.reserved_credits,
+        Credits::ZERO,
+        "all Sandbox components use grant-only funding"
+    );
+    f.db.drop().await.unwrap();
 }

@@ -19,6 +19,9 @@ use crate::models::service_account_token::{COLLECTION_NAME as SA_TOKENS, Service
 use crate::models::session::{COLLECTION_NAME as SESSIONS, Session};
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 
+mod current_identity;
+pub(crate) use current_identity::CurrentIdentity;
+
 /// Internal chat acknowledgement capability. Never accepted by the public key
 /// scope registry, and never grants management access on human-only REST routes.
 pub const ASSISTANT_ACCOUNT_SCOPE: &str = "assistant:account";
@@ -146,6 +149,17 @@ fn extract_request_user_agent(parts: &Parts) -> Option<String> {
         .map(String::from)
 }
 
+fn is_conversation_detail_read(method: &Method, path: &str) -> bool {
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    *method == Method::GET
+        && path
+            .strip_prefix('/')
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(resource, id)| {
+                matches!(resource, "keys" | "catalog") && !id.is_empty() && !id.contains('/')
+            })
+}
+
 impl AuthUser {
     pub async fn ensure_live_assistant_turn(
         &self,
@@ -207,7 +221,12 @@ impl AuthUser {
         {
             return Ok(());
         }
-        self.ensure_conversation_key_route_with_method(method, path)
+        self.ensure_conversation_key_route_with_method(method, path)?;
+        if is_conversation_detail_read(method, path) {
+            self.ensure_live_assistant_turn(db, "conversation.detail_read")
+                .await?;
+        }
+        Ok(())
     }
 
     pub fn ensure_conversation_key_route_with_method(
@@ -220,10 +239,12 @@ impl AuthUser {
         }
         // Nested Axum routers may expose either the full request path or the
         // path after `/api/v1` has been stripped at this extractor boundary.
+        let detail_read = is_conversation_detail_read(method, path);
         let path = path.strip_prefix("/api/v1").unwrap_or(path);
         let execution_route = path.starts_with("/proxy")
             || path.starts_with("/llm/")
-            || (path == "/keys" && *method == Method::GET)
+            || (matches!(path, "/keys" | "/users/me") && *method == Method::GET)
+            || detail_read
             || path == "/monitoring/invocation-diagnostics"
             || matches!(path, "/mcp" | "/mcp/config")
             || path.starts_with("/oracle/pools/")
@@ -393,6 +414,7 @@ pub const MCP_CATALOG_READ_SCOPE: &str = "mcp:catalog:read";
 /// Delegation scopes that may be configured on downstream and user services.
 /// OAuth-client delegation validation intentionally uses a narrower list.
 pub const SERVICE_DELEGATION_SCOPES: &[&str] = &[
+    crate::services::account_credit_status::READ_SCOPE,
     LLM_PROXY_SCOPE,
     WIDE_PROXY_SCOPE,
     "llm:status",
@@ -710,9 +732,6 @@ fn delegated_read_denied_path(path: &str) -> bool {
                 | "saved-logins"
                 | "machines"
                 | "remote-machines"
-                | "remote-machine-quotes"
-                | "remote-machine-entitlement"
-                | "remote-machine-operations"
                 | "machine-confirmations"
                 | "onboarding"
                 | "platform-personal-bindings"
@@ -793,6 +812,11 @@ fn delegated_request_allowed(
     headers: &HeaderMap,
     scopes: &str,
 ) -> bool {
+    if path == "/api/v1/billing/credit-status" {
+        return method == Method::GET
+            && scope_contains(scopes, crate::services::account_credit_status::READ_SCOPE)
+            && !is_websocket_upgrade(headers);
+    }
     if is_delegated_native_path(path) {
         return true;
     }
@@ -1316,6 +1340,37 @@ async fn check_app_management(state: &AppState, parts: &Parts, client_id: &str) 
     Ok(())
 }
 
+/// Requests for account details can consume the user read by the credential verifier.
+pub struct ProfileAccount(pub User);
+
+impl ProfileAccount {
+    pub(crate) async fn load(state: &AppState, auth: &AuthUser) -> Result<Self, AppError> {
+        state
+            .db
+            .collection::<User>(USERS)
+            .find_one(doc! {"_id":auth.user_id.to_string()})
+            .await?
+            .map(Self)
+            .ok_or_else(|| AppError::NotFound("User not found".into()))
+    }
+}
+
+impl FromRequestParts<AppState> for ProfileAccount {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let mut account = None;
+        let auth = AuthUser::authenticate(parts, state, Some(&mut account)).await?;
+        match account {
+            Some(user) => Ok(Self(user)),
+            None => Self::load(state, &auth).await,
+        }
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
@@ -1324,13 +1379,21 @@ impl FromRequestParts<AppState> for AuthUser {
     /// Checks in order:
     /// 1. Authorization header (Bearer token)
     /// 2. Session cookie
-    #[allow(clippy::manual_async_fn)]
-    fn from_request_parts(
+    async fn from_request_parts(
         parts: &mut Parts,
         state: &AppState,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        async move {
-            let authenticated = async {
+    ) -> Result<Self, Self::Rejection> {
+        Self::authenticate(parts, state, None).await
+    }
+}
+
+impl AuthUser {
+    async fn authenticate(
+        parts: &mut Parts,
+        state: &AppState,
+        account: Option<&mut Option<User>>,
+    ) -> Result<Self, AppError> {
+        let authenticated = async {
             let request_ip = super::rate_limit::AuditIp::from_transport(&parts.headers, &parts.extensions, state).0;
             let request_ua = extract_request_user_agent(parts);
             // Nested routers strip their mount prefixes from `parts.uri`.
@@ -1520,18 +1583,17 @@ impl FromRequestParts<AppState> for AuthUser {
                         .map_err(|_| AppError::Unauthorized("Invalid token subject".to_string()))?;
 
                     let user_id_str = user_id.to_string();
-                    let unflagged_client = crate::services::oauth_token_authority_service::validate_claims(&state.db, &claims).await?;
-                    if let Some(client_id) = unflagged_client.as_deref() {
+                    let access = crate::services::oauth_token_authority_service::validate_access(&state.db, &claims).await?;
+                    if let Some(client_id) = access.unflagged_client_id.as_deref() {
                         check_app_management(state, parts, client_id).await?;
                     }
 
                     // Verify the user account is still active
-                    let user_model = state
-                        .db
-                        .collection::<User>(USERS)
-                        .find_one(doc! { "_id": &user_id_str })
-                        .await
-                        .map_err(|e| AppError::Internal(format!("User lookup failed: {e}")))?;
+                    let user_model = match access.user {
+                        Some(user) if user.id == user_id_str => Some(user),
+                        _ => state.db.collection::<User>(USERS).find_one(doc! {"_id": &user_id_str})
+                            .await.map_err(|e| AppError::Internal(format!("User lookup failed: {e}")))?,
+                    };
 
                     let user = match user_model {
                         Some(u) if u.is_active => u,
@@ -1664,11 +1726,9 @@ impl FromRequestParts<AppState> for AuthUser {
                         if let Some(id) = claims.sid.as_deref() {
                             let id = Uuid::parse_str(id)
                                 .map_err(|_| AppError::Unauthorized("Invalid session".into()))?;
-                            let live = state.db.collection::<Session>(SESSIONS).find_one(crate::services::session_authority::authenticated(doc! {
-                                "_id": id.to_string(), "user_id": &user_id_str, "revoked": false,
-                                "expires_at": {"$gt": bson::DateTime::from_chrono(chrono::Utc::now())}
-                            })).await?;
-                            let Some(live) = live else {
+                            let Some(live) = access.session.filter(|s|
+                                s.id == id.to_string() && s.user_id == user_id_str && s.expires_at > chrono::Utc::now()
+                            ) else {
                                 return Err(AppError::Unauthorized(
                                     "Session expired or revoked".into(),
                                 ));
@@ -1701,7 +1761,7 @@ impl FromRequestParts<AppState> for AuthUser {
                         None
                     };
                     let oauth_lineage = jwt::authority_lineage(&claims);
-                    return Ok(AuthUser {
+                    let auth = AuthUser {
                         execution_enrolled: first_party_session && state.execution_enrollment.candidate(&user, &[]),
                         execution_permission: None,
                         mfa_assured,
@@ -1736,7 +1796,11 @@ impl FromRequestParts<AppState> for AuthUser {
                         rate_limit_burst: None,
                         ip_address: request_ip.clone(),
                         user_agent: request_ua.clone(),
-                    });
+                    };
+                    if let Some(slot) = account {
+                        *slot = Some(user);
+                    }
+                    return Ok(auth);
                 }
             }
 
@@ -1810,7 +1874,7 @@ impl FromRequestParts<AppState> for AuthUser {
                                 // included in OAuth tokens that explicitly request
                                 // those scopes. Session users can retrieve RBAC
                                 // data via the /oauth/userinfo endpoint instead.
-                                return Ok(AuthUser {
+                                let auth = AuthUser {
                                     execution_enrolled: state.execution_enrollment.candidate(&u, &[]),
                                     execution_permission: None,
                                     mfa_assured: sess.mfa_assured == Some(true),
@@ -1844,7 +1908,11 @@ impl FromRequestParts<AppState> for AuthUser {
                                     rate_limit_burst: None,
                                     ip_address: request_ip.clone(),
                                     user_agent: request_ua.clone(),
-                                });
+                                };
+                                if let Some(slot) = account {
+                                    *slot = Some(u);
+                                }
+                                return Ok(auth);
                             }
                             _ => {
                                 // User not found or inactive -- reject session
@@ -1914,21 +1982,20 @@ impl FromRequestParts<AppState> for AuthUser {
                 "No valid authentication credentials provided".to_string(),
             ))
             }.await?;
-            let history_path = parts
-                .extensions
-                .get::<axum::extract::OriginalUri>()
-                .map_or_else(|| parts.uri.path(), |original| original.0.path());
-            if (parts.method != axum::http::Method::GET && parts.method != axum::http::Method::HEAD
-                || history_path.ends_with("/connect/oauth"))
-                && !["/api/v1/proxy/", "/api/v1/llm/", "/mcp"]
-                    .iter()
-                    .any(|prefix| history_path.starts_with(prefix))
-            {
-                crate::services::service_history::context::authenticated(&state.db, &authenticated)
-                    .await?;
-            }
-            Ok(authenticated)
+        let history_path = parts
+            .extensions
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |original| original.0.path());
+        if (parts.method != axum::http::Method::GET && parts.method != axum::http::Method::HEAD
+            || history_path.ends_with("/connect/oauth"))
+            && !["/api/v1/proxy/", "/api/v1/llm/", "/mcp"]
+                .iter()
+                .any(|prefix| history_path.starts_with(prefix))
+        {
+            crate::services::service_history::context::authenticated(&state.db, &authenticated)
+                .await?;
         }
+        Ok(authenticated)
     }
 }
 
@@ -2024,10 +2091,10 @@ pub async fn ensure_relay_agent_key_active(
 /// applied to every other `/api/v1` route group so a leaked/replayed relay
 /// token cannot reach user, admin, key-management, or session endpoints.
 pub async fn reject_relay_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_relay_request(&request) {
+    if routing_hints(&mut request).is_some_and(|h| h.relay) {
         return Err(AppError::unsupported_credential(
             "Relay tokens cannot access this endpoint",
             CredentialType::Relay,
@@ -2036,7 +2103,45 @@ pub async fn reject_relay_tokens(
     Ok(next.run(request).await)
 }
 
-/// Check if the request bears a relay token.
+// The early rejection layers share one unverified payload parse. AuthUser
+// independently verifies the credential and checks live authority.
+#[derive(Clone)]
+struct RoutingHints {
+    authorization: header::HeaderValue,
+    relay: bool,
+    service_account: bool,
+    delegated_scope: Option<String>,
+    oauth_client: bool,
+}
+
+fn routing_hints(request: &mut axum::http::Request<axum::body::Body>) -> Option<&RoutingHints> {
+    let authorization = request.headers().get(header::AUTHORIZATION)?;
+    if !request
+        .extensions()
+        .get::<RoutingHints>()
+        .is_some_and(|h| h.authorization == authorization)
+    {
+        let hints = RoutingHints::parse(authorization.clone(), request_token(request.headers())?)?;
+        request.extensions_mut().insert(hints);
+    }
+    request.extensions().get()
+}
+
+impl RoutingHints {
+    fn parse(authorization: header::HeaderValue, token: &str) -> Option<Self> {
+        let claims = peek_jwt_claims(token)?;
+        Some(Self {
+            authorization,
+            relay: claims["relay"] == true,
+            service_account: claims["sa"] == true,
+            delegated_scope: (claims["delegated"] == true)
+                .then(|| claims["scope"].as_str().unwrap_or_default().to_owned()),
+            oauth_client: !claims["client_id"].is_null(),
+        })
+    }
+}
+
+#[cfg(test)]
 fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
     request_token(request.headers()).is_some_and(is_jwt_relay)
 }
@@ -2045,9 +2150,9 @@ fn is_relay_request(request: &axum::http::Request<axum::body::Body>) -> bool {
 /// field. Mirrors `is_jwt_delegated`: a lightweight early check; a forged token
 /// is still rejected later by signature verification in the `AuthUser`
 /// extractor.
+#[cfg(test)]
 fn is_jwt_relay(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("relay") == Some(&serde_json::Value::Bool(true)))
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token).is_some_and(|h| h.relay)
 }
 
 /// Fail-fast middleware for delegated tokens on management routers.
@@ -2055,13 +2160,10 @@ fn is_jwt_relay(token: &str) -> bool {
 /// This only peeks at unverified claims. The `AuthUser` extractor repeats the
 /// decision using verified claims and is the authoritative security boundary.
 pub async fn reject_delegated_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if let Some(token) = request_token(request.headers())
-        && is_jwt_delegated(token)
-    {
-        let scope = peek_jwt_scope(token).unwrap_or_default();
+    if let Some(scope) = routing_hints(&mut request).and_then(|h| h.delegated_scope.clone()) {
         let request_path = request
             .extensions()
             .get::<OriginalUri>()
@@ -2083,30 +2185,25 @@ pub async fn reject_delegated_tokens(
 /// later in the `AuthUser` extractor). We only inspect the unverified claims to
 /// decide whether to reject early. If the token is forged, the extractor will
 /// reject it during signature verification.
+#[cfg(test)]
 fn is_jwt_delegated(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("delegated") == Some(&serde_json::Value::Bool(true)))
+    peek_jwt_scope(token).is_some()
 }
 
+#[cfg(test)]
 fn peek_jwt_scope(token: &str) -> Option<String> {
-    peek_jwt_claims(token)?
-        .get("scope")?
-        .as_str()
-        .map(String::from)
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token)?.delegated_scope
 }
 
 fn peek_jwt_claims(token: &str) -> Option<serde_json::Value> {
-    let parts: Vec<&str> = token.splitn(3, '.').collect();
-    if parts.len() < 2 {
-        return None;
-    }
+    let encoded = token.split('.').nth(1)?;
 
     // Decode the payload (2nd part) from base64url (without padding)
-    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(parts[1]) {
+    let payload = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded) {
         Ok(bytes) => bytes,
         Err(_) => {
             // Retry with standard padding
-            match base64::engine::general_purpose::URL_SAFE.decode(parts[1]) {
+            match base64::engine::general_purpose::URL_SAFE.decode(encoded) {
                 Ok(bytes) => bytes,
                 Err(_) => return None,
             }
@@ -2121,7 +2218,7 @@ pub async fn reject_service_account_tokens(
     mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_service_account_request(&request) {
+    if routing_hints(&mut request).is_some_and(|h| h.service_account) {
         return Err(AppError::unsupported_credential(
             "Service accounts cannot access this endpoint",
             CredentialType::ServiceAccount,
@@ -2135,7 +2232,7 @@ pub async fn reject_service_account_tokens(
 /// other rejection layers this is deny-only; the handler's verified extractor
 /// still authenticates every accepted request, including session revocation.
 pub async fn reject_oauth_client_tokens(
-    request: axum::http::Request<axum::body::Body>,
+    mut request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
     if request
@@ -2143,11 +2240,7 @@ pub async fn reject_oauth_client_tokens(
         .path()
         .split('/')
         .any(|part| part == "nyxagent")
-        && let Some(token) = request_token(request.headers())
-        && let Some(claims) = peek_jwt_claims(token)
-        && claims
-            .get("client_id")
-            .is_some_and(|value| !value.is_null())
+        && routing_hints(&mut request).is_some_and(|h| h.oauth_client)
     {
         return Err(AppError::unsupported_credential(
             "A first-party human account session is required",
@@ -2162,7 +2255,7 @@ pub async fn reject_api_key_tokens(
     request: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<impl IntoResponse, AppError> {
-    if is_api_key_request(&request) {
+    if is_api_key_request(request.headers()) {
         return Err(AppError::unsupported_credential(
             "API keys cannot access this endpoint",
             CredentialType::ApiKey,
@@ -2171,12 +2264,12 @@ pub async fn reject_api_key_tokens(
     Ok(next.run(request).await)
 }
 
-fn is_api_key_request(request: &axum::http::Request<axum::body::Body>) -> bool {
-    if request.headers().get("x-api-key").is_some() {
+fn is_api_key_request(headers: &HeaderMap) -> bool {
+    if headers.contains_key("x-api-key") {
         return true;
     }
 
-    request_token(request.headers())
+    request_token(headers)
         .map(|token| {
             token.starts_with("nyx_")
                 || token.starts_with("nyxid_")
@@ -2187,14 +2280,16 @@ fn is_api_key_request(request: &axum::http::Request<axum::body::Body>) -> bool {
 }
 
 /// Check if the request bears a service account token.
+#[cfg(test)]
 fn is_service_account_request(request: &axum::http::Request<axum::body::Body>) -> bool {
     request_token(request.headers()).is_some_and(is_jwt_service_account)
 }
 
 /// Peek at the JWT payload (without verifying signature) to check the `sa` field.
+#[cfg(test)]
 fn is_jwt_service_account(token: &str) -> bool {
-    peek_jwt_claims(token)
-        .is_some_and(|claims| claims.get("sa") == Some(&serde_json::Value::Bool(true)))
+    RoutingHints::parse(header::HeaderValue::from_static("test"), token)
+        .is_some_and(|h| h.service_account)
 }
 
 /// Optional identity for browser entry and callback protocols. OAuth consent
@@ -2431,9 +2526,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            for (name, value, expected, expected_reads) in [
-                ("cookie", cookie.as_str(), AuthMethod::Session, 1),
-                ("authorization", bearer.as_str(), AuthMethod::AccessToken, 2),
+            for (name, value, expected) in [
+                ("cookie", cookie.as_str(), AuthMethod::Session),
+                ("authorization", bearer.as_str(), AuthMethod::AccessToken),
             ] {
                 let mut parts = request_parts_with_headers(&[(name, value)]);
                 reads.store(0, Ordering::SeqCst);
@@ -2449,7 +2544,7 @@ mod tests {
                 } else {
                     assert!(matches!(result, Err(AppError::MfaStepUpRequired)));
                 }
-                assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
+                assert_eq!(reads.load(Ordering::SeqCst), 1);
             }
         }
         // Even session-shaped credentials for an org are not human authority.
@@ -2460,9 +2555,9 @@ mod tests {
             )
             .await
             .unwrap();
-        for (name, value, expected_reads) in [
-            ("cookie", cookie.as_str(), 1),
-            ("authorization", bearer.as_str(), 2),
+        for (name, value) in [
+            ("cookie", cookie.as_str()),
+            ("authorization", bearer.as_str()),
         ] {
             let mut parts = request_parts_with_headers(&[(name, value)]);
             reads.store(0, Ordering::SeqCst);
@@ -2474,7 +2569,7 @@ mod tests {
                 require_derived_mfa(auth.derived_mfa_authority()),
                 Err(AppError::Forbidden(_))
             ));
-            assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
         }
         db.drop().await.unwrap();
     }
@@ -2683,9 +2778,6 @@ mod tests {
             "/api/v1/assistant/nyxagent/machines/node-id/desktop",
             "/api/v1/machines/setups/setup-id",
             "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-quotes",
-            "/api/v1/remote-machine-entitlement",
-            "/api/v1/remote-machine-operations/operation-id",
             "/api/v1/machine-confirmations/confirmation-id/decision",
             "/api/v1/api-keys/key-id/machine-grant",
             "/api/v1/users/me/consents/consent-id/machine-grant",
@@ -3404,10 +3496,7 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         for path in [
-            "/api/v1/remote-machine-entitlement",
             "/api/v1/remote-machines",
-            "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-operations/operation-id",
             "/api/v1/machine-confirmations",
             "/api/v1/api-keys/key-id/machine-grant",
             "/api/v1/users/me/consents/consent-id/machine-grant",
@@ -3434,12 +3523,8 @@ mod tests {
             "/api/v1/users/me/oauth-consent-requests/id"
         ));
         for path in [
-            "/api/v1/remote-machine-entitlement",
-            "/api/v1/machines/managed/bootstrap",
-            "/api/v1/remote-machine-quotes",
             "/api/v1/remote-machines",
             "/api/v1/remote-machines/machine-id",
-            "/api/v1/remote-machine-operations/operation-id",
         ] {
             assert!(delegated_read_denied_path(path));
         }
@@ -4420,15 +4505,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(
+        assert!(
             auth.ensure_conversation_key_route_if_enabled_with_method(
                 &db,
                 &Method::GET,
                 "/api/v1/users/me",
             )
-            .await,
-            Err(AppError::Forbidden(_))
-        ));
+            .await
+            .is_ok()
+        );
         assert!(
             auth.ensure_conversation_key_route_if_enabled_with_method(
                 &db,
@@ -4579,6 +4664,8 @@ mod tests {
             "/api/v1/proxy/service/path",
             "/api/v1/llm/provider",
             "/api/v1/keys",
+            "/api/v1/users/me",
+            "/users/me",
             "/api/v1/monitoring/invocation-diagnostics",
             "/api/v1/oracle/pools/pool/tasks",
             "/api/v1/approvals/exact-service/requests/request/redeem",
@@ -4602,8 +4689,15 @@ mod tests {
             user.ensure_conversation_key_route_with_method(&Method::POST, "/api/v1/keys")
                 .is_err()
         );
+        for method in [Method::HEAD, Method::POST, Method::PUT, Method::DELETE] {
+            assert!(
+                user.ensure_conversation_key_route_with_method(&method, "/api/v1/users/me")
+                    .is_err(),
+                "only GET can use conversation-key current identity"
+            );
+        }
         for path in [
-            "/api/v1/users/me",
+            "/api/v1/users/me/quick-access",
             "/api/v1/assistant/agents",
             "/api/v1/channel-relay/conversations",
             "/api/v1/channel-relay/reply",
@@ -4615,6 +4709,39 @@ mod tests {
                 "management/channel route must reject conversation keys: {path}"
             );
         }
+    }
+
+    #[test]
+    fn conversation_detail_reads_match_only_get_with_one_route_segment() {
+        for prefix in ["", "/api/v1"] {
+            for resource in ["keys", "catalog"] {
+                let detail = format!("{prefix}/{resource}/entry");
+                assert!(is_conversation_detail_read(&Method::GET, &detail));
+                for method in [
+                    Method::HEAD,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                    Method::TRACE,
+                    Method::CONNECT,
+                ] {
+                    assert!(!is_conversation_detail_read(&method, &detail));
+                }
+                for tail in ["", "/", "/entry/", "/entry/child", "/entry/child/deeper"] {
+                    assert!(!is_conversation_detail_read(
+                        &Method::GET,
+                        &format!("{prefix}/{resource}{tail}"),
+                    ));
+                }
+            }
+        }
+        assert!(!is_conversation_detail_read(&Method::GET, "/keysets/entry"));
+        assert!(!is_conversation_detail_read(
+            &Method::GET,
+            "/api/v1/api/v1/catalog/entry",
+        ));
     }
 
     #[test]
@@ -5133,6 +5260,8 @@ mod tests {
             "/api/v1/platform-personal-bindings/id",
             "/api/v1/platform-personal-links",
             "/api/v1/platform-personal-links/id/status",
+            "/api/v1/admin/usage/analytics",
+            "/api/v1/admin/usage/analytics/batch",
         ] {
             assert!(delegated_read_denied_path(path), "{path}");
             assert!(!delegated_request_allowed(
@@ -5343,6 +5472,38 @@ mod tests {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
         format!("header.{b64}.sig")
+    }
+
+    #[test]
+    fn routing_hints_share_one_parse_and_follow_authorization_changes() {
+        let token = fake_jwt(r#"{"delegated":true,"scope":"account:read","client_id":"client"}"#);
+        let mut request = Request::builder()
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let hints = routing_hints(&mut request).unwrap();
+        assert!(hints.oauth_client);
+        assert_eq!(hints.delegated_scope.as_deref(), Some("account:read"));
+        let original = hints.delegated_scope.as_ref().unwrap().as_ptr();
+        assert_eq!(
+            routing_hints(&mut request)
+                .unwrap()
+                .delegated_scope
+                .as_ref()
+                .unwrap()
+                .as_ptr(),
+            original
+        );
+        let replacement = fake_jwt(r#"{"relay":true,"sa":true}"#);
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {replacement}").parse().unwrap(),
+        );
+        let hints = routing_hints(&mut request).unwrap();
+        assert!(hints.relay && hints.service_account);
+        assert!(hints.delegated_scope.is_none() && !hints.oauth_client);
+        request.headers_mut().remove(header::AUTHORIZATION);
+        assert!(routing_hints(&mut request).is_none());
     }
 
     #[test]

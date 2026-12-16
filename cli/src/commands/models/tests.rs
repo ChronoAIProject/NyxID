@@ -859,3 +859,21 @@ fn model_command_help_advertises_actual_nested_commands_and_revision_flags() {
         }
     }
 }
+#[test]
+fn token_prices_are_scaled_only_in_human_output() {
+    let component = json!({"metric":"input_tokens","selector":{"kind":"input"},"credits_per_unit":"0.0000046","explicit_free":false});
+    let row = public_model(
+        &json!({"id":"nyxid/test","retail_prices":[{"available":true,"variant":{},"components":[component]}]}),
+    );
+    let shown = render(&row);
+    assert!(shown.contains("4.60 credits / 1M tokens"));
+    assert!(!shown.contains("0.0000046"));
+    assert_eq!(
+        row["retail_prices"][0]["components"][0]["credits_per_unit"],
+        "0.0000046"
+    );
+    assert!(
+        render(&json!([{"components":[component]}]))
+            .contains("0.0000046 credits / unit (4.60 credits / 1M tokens)")
+    );
+}

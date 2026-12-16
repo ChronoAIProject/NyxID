@@ -27,7 +27,7 @@ export function MachineDesktopEntries({
 }: {
   nodeId: string;
   conversationId?: string;
-  onOpen: (params: MachineDesktopParams) => void;
+  onOpen: (params: MachineDesktopParams, sessionId?: string) => void;
 }) {
   useAppLanguage();
   const runtime = useMachineRuntime();
@@ -108,7 +108,7 @@ export function MachineDesktopEntries({
           )}
           accessibilityHint={translateApp("Opens the live desktop viewer")}
           disabled={!runtime.active}
-          onPress={() => onOpen(desktopEntryParams(row, conversationId))}
+          onPress={() => onOpen(desktopEntryParams(row, conversationId), row.session_id)}
         />
       ))}
       {!conversationId &&

@@ -318,6 +318,7 @@ mod tests {
         let layers: Vec<_> = ctx
             .platform_specs()
             .map(|(metric, code)| LayerReservation {
+                country_tax_required: false,
                 metric,
                 lago_metric_code: code.into(),
                 layer: crate::models::usage_meter::BillingLayer::Platform,
@@ -400,7 +401,7 @@ mod tests {
         let reconciler = super::super::reconcile::BillingReconciler::new(
             db.clone(),
             None,
-            std::sync::Arc::new(state.config),
+            std::sync::Arc::new(state.config.clone()),
         );
         let stats = reconciler.run_once().await.unwrap();
         assert_eq!(

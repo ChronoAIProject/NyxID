@@ -159,6 +159,7 @@ const PAGE_LABELS: Record<string, string> = {
   get "/admin/upload-retention"() { return translateUi("Upload retention"); },
   get "/admin/nodes"() { return translateUi("Nodes"); },
   get "/admin/ownership"() { return translateUi("Ownership transfers"); },
+  get "/admin/assistant/model-policy"() { return translateUi("Model policy"); },
   get "/admin/assistant/system-skills"() { return translateUi("Built-in skills"); },
   get "/admin/assistant/skill-templates"() { return translateUi("Learn catalog"); },
 };

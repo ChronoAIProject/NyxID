@@ -26,6 +26,8 @@ pub(crate) const CAPABILITY_POLICY: super::billing::route_inventory::BillingRout
     super::billing::route_inventory::BillingRoutePolicy::Metered(
         super::billing::route_inventory::BillingIngress::Proxy,
     );
+pub(crate) mod own;
+
 pub const READINESS: &str = "assistant:platform-models-v1";
 pub const PROTOCOL: &str = "nyxagent-platform-models-v1";
 pub const CONTEXT_HEADER: &str = "x-nyxid-model-context";
@@ -90,6 +92,14 @@ pub async fn validate_selection(
     }
     if guest || !valid_id(model) || agent.destroyed_at.is_some() {
         return Err(unavailable());
+    }
+    if own::is_own(model) {
+        let bound = own::resolve(db, actor, model).await?;
+        return if own::granted(agent, actor, &bound.connection) {
+            Ok(())
+        } else {
+            Err(unavailable())
+        };
     }
     require_ready(db).await?;
     let public = registry::authorized_model(db, actor, model)
@@ -156,6 +166,15 @@ async fn agent_scope(
 /// No content, credentials or private route identity is persisted here.
 pub(crate) use crate::models::assistant_platform_model::Admission;
 
+pub(crate) fn incompatible_turn(row: &AssistantConversation) -> bool {
+    row.guest_turn
+        || row.guest_model_setup
+        || row
+            .active_turn
+            .as_ref()
+            .is_some_and(|t| t.channel_adapter_origin.is_some())
+}
+
 pub(crate) async fn bind_in_session(
     db: &Database,
     session: &mut ClientSession,
@@ -165,13 +184,7 @@ pub(crate) async fn bind_in_session(
         return Ok(());
     }
     // Never manufacture an original person for an owner-paid guest or external voice key.
-    if row.guest_turn
-        || row.guest_model_setup
-        || row
-            .active_turn
-            .as_ref()
-            .is_some_and(|t| t.channel_adapter_origin.is_some())
-    {
+    if incompatible_turn(row) {
         return Err(unavailable());
     }
     let agent = db
@@ -181,7 +194,25 @@ pub(crate) async fn bind_in_session(
         .await?
         .ok_or_else(unavailable)?;
     validate_selection(db, &row.user_id, &agent, &row.model, false).await?;
-    let model = registry::authorized_model(db, &row.user_id, &row.model).await?;
+    let personal = own::is_own(&row.model);
+    let (offering, revision, authorization_revision) = if personal {
+        if row
+            .active_turn
+            .as_ref()
+            .is_some_and(|t| t.channel_guest.is_some())
+        {
+            return Err(unavailable());
+        }
+        let b = own::resolve(db, &row.user_id, &row.model).await?;
+        (b.connection, b.revision, b.epoch)
+    } else {
+        let m = registry::authorized_model(db, &row.user_id, &row.model).await?;
+        (
+            m.billing_service_id.ok_or_else(unavailable)?,
+            m.revision,
+            m.authorization_revision,
+        )
+    };
     let key = db
         .collection::<crate::models::api_key::ApiKey>("api_keys")
         .find_one(doc! {"_id":&row.credential_api_key_id,"user_id":&row.user_id})
@@ -189,9 +220,12 @@ pub(crate) async fn bind_in_session(
         .await?
         .ok_or_else(unavailable)?;
     if !key.allow_all_services
-        && !key
-            .allowed_platform_service_ids
-            .contains(model.billing_service_id.as_ref().ok_or_else(unavailable)?)
+        && !(if personal {
+            &key.allowed_service_ids
+        } else {
+            &key.allowed_platform_service_ids
+        })
+        .contains(&offering)
     {
         return Err(unavailable());
     }
@@ -209,9 +243,9 @@ pub(crate) async fn bind_in_session(
         turn_id: turn.turn_id.clone(),
         agent_id: agent.id,
         model: row.model.clone(),
-        revision: model.revision,
-        authorization_revision: model.authorization_revision,
-        offering: model.billing_service_id.ok_or_else(unavailable)?,
+        revision,
+        authorization_revision,
+        offering,
         scopes: agent.operation_scopes,
         key_scopes: key.assistant_operation_scopes,
         bridge_ready: false,
@@ -299,6 +333,24 @@ pub(crate) async fn live(
     }
     let agent = super::org_agent_service::chat_agent(&state.db, chat).await?;
     validate_selection(&state.db, &chat.user_id, &agent, &admission.model, false).await?;
+    if own::is_own(&admission.model) {
+        let b = own::resolve(&state.db, &chat.user_id, &admission.model).await?;
+        if live.org_agent_access.is_some()
+            || live.user_id.to_string() != chat.user_id
+            || incompatible_turn(&row)
+            || row
+                .active_turn
+                .as_ref()
+                .is_some_and(|t| t.channel_guest.is_some())
+            || b.revision != admission.revision
+            || b.epoch != admission.authorization_revision
+            || b.connection != admission.offering
+            || (!key.allow_all_services && !key.allowed_service_ids.contains(&b.connection))
+        {
+            return Err(unavailable());
+        }
+        return Ok((admission, live));
+    }
     let model = registry::authorized_model(&state.db, &chat.user_id, &admission.model).await?;
     if model.revision != admission.revision
         || model.authorization_revision != admission.authorization_revision
@@ -319,20 +371,27 @@ pub(crate) async fn selection_plan(
     person: &str,
     model: &str,
 ) -> AppResult<execution::Plan> {
+    selection_plan_for(
+        &state.db,
+        person,
+        model,
+        state.config.billing_rate_cache_ttl_secs,
+    )
+    .await
+}
+
+pub(crate) async fn selection_plan_for(
+    db: &Database,
+    person: &str,
+    model: &str,
+    rate_ttl: u64,
+) -> AppResult<execution::Plan> {
     // This only validates a plan; it never sends the probe. Sixteen is the
     // certified Responses adapter's minimum and is accepted by every supported
     // family. A one-token probe would incorrectly hide valid Responses routes.
     let request = execution::Request::parse_async(http::Method::POST, "chat/completions".into(),
         json!({"model":model,"messages":[{"role":"user","content":"Model capability validation"}],"max_tokens":16}), person).await?;
-    let plan = execution::Plan::load(
-        &state.db,
-        person,
-        model,
-        None,
-        state.config.billing_rate_cache_ttl_secs,
-        &request,
-    )
-    .await?;
+    let plan = execution::Plan::load(db, person, model, None, rate_ttl, &request).await?;
     let cap = &plan.model.capabilities;
     if cap.tools != Some(true)
         || cap.streaming != Some(true)
@@ -354,6 +413,40 @@ pub(crate) struct Manifest {
     max_request_bytes: i64,
     image_input: Option<execution::images::PublicLimits>,
 }
+pub(crate) async fn selected_manifest(
+    state: &AppState,
+    actor: &str,
+    model: &str,
+) -> AppResult<Manifest> {
+    if own::is_own(model) {
+        let b = own::resolve(&state.db, actor, model).await?;
+        let d = b.declaration;
+        let limit = state
+            .config
+            .llm_max_body_size
+            .min(state.config.proxy_max_body_size)
+            .min(execution::images::MAX_REQUEST);
+        return Ok(Manifest {
+            version: VERSION,
+            protocol: PROTOCOL,
+            model: model.into(),
+            context_tokens: d.context,
+            max_output_tokens: d.output.into(),
+            max_request_bytes: limit as i64,
+            image_input: d.images.then(|| execution::images::personal_limits(limit)),
+        });
+    }
+    manifest(
+        &selection_plan(state, actor, model).await?,
+        state.config.llm_max_body_size,
+    )
+}
+impl Manifest {
+    pub(crate) fn image_limits(&self) -> Option<&execution::images::PublicLimits> {
+        self.image_input.as_ref()
+    }
+}
+
 pub(crate) fn manifest(plan: &execution::Plan, ingress_limit: usize) -> AppResult<Manifest> {
     Ok(Manifest {
         version: VERSION,
@@ -673,6 +766,13 @@ pub(crate) async fn activate_bridge(
 pub(crate) async fn public_selection(db: &Database, actor: &str, model: &str) -> AppResult<String> {
     if !model.starts_with("nyxid/") {
         return Ok(model.into());
+    }
+    if own::is_own(model) {
+        return Ok(if own::enabled(db, actor).await? {
+            model.into()
+        } else {
+            String::new()
+        });
     }
     match registry::authorized_model(db, actor, model).await {
         Ok(_) => Ok(model.into()),

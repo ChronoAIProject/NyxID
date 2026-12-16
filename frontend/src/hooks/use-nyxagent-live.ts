@@ -74,6 +74,15 @@ export function nyxAgentLiveRefresh(
         lists: [],
         activity: true,
       };
+    case "approvals":
+      return {
+        now: [
+          ["approvals", "requests"],
+          ["approvals", "grants"],
+          nyxBotQueryKeys.histories(userId),
+        ],
+        lists: [],
+      };
     case "ready":
     case "resync":
       // (Re)connected or events were missed: re-read everything.
@@ -93,6 +102,7 @@ function start(client: QueryClient, userId: string) {
   let activityTimer: ReturnType<typeof setTimeout> | undefined;
   let retryUnavailable = false;
   let deferredActivity: Promise<unknown> | undefined;
+  const deferredFetches = new WeakSet<Promise<unknown>>();
   let stopped = false;
   const pending = { now: new Map<string, QueryKey>(), lists: new Map<string, QueryKey>() };
   const timers: { now?: ReturnType<typeof setTimeout>; lists?: ReturnType<typeof setTimeout> } =
@@ -132,21 +142,43 @@ function start(client: QueryClient, userId: string) {
       { cancelRefetch: false },
     );
   }
+  const scheduleFlush = (which: "now" | "lists") => {
+    if (stopped) return;
+    timers[which] ??= setTimeout(
+      () => flush(which),
+      which === "now" ? FAST_FLUSH_MS : LIST_FLUSH_MS,
+    );
+  };
   const flush = (which: "now" | "lists") => {
     timers[which] = undefined;
-    for (const key of pending[which].values()) {
-      // Never cancel a refresh already on its way: bursts would starve it.
-      void client.invalidateQueries(
-        {
-          queryKey: key,
-          ...(key.length === 3
-            ? { predicate: (query) => query.queryKey[3] !== activityKey[3] }
-            : {}),
-        },
-        { cancelRefetch: false },
-      );
-    }
+    const batch = [...pending[which].values()];
     pending[which].clear();
+    for (const key of batch) {
+      const filters = {
+        queryKey: key,
+        ...(key.length === 3
+          ? { predicate: (query: { queryKey: QueryKey }) => query.queryKey[3] !== activityKey[3] }
+          : {}),
+      };
+      // If a matching query is already mid-flight (e.g. a pre-decision history
+      // poll), do not cancel it — defer one follow-up refresh until it settles.
+      if (which === "now") {
+        for (const query of client.getQueryCache().findAll(filters)) {
+          const inFlight = query.state.fetchStatus === "fetching" ? query.promise : undefined;
+          if (inFlight && !deferredFetches.has(inFlight)) {
+            deferredFetches.add(inFlight);
+            const retry = () => {
+              if (stopped) return;
+              pending.now.set(JSON.stringify(key), key);
+              scheduleFlush("now");
+            };
+            void inFlight.then(retry, retry);
+          }
+        }
+      }
+      // Never cancel a refresh already on its way: bursts would starve it.
+      void client.invalidateQueries(filters, { cancelRefetch: false });
+    }
   };
   const stop = listenNyxAgentLive((event) => {
     const refresh = nyxAgentLiveRefresh(userId, event, seen);
@@ -155,8 +187,8 @@ function start(client: QueryClient, userId: string) {
     if (refresh.activity) scheduleActivity();
     for (const key of refresh.now) pending.now.set(JSON.stringify(key), key);
     for (const key of refresh.lists) pending.lists.set(JSON.stringify(key), key);
-    if (pending.now.size) timers.now ??= setTimeout(() => flush("now"), FAST_FLUSH_MS);
-    if (pending.lists.size) timers.lists ??= setTimeout(() => flush("lists"), LIST_FLUSH_MS);
+    if (pending.now.size) scheduleFlush("now");
+    if (pending.lists.size) scheduleFlush("lists");
   });
   return () => {
     stopped = true;

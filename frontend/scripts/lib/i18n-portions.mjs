@@ -22,7 +22,7 @@ export const PORTIONS = [
   { name: "credentials", patterns: [/^src\/pages\/(?:keys|key-detail|api-key|ai-setup)/, /^src\/components\/dashboard\/(?:api-key|.*(?:key|credential))/, /^src\/hooks\/use-(?:keys|api-key|agent-binding)/ ] },
   { name: "organizations", patterns: [/^src\/pages\/org/, /^src\/components\/orgs\//, /^src\/components\/dashboard\/.*org/, /^src\/hooks\/use-org/ ] },
   { name: "nodes", patterns: [/^src\/pages\/(?:node|nodes|devices|ssh-terminal)/, /^src\/components\/dashboard\/.*(?:node|device|ssh)/, /^src\/hooks\/use-(?:node|device|ssh)/ ] },
-  { name: "dashboard", patterns: [/^src\/pages\/(?:dashboard|tools|triggers|saved-logins|design-system|integration-guide)/, /^src\/components\/(?:dashboard|navigation|layout|connect-link)\//, /^src\/hooks\/use-(?:tool|trigger)/ ] },
+  { name: "dashboard", patterns: [/^src\/pages\/(?:dashboard|tools|triggers|saved-logins|design-system|integration-guide)/, /^src\/components\/(?:dashboard|navigation|layout|connect-link|saved-logins)\//, /^src\/hooks\/use-(?:tool|trigger)/ ] },
   { name: "docs", patterns: [/^src\/features\/docs\//, /^src\/pages\/docs/ ] },
   { name: "shared", patterns: [/^src\//] },
   { name: "unattributed", patterns: [] },

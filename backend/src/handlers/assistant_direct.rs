@@ -174,7 +174,7 @@ pub async fn completions(
         &service.id,
         "chat/completions",
         request,
-        Vec::new(),
+        Vec::new().into(),
         &mut resolved_slug,
     )
     .await?;

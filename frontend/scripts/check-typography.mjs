@@ -72,7 +72,7 @@ export function typographyViolations(file, source) {
       if (!excluded(file) && file !== 'typography.css' && decl.prop === 'font' && !/^(inherit|initial|unset)$/.test(decl.value)) errors.push('font shorthands bypass role line-height; use a shared role and font-family');
       if (!excluded(file) && file !== 'typography.css' && decl.prop === 'font-weight' && !(decl.parent.type === 'atrule' && decl.parent.name === 'font-face')) errors.push('font weight belongs to a shared typography role');
       if (/^--line-/.test(decl.prop) && file !== 'typography.css') errors.push('role line-height definitions belong only in typography.css');
-      if (!excluded(file) && decl.prop === 'line-height' && !/^(?:inherit|normal|var\(--line-(?:body|public-body|title|page-title|metric|prose|count)\))$/.test(decl.value)) errors.push(`${decl.value}: line-height must consume a shared role`);
+      if (!excluded(file) && decl.prop === 'line-height' && !/^(?:inherit|normal|var\(--line-(?:body|public-body|title|page-title|metric|prose|count|headline|display)\))$/.test(decl.value)) errors.push(`${decl.value}: line-height must consume a shared role`);
     });
     css.walkAtRules('apply', rule => classes(rule.params, rule.source.start.offset));
   } else if (!excluded(file)) {

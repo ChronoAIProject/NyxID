@@ -15,8 +15,7 @@ export const automationReferenceSchema = z
   .string()
   .min(1)
   .max(256)
-  .refine(
-    (value) => !/[\s\u0000-\u001f\u007f]/.test(value), {
+  .refine((value) => !/[\s\u0000-\u001f\u007f]/.test(value), {
     get error() {
       return () => translateApp("Enter a valid reference");
     },
@@ -27,14 +26,15 @@ export const automationTimezoneSchema = z
   .trim()
   .min(1)
   .max(100)
-  .refine((value) => {
-    try {
-      new Intl.DateTimeFormat(appLocale(), { timeZone: value });
-      return true;
-    } catch {
-      return false;
-    }
-  },
+  .refine(
+    (value) => {
+      try {
+        new Intl.DateTimeFormat(appLocale(), { timeZone: value });
+        return true;
+      } catch {
+        return false;
+      }
+    },
     {
       get error() {
         return () => translateApp("Enter an IANA timezone");
@@ -69,6 +69,9 @@ export const scheduleSchema = z.discriminatedUnion("kind", [
 ]);
 
 export const automationStatusSchema = z.enum(["active", "disabled"]);
+const automationOverlapSchema = z.enum(["skip", "queue"]);
+export type AutomationSchedule = z.infer<typeof scheduleSchema>;
+
 export const automationVerificationSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("schedule") }),
   z.object({ mode: z.literal("token"), location: z.enum(["bearer", "query"]) }),
@@ -77,6 +80,9 @@ export const automationVerificationSchema = z.discriminatedUnion("mode", [
     header_name: z.string().min(1).max(128),
   }),
 ]);
+export type AutomationVerification = z.infer<
+  typeof automationVerificationSchema
+>;
 export const deliverToSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thread") }),
   z.object({ type: z.literal("notification") }),
@@ -89,13 +95,12 @@ export const automationDeliverySchema = z.discriminatedUnion("type", [
     thread_policy: z.enum(["home", "dedicated", "new"]).nullish(),
     get instruction() {
       return z
-      .string()
-      .min(1)
-      .refine(
-        (value) => !!value.trim() && utf8Length(value) <= 8192,
-          translateApp("Enter an instruction of up to 8 KB",
-      ),
-      );
+        .string()
+        .min(1)
+        .refine(
+          (value) => !!value.trim() && utf8Length(value) <= 8192,
+          translateApp("Enter an instruction of up to 8 KB"),
+        );
     },
     confirmation_policy: z.enum(["changes", "destructive"]).optional(),
     deliver_to: deliverToSchema,
@@ -109,19 +114,35 @@ export const automationDeliverySchema = z.discriminatedUnion("type", [
 ]);
 export type AutomationDelivery = z.infer<typeof automationDeliverySchema>;
 
+const automationRunOutcomeSchema = z.enum([
+  "pending",
+  "started",
+  "waiting",
+  "completed",
+  "failed",
+  "skipped",
+]);
+
 export const automationRunSchema = z.object({
   id: automationIdSchema,
   scheduled_at: automationInstantSchema,
   started_at: automationInstantSchema.nullable(),
   finished_at: automationInstantSchema.nullable(),
-  outcome: z.enum([
-    "pending",
-    "started",
-    "waiting",
-    "completed",
-    "failed",
-    "skipped",
-  ]),
+  outcome: automationRunOutcomeSchema,
+  execution_outcome: automationRunOutcomeSchema.nullish(),
+  notification_delivery: z
+    .object({
+      state: z.string(),
+      reason: z.string().nullish(),
+      message: z.string().nullish(),
+      attempts: z.number().int().nonnegative(),
+      http_status: z.number().int().nullish(),
+      retry_at: automationInstantSchema.nullish(),
+    })
+    .nullish(),
+  coordinator_deadline: automationInstantSchema.nullish(),
+  wait_kind: z.string().nullish(),
+  can_cancel: z.boolean().optional(),
   missed: z
     .object({
       count: z.number().int().nonnegative(),
@@ -160,7 +181,7 @@ export const automationSchema = z.object({
   status: automationStatusSchema,
   source: z.enum(["webhook", "schedule"]).optional(),
   schedule: scheduleSchema.nullish(),
-  overlap: z.enum(["skip", "queue"]).optional(),
+  overlap: automationOverlapSchema.optional(),
   last_run: automationRunSchema.nullish(),
   next_runs: z.array(automationInstantSchema).optional(),
   next_run_at: automationInstantSchema.nullish(),
@@ -174,6 +195,91 @@ export const automationSchema = z.object({
 export type Automation = z.infer<typeof automationSchema>;
 export const automationListSchema = z.object({
   triggers: z.array(automationSchema),
+});
+
+const automationLabelSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((label) => utf8Length(label) <= 128);
+
+export const createAutomationSchema = z
+  .object({
+    label: automationLabelSchema,
+    source: z.enum(["schedule", "webhook"]).optional(),
+    schedule: scheduleSchema.optional(),
+    overlap: automationOverlapSchema.optional(),
+    watch_id: automationIdSchema.optional(),
+    user_service_id: automationReferenceSchema.optional(),
+    target_org_id: automationIdSchema.optional(),
+    verification: automationVerificationSchema,
+    delivery: automationDeliverySchema,
+  })
+  .strict();
+export type CreateAutomationInput = z.input<typeof createAutomationSchema>;
+
+export const updateAutomationSchema = z
+  .object({
+    label: automationLabelSchema.optional(),
+    status: automationStatusSchema.optional(),
+    schedule: scheduleSchema.optional(),
+    overlap: automationOverlapSchema.optional(),
+    delivery: automationDeliverySchema.optional(),
+  })
+  .strict();
+export type UpdateAutomationInput = z.input<typeof updateAutomationSchema>;
+
+export const updateAutomationResultSchema = z.object({
+  trigger: automationSchema,
+  delivery_signing_secret: z.string().min(1).nullable(),
+  delivery_signing_key_id: z.string().nullish(),
+});
+export type UpdateAutomationResult = z.infer<
+  typeof updateAutomationResultSchema
+>;
+
+export const createAutomationResultSchema = updateAutomationResultSchema.extend(
+  {
+    secret: z.string().min(1).nullable(),
+  },
+);
+export type CreateAutomationResult = z.infer<
+  typeof createAutomationResultSchema
+>;
+
+export const deleteAutomationResultSchema = z.object({
+  message: z.string(),
+});
+
+export const automationSchedulePreviewSchema = z.object({
+  description: z.string().optional(),
+  next_runs: z.array(automationInstantSchema),
+});
+
+export const automationSetupSchema = z.object({
+  label: automationLabelSchema,
+  instruction: z.string(),
+  agent_id: automationReferenceSchema,
+  thread_policy: z.enum(["home", "dedicated", "new"]).nullish(),
+  confirmation_policy: z.enum(["changes", "destructive"]),
+});
+export type AutomationSetup = z.infer<typeof automationSetupSchema>;
+
+export const automationChannelListSchema = z.object({
+  channel_agents: z.array(z.object({ id: automationReferenceSchema })),
+});
+
+export const automationChannelChatListSchema = z.object({
+  chats: z.array(
+    z.object({
+      id: automationReferenceSchema,
+      bot_label: z.string(),
+      title: z.string().nullable().default(null),
+      kind: z.string().nullable().default(null),
+      allow_posts: z.boolean().default(false),
+    }),
+  ),
 });
 /** Only the saved timezone is needed to display automation history. */
 export const automationSettingsSchema = z.object({

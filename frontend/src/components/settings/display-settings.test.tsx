@@ -171,7 +171,7 @@ describe("DisplaySettings", () => {
     fireEvent.change(screen.getByRole("slider", { name: "Assistant sidebar width" }), { target: { value: "280" } });
     expect(useThemeStore.getState()).toMatchObject({ sidebarMode: "collapsed", sidebarWidths: { assistant: 280 } });
     await user.click(screen.getByRole("button", { name: "Reset assistant sidebar width" }));
-    expect(useThemeStore.getState().sidebarWidths.assistant).toBe(200);
+    expect(useThemeStore.getState().sidebarWidths.assistant).toBe(240);
   });
 
   it("edits the other theme and offers to preview it", async () => {

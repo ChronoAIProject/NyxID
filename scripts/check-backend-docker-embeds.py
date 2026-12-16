@@ -71,11 +71,14 @@ def cargo_check_inputs(path: Path) -> list[Path]:
             backend.append(message)
         if target["kind"] == ["custom-build"]:
             executable, = message["filenames"]
-            # Cargo copies the hashed executable to build-script-build. The
-            # containing directory identifies its exact compilation unit.
-            directory = Path(executable).parent
-            unit_hash = directory.name.rsplit("-", 1)[1]
-            dep_info = directory / f"build_script_build-{unit_hash}.d"
+            exec_path = Path(executable)
+            # Cargo 1.100+ writes build_script_build.d alongside the executable
+            # under build/<pkg>/<hash>/out/; fall back to the legacy layout.
+            dep_info = exec_path.with_suffix(".d")
+            if not dep_info.is_file():
+                directory = exec_path.parent
+                unit_hash = directory.name.rsplit("-", 1)[1]
+                dep_info = directory / f"build_script_build-{unit_hash}.d"
         else:
             metadata = [Path(name) for name in message["filenames"] if name.endswith(".rmeta")]
             if len(metadata) != 1 or not metadata[0].name.startswith("lib"):
@@ -92,7 +95,10 @@ def cargo_check_inputs(path: Path) -> list[Path]:
             continue
         # Cargo's aggregate .d also includes files watched by build scripts.
         # The unit .d alone would miss assets read to generate OUT_DIR content.
-        output = Path(message["out_dir"]).parent / "output"
+        build_dir = Path(message["out_dir"]).parent
+        output = build_dir / "run" / "stdout"
+        if not output.is_file():
+            output = build_dir / "output"
         for line in output.read_text().splitlines():
             if line.startswith(("cargo:rerun-if-changed=", "cargo::rerun-if-changed=")):
                 dependency = Path(line.split("=", 1)[1])

@@ -345,6 +345,35 @@ pub async fn send_mfa_recovery_notification(
     .await
 }
 
+pub(crate) async fn send_bot_replacement_notice(
+    state: &crate::AppState,
+    user_id: &str,
+    bot: &crate::models::channel_bot::ChannelBot,
+) -> AppResult<NotificationResult> {
+    let rendered = RenderedConnectionExpiredNotification {
+        title: "Channel bot registered by another account".into(),
+        body: format!(
+            "Your {} bot {} was disconnected after another account verified its credentials. If unexpected, rotate the credentials at the provider.",
+            bot.platform, bot.label
+        ),
+        data: HashMap::from([
+            ("type".into(), "channel_bot_replaced".into()),
+            ("bot_id".into(), bot.id.clone()),
+        ]),
+    };
+    deliver_best_effort(
+        &state.db,
+        &state.config,
+        &state.http_client,
+        state.fcm_auth.as_deref(),
+        state.apns_auth.as_deref(),
+        user_id,
+        &rendered,
+        "channel bot replacement",
+    )
+    .await
+}
+
 pub async fn send_mfa_disabled_notification(
     state: &crate::AppState,
     user_id: &str,
@@ -363,48 +392,6 @@ pub async fn send_mfa_disabled_notification(
         user_id,
         &rendered,
         "MFA disabled",
-    )
-    .await
-}
-
-/// Deliver metadata-only lifecycle notices through existing configured channels.
-/// The durable in-site timeline remains the authoritative owner notification.
-#[allow(clippy::too_many_arguments)]
-pub async fn send_machine_lifecycle_notification(
-    db: &Database,
-    config: &AppConfig,
-    http_client: &Client,
-    fcm_auth: Option<&FcmAuth>,
-    apns_auth: Option<&ApnsAuth>,
-    user_id: &str,
-    machine_id: &str,
-    operation_id: &str,
-    message: &str,
-) -> AppResult<NotificationResult> {
-    let url = format!(
-        "{}/machines?machine={}",
-        config.frontend_url.trim_end_matches('/'),
-        machine_id
-    );
-    let mut data = HashMap::new();
-    data.insert("type".into(), "machine_lifecycle".into());
-    data.insert("machine_id".into(), machine_id.into());
-    data.insert("operation_id".into(), operation_id.into());
-    data.insert("url".into(), url.clone());
-    let rendered = RenderedConnectionExpiredNotification {
-        title: "Machine lifecycle update".into(),
-        body: format!("{message} Open {url}."),
-        data,
-    };
-    deliver_best_effort(
-        db,
-        config,
-        http_client,
-        fcm_auth,
-        apns_auth,
-        user_id,
-        &rendered,
-        "machine lifecycle",
     )
     .await
 }

@@ -4,6 +4,7 @@ use crate::services::nyxbot_chat_settings_service::{APPLY_LIMIT, AccessSettings}
 fn settings(value: bool, apply: bool) -> AccessSettings {
     AccessSettings {
         private_chat_posts: Some(value),
+        listen_only: None,
         apply_to_existing: apply,
         ..Default::default()
     }

@@ -101,7 +101,26 @@ pub(crate) async fn bind(
     Ok(())
 }
 
-impl MachineSource {
+pub(super) trait MachineSourceAccess {
+    fn job_filter(&self) -> Document;
+    fn selectors(&self, task: &TaskAdmission) -> AppResult<Vec<(&'static str, Document)>>;
+    async fn job(&self, db: &Database) -> AppResult<MachineJob>;
+    async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()>;
+    async fn live_with_authority(
+        &self,
+        db: &Database,
+        task: &TaskAdmission,
+        authority: Option<&authority::Snapshot>,
+    ) -> AppResult<()>;
+    async fn fence(
+        &self,
+        db: &Database,
+        session: &mut ClientSession,
+        task: &TaskAdmission,
+    ) -> AppResult<()>;
+}
+
+impl MachineSourceAccess for MachineSource {
     fn job_filter(&self) -> Document {
         doc! {"_id":&self.job_id,"user_id":&self.actor_id,"api_key_id":&self.key_id,
         "agent_id":&self.agent_id,"conversation_id":&self.conversation_id,"issuing_turn_id":&self.turn_id,
@@ -153,7 +172,7 @@ impl MachineSource {
             (tasks::collection(&task.task), tasks::live_filter(task)?),
         ])
     }
-    pub(crate) async fn job(&self, db: &Database) -> AppResult<MachineJob> {
+    async fn job(&self, db: &Database) -> AppResult<MachineJob> {
         db.collection::<MachineJob>("machine_jobs")
             .find_one(self.job_filter())
             .await?
@@ -161,7 +180,7 @@ impl MachineSource {
     }
     /// One indexed aggregate; each joined selector starts with a unique _id.
     /// No transaction, write, provider call or per-chunk credential resolution.
-    pub(crate) async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()> {
+    async fn live(&self, db: &Database, task: &TaskAdmission) -> AppResult<()> {
         self.live_with_authority(db, task, None).await
     }
     async fn live_with_authority(
@@ -197,8 +216,8 @@ impl MachineSource {
             .collect::<Vec<_>>();
         pipeline.push(doc!{"$lookup":{"from":"machine_desktops","pipeline":[{"$match":{"_id":{"$in":desktops},"status":{"$in":["owner","requested","taking","returning"]}}},{"$limit":1},{"$project":{"_id":1}}],"as":"desktop"}});
         pipeline.push(doc! {"$match":{"desktop.0":{"$exists":false}}});
-        if let Some(generation) = self.runtime_generation {
-            pipeline.push(doc!{"$lookup":{"from":"managed_machines","pipeline":[{"$match":{"_id":&self.node_id,"owner_id":&self.node_owner_id,"runtime_generation":generation as i64}}],"as":"managed"}});
+        if self.runtime_generation.is_some() {
+            return Err(refused());
         }
         if let Some(snapshot) = authority {
             pipeline.extend(snapshot.delivery_lookups());
@@ -217,15 +236,6 @@ impl MachineSource {
             .try_next()
             .await?
             .ok_or_else(refused)?;
-        if self.runtime_generation.is_some() {
-            let managed = row
-                .get_array("managed")
-                .ok()
-                .and_then(|rows| rows.first())
-                .ok_or_else(refused)?;
-            let managed = bson::from_bson(managed.clone()).map_err(encoding)?;
-            super::super::remote_machine_runtime::execution_fence(&managed)?;
-        }
         if let Some(snapshot) = authority {
             snapshot.validate_delivery(&row)?;
             let rows = row.get_array("enrollment").map_err(|_| refused())?;
@@ -244,7 +254,7 @@ impl MachineSource {
         }
         Ok(())
     }
-    pub(crate) async fn fence(
+    async fn fence(
         &self,
         db: &Database,
         session: &mut ClientSession,
@@ -285,8 +295,9 @@ impl MachineSource {
             .session(&mut *session)
             .await?
             .ok_or_else(refused)?;
-        super::super::remote_machine_runtime::fence_execution_in_session(db, &node, session)
-            .await?;
+        if super::super::node_service::is_retired_hosted_node(&node) {
+            return Err(refused());
+        }
         super::super::machine_desktop_service::agent_allowed(db, &self.node_id).await?;
         super::super::machine_desktop_service::agent_allowed_for_context(
             db,

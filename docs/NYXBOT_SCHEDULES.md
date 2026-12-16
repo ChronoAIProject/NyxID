@@ -26,7 +26,7 @@ bots or billing.
 
 ## Existing pieces to build on (read first)
 
-- **Triggers:** `backend/src/models/trigger.rs`,
+- **Triggers:** `nyxid-core/src/models/trigger.rs`,
   `backend/src/services/trigger_service.rs`, `backend/src/handlers/` trigger
   routes, `AGENTS.md` Critical Rule 14 "Connection Webhooks and Triggers". Today a trigger is an
   inbound webhook (token or HMAC verified) delivered to a webhook URL, a device
@@ -121,7 +121,8 @@ And a new **delivery**:
   action card for every changing call. HTTP semantics, NyxID markers and catalog
   contracts share the guest classifier; there are no tool-name word lists.
   The owner may explicitly choose `destructive` after a warning, permitting
-  ordinary changes without a card. The run waits for the owner and notifies them;
+  ordinary changes without a card. The native editor shows both the home-thread
+  and confirmation-policy warnings when both choices apply. The run waits for the owner and notifies them;
   Auto and Ask every time enforce this policy; Full access bypasses it with an automatic receipt whose reason is `webhook`.
 - **Delivery of results.** Optional `deliver_to`:
   - a chat of one of the owner's channel bots (by chat ID from
@@ -202,7 +203,19 @@ of `notification_delivery` (`state`, fixed `reason`/actionable `message`, attemp
 count, optional HTTP status and retry time). A completed task with failed or
 unknown delivery has overall run outcome `failed`. Final delivery failures also
 commit one durable event beside the saved report, with an Automations link and
-recovery instructions. The list highlights the last run's delivery problem.
+recovery instructions. The automation list's primary last-run summary and history
+heading show task execution and mobile push separately, such as **Task completed ·
+Push disabled**. Provider acceptance is labelled **Push accepted**, not a device
+delivery receipt. Rows without execution metadata retain their overall outcome.
+Fixed delivery reasons and recovery messages are localized in the web UI.
+
+Selecting Mobile push in the editor checks the owner's push switch and registered
+devices and shows an actionable warning with a Notification settings link when
+setup is incomplete. Notification settings opens the Assistant account settings
+panel at `panel=settings&panelTab=notifications`, preserving the open automation
+editor and its unsaved draft. Loading or failed readiness reads are visible. This check is
+advisory: saving preserves the selected destination and never enables push or
+registers a device. Delivery still rechecks live configuration before sending.
 Availability failures distinguish missing setup, disabled push, no devices and
 missing server provider configuration. Invalid device tokens and provider
 rejections have separate remedies. No provider prose, report content, device
@@ -262,7 +275,11 @@ enabling the flag; old servers reject the additive notification settings.
     `turn_lost` recovery applies.
 - **Run history.** Every run is recorded with scheduled time, started, outcome
   (started, completed, failed, skipped with reason), thread ID and duration. It
-  is metadata only, bounded per trigger and TTL-expired (e.g. 90 days).
+  is metadata only, bounded per trigger and TTL-expired (e.g. 90 days). In the
+  web workspace, Open thread carries the run ID and loads earlier messages until
+  it finds that run or reaches the beginning of the retained history. A streaming
+  failure with only a generic upstream reason explains that the reply was
+  interrupted and directs the owner to the thread for diagnostic details.
 
 ### Export a week of completed work
 
@@ -297,6 +314,27 @@ instructions, tool arguments and delivery content stay out of the export.
     each part from `nyxid__read_tool_result(ref, part=next_part)` in the same
     turn. Pass the assembled page's `next_cursor` as `cursor` with the same
     filters until `next_cursor` is null.
+  - **Update confirmation review and staleness binding.** When
+    `nyxid__update_schedule` requires an owner confirmation card, the server
+    validates the requested change against the live automation first and attaches
+    a structured `automation_update` review snapshot to the card
+    (`changed_fields`, `unchanged_fields`, `current` and `proposed` authored
+    states including the full proposed instruction, plus an internal
+    `base_state_digest` over the automation's authored fields, status and
+    `updated_at` millisecond timestamp, and any newly selected target
+    `proposed_agent_id`). The card's bounded `summary` stays metadata-only
+    (`Change a scheduled automation: id <id>`) so instruction text never reaches
+    push notifications, notification feeds, channel reply notices, group lists,
+    voice readback/classifiers, audit logs, account exports or debug logs. Only
+    the authenticated owner conversation API projects `automation_update` (with
+    a live `stale` indicator, omitting internal binding fields) for the web
+    confirmation card. Approving a stale card fails with `409 Conflict` (denial
+    remains allowed); retrying execution after the automation changes or is
+    removed, or after a newly targeted specialist is destroyed, expires the card
+    as stale and refuses with `acknowledgement_stale` without consuming or
+    applying the change. Existing `arguments_digest`, one-time consumption,
+    access-mode, webhook-floor, specialist and guest rules remain unchanged, and
+    the field is additive for mixed-version replicas.
   - `nyxid__run_schedule_now`: run once now, to test.
 - **Webhook triggers to agents.** Creating one needs its inbound secret shown
   exactly once. Secrets never pass through chat, so NyxBot hands out a
@@ -360,8 +398,8 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
 - **Audit.** Metadata-only audit for trigger create/update/delete, pause and
   resume, and each run's outcome. No instruction text or payloads in audit or
   logs.
-- **Errors.** Reuse the trigger error block (11600–11606). Add codes there, or
-  in a new reserved block, and update the error-code table in `AGENTS.md` (Critical Rule 3).
+- **Errors.** Reuse the trigger error block (11600–11606). Register new codes
+  and any new reserved block in the [backend error registry](../nyxid-core/src/errors/mod.rs).
 - **Docs.** Update `AGENTS.md` (Triggers rule, NyxAgent paragraph, key routes),
   `docs/chat/09-nyxbot-orchestrator.md`, and this document.
 
@@ -397,7 +435,7 @@ assume, that schedules and triggers do not slow NyxID or NyxBot down:
   - frontend forms and preview;
   - the benchmarks.
 - **Existing tests.** The existing trigger, NyxBot, channel and billing suites
-  stay green. Run `cargo fmt`, `clippy -D warnings` (Rust 1.98.1), the CLI
+  stay green. Run `cargo fmt`, `clippy -D warnings` (Rust 1.100.1), the CLI
   tests if touched, and the frontend lint, tests and build.
 
 ## Implementation and operations
@@ -441,6 +479,21 @@ pauses future work with a reason. A database/transient lookup error defers work
 instead of disabling the trigger. Owner timezone is an additive NyxBot setting;
 `owner_timezone` on create_schedule saves an explicitly supplied answer when
 NyxBot asks. Web settings default the field from the browser.
+On iOS and Android, Settings → Automation preferences shows the owner timezone,
+minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
+save sends the changed fields to the first-party owner settings endpoint.
+Dirty preference edits require confirmation before leaving the settings sheet;
+pending saves block dismissal. A successful save releases those guards before
+returning to Settings, while a failed save retains the draft.
+The confirmed timezone also updates the same account's cached default for native
+automation creation. Existing schedules and explicitly edited drafts retain
+their own timezone.
+The timezone input suggests the device timezone when the owner has no saved
+timezone. Existing cron schedules keep their stored timezone. The same screen
+links to Studio Triggers for webhook secrets. Automations with an outbound
+Webhook destination offer Webhook deliveries from their native details. This
+history shows recorded HTTP delivery attempts and supports explicit replay of
+retained events for users with write access. See the [Triggers API](API.md#inbound-triggers).
 The list retains one denormalized last-outcome snapshot on each trigger so it
 needs no per-row history queries; that status snapshot lasts until a later run
 or trigger deletion. The paged run-history collection itself has the 90-day TTL.

@@ -1,0 +1,204 @@
+use mongodb::{ClientSession, Database, bson::doc};
+use serde::Serialize;
+
+use crate::{
+    errors::AppResult,
+    models::{
+        credits::Credits,
+        sandbox_usage::{
+            FactApplicationStatus, PriceSegment, PricedQuantity,
+            application::{Application, ApplicationDelivery, COLLECTION_NAME as APPLICATIONS},
+            fact_head::{COLLECTION_NAME as FACT_HEADS, FactHead},
+        },
+        service_billing::BillingMetric,
+    },
+};
+
+use super::{ApplicationContext, Error, pricing};
+
+#[derive(Serialize)]
+pub(super) struct MetricPlan {
+    pub(super) replayed: bool,
+    pub(super) application: Application,
+    pub(super) head: Option<FactHead>,
+    pub(super) source_keys: Vec<String>,
+    pub(super) adjustment: Credits,
+}
+
+pub(super) async fn plan_metric(
+    db: &Database,
+    mut session: Option<&mut ClientSession>,
+    context: ApplicationContext<'_>,
+    metric: BillingMetric,
+    prices: Vec<PriceSegment>,
+) -> Result<MetricPlan, Error> {
+    let ApplicationContext {
+        event,
+        event_digest,
+        completeness_digest,
+        fact,
+        service_id,
+        policy_epoch,
+        target,
+        owner_id: owner,
+    } = context;
+    let applications = db.collection::<Application>(APPLICATIONS);
+    let heads = db.collection::<FactHead>(FACT_HEADS);
+    let key = doc! {"producer_namespace":&event.producer_namespace,"fact_id":fact.id(),"metric":metric.as_str()};
+    let mut application_key = key.clone();
+    application_key.insert("evidence_revision", fact.evidence_revision.bson());
+    let source_keys = pricing::source_keys(event, fact, metric)?;
+    let head = match session.as_deref_mut() {
+        Some(session) => heads.find_one(key).session(session).await?,
+        None => heads.find_one(key).await?,
+    };
+
+    if let Some(head) = &head
+        && (head.source_keys != source_keys
+            || head.owner_id != owner
+            || head.service_id != service_id
+            || head.start_ms != fact.start_ms.bson()
+            || head.end_ms != fact.end_ms.bson())
+    {
+        return Err(Error::PayloadConflict);
+    }
+    let saved = match session.as_deref_mut() {
+        Some(session) => {
+            applications
+                .find_one(application_key)
+                .session(session)
+                .await?
+        }
+        None => applications.find_one(application_key).await?,
+    };
+    if let Some(saved) = saved {
+        if saved.event_digest != event_digest
+            || saved.owner_id != owner
+            || saved.service_id != service_id
+        {
+            return Err(Error::PayloadConflict);
+        }
+        return Ok(MetricPlan {
+            replayed: true,
+            application: saved,
+            head,
+            source_keys,
+            adjustment: Credits::ZERO,
+        });
+    }
+
+    let (epoch, pinned, previous) = match head.as_ref() {
+        Some(head)
+            if head.evidence_revision.checked_add(1) == Some(fact.evidence_revision.bson()) =>
+        {
+            let prior = applications.find_one(doc! {"_id":&head.application_id});
+            let prior = match session.as_deref_mut() {
+                Some(session) => prior.session(session).await?,
+                None => prior.await?,
+            }
+            .ok_or(Error::Unavailable)?;
+            if prior.status != head.status
+                || prior.evidence_revision != head.evidence_revision
+                || prior.owner_id != owner
+                || prior.service_id != service_id
+                || prior
+                    .target
+                    .as_ref()
+                    .is_some_and(|prior| Some(prior) != target)
+            {
+                return Err(Error::PayloadConflict);
+            }
+            let pinned = prior
+                .cumulative
+                .iter()
+                .map(|priced| priced.price.clone())
+                .collect();
+            (prior.policy_epoch, pinned, prior.cumulative)
+        }
+        None if fact.evidence_revision.0 == 1 => (policy_epoch.to_owned(), prices, Vec::new()),
+        _ => return Err(Error::Unavailable),
+    };
+    if head.is_none() {
+        let occupied = heads.find_one(doc! {
+            "producer_namespace":&event.producer_namespace,"source_keys":{"$in":&source_keys},
+        });
+        let occupied = match session {
+            Some(session) => occupied.session(session).await?,
+            None => occupied.await?,
+        };
+        if occupied.is_some() {
+            return Err(Error::PayloadConflict);
+        }
+    }
+    let cumulative = pricing::price(
+        fact.start_ms.bson(),
+        fact.end_ms.bson(),
+        pricing::quantity(fact, metric)?,
+        pinned,
+    )?;
+    let status = if cumulative.is_empty() {
+        FactApplicationStatus::Shadow
+    } else {
+        FactApplicationStatus::Applied
+    };
+    let target = match status {
+        FactApplicationStatus::Shadow => None,
+        FactApplicationStatus::Applied => Some(target.ok_or(Error::Unavailable)?.clone()),
+    };
+    let mut application = Application {
+        id: String::new(),
+        producer_namespace: event.producer_namespace.clone(),
+        fact_id: fact.id().into(),
+        evidence_revision: fact.evidence_revision.bson(),
+        metric,
+        policy_epoch: epoch,
+        event_digest: event_digest.into(),
+        completeness_digest: completeness_digest.into(),
+        owner_id: owner.into(),
+        service_id: service_id.into(),
+        target,
+        status,
+        cumulative,
+        deliveries: Vec::new(),
+    };
+
+    let mut adjustment = Credits::ZERO;
+    for (index, priced) in application.cumulative.iter().enumerate() {
+        let (quantity, base, tax) = delta(priced, previous.get(index))?;
+        if quantity == 0 && base == Credits::ZERO && tax == Credits::ZERO {
+            continue;
+        }
+        adjustment = adjustment.checked_add(base.checked_add(tax)?)?;
+        application.deliveries.push(ApplicationDelivery {
+            row_id: String::new(),
+            segment: index,
+            quantity,
+            base,
+            tax,
+        });
+    }
+    Ok(MetricPlan {
+        replayed: false,
+        application,
+        head,
+        source_keys,
+        adjustment,
+    })
+}
+
+pub(super) fn delta(
+    priced: &PricedQuantity,
+    before: Option<&PricedQuantity>,
+) -> AppResult<(i64, Credits, Credits)> {
+    let quantity = priced
+        .quantity
+        .checked_sub(before.map_or(0, |row| row.quantity))
+        .ok_or_else(pricing::invalid_price)?;
+    let base = priced
+        .base
+        .checked_sub(before.map_or(Credits::ZERO, |row| row.base))?;
+    let tax = priced
+        .tax
+        .checked_sub(before.map_or(Credits::ZERO, |row| row.tax))?;
+    Ok((quantity, base, tax))
+}

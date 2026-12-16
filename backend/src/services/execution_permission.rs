@@ -273,9 +273,6 @@ pub fn evaluate(grant: &ApprovalGrant, request: &Request<'_>) -> Result<Decision
     let Some(permission) = &extension.v1 else {
         return Ok(Decision::Prohibited(Prohibition::InvalidContract));
     };
-    if grant.revoked {
-        return Ok(Decision::Prohibited(Prohibition::Revoked));
-    }
     if !valid_contract(permission)
         || grant.scope.as_deref() != Some(LEGACY_SCOPE)
         || permission.revision < 1
@@ -295,7 +292,7 @@ pub fn evaluate(grant: &ApprovalGrant, request: &Request<'_>) -> Result<Decision
                 .behavior_digest
                 .as_ref()
                 .is_none_or(String::is_empty))
-        || grant.expires_at != legacy_expiry(&permission.validity)
+        || (!grant.revoked && grant.expires_at != legacy_expiry(&permission.validity))
     {
         return Ok(Decision::Prohibited(Prohibition::InvalidContract));
     }
@@ -313,6 +310,9 @@ pub fn evaluate(grant: &ApprovalGrant, request: &Request<'_>) -> Result<Decision
     }
     if !operation_covered(&permission.operations, request) {
         return Ok(gap(request, Gap::Operation));
+    }
+    if grant.revoked {
+        return Ok(Decision::Prohibited(Prohibition::Revoked));
     }
     match &permission.validity {
         Validity::Operation {

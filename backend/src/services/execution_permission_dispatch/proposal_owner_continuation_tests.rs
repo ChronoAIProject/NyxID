@@ -2367,3 +2367,9 @@ mod security_tests;
 
 #[path = "proposal_typed_sheets_tests.rs"]
 mod typed_sheets;
+
+#[path = "proposal_owner_continuation_repair_tests.rs"]
+mod repair_tests;
+
+#[path = "proposal_assigned_action_tests.rs"]
+mod assigned_action_tests;

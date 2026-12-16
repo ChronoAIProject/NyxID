@@ -171,6 +171,7 @@ fn preexisting_message_row_without_diagnostics_remains_readable() {
 const SESSION: &str = "conv_11111111111111111111111111111111";
 const RESPONSE: &str = "resp_11111111111111111111111111111111_22222222222222222222222222222222";
 struct Capture {
+    peer: Option<std::net::SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     body: Value,
@@ -203,6 +204,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             None,
             Some(SERVER_TURN_POLICY),
             None,
+            TurnOrigin::User,
         )
         .await
         .unwrap();
@@ -250,6 +252,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
             None,
+            TurnOrigin::User,
         )
         .await;
         if succeeds {
@@ -335,7 +338,7 @@ async fn setup_options_with_tool_gate(
     let upstream = Router::new().route(
         "/v1/responses",
         post(
-            move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
                 let image_state = image_state.clone();
                 let sink = sink.clone();
                 let attempts = attempts.clone();
@@ -351,13 +354,22 @@ async fn setup_options_with_tool_gate(
                         let digest = progress::call_digest("read", &json!({}), "first-result");
                         progress::completed(&image_state.db, OWNER, &row.id, &started, &digest).await.unwrap();
                     }
-                    sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                    sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
+                    if matches!(failure, Some("handoff_completed" | "handoff_cancelled")) {
+                        let row = engine::list(&image_state.db, OWNER, 1, None, None).await.unwrap().remove(0);
+                        engine::machine_handoff(&image_state.db, &row, "Lab", true).await.unwrap();
+                        if failure == Some("handoff_cancelled") {
+                            backdate_machine_handoff(&image_state.db, &row.id).await;
+                            let stream = futures::stream::pending::<Result<axum::body::Bytes, Infallible>>();
+                            return ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response();
+                        }
+                    }
                     let multipart = matches!(failure, Some("multipart_success" | "multipart_budget"));
                     let delay_first = matches!(failure, Some("delay_before_image" | "delay_image_success" | "delay_image_failure"));
                     let metadata_failure = failure == Some("metadata_failure");
                     let failure = match failure {
-                        Some("multipart_success" | "delay_image_success" | "metadata_failure") => None,
+                        Some("multipart_success" | "delay_image_success" | "metadata_failure" | "handoff_completed") => None,
                         Some("multipart_budget") => Some("tool_budget_exhausted"),
                         Some("delay_image_failure") => Some("upstream_error"),
                         other => other,
@@ -542,7 +554,7 @@ async fn setup_options_with_tool_gate(
                     assert!(headers["authorization"] == calls[index].headers["authorization"]);
                     return Json(json!({"status":"cancelled","conversation_id":null,"response_id":null,"last_sequence_number":null,"response":null})).into_response();
                 }
-                if script.get(index) != Some(&"invalid_stream_confirmed") {
+                if !matches!(script.get(index).copied(), Some("invalid_stream_confirmed" | "handoff_cancelled")) {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 assert!(headers["authorization"] == calls[index].headers["authorization"]);
@@ -586,7 +598,12 @@ async fn register_upstream(state: &AppState, upstream: Router) -> tokio::task::J
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(listener, upstream).await.unwrap();
+        axum::serve(
+            listener,
+            upstream.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     let mut row = crate::models::downstream_service::test_helpers::dummy_service();
     row.id = Uuid::new_v4().to_string();
@@ -608,6 +625,7 @@ async fn register_upstream(state: &AppState, upstream: Router) -> tokio::task::J
 /// One scripted SSE frame of an upstream response body.
 #[derive(Clone)]
 enum Frame {
+    Gate(Arc<tokio::sync::Semaphore>),
     /// An SSE comment: transport bytes without any data event.
     Keepalive,
     Created,
@@ -640,12 +658,16 @@ async fn setup_stream(
             let sink = sink.clone();
             let frames = frames.clone();
             async move {
-                sink.lock().await.push(Capture { uri, headers, body, received_at: std::time::Instant::now() });
+                sink.lock().await.push(Capture { peer: None, uri, headers, body, received_at: std::time::Instant::now() });
                 tokio::time::sleep(header_delay).await;
                 let stream = async_stream::stream! {
                     let mut sequence = 0u64;
                     for frame in frames {
                         let data = match frame {
+                            Frame::Gate(gate) => {
+                                gate.acquire().await.unwrap().forget();
+                                continue;
+                            }
                             Frame::Sleep(duration) => {
                                 tokio::time::sleep(duration).await;
                                 continue;
@@ -1479,7 +1501,7 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     assert!(!call.headers.contains_key("tracestate"));
     assert_eq!(call.body["input"], "hello");
     assert!(call.body.get("previous_response_id").is_none());
-    let dto = serde_json::to_string(&ConversationResponse::from(row.clone())).unwrap();
+    let dto = serde_json::to_string(&ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert!(!dto.contains(key.raw_key.as_str()));
     assert!(
         !dto.contains(
@@ -1493,6 +1515,181 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     );
     assert!(!dto.contains("nyxagent_instruction_binding"));
     server.abort();
+}
+
+#[tokio::test]
+async fn machine_handoff_keeps_the_session_for_the_handback_event() {
+    for requested in [true, false] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (state, calls, server) = setup_stream(
+            "machine_handoff_event",
+            Duration::ZERO,
+            vec![Frame::Created, Frame::Gate(gate.clone()), Frame::Completed],
+        )
+        .await;
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        let row = wait_for_machine_response(&state).await;
+        engine::machine_handoff(&state.db, &row, "Lab", requested)
+            .await
+            .unwrap();
+        // A takeover on a second replica must not overwrite the request.
+        engine::machine_handoff(&state.db, &row, "Lab", false)
+            .await
+            .unwrap();
+        gate.add_permits(2);
+        let body = axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        let events = String::from_utf8(body.to_vec()).unwrap();
+        assert!(events.contains("\"status\":\"completed\""));
+        assert!(!events.contains("context_reset"));
+        let waiting = settled(&state).await;
+        assert_eq!(waiting.nyxagent_session_id.as_deref(), Some(SESSION));
+        assert!(waiting.context_reset_at.is_none());
+        assert!(waiting.stopped_window.is_none());
+        let messages = engine::messages(&state.db, OWNER, &row.id, 10, None)
+            .await
+            .unwrap();
+        let reply = messages.last().unwrap();
+        assert_eq!(reply.status, "completed");
+        let handoff = reply
+            .turn_metadata
+            .as_ref()
+            .unwrap()
+            .machine_handoff
+            .as_ref()
+            .unwrap();
+        assert_eq!(handoff.machine, "Lab");
+        assert_eq!(handoff.requested, requested);
+
+        engine::push_events(
+            &state.db,
+            OWNER,
+            &row.id,
+            vec![crate::services::assistant_team_service::event(
+                "machine_control_returned",
+                "Handed back".into(),
+                None,
+            )],
+        )
+        .await
+        .unwrap();
+        crate::handlers::assistant_team::wake(&state, OWNER, &row.id).await;
+        let resumed = settled(&state).await;
+        assert!(resumed.pending_events.is_empty());
+        assert_eq!(resumed.message_count, waiting.message_count + 2);
+        assert_eq!(resumed.nyxagent_session_id.as_deref(), Some(SESSION));
+        assert!(resumed.context_reset_reason.is_none());
+        assert!(resumed.thread_secret_fence.is_none());
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].body["conversation"], SESSION);
+        assert!(calls[0].headers["authorization"] == calls[1].headers["authorization"]);
+        server.abort();
+    }
+}
+
+/// Bring a hand-off deadline to about a second away instead of waiting out the grace.
+async fn backdate_machine_handoff(db: &mongodb::Database, conversation_id: &str) {
+    let requested_at = Utc::now()
+        - crate::services::assistant_nyxagent_runtime::MACHINE_HANDOFF_GRACE
+        + chrono::Duration::seconds(1);
+    db.collection::<AssistantConversation>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! { "_id": conversation_id, "active_turn.machine_handoff": { "$ne": null } },
+            doc! { "$set": {
+                "active_turn.machine_handoff.requested_at": bson::DateTime::from_chrono(requested_at),
+            } },
+        )
+        .await
+        .unwrap();
+}
+
+async fn wait_for_machine_response(state: &AppState) -> AssistantConversation {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(row) = engine::list(&state.db, OWNER, 1, None, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                && row
+                    .active_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.running_response.is_some())
+            {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("response created")
+}
+
+#[tokio::test]
+async fn machine_handoff_interrupts_an_uncooperative_agent_and_explicit_stop_still_wins() {
+    for stop_first in [false, true] {
+        let (state, _, server) = setup_stream(
+            "machine_handoff_deadline",
+            Duration::ZERO,
+            vec![Frame::Created, Frame::Sleep(Duration::from_secs(30))],
+        )
+        .await;
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            turn_request(None),
+        )
+        .await
+        .unwrap();
+        let row = wait_for_machine_response(&state).await;
+        engine::machine_handoff(&state.db, &row, "Lab", true)
+            .await
+            .unwrap();
+        backdate_machine_handoff(&state.db, &row.id).await;
+        if stop_first {
+            engine::request_stop(&state.db, OWNER, &row.id)
+                .await
+                .unwrap();
+        }
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(9),
+            axum::body::to_bytes(response.into_body(), 100_000),
+        )
+        .await
+        .expect("worker should interrupt the quiet stream")
+        .unwrap();
+        let events = String::from_utf8(bytes.to_vec()).unwrap();
+        let messages = engine::messages(&state.db, OWNER, &row.id, 10, None)
+            .await
+            .unwrap();
+        let reply = messages.last().unwrap();
+        assert_eq!(
+            reply
+                .turn_metadata
+                .as_ref()
+                .unwrap()
+                .machine_handoff
+                .is_some(),
+            !stop_first
+        );
+        if stop_first {
+            assert!(events.contains("\"status\":\"cancelled\""));
+            assert_eq!(reply.error_code.as_deref(), Some("cancelled"));
+        } else {
+            assert!(events.contains("\"status\":\"completed\""));
+            assert_eq!(reply.status, "completed");
+            assert_eq!(reply.error_code, None);
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -3085,6 +3282,7 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
         activity_outcome: None,
         activity_execution: None,
         execution_proposal: None,
+        supervisor_write: None,
         assistant_group: None,
         id: uuid::Uuid::new_v4().to_string(),
         user_id: OWNER.to_string(),
@@ -3185,6 +3383,122 @@ async fn approval_wait_2705_history_surfaces_every_linked_proxy_card() {
     assert_eq!(approvals[0]["summary"], "GET /user");
     assert_eq!(approvals[0]["approval_mode"], "per_request");
     assert_eq!(approvals[0]["agent_key_prefix"], key.key_prefix);
+    assert!(
+        approvals[0]["presentation"]["operation"]
+            .as_str()
+            .is_some_and(|op| !op.is_empty() && !op.contains("/user")),
+        "expected plain-language GitHub operation presentation: {}",
+        approvals[0]
+    );
+    assert_eq!(approvals[0]["presentation"]["raw_request"], "GET /user");
+    server.abort();
+}
+
+#[tokio::test]
+async fn history_returns_plain_language_presentation_for_sheets_approval() {
+    use crate::models::{
+        approval_request::{ApprovalRequest, COLLECTION_NAME as APPROVALS},
+        service_approval_config::ApprovalMode,
+    };
+    let (state, _, server) = setup(None, Duration::ZERO).await;
+    let row = engine::begin_turn(
+        &state.db,
+        OWNER,
+        &engine::TurnRequest {
+            acknowledgement_id: None,
+            retry_of: None,
+            attachment_ids: Vec::new(),
+            agent_id: None,
+            conversation_id: None,
+            text: "update expense sheet".into(),
+            model: None,
+            access_mode: None,
+        },
+        &state.encryption_keys,
+    )
+    .await
+    .unwrap();
+    let key =
+        crate::services::key_service::get_api_key(&state.db, OWNER, &row.credential_api_key_id)
+            .await
+            .unwrap();
+    let raw = "PUT /v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5";
+    let sheet_req = ApprovalRequest {
+        fresh_decision: false,
+        caller_api_key_id: None,
+        approval_protocol: None,
+        grant_expiry_days_snapshot: None,
+        org_policy: None,
+        activity_outcome: None,
+        activity_execution: None,
+        execution_proposal: None,
+        supervisor_write: None,
+        assistant_group: None,
+        id: uuid::Uuid::new_v4().to_string(),
+        user_id: OWNER.to_string(),
+        service_id: uuid::Uuid::new_v4().to_string(),
+        service_name: "Google Drive".to_string(),
+        service_slug: "google-drive".to_string(),
+        requester_type: "user".to_string(),
+        requester_id: OWNER.to_string(),
+        requester_label: Some(key.name.clone()),
+        operation_summary: format!("proxy:{raw}"),
+        action_description: Some(raw.to_string()),
+        http_method: Some("PUT".to_string()),
+        resource: Some(
+            "/v4/spreadsheets/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5"
+                .to_string(),
+        ),
+        verb: Some("write".to_string()),
+        grant_scope: None,
+        tool_name: None,
+        tool_call_id: None,
+        tool_arguments: None,
+        is_destructive: None,
+        approval_mode: ApprovalMode::PerRequest,
+        status: "approved".to_string(),
+        idempotency_key: uuid::Uuid::new_v4().to_string(),
+        notification_channel: None,
+        telegram_message_id: None,
+        telegram_chat_id: None,
+        expires_at: Utc::now() + chrono::Duration::minutes(5),
+        decided_at: Some(Utc::now()),
+        decision_channel: Some("web".to_string()),
+        decision_idempotency_key: None,
+        notify_user_ids: vec![OWNER.to_string()],
+        from_org_policy: false,
+        exact_service: None,
+        created_at: Utc::now(),
+    };
+    state
+        .db
+        .collection::<ApprovalRequest>(APPROVALS)
+        .insert_one(&sheet_req)
+        .await
+        .unwrap();
+
+    let Json(page) = history(
+        State(state),
+        test_auth_user(OWNER),
+        Path(row.id),
+        Query(HistoryQuery::default()),
+    )
+    .await
+    .unwrap();
+    let history_json = serde_json::to_value(&page.approval_history).unwrap();
+    let entry = history_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["id"] == sheet_req.id)
+        .expect("sheets approval in history");
+    assert_eq!(entry["summary"], raw);
+    assert_eq!(
+        entry["presentation"]["operation"],
+        "Write values to an A1 or named range, replacing existing cells"
+    );
+    assert_eq!(entry["presentation"]["target"], "'费用'!L5:P5");
+    assert_eq!(entry["presentation"]["raw_request"], raw);
     server.abort();
 }
 
@@ -3232,6 +3546,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         requester_agent_id: None,
         confirmation: None,
         authored_skill: None,
+        automation_update: None,
         voice_request_id: None,
         continuation_receipt_id: None,
         skill_selection: None,
@@ -5049,6 +5364,7 @@ fn activity_response_failure_contract_omits_absent_http_status() {
                 },
                 provider_detail: None,
             }),
+            service_outcome: None,
             started_at: Utc::now(),
             ended_at: None,
         }
@@ -5212,6 +5528,29 @@ async fn capacity_refusals_recover_after_old_retry_limit_and_slow_proof_respects
     let reply = run_turn_to_reply(&state).await;
     assert_eq!(reply.error_code.as_deref(), Some("first_byte_timeout"));
     assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn capacity_retries_use_new_connections_and_ordinary_starts_reuse_the_pool() {
+    let (state, calls, server) = setup_script(None, Duration::ZERO, vec!["http_capacity"; 2]).await;
+    for _ in 0..2 {
+        assert_eq!(run_turn_to_reply(&state).await.status, "completed");
+    }
+    let calls = calls.lock().await;
+    assert_eq!(calls.len(), 4);
+    let peers: Vec<_> = calls.iter().map(|c| c.peer.unwrap()).collect();
+    assert_ne!(peers[0], peers[1]);
+    assert_ne!(peers[0], peers[2]);
+    assert_ne!(peers[1], peers[2]);
+    assert_eq!(peers[0], peers[3]);
+    for retry in &calls[1..3] {
+        assert_eq!(
+            retry.headers["idempotency-key"],
+            calls[0].headers["idempotency-key"]
+        );
+        assert_eq!(retry.body, calls[0].body);
+    }
     server.abort();
 }
 
@@ -5645,7 +5984,7 @@ async fn proxy_model_billing_refusals_settle_with_specific_code_and_original_ups
             &model.id,
             "v1/responses",
             request,
-            vec![],
+            vec![].into(),
             &mut String::new(),
         ))
         .await
@@ -6484,7 +6823,7 @@ async fn the_engine_request_start_clears_a_queue_marker_left_behind() {
     let row = engine::get(&state.db, OWNER, &row.id).await.unwrap();
     let turn = row.active_turn.as_ref().unwrap();
     assert!(turn.queued_at.is_none() && turn.queue_deadline.is_none());
-    let view = serde_json::to_value(ConversationResponse::from(row)).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row, false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], false);
     server.abort();
 }
@@ -6575,7 +6914,7 @@ async fn a_turn_beyond_the_running_limit_waits_queued_then_runs() {
         engine::TURN_QUEUE_WAIT_SECS as i64
     );
     // Clients that predate `queued` still see a waiting turn with its clock.
-    let view = serde_json::to_value(ConversationResponse::from(row.clone())).unwrap();
+    let view = serde_json::to_value(ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert_eq!(view["active_turn"]["queued"], true);
     assert_eq!(view["active_turn"]["waiting_for_capacity"], true);
     assert_eq!(view["active_turn"]["steering_allowed"], false);
@@ -6734,9 +7073,10 @@ fn generated_active_turn_fields_are_hidden_when_disabled_in_all_conversation_res
         ]}
     }).unwrap();
     for enabled in [false, true] {
-        let response =
-            serde_json::to_value(ConversationResponse::from(row.clone()).with_artifacts(enabled))
-                .unwrap();
+        let response = serde_json::to_value(
+            ConversationResponse::from_row(row.clone(), false).with_artifacts(enabled),
+        )
+        .unwrap();
         let files = response["active_turn"]["attachments"].as_array().unwrap();
         assert_eq!(files.len(), if enabled { 2 } else { 1 });
         assert_eq!(files[0]["origin"], "tool");

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { priceLabel } from "@/lib/billing-price";
+import { translateUi } from "@/i18n/use-ui-translation";
 
 export const modelCapabilitiesSchema = z.object({
   protocols: z.array(z.string()),
@@ -22,6 +24,7 @@ export const retailComponentSchema = z.object({
   explicit_free: z.boolean(),
 });
 export const publicModelSchema = z.object({
+  policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   display_name: z.string(),
   description: z.string(),
@@ -41,7 +44,21 @@ export const publicModelSchema = z.object({
     )
     .default([]),
 });
+const protocol = z.enum(["openai_completions","openai_responses","anthropic_messages"]);
+const declaration = z.object({
+  protocol, models: z.array(z.string()), tools:z.boolean(), images:z.boolean(), context:z.number(), output:z.number(),
+});
+const ownProvider = z.object({
+  name:z.string(), slug:z.string().nullable(), protocol:protocol.nullable(),
+  connections:z.array(z.object({
+    id:z.string(), label:z.string(), granted:z.boolean(), declaration:declaration.nullable(),
+    models:z.array(z.object({id:z.string(),name:z.string()})),
+  })),
+});
+export type OwnProvider = z.infer<typeof ownProvider>;
+export type OwnDeclaration = z.infer<typeof declaration>;
 export const publicModelListSchema = z.object({
+  own_key_providers:z.array(ownProvider).optional(),
   models: z.array(publicModelSchema),
   next_after: z.string().nullable(),
 });
@@ -288,28 +305,16 @@ export function modelPayload(form: ModelForm, revision?: number) {
 export function componentLabel(
   component: Pick<RetailComponent, "metric" | "selector">,
 ) {
-  const labels: Record<string, string> = {
-    input: "Input tokens",
-    output: "Output tokens",
-    reasoning: "Reasoning tokens",
-    cache_read: "Cache read tokens",
-    cache_write: "Cache write tokens",
-    image_input: "Image input tokens",
-    image_output: "Image output tokens",
-    audio_input: "Audio input tokens",
-    audio_output: "Audio output tokens",
-    images: "Images",
-    requests: "Requests",
-    cached_modality: "Cached tokens",
-  };
   const ttl: Record<string, string> = {
-    five_minutes: "5 minutes",
-    one_hour: "1 hour",
-    thirty_minutes: "30 minutes",
-    twelve_hours: "12 hours",
+    five_minutes: translateUi("5 minutes"),
+    one_hour: translateUi("1 hour"),
+    thirty_minutes: translateUi("30 minutes"),
+    twelve_hours: translateUi("12 hours"),
   };
   return [
-    labels[component.selector.kind] ?? component.metric.replaceAll("_", " "),
+    component.selector.kind === "cached_modality"
+      ? translateUi("Cached tokens")
+      : priceLabel(component.metric),
     component.selector.ttl
       ? (ttl[component.selector.ttl] ?? component.selector.ttl)
       : undefined,

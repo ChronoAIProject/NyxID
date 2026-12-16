@@ -1,0 +1,33 @@
+name: App Store crash rate
+
+on:
+  schedule:
+    - cron: "53 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  import:
+    if: >-
+      !github.event.repository.fork && github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' || vars.APP_STORE_RELIABILITY_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - name: Import daily iOS crashes per 100 sessions
+        env:
+          PROD_APPLE_ASC_APP_ID: ${{ vars.PROD_APPLE_ASC_APP_ID }}
+          ASC_API_KEY_ID: ${{ vars.ASC_API_KEY_ID }}
+          ASC_API_KEY_ISSUER_ID: ${{ vars.ASC_API_KEY_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+          PROD_PERFORMANCE_POSTHOG_HOST: ${{ vars.PROD_PERFORMANCE_POSTHOG_HOST }}
+          PROD_PERFORMANCE_POSTHOG_TOKEN: ${{ secrets.PROD_PERFORMANCE_POSTHOG_TOKEN }}
+        run: node mobile/scripts/app-store-reliability.js

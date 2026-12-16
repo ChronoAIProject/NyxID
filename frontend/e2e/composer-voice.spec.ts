@@ -13,6 +13,38 @@ const faults = {
   modelControlsEnabled: true,
 };
 
+test("server-ended voice releases the microphone and restores the composer", async ({ page }) => {
+  const calls = await installVoiceFixture(page);
+  await openAssistant(page, { faults });
+  const openCall = page.getByRole("button", { name: "Open voice call" });
+  const endCall = page.getByRole("button", { name: "End call", exact: true });
+  const inputState = () => page.evaluate(() => {
+    const fixture = (window as unknown as {
+      __composerVoiceFixture: { inputEnabled: () => boolean; stopped: number };
+    }).__composerVoiceFixture;
+    return { enabled: fixture.inputEnabled(), stopped: fixture.stopped };
+  });
+
+  await openCall.click();
+  await expect(endCall).toBeVisible();
+  await expect.poll(inputState).toEqual({ enabled: true, stopped: 0 });
+
+  calls.sendVoiceSnapshot("closing");
+  await expect.poll(inputState).toEqual({ enabled: false, stopped: 0 });
+  await page.evaluate(() => (window as unknown as {
+    __composerVoiceFixture: { closeProvider: () => void };
+  }).__composerVoiceFixture.closeProvider());
+  await expect(endCall).toBeVisible();
+
+  calls.sendVoiceSnapshot("closed");
+  await expect(endCall).toHaveCount(0);
+  await expect.poll(inputState).toEqual({ enabled: false, stopped: 1 });
+  await composerInput(page).fill("Continue in chat");
+  await expect(composerInput(page)).toHaveText("Continue in chat");
+  expect(calls.starts).toBe(1);
+  expect(calls.ends).toBe(0);
+});
+
 for (const mode of ["dictation", "voice"] as const)
   test(`${mode} requests permission on first activation before any metered connection`, async ({
     page,

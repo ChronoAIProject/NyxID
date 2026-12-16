@@ -69,6 +69,16 @@ Exchanges and key retrieval use the advertised
 API endpoints. See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md#tenant-integration)
 for tenant popup and redirect integration.
 
+## Vendor URN namespace
+
+Register NyxID extensions here under `urn:nyxid:params:oauth:<category>:<name>`.
+The `params:oauth` namespace follows the structure of `urn:ietf:params:oauth:*`
+so extension parsers can recognize the structure.
+
+- `urn:nyxid:params:oauth:token-type:binding-id` identifies an
+  `OauthBrokerBinding` handle as the RFC 8693 `subject_token_type` at
+  `/oauth/token` with the token-exchange `grant_type`.
+
 ## Discovery Endpoints
 
 ### OpenID Connect Discovery
@@ -246,6 +256,20 @@ retries. Reuse of a revoked refresh token outside the grace period triggers
 revocation of the entire token family.
 
 ### OAuth consent disclosure
+
+When an app declares `default_service_catalog_slugs`, interactive consent review
+for a signed-in browser session runs [personal provisioning](PLATFORM_KEYS_AND_INFERENCE.md#personal-and-org-provisioning)
+before matching active catalog entries. This applies to both the redirect and
+the JSON consent URL. It never provisions or reconciles organization rows.
+Silent probes (`prompt=none`), requests that skip review and token or API-key
+callers do not trigger provisioning. If provisioning fails, review uses the
+connections already available.
+
+The page preselects matching personal and permitted shared connections by
+`preselect_service_ids`. Both service pickers list `unmatched_defaults` by
+name, explain that a connection is missing or unavailable, and direct the
+person to connect available services in AI Services and sign in again.
+These names are informational and grant no access.
 
 The consent screen presents identity and OAuth permissions, access duration
 and revocation, and service access separately. The final service summary uses

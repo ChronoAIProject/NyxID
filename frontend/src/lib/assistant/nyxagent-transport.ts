@@ -1,3 +1,5 @@
+import { findTurnReply, turnReplyKey } from "../../../../shared/assistantReplyIdentity";
+import { modelDisplayName } from "./nyxbot-labels";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
@@ -10,6 +12,7 @@ import { billingError } from "@/lib/assistant/billing-error";
 import {
   applyDirectTurnEvent,
   drainDirectSseBuffer,
+  type DirectTurnEvent,
   type DirectTurnState,
 } from "@/lib/assistant/direct-transport";
 import { getAssistantIdentityUserId, subscribeAssistantIdentity } from "@/lib/assistant/identity";
@@ -17,9 +20,11 @@ import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { isAdmittedSendError, markAdmitted } from "@/lib/assistant/send-admission";
 import { withAssistantTrace } from "@/lib/assistant/request-error";
 import { captureNyxbotError, httpErrorCode, responseCorrelation, type ErrorCorrelation } from "./error-telemetry";
+import { formatApprovalHeadline } from "@/lib/approval-labels";
 import type { ChatImage, ChatSessionState, ChatMessage } from "@/lib/assistant/chat-types";
 import type { RuntimeToolCallInfo } from "@/lib/assistant/runtime-event-semantics";
 import { deriveTurnStatus } from "@/lib/assistant/turn-status";
+import { pendingChatApproval } from "./pending-decisions";
 import {
   nyxAgentAcknowledgementSchema,
   nyxAgentSteeringSchema,
@@ -35,6 +40,7 @@ import {
   type NyxAgentTurnActivity,
   type NyxAgentAttachment,
   type NyxAgentAcknowledgement,
+  type NyxAgentApproval,
 } from "@/schemas/assistant-nyxagent";
 
 const ROOT = "/assistant/nyxagent";
@@ -43,29 +49,106 @@ export const CONTEXT_RESET_NOTICE =
 
 type NyxAgentMessage = NyxAgentHistory["messages"][number];
 type LiveMessage = DirectTurnState["messages"][number];
+type ReplyDelta = Extract<DirectTurnEvent, { event: "block.delta" }>;
+
+const MAX_WITHHELD_DELTAS = 512;
+const MAX_WITHHELD_BYTES = 256 * 1024;
+
+interface ReplyRecovery {
+  firstMissingCursor: number;
+  /** Latest missing cursor or withheld delta, excluding handled non-text events. */
+  throughCursor: number;
+  deltas: ReplyDelta[] | undefined;
+  bufferedBytes: number;
+}
+
+function deltaBytes(delta: ReplyDelta) {
+  return 2 * (delta.block_id.length + delta.text.length);
+}
+
+function withholdDelta(recovery: ReplyRecovery, delta: ReplyDelta) {
+  recovery.throughCursor = delta.cursor;
+  if (!recovery.deltas) return;
+  recovery.bufferedBytes += deltaBytes(delta);
+  if (recovery.deltas.length >= MAX_WITHHELD_DELTAS || recovery.bufferedBytes > MAX_WITHHELD_BYTES) {
+    recovery.deltas = undefined;
+  } else {
+    recovery.deltas.push(delta);
+  }
+}
 
 interface LiveTurn {
-  /** Identity received from this send, never inferred from a history checkpoint. */
+  /** Bound by this send's turn ID or a checkpoint matching its streamed block. */
   streamTurnId?: string;
+  streamBlockId?: string;
   state: DirectTurnState;
   conversation: NyxAgentConversation;
   controller: AbortController;
   baseMessageIds: ReadonlySet<string>;
   resetBeforeMessageId?: string;
+  machineHandoff?: NonNullable<NyxAgentMessage["turn_metadata"]>["machine_handoff"];
   retrying?: boolean;
   settled?: NyxAgentMessage;
   replyCursor?: number;
+  replyId?: string;
+  replyKey: string;
+  terminal?: "completed" | "failed" | "cancelled";
+  missingReply?: { messageId: string; blockId: string; cursor: number };
+  recovery?: ReplyRecovery;
 }
 
-function restoreReply(turn: LiveTurn, activeTurn: NyxAgentConversation["active_turn"]) {
-  const reply = activeTurn?.reply;
-  if (!reply || reply.cursor <= (turn.replyCursor ?? 0)) return;
+type ActiveTurn = NonNullable<NyxAgentConversation["active_turn"]>;
+
+function matchesLiveTurn(turn: LiveTurn, activeTurn: ActiveTurn) {
+  if (turn.recovery && turn.streamBlockId !== undefined && activeTurn.reply &&
+      activeTurn.reply.block_id !== turn.streamBlockId) return false;
+  if (turn.streamTurnId) return activeTurn.turn_id === turn.streamTurnId;
+  if (turn.recovery) {
+    return turn.streamBlockId !== undefined && activeTurn.reply?.block_id === turn.streamBlockId;
+  }
   const currentTurn = turn.state.activeTurn?.turnId ?? turn.conversation.active_turn?.turn_id;
-  if (currentTurn && currentTurn !== activeTurn.turn_id) return;
+  return !currentTurn || currentTurn === activeTurn.turn_id;
+}
+
+function matchesLiveReply(turn: LiveTurn, activeTurn: ActiveTurn) {
+  const reply = activeTurn.reply;
+  if (!reply || !matchesLiveTurn(turn, activeTurn)) return false;
+  const missing = turn.missingReply;
+  return missing
+    ? reply.message_id === missing.messageId && reply.block_id === missing.blockId
+    : !turn.replyId || reply.message_id === turn.replyId;
+}
+
+/** Returns true when replay reaches another gap and needs a fresh history read. */
+function restoreReply(turn: LiveTurn, activeTurn: ActiveTurn): boolean {
+  const reply = activeTurn.reply;
+  if (turn.terminal || !reply || !matchesLiveReply(turn, activeTurn) || reply.cursor <= (turn.replyCursor ?? 0)) return false;
+  const missing = turn.missingReply;
+  if (missing && reply.cursor < missing.cursor) return false;
+  const recovery = turn.recovery;
+  if (recovery) {
+    const requiredCursor = recovery.deltas ? recovery.firstMissingCursor : recovery.throughCursor;
+    if (reply.cursor < requiredCursor) return false;
+  }
+  if (reply.block_id === turn.streamBlockId) turn.streamTurnId ??= activeTurn.turn_id;
+  let { cursor, text } = reply;
+  if (recovery?.deltas) {
+    let consumed = 0;
+    for (const delta of recovery.deltas) {
+      if (delta.cursor > cursor) {
+        if (delta.cursor !== cursor + 1 || delta.block_id !== reply.block_id) break;
+        text += delta.text;
+        cursor = delta.cursor;
+      }
+      recovery.bufferedBytes -= deltaBytes(delta);
+      consumed++;
+    }
+    recovery.deltas.splice(0, consumed);
+  }
   const message: LiveMessage = {
     id: reply.message_id, role: "assistant", schema_version: 1,
     created_at: activeTurn.started_at,
-    blocks: [{ type: "text", block_id: reply.block_id, text: reply.text }],
+    blocks: [{ type: "text", block_id: reply.block_id, text }],
   };
   const found = turn.state.messages.some((row) => row.id === reply.message_id);
   turn.state = {
@@ -76,7 +159,72 @@ function restoreReply(turn: LiveTurn, activeTurn: NyxAgentConversation["active_t
       ? turn.state.messages.map((row) => row.id === reply.message_id ? message : row)
       : [...turn.state.messages, message],
   };
-  turn.replyCursor = reply.cursor;
+  turn.replyCursor = cursor;
+  turn.replyId = reply.message_id;
+  turn.missingReply = undefined;
+  if (recovery && cursor < recovery.throughCursor) {
+    recovery.firstMissingCursor = cursor + 1;
+    return true;
+  }
+  turn.recovery = undefined;
+  return false;
+}
+
+function applyLiveEvent(turn: LiveTurn, event: DirectTurnEvent) {
+  if (event.event === "message.started" && event.role === "assistant") {
+    turn.replyId = event.message_id;
+    turn.missingReply = undefined;
+  }
+  if ("block_id" in event) turn.streamBlockId = event.block_id;
+  if (event.event === "block.started" && turn.recovery &&
+    !turn.state.messages.some((row) => row.id === event.message_id)) {
+    // A block names its reply even when the preceding message.started was lost.
+    turn.missingReply = { messageId: event.message_id, blockId: event.block_id, cursor: event.cursor };
+  }
+  if (turn.recovery && event.event === "block.delta") {
+    withholdDelta(turn.recovery, event);
+    turn.state = { ...turn.state, lastCursor: event.cursor };
+    return;
+  }
+  turn.state = applyDirectTurnEvent(turn.state, event);
+  if (event.event === "block.started" || event.event === "block.delta" || event.event === "block.completed") {
+    // A full block repairs the text only if its message and block actually exist.
+    if (turn.recovery && (turn.missingReply ||
+      !turn.state.messages.some((row) => row.blocks.some((block) => block.block_id === event.block_id)))) {
+      turn.recovery.throughCursor = event.cursor;
+      return;
+    }
+    turn.replyCursor = event.cursor;
+    turn.recovery = undefined;
+  }
+}
+
+type TurnReplyKeys = { pending: string; replies: Map<string, string> };
+
+function liveReplies(turn: LiveTurn) {
+  return turn.state.messages.filter((message) =>
+    message.role === "assistant" && !turn.baseMessageIds.has(message.id));
+}
+
+function replyKeysForRows(
+  keys: TurnReplyKeys,
+  rows: readonly NyxAgentMessage[],
+  allowChangedId: boolean,
+): Map<string, string> {
+  const matches = new Map<string, string>();
+  const ordinary = rows.filter((row) => !row.voice && row.via !== "voice");
+  for (const row of ordinary) {
+    const key = keys.replies.get(row.id);
+    if (key) matches.set(row.id, key);
+  }
+  if (allowChangedId) {
+    const matchedKeys = new Set(matches.values());
+    const unmatchedKeys = [...new Set(keys.replies.values())].filter((key) => !matchedKeys.has(key));
+    const unmatchedRows = ordinary.filter((row) => !matches.has(row.id));
+    const key = keys.replies.size ? unmatchedKeys.length === 1 ? unmatchedKeys[0] : undefined : keys.pending;
+    if (key && unmatchedRows.length === 1) matches.set(unmatchedRows[0]!.id, key);
+  }
+  return matches;
 }
 
 function toolCalls(
@@ -95,6 +243,7 @@ function toolCalls(
       finishedAt: activity.ended_at ? Date.parse(activity.ended_at) : undefined,
       failure: activity.failure,
       ...(activity.memory_recovery ? { memoryRecovery: activity.memory_recovery } : {}),
+      ...(activity.service_outcome ? { serviceOutcome: activity.service_outcome } : {}),
       decision: activity.decision,
     })),
   };
@@ -202,10 +351,6 @@ export function contextResetCopy(reason: string | null | undefined): string {
   }
 }
 
-function active(row: NyxAgentConversation | undefined): boolean {
-  return Boolean(row?.active_turn);
-}
-
 class NyxAgentDeadlineError extends Error {
   constructor() {
     super("The connection was interrupted. The assistant may still be working.");
@@ -252,6 +397,8 @@ export class NyxAgentTransport {
   private historyApplied = new Map<string, number>();
   private consumedRetries = new Map<string, Set<string>>();
   private acceptedTurns = new Map<string, string>();
+  private endedTurns = new Map<string, Set<string>>();
+  private terminalOutcomes = new Map<string, { turnId: string; status: "completed_text" | "error" | "stopped" }>();
   private reviewCards = new Map<string, string>();
   private live = new Map<string, LiveTurn>();
   private requests = new Set<AbortController>();
@@ -261,8 +408,36 @@ export class NyxAgentTransport {
   private settledViews = new WeakMap<NyxAgentMessage, ChatMessage>();
   private liveViews = new WeakMap<LiveMessage, { id?: string; settled?: NyxAgentMessage; view: ChatMessage }>();
   private views = new Map<string, Map<string, ChatMessage>>();
+  private replyKeys = new Map<string, Map<string, TurnReplyKeys>>();
   /** Per reply: its folded decisions, kept by reference while unchanged. */
   private decisionViews = new Map<string, { key: string; rows: readonly NyxAgentAcknowledgement[] }>();
+
+  private rememberEndedTurn(id: string, turnId: string) {
+    const ended = this.endedTurns.get(id) ?? new Set<string>();
+    ended.add(turnId);
+    this.endedTurns.set(id, ended);
+  }
+
+  private withoutEndedTurn(conversation: NyxAgentConversation) {
+    const turn = conversation.active_turn;
+    return turn && this.endedTurns.get(conversation.id)?.has(turn.turn_id)
+      ? { ...conversation, active_turn: null } : conversation;
+  }
+
+  private rememberReplyKeys(id: string, turnId: string, live?: LiveTurn, additionalReplyId?: string) {
+    const turns = this.replyKeys.get(id) ?? new Map<string, TurnReplyKeys>();
+    const keys = turns.get(turnId) ?? { pending: live?.replyKey ?? turnReplyKey(id, turnId), replies: new Map<string, string>() };
+    for (const reply of live ? liveReplies(live) : []) {
+      if (keys.replies.has(reply.id)) continue;
+      keys.replies.set(reply.id, keys.replies.size ? `${keys.pending}:${reply.id}` : keys.pending);
+    }
+    if (additionalReplyId && !keys.replies.has(additionalReplyId)) {
+      keys.replies.set(additionalReplyId, keys.replies.size ? `${keys.pending}:${additionalReplyId}` : keys.pending);
+    }
+    turns.set(turnId, keys);
+    this.replyKeys.set(id, turns);
+    return keys;
+  }
 
   constructor() {
     subscribeAssistantIdentity(() => this.clear());
@@ -302,8 +477,11 @@ export class NyxAgentTransport {
     this.historyApplied.clear();
     this.consumedRetries.clear();
     this.acceptedTurns.clear();
+    this.endedTurns.clear();
+    this.terminalOutcomes.clear();
     this.reviewCards.clear();
     this.views.clear();
+    this.replyKeys.clear();
     this.decisionViews.clear();
     this.draftModel = "nyxagent/chat";
     this.changed();
@@ -331,7 +509,11 @@ export class NyxAgentTransport {
   /** The cached row for any thread, whichever agent it belongs to. */
   getConversation(id?: string): NyxAgentConversation | undefined {
     if (!id) return undefined;
-    return this.live.get(id)?.conversation ?? this.histories.get(id)?.conversation ?? this.index.get(id);
+    const live = this.live.get(id);
+    if (live && !live.terminal && !live.settled) return live.conversation;
+    const stored = this.histories.get(id)?.conversation;
+    const indexed = this.index.get(id);
+    return stored?.active_turn || !indexed?.active_turn ? stored ?? indexed ?? live?.conversation : indexed;
   }
 
   /** Drop locally held conversations when an agent is removed or access ends. */
@@ -346,8 +528,11 @@ export class NyxAgentTransport {
       this.histories.delete(row.id);
       this.consumedRetries.delete(row.id);
       this.acceptedTurns.delete(row.id);
+      this.endedTurns.delete(row.id);
+      this.terminalOutcomes.delete(row.id);
       this.reviewCards.delete(row.id);
       this.views.delete(row.id);
+      this.replyKeys.delete(row.id);
       this.interrupted.delete(row.id);
     }
     this.changed();
@@ -385,11 +570,8 @@ export class NyxAgentTransport {
   }
 
   isRunning(id?: string) {
-    return (
-      this.live.has(id ?? "draft") ||
-      active(id ? this.index.get(id) : undefined) ||
-      active(this.getHistory(id)?.conversation)
-    );
+    const live = this.live.get(id ?? "draft");
+    return Boolean(live && !live.terminal && !live.settled) || !!this.getActiveTurnId(id);
   }
 
   /** Every thread, or only one agent's threads when `agentId` is given. */
@@ -417,13 +599,19 @@ export class NyxAgentTransport {
     } while (cursor);
     if (mutationRevision !== this.mutationRevision) return this.getConversations(agentId);
     for (const [id, turn] of this.live) {
-      if (isNyxAgentConversationId(id) && (!agentId || turn.conversation.agent?.id === agentId)) {
+      if (!turn.terminal && !turn.settled && isNyxAgentConversationId(id) && (!agentId || turn.conversation.agent?.id === agentId)) {
         const current = rows.get(id);
         if (current) {
           turn.conversation = { ...turn.conversation, title: current.title, title_source: current.title_source };
         }
         rows.set(id, turn.conversation);
       }
+    }
+    for (const [id, row] of rows) {
+      const reconciled = this.withoutEndedTurn(row);
+      const previous = this.getConversation(id);
+      rows.set(id, reconciled !== row && previous?.active_turn
+        ? { ...reconciled, active_turn: previous.active_turn } : reconciled);
     }
     if (agentId) {
       // Replace only this agent's threads; other agents' rows stay as they are.
@@ -438,6 +626,7 @@ export class NyxAgentTransport {
 
   async history(id: string, beforeSeq?: number, reviewCard?: string | null) {
     const generation = this.identity();
+    const indexedTurnAtRequest = this.index.get(id)?.active_turn;
     const onError = [...this.historyReadObservers].map((observe) => observe(id));
     const request = (this.historyRequests.get(id) ?? 0) + 1;
     this.historyRequests.set(id, request);
@@ -484,8 +673,12 @@ export class NyxAgentTransport {
       if (!beforeSeq) return existing;
       page.conversation = existing.conversation;
       page.cma_operations = existing.cma_operations;
-    } else {
+    } else if (!beforeSeq || !existing) {
       this.historyApplied.set(id, request);
+    }
+    if (beforeSeq && existing) {
+      page.conversation = existing.conversation;
+      page.cma_operations = existing.cma_operations;
     }
     const optimisticTitle = this.pendingTitles.get(id);
     if (optimisticTitle !== undefined) {
@@ -495,27 +688,68 @@ export class NyxAgentTransport {
       page.conversation.active_turn = { ...page.conversation.active_turn, waiting_for_capacity: false, capacity_wait_note_origin: null };
     }
     const live = this.live.get(id);
-    const activeTurn = page.conversation.active_turn;
-    if (activeTurn) {
-      const previous = existing?.conversation.active_turn;
-      if (previous?.turn_id === activeTurn.turn_id && (previous.reply?.cursor ?? 0) > (activeTurn.reply?.cursor ?? 0)) {
-        activeTurn.reply = previous.reply;
+    const previousTurn = existing?.conversation.active_turn;
+    if (!beforeSeq && !page.conversation.active_turn) {
+      for (const observed of [previousTurn, indexedTurnAtRequest]) {
+        if (observed && (!live || live.terminal || live.streamTurnId !== observed.turn_id)) {
+          this.rememberEndedTurn(id, observed.turn_id);
+        }
       }
     }
+    const received = page.conversation;
+    page.conversation = this.withoutEndedTurn(received);
+    if (page.conversation !== received && previousTurn && !this.endedTurns.get(id)?.has(previousTurn.turn_id)) {
+      page.conversation.active_turn = previousTurn;
+    }
+    const checkpoint = page.conversation.active_turn;
+    const streamStillActive = !!live && !live.terminal && checkpoint?.turn_id === live.streamTurnId && !!live.streamTurnId;
+    if (checkpoint && previousTurn?.turn_id === checkpoint.turn_id &&
+      (previousTurn.reply?.cursor ?? 0) > (checkpoint.reply?.cursor ?? 0) &&
+      (!live || matchesLiveReply(live, previousTurn))) {
+      checkpoint.reply = previousTurn.reply;
+    }
     if (live) {
-      restoreReply(live, page.conversation.active_turn);
-      const turnId = live.state.activeTurn?.turnId ?? live.conversation.active_turn?.turn_id;
-      const candidate = settledInterruptedTurn(page, live.streamTurnId);
+      const matchingTurn = checkpoint && matchesLiveTurn(live, checkpoint) ? checkpoint : undefined;
+      if (matchingTurn && restoreReply(live, matchingTurn)) {
+        void this.history(id).catch(() => undefined);
+      }
+      const turnId = live.streamTurnId;
+      const keys = turnId ? this.rememberReplyKeys(id, turnId, live) : undefined;
+      const stored = page.messages.filter((message) =>
+        message.role === "assistant" && message.turn_id === turnId && !live.baseMessageIds.has(message.id));
+      const missingReplyId = live.missingReply?.messageId;
+      // Only a current idle page with the exact ordinary reply can settle a gap
+      // before a checkpoint has restored the missing start event.
+      const savedMissingReply = missingReplyId && !beforeSeq && !received.active_turn
+        ? stored.find((message) => message.id === missingReplyId && !message.voice && message.via !== "voice")
+        : undefined;
+      const matches = keys ? replyKeysForRows(keys, stored, !matchingTurn) : new Map<string, string>();
+      const activeKey = live.replyId && keys?.replies.get(live.replyId);
+      const active = stored.find((message) => matches.get(message.id) === activeKey && !!activeKey);
+      const matchedKeys = new Set(matches.values());
+      const allRepliesSaved = !!keys && [...keys.replies.values()].every((key) => matchedKeys.has(key));
+      const interrupted = settledInterruptedTurn(page, turnId);
+      // A saved earlier reply cannot end the reader for a later reply in the turn.
+      const candidate = missingReplyId ? savedMissingReply
+        : streamStillActive ? undefined
+        : allRepliesSaved && active ? active
+        : keys && keys.replies.size > 1 ? undefined
+        : findTurnReply(stored, turnId, live.replyId) ?? interrupted;
       const settled = candidate && !live.baseMessageIds.has(candidate.id) ? candidate : undefined;
       if (settled) {
+        if (keys && settled.turn_id === turnId) {
+          if (savedMissingReply) this.rememberReplyKeys(id, turnId, live, savedMissingReply.id);
+          else keys.replies.set(settled.id, activeKey || keys.pending);
+        }
         live.settled = settled;
+        if (turnId && settled.turn_id === turnId) this.rememberEndedTurn(id, turnId);
         live.controller.abort();
       }
       live.conversation = {
         ...live.conversation,
         title: page.conversation.title,
         title_source: page.conversation.title_source,
-        ...(activeTurn && (!turnId || activeTurn.turn_id === turnId) ? { active_turn: activeTurn } : {}),
+        ...(matchingTurn ? { active_turn: matchingTurn } : {}),
       };
     }
     // Preserve older pages during the running-turn poll and deduplicate by seq.
@@ -537,11 +771,22 @@ export class NyxAgentTransport {
       before_seq,
       messages: [...merged.values()].sort((a, b) => a.seq - b.seq),
     };
+    const outcome = this.terminalOutcomes.get(id);
+    if (outcome) {
+      const latestReply = history.messages.at(-1);
+      if ((checkpoint && checkpoint.turn_id !== outcome.turnId) ||
+        (latestReply && latestReply.turn_id !== outcome.turnId && history.messages.some((row) => row.turn_id === outcome.turnId && row.seq < latestReply.seq))) {
+        this.terminalOutcomes.delete(id);
+      }
+    }
     this.histories.set(id, history);
     const notice = this.interrupted.get(id);
     const settled = settledInterruptedTurn(history, notice?.turnId);
     if (settled && settled.error_code !== "turn_lost") this.interrupted.delete(id);
-    this.index.set(id, page.conversation);
+    const indexed = this.index.get(id);
+    const observedActive = indexed && this.withoutEndedTurn(indexed).active_turn;
+    this.index.set(id, !page.conversation.active_turn && observedActive
+      ? { ...page.conversation, active_turn: observedActive } : page.conversation);
     this.changed();
     return history;
   }
@@ -616,8 +861,11 @@ export class NyxAgentTransport {
     this.histories.delete(id);
     this.consumedRetries.delete(id);
     this.acceptedTurns.delete(id);
+    this.endedTurns.delete(id);
+    this.terminalOutcomes.delete(id);
     this.reviewCards.delete(id);
     this.views.delete(id);
+    this.replyKeys.delete(id);
     this.interrupted.delete(id);
     this.changed();
   }
@@ -653,6 +901,31 @@ export class NyxAgentTransport {
     return acknowledgement;
   }
 
+  /**
+   * Commit a locally decided proxy approval into cached thread history and
+   * fence slower pre-decision history polls from reverting it to pending.
+   */
+  recordApprovalDecision(
+    id: string,
+    requestId: string,
+    status: NonNullable<NyxAgentApproval["status"]>,
+  ) {
+    const request = (this.historyRequests.get(id) ?? 0) + 1;
+    this.historyRequests.set(id, request);
+    this.historyApplied.set(id, request);
+    const existing = this.histories.get(id);
+    if (!existing) return;
+    let updated = false;
+    const approvals = existing.approvals.map((row) => {
+      if (row.id !== requestId || row.status === status) return row;
+      updated = true;
+      return { ...row, status };
+    });
+    if (!updated) return;
+    this.histories.set(id, { ...existing, approvals });
+    this.changed();
+  }
+
   async stop(id: string) {
     this.identity();
     await assistantJson(`${path(id)}/stop`, { method: "POST" });
@@ -660,17 +933,16 @@ export class NyxAgentTransport {
   }
 
   /**
-   * The turn this page currently sees running, live or polled. Loaded
-   * history is authoritative, including its explicit idle state; the index is
-   * only a fallback before history loads, since a slower index page can land
-   * after a newer history snapshot.
+   * Prefer the local stream and the latest transcript. The index can announce
+   * a new turn before the next transcript read, and ended IDs are fenced in both.
    */
   getActiveTurnId(id?: string): string | undefined {
     const key = id ?? "draft";
-    const live = this.live.get(key)?.conversation.active_turn?.turn_id;
+    const stream = this.live.get(key);
+    const live = stream && !stream.terminal && !stream.settled ? stream.conversation.active_turn?.turn_id : undefined;
     if (live) return live;
-    const history = this.histories.get(key);
-    if (history) return history.conversation.active_turn?.turn_id ?? undefined;
+    const historical = this.histories.get(key)?.conversation.active_turn?.turn_id;
+    if (historical) return historical;
     return this.index.get(key)?.active_turn?.turn_id ?? undefined;
   }
 
@@ -682,7 +954,7 @@ export class NyxAgentTransport {
     const history = this.getHistory(id);
     const observedLive = this.live.get(id ?? "draft");
     const live = observedLive?.settled ? undefined : observedLive;
-    const conversation = live?.conversation ?? history?.conversation ?? this.index.get(id ?? "");
+    const conversation = id ? this.getConversation(id) : live?.conversation;
     let messages: ChatMessage[] = (history?.messages ?? []).map((message) => {
       const cached = this.settledViews.get(message);
       if (cached) return cached;
@@ -722,7 +994,7 @@ export class NyxAgentTransport {
     });
     // The live turn's tool activity arrives through the polled history metadata,
     // which the server records at the MCP boundary; the upstream stream is text only.
-    const liveTurnId = live?.state.activeTurn?.turnId ?? conversation?.active_turn?.turn_id;
+    const liveTurnId = live?.streamTurnId ?? live?.state.activeTurn?.turnId ?? conversation?.active_turn?.turn_id;
     const polledTurn = history?.conversation.active_turn;
     const liveActivity =
       polledTurn && (!liveTurnId || polledTurn.turn_id === liveTurnId)
@@ -734,88 +1006,116 @@ export class NyxAgentTransport {
     const turnStatus = conversation
       ? deriveTurnStatus({
           activeTurn: conversation.active_turn,
-          live: Boolean(live),
+          live: Boolean(live && !live.terminal),
           pendingApproval: Boolean(
             (history?.acknowledgements ?? []).some((row) => row.status === "pending")
-            || (history?.approvals ?? []).some((row) => !row.status || row.status === "pending"),
+            || (history?.approvals ?? []).some((row) => pendingChatApproval(row, Date.now())),
           ),
           retrying: Boolean(live?.retrying),
           interrupted: this.hasUnsettledInterruption(id) &&
             this.interrupted.get(id ?? "draft")?.turnId === liveTurnId,
         })
       : null;
+    const activeReplyId = live ? live.replyId : conversation?.active_turn?.reply?.message_id;
+    const currentKeys = liveTurnId ? this.rememberReplyKeys(id ?? "draft", liveTurnId, live, live ? undefined : activeReplyId) : undefined;
+    const keys = this.replyKeys.get(id ?? "draft");
+    const activeRenderKey = (activeReplyId ? currentKeys?.replies.get(activeReplyId) : undefined)
+      ?? currentKeys?.pending ?? live?.replyKey;
+    const savedRenderKeys = new Map<string, string>();
+    if (keys?.size && history) {
+      const candidates = new Map<string, NyxAgentMessage[]>();
+      for (const message of history.messages) {
+        if (message.role !== "assistant" || !keys.has(message.turn_id)) continue;
+        const rows = candidates.get(message.turn_id);
+        if (rows) rows.push(message);
+        else candidates.set(message.turn_id, [message]);
+      }
+      for (const [turnId, rows] of candidates) {
+        const identity = keys.get(turnId)!;
+        const matches = replyKeysForRows(identity, rows,
+          turnId !== polledTurn?.turn_id && (!live || turnId !== liveTurnId));
+        for (const [messageId, renderKey] of matches) savedRenderKeys.set(messageId, renderKey);
+      }
+      messages = messages.map((message) => {
+        const renderKey = savedRenderKeys.get(message.id);
+        return renderKey ? { ...message, renderKey } : message;
+      });
+    }
     if (live) {
       const settledMessages = new Map(
         (history?.messages ?? []).map((message) => [message.id, message]),
       );
-      messages = live.state.messages.map((message) => {
-        const streaming =
-          message.role === "assistant" && message === live.state.messages.at(-1);
-        const settled = settledMessages.get(message.id);
-        const settledView = settled && this.settledViews.get(settled);
-        if (!streaming && settledView) return settledView;
-        const cached = streaming ? undefined : this.liveViews.get(message);
-        if (cached && cached.id === id && cached.settled === settled) return cached.view;
-        const view: ChatMessage = {
-          actionOutcome: settled?.action_outcome,
-          recovery: settled?.recovery,
-          artifactDelivery: settled?.artifact_delivery && id ? {state: settled.artifact_delivery.state,count: settled.artifact_delivery.count,rejected: settled.artifact_delivery.rejected,recoveryAvailable: settled.artifact_delivery.recovery_available,messageSeq: settled.seq,conversationId: id,endpoint: `${path(id)}/messages/${encodeURIComponent(settled.id)}/artifact-delivery`} : undefined,
-          id: message.id,
-          role: settled?.role ?? message.role,
-          feedback: supportedFeedback(settled?.feedback),
-          errorCode: settled?.error_code ?? (streaming ? live.state.activeTurn?.error?.code : undefined),
-          error: streaming && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
-          channelDelivery: settled?.turn_metadata?.channel_delivery,
-          turnMetadata: streaming ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata
-            ? { attempts: settled.turn_metadata.attempts, capacityWaitMs: settled.turn_metadata.capacity_wait_ms } : undefined,
-          errorDetail: streaming && live.state.activeTurn?.error?.stage ? {
-            failureReason: live.state.activeTurn.turnMetadata?.failureReason,
-            attempts: live.state.activeTurn.error.attempts, capacityWaitMs: live.state.activeTurn.error.capacity_wait_ms,
-            stage: live.state.activeTurn.error.stage,
-            upstreamCode: live.state.activeTurn.error.upstream_error_code,
-            httpStatus: live.state.activeTurn.error.http_status,
-            upstreamRequestId: live.state.activeTurn.error.upstream_request_id,
-            responseId: live.state.activeTurn.error.response_id,
-            continuations: live.state.activeTurn.continuations ?? 0,
-            turnId: live.state.activeTurn.turnId ?? "",
-          } : undefined,
-          steering: settled?.steering,
-          continuation_of: settled?.continuation_of ?? message.continuation_of,
-          voice: settled?.voice,
-          via: settled?.via ?? (settled?.platform_origin ? "telegram" : null),
-          turnId: settled?.turn_id ?? (streaming ? live.state.activeTurn?.turnId ?? conversation?.active_turn?.turn_id : undefined),
-          content: message.blocks.map((block) => block.text).join("\n\n"),
-          timestamp: Date.parse(message.created_at),
-          status: streaming ? (live.state.activeTurn?.status === "failed" ? "error" : "streaming") : "complete",
-          ...(streaming ? { turnStatus } : {}),
-          ...(message.attachments?.length
-            ? images(id, message.attachments)
-            : streaming
-              ? liveActivity
-              : settledImages.get(message.id)),
-        };
-        if (!streaming) this.liveViews.set(message, { id, settled, view });
-        return view;
-      });
+      const optimistic = live.state.messages.filter((message) => !live.baseMessageIds.has(message.id))
+        .filter((message) => message.role === "user" || !savedRenderKeys.has(message.id));
+      const localUser = optimistic.find((message) => message.role === "user");
+      const matchingUser = (history?.messages ?? []).find((message) =>
+        message.role === "user" && !message.steering && !live.baseMessageIds.has(message.id) &&
+        (liveTurnId ? message.turn_id === liveTurnId :
+          localUser?.attachments?.length && message.text === localUser.blocks[0]?.text &&
+          localUser.attachments.every(({ id }) => message.attachments.some((attachment) => attachment.id === id))));
+
+      const additions = optimistic.filter((message) => message.role === "assistant" || !matchingUser)
+        .map((message) => {
+          const activeReply = message.role === "assistant" && message.id === activeReplyId;
+          const streaming = activeReply && !live.terminal;
+          const settled = settledMessages.get(message.id);
+          const settledView = settled && this.settledViews.get(settled);
+          if (!streaming && settledView) return settledView;
+          const cached = activeReply ? undefined : this.liveViews.get(message);
+          if (cached && cached.id === id && cached.settled === settled) return cached.view;
+          const view: ChatMessage = {
+            actionOutcome: settled?.action_outcome,
+            recovery: settled?.recovery,
+            artifactDelivery: settled?.artifact_delivery && id ? {state: settled.artifact_delivery.state,count: settled.artifact_delivery.count,rejected: settled.artifact_delivery.rejected,recoveryAvailable: settled.artifact_delivery.recovery_available,messageSeq: settled.seq,conversationId: id,endpoint: `${path(id)}/messages/${encodeURIComponent(settled.id)}/artifact-delivery`} : undefined,
+            id: message.id,
+            renderKey: message.role === "assistant" ? currentKeys?.replies.get(message.id) : undefined,
+            role: settled?.role ?? message.role,
+            feedback: supportedFeedback(settled?.feedback),
+            errorCode: settled?.error_code ?? (activeReply ? live.state.activeTurn?.error?.code : undefined),
+            error: activeReply && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
+            channelDelivery: settled?.turn_metadata?.channel_delivery,
+            turnMetadata: activeReply ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata
+              ? { attempts: settled.turn_metadata.attempts, capacityWaitMs: settled.turn_metadata.capacity_wait_ms } : undefined,
+            errorDetail: activeReply && live.state.activeTurn?.error?.stage ? {
+              failureReason: live.state.activeTurn.turnMetadata?.failureReason,
+              attempts: live.state.activeTurn.error.attempts, capacityWaitMs: live.state.activeTurn.error.capacity_wait_ms,
+              stage: live.state.activeTurn.error.stage,
+              upstreamCode: live.state.activeTurn.error.upstream_error_code,
+              httpStatus: live.state.activeTurn.error.http_status,
+              upstreamRequestId: live.state.activeTurn.error.upstream_request_id,
+              responseId: live.state.activeTurn.error.response_id,
+              continuations: live.state.activeTurn.continuations ?? 0,
+              turnId: live.state.activeTurn.turnId ?? "",
+            } : undefined,
+            steering: settled?.steering,
+            continuation_of: settled?.continuation_of ?? message.continuation_of,
+            voice: settled?.voice,
+            via: settled?.via ?? (settled?.platform_origin ? "telegram" : null),
+            turnId: settled?.turn_id ?? (message.role === "assistant" ? liveTurnId : undefined),
+            content: message.blocks.map((block) => block.text).join("\n\n"),
+            timestamp: Date.parse(message.created_at),
+            status: activeReply && live.state.activeTurn?.status === "failed" ? "error" : streaming ? "streaming" : "complete",
+            ...(streaming ? { turnStatus } : {}),
+            ...(message.attachments?.length
+              ? images(id, message.attachments)
+              : streaming
+                ? liveActivity
+                : settledImages.get(message.id)),
+          };
+          if (!activeReply) this.liveViews.set(message, { id, settled, view });
+          return view;
+        });
+      messages.push(...additions);
     }
-    if (live) {
-      for (const message of history?.messages ?? []) {
-        if (!message.steering || messages.some((m) => m.id === message.id)) continue;
-        const position = messages.findIndex((m) => m.status === "streaming");
-        const view = this.settledViews.get(message);
-        if (view) {
-          messages.splice(position < 0 ? messages.length : position, 0, view);
-        }
-      }
-    }
-    const running = Boolean(live || conversation?.active_turn);
+    const running = Boolean((live && !live.terminal) || conversation?.active_turn);
     const liveSettled = live?.state.activeTurn && ["completed", "failed", "cancelled"].includes(live.state.activeTurn.status);
-    if (running && !liveSettled && messages.at(-1)?.status !== "streaming") {
+    if (running && !liveSettled && !messages.some((message) => message.role === "assistant" && message.renderKey === activeRenderKey && activeRenderKey !== undefined)) {
       messages.push({
-        id: conversation?.active_turn?.reply?.message_id ?? `${conversation?.active_turn?.turn_id ?? "pending"}-assistant`,
-        turnId: conversation?.active_turn?.turn_id ?? live?.state.activeTurn?.turnId,
+        id: activeReplyId ?? `${liveTurnId ?? "pending"}-assistant`,
+        renderKey: activeRenderKey,
+        turnId: liveTurnId,
         role: "assistant",
-        content: conversation?.active_turn?.reply?.text ?? "",
+        content: live?.recovery ? "" : conversation?.active_turn?.reply?.text ?? "",
         timestamp: conversation?.active_turn ? Date.parse(conversation.active_turn.started_at) : Date.now(),
         status: "streaming",
         ...liveActivity,
@@ -825,18 +1125,58 @@ export class NyxAgentTransport {
     if ((conversation?.active_turn?.waiting_for_capacity || conversation?.active_turn?.capacity_wait_note_origin === "nyxid_system") && this.acceptedTurns.get(conversation.id) !== conversation.active_turn?.turn_id) {
       messages = messages.map((message) => message.status === "streaming" ? { ...message, waitingForCapacity: conversation.active_turn?.waiting_for_capacity, queued: conversation.active_turn?.queued, systemNote: conversation.active_turn?.capacity_wait_note_origin === "nyxid_system" ? "capacity_wait" : undefined, capacityWaitStartedAt: conversation.active_turn?.engine_request_started_at ?? conversation.active_turn?.capacity_wait_started_at, capacityWaitDeadline: conversation.active_turn?.capacity_wait_deadline } : message);
     }
+    const handoffs = new Map((history?.messages ?? []).flatMap(message => {
+      const handoff = message.turn_metadata?.machine_handoff;
+      return handoff && message.status === "completed" ? [[message.turn_id, handoff] as const] : [];
+    }));
+    if (liveTurnId && live?.machineHandoff) handoffs.set(liveTurnId, live.machineHandoff);
+    if (handoffs.size) {
+      messages = messages.flatMap((message): ChatMessage[] => {
+        const handoff = message.turnId && handoffs.get(message.turnId);
+        if (message.role !== "assistant" || !handoff) return [message];
+        return [message, {
+          id: `machine-handoff:${message.turnId}`, role: "system", timestamp: message.timestamp, status: "complete",
+          content: handoff.requested
+            ? translateUi("Waiting for you on {{machine}}", { machine: handoff.machine })
+            : translateUi("Paused while you control {{machine}}", { machine: handoff.machine }),
+        }];
+      });
+    }
     const resetAt = conversation?.context_reset_at;
     if (resetAt || live?.resetBeforeMessageId) {
       const timestamp = resetAt ? Date.parse(resetAt) : Date.now();
       const position = live?.resetBeforeMessageId
         ? messages.findIndex((message) => message.id === live.resetBeforeMessageId)
         : messages.findIndex((message) => message.timestamp > timestamp);
-      messages.splice(position < 0 ? messages.length : position, 0, {
+      const replyIndex = messages.findIndex((message) => message.renderKey === activeRenderKey && activeRenderKey !== undefined);
+      const fallback = live?.resetBeforeMessageId && replyIndex >= 0 ? replyIndex : messages.length;
+      messages.splice(position < 0 ? fallback : position, 0, {
         id: `nyxagent-context-reset:${id ?? "draft"}`,
         role: "system",
         content: contextResetCopy(conversation?.context_reset_reason),
         timestamp,
         status: "complete",
+      });
+    }
+    const notices = (history?.messages ?? []).flatMap((message) => {
+      const model = message.turn_metadata?.model_policy_notice;
+      return model === undefined ? [] : [{ turn: message.turn_id, at: Date.parse(message.created_at), model }];
+    });
+    const active = conversation?.active_turn;
+    if (active && conversation.policy_notice_at &&
+      !notices.some((note) => note.turn === active.turn_id) &&
+      Date.parse(conversation.policy_notice_at) >= Date.parse(active.started_at)) {
+      notices.push({ turn: active.turn_id, at: Date.parse(conversation.policy_notice_at), model: conversation.model });
+    }
+    for (const note of notices) {
+      const position = messages.findIndex((message) => message.timestamp >= note.at);
+      messages.splice(position < 0 ? messages.length : position, 0, {
+        id: `model-policy:${note.turn}`, role: "system", timestamp: note.at, status: "complete",
+        content: note.model
+          ? translateUi("{{model}} is unavailable. Auto chose the model for this turn.", {
+            model: modelDisplayName({ id: note.model, label: note.model }),
+          })
+          : translateUi("Your selected model is unavailable. Auto chose the model for this turn."),
       });
     }
     // Build a linear, exact-turn join. A settled decision folds into its
@@ -886,11 +1226,15 @@ export class NyxAgentTransport {
       const receipt: ChatMessage = {
         id: `nyxagent-approval:${approval.id}`,
         role: "system",
-        content: approval.summary,
+        content: formatApprovalHeadline({
+          serviceName: approval.service_name,
+          presentation: approval.presentation,
+          fallback: approval.summary,
+        }),
         timestamp: Date.parse(approval.created_at),
         status: "complete",
       };
-      if (!approval.status || approval.status === "pending") {
+      if (pendingChatApproval(approval, Date.now())) {
         pendingApprovals.push(receipt);
       } else {
         const position = messages.findIndex((message) => message.timestamp > receipt.timestamp);
@@ -918,11 +1262,11 @@ export class NyxAgentTransport {
       expectedTurnCount: messages.filter((message) => message.role === "user" && !message.steering).length,
       status: running
         ? "streaming"
-        : tail?.error_code === "cancelled"
+        : this.terminalOutcomes.get(id ?? "draft")?.status ?? (tail?.error_code === "cancelled"
           ? "stopped"
           : tail?.status === "failed"
             ? "error"
-            : "completed_text",
+            : "completed_text"),
     };
   }
 
@@ -958,6 +1302,7 @@ export class NyxAgentTransport {
     const baseMessages = this.histories.get(key)?.messages ?? [];
     const turn: LiveTurn = {
       baseMessageIds: new Set(baseMessages.map((message) => message.id)),
+      replyKey: `assistant-reply:${userMessageId}`,
       controller,
       conversation: this.index.get(key) ??
         this.histories.get(key)?.conversation ?? {
@@ -1105,6 +1450,13 @@ export class NyxAgentTransport {
             const event = nyxAgentEventSchema.parse(JSON.parse(payload));
             if (event.cursor <= turn.state.lastCursor) continue;
             if (event.event === "turn.status") {
+              if (turn.streamTurnId && turn.streamTurnId !== event.turn_id) {
+                turn.replyId = undefined;
+                turn.missingReply = undefined;
+                turn.streamBlockId = undefined;
+                turn.recovery = undefined;
+                turn.replyCursor = undefined;
+              }
               if (adopted && event.conversation_id !== key) {
                 throw new Error("Assistant conversation mismatch.");
               }
@@ -1117,6 +1469,7 @@ export class NyxAgentTransport {
                 onAdopt(key);
               }
               turn.streamTurnId = event.turn_id;
+              if (this.terminalOutcomes.get(key)?.turnId !== event.turn_id) this.terminalOutcomes.delete(key);
               if (event.engine_accepted) this.acceptedTurns.set(key, event.turn_id);
               const accepted = this.acceptedTurns.get(key) === event.turn_id;
               const previous = turn.conversation.active_turn?.turn_id === event.turn_id
@@ -1139,6 +1492,18 @@ export class NyxAgentTransport {
               this.index.set(key, turn.conversation);
             }
             if (!adopted) throw new Error("Assistant did not identify the conversation.");
+            const expectedCursor = turn.state.lastCursor + 1;
+            const gap = event.cursor > expectedCursor;
+            const startsRecovery = gap && !turn.recovery;
+            if (gap) {
+              if (turn.recovery) {
+                turn.recovery.throughCursor = event.cursor - 1;
+              } else {
+                turn.recovery = {
+                  firstMissingCursor: expectedCursor, throughCursor: event.cursor - 1, deltas: [], bufferedBytes: 0,
+                };
+              }
+            }
             if (event.event === "turn.notice" && event.code === "context_reset") {
               turn.resetBeforeMessageId = turn.state.messages.at(-1)?.id;
               this.changed();
@@ -1169,24 +1534,31 @@ export class NyxAgentTransport {
                 }
                 this.changed();
               }).catch(() => undefined);
+            } else if (startsRecovery || (event.event === "turn.notice" && event.code === "image_input_unavailable")) {
+              void this.history(key).catch(() => undefined);
             }
             if (event.event === "turn.notice" && event.code === "retrying") {
               turn.retrying = true;
             } else if (event.event !== "turn.notice") {
               turn.retrying = false;
             }
-            if (event.event === "turn.notice" && event.code === "image_input_unavailable") {
-              void this.history(key).catch(() => undefined);
-              this.changed();
-              continue;
-            }
-            turn.state = applyDirectTurnEvent(turn.state, event);
-            if (event.event === "block.started" || event.event === "block.delta" || event.event === "block.completed") {
-              turn.replyCursor = event.cursor;
-            }
-            this.changed();
+            applyLiveEvent(turn, event);
             if (event.event === "turn.completed") {
               terminal = true;
+              turn.terminal = event.status;
+              if (event.status === "completed") turn.machineHandoff = event.turn_metadata?.machine_handoff;
+              this.rememberEndedTurn(key, event.turn_id);
+              const history = this.histories.get(key);
+              this.terminalOutcomes.set(key, {
+                turnId: event.turn_id,
+                status: event.status === "cancelled" || event.error?.code === "cancelled" ? "stopped"
+                  : event.status === "failed" ? "error" : "completed_text",
+              });
+              turn.conversation = this.withoutEndedTurn(turn.conversation);
+              if (history) this.histories.set(key, { ...history, conversation: this.withoutEndedTurn(history.conversation) });
+              const indexed = this.index.get(key);
+              if (indexed) this.index.set(key, this.withoutEndedTurn(indexed));
+              this.changed();
               if (event.status === "failed" && event.error?.code !== "cancelled") {
                 reportFailure(undefined, event.error?.code ?? "other", event.turn_id);
               }
@@ -1195,6 +1567,7 @@ export class NyxAgentTransport {
               }
               break; // A terminal event owns the outcome, including trailing transport cleanup.
             }
+            this.changed();
           }
           if (terminal) break;
         }
@@ -1231,9 +1604,10 @@ export class NyxAgentTransport {
       streamError = error;
     } finally {
       this.requests.delete(controller);
-      if (generation === this.generation) {
+      if (generation === this.generation && this.live.get(key) === turn) {
         if (adopted) await this.history(key).catch(() => undefined);
-        this.current(generation);
+      }
+      if (generation === this.generation && this.live.get(key) === turn) {
         // Keep text already received if the connection fails between checkpoints.
         const history = this.histories.get(key);
         const activeTurn = history?.conversation.active_turn;

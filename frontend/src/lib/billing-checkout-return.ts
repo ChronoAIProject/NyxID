@@ -9,6 +9,14 @@ const recordSchema = z.object({
   expiresAt: z.number().finite(),
 });
 
+function navigationUuid(value: string) {
+  // Called only after UUID validation. Reconstruct from a fixed alphabet so
+  // caller data can contribute only navigation IDs, never arbitrary billing
+  // data. Preserve case for the existing v1 storage and identity comparisons.
+  const alphabet = "0123456789abcdefABCDEF-";
+  return Array.from(value, (character) => alphabet[alphabet.indexOf(character)]).join("");
+}
+
 /** Lago's configured return is /billing. Keep only navigation metadata in this
  * tab, bound to the signed-in person; never a payment or authorization decision. */
 export function rememberBillingCheckout(actorId: string | undefined, ownerId: string | undefined, presentation: "page" | "panel") {
@@ -17,7 +25,13 @@ export function rememberBillingCheckout(actorId: string | undefined, ownerId: st
     return;
   }
   try {
-    sessionStorage.setItem(KEY, JSON.stringify(recordSchema.parse({ actorId, ownerId, presentation, expiresAt: Date.now() + MAX_AGE_MS })));
+    const parsed = recordSchema.parse({ actorId, ownerId, presentation, expiresAt: Date.now() + MAX_AGE_MS });
+    sessionStorage.setItem(KEY, JSON.stringify({
+      actorId: navigationUuid(parsed.actorId),
+      ownerId: parsed.ownerId === undefined ? undefined : navigationUuid(parsed.ownerId),
+      presentation: parsed.presentation === "panel" ? "panel" : "page",
+      expiresAt: parsed.expiresAt,
+    }));
   } catch {
     if (ownerId) throw new Error("Allow session storage before continuing so payment returns to this organization's Billing view.");
   }

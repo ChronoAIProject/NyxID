@@ -1,5 +1,6 @@
 import "@/i18n";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { BillingTopUpHistory } from "./billing-topup-history";
 
@@ -37,4 +38,17 @@ it("shows the untaxed prepayment, refund and credit reversal without a tax line"
   expect(screen.getAllByText("Credits reversed: 20").length).toBeGreaterThan(0);
   expect(screen.queryByText(/Includes .* tax/)).not.toBeInTheDocument();
   expect(screen.getAllByRole("button", { name: "View purchase document" }).length).toBeGreaterThan(0);
+});
+
+it("returns focus to the period selector after choosing All time with the keyboard", async () => {
+  const user = userEvent.setup();
+  render(<BillingTopUpHistory presentation="panel" />);
+  const period = screen.getByRole("combobox", { name: "Top-up history period" });
+  period.focus();
+  await user.keyboard("{Enter}{End}");
+  const all = screen.getByRole("option", { name: "All time" });
+  await waitFor(() => expect(all).toHaveFocus());
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(screen.getByRole("combobox")).toHaveTextContent("All time"));
+  await waitFor(() => expect(screen.getByRole("combobox")).toHaveFocus());
 });

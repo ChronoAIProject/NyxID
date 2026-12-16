@@ -138,6 +138,7 @@ const failureReasonSchema = z.object({
   nyxid_error_code: z.number().int().nullish(),
 });
 const turnMetadataSchema = z.object({
+  desktop_handoff_turn_id: z.string().uuid().optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
   failure_reason: failureReasonSchema.nullish(),
@@ -275,6 +276,8 @@ export const cmaOperationSchema = z.object({
 });
 export type CmaOperation = z.infer<typeof cmaOperationSchema>;
 const historyApprovalSchema = z.object({
+  status: z.enum(["pending", "approved", "rejected", "expired"]).optional(),
+  decision_destination: z.literal("originating_owner_chat").nullish(),
   id: z.string(),
   service_name: z.string(),
   summary: z.string(),

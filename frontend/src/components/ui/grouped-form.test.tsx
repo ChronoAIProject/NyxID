@@ -128,3 +128,41 @@ it("names blocked drafts and restores saving for independent forms after recover
   await userEvent.click(screen.getByRole("button", { name: "Discard machine edits and reload" }));
   expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
 });
+
+it("toasts failed section names when a reviewed save does not clear a draft and blocks Enter on disabled forms", async () => {
+  const error = vi.spyOn(toast, "error");
+  const blocked = vi.fn().mockResolvedValue(undefined);
+  const failing = vi.fn().mockRejectedValue(new Error("Save failed"));
+  function Forms() {
+    const [invalid, setInvalid] = useState(true);
+    return (
+      <GroupedFormScope>
+        <form>
+          <input aria-label="Handle" defaultValue="小秘书" />
+          <GroupedFormActions
+            label="profile"
+            dirty
+            disabled={invalid}
+            changes={() => [{ label: "Name", before: "mia", after: "小秘书" }]}
+            save={blocked}
+            discard={vi.fn()}
+          />
+        </form>
+        <button type="button" onClick={() => setInvalid(false)}>Unblock</button>
+        <Draft name="grants" initiallyDirty save={failing} />
+        <GroupedFormBar />
+      </GroupedFormScope>
+    );
+  }
+  render(<Forms />);
+  await userEvent.click(screen.getByRole("textbox", { name: "Handle" }));
+  await userEvent.keyboard("{Enter}");
+  expect(screen.queryByRole("dialog", { name: "Review changes" })).toBeNull();
+  expect(blocked).not.toHaveBeenCalled();
+
+  await userEvent.click(screen.getByRole("button", { name: "Unblock" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(error).toHaveBeenCalledWith("Could not save profile and grants"));
+  error.mockRestore();
+});

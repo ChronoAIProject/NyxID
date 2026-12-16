@@ -565,6 +565,7 @@ async fn password_handler_keeps_default_gate_and_public_signup_does_not_touch_in
     let peer = ConnectInfo("127.0.0.1:1234".parse().unwrap());
     let request = |email: &str, code: Option<String>| {
         Json(RegisterRequest {
+            from_mobile: false,
             email: email.into(),
             password: crate::crypto::token::generate_random_token(),
             display_name: None,

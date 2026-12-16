@@ -353,6 +353,7 @@ names, and fails loudly for any missing or invalid schema. Service calls use
 `nyx__call_tool`; native meta-tools are called directly. The client reinitializes
 once on HTTP 404 or JSON-RPC session-expired -32002 only when a session was sent;
 a 404 during initialization is an `http_error`.
+Before exiting, `nyxid mcp call` and `nyxid mcp tools` make a best-effort request to end their MCP session.
 
 Calls wait indefinitely by default, matching proxy requests, with a 10-second
 connection timeout. `--timeout-secs` bounds the whole MCP exchange. A timeout
@@ -381,9 +382,9 @@ the repository's CI toolchain and debug-information setting to keep the large
 backend test binary's memory use bounded:
 
 ```sh
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server managed_execution_service
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server telnyx_platform_service
-CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.98.1 test --locked -j 1 -p nyxid --bin nyxid-server services::billing:: -- --test-threads=4
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server managed_execution_service
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server telnyx_platform_service
+CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo +1.100.1 test --locked -j 1 -p nyxid --bin nyxid-server services::billing:: -- --test-threads=4
 ```
 
 The managed lifecycle tests require transaction support and fail if MongoDB is

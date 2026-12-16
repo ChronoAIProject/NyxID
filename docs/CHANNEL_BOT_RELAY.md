@@ -183,7 +183,7 @@ The adapter's `Ingestion::Poll` and `CredentialResolution::OAuthConnection` hook
 
 [The DM events endpoint](https://docs.x.com/x-api/direct-messages/get-dm-events) does **not** support `since_id`. The adapter requests 100 `MessageCreate` events per page, follows `pagination_token` newest-first until the saved event ID (or an older ID) is reached, and emits the batch chronologically. Own-account messages are skipped. At onboarding it saves the newest existing ID without emitting history; empty accounts use an explicit empty baseline. At most ten pages (about 1,000 events) are walked. When that limit is reached before the cursor, the fetched batch is emitted chronologically and the cursor advances to its newest event after processing. Older DMs are skipped, with a persistent, locally authored `last_poll_notice` on the detail page and CLI; this does not count as an error or fail the bot. A processing error or a 429 before the bounded window completes retains the old cursor. X exposes only the last 30 days of events.
 
-The shared pipeline retains the existing webhook behavior, metadata-only message storage, routing, callback telemetry and touch semantics. X opts into the existing bot/platform/message-ID dedup hook. Overlapping completed batches are suppressed. Callback delivery retains the existing relay semantics: a stored message is not automatically redelivered after callback failure. This is not an exactly-once end-to-end delivery guarantee, and an interrupted provider reply may already have sent an earlier chunk.
+For a routed X DM, the poller requires atomic admission of the inbound metadata or evidence of an earlier commit for the same bot, owner and DM ID. An in-flight duplicate or lost admission fence without a confirmed commit leaves the batch incomplete. The poller keeps the old cursor and applies processing-error backoff. The next sweep can admit missing DMs while suppressing completed ones. Unrouted messages are skipped. A stored message is never automatically resent, even if a process exits between admission and callback or the callback outcome is uncertain.
 
 X can return HTTP 200 with both DM `data` and an `errors` array ([partial errors](https://docs.x.com/x-api/fundamentals/response-codes-and-errors#partial-errors)). An empty error array is a successful response. When DM events are present, errors limited to optional `user` or `media` expansions do not block those events; missing sender details and unavailable media use the normal normalization fallbacks. Errors about DM events, unclassified errors, malformed error arrays, and nonempty errors without any DM events still fail the poll and retain the cursor.
 
@@ -819,8 +819,11 @@ successful relay reply or connected relay WebSocket does not establish native
 CMA acceptance. The owner may choose **Retry native gateway now** in bot settings
 or agent details, or use NyxBot's `nyxid__retry_channel_gateway`. The human-only
 REST action is `POST /api/v1/assistant/nyxagent/channels/{id}/retry-native-gateway`;
-it preserves owner verification, live org-admin authority, gateway flag,
-idle-turn and release/drain fences, and limits attempts to once per ten minutes.
+it requires a first-party human with write access to the bot, preserves live
+org-admin authority, gateway flag, idle-turn and release/drain fences, and limits
+attempts to once per ten minutes. Owner verification is not required to retry
+Discord native intake (including organization-specialist bindings and bots that
+fell back before pairing), because changing transport grants no sender authority.
 Refusal leaves the relay in place; re-linking agents does not itself retry.
 The retained native source identity is diagnostic, not a transport selection:
 followed-thread answers admitted on the direct relay still use the relay.
@@ -968,7 +971,7 @@ Implement `PlatformAdapter` in `backend/src/services/channel_adapters/<platform>
 - `PlatformVerifySecrets` is a generic map of zeroizing secret values, with redacted Debug output. Its default builder decrypts only fields marked as webhook secrets; an adapter may override `build_verify_secrets`.
 - `webhook_policy` selects inline processing, immediate acknowledgment with background processing, or the existing challenge-only response. Lark/Feishu challenges remain inside authenticated `prepare_webhook`. `subscription_handshake` defaults to denial and handles GET protocols when supported.
 - `prepare_webhook` verifies and preprocesses raw payloads before normalization. WhatsApp filters app-wide events by the bot's Phone Number ID here. `reply_context` translates stored thread context into outbound metadata; `supports_reply_metadata` admits platform-native content without text.
-- `dedup_inbound_by_platform_message_id` defaults to false and selects the existing metadata lookup used by X. WhatsApp also opts into `atomic_inbound_admission`, which claims the bot/owner/message identity and commits inbound metadata in one transaction before dispatch. Keep deduplication off for platforms such as Telegram where edited messages legitimately reuse an ID.
+- `dedup_inbound_by_platform_message_id` defaults to false. WhatsApp, X, Messenger and Instagram use `atomic_inbound_admission` to commit the bot/owner/message claim together with inbound metadata before dispatch. On immediate-ACK webhooks this transaction runs in the background, so a crash can lose an acknowledged delivery before admission. X polling follows [Polling and message semantics](#polling-and-message-semantics). Keep message-ID deduplication off for platforms such as Telegram where edits legitimately reuse an ID.
 - The public `/api/v1/webhooks/channel/{platform}/{bot_id}` GET/POST handlers use these hooks. No new per-platform handler or generic pipeline branch is needed. Unknown platforms and OpenClaw return 404 on both methods; OpenClaw has its own integration path.
 - Mirror the registration fields in `frontend/src/lib/channel-platforms.ts`, extend the frontend platform type/schema and CLI options, and add normalization, verification, lifecycle, and reply tests. Callback payloads stay platform-independent.
 
@@ -1099,6 +1102,29 @@ NyxID resolves the live bot credential and calls the adapter's `fetch_attachment
 Webhook URLs are untrusted input even after parsing. Adapter allowlists, HTTPS/443, public DNS/IP checks, address pinning, and disabled redirects prevent SSRF. Credentials are never sent to a rejected host. Fetch errors use locally authored messages and never echo a URL. A debug record includes only message ID, index and byte count; downloads are not audited.
 
 ### Lark/Feishu posts and NyxBot ingestion
+
+The owner or a current organization admin can use a first-party human session
+to PATCH `/channel-bots/{id}` with one `forward_url` (default off, empty
+string clears it). Only relay sources accept forwarding. Native gateway
+sources receive events at the gateway. The URL requires public HTTPS, checked
+DNS at connection time and no redirects. The bot stores it encrypted and
+shows only its origin plus `/…`. The audit records actor, bot and host.
+Writes require [fleet readiness](SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
+Pulling `GET /open-apis/im/v1/messages` cannot enumerate private bot chats
+and would double API usage.
+
+After token and configured signature and encryption checks, NyxID answers
+`url_verification` locally. All other verified callbacks on this same route,
+including card actions if configured there, pass through unchanged. Separate
+callback routes are outside this contract. The POST copies the original
+bounded bytes (including encryption), content type and the three Lark
+timestamp, nonce and signature headers. No NyxID credentials are included.
+Within Lark's three-second response window the forward has a 2.5-second
+deadline. Only a 2xx acknowledges it. Lark retries failures and timeouts,
+so receivers deduplicate each event. Relay admission independently deduplicates
+the platform message and continues on forward failure. There is no forwarding
+queue or stored copy. [Listen-only](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
+is independent of forwarding.
 
 The adapter parses rich `post` title and content in document order: text, links,
 mentions, emotion, code and horizontal rules become bounded text; image and
@@ -1667,9 +1693,19 @@ canonical, `identity.channel_bot_id` is the stable internal Bot identity, and
 `identity.bot_username` is the current platform username/mailbox address when
 available. Usernames remain complete through 1,024 bytes; oversized values are
 omitted with `bot_username_omitted=true`. Editable labels/names are JSON-escaped
-display data bounded to 80 characters before encoding. Conversation kind, follow
-status, verified sender kind/classification and original-message eligibility are
-separate structured fields. This context grants no authority or ACL changes.
+display data bounded to 80 characters before encoding; control characters are
+removed from `display.sender_name` and whitespace is collapsed. On Discord
+(Gateway messages, interactions, and native gateway intake), sender display
+names prefer `global_name` and fall back to `username`; per-guild `member.nick`
+is not used. Conversation kind, follow
+status, verified sender kind/classification, original-message eligibility, and
+optional `sender.id` are separate structured fields. When available,
+`sender.id` is a stable, keyed, bot-scoped opaque value (`sender_<24 hex>`) so
+two senders sharing a display name or the same last four ID digits stay
+distinguishable without exposing raw platform user IDs. Contexts without
+`sender_id` (legacy rows or when the key is unavailable) omit `sender.id` and
+its guidance sentence; Meta async-watch lineage clears `sender_id` alongside
+display labels. This context grants no authority or ACL changes.
 
 An optional `source_message` contains the original native `platform_message_id`
 and `platform_chat_id`, with `platform_thread_id` when a native thread/topic is
@@ -1857,6 +1893,28 @@ flowchart TD
 
 ## API Endpoints
 
+### Re-registering a bot
+
+A first-party human registering a bot directly through `POST /channel-bots`
+can replace another owner's active user-supplied registration by proving live
+control. The shared limit is 20 attempts per actor per minute, including failed
+proofs. Lark and Feishu require a fresh tenant token from the submitted app ID
+and secret, Telegram requires getMe, Discord requires Bot-authenticated
+users/@me and Slack requires auth.test with a bot identity. The verified
+platform and remote ID identify the registration. Verification precedes lookup.
+A rejected credential reveals no registration state. Same-owner duplicates,
+tracked setup requests, managed installations, manager identities, OAuth
+connections and adapters without this proof retain their existing authority.
+
+The registration transaction rechecks the observed registration and capacity,
+retires its routes and NyxBot links, records [gateway release obligations](CHANNEL_EVENT_GATEWAY.md#nyxbot-gateway-retirement-and-recovery),
+and creates a new bot with fresh secrets and no inherited conversations,
+access or links. It records chained audit events for both owners. Previous
+owners receive a security notice through configured notification channels
+(organization administrators for organization ownership). Telegram webhook
+setup replaces the old webhook. A late delete must never remove its successor.
+Normal verification and recovery apply to a failed new webhook setup.
+
 ### Platform Discovery (authenticated)
 
 | Method | Path | Auth | Description |
@@ -1890,6 +1948,11 @@ relay Gateway diagnostics. The Channel Bots **Ingestion** column and cards show
 `Gateway connected`, `Gateway <state>`, or `Gateway` when no state is available
 (#2155); `webhook_registered` continues to describe only webhook registration.
 Other platforms retain their webhook registration or polling labels.
+
+Each bot card opens its details through a link named for the destination and bot.
+Delete is a separate sibling button with its own accessible name and confirmation
+dialog. Activating Delete keeps the user on the Channel Bots list.
+
 Each bot's `user_id` identifies its personal or organization owner. `scope=all`
 requires the same admin access as individual organization listings: member-only,
 viewer-only and revoked memberships do not contribute bots. Memberships pointing
@@ -1905,6 +1968,16 @@ Existing authentication requirements apply, including delegated `account:read`
 for metadata reads; this does not grant bot-management access to Agent Keys.
 
 ### Conversation Routes (authenticated, human-only)
+
+Studio shows the public Agent Key record ID alongside the key name in Add Route,
+the route list and route guest access. Operators can match an assigned key even
+when several keys share a name and platform.
+
+For bot routes, Last Message includes outbound replies and agent-initiated sends.
+The owner’s route list and detail return the later of the saved route timestamp
+and the newest retained message for that owner and route. A route with neither
+has a null `last_message_at`. New outbound history advances the saved timestamp
+so it survives normal message expiry.
 
 | Method | Path | Description |
 |---|---|---|
@@ -2152,7 +2225,7 @@ The only new surface is `POST /requests` for external creation and the response 
 Prerequisite for agent tool execution. Backend + frontend changes to properly render tool approvals.
 
 **Backend (modified):**
-- `backend/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
+- `nyxid-core/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
 - `backend/src/services/approval_service.rs` -- add `create_tool_approval_request()` function
 - `backend/src/handlers/approvals.rs` -- add `create_request` handler (`POST /requests`), new request/response types (`CreateToolApprovalRequest`, `CreateApprovalResponse`). Existing `get_request_by_id` adds optional `tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive` fields to `ApprovalRequestItem` (additive, no behavior change -- `null` for existing proxy approvals). Aevatar polls the existing `GET /requests/{id}` endpoint and checks for `"rejected"` status.
 - `backend/src/routes.rs` -- add `POST /requests` to approval routes
@@ -2191,15 +2264,15 @@ gantt
 ```
 
 **Backend (new):**
-- `backend/src/models/channel_bot.rs`
-- `backend/src/models/channel_conversation.rs`
-- `backend/src/models/channel_message.rs`
+- `nyxid-core/src/models/channel_bot.rs`
+- `nyxid-core/src/models/channel_conversation.rs`
+- `nyxid-core/src/models/channel_message.rs`
 - `backend/src/services/channel_platform.rs` (trait + types)
 
 **Backend (modified):**
-- `backend/src/models/mod.rs` -- register modules
+- `nyxid-core/src/models/mod.rs` -- register modules
 - `backend/src/services/mod.rs` -- register module
-- `backend/src/errors/mod.rs` -- new error variants (10000-10005)
+- `nyxid-core/src/errors/mod.rs` -- new error variants (10000-10005)
 - `backend/src/config.rs` -- new env vars
 - `backend/src/db.rs` -- new indexes
 
@@ -2517,7 +2590,11 @@ under **Bot → Privileged Gateway Intents** in the Discord Developer Portal.
 Verified applications need Discord approval. The bot-token field shows this
 step before submission. NyxID checks the current application with that token
 before saving a bot for the pending chat setup watch. The same link accepts
-a new submission after the owner enables the intent. Interactions-only setup
+a new submission after the owner enables the intent. Regular web and CLI Discord
+bot registrations (`POST /api/v1/channel-bots`) run the same `/applications/@me`
+check; when Message Content Intent is off, registration still succeeds (the bot
+works on interactions or the relay) and returns an additive `setup_warning` with
+Discord Developer Portal instructions. Interactions-only setup
 uses the ordinary bot credential check.
 
 Completion means the bot was saved successfully. Some platforms still need
@@ -2574,7 +2651,7 @@ Bot links have their own collection and terminal state transitions. The existing
 
 | Responsibility | Implementation |
 |---|---|
-| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../backend/src/models/channel_connect_link.rs) |
+| Stored link, token hash, encrypted direct receiver, and terminal event | [`models/channel_connect_link.rs`](../nyxid-core/src/models/channel_connect_link.rs) |
 | Owner checks, renewable claims, atomic bot association, completion, recovery, and delivery | [`services/channel_connect_link_service.rs`](../backend/src/services/channel_connect_link_service.rs) |
 | Request validation, public preview, human setup, and managed progress streaming | [`handlers/channel_connect_links.rs`](../backend/src/handlers/channel_connect_links.rs) |
 | Bot creation with an optional link claim | [`services/channel_bot_service.rs`](../backend/src/services/channel_bot_service.rs) |
@@ -2608,7 +2685,13 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 - X rate limits are honoured: a poll backs off until the reset; a refused reply is not retried.
 - `402` means the shared X app has run out of its own X API credits. Only an administrator can restore them. This is separate from NyxID credits; NyxID billing suspension is `billing_suspended`.
 
-**Health endpoints.** All reads are metadata only:
+**Health endpoints.** All reads are metadata only.
+
+Management diagnostics include `forward_last_success_at`,
+`forward_last_failure` (a fixed failure code) and
+`forward_consecutive_failures`. A successful forward resets the count.
+While the count is positive Health recommends `check_forward_url`.
+Replacing or clearing the address resets these diagnostics.
 
 | Method | Route | Access |
 | --- | --- | --- |
@@ -2618,7 +2701,7 @@ Polling remains a legacy DM-only fallback while `BILLING_ENABLED=false`. Paid de
 | GET | `/api/v1/admin/channel-bots/{id}/health` | Admin |
 | GET | `/api/v1/admin/channel-bots/webhook-rejections` | Admin; per-platform counters of unauthenticated rejections |
 
-CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action, and `nyxid channel-bot show <id>` appends the same block.
+CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended action for managers; Member and Viewer responses print only mode and status. `nyxid channel-bot show <id>` appends the same role-specific block and displays `-` for an omitted credential source.
 
 **Diagnostics.** Only authenticated deliveries write the bot row:
 - `last_inbound_at`/`last_inbound_source` and `last_webhook_at` are stamped after billing admission.
@@ -2629,6 +2712,22 @@ CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended 
 Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) never touch a bot. They are counted per platform in `channel_webhook_rejections`, with at most one write per platform and reason every 30 seconds on each replica.
 
 Verify and Resubscribe finish with a live read-only check: NyxID's callback must be a valid webhook in `GET /2/webhooks`, and every selected event must be subscribed with the bot's tag in `GET /2/activity/subscriptions`. A missing subscription persists `registered: false` with `subscription_missing` or `webhook_missing`. Missing platform webhook credentials on Resubscribe persist `webhook_unconfigured`.
+
+<a id="read-projections"></a>
+
+**Read projections.** Owner, organization Admin and both platform-admin Health
+routes (`GET /api/v1/admin/channel-bots` and
+`GET /api/v1/admin/channel-bots/{id}/health`) include the full management
+diagnostics and recovery advice. Diagnostic visibility is independent of
+`can_write`: platform admins retain the evidence with `can_write: false` because
+they cannot perform owner recovery actions. Member and Viewer user Health responses
+contain only `id`, `platform`, `label`, `platform_bot_username`, `user_id`, `mode`,
+`status`, `webhook_registered` and `can_write: false`. Stored errors, polling
+counters/timestamps, diagnostics, NyxBot setup/restore evidence and recovery advice
+are omitted. The web read-only detail shows the shared bot status; diagnostic and
+recovery cards require management rights. See [bot detail and list projections](chat/09-nyxbot-orchestrator.md#guest-settings-and-binding-recovery).
+The explicit `?org_id=` bot list reuses its resolved owner access to choose the
+projection; only a mixed-owner `?scope=all` page needs batch owner resolution.
 
 **Failure codes and actions.** One recommendation function (`services/channel_bot_health.rs`) serves Health, the `channel_bot_failed` audit and the owner notice:
 
@@ -2993,14 +3092,23 @@ CMA parked after 4014.
 Unloaded health facts retain their legacy recommendation: intake advice requires
 `discord::load`. The loader applies the same owner flag precedence as ingress;
 when `channel:discord-gateway` is off, direct bots report `interactions_only`
-with no intake error. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
+with no intake error unless an active direct channel carries
+`gateway_native_activation: discord_message_content_required`, in which case
+intake reports `state: message_content_required`,
+`code: discord_message_content_required`, `block_reason: message_content_required`,
+and a `verify` recommendation with Developer Portal instructions. Flag-on with unavailable serving readiness is a real block (activated roster warnings alone do not block socket acquisition or renewal)
 (`readiness_unavailable`). Loading uses at most seven batched reads independent
 of bot count: channels, releases and leases; two flag-resolution reads; and two
 fleet-readiness reads. Native-only lists skip relay flag/readiness reads.
 
 Adopting a native Discord binding sets the stored delivery status to
 `unconfirmed` and the error to `discord_native_intake_unconfirmed`, replacing
-any previous delivery error. After adoption, the delivery sweep writes this
+any previous delivery error, and clears any stored `discord_gateway_*`
+`diagnostics.failure_reason` in the same transaction. Health reads also ignore
+relay `discord_gateway_*` failure reasons whenever `discord_intake.receiving_side`
+is `native_gateway`, so stale relay diagnostics from earlier sessions or older
+replicas cannot hide native connection failures or mark a healthy native bot as
+needing attention. After adoption, the delivery sweep writes this
 diagnostic only when the stored delivery error is null, absent or intake-only.
 It preserves any unrelated delivery failure recorded after adoption.
 
@@ -3026,6 +3134,20 @@ folds it into the existing bot fence write.
 - `discord_native_intake_unconfirmed`: native intake owns the bot, but NyxID has
   no authenticated event for this hand-over. Check CMA intake; `selected` alone
   cannot make the bot healthy.
+- `discord_native_intake_blocked`: native intake owns the bot, and the stored
+  CMA `gateway_native_activation` state indicates CMA did not start the bot
+  (`capacity_exceeded`, `not_selected`, `admissions_paused`, `disabled`,
+  `routing_required`, or `provider_unavailable`) with no newer authenticated
+  native inbound. `state` is `not_started`, `block_reason` names the CMA state,
+  and Health returns a `contact_admin` recommendation explaining it. Like
+  `discord_native_connection_down`, the delivery sweep does not write this code
+  into stored `delivery_error`.
+- `discord_message_content_required`: native Discord selection was refused
+  because Message Content Intent is off. While no live relay connection is
+  confirmed (including when `channel:discord-gateway` is off), Health reports
+  `Needs attention` with Developer Portal and retry guidance, channel listings
+  preserve the specific `gateway_fallback_reason`, and the delivery sweep does
+  not write this code into stored `delivery_error`.
 - `discord_native_connection_down`: the existing native delivery sweep's
   bounded `GET /channels/{ref}` uses connection reports from a serving instance
   reporting an acquired lease. Released, lost, contended and unknown leases
@@ -3052,8 +3174,10 @@ folds it into the existing bot fence write.
 Channel listings expose `discord_intake` independently of delivery status. A
 stored delivery failure unrelated to intake takes precedence in the delivery
 fields over every native intake code. Otherwise, native intake advice sets the
-delivery status to `failing` for a down connection or `unconfirmed` for a
-binding awaiting its first authenticated event.
+delivery status to `failing` for a down connection, blocked native activation, or
+Message Content refusal, or `unconfirmed` for a binding awaiting its first
+authenticated event. Direct fallback listings preserve the specific
+`gateway_fallback_reason` for `discord_message_content_required`.
 
 The existing 30-second release sweep repairs up to ten stale direct setup rows
 per pass, rotating by its last repair check. It cleans only failed attempt keys

@@ -667,6 +667,10 @@ async fn telegram_manager_channel_unready_configuration_is_projected_without_lif
         .await
         .unwrap()
         .0;
+        let detail = match detail {
+            channel_bots::ChannelBotReadResponse::Management(detail) => detail,
+            _ => panic!("owner must receive management detail"),
+        };
         assert_eq!(detail.status, "failed");
         assert!(!detail.webhook_registered);
         assert!(
@@ -717,6 +721,10 @@ async fn telegram_manager_channel_unready_configuration_is_projected_without_lif
     .await
     .unwrap()
     .0;
+    let detail = match detail {
+        channel_bots::ChannelBotReadResponse::Management(detail) => detail,
+        _ => panic!("owner must receive management detail"),
+    };
     assert_eq!(detail.status, "failed");
     assert!(detail.connection.error.is_some());
     assert_eq!(
@@ -737,6 +745,10 @@ async fn telegram_manager_channel_unready_configuration_is_projected_without_lif
     .await
     .unwrap()
     .0;
+    let detail = match detail {
+        channel_bots::ChannelBotReadResponse::Management(detail) => detail,
+        _ => panic!("owner must receive management detail"),
+    };
     assert_eq!(detail.status, "active");
     assert!(detail.webhook_registered);
     assert!(detail.connection.error.is_none());
@@ -840,6 +852,10 @@ async fn telegram_manager_channel_get_me_failure_persists_safe_status_and_verify
     .await
     .unwrap()
     .0;
+    let detail = match detail {
+        channel_bots::ChannelBotReadResponse::Management(detail) => detail,
+        _ => panic!("owner must receive management detail"),
+    };
     assert_eq!(detail.status, "failed");
     assert!(!detail.webhook_registered);
     assert_eq!(detail.connection.error, saved.error);

@@ -18,6 +18,7 @@ const STEPS: &[&str] = &[
     "exact_readiness",
     "taxes_before_recovery",
     "model_recovery",
+    "model_resolution",
     "pool_recovery",
     "voice_recovery",
     "managed_recovery",
@@ -32,10 +33,12 @@ const STEPS: &[&str] = &[
     "settlement_recovery",
     "stripe_usage_periods",
     "stripe_purchases",
+    "country_tax",
     "topup_expiry",
     "service_prices",
     "model_prices",
     "sandbox_prices",
+    "sandbox_application",
     "machine_prices",
     "plan_repair",
     "taxes_after_prices",
@@ -125,6 +128,7 @@ fn decode(value: Option<Bson>) -> Checkpoint {
 
 pub(super) struct Pass {
     previous: Checkpoint,
+    wallet_after: Option<String>,
     // Only attempted steps appear. Drain/config skips cannot clear a failure or
     // count as another failure; a successful attempt resets its streak.
     outcomes: BTreeMap<&'static str, Option<(u32, Option<u64>)>>,
@@ -133,11 +137,21 @@ pub(super) struct Pass {
 
 impl Pass {
     pub(super) fn new(checkpoint: Option<Bson>) -> Self {
+        let previous = decode(checkpoint);
+        let wallet_after = match &previous {
+            Checkpoint::Current(state) => state.raw.get_str("wallet_after").ok().map(str::to_owned),
+            _ => None,
+        };
         Self {
-            previous: decode(checkpoint),
+            previous,
+            wallet_after,
             outcomes: BTreeMap::new(),
             usage_warming: false,
         }
+    }
+
+    pub(super) fn wallet_after(&mut self) -> &mut Option<String> {
+        &mut self.wallet_after
     }
 
     pub(super) fn observe<T>(&mut self, step: &'static str, result: AppResult<T>) -> AppResult<T> {
@@ -221,6 +235,11 @@ impl Pass {
             }
         };
         let mut fresh = previous.map_or_else(|| State::default().raw, |state| state.raw.clone());
+        if let Some(after) = &self.wallet_after {
+            fresh.insert("wallet_after", after.as_str());
+        } else {
+            fresh.remove("wallet_after");
+        }
         let mut failures = fresh.get_document("failures").cloned().unwrap_or_default();
         // Work from the complete prior map, so unrecognized names and additive
         // entry fields survive even when this holder clears its own failures.
@@ -257,7 +276,10 @@ impl Pass {
         if self.usage_warming && !fresh.contains_key("usage_warming_since") {
             clocks.insert("checkpoint.usage_warming_since", "$$NOW");
         }
-        if failures.is_empty() && !warming {
+        let has_extensions = fresh
+            .keys()
+            .any(|key| !matches!(key.as_str(), "version" | "failures"));
+        if failures.is_empty() && !warming && !has_extensions {
             let n = rows.delete_one(filter).await?.deleted_count;
             crate::services::shutdown::process().record_release("cluster", n);
             return Ok(n == 1);

@@ -241,7 +241,8 @@ async fn update_skills(
             "A complete recommendation list or clear_refs is required".into(),
         ));
     }
-    let committed = skills::commit(
+    let audit_actor = audit_service::AuditActor::from_auth_user(&auth);
+    let committed = skills::commit_with_skill_audit(
         &state.db,
         &id,
         &actor(&auth)?,
@@ -252,33 +253,14 @@ async fn update_skills(
         &Document::new(),
         None,
         None,
+        &audit_actor,
     )
     .await?;
-    if committed.changed {
-        audit_change(&state, &auth, &id, committed.revision, &body.request_id);
-    }
     Ok(Json(SkillsResponse::new(
         id,
         committed.revision,
         committed.state,
     )))
-}
-
-pub(crate) fn audit_change(
-    state: &AppState,
-    auth: &AuthUser,
-    id: &str,
-    revision: i64,
-    request_id: &str,
-) {
-    audit_service::log_for_user(
-        state.db.clone(),
-        auth,
-        "catalog_skills_updated",
-        Some(
-            serde_json::json!({"service_id": id, "skills_revision": revision, "request_id": request_id}),
-        ),
-    );
 }
 
 #[derive(Deserialize)]
@@ -296,7 +278,8 @@ async fn restore(
     Json(body): Json<RestoreRequest>,
 ) -> AppResult<Json<SkillsResponse>> {
     authorize(&state, &auth, grants::WRITE_SCOPE, Some(&id)).await?;
-    let committed = skills::commit(
+    let audit_actor = audit_service::AuditActor::from_auth_user(&auth);
+    let committed = skills::commit_with_skill_audit(
         &state.db,
         &id,
         &actor(&auth)?,
@@ -307,11 +290,9 @@ async fn restore(
         &Document::new(),
         Some(body.revision),
         None,
+        &audit_actor,
     )
     .await?;
-    if committed.changed {
-        audit_change(&state, &auth, &id, committed.revision, &body.request_id);
-    }
     Ok(Json(SkillsResponse::new(
         id,
         committed.revision,

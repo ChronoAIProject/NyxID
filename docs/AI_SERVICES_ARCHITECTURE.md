@@ -616,6 +616,13 @@ custom, gateway-URL and node-routed destinations retain their existing rules.
 
 ## Proxy Request Flow
 
+In HTTP and WebSocket paths, propagate the caller's User-Agent unless
+`UserService.custom_user_agent` or `DownstreamService.custom_user_agent`
+sets the service override. When neither the caller nor the service supplies a
+User-Agent, use `NyxID-Proxy/{version}`.
+Drop a configured legacy identity header named `User-Agent` so it cannot
+override that precedence.
+
 ```mermaid
 sequenceDiagram
     participant User as User / AI Agent
@@ -759,6 +766,8 @@ annotate their current service preview, while preserving the historical digest
 for false/absent flags.
 
 ## Adding a Service: User Flows
+
+Agent Keys can request a [hosted custom HTTP connection](API.md#third-party-connector-integration). Only a human can approve provisioning. The key's existing service permissions apply.
 
 ```mermaid
 flowchart TD

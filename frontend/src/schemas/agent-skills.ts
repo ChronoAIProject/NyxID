@@ -230,7 +230,7 @@ export const learningApprovalSchema = z.object({
   acknowledgement: z.object({ acknowledgement_id: z.string() }).optional(),
 });
 
-/** `GET /agents/{id}/skills/{skill_id}/preview`: the pinned version as the agent reads it. */
+/** Owner package preview from `GET /agents/{id}/skills/{skill_id}/preview`. */
 export const attachedSkillPreviewSchema = z.object({
   skill_id: z.string(),
   name: z.string(),
@@ -243,6 +243,12 @@ export const attachedSkillPreviewSchema = z.object({
   excerpt: z.string().default(""),
 });
 export type AttachedSkillPreview = z.infer<typeof attachedSkillPreviewSchema>;
+
+export const skillInstructionsSchema = z.object({
+  reference: agentSkillSchema,
+  author: z.object({ id: z.string().nullable(), name: z.string() }).nullable(),
+  files: z.array(z.object({ path: z.string(), size_bytes: z.number(), content: z.string().nullable() })),
+});
 
 export const agentSkillHistoryItemSchema = z.object({
   id: z.string(),

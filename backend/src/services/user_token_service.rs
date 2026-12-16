@@ -9281,3 +9281,18 @@ mod tests {
         assert_eq!(second.failed, 0);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn decrypted_provider_token_redaction_runs_without_mongodb() {
+    let dummy = "nyx1955-dummy-provider-token";
+    let value = DecryptedProviderToken {
+        token_type: "oauth".into(),
+        access_token: Some(dummy.to_owned().into()),
+        api_key: Some(dummy.to_owned().into()),
+    };
+    assert!(!format!("{value:?} {value:#?}").contains(dummy));
+}
+
+#[cfg(test)]
+crate::api_docs::secret_trait_tests::assert_not_impl!(DecryptedProviderToken, std::fmt::Display);

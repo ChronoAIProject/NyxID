@@ -29,6 +29,15 @@ updates:
       - frontend
     groups:
       npm-minor:
+        patterns:
+          - "*"
+        # Minor releases of these have needed code changes (new React Compiler
+        # lint rules, changed router behaviour), so they arrive as their own PRs
+        # instead of holding back the rest of the group.
+        exclude-patterns:
+          - eslint-plugin-react-hooks
+          - "@tanstack/react-router"
+          - "@tanstack/router-*"
         update-types:
           - minor
           - patch
@@ -59,6 +68,35 @@ updates:
     labels:
       - dependencies
       - mobile
+    # The Expo SDK pins these versions. Minor and major updates move with an
+    # Expo SDK upgrade (`npx expo install --fix`), not one package at a time.
+    # `expo-*` also matches the community expo-speech-recognition module; update
+    # that one by hand.
+    ignore:
+      - dependency-name: react
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-test-renderer
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native-reanimated
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native-worklets
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native-screens
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native-safe-area-context
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: react-native-svg
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: expo
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "expo-*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@expo/*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       mobile-minor:
         update-types:

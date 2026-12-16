@@ -531,8 +531,15 @@ pub async fn get_conversation(
     Path(conversation_id): Path<String>,
 ) -> AppResult<Json<ConversationItem>> {
     let actor = auth_user.user_id.to_string();
-    let (access, conversation) =
+    let (access, mut conversation) =
         resolve_conversation_owner(&state, &actor, &conversation_id, false).await?;
+    let owner_id = conversation.user_id.clone();
+    channel_routing_service::include_message_history_times(
+        &state.db,
+        &owner_id,
+        std::slice::from_mut(&mut conversation),
+    )
+    .await?;
     Ok(Json(
         route_item(&state, &conversation, access.can_write()).await,
     ))

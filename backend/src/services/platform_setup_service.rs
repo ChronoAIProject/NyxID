@@ -1801,6 +1801,7 @@ mod signup_journey_tests {
                 peer,
                 HeaderMap::new(),
                 Json(RegisterRequest {
+                    from_mobile: false,
                     email: email.clone(),
                     password: password.clone(),
                     invite_code: None,
@@ -1823,6 +1824,7 @@ mod signup_journey_tests {
                 peer,
                 HeaderMap::new(),
                 Json(RegisterRequest {
+                    from_mobile: false,
                     email: email.clone(),
                     password: password.clone(),
                     invite_code: None,
@@ -1854,6 +1856,7 @@ mod signup_journey_tests {
             peer,
             HeaderMap::new(),
             Json(RegisterRequest {
+                from_mobile: false,
                 email: email.clone(),
                 password: password.clone(),
                 invite_code: Some(invite.code),

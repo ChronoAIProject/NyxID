@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 pub(super) struct RoutingBehavior {
+    pub mutation_custody: AtomicBool,
+    pub channel_response_version: std::sync::Mutex<Option<Value>>,
+    pub channel_unacknowledged: AtomicBool,
     pub conflict: AtomicBool,
     pub unacknowledged: AtomicBool,
     pub wrong_version: AtomicBool,
@@ -111,6 +114,15 @@ async fn fixture() -> Fixture {
     .await;
     native_tests::native_flag(&state, true).await;
     crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+    crate::services::feature_flag_service::set_platform_override(
+        &state.db,
+        "channel:discord-gateway",
+        &crate::services::feature_flag_service::FlagTarget::User(OWNER.into()),
+        true,
+        OWNER,
+    )
+    .await
+    .unwrap();
     let discord = MockServer::start().await;
     crate::services::nyxbot_gateway_source::TEST_DISCORD_BASES
         .lock()
@@ -132,6 +144,276 @@ async fn fixture() -> Fixture {
         upstream,
         _discord: discord,
         _identity: identity,
+    }
+}
+
+async fn fresh_connect(f: &Fixture) -> (NyxbotChannel, LinkInstructions) {
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::channel_conversation::COLLECTION_NAME)
+        .delete_one(doc! {"_id":&f.row.route_id})
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .delete_one(doc! {"_id":&f.row.id})
+        .await
+        .unwrap();
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, OWNER)
+        .await
+        .unwrap();
+    Box::pin(connect(
+        &f.state,
+        OWNER,
+        None,
+        &f.row.channel_bot_id,
+        &agent,
+    ))
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_custody_fresh_setup_adopts_committed_versions() {
+    Box::pin(native_custody_fresh_setup_adopts_committed_versions_impl()).await;
+}
+
+async fn native_custody_fresh_setup_adopts_committed_versions_impl() {
+    let f = Box::pin(fixture()).await;
+    f.behavior.mutation_custody.store(true, Ordering::SeqCst);
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::channel_bot::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.row.channel_bot_id},
+            doc! {"$set":{"status":"pending_webhook","webhook_registered":false}},
+        )
+        .await
+        .unwrap();
+    let (saved, link) = Box::pin(fresh_connect(&f)).await;
+    let listing = channel_listing(&f.state, OWNER, false).await.unwrap();
+    assert_eq!(saved.transport, "gateway", "{listing}");
+    assert!(crate::services::nyxbot_gateway_source::ready(&saved));
+    assert_eq!(saved.gateway_version, Some(12));
+    assert!(saved.gateway_no_progress);
+    assert_eq!(
+        listing["channel_agents"][0]["discord_intake"]["receiving_side"],
+        "native_gateway"
+    );
+    assert_eq!(
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+            .count_documents(doc! {"channel_id":&saved.id,"native_drain_for":{"$exists":false}})
+            .await
+            .unwrap(),
+        0,
+        "adoption consumes the release only with its exact acknowledged version"
+    );
+    let writes = f.calls.lock().await;
+    assert_eq!(writes.iter().filter(|c| c.0 == "POST").count(), 1);
+    let versions: Vec<_> = writes
+        .iter()
+        .filter(|c| c.0 == "PUT")
+        .map(|c| {
+            (
+                c.1.ends_with("/routing"),
+                c.2["expected_version"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        vec![(true, 2), (false, 3), (false, 7), (true, 11)]
+    );
+    drop(writes);
+
+    // A real authenticated guild mention carries the one-time owner code.
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, path},
+    };
+    let text = format!("<@100> {}", link.code.as_str());
+    Mock::given(path("/channels/200"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id":"200","type":0,"guild_id":"300"})),
+        )
+        .mount(&f._discord)
+        .await;
+    Mock::given(path("/channels/200/messages/701"))
+        .and(header("authorization", "Bot test-discord-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"id":"701","channel_id":"200","type":0,
+            "author":{"id":"7","bot":false},"content":text,"mentions":[{"id":"100"}],
+            "mention_roles":[],"mention_everyone":false,"attachments":[]}),
+        ))
+        .mount(&f._discord)
+        .await;
+    let key = channel_key::open(&f.state.encryption_keys, &saved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        put_conversation(
+            State(f.state.clone()),
+            Path((saved.binding_id.clone().unwrap(), PARTITION.into())),
+            bearer(&key)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let mut request = native_tests::native_event(&saved, "701", &text);
+    request["event_context"]["activity"]["conversation"] =
+        json!({"kind":"group","id":"200","thread_id":null});
+    request["event_context"]["activity"]["kind"]["mentions_bot"] = json!(true);
+    for idempotency in ["custody-first", "custody-first", "custody-event-replay"] {
+        let response = respond(&f.state, &key, &request, idempotency).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_text(response).await.contains("response.completed"));
+    }
+    let linked = load_channel(&f.state, OWNER, &saved.id).await.unwrap();
+    assert_eq!(linked.owner_sender_ids, vec!["7"]);
+    assert!(linked.link_code_hash.is_none());
+    assert!(
+        linked
+            .gateway_intake
+            .as_ref()
+            .unwrap()
+            .last_inbound_at
+            .is_some()
+    );
+    let bot = channel_bot_service::get_bot(&f.state.db, &saved.channel_bot_id)
+        .await
+        .unwrap();
+    assert_eq!(bot.status, "active");
+    assert!(bot.diagnostics.last_inbound_at.is_some());
+    assert_eq!(
+        bot.diagnostics.last_inbound_source.as_deref(),
+        Some("native_discord_gateway")
+    );
+    assert_eq!(
+        f.state
+            .db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .count_documents(doc! {"event_type":"nyxbot_channel_owner_linked"})
+            .await
+            .unwrap(),
+        1
+    );
+    disconnect(&f.state, OWNER, &saved.id).await.unwrap();
+    assert!(
+        f.calls
+            .lock()
+            .await
+            .iter()
+            .any(|c| c.0 == "DELETE" && c.2["expected_version"] == "12")
+    );
+    assert!(
+        !crate::services::discord_gateway::transport::gateway_released(
+            &f.state.db,
+            &saved.channel_bot_id
+        )
+        .await
+        .unwrap(),
+        "confirmed delete still retains the native drain guard"
+    );
+}
+
+#[tokio::test]
+async fn native_custody_handoff_and_settings_persist_exact_committed_version() {
+    let f = Box::pin(fixture()).await;
+    f.behavior.mutation_custody.store(true, Ordering::SeqCst);
+    Box::pin(move_to_gateway(&f.state, &f.row)).await.unwrap();
+    let ready = load_channel(&f.state, OWNER, &f.row.id).await.unwrap();
+    assert!(crate::services::nyxbot_gateway_source::ready(&ready));
+    assert_eq!(ready.gateway_version, Some(12));
+    assert!(ready.gateway_no_progress);
+    f.state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id":&ready.id},
+            doc! {"$set":{"gateway_no_progress":false}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        chats::sync_gateway_groups(&f.state, &ready, true)
+            .await
+            .unwrap(),
+        None
+    );
+    let synced = load_channel(&f.state, OWNER, &ready.id).await.unwrap();
+    assert_eq!(synced.gateway_version, Some(17));
+    assert!(synced.gateway_no_progress);
+    disconnect(&f.state, OWNER, &ready.id).await.unwrap();
+    assert!(
+        f.calls
+            .lock()
+            .await
+            .iter()
+            .any(|c| c.0 == "DELETE" && c.2["expected_version"] == "17")
+    );
+}
+
+#[tokio::test]
+async fn native_custody_invalid_channel_ack_retains_original_release_fence() {
+    for version in [
+        Some(json!(3)),
+        Some(json!(2)),
+        Some(json!(0)),
+        Some(Value::Null),
+        None,
+    ] {
+        let f = Box::pin(fixture()).await;
+        f.behavior.mutation_custody.store(true, Ordering::SeqCst);
+        *f.behavior.channel_response_version.lock().unwrap() = version.clone();
+        f.behavior
+            .channel_unacknowledged
+            .store(version.is_none(), Ordering::SeqCst);
+        let (saved, _) = Box::pin(fresh_connect(&f)).await;
+        assert_eq!(saved.transport, "direct");
+        assert!(!crate::services::nyxbot_gateway_source::ready(&saved));
+        assert_eq!(
+            saved.gateway_native_activation_operation.as_deref(),
+            Some("channel_update")
+        );
+        let release = f
+            .state
+            .db
+            .collection::<bson::Document>(crate::models::nyxbot_gateway_release::COLLECTION_NAME)
+            .find_one(doc! {"channel_id":&saved.id,"native_drain_for":{"$exists":false}})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(release.get_i64("expected_version").unwrap(), 3);
+        assert_eq!(release.get_str("state").unwrap(), "review_required");
+        assert_eq!(
+            release.get_str("last_error").unwrap(),
+            "remote_version_changed"
+        );
+        let listing = channel_listing(&f.state, OWNER, false).await.unwrap();
+        assert_eq!(
+            listing["channel_agents"][0]["discord_intake"]["block_reason"],
+            "changed_version"
+        );
+        assert_eq!(
+            Box::pin(move_to_gateway(&f.state, &saved)).await,
+            Err("gateway_native_draining")
+        );
+        assert_eq!(
+            f.calls
+                .lock()
+                .await
+                .iter()
+                .filter(|c| c.0 == "POST")
+                .count(),
+            1
+        );
+        assert!(!f.calls.lock().await.iter().any(|c| c.0 == "DELETE"));
     }
 }
 

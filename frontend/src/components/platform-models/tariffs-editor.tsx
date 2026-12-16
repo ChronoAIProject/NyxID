@@ -30,6 +30,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { NativeSelect } from "@/components/ui/native-select";
 import { EditErrors, Field, PriceRows, SaveError } from "./shared";
+import { TokenPricePreview } from "@/components/admin-billing/token-price-preview";
 
 const objectJson = z.string().refine((s) => {
   try {
@@ -332,6 +333,7 @@ function TariffForm({
                   {...form.register(`components.${i}.credits_per_unit`)}
                   inputMode="decimal"
                 />
+                <TokenPricePreview metric={c.metric} value={c.credits_per_unit} />
               </Field>
               <Field title={translateUi("Maximum quantity")}>
                 <Input
@@ -518,7 +520,7 @@ export function TariffsEditor({
               </p>
             )}
           </div>
-          <PriceRows components={tariff.components} />
+          <PriceRows components={tariff.components} admin />
           <details className="p-4">
             <summary className="type-body cursor-pointer">{translateUi("Verification and bounds (private)")}</summary>
             <pre className="mt-3 overflow-auto type-code">

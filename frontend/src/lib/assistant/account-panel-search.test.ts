@@ -18,6 +18,15 @@ describe("account panel search", () => {
     expect(billingPanelSearch(panel)).toEqual(billingSearchSchema.parse(billing));
     expect(parseAccountPanelSearch({ panel: "billing", panelTab: "security", panelPeriod: "bad", panelAction: "bad", panelServices: "a" })).toEqual({ panel: "billing" });
   });
+  it.each(["service", "operation", "model", "agent", "layer", "metric"])("round-trips %s for both Billing routes", (usageGroup) => {
+    const panel = parseAccountPanelSearch({ panel: "billing", panelUsageGroup: usageGroup });
+    expect(panel.panelUsageGroup).toBe(usageGroup);
+    expect(billingPanelSearch(panel)).toEqual(billingSearchSchema.parse({ usageGroup }));
+  });
+  it.each([undefined, "unknown", "", ["model"], 1])("drops invalid Usage grouping %j", (usageGroup) => {
+    expect(billingSearchSchema.parse({ usageGroup }).usageGroup).toBeUndefined();
+    expect(parseAccountPanelSearch({ panel: "billing", panelUsageGroup: usageGroup })).toEqual({ panel: "billing" });
+  });
   it("preserves route-owned keys and mock through composition and removal", () => {
     const search = { panelOwnerId: "22222222-2222-4222-8222-222222222222", tab: "logins", machine: "n", mock: "1", panel: "billing", panelTab: "usage", panelPeriod: "7d", panelServices: ["a"], panelAction: "topup" };
     const parsed = withAccountPanelSearch((raw) => ({ tab: raw.tab, machine: raw.machine }))(search);

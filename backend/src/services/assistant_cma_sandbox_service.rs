@@ -18,8 +18,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::assistant_cma_gateway::{
-    CmaEventSnapshot, CmaGateway, CmaGatewayError, CmaSandbox, validate_idempotency_key,
-    validate_remote_id,
+    CmaEventSnapshot, CmaGateway, CmaGatewayError, CmaSandbox, credential_setup_deployment,
+    validate_idempotency_key, validate_remote_id,
 };
 use crate::{
     crypto::{
@@ -76,11 +76,29 @@ pub(super) async fn occupied(
             "The slot releases when CMA confirms the original request created nothing, or when its sandbox is confirmed retired."
         }
     };
+    let hint = match holding {
+        "live_sandbox" => {
+            "Create new Agents inside the existing NyxID Sandbox by passing its sandbox_id or workspace_id, or retire the existing Sandbox first."
+        }
+        "retiring" => {
+            "Wait for CMA to confirm retirement of this Sandbox before creating a new Sandbox."
+        }
+        "creation_unknown" => {
+            "Retry the original creation request with its original Idempotency-Key (or inspect/recover the held reservation) without deleting or reconnecting the CMA connection."
+        }
+        _ => {
+            "Wait for the in-progress Sandbox creation to finish, or retry the exact original request with its original Idempotency-Key."
+        }
+    };
     AppError::CmaSandboxSlotOccupied {
         message,
         details: Box::new(serde_json::json!({
-            "reservation_id": row.id, "holding": holding,
-            "created_at": row.created_at, "release_condition": release_condition,
+            "reservation_id": row.id,
+            "holding": holding,
+            "created_at": row.created_at,
+            "release_condition": release_condition,
+            "reason": OCCUPIED,
+            "hint": hint,
         })),
     }
 }
@@ -997,6 +1015,19 @@ pub struct SandboxCapacityDto {
     pub source: Option<SandboxCapacitySource>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxOrigin {
+    Nyxid,
+    Cma,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SandboxSetupRequirement {
+    CmaCredentials { login_url: String },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SandboxDto {
     pub id: String,
@@ -1004,7 +1035,10 @@ pub struct SandboxDto {
     pub cma_sandbox_id: Option<String>,
     pub generation: i64,
     pub occupies_account_slot: bool,
+    pub created_via: SandboxOrigin,
     pub cancel_creation_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup_requirement: Option<SandboxSetupRequirement>,
     pub admission_state: SandboxAdmissionState,
     pub status: SandboxObservationState,
     pub observation_state: SandboxObservationState,
@@ -1030,7 +1064,9 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
             cma_sandbox_id: row.cma_sandbox_id.clone(),
             generation: row.generation,
             occupies_account_slot: row.occupies_account_slot,
+            created_via: SandboxOrigin::Nyxid,
             cancel_creation_available: false,
+            setup_requirement: None,
             admission_state: row.admission_state,
             status: row.observation_state,
             observation_state: row.observation_state,
@@ -1063,7 +1099,62 @@ impl From<&AssistantCmaSandbox> for SandboxDto {
     }
 }
 
-fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
+impl SandboxDto {
+    pub fn from_linked(remote: &CmaSandbox, observed_at: DateTime<Utc>) -> Self {
+        let admission_state = match remote.state {
+            SandboxObservationState::Retiring => SandboxAdmissionState::Retiring,
+            SandboxObservationState::Retired => SandboxAdmissionState::Retired,
+            _ => SandboxAdmissionState::Associated,
+        };
+        Self {
+            id: remote.id.clone(),
+            label: remote
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "Sandbox".into()),
+            cma_sandbox_id: Some(remote.id.clone()),
+            generation: 1,
+            occupies_account_slot: false,
+            created_via: SandboxOrigin::Cma,
+            cancel_creation_available: false,
+            setup_requirement: None,
+            admission_state,
+            status: remote.state,
+            observation_state: remote.state,
+            resource_state: remote
+                .resource_state
+                .clone()
+                .unwrap_or_else(|| remote.state.as_str().into()),
+            machine_included: remote.machine_included,
+            cpu_millis: remote.cpu_millis,
+            memory_mib: remote.memory_mib,
+            capacity: SandboxCapacityDto {
+                cpu_millis: remote.cpu_millis,
+                memory_mib: remote.memory_mib,
+                source: remote.capacity_source,
+            },
+            last_observed: Some(observed_at),
+            last_activity_at: remote.last_activity_at,
+            retire_requested_at: None,
+            retired_at: remote.retired_at,
+            created_at: remote.created_at.unwrap_or(observed_at),
+            updated_at: remote
+                .updated_at
+                .or(remote.created_at)
+                .unwrap_or(observed_at),
+            billing: SandboxBillingDto {
+                provider: "cma",
+                cost_status: "unknown",
+                cost: None,
+                currency: None,
+                note: "Resource charges are managed by CMA. Pausing an environment or deleting an Agent does not confirm that all charges have stopped.",
+            },
+        }
+    }
+}
+
+fn creation_candidate(row: &AssistantCmaSandbox) -> bool {
     row.occupies_account_slot
         && row.cma_sandbox_id.is_none()
         && !matches!(
@@ -1073,20 +1164,51 @@ fn cancellation_candidate(row: &AssistantCmaSandbox) -> bool {
         && row.idempotency_key.is_some()
 }
 
-/// Reuse an already loaded journal row without changing recovery's database footprint.
-pub(crate) fn dto_with_creation(
+#[derive(serde::Deserialize)]
+struct CreationHints {
+    sandbox_ref_id: String,
+    cancellable: bool,
+    operation_id: Option<String>,
+    #[serde(default)]
+    waiting_for_cma_credentials: bool,
+    deployment_fingerprint: String,
+}
+
+fn project_creation(
+    row: &AssistantCmaSandbox,
+    hints: Option<&CreationHints>,
+    deployment: Option<&(String, String)>,
+) -> SandboxDto {
+    let mut dto = SandboxDto::from(row);
+    if let Some(hints) = hints {
+        dto.cancel_creation_available = hints.cancellable;
+        if hints.waiting_for_cma_credentials
+            && row.admission_state == SandboxAdmissionState::Creating
+            && row.operation_id.is_some()
+            && row.operation_id == hints.operation_id
+            && let Some((fingerprint, login_url)) = deployment
+            && *fingerprint == hints.deployment_fingerprint
+        {
+            dto.setup_requirement = Some(SandboxSetupRequirement::CmaCredentials {
+                login_url: login_url.clone(),
+            });
+        }
+    }
+    dto
+}
+
+pub(crate) async fn dto_with_creation(
+    db: &Database,
     row: &AssistantCmaSandbox,
     creation: &AssistantCmaCreation,
 ) -> SandboxDto {
-    let mut dto = SandboxDto::from(row);
-    dto.cancel_creation_available = cancellation_candidate(row)
+    let matches = creation_candidate(row)
         && creation.user_id == row.user_id
         && creation.cma_service_id == row.cma_service_id
         && creation.sandbox_ref_id == row.id
         && creation.sandbox_generation == row.generation
         && creation.creates_sandbox
         && row.idempotency_key.as_deref() == Some(creation.idempotency_key.as_str())
-        && creation.covered_key.is_some()
         && creation.path == "/api/v1/agents"
         && creation.cma_sandbox_id.is_none()
         && creation.cma_agent_id.is_none()
@@ -1094,50 +1216,68 @@ pub(crate) fn dto_with_creation(
             creation.submission_state.as_str(),
             "confirmed" | "confirmed_not_created"
         );
-    dto
+    if !matches {
+        return SandboxDto::from(row);
+    }
+    let hints = CreationHints {
+        sandbox_ref_id: row.id.clone(),
+        cancellable: creation.covered_key.is_some(),
+        operation_id: creation.operation_id.clone(),
+        waiting_for_cma_credentials: creation.waiting_for_cma_credentials,
+        deployment_fingerprint: creation.deployment_fingerprint.clone(),
+    };
+    let deployment = if hints.waiting_for_cma_credentials {
+        credential_setup_deployment(db, &row.user_id).await
+    } else {
+        None
+    };
+    project_creation(row, Some(&hints), deployment.as_ref())
 }
 
-/// Only local reference IDs leave this bounded lookup; no recovery material is projected.
-async fn cancellable_creations(
-    db: &Database,
-    rows: &[AssistantCmaSandbox],
-) -> AppResult<HashSet<String>> {
+/// One local journal projection per page, without keys or recovery material.
+async fn owner_dtos(db: &Database, rows: &[AssistantCmaSandbox]) -> AppResult<Vec<SandboxDto>> {
     let candidates: Vec<Document> = rows
         .iter()
-        .filter(|row| cancellation_candidate(row))
+        .filter(|row| creation_candidate(row))
         .map(|row| {
             doc! {
                 "user_id": &row.user_id, "cma_service_id": &row.cma_service_id,
                 "sandbox_ref_id": &row.id, "sandbox_generation": row.generation,
                 "creates_sandbox": true, "idempotency_key": row.idempotency_key.as_deref(),
-                "covered_key": {"$type": "string"}, "path": "/api/v1/agents",
+                "path": "/api/v1/agents",
+                "$or": [{"covered_key": {"$type":"string"}}, {"waiting_for_cma_credentials":true}],
                 "cma_sandbox_id": Bson::Null, "cma_agent_id": Bson::Null,
                 "submission_state": {"$nin": ["confirmed", "confirmed_not_created"]},
             }
         })
         .collect();
     if candidates.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(rows.iter().map(SandboxDto::from).collect());
     }
-    let creations: Vec<Document> = db
+    let creations: Vec<CreationHints> = db
         .collection(assistant_cma_creation::COLLECTION_NAME)
         .find(doc! {"$or": candidates})
-        .projection(doc! {"_id": 0, "sandbox_ref_id": 1})
+        .projection(doc! {
+            "_id": 0, "sandbox_ref_id": 1, "operation_id": 1, "deployment_fingerprint": 1,
+            "waiting_for_cma_credentials": 1, "cancellable":{"$eq":[{"$type":"$covered_key"},"string"]},
+        })
         .await?
         .try_collect()
         .await?;
-    Ok(creations
-        .into_iter()
-        .filter_map(|row| row.get_str("sandbox_ref_id").ok().map(str::to_owned))
+    let deployment = if creations.iter().any(|c| c.waiting_for_cma_credentials) {
+        credential_setup_deployment(db, &rows[0].user_id).await
+    } else {
+        None
+    };
+    let hints: BTreeMap<_, _> = creations.iter().map(|c| (&c.sandbox_ref_id, c)).collect();
+    Ok(rows
+        .iter()
+        .map(|row| project_creation(row, hints.get(&row.id).copied(), deployment.as_ref()))
         .collect())
 }
 
 pub(crate) async fn owner_dto(db: &Database, row: &AssistantCmaSandbox) -> AppResult<SandboxDto> {
-    let mut dto = SandboxDto::from(row);
-    dto.cancel_creation_available = cancellable_creations(db, std::slice::from_ref(row))
-        .await?
-        .contains(&row.id);
-    Ok(dto)
+    Ok(owner_dtos(db, std::slice::from_ref(row)).await?.remove(0))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1184,16 +1324,8 @@ pub async fn list(
             "occupies_account_slot": true,
         })
         .await? as usize;
-    let cancellable = cancellable_creations(db, &rows).await?;
     Ok(SandboxListDto {
-        sandboxes: rows
-            .iter()
-            .map(|row| {
-                let mut dto = SandboxDto::from(row);
-                dto.cancel_creation_available = cancellable.contains(&row.id);
-                dto
-            })
-            .collect(),
+        sandboxes: owner_dtos(db, &rows).await?,
         next_cursor,
         occupied,
         limit: 1,
@@ -1240,6 +1372,9 @@ pub async fn refresh_owner(
     Ok(observed)
 }
 
+const MAX_LINKED_SANDBOX_PAGES: usize = 10;
+const MAX_LINKED_SANDBOXES: usize = 50;
+
 pub async fn list_live(
     db: &Database,
     gateway: &dyn CmaGateway,
@@ -1267,7 +1402,154 @@ pub async fn list_live(
             }
         })
         .collect();
+    if cursor.is_none() && refresh.is_some() {
+        let service_id = match gateway.service_id(owner_id).await {
+            Ok(id) => Some(id),
+            Err(error) => {
+                let app_error = AppError::from(error);
+                if observation_unavailable(&app_error) {
+                    result.inventory_complete = false;
+                    None
+                } else {
+                    return Err(app_error);
+                }
+            }
+        };
+        if let Some(service_id) = service_id {
+            let mut filter = created_filter(owner_id);
+            filter.insert("cma_service_id", service_id);
+            filter.insert("cma_sandbox_id", doc! {"$type": "string"});
+            let tracked_docs: Vec<Document> = db
+                .collection::<Document>(COLLECTION_NAME)
+                .find(filter)
+                .projection(doc! {"_id": 0, "cma_sandbox_id": 1})
+                .await?
+                .try_collect()
+                .await?;
+            let tracked_remote_ids: HashSet<String> = tracked_docs
+                .into_iter()
+                .filter_map(|doc| doc.get_str("cma_sandbox_id").ok().map(str::to_owned))
+                .collect();
+            let now = Utc::now();
+            let mut linked = Vec::new();
+            let mut seen_remote_ids = HashSet::new();
+            let mut seen_cursors = HashSet::new();
+            let mut page_cursor: Option<String> = None;
+            let mut exhausted = false;
+            'pages: for _ in 0..MAX_LINKED_SANDBOX_PAGES {
+                let page = match gateway
+                    .list_sandboxes(owner_id, page_cursor.as_deref())
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        let app_error = AppError::from(error);
+                        if observation_unavailable(&app_error) {
+                            result.inventory_complete = false;
+                            exhausted = true;
+                            break 'pages;
+                        }
+                        return Err(app_error);
+                    }
+                };
+                for remote in page.items {
+                    if remote.state == SandboxObservationState::Retired
+                        || remote.retired_at.is_some()
+                        || tracked_remote_ids.contains(&remote.id)
+                        || !seen_remote_ids.insert(remote.id.clone())
+                    {
+                        continue;
+                    }
+                    if linked.len() >= MAX_LINKED_SANDBOXES {
+                        result.inventory_complete = false;
+                        exhausted = true;
+                        break 'pages;
+                    }
+                    linked.push(SandboxDto::from_linked(&remote, now));
+                }
+                match page.next_cursor {
+                    None => {
+                        exhausted = true;
+                        break 'pages;
+                    }
+                    Some(next) => {
+                        if !seen_cursors.insert(next.clone()) {
+                            result.inventory_complete = false;
+                            exhausted = true;
+                            break 'pages;
+                        }
+                        page_cursor = Some(next);
+                    }
+                }
+            }
+            if !exhausted {
+                result.inventory_complete = false;
+            }
+            result.sandboxes.extend(linked);
+        }
+    }
     Ok(result)
+}
+
+pub(crate) async fn verify_linked_sandbox(
+    gateway: &dyn CmaGateway,
+    owner_id: &str,
+    remote_id: &str,
+) -> AppResult<CmaSandbox> {
+    validate_remote_id(remote_id)?;
+    let remote = gateway
+        .get_sandbox_authority(owner_id, remote_id)
+        .await
+        .map_err(|error| match error {
+            CmaGatewayError::NotFound
+            | CmaGatewayError::ResourceNotOwned
+            | CmaGatewayError::UpstreamAuthorizationUnavailable => missing_creation(),
+            other => other.into(),
+        })?;
+    if remote.id != remote_id || remote.owner_id.as_deref() != Some(owner_id) {
+        return Err(missing_creation());
+    }
+    Ok(remote)
+}
+
+pub async fn detail_linked(
+    gateway: &dyn CmaGateway,
+    owner_id: &str,
+    remote_id: &str,
+) -> AppResult<SandboxDto> {
+    validate_remote_id(remote_id)?;
+    let remote = gateway
+        .get_sandbox(owner_id, remote_id)
+        .await
+        .map_err(|error| match error {
+            CmaGatewayError::NotFound
+            | CmaGatewayError::ResourceNotOwned
+            | CmaGatewayError::UpstreamAuthorizationUnavailable => {
+                AppError::NotFound("Sandbox not found".into())
+            }
+            other => other.into(),
+        })?;
+    if remote.id != remote_id || remote.owner_id.as_deref() != Some(owner_id) {
+        return Err(AppError::NotFound("Sandbox not found".into()));
+    }
+    Ok(SandboxDto::from_linked(&remote, Utc::now()))
+}
+
+pub async fn events_linked(
+    gateway: &dyn CmaGateway,
+    owner_id: &str,
+    remote_id: &str,
+    cursor: Option<&str>,
+) -> AppResult<CmaEventSnapshot> {
+    verify_linked_sandbox(gateway, owner_id, remote_id)
+        .await
+        .map_err(|error| match error {
+            AppError::NotFound(_) => AppError::NotFound("Sandbox not found".into()),
+            other => other,
+        })?;
+    Ok(gateway
+        .list_sandbox_events(owner_id, remote_id, cursor)
+        .await?)
 }
 
 pub async fn detail_live(
@@ -1325,25 +1607,17 @@ pub async fn update_label(
     owner_dto(db, &changed).await
 }
 
-/// Resolve an existing parent only through a durable NyxID creation record.
-/// A matching remote owner or ID cannot establish creation provenance.
-pub async fn resolve_created(
-    db: &Database,
-    gateway: &dyn CmaGateway,
-    owner_id: &str,
-    remote_id: &str,
-) -> AppResult<AssistantCmaSandbox> {
-    let row = find_created(db, gateway, owner_id, remote_id)
-        .await?
-        .ok_or_else(missing_creation)?;
-    observe(db, gateway, owner_id, &row.id, row.generation).await
+pub(crate) const MISSING_SANDBOX_MESSAGE: &str = "Sandbox not found";
+
+pub(crate) fn missing_creation() -> AppError {
+    AppError::NotFound(MISSING_SANDBOX_MESSAGE.into())
 }
 
-pub(super) fn missing_creation() -> AppError {
-    AppError::NotFound("Sandbox was not created through NyxID".into())
+pub(super) fn is_missing_creation(error: &AppError) -> bool {
+    matches!(error, AppError::NotFound(message) if message == MISSING_SANDBOX_MESSAGE)
 }
 
-pub(super) async fn find_created(
+pub(crate) async fn find_created(
     db: &Database,
     gateway: &dyn CmaGateway,
     owner_id: &str,
@@ -1553,6 +1827,7 @@ mod tests {
 
     struct FakeGateway {
         current: Mutex<CmaSandbox>,
+        listed: Mutex<Vec<CmaSandbox>>,
         timeout: AtomicBool,
         calls: Mutex<Vec<String>>,
         retirement_keys: Mutex<Vec<(String, String)>>,
@@ -1562,6 +1837,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 current: Mutex::new(remote_sandbox(SandboxObservationState::Ready)),
+                listed: Mutex::new(Vec::new()),
                 timeout: AtomicBool::new(false),
                 calls: Mutex::new(Vec::new()),
                 retirement_keys: Mutex::new(Vec::new()),
@@ -1587,6 +1863,15 @@ mod tests {
     impl CmaGateway for FakeGateway {
         async fn service_id(&self, _: &str) -> CmaResult<String> {
             Ok("cma-service".into())
+        }
+        async fn list_sandboxes(&self, _: &str, _: Option<&str>) -> CmaResult<CmaPage<CmaSandbox>> {
+            if self.timeout.load(Ordering::Relaxed) {
+                return Err(CmaGatewayError::Timeout);
+            }
+            Ok(CmaPage {
+                items: self.listed.lock().unwrap().clone(),
+                next_cursor: None,
+            })
         }
         async fn get_sandbox(&self, _: &str, id: &str) -> CmaResult<CmaSandbox> {
             self.calls.lock().unwrap().push(format!("get:{id}"));
@@ -1974,15 +2259,27 @@ mod tests {
             SandboxObservationState::Paused,
             SandboxObservationState::Ready,
         ] {
-            gateway.current.lock().unwrap().state = state;
+            let remote = remote_sandbox(state);
+            *gateway.current.lock().unwrap() = remote.clone();
+            *gateway.listed.lock().unwrap() = vec![remote];
             let listing = list_live(&db, &gateway, "owner", None).await.unwrap();
-            assert!(listing.sandboxes.is_empty());
+            assert_eq!(listing.sandboxes.len(), 1);
+            assert_eq!(listing.sandboxes[0].id, "remote-sandbox");
+            assert_eq!(listing.sandboxes[0].created_via, SandboxOrigin::Cma);
+            assert!(!listing.sandboxes[0].occupies_account_slot);
+            assert_eq!(listing.sandboxes[0].status, state);
             assert!(listing.inventory_complete);
             assert_eq!(listing.occupied, 0);
             assert!(!listing.conflict);
         }
+        assert!(
+            find_created(&db, &gateway, "owner", "remote-sandbox")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            resolve_created(&db, &gateway, "owner", "remote-sandbox").await,
+            observe(&db, &gateway, "owner", "remote-sandbox", 1).await,
             Err(AppError::NotFound(_))
         ));
         let keys = crate::test_utils::test_encryption_keys();
@@ -2059,17 +2356,17 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            super::super::assistant_cma_agent_service::require_bound(
-                &db,
-                &gateway,
-                "owner",
-                &external_agent_id,
-            )
-            .await
-            .is_err(),
-            "a legacy Agent without a generation must not bypass created-parent provenance"
-        );
+        // A linked Agent without a local generation resolves with no tracked parent,
+        // and still cannot spoof a NyxID-created parent once one is bound.
+        let (_, bound_parent) = super::super::assistant_cma_agent_service::require_bound(
+            &db,
+            &gateway,
+            "owner",
+            &external_agent_id,
+        )
+        .await
+        .unwrap();
+        assert!(bound_parent.is_none());
         assert!(list(&db, "owner", None).await.unwrap().sandboxes.is_empty());
         let parents = active_created(&db, "owner").await.unwrap();
         let parent_ids: Vec<_> = parents
@@ -2094,24 +2391,52 @@ mod tests {
             .await
             .unwrap();
         assert!(created.occupies_account_slot);
+        let associated = associate_created(
+            &db,
+            &gateway,
+            "owner",
+            &created.id,
+            created.generation,
+            "remote-sandbox",
+        )
+        .await
+        .unwrap();
+        assert_eq!(associated.cma_sandbox_id.as_deref(), Some("remote-sandbox"));
+        assert!(
+            matches!(
+                super::super::assistant_cma_agent_service::require_bound(
+                    &db,
+                    &gateway,
+                    "owner",
+                    &external_agent_id,
+                )
+                .await,
+                Err(AppError::Conflict(ref message)) if message == "cma_sandbox_generation_changed"
+            ),
+            "a generationless Agent must not bind to a NyxID-created parent"
+        );
         for row in &refs {
             let stored = db
                 .collection::<AssistantCmaSandbox>(COLLECTION_NAME)
                 .find_one(doc! {"_id":&row.id})
                 .await
-                .unwrap()
                 .unwrap();
-            assert!(!stored.occupies_account_slot);
-            assert_eq!(stored.source, row.source);
-            assert_eq!(stored.observation_state, row.observation_state);
-            assert_eq!(stored.retired_at, None);
+            if row.cma_sandbox_id.as_deref() == Some("remote-sandbox") {
+                assert!(stored.is_none(), "folded into created parent");
+            } else {
+                let stored = stored.unwrap();
+                assert!(!stored.occupies_account_slot);
+                assert_eq!(stored.source, row.source);
+                assert_eq!(stored.observation_state, row.observation_state);
+                assert_eq!(stored.retired_at, None);
+            }
         }
         assert_eq!(
             db.collection::<Document>(COLLECTION_NAME)
                 .count_documents(doc! {})
                 .await
                 .unwrap(),
-            4
+            3
         );
         db.drop().await.unwrap();
     }
@@ -2790,6 +3115,9 @@ mod tests {
             memory_mib: None,
             capacity_source: None,
             last_activity_at: None,
+            created_at: None,
+            updated_at: None,
+            retired_at: None,
         }
     }
 

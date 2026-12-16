@@ -1018,6 +1018,15 @@ impl PlatformAdapter for TelegramAdapter {
         credentials: &crate::services::channel_platform::BotCredentials<'_>,
     ) -> AppResult<BotIdentity> {
         let bot_token = credentials.token;
+        if bot_token.is_empty()
+            || !bot_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+        {
+            return Err(AppError::ValidationError(
+                "Invalid Telegram bot token".into(),
+            ));
+        }
         let url = format!("{}{bot_token}/getMe", self.base_url);
         let response = http.get(&url).send().await.map_err(|e| {
             AppError::ChannelPlatformError(format!(
@@ -1054,6 +1063,15 @@ impl PlatformAdapter for TelegramAdapter {
         let bot_id = result.get("id").and_then(|v| v.as_i64()).ok_or_else(|| {
             AppError::ChannelPlatformError("Telegram getMe response missing bot id".to_string())
         })?;
+        if bot_id <= 0
+            || result
+                .get("is_bot")
+                .is_some_and(|value| value.as_bool() != Some(true))
+        {
+            return Err(AppError::ChannelPlatformError(
+                "Telegram did not verify a bot identity".into(),
+            ));
+        }
 
         let username = result
             .get("username")
@@ -1776,6 +1794,8 @@ mod tests {
             app_secret_encrypted: None,
             lark_verification_token_encrypted: None,
             lark_encrypt_key_encrypted: None,
+            forward_url_encrypted: None,
+            forward_origin: None,
             public_key: None,
             status: "active".to_string(),
             is_active: true,

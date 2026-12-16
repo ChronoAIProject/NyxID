@@ -1,4 +1,8 @@
 //! Process-local health of the scheduled workers on this replica.
+pub(crate) mod capacity;
+pub(crate) mod metrics;
+pub(crate) mod requests;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::{
@@ -188,6 +192,8 @@ pub(crate) fn checkpoint(ok: bool) {
 }
 
 pub(crate) struct Jobs {
+    pub(crate) requests: Arc<requests::Requests>,
+    pub(crate) capacity: capacity::Capacity,
     pub(crate) turn_sweep: Job,
     pub(crate) schedules: Job,
     pub(crate) channel_polls: Job,
@@ -198,6 +204,8 @@ pub(crate) struct Jobs {
 impl Jobs {
     pub(crate) fn new(config: &AppConfig) -> Self {
         Self {
+            requests: Default::default(),
+            capacity: Default::default(),
             turn_sweep: Job::new(true),
             schedules: Job::new(true),
             channel_polls: Job::new(config.channel_poll_interval_secs > 0),

@@ -11,6 +11,52 @@ use crate::{
 use axum::{Router, routing::get};
 use mongodb::bson::doc;
 
+#[tokio::test(start_paused = true)]
+async fn direct_chunked_idle_timeout_reports_truncation_after_prefix() {
+    let state = crate::test_utils::test_app_state_no_db().await;
+    let chunks = futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+        b"partial",
+    ))])
+    .chain(futures::stream::pending());
+    let downstream =
+        reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
+    let status = StatusCode::OK;
+    let response = relay_response(
+        &state,
+        HttpResponseContext {
+            service_id: "direct".into(),
+            path: "cost".into(),
+            admission_origin: None,
+            model_request: None,
+            response_builder: Response::builder(),
+            status,
+            is_sse: false,
+            should_stream: should_stream_response(&downstream, status, false),
+            usage_context: None,
+            metered: MeteredProxyContext::disabled(),
+            request_body_len: 0,
+            resale_metric: None,
+            downstream_cancellation: CancellationToken::new(),
+            exchange_diagnostics: ProxyExchangeDiagnostics::new(
+                std::time::Instant::now(),
+                0,
+                None,
+                &Method::POST,
+                status,
+                "binary_stream",
+                &http::HeaderMap::new(),
+            ),
+        },
+        downstream,
+    )
+    .await
+    .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), "partial");
+    assert!(body.next().await.unwrap().is_err());
+    assert!(body.next().await.is_none());
+}
+
 fn oversized_completed_event() -> Vec<u8> {
     let event = serde_json::json!({
         "type": "response.completed",
@@ -134,7 +180,7 @@ async fn direct_stream_retains_oversized_usage_with_and_without_model_observatio
                 HttpResponseContext {
                     service_id: service_id.clone(),
                     path: "v1/responses".into(),
-                    nyxagent_admission: false,
+                    admission_origin: None,
                     model_request: request,
                     response_builder: Response::builder()
                         .status(status)
@@ -452,7 +498,7 @@ async fn setup_response_lifetime(end: SetupResponseEnd) {
                         HttpResponseContext {
                             service_id: service_id.clone(),
                             path: "v1/responses".into(),
-                            nyxagent_admission: false,
+                            admission_origin: None,
                             model_request: Some(request),
                             response_builder: Response::builder().status(200),
                             status: StatusCode::OK,

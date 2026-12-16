@@ -49,6 +49,13 @@ export async function mockDashboard(
   page: Page,
   options: { readonly enabledFeatures?: readonly string[] } = {},
 ) {
+  // A signed-in browser carries the presentation hint before the entry script
+  // runs. The mocked /users/me response still supplies its authenticated identity.
+  await page.addInitScript(() => {
+    const secure = location.protocol === "https:";
+    const name = secure ? "__Host-nyx_app_hint" : "nyxid_app_hint";
+    document.cookie = `${name}=1; Path=/; SameSite=Lax${secure ? "; Secure" : ""}`;
+  });
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
     let body: unknown = {};

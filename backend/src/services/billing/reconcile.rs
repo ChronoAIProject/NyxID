@@ -3,6 +3,7 @@ use crate::models::credits::Credits;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
@@ -21,7 +22,9 @@ use crate::services::coordination_service::{
 use super::lago_client::{LagoApi, LagoError, LagoErrorKind, LagoEvent};
 use super::reconcile_status::Pass;
 use super::reservation;
-use super::webhook;
+use super::sandbox_usage::{delivery, fleet, hold::WARNING_INTERVAL};
+
+mod wallet_refresh;
 
 pub(crate) const RECONCILE_LEASE: &str = "billing:reconcile";
 
@@ -58,7 +61,6 @@ tokio::task_local! {
 
 const PUSH_GRACE_SECS: i64 = 30;
 const MAX_RECONCILE_PUSH_BATCH: i64 = 100;
-const MAX_WALLET_REFRESH_BATCH: i64 = 100;
 pub(crate) const ACKED_RETENTION_DAYS: i64 = 30;
 
 #[derive(Clone)]
@@ -197,10 +199,12 @@ impl BillingReconciler {
         self
     }
 
+    #[cfg(test)]
     pub async fn run_once(&self) -> AppResult<ReconcileStats> {
         self.run_once_with_runtime(cluster_lease_runtime()).await
     }
 
+    #[cfg(test)]
     async fn run_once_with_runtime(
         &self,
         runtime: &ClusterLeaseRuntime,
@@ -209,10 +213,20 @@ impl BillingReconciler {
             .await
     }
 
+    #[cfg(test)]
     async fn run_once_with_shutdown(
         &self,
         runtime: &ClusterLeaseRuntime,
         shutdown: &crate::services::shutdown::Runtime,
+    ) -> AppResult<ReconcileStats> {
+        self.run_leased(runtime, shutdown, false).await
+    }
+
+    async fn run_leased(
+        &self,
+        runtime: &ClusterLeaseRuntime,
+        shutdown: &crate::services::shutdown::Runtime,
+        application_due: bool,
     ) -> AppResult<ReconcileStats> {
         let Some(_work) = shutdown.background() else {
             return Ok(ReconcileStats::default());
@@ -232,7 +246,13 @@ impl BillingReconciler {
         let mut report = Pass::new(checkpoint);
         let result = CONTINUE_RECONCILE
             .scope(Cell::new(true), async {
-                let pass = self.run_steps(&mut report, &token);
+                let pass = async {
+                    if application_due {
+                        self.run_sandbox_application(&mut report).await
+                    } else {
+                        self.run_steps(&mut report, &token).await
+                    }
+                };
                 tokio::pin!(pass);
                 // Passing a borrow keeps the pass alive when the house renewal
                 // runner drops its operation on loss. Do not drop a multi-write
@@ -290,6 +310,42 @@ impl BillingReconciler {
         report.result(result)
     }
 
+    async fn run_sandbox_application(&self, report: &mut Pass) -> AppResult<ReconcileStats> {
+        let stats = ReconcileStats::default();
+        if !self.config.billing_enabled || !self.config.sandbox_usage.debit_enabled() {
+            return Ok(stats);
+        }
+        if !report.observe(
+            "exact_readiness",
+            super::exact_migration::ready(&self.db).await,
+        )? {
+            return Ok(stats);
+        }
+        let mut billing = super::BillingService::new(self.db.clone(), self.config.clone());
+        billing.lago = self.lago.clone();
+        let mut deferred = false;
+        for _ in 0..32 {
+            if !continue_reconcile() {
+                break;
+            }
+            match billing.apply_sandbox_usage().await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => deferred = true,
+            }
+        }
+        report.observe(
+            "sandbox_application",
+            if deferred {
+                Err(AppError::BillingProviderUnavailable(
+                    "Sandbox usage application deferred".into(),
+                ))
+            } else {
+                Ok(stats)
+            },
+        )
+    }
+
     async fn run_steps(
         &self,
         report: &mut Pass,
@@ -342,6 +398,13 @@ impl BillingReconciler {
         report.record(
             "model_recovery",
             crate::services::platform_model_execution::recover(&self.db).await,
+        );
+        if !continue_reconcile() {
+            return Ok(stats);
+        }
+        report.record(
+            "model_resolution",
+            Box::pin(super::model_resolution::sweep(&self.db)).await,
         );
         if !continue_reconcile() {
             return Ok(stats);
@@ -473,7 +536,32 @@ impl BillingReconciler {
             }
             report.record(
                 "stripe_purchases",
-                super::purchases::reconcile(&self.db, lago.as_ref(), stripe).await,
+                super::purchases::reconcile(
+                    &self.db,
+                    lago.as_ref(),
+                    stripe,
+                    crate::services::audit_service::audit_chain_hmac_key().unwrap_or_default(),
+                )
+                .await,
+            );
+        }
+        if self.config.billing_country_tax.enabled
+            && continue_reconcile()
+            && let (Some(lago), Some(key)) = (
+                self.lago.as_deref(),
+                crate::services::audit_service::audit_chain_hmac_key(),
+            )
+        {
+            report.record(
+                "country_tax",
+                super::country_tax::reconcile_due(
+                    &self.db,
+                    lago,
+                    &self.config.billing_country_tax,
+                    key,
+                    self.config.billing_rate_cache_ttl_secs,
+                )
+                .await,
             );
         }
         if !continue_reconcile() {
@@ -535,15 +623,6 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        stats.service_price_syncs += report
-            .record(
-                "machine_prices",
-                runtime_billing.retry_machine_runtime_rates(4).await,
-            )
-            .unwrap_or_default();
-        if !continue_reconcile() {
-            return Ok(stats);
-        }
         report.record(
             "plan_repair",
             super::plan_sync::repair_other_plans(
@@ -585,11 +664,8 @@ impl BillingReconciler {
         if !continue_reconcile() {
             return Ok(stats);
         }
-        report.record(
-            "wallet_balances",
-            self.refresh_wallet_balances(lago.as_ref(), &mut stats)
-                .await,
-        );
+        self.refresh_wallet_balances_step(lago.as_ref(), &mut stats, report)
+            .await;
         if !continue_reconcile() {
             return Ok(stats);
         }
@@ -701,61 +777,6 @@ impl BillingReconciler {
         failures.finish(())
     }
 
-    /// Pull wallet balances from Lago into the local cache. Webhooks are the
-    /// primary balance signal, but deployments Lago cannot reach (or missed
-    /// deliveries) would otherwise never converge.
-    pub(super) async fn refresh_wallet_balances(
-        &self,
-        lago: &dyn LagoApi,
-        stats: &mut ReconcileStats,
-    ) -> AppResult<()> {
-        let wallets: Vec<Document> = self
-            .db
-            .collection::<Document>(BILLING_WALLET)
-            .find(doc! {})
-            .sort(doc! { "balance_synced_at": 1 })
-            .limit(MAX_WALLET_REFRESH_BATCH)
-            .await?
-            .try_collect()
-            .await?;
-
-        let mut failures = super::recovery_batch::Failures::default();
-        for raw in wallets {
-            if !continue_reconcile() {
-                break;
-            }
-            failures
-                .unit(async {
-                    let wallet: BillingWallet = super::recovery_batch::decode(&raw)?;
-                    match webhook::provider_effective_balance(lago, &wallet).await {
-                        Ok(balance_credits) => {
-                            // No write has begun; a lost pass can discard this read.
-                            if !continue_reconcile() {
-                                return Ok(());
-                            }
-                            if webhook::refresh_wallet_balance(&self.db, &wallet, balance_credits)
-                                .await?
-                                .is_some()
-                            {
-                                stats.wallet_balance_refreshes += 1;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                owner_id = %wallet.owner_id,
-                                error = %error,
-                                "Billing wallet balance refresh from Lago failed"
-                            );
-                            return Err(error);
-                        }
-                    }
-                    Ok(())
-                })
-                .await;
-        }
-        failures.finish(())
-    }
-
     async fn abandon_unforwarded_reserved(&self) -> AppResult<u64> {
         let cutoff =
             Utc::now() - Duration::seconds(self.config.billing_reservation_abandon_secs as i64);
@@ -769,17 +790,30 @@ impl BillingReconciler {
             tracing::warn!(error = %error, "usage delivery receipt repair deferred");
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
+        let mut filter = doc! {
+            "status": "finalized",
+            "released": true,
+            "lago_acked": false,
+            "wallet_id": { "$ne": null },
+            "quantity": { "$ne": null },
+            "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
+        };
+        let mut allow_raw = false;
+        if self.config.sandbox_usage.debit_enabled() {
+            match fleet::require_raw_financial_fleet(&self.db).await {
+                Ok(()) => allow_raw = true,
+                Err(error) => {
+                    tracing::warn!(%error, "Raw Sandbox delivery waits for fleet readiness")
+                }
+            }
+        }
+        if !allow_raw {
+            filter.insert("$nor", vec![delivery::raw_usage_filter()]);
+        }
         let rows: Vec<Document> = self
             .db
             .collection::<Document>(USAGE_METER)
-            .find(doc! {
-                "status": "finalized",
-                "released": true,
-                "lago_acked": false,
-                "wallet_id": { "$ne": null },
-                "quantity": { "$ne": null },
-                "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
-            })
+            .find(filter)
             .sort(doc! { "updated_at": 1 })
             .limit(MAX_RECONCILE_PUSH_BATCH)
             .await?
@@ -802,6 +836,7 @@ impl BillingReconciler {
                     let row: UsageMeterRow = super::recovery_batch::decode(&raw)?;
                     if row.funding.as_ref().is_some_and(|funding| {
                         funding.settled
+                            && !delivery::is_raw_origin(&row)
                             && funding.lago_billable_quantity_micros.unwrap_or_default() <= 0
                     }) {
                         mark_lago_acked(&self.db, &row.id).await?;
@@ -959,34 +994,94 @@ impl BillingReconciler {
     }
 }
 
+const SANDBOX_APPLICATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static RECONCILE_PASSES: tokio::sync::mpsc::UnboundedSender<(
+        bool,
+        tokio::sync::oneshot::Sender<()>,
+    )>;
+}
+
+pub(super) fn warn_reconcile_failure(
+    last_application_warning: &mut Option<(String, Instant)>,
+    application_due: bool,
+    error: &AppError,
+    now: Instant,
+) {
+    if application_due {
+        let message = error.to_string();
+        if last_application_warning
+            .as_ref()
+            .is_some_and(|(last_message, last_at)| {
+                *last_message == message
+                    && now.saturating_duration_since(*last_at) < WARNING_INTERVAL
+            })
+        {
+            return;
+        }
+        *last_application_warning = Some((message, now));
+    }
+    tracing::warn!(error = %error, application_due, "Billing reconcile sweep failed");
+}
+
+pub(super) async fn run_reconcile_worker(
+    reconciler: BillingReconciler,
+    interval_secs: u64,
+    job: crate::services::job_health::Job,
+    shutdown: crate::services::shutdown::Runtime,
+) {
+    use tokio::time::{MissedTickBehavior, interval};
+    let mut maintenance = interval(std::time::Duration::from_secs(interval_secs));
+    let mut application = interval(SANDBOX_APPLICATION_INTERVAL);
+    maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    application.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_application_warning = None;
+    loop {
+        let (work, application_due) = tokio::select! {
+            biased;
+            work = job.tick(&shutdown, &mut maintenance) => (work, false),
+            work = job.tick(&shutdown, &mut application),
+                if reconciler.config.billing_enabled && reconciler.config.sandbox_usage.debit_enabled()
+                => (work, true),
+        };
+        let Some(_work) = work else { break };
+        let pass = reconciler.run_leased(cluster_lease_runtime(), &shutdown, application_due);
+        if let Err(error) = job.observe(pass).await {
+            warn_reconcile_failure(
+                &mut last_application_warning,
+                application_due,
+                &error,
+                Instant::now(),
+            );
+        }
+        #[cfg(test)]
+        if let Ok(Ok(acknowledged)) = RECONCILE_PASSES.try_with(|passes| {
+            let (acknowledge, acknowledged) = tokio::sync::oneshot::channel();
+            passes
+                .send((application_due, acknowledge))
+                .map(|()| acknowledged)
+        }) {
+            let _ = acknowledged.await;
+        }
+    }
+}
+
 pub(crate) fn spawn_reconcile_worker(
     reconciler: BillingReconciler,
     interval_secs: u64,
     job: crate::services::job_health::Job,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if interval_secs == 0 {
-        return None;
-    }
-
-    Some(
-        crate::services::shutdown::process().spawn_worker(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The first tick fires immediately so a fresh deploy has rate-cache
-            // rows and wallet balances before the first billable request.
-            loop {
-                let Some(_work) = job
-                    .tick(&crate::services::shutdown::process(), &mut interval)
-                    .await
-                else {
-                    break;
-                };
-                if let Err(error) = job.observe(reconciler.run_once()).await {
-                    tracing::warn!(error = %error, "Billing reconcile sweep failed");
-                }
-            }
-        }),
-    )
+    let shutdown = crate::services::shutdown::process();
+    (interval_secs > 0).then(|| {
+        shutdown.spawn_worker(run_reconcile_worker(
+            reconciler,
+            interval_secs,
+            job,
+            shutdown.clone(),
+        ))
+    })
 }
 
 pub fn decide_lago_push(
@@ -1173,6 +1268,7 @@ mod tests {
     pub(super) fn billing_enabled_config() -> crate::config::AppConfig {
         crate::config::AppConfig {
             billing_enabled: true,
+            sandbox_usage: Default::default(),
             billing_allocations_enabled: false,
             billing_stripe_purchases: None,
             ..test_app_config()

@@ -13,6 +13,11 @@ export const BILLING_USAGE_PERIODS = [
 
 export type BillingUsagePeriod = (typeof BILLING_USAGE_PERIODS)[number];
 
+export const billingUsageGroupSchema = z.enum([
+  "service", "operation", "model", "agent", "layer", "metric",
+]);
+export type BillingUsageGroup = z.infer<typeof billingUsageGroupSchema>;
+
 export const BILLING_SERVICE_FILTER_LIMIT = 50;
 const billingServiceKeySchema = z.string().trim().min(1).max(200);
 
@@ -21,6 +26,7 @@ export const billingSearchSchema = z.object({
   section: z.unknown().transform(value => billingSections.normalize(value)).optional(),
   tab: z.enum(["billing", "usage"]).optional().catch(undefined),
   period: z.enum(BILLING_USAGE_PERIODS).optional().catch(undefined),
+  usageGroup: billingUsageGroupSchema.optional().catch(undefined),
   /** Legacy single-service filter; `services` wins when both are present. */
   service: billingServiceKeySchema.optional().catch(undefined),
   services: z
@@ -47,6 +53,7 @@ export function normalizeBillingSearch(search: Record<string, unknown>) {
     tab: parsed.tab ?? "billing",
     section: parsed.section,
     period: parsed.period ?? "30d",
+    usageGroup: parsed.usageGroup,
     services:
       parsed.services ??
       (parsed.service && parsed.service !== "all" ? [parsed.service] : []),
@@ -169,8 +176,8 @@ export const billingUsageResponseSchema = z.object({
 });
 
 // Match the backend's chars().count(): supplementary characters count once.
-const nullableProfileText = (maximum: number) => z.string().trim()
-  .refine(value => Array.from(value).length <= maximum).nullable();
+const nullableProfileText = (maximum: number, message?: string) => z.string().trim()
+  .refine(value => Array.from(value).length <= maximum, message).nullable();
 export const billingAddressSchema = z.object({
   line1: nullableProfileText(200),
   line2: nullableProfileText(200),
@@ -181,7 +188,7 @@ export const billingAddressSchema = z.object({
 });
 export const billingProfileUpdateSchema = z.object({
   customer_type: z.enum(["individual", "company"]),
-  legal_name: nullableProfileText(200),
+  legal_name: nullableProfileText(200, "Use 200 characters or fewer for the legal name."),
   registration_number: nullableProfileText(64),
   tax_id: nullableProfileText(64),
   address: billingAddressSchema.nullable(),
@@ -282,6 +289,29 @@ export const topUpAmountSchema = z
   .int()
   .min(MIN_TOP_UP_CREDITS)
   .max(MAX_TOP_UP_CREDITS);
+
+function isWholeCreditText(text: string): boolean {
+  const match = /^-?(\d+(?:\.\d+)?|\.\d+)(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return false;
+  const [, mantissa = "", exponentText = "0"] = match;
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent)) return false;
+
+  const [whole = "", fraction = ""] = mantissa.split(".");
+  const digits = whole + fraction;
+  let lastNonzero = digits.length - 1;
+  while (lastNonzero >= 0 && digits[lastNonzero] === "0") lastNonzero--;
+  const trailingZeroes = digits.length - 1 - lastNonzero;
+
+  // The exponent and trailing zeroes must account for every fractional place.
+  return lastNonzero < 0 || exponent >= fraction.length - trailingZeroes;
+}
+
+export const topUpAmountInputSchema = z
+  .string()
+  .refine(isWholeCreditText)
+  .transform(Number)
+  .pipe(topUpAmountSchema);
 
 export const topUpBillingRequestSchema = z.object({
   // The transport also supports retries of purchases below today's minimum.

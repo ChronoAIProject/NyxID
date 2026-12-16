@@ -285,12 +285,12 @@ async fn classified_get(
         Some("token=private-query"),
         Default::default(),
         ProxyBody::Buffered(None),
-        vec![],
+        vec![].into(),
         vec![],
         None,
         &empty_token_cache(),
         &empty_response_cache(),
-        vec![],
+        vec![].into(),
         crate::services::billing::route_inventory::internal_node_dispatch_permit(),
     )
     .await

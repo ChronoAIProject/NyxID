@@ -2,7 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { BillingFundingChart } from "./billing-funding-chart";
-import { BillingQuantityChart } from "./billing-quantity-chart";
+import { BillingQuantityChart, type QuantityChartSelection } from "./billing-quantity-chart";
 import { billingMetricLabel } from "@/lib/billing-units";
 import type { BillingUsageRow, BillingUsageTotals } from "@/schemas/billing";
 import {
@@ -161,10 +161,11 @@ export function DetailedUsage({
   catalog: BillingCatalog;
   rows: BillingUsageRow[];
 }) {
+  const [chartSelection, setChartSelection] = useState<QuantityChartSelection>({});
   return (
     <div className="detailed-usage">
       <div className="usage-visual-grid">
-        <BillingQuantityChart rows={rows} catalog={catalog} />
+        <BillingQuantityChart selection={chartSelection} onSelectionChange={setChartSelection} rows={rows} catalog={catalog} />
         <BillingFundingChart rows={rows} />
       </div>
       <UsageMetricsDisclosure rows={rows} />

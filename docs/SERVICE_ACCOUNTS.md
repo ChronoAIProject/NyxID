@@ -695,6 +695,11 @@ Both the key PUT and the [machine recommendation API](#machine-recommendation-ap
 
 ### Assigning references through key PUT
 
+Human and machine recommendation writes use `catalog_skill_service` and commit
+service metadata, history revision, and durable actor/request receipt together.
+Consume the machine write budget in the same transaction. Preserve the existing
+name-based catalog digest and use the versioned skills digest for references.
+
 CatalogEditors may replace a catalog service's complete recommendation list with the existing key URL:
 
 ```http

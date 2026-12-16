@@ -161,49 +161,8 @@ async fn save_node(f: &Fixture, node: &Node) {
         .unwrap();
 }
 
-pub(crate) async fn peer(
-    f: &Fixture,
-    node: &Node,
-    response: Value,
-) -> (
-    tokio::task::JoinHandle<()>,
-    tokio::sync::mpsc::Receiver<nyxid_machine::Request>,
-) {
-    use super::node_ws_manager::{NodeCapabilitiesMsg, NodeOutboundMessage};
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
-    let manager = f.state.node_ws_manager.clone();
-    crate::test_utils::register_test_node_connection(&f.state, &node.id, sender).await;
-    let caps: NodeCapabilitiesMsg =
-        serde_json::from_value(json!({"machine":node.machine})).unwrap();
-    manager.record_capabilities(&node.id, &caps);
-    let key =
-        node_service::get_node_signing_secret(&f.state.db, &f.state.encryption_keys, &node.id)
-            .await
-            .unwrap();
-    let id = node.id.clone();
-    let (seen, requests) = tokio::sync::mpsc::channel(32);
-    let task = tokio::spawn(async move {
-        let mut replay = nyxid_machine::signing::ReplayGuard::default();
-        while let Some(message) = receiver.recv().await {
-            let NodeOutboundMessage::Text(text) = message else {
-                continue;
-            };
-            let request: nyxid_machine::Request = serde_json::from_str(&text).unwrap();
-            replay
-                .verify(&request, &id, &key, chrono::Utc::now().timestamp())
-                .unwrap();
-            manager.deliver_machine_result(
-                &id,
-                nyxid_machine::Response {
-                    request_id: request.request_id.clone(),
-                    result: response.clone(),
-                },
-            );
-            let _ = seen.try_send(request);
-        }
-    });
-    (task, requests)
-}
+mod peer_fixture;
+pub(crate) use peer_fixture::{peer, peer_before_status, publish_profile, register_ready_peer};
 
 #[tokio::test]
 async fn machine_authority_owner_guest_org_membership_offline_and_capabilities() {
@@ -665,6 +624,7 @@ async fn machine_catalog_discovery_projects_one_batch_of_referenced_and_allowed_
     let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
     catalog.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+        accepts_own_keys: true,
         model_list: false,
         realtime: false,
         voice: None,
@@ -1234,6 +1194,17 @@ async fn machine_desktop_shared_displays_keep_independent_control_and_dev_reques
     .await
     .unwrap();
     assert_eq!(requests.recv().await.unwrap().parameters["browser"], "dev");
+    let watches = f
+        .state
+        .db
+        .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME);
+    watches
+        .insert_one(doc! {
+            "_id": "pending-service", "user_id": &f.owner, "conversation_id": &f.row.id,
+            "turn_id": &f.chat.turn_id, "state": "waiting"
+        })
+        .await
+        .unwrap();
     let result = Box::pin(call(
         &f.state,
         &f.chat,
@@ -1243,6 +1214,46 @@ async fn machine_desktop_shared_displays_keep_independent_control_and_dev_reques
     .await
     .unwrap();
     assert_eq!(result["waiting_for_owner"], true);
+    let waiting = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert!(!waiting.active_turn.as_ref().unwrap().stop_requested);
+    super::assistant_nyxagent::finish_turn(
+        &f.state.db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &uuid::Uuid::new_v4().to_string(),
+        &super::assistant_nyxagent::TurnResult {
+            text: "Ready for you".into(),
+            session_id: Some("conv_11111111111111111111111111111111".into()),
+            response_id: None,
+            error: None,
+        },
+    )
+    .await
+    .unwrap();
+    let waiting = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert!(waiting.context_reset_reason.is_none());
+    assert!(waiting.nyxagent_session_id.is_some());
+    let messages = super::assistant_nyxagent::messages(&f.state.db, &f.owner, &f.row.id, 10, None)
+        .await
+        .unwrap();
+    let reply = messages.last().unwrap();
+    assert_eq!(reply.status, "completed");
+    assert_eq!(reply.error_code, None);
+    assert_eq!(
+        watches
+            .count_documents(doc! {"_id":"pending-service", "state":"waiting"})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        serde_json::to_value(&reply.turn_metadata).unwrap()["machine_handoff"]["requested"],
+        true
+    );
     for operation in [Operation::DesktopOpen, Operation::DesktopControl] {
         let request = requests.recv().await.unwrap();
         assert_eq!(request.operation, operation);
@@ -1329,6 +1340,38 @@ async fn machine_owner_takeover_blocks_tools_and_handback_wakes_with_note() {
     assert_eq!(events.as_array().unwrap().len(), 1);
     assert!(events.to_string().contains("machine_control_returned"));
     assert!(events.to_string().contains("signed in; continue the draft"));
+    let row = desktop::get(&f.state.db, &node.id).await.unwrap().unwrap();
+    let row = desktop::take(&f.state.db, &row, "owner-tab").await.unwrap();
+    let row = desktop::controlled(&f.state.db, &row, "owner-tab")
+        .await
+        .unwrap();
+    crate::handlers::machine_desktop::watch(
+        &f.state,
+        &row,
+        &super::nyxbot_watch_service::ReportProvenance::LEGACY,
+    )
+    .await
+    .unwrap();
+    let row = desktop::release(&f.state.db, &row, "owner-tab", "")
+        .await
+        .unwrap();
+    desktop::returned(&f.state.db, &row).await.unwrap();
+    crate::handlers::nyxbot::process_watches(&f.state)
+        .await
+        .unwrap();
+    let conversation = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    assert_eq!(conversation.pending_events.len(), 2);
+    assert_eq!(
+        conversation.pending_events[1].kind,
+        "machine_control_returned"
+    );
+    assert!(
+        conversation.pending_events[1]
+            .text
+            .ends_with("Owner note: ")
+    );
     desktop::agent_allowed(&f.state.db, &node.id).await.unwrap();
     f.state.db.drop().await.unwrap();
 }
@@ -1564,6 +1607,78 @@ async fn unsupported_computer_tools_return_advertised_names_and_browser_guidance
             .unwrap()
             .contains("nyx__machine_browser action=snapshot")
     );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn secure_browser_screenshot_refusal_guides_retry_on_the_developer_tab() {
+    let f = orchestrator_fixture("secure_browser_screenshot_refusal").await;
+    let node = node(&f, &f.owner).await;
+    let (task, mut requests) = peer(&f, &node, json!({"ok":true})).await;
+    let name = "nyx__machine_browser";
+    let activity_id = super::assistant_nyxagent::activity_started_for_turn(
+        &f.state.db,
+        &f.owner,
+        &f.row.id,
+        f.chat.turn_id.as_deref().unwrap(),
+        name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let refused = super::machine_activity_service::ACTIVITY_ID
+        .scope(
+            Some(activity_id.clone()),
+            Box::pin(call(
+                &f.state,
+                &f.chat,
+                name,
+                json!({"machine":node.id,"action":"screenshot"}),
+            )),
+        )
+        .await
+        .unwrap_err();
+    let error = super::assistant_account_tools::error_result_for(
+        refused,
+        Some(&f.chat),
+        &f.state.config.frontend_url,
+    )
+    .value;
+    assert_eq!(error["error_code"], 12424);
+    assert_eq!(error["error"], "secure_browser_screenshot_refused");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("action=navigate") && message.contains("action=screenshot"));
+    assert!(requests.try_recv().is_err());
+    let turn = super::assistant_nyxagent::get(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap();
+    let receipt = turn
+        .activities
+        .iter()
+        .find(|a| a.id == activity_id)
+        .unwrap()
+        .machine
+        .as_ref()
+        .unwrap();
+    assert_eq!(receipt.status, "error");
+    assert_eq!(receipt.error_code, Some(12424));
+    assert!(receipt.screenshot_id.is_none());
+
+    let result = Box::pin(call(
+        &f.state,
+        &f.chat,
+        name,
+        json!({"machine":node.id,"browser":"dev","action":"screenshot","tab_id":"dev-tab"}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result["ok"], true);
+    let request = requests.recv().await.unwrap();
+    assert_eq!(request.parameters["browser"], "dev");
+    assert_eq!(request.parameters["tab_id"], "dev-tab");
+    task.abort();
     f.state.db.drop().await.unwrap();
 }
 
@@ -2014,32 +2129,16 @@ async fn machine_watches_and_jobs_carry_validated_report_provenance() {
     f.state.db.drop().await.unwrap();
 }
 
-/// Job issuance combines the hosted runtime fence and assistant binding with
-/// the upstream report snapshot, without widening report authority after Stop.
+/// Job issuance keeps live report provenance without widening authority after Stop,
+/// and rejects retired hosted machine nodes.
 #[tokio::test]
-async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
+async fn machine_jobs_keep_live_report_provenance_and_reject_retired_hosted_nodes() {
     use crate::models::{
         assistant_conversation::REPORT_PROVENANCE_V1,
         machine_job::{COLLECTION_NAME as JOBS, MachineJob, MachineJobBinding},
-        remote_machine::{COLLECTION_NAME as MACHINES, ManagedMachine},
     };
-    let f = orchestrator_fixture("hosted_machine_job_provenance").await;
-    let mut machine = node(&f, &f.owner).await;
-    machine.metadata =
-        Some(serde_json::from_value(json!({"provisioning_source":"managed_machine"})).unwrap());
-    let mut managed = super::remote_machine_service::CreateMachineInput::fixed(
-        &f.owner,
-        true,
-        "sha256:job-provenance-fixture",
-    )
-    .preview(&machine.id, chrono::Utc::now());
-    managed.runtime_generation = 7;
-    f.state
-        .db
-        .collection::<ManagedMachine>(MACHINES)
-        .insert_one(&managed)
-        .await
-        .unwrap();
+    let f = orchestrator_fixture("machine_job_provenance").await;
+    let machine = node(&f, &f.owner).await;
     let mut chat = f.chat.clone();
     chat.report_to = Some("nyxa-assigning".into());
     for (turn_live, turn_stopped) in [(true, false), (true, true), (false, false)] {
@@ -2051,7 +2150,7 @@ async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
         let stored = machines::job(&f.state.db, &chat, &machine.id, &issued.id)
             .await
             .unwrap();
-        assert_eq!(stored.runtime_generation, Some(7));
+        assert_eq!(stored.runtime_generation, None);
         assert_eq!(
             stored.runtime_id,
             machine.machine.as_ref().unwrap().runtime_id,
@@ -2081,13 +2180,13 @@ async fn hosted_machine_jobs_keep_runtime_binding_and_live_report_provenance() {
         }
         assert!(stored.retain_until.is_none());
     }
-    for timeout in [0, 3601] {
-        assert!(matches!(
-            machines::issue_job(&f.state.db, &chat, &machine, timeout, Vec::new()).await,
-            Err(AppError::ValidationError(_))
-        ));
-    }
-    // Each admitted issuance inserts once; invalid hosted timeouts insert none.
+    let mut retired = machine.clone();
+    retired.metadata =
+        Some(serde_json::from_value(json!({"provisioning_source":"managed_machine"})).unwrap());
+    assert!(matches!(
+        machines::issue_job(&f.state.db, &chat, &retired, 30, Vec::new()).await,
+        Err(AppError::MachineNotAllowed)
+    ));
     assert_eq!(
         f.state
             .db

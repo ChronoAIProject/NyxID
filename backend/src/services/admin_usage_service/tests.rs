@@ -552,6 +552,18 @@ async fn handler_allows_admin_operator_and_usage_viewer_and_rejects_regular_user
     );
     let schema = <crate::api_docs::ApiDoc as utoipa::OpenApi>::openapi();
     assert!(schema.paths.paths.contains_key("/api/v1/admin/usage"));
+    assert!(
+        schema
+            .paths
+            .paths
+            .contains_key("/api/v1/admin/usage/analytics")
+    );
+    assert!(
+        schema
+            .paths
+            .paths
+            .contains_key("/api/v1/admin/usage/analytics/batch")
+    );
     db.drop().await.unwrap();
 }
 
@@ -3646,5 +3658,784 @@ async fn analytics_groups_models_across_services_with_shared_filters_before_and_
         assert_eq!(direct.total, Some(210));
         assert_eq!(direct.slices[0].value, Some(200));
     }
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn analytics_batch_validation_rejects_malformed_empty_over_cap_and_wide_windows() {
+    use super::analytics::{AnalyticsBatchQuery, MAX_BATCH_PANELS};
+
+    let now = Utc::now();
+    let valid_one = "cost:tokens:service:5";
+    let at_cap = [valid_one; MAX_BATCH_PANELS].join(",");
+    let validated = AnalyticsBatchQuery {
+        period: Some("7d".into()),
+        panels: Some(at_cap),
+        ..Default::default()
+    }
+    .validate(now)
+    .expect("at-cap batch must validate");
+    assert_eq!(validated.panels.len(), MAX_BATCH_PANELS);
+    assert_eq!(validated.panels[0].granularity, "day");
+
+    // 24h auto resolves to hour; explicit interval overrides auto.
+    let mixed = AnalyticsBatchQuery {
+        period: Some("24h".into()),
+        panels: Some(
+            "cost:tokens:service:0,requests:requests:model:5:day,quantity:images:owner:10:week,total_tokens:tokens:user:20:month,wallet_cost:tokens:credential_class:5:auto"
+                .into(),
+        ),
+        ..Default::default()
+    }
+    .validate(now)
+    .expect("mixed batch must validate");
+    assert_eq!(
+        mixed
+            .panels
+            .iter()
+            .map(|p| (p.granularity, p.top))
+            .collect::<Vec<_>>(),
+        vec![
+            ("hour", 0),
+            ("day", 5),
+            ("week", 10),
+            ("month", 20),
+            ("hour", 5)
+        ]
+    );
+
+    let over_cap = [valid_one; MAX_BATCH_PANELS + 1].join(",");
+    for bad in [
+        // Missing or empty panels
+        AnalyticsBatchQuery::default(),
+        AnalyticsBatchQuery {
+            panels: Some(String::new()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("   ".into()),
+            ..Default::default()
+        },
+        // Trailing or empty entry
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:5,".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:5,,requests:tokens:service:5".into()),
+            ..Default::default()
+        },
+        // Over cap
+        AnalyticsBatchQuery {
+            panels: Some(over_cap),
+            ..Default::default()
+        },
+        // Malformed arity / empty trailing interval
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:5:day:extra".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:5:".into()),
+            ..Default::default()
+        },
+        // Invalid fields
+        AnalyticsBatchQuery {
+            panels: Some("latency:tokens:service:5".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("quantity:bogus_metric:service:5".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:route:5".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:15".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:+5".into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            panels: Some("cost:tokens:service:5:quarter".into()),
+            ..Default::default()
+        },
+        // Window over 31 days or malformed window / filter
+        AnalyticsBatchQuery {
+            from: Some("2026-01-01T00:00:00Z".into()),
+            to: Some("2026-02-02T00:00:00Z".into()),
+            panels: Some(valid_one.into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            period: Some("7d".into()),
+            from: Some("2026-01-01T00:00:00Z".into()),
+            to: Some("2026-01-02T00:00:00Z".into()),
+            panels: Some(valid_one.into()),
+            ..Default::default()
+        },
+        AnalyticsBatchQuery {
+            actors: Some("not-a-uuid".into()),
+            panels: Some(valid_one.into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            matches!(bad.validate(now), Err(AppError::ValidationError(_))),
+            "expected validation error"
+        );
+    }
+
+    // Unknown query parameters are rejected by serde_urlencoded.
+    assert!(
+        serde_urlencoded::from_str::<AnalyticsBatchQuery>(
+            "period=7d&panels=cost:tokens:service:5&measure=cost"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn analytics_batch_worst_case_facet_document_stays_under_bson_limit() {
+    use super::analytics::MAX_BATCH_PANELS;
+    use crate::models::credits::Credits;
+
+    // 31-day hourly window has at most 745 hourly buckets (partial first + 744 full).
+    const BUCKETS: usize = 745;
+    const TOP: usize = 20;
+    let base = Utc::now();
+    let long_key = "m".repeat(128);
+    let decimal_cost: Bson = Bson::Decimal128(
+        Credits::from_pico(9_999_999_999_999_999_999)
+            .unwrap()
+            .decimal(),
+    );
+    let quantities: Document = BillingMetric::ALL
+        .iter()
+        .map(|m| (m.as_str().to_owned(), Bson::Int64(1_000_000)))
+        .collect();
+    let stats_doc = |id: Document| {
+        let mut doc = doc! {
+            "_id": id,
+            "quantities": quantities.clone(),
+            "total_tokens": 1_000_000_i64,
+            "unique_users": 500_i64,
+            "unique_services": 20_i64,
+        };
+        for field in COUNT_FIELDS.iter().chain(TOKEN_FIELDS) {
+            doc.insert(*field, 1_000_000_i64);
+        }
+        for field in COST_FIELDS {
+            doc.insert(*field, decimal_cost.clone());
+        }
+        doc
+    };
+    let trend: Vec<Bson> = (0..BUCKETS)
+        .map(|h| {
+            Bson::Document(stats_doc(doc! {
+                "bucket": bson::DateTime::from_chrono(base + chrono::Duration::hours(h as i64))
+            }))
+        })
+        .collect();
+    let points: Vec<Bson> = (0..BUCKETS)
+        .map(|h| {
+            Bson::Document(doc! {
+                "b": bson::DateTime::from_chrono(base + chrono::Duration::hours(h as i64)),
+                "v": decimal_cost.clone(),
+                "r": 100_i64,
+                "u": 0_i64,
+            })
+        })
+        .collect();
+
+    let mut facet_result = doc! {
+        "totals": [stats_doc(doc! {})],
+        "trend": trend,
+        "freshness": [{ "_id": Bson::Null, "tail_rows": 0_i64 }],
+    };
+    for p in 0..MAX_BATCH_PANELS {
+        let mut rows: Vec<Bson> = Vec::with_capacity(TOP + BUCKETS);
+        for i in 0..TOP {
+            rows.push(Bson::Document(doc! {
+                "_id": { "t": (i + 1) as i32 },
+                "e": { "model": format!("{long_key}-{i}") },
+                "v": decimal_cost.clone(),
+                "u": 0_i64,
+                "p": points.clone(),
+            }));
+        }
+        for h in 0..BUCKETS {
+            rows.push(Bson::Document(doc! {
+                "_id": { "o": bson::DateTime::from_chrono(base + chrono::Duration::hours(h as i64)) },
+                "v": decimal_cost.clone(),
+                "k": 1_i64,
+                "r": 100_i64,
+                "u": 0_i64,
+            }));
+        }
+        facet_result.insert(format!("p{p}"), rows);
+    }
+    let bytes = bson::to_vec(&facet_result).expect("serialize worst-case facet document");
+    // Must stay comfortably below MongoDB's 16 MiB (16,777,216-byte) BSON limit.
+    assert!(
+        bytes.len() < 13 * 1024 * 1024,
+        "worst-case {MAX_BATCH_PANELS}-panel top=20 31d hourly $facet output was {} bytes",
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn analytics_batch_matches_single_route_across_intervals_tiers_filters_breakdowns_and_tops() {
+    use super::analytics::{
+        AnalyticsBatchQuery, AnalyticsQuery, get_analytics, get_analytics_batch,
+    };
+    use crate::services::billing::usage_rollup::{day, fold_once};
+
+    let db = connect_test_database("usage_analytics_batch_equiv")
+        .await
+        .unwrap();
+    // Choose a window spanning 3+ days with partial leading and trailing hours so
+    // the query combines: raw leading edge, folded hourly, folded daily,
+    // pending tail, and raw trailing edge simultaneously.
+    let anchor = day(Utc::now()) + chrono::Duration::hours(17);
+    let from = anchor - chrono::Duration::hours(96) + chrono::Duration::minutes(17);
+    let to = anchor + chrono::Duration::minutes(23);
+
+    let actors: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    let owners: Vec<String> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    for (idx, uid) in actors.iter().enumerate() {
+        let mut user = crate::test_utils::test_user(uid, crate::models::user::UserType::Person);
+        user.display_name = Some(format!("Actor {idx}"));
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(user)
+            .await
+            .unwrap();
+    }
+    for (idx, uid) in owners.iter().enumerate() {
+        let mut org = crate::test_utils::test_user(uid, crate::models::user::UserType::Org);
+        org.display_name = Some(format!("Owner {idx}"));
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(org)
+            .await
+            .unwrap();
+    }
+    // Insert 22 services so top=5/10/20 all exercise Other, and svc-22 + svc-13
+    // share the same display name to verify per-panel disambiguation isolation.
+    let services: Vec<Document> = (1..=22)
+        .map(|i| {
+            let name = match i {
+                22 | 13 => "Shared name".to_string(),
+                21 => "Other".to_string(),
+                _ => format!("Service {i:02}"),
+            };
+            doc! { "_id": format!("svc-{i:02}"), "slug": format!("svc-{i:02}"), "name": name }
+        })
+        .collect();
+    db.collection::<Document>("downstream_services")
+        .insert_many(services)
+        .await
+        .unwrap();
+
+    let classes = [
+        "user_owned",
+        "nyxid_managed_master",
+        "node_managed",
+        "no_auth",
+    ];
+    let models = [Some("gpt-5"), Some("claude-4"), Some("Other"), None];
+    let make_row = |idx: usize, at: DateTime<Utc>, pending: bool| {
+        let svc_num = (idx % 22) + 1;
+        let actor = &actors[idx % actors.len()];
+        let owner = &owners[(idx / 2) % owners.len()];
+        let mut row = meter(
+            actor,
+            owner,
+            &format!("svc-{svc_num:02}"),
+            (svc_num as i64) * 10,
+        );
+        row.insert("created_at", bson::DateTime::from_chrono(at));
+        row.insert("credential_class", classes[idx % classes.len()]);
+        row.insert(
+            "model",
+            models[idx % models.len()]
+                .map(Bson::from)
+                .unwrap_or(Bson::Null),
+        );
+        if idx.is_multiple_of(7) {
+            row.insert("metric", "images");
+            row.insert("lago_metric_code", "images");
+        }
+        row.insert(
+            "token_breakdown",
+            doc! {
+                "prompt_tokens": (svc_num as i64) * 20,
+                "completion_tokens": (svc_num as i64) * 5,
+                "cached_tokens": (svc_num as i64) * 3,
+                "cache_creation_tokens": 2_i64,
+            },
+        );
+        row.insert(
+            "audio_tokens",
+            doc! { "input_tokens": (svc_num as i64), "output_tokens": (svc_num as i64) * 2 },
+        );
+        if idx.is_multiple_of(19) {
+            // Unpriced legacy billable row -> unknown_cost_events > 0.
+            row.insert("wallet_id", "missing-rate");
+        } else {
+            row.insert("wallet_id", "wallet");
+            let charge = (svc_num as i64) * 100;
+            row.insert(
+                "funding",
+                doc! {
+                    "total_charge_micros": charge,
+                    "wallet_funded_micros": charge / 2,
+                    "grant_funded_micros": charge - charge / 2,
+                    "allowance_funded_micros": 0_i64,
+                },
+            );
+        }
+        row.insert("rollup_pending", pending);
+        row
+    };
+
+    // 1) Older rows spanning > 3 days to fold into hourly + daily rollups.
+    for i in 0..66 {
+        let offset_hours = 3 + ((i * 5) % 90) as i64;
+        let at = anchor - chrono::Duration::hours(offset_hours) + chrono::Duration::minutes(10);
+        insert(&db, make_row(i, at, true)).await;
+    }
+    // Fold everything up to `anchor - 2h` so daily rollups + hourly rollups are populated.
+    let fold_cutoff = anchor - chrono::Duration::hours(2);
+    while fold_once(&db, fold_cutoff).await.unwrap() > 0 {}
+
+    // 2) Raw leading boundary row (inside partial first hour `[from, ceil(from))`).
+    insert(
+        &db,
+        make_row(70, from + chrono::Duration::minutes(5), false),
+    )
+    .await;
+    // 3) Pending tail rows inside the interior range (`rollup_pending = true`).
+    insert(
+        &db,
+        make_row(
+            71,
+            anchor - chrono::Duration::hours(1) + chrono::Duration::minutes(15),
+            true,
+        ),
+    )
+    .await;
+    insert(
+        &db,
+        make_row(
+            72,
+            anchor - chrono::Duration::hours(25) + chrono::Duration::minutes(40),
+            true,
+        ),
+    )
+    .await;
+    // 4) Raw trailing boundary row (inside partial last hour `[floor(to), to)`).
+    insert(
+        &db,
+        make_row(73, anchor + chrono::Duration::minutes(10), true),
+    )
+    .await;
+
+    #[derive(Clone)]
+    struct PanelCase {
+        measure: &'static str,
+        metric: &'static str,
+        breakdown: &'static str,
+        top: u32,
+        interval: Option<&'static str>,
+    }
+    impl PanelCase {
+        fn encode(&self) -> String {
+            match self.interval {
+                Some(interval) => format!(
+                    "{}:{}:{}:{}:{interval}",
+                    self.measure, self.metric, self.breakdown, self.top
+                ),
+                None => format!(
+                    "{}:{}:{}:{}",
+                    self.measure, self.metric, self.breakdown, self.top
+                ),
+            }
+        }
+    }
+
+    // Batch 1: mixes hourly + daily + week + month + auto, every breakdown,
+    // top 0/5/10/20, duplicate spec, and different quantity metrics.
+    let mixed_panels = vec![
+        PanelCase {
+            measure: "cost",
+            metric: "tokens",
+            breakdown: "service",
+            top: 5,
+            interval: None,
+        },
+        PanelCase {
+            measure: "cost",
+            metric: "tokens",
+            breakdown: "service",
+            top: 10,
+            interval: Some("day"),
+        },
+        PanelCase {
+            measure: "cost",
+            metric: "tokens",
+            breakdown: "service",
+            top: 20,
+            interval: Some("hour"),
+        },
+        PanelCase {
+            measure: "requests",
+            metric: "tokens",
+            breakdown: "service",
+            top: 0,
+            interval: Some("hour"),
+        },
+        PanelCase {
+            measure: "total_tokens",
+            metric: "tokens",
+            breakdown: "model",
+            top: 5,
+            interval: Some("day"),
+        },
+        PanelCase {
+            measure: "requests",
+            metric: "tokens",
+            breakdown: "user",
+            top: 5,
+            interval: Some("hour"),
+        },
+        PanelCase {
+            measure: "wallet_cost",
+            metric: "tokens",
+            breakdown: "owner",
+            top: 10,
+            interval: Some("week"),
+        },
+        PanelCase {
+            measure: "grant_cost",
+            metric: "tokens",
+            breakdown: "credential_class",
+            top: 5,
+            interval: Some("month"),
+        },
+        PanelCase {
+            measure: "quantity",
+            metric: "images",
+            breakdown: "service",
+            top: 5,
+            interval: Some("day"),
+        },
+        PanelCase {
+            measure: "quantity",
+            metric: "tokens",
+            breakdown: "service",
+            top: 5,
+            interval: Some("day"),
+        },
+        // Duplicate of index 0 to verify dedup preserves order and values.
+        PanelCase {
+            measure: "cost",
+            metric: "tokens",
+            breakdown: "service",
+            top: 5,
+            interval: None,
+        },
+        PanelCase {
+            measure: "audio_output_tokens",
+            metric: "tokens",
+            breakdown: "service",
+            top: 5,
+            interval: Some("auto"),
+        },
+    ];
+
+    let check_equivalence = |services: Option<String>,
+                             actors_f: Option<String>,
+                             owners_f: Option<String>,
+                             cases: Vec<PanelCase>| {
+        let db = db.clone();
+        async move {
+            let encoded = cases
+                .iter()
+                .map(PanelCase::encode)
+                .collect::<Vec<_>>()
+                .join(",");
+            let batch_query = AnalyticsBatchQuery {
+                from: Some(from.to_rfc3339()),
+                to: Some(to.to_rfc3339()),
+                services: services.clone(),
+                actors: actors_f.clone(),
+                owners: owners_f.clone(),
+                panels: Some(encoded),
+                ..Default::default()
+            };
+            let batch = get_analytics_batch(&db, batch_query.validate(to).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(batch.results.len(), cases.len());
+            assert_eq!(batch.window.from, from);
+            assert_eq!(batch.window.to, to);
+
+            for (idx, (case, got)) in cases.iter().zip(&batch.results).enumerate() {
+                let single_query = AnalyticsQuery {
+                    from: Some(from.to_rfc3339()),
+                    to: Some(to.to_rfc3339()),
+                    services: services.clone(),
+                    actors: actors_f.clone(),
+                    owners: owners_f.clone(),
+                    measure: Some(case.measure.into()),
+                    metric: Some(case.metric.into()),
+                    breakdown: Some(case.breakdown.into()),
+                    top: Some(case.top),
+                    interval: case.interval.map(str::to_owned),
+                    ..Default::default()
+                };
+                let expected = get_analytics(&db, single_query.validate(to).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(got).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "panel {idx} ({}) differed between batch and single",
+                    case.encode()
+                );
+            }
+            batch
+        }
+    };
+
+    // Unfiltered full mixed batch (12 panels, 4 intervals, all breakdowns, all tops).
+    let unfiltered = check_equivalence(None, None, None, mixed_panels.clone()).await;
+    // Confirm per-panel disambiguation isolation: svc-22 is top-1 ("Shared name")
+    // while svc-13 is outside top=5 and inside top=10, so top=5 must NOT
+    // disambiguate svc-22, whereas top=10 MUST.
+    let top5_first = &unfiltered.results[0].slices[0].label;
+    let top10_first = &unfiltered.results[1].slices[0].label;
+    assert_eq!(top5_first, "Shared name");
+    assert_eq!(top10_first, "Shared name (svc-22)");
+
+    // Filtered by service + actor + owner (both hourly and daily).
+    let filtered_panels = vec![
+        PanelCase {
+            measure: "cost",
+            metric: "tokens",
+            breakdown: "service",
+            top: 5,
+            interval: Some("hour"),
+        },
+        PanelCase {
+            measure: "requests",
+            metric: "tokens",
+            breakdown: "model",
+            top: 10,
+            interval: Some("day"),
+        },
+        PanelCase {
+            measure: "prompt_tokens",
+            metric: "tokens",
+            breakdown: "user",
+            top: 0,
+            interval: Some("day"),
+        },
+        PanelCase {
+            measure: "events",
+            metric: "tokens",
+            breakdown: "owner",
+            top: 20,
+            interval: Some("hour"),
+        },
+        PanelCase {
+            measure: "unknown_cost_events",
+            metric: "tokens",
+            breakdown: "credential_class",
+            top: 5,
+            interval: Some("day"),
+        },
+    ];
+    check_equivalence(
+        Some("svc-22,svc-13,svc-07".into()),
+        Some(actors[0].clone()),
+        Some(owners[0].clone()),
+        filtered_panels,
+    )
+    .await;
+
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn analytics_batch_http_route_enforces_same_authorization_and_denies_delegated_reads() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let db = connect_test_database("usage_analytics_batch_http_auth")
+        .await
+        .unwrap();
+    crate::services::role_service::seed_system_roles(&db)
+        .await
+        .unwrap();
+    crate::services::billing::usage_rollup::ensure_indexes(&db)
+        .await
+        .unwrap();
+    let roles = crate::services::role_service::get_platform_role_ids(&db)
+        .await
+        .unwrap();
+    let usage_viewer = db
+        .collection::<crate::models::role::Role>(crate::models::role::COLLECTION_NAME)
+        .find_one(doc! { "slug": crate::models::role::USAGE_VIEWER_ROLE_SLUG })
+        .await
+        .unwrap()
+        .expect("usage_viewer role");
+    let group_id = uuid::Uuid::new_v4().to_string();
+    db.collection::<crate::models::group::Group>(crate::models::group::COLLECTION_NAME)
+        .insert_one(crate::models::group::Group {
+            id: group_id.clone(),
+            name: "Usage Viewers".into(),
+            slug: "usage-viewers-batch-test".into(),
+            description: None,
+            role_ids: vec![usage_viewer.id.clone()],
+            parent_group_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let state = crate::test_utils::test_app_state(db.clone());
+    let call = |uri: &str, bearer: Option<&str>| {
+        let state = state.clone();
+        let uri = uri.to_owned();
+        let bearer = bearer.map(str::to_owned);
+        async move {
+            let (public, private) = crate::routes::build_router_with_state(state.clone());
+            let app = public.merge(private).with_state(state);
+            let mut builder = Request::builder().method("GET").uri(&uri);
+            if let Some(token) = bearer {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            (status, bytes)
+        }
+    };
+
+    let valid_uri = "/api/v1/admin/usage/analytics/batch?period=7d&panels=cost:tokens:service:5,requests:tokens:model:5";
+
+    // Unauthenticated -> 401
+    assert_eq!(call(valid_uri, None).await.0, StatusCode::UNAUTHORIZED);
+
+    for (role, expected_status) in [
+        ("admin", StatusCode::OK),
+        ("operator", StatusCode::OK),
+        ("usage_viewer", StatusCode::OK),
+        ("group_usage_viewer", StatusCode::OK),
+        ("user", StatusCode::FORBIDDEN),
+    ] {
+        let uid = uuid::Uuid::new_v4();
+        let uid_str = uid.to_string();
+        let mut user =
+            crate::test_utils::test_user(&uid_str, crate::models::user::UserType::Person);
+        user.is_admin = role == "admin";
+        user.is_operator = role == "operator";
+        match role {
+            "admin" => user.role_ids.push(roles.admin.clone()),
+            "operator" => user.role_ids.push(roles.operator.clone()),
+            "usage_viewer" => user.role_ids.push(usage_viewer.id.clone()),
+            "group_usage_viewer" => user.group_ids.push(group_id.clone()),
+            _ => {}
+        }
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(user)
+            .await
+            .unwrap();
+
+        let token = crate::crypto::jwt::generate_access_token(
+            &state.jwt_keys,
+            &state.config,
+            &uid,
+            "openid profile",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (status, bytes) = call(valid_uri, Some(&token)).await;
+        assert_eq!(status, expected_status, "{role} on batch route");
+        if expected_status == StatusCode::OK {
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["results"].as_array().unwrap().len(), 2);
+            assert!(body["window"]["from"].is_string());
+            assert!(body["freshness"]["validated"].is_boolean());
+        }
+
+        if role == "admin" {
+            // Validation errors return 400 on the mounted route.
+            assert_eq!(
+                call(
+                    "/api/v1/admin/usage/analytics/batch?period=7d",
+                    Some(&token)
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                call(
+                    "/api/v1/admin/usage/analytics/batch?period=7d&panels=cost:tokens:service:5&unknown=1",
+                    Some(&token),
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            // Delegated token (even for an admin with account:read) is denied with 403
+            // on both /admin/usage/analytics and /admin/usage/analytics/batch.
+            let delegated = crate::crypto::jwt::generate_delegated_access_token(
+                &state.jwt_keys,
+                &state.config,
+                &uid,
+                "account:read",
+                "analytics-batch-test-service",
+                300,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                call(
+                    "/api/v1/admin/usage/analytics?period=7d&measure=cost",
+                    Some(&delegated)
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(valid_uri, Some(&delegated)).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
     db.drop().await.unwrap();
 }

@@ -169,7 +169,7 @@ pub struct UsageRanking {
     pub usage: UsageStats,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct UsageFreshness {
     /// Exclusive source-time watermark from the last gap-free sweep: at most
     /// now minus 60 seconds, or an older unfolded terminal row. Initially epoch.
@@ -527,6 +527,10 @@ fn sum_fields(group: &mut Document, source_prefix: &str) {
 /// Two-stage metric/entity reduction keeps unlike units separate. Distinct sets
 /// contain users/services, never individual request IDs (primary IDs are unique).
 fn rollup(dimensions: &[&str]) -> Vec<Document> {
+    rollup_inner(dimensions, true)
+}
+
+fn rollup_inner(dimensions: &[&str], include_distinct: bool) -> Vec<Document> {
     let entity: Document = dimensions
         .iter()
         .map(|field| (field.to_string(), Bson::String(format!("$_id.{field}"))))
@@ -534,15 +538,23 @@ fn rollup(dimensions: &[&str]) -> Vec<Document> {
     let mut metric = doc! {
         "_id": { "entity": entity, "metric": "$_id.metric" },
         "quantity": { "$sum": "$quantity" },
-        "users": { "$addToSet": "$_id.actor" },
-        "services": { "$addToSet": { "$ifNull": ["$_id.service_id", "$_id.service_slug"] } },
     };
+    if include_distinct {
+        metric.insert("users", doc! { "$addToSet": "$_id.actor" });
+        metric.insert(
+            "services",
+            doc! { "$addToSet": { "$ifNull": ["$_id.service_id", "$_id.service_slug"] } },
+        );
+    }
     sum_fields(&mut metric, "$");
     let mut entity = doc! {
         "_id": "$_id.entity",
         "quantities": { "$push": { "k": "$_id.metric", "v": "$quantity" } },
-        "users": { "$push": "$users" }, "services": { "$push": "$services" },
     };
+    if include_distinct {
+        entity.insert("users", doc! { "$push": "$users" });
+        entity.insert("services", doc! { "$push": "$services" });
+    }
     sum_fields(&mut entity, "$");
     // Preserve nulls across the metric reduction, rather than counting its
     // $sum's synthetic zero as a known cost.
@@ -565,10 +577,15 @@ fn rollup(dimensions: &[&str]) -> Vec<Document> {
         // reparsing step on the hot admin path.
         project.insert(*field, doc! { "$cond": [{ "$gt": [format!("${field}_known"), 0] }, format!("${field}"), null] });
     }
-    for field in ["users", "services"] {
-        project.insert(format!("unique_{field}"), doc! { "$size": { "$reduce": {
-            "input": format!("${field}"), "initialValue": [], "in": { "$setUnion": ["$$value", "$$this"] },
-        } } });
+    if include_distinct {
+        for field in ["users", "services"] {
+            project.insert(format!("unique_{field}"), doc! { "$size": { "$reduce": {
+                "input": format!("${field}"), "initialValue": [], "in": { "$setUnion": ["$$value", "$$this"] },
+            } } });
+        }
+    } else {
+        project.insert("unique_users", doc! { "$literal": 0_i64 });
+        project.insert("unique_services", doc! { "$literal": 0_i64 });
     }
     vec![
         doc! { "$group": metric },
@@ -867,7 +884,7 @@ async fn get_usage_inner(
         ranking_metric: params.metric,
         services: options
             .iter()
-            .map(|row| id(row).map(&service_identity))
+            .map(|row| id(row).map(service_identity))
             .collect::<AppResult<_>>()?,
         selected_user: params.user.as_deref().map(identity),
     })
@@ -938,13 +955,39 @@ fn partition_credit_expr(field: &str, normalized: bool) -> Bson {
     exact_or_legacy_credit_expr(exact.into(), format!("$part.{legacy}").into())
 }
 
-fn fast_pipeline(
+fn selected_stages(params: &UsageParams) -> Vec<Document> {
+    let mut stages = Vec::new();
+    if let Some(service) = &params.service {
+        stages.push(doc! { "$match": { "$or": [{ "_id.service_id": service }, { "_id.service_slug": service }] } });
+    }
+    if !params.selection.services.is_empty() {
+        stages.push(doc! { "$match": { "$or": [
+            { "_id.service_id": { "$in": &params.selection.services } },
+            { "_id.service_slug": { "$in": &params.selection.services } },
+        ] } });
+    }
+    stages
+}
+
+fn reduced_stages(params: &UsageParams, dimensions: &[&str]) -> Vec<Document> {
+    let mut stages = selected_stages(params);
+    stages.extend(rollup(dimensions));
+    stages
+}
+
+fn reduced_without_distinct(params: &UsageParams, dimensions: &[&str]) -> Vec<Document> {
+    let mut stages = selected_stages(params);
+    stages.extend(rollup_inner(dimensions, false));
+    stages
+}
+
+fn fast_pipeline_prefix(
     params: &UsageParams,
     rates: Document,
-    operations: Document,
     folded_before: Option<DateTime<Utc>>,
     daily_ready: bool,
     rollup_normalized: bool,
+    analytics_granularity: Option<&'static str>,
 ) -> Vec<Document> {
     use crate::services::billing::usage_rollup::{DIMENSIONS, MEASURES, day, hour};
     let from_hour = hour(params.window.from);
@@ -969,11 +1012,11 @@ fn fast_pipeline(
         "tail_rows",
         doc! { "$sum": { "$cond": [{ "$eq": ["$rollup_pending", false] }, 0_i64, 1_i64] } },
     );
-    if let Some(options) = &params.analytics {
+    if let Some(granularity) = analytics_granularity {
         raw_group
             .get_document_mut("_id")
             .expect("group key")
-            .insert("bucket", options.bucket("$created_at"));
+            .insert("bucket", analytics::bucket_expr(granularity, "$created_at"));
     }
     // BSON object key order is significant to grouping. Rebuild one canonical
     // key for both raw groups and unfolded summaries before exact reduction.
@@ -989,8 +1032,8 @@ fn fast_pipeline(
     }
     let mut initial_group = regroup.clone();
     initial_group.insert("_id", "$single_display_key");
-    if let Some(options) = &params.analytics {
-        initial_group.insert("_id", doc! { "$mergeObjects": ["$single_display_key", { "bucket": options.bucket(doc! { "$ifNull": ["$hour", "$day"] }) }] });
+    if let Some(granularity) = analytics_granularity {
+        initial_group.insert("_id", doc! { "$mergeObjects": ["$single_display_key", { "bucket": analytics::bucket_expr(granularity, doc! { "$ifNull": ["$hour", "$day"] }) }] });
     }
     initial_group.remove("rows_folded");
     initial_group.insert("tail_rows", doc! { "$sum": 0_i64 });
@@ -1004,13 +1047,16 @@ fn fast_pipeline(
         partition_group.insert(*field, doc! { "$sum": format!("${field}") });
     }
     let mut unfold = doc! { "_id": { "$mergeObjects": [key, { "$ifNull": ["$part.key", {}] }] }, "tail_rows": 0_i64 };
-    if let Some(options) = &params.analytics {
+    if let Some(granularity) = analytics_granularity {
         unfold
             .get_document_mut("_id")
             .expect("unfold key")
             .get_array_mut("$mergeObjects")
             .expect("merge objects")
-            .push(doc! { "bucket": options.bucket(doc! { "$ifNull": ["$hour", "$day"] }) }.into());
+            .push(
+                doc! { "bucket": analytics::bucket_expr(granularity, doc! { "$ifNull": ["$hour", "$day"] }) }
+                    .into(),
+            );
     }
     for field in MEASURES {
         let value = if COST_FIELDS.contains(field) || *field == "legacy_grant_cost" {
@@ -1080,13 +1126,7 @@ fn fast_pipeline(
     let last_day = day(params.window.to).min(day(end));
     let hourly = crate::models::usage_rollup_hourly::COLLECTION_NAME;
     let daily = crate::models::usage_rollup_daily::COLLECTION_NAME;
-    let ranges = if daily_ready
-        && first_day < last_day
-        && params
-            .analytics
-            .as_ref()
-            .is_none_or(|options| options.granularity != "hour")
-    {
+    let ranges = if daily_ready && first_day < last_day && analytics_granularity != Some("hour") {
         vec![
             (hourly, "hour", start, first_day),
             (daily, "day", first_day, last_day),
@@ -1153,42 +1193,71 @@ fn fast_pipeline(
     if params.unknown_model {
         pipeline.push(doc! { "$match": { "_id.model": Bson::Null } });
     }
+    pipeline
+}
 
-    let selected = || -> Vec<Document> {
-        let mut stages = Vec::new();
-        if let Some(service) = &params.service {
-            stages.push(doc! { "$match": { "$or": [{ "_id.service_id": service }, { "_id.service_slug": service }] } });
-        }
-        if !params.selection.services.is_empty() {
-            stages.push(doc! { "$match": { "$or": [
-                { "_id.service_id": { "$in": &params.selection.services } },
-                { "_id.service_slug": { "$in": &params.selection.services } },
-            ] } });
-        }
-        stages
-    };
-    let reduced = |dimensions: &[&str]| {
-        let mut stages = selected();
-        stages.extend(rollup(dimensions));
-        stages
-    };
+fn fast_analytics_batch_pipeline(
+    params: &UsageParams,
+    granularity: &'static str,
+    panels: &[analytics::AnalyticsOptions],
+    rates: Document,
+    folded_before: Option<DateTime<Utc>>,
+    daily_ready: bool,
+    rollup_normalized: bool,
+) -> Vec<Document> {
+    let mut pipeline = fast_pipeline_prefix(
+        params,
+        rates,
+        folded_before,
+        daily_ready,
+        rollup_normalized,
+        Some(granularity),
+    );
+    let selected = selected_stages(params);
+    let reduced = |dimensions: &[&str]| reduced_stages(params, dimensions);
+    let reduced_trend = |dimensions: &[&str]| reduced_without_distinct(params, dimensions);
+    pipeline.push(
+        doc! { "$facet": analytics::batch_facets(panels, &selected, &reduced, &reduced_trend) },
+    );
+    pipeline
+}
+
+fn fast_pipeline(
+    params: &UsageParams,
+    rates: Document,
+    operations: Document,
+    folded_before: Option<DateTime<Utc>>,
+    daily_ready: bool,
+    rollup_normalized: bool,
+) -> Vec<Document> {
+    let mut pipeline = fast_pipeline_prefix(
+        params,
+        rates,
+        folded_before,
+        daily_ready,
+        rollup_normalized,
+        params.analytics.as_ref().map(|options| options.granularity),
+    );
+    let reduced = |dimensions: &[&str]| reduced_stages(params, dimensions);
     if params.nyxbot {
         pipeline.push(doc! { "$facet": nyxbot::facets(params, &reduced) });
         return pipeline;
     }
     if let Some(options) = &params.analytics {
-        pipeline.push(doc! { "$facet": options.facets(&reduced) });
+        let selected = selected_stages(params);
+        let reduced_trend = |dimensions: &[&str]| reduced_without_distinct(params, dimensions);
+        pipeline.push(doc! { "$facet": options.facets(&selected, &reduced, &reduced_trend) });
         return pipeline;
     }
     let mut ranking = reduced(&["actor", "owner", "service_id", "service_slug"]);
     ranking.extend(ranking_stages(params));
     let mut total = reduced(&["actor", "owner", "service_id", "service_slug"]);
     total.push(doc! { "$count": "count" });
-    let mut freshness = selected();
+    let mut freshness = selected_stages(params);
     freshness.push(doc! { "$group": { "_id": null, "tail_rows": { "$sum": "$tail_rows" } } });
     // Each operation price has its own Lago metric code, so the existing code
     // dimension identifies operation usage without another rollup field.
-    let mut service_operations = selected();
+    let mut service_operations = selected_stages(params);
     service_operations.extend([
         doc! { "$match": { "_id.code": { "$regex": OPERATION_CODE_PATTERN } } },
         doc! { "$set": { "_id.operation": { "$ifNull": [
@@ -1394,7 +1463,11 @@ async fn fast_aggregate_with_mode(
     snapshot: bool,
 ) -> AppResult<(Document, UsageFreshness)> {
     let rates = cached_rates(db).await?;
-    let operations = operation_keys(db).await?;
+    let operations = if params.analytics.is_none() && !params.nyxbot {
+        operation_keys(db).await?
+    } else {
+        Document::new()
+    };
     let (result, state, validated) =
         with_rollup_read_mode(db, params.window.to, snapshot, |context| {
             let folded_before = context.folded_before;
@@ -1405,44 +1478,81 @@ async fn fast_aggregate_with_mode(
             let rates = rates.clone();
             let operations = operations.clone();
             async move {
-                run_fast_pipeline(
-                    db,
+                let pipeline = fast_pipeline(
                     params,
                     rates,
                     operations,
                     folded_before,
                     daily_ready,
                     rollup_normalized,
-                    use_snapshot,
-                )
-                .await
+                );
+                run_usage_pipeline(db, pipeline, use_snapshot).await
             }
         })
         .await?;
-    with_freshness(result, state, validated)
+    with_freshness(result, state.as_ref(), validated)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_fast_pipeline(
+pub(super) async fn fast_aggregate_analytics_batch(
     db: &mongodb::Database,
     params: &UsageParams,
-    rates: Document,
-    operations: Document,
-    folded_before: Option<DateTime<Utc>>,
-    daily_ready: bool,
-    rollup_normalized: bool,
+    groups: &[(&'static str, Vec<analytics::AnalyticsOptions>)],
+) -> AppResult<(Vec<(Document, UsageFreshness)>, UsageFreshness)> {
+    let snapshot = crate::services::billing::usage_rollup::supports_transactions(db).await?;
+    let rates = cached_rates(db).await?;
+    let (results, state, validated) =
+        with_rollup_read_mode(db, params.window.to, snapshot, |context| {
+            let folded_before = context.folded_before;
+            let daily_ready = context.daily_ready && !context.fallback;
+            let rollup_normalized = context.rollup_normalized;
+            let use_snapshot = context.use_snapshot;
+            let rates = rates.clone();
+            async move {
+                let futures = groups.iter().map(|(granularity, panels)| {
+                    let pipeline = fast_analytics_batch_pipeline(
+                        params,
+                        granularity,
+                        panels,
+                        rates.clone(),
+                        folded_before,
+                        daily_ready,
+                        rollup_normalized,
+                    );
+                    run_usage_pipeline(db, pipeline, use_snapshot)
+                });
+                futures::future::try_join_all(futures).await
+            }
+        })
+        .await?;
+    let rolled_up_through = state
+        .as_ref()
+        .map(|s| s.rolled_up_through)
+        .unwrap_or(DateTime::UNIX_EPOCH);
+    let mut per_group = Vec::with_capacity(results.len());
+    let mut max_tail_rows = 0_i64;
+    for result in results {
+        let (doc, freshness) = with_freshness(result, state.as_ref(), validated)?;
+        max_tail_rows = max_tail_rows.max(freshness.tail_rows);
+        per_group.push((doc, freshness));
+    }
+    Ok((
+        per_group,
+        UsageFreshness {
+            rolled_up_through,
+            tail_rows: max_tail_rows,
+            validated,
+        },
+    ))
+}
+
+async fn run_usage_pipeline(
+    db: &mongodb::Database,
+    pipeline: Vec<Document>,
     snapshot: bool,
 ) -> AppResult<Document> {
     let collection = db.collection::<Document>(COLLECTION_NAME);
     let mut action = collection
-        .aggregate(fast_pipeline(
-            params,
-            rates,
-            operations,
-            folded_before,
-            daily_ready,
-            rollup_normalized,
-        ))
+        .aggregate(pipeline)
         .hint(mongodb::options::Hint::Name(
             crate::services::billing::usage_rollup::PENDING_INDEX.to_owned(),
         ))
@@ -1465,7 +1575,7 @@ async fn run_fast_pipeline(
 
 fn with_freshness(
     result: Document,
-    state: Option<crate::models::usage_rollup_state::UsageRollupState>,
+    state: Option<&crate::models::usage_rollup_state::UsageRollupState>,
     validated: bool,
 ) -> AppResult<(Document, UsageFreshness)> {
     let tail_rows = documents(&result, "freshness")?

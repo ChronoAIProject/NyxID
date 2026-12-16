@@ -6,6 +6,54 @@ use crate::services::assistant_engine_policy as engine_policy;
 use crate::services::catalog_credential_record_service as catalog_record;
 use crate::test_utils::{connect_transaction_test_database, test_app_state, test_user};
 
+#[tokio::test]
+async fn admission_reads_owner_once_and_distinguishes_cleanup() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "admission_reads",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find") == Ok(CONVERSATIONS)
+            {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    )
+    .await;
+    let id = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+    let cleanup = format!("nyxa-{}", uuid::Uuid::new_v4().simple());
+    let now = bson::DateTime::now();
+    db.collection::<bson::Document>(CONVERSATIONS).insert_many([
+        doc!{"_id":&id,"user_id":"owner","title":"thread","model":"nyxagent/default",
+            "credential_api_key_id":"credential","message_count":0_i64,"created_at":now,"updated_at":now},
+        doc!{"_id":&cleanup,"user_id":"owner","platform_cleanup_pending":true},
+    ]).await.unwrap();
+    let mut session = db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    reads.store(0, Ordering::SeqCst);
+    let row = conversation_for_admission(&db, &mut session, "owner", &id)
+        .await
+        .unwrap();
+    assert_eq!(row.id, id);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        conversation_for_admission(&db, &mut session, "owner", &cleanup).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(matches!(
+        conversation_for_admission(&db, &mut session, "other", &cleanup).await,
+        Err(AppError::NotFound(_))
+    ));
+    session.abort_transaction().await.unwrap();
+    db.drop().await.unwrap();
+}
+
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
     TurnRequest {
         acknowledgement_id: None,
@@ -1130,6 +1178,7 @@ fn recap_caps_each_activity_list_and_reserves_bounded_total_budget() {
                 retry_identity: None,
                 business_identity: None,
                 failure: None,
+                service_outcome: None,
                 machine: None,
                 id: i.to_string(),
                 digest: None,
@@ -1215,6 +1264,7 @@ fn recap_v2_keeps_action_status_and_attachment_checkpoint() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "a".into(),
             digest: None,
@@ -1291,6 +1341,7 @@ fn guest_recap_omits_owner_tool_metadata() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "owner-action".into(),
             digest: None,
@@ -1367,6 +1418,7 @@ fn retry_recap_lists_completed_activity_ids_for_no_duplicate_replay() {
             retry_identity: None,
             business_identity: None,
             failure: None,
+            service_outcome: None,
             machine: None,
             id: "activity-42".into(),
             digest: None,
@@ -1640,6 +1692,26 @@ async fn every_failed_turn_clears_binding_and_retains_partial_reply() {
 }
 
 #[test]
+fn credit_notice_excludes_guests_shared_and_organization_conversations() {
+    use crate::services::assistant_credit_notice::personal;
+    let mut row = stale_test_row(Utc::now());
+    row.agent_id = Some("agent".into());
+    row.agent_owner_id = Some(row.user_id.clone());
+    assert!(personal(&row));
+    row.guest_turn = true;
+    assert!(!personal(&row));
+    row.guest_turn = false;
+    row.guest_model_setup = true;
+    assert!(!personal(&row));
+    row.guest_model_setup = false;
+    row.shared_agent_thread = true;
+    assert!(!personal(&row));
+    row.shared_agent_thread = false;
+    row.agent_owner_id = Some("organization".into());
+    assert!(!personal(&row));
+}
+
+#[test]
 fn live_turn_expires_at_the_exact_ttl_boundary() {
     let now = Utc::now();
     let mut row = stale_test_row(now);
@@ -1651,6 +1723,9 @@ fn live_turn_expires_at_the_exact_ttl_boundary() {
 
 fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
     AssistantConversation {
+        policy_reason: None,
+        policy_notice_turn: None,
+        policy_notice_at: None,
         gallery_skill: None,
         gallery_skillset: None,
         meta_grant: None,
@@ -1658,6 +1733,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         automation_v2: false,
         artifact_head: None,
         collaboration: None,
+        model_choice: None,
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,
@@ -1685,10 +1761,13 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            supervisor_source: None,
+            supervisor_sends: Vec::new(),
             execution_permission_resume: false,
             background_refusal: None,
             execution_local_retirements: None,
             execution_local_only: false,
+
             group_task_source: None,
             restart_offer: None,
             restart_eligibility: None,
@@ -1759,6 +1838,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             origin: Default::default(),
             started_at: now - chrono::Duration::seconds(ACTIVE_TURN_TTL_SECS),
             stop_requested: false,
+            machine_handoff: None,
             events: Vec::new(),
             note: None,
             question_key: None,
@@ -4894,7 +4974,10 @@ async fn turn_images_are_bounded_copied_to_the_reply_and_deleted_with_the_chat()
         read_attachment(&db, keys, &owner, &row.id, &reply.attachments[0].id)
             .await
             .unwrap();
-    assert_eq!((content_type.as_str(), bytes), ("image/png", png.clone()));
+    assert_eq!(
+        (content_type.as_str(), bytes.as_slice()),
+        ("image/png", png.as_slice())
+    );
     assert!(matches!(
         read_attachment(&db, keys, "someone-else", &row.id, &reply.attachments[0].id).await,
         Err(AppError::NotFound(_))
@@ -9673,5 +9756,268 @@ async fn checkpoint_scope_lookup_error_redacts_without_failing_or_scanning_messa
             .unwrap(),
         0
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn assigned_action_continuation_retains_only_the_live_unmixed_assignment() {
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_team_service as team,
+    };
+    for scenario in [
+        "assigned",
+        "matching_event",
+        "direct_message",
+        "mixed_event",
+        "unbound_event",
+        "missing_target",
+        "foreign_target",
+        "non_action",
+        "unassigned_card",
+    ] {
+        let db = connect_transaction_test_database("assigned_action_continuation").await;
+        ensure_indexes(&db).await.unwrap();
+        let owner = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let keys = &state.encryption_keys;
+        let nyxbot = begin_turn(
+            &db,
+            &owner,
+            &request(None, "Coordinate the sheet edit"),
+            keys,
+        )
+        .await
+        .unwrap();
+        settle(&db, keys, &owner, &nyxbot, "Assigned", None).await;
+        let (_, specialist) = team::create_specialist(
+            &db,
+            keys,
+            &owner,
+            team::CreateRequest {
+                machines: None,
+                logins: None,
+                name: "accountant".into(),
+                description: "Edit the owner's sheet".into(),
+                display_name: None,
+                persona: None,
+                voice_instructions: None,
+                targets: Default::default(),
+                account_read: false,
+                specialty: None,
+                created_by: "user",
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut assignment = TurnStart::from(&request(
+            Some(&specialist.id),
+            "Set Acceptance!A1 to 42 and read it back",
+        ));
+        assignment.origin = TurnOrigin::Orchestrator;
+        assignment.report_to = Some(nyxbot.id.clone());
+        let assigned = begin_turn(&db, &owner, assignment, keys).await.unwrap();
+        settle(
+            &db,
+            keys,
+            &owner,
+            &assigned,
+            "Please allow the action",
+            None,
+        )
+        .await;
+        let card_id = Uuid::new_v4().to_string();
+        let mut card = doc! {
+            "_id":&card_id,"conversation_id":&specialist.id,"user_id":&owner,
+            "api_key_id":&assigned.credential_api_key_id,"kind":if scenario=="non_action" {"service"} else {"action"},
+            "summary":"Set Acceptance!A1 to 42","status":"allowed","decider":"user","decided_by":"user",
+            "routing":{"kind":"assigned","report_to":&nyxbot.id},
+            "created_at":bson::DateTime::now(),"expires_at":bson::DateTime::from_chrono(Utc::now()+chrono::Duration::minutes(5)),
+        };
+        if scenario == "unassigned_card" {
+            card.remove("routing");
+        }
+        db.collection::<bson::Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+            .insert_one(card)
+            .await
+            .unwrap();
+        match scenario {
+            "direct_message" => {
+                let direct = begin_turn(
+                    &db,
+                    &owner,
+                    &request(Some(&specialist.id), "This is unrelated direct work"),
+                    keys,
+                )
+                .await
+                .unwrap();
+                assert!(direct.report_to.is_none());
+                settle(&db, keys, &owner, &direct, "Direct reply", None).await;
+            }
+            "missing_target" => {
+                db.collection::<bson::Document>(CONVERSATIONS)
+                    .delete_one(doc! {"_id":&nyxbot.id})
+                    .await
+                    .unwrap();
+            }
+            "foreign_target" => {
+                db.collection::<bson::Document>(CONVERSATIONS)
+                    .update_one(
+                        doc! {"_id":&nyxbot.id},
+                        doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+                    )
+                    .await
+                    .unwrap();
+            }
+            "matching_event" | "mixed_event" | "unbound_event" => {
+                let event = if scenario == "unbound_event" {
+                    team::event("permission_decided", "Legacy event".into(), None)
+                } else {
+                    team::bound_event(
+                        "permission_decided",
+                        "Decision".into(),
+                        None,
+                        Some(if scenario == "mixed_event" {
+                            "nyxa-other"
+                        } else {
+                            &nyxbot.id
+                        }),
+                    )
+                };
+                push_events(&db, &owner, &specialist.id, vec![event])
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let mut continuation = TurnStart::from(&request(
+            Some(&specialist.id),
+            "Continue the allowed action",
+        ));
+        continuation.acknowledgement_id = Some(card_id);
+        let resumed = begin_turn(&db, &owner, continuation, keys).await.unwrap();
+        let expected =
+            matches!(scenario, "assigned" | "matching_event").then_some(nyxbot.id.as_str());
+        let turn = resumed.active_turn.as_ref().unwrap();
+        assert_eq!(turn.origin, TurnOrigin::User);
+        assert_eq!(turn.report_to.as_deref(), expected, "{scenario}");
+        // Team restart Assignment explicitly accepts Orchestrator, not User.
+        assert!(
+            turn.restart_admission
+                .as_ref()
+                .is_none_or(|admission| admission.team_source.is_none())
+        );
+        let chat = acks::for_key(&db, &owner, Some(&resumed.credential_api_key_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.report_to.as_deref(), expected, "{scenario}");
+        settle(
+            &db,
+            keys,
+            &owner,
+            &resumed,
+            "Acceptance!A1 independently reads 42",
+            None,
+        )
+        .await;
+        assert_eq!(
+            newest_reply(&db, &owner, &specialist.id)
+                .await
+                .report_to
+                .as_deref(),
+            expected,
+            "{scenario}"
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn non_call_channel_turn_notes_and_recap_are_unchanged() {
+    let db = connect_transaction_test_database("non_call_channel_unchanged").await;
+    ensure_indexes(&db).await.unwrap();
+    for (platform, expected_budget) in [
+        (
+            "telegram",
+            "Destination: Telegram. One message holds 4,096 characters",
+        ),
+        (
+            "telnyx.messaging",
+            "Destination: the destination chat app. One message holds 2,000 characters",
+        ),
+    ] {
+        let mut row = stale_test_row(Utc::now());
+        row.guest_turn = true;
+        row.role = AgentRole::Subagent;
+        let origin = ChannelOrigin {
+            org_execution: None,
+            native_event_id: None,
+            nyxbot_channel_id: "channel-id".into(),
+            platform: platform.into(),
+            partition: "chat-1".into(),
+            thread: None,
+        };
+        row.channel = Some(origin.clone());
+        let turn = row.active_turn.as_mut().unwrap();
+        turn.origin = TurnOrigin::Channel;
+        turn.asked_from = Some(origin);
+
+        let note = channel_note(&row);
+        assert!(
+            note.contains("Replies are delivered as plain text messages"),
+            "non-call platform {platform} must keep chat-app note: {note}"
+        );
+        assert!(
+            note.contains("yes 4821"),
+            "non-call platform {platform} must keep chat confirmation-code guidance"
+        );
+        assert!(
+            note.contains(expected_budget),
+            "non-call platform {platform} must keep channel_length_note: {note}"
+        );
+        assert!(
+            !note.contains("live phone call"),
+            "non-call platform {platform} must not receive phone-call note"
+        );
+
+        let mut specialist =
+            crate::services::assistant_team_service::ensure_nyxbot(&db, &row.user_id)
+                .await
+                .unwrap();
+        specialist.id = format!("specialist-{platform}");
+        specialist.kind = crate::models::assistant_agent::AgentKind::Specialist;
+        specialist.voice_instructions = Some("Phone voice guidance only".into());
+        let prompt = base_prompt(&row, Some(&specialist));
+        assert!(
+            !prompt.contains("Phone voice guidance only"),
+            "non-call platform {platform} must not receive agent.voice_instructions"
+        );
+
+        let mut prior = recap_owner_message(1, "Earlier reply.".into());
+        prior.conversation_id = row.id.clone();
+        prior.user_id = row.user_id.clone();
+        prior.role = "assistant".into();
+        prior.author = None;
+        prior.origin = Some(TurnOrigin::Channel);
+        prior.turn_metadata = Some(crate::models::assistant_message::TurnMetadata {
+            channel_delivery: Some(crate::models::assistant_message::ChannelDelivery {
+                status: "generated_not_confirmed".into(),
+                heard_prefix_chars: None,
+                heard_prefix_matches_sent: false,
+            }),
+            ..Default::default()
+        });
+        let rendered = recap(&db, &row, &[prior], "turn-next").await.unwrap();
+        let expected_line = "assistant: Earlier reply. [Generated response; delivery/hearing is generated_not_confirmed. Do not assume the caller heard it. Completed tool effects must not be replayed automatically.]";
+        assert!(
+            rendered.contains(expected_line),
+            "non-call platform {platform} recap must remain byte-identical: {rendered}"
+        );
+    }
     db.drop().await.unwrap();
 }

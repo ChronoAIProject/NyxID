@@ -164,7 +164,7 @@ The warmer has separate lanes for the ordinary and instrumented backend archives
 the two Clippy jobs, the three linked KMS variants, the raw AES KMS inventory,
 CLI tests (also used by wizard freshness), CLI coverage, permissions and backend
 image inputs. The `raw-aes-kms` lane runs the compiler inventory with two Cargo
-jobs. Its 65-minute budget includes cache restore, the check and cache saves.
+jobs. Its 75-minute budget includes cache restore, the check and cache saves.
 The nightly and manually dispatched full inventories read this lane. GitHub
 looks up caches in the run's ref and the default branch even when the job
 checks out `dev`.

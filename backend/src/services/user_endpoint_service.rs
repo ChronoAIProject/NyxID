@@ -144,6 +144,20 @@ pub async fn create_endpoint(
     catalog_service_id: Option<&str>,
     openapi_spec_url: Option<&str>,
 ) -> AppResult<UserEndpoint> {
+    let endpoint = build_endpoint(user_id, label, url, catalog_service_id, openapi_spec_url)?;
+    crate::services::service_history::collection::<UserEndpoint>(db, COLLECTION_NAME)
+        .insert_one(&endpoint)
+        .await?;
+    Ok(endpoint)
+}
+
+pub(super) fn build_endpoint(
+    user_id: &str,
+    label: &str,
+    url: &str,
+    catalog_service_id: Option<&str>,
+    openapi_spec_url: Option<&str>,
+) -> AppResult<UserEndpoint> {
     if label.is_empty() || label.len() > 200 {
         return Err(AppError::ValidationError(
             "Label must be between 1 and 200 characters".to_string(),
@@ -170,10 +184,6 @@ pub async fn create_endpoint(
         created_at: now,
         updated_at: now,
     };
-
-    crate::services::service_history::collection::<UserEndpoint>(db, COLLECTION_NAME)
-        .insert_one(&endpoint)
-        .await?;
 
     Ok(endpoint)
 }

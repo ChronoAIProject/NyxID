@@ -20,6 +20,67 @@ async fn route_agent(state: &AppState, server: &MockServer, bot: &ChannelBot) {
 }
 
 #[tokio::test]
+async fn poll_retains_cursor_for_pending_dm_and_replays_only_uncommitted_work() {
+    use crate::services::coordination_service::{EventDedupClaimResult, EventDedupStore};
+
+    let (state, _, server, owner, key) = fixture().await;
+    let _origin = crate::services::resource_adapter::register_test_origin(&server.uri());
+    let bot = insert_bot(&state, &owner, &key).await;
+    route_agent(&state, &server, &bot).await;
+    Mock::given(path("/2/dm_events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [event(102), event(101), event(100)]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/callback"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+
+    let scope = serde_json::to_string(&(&bot.id, &bot.user_id)).unwrap();
+    let EventDedupClaimResult::Claimed(pending) = EventDedupStore::claim(
+        &state.db,
+        "x-inbound",
+        &scope,
+        "101",
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected initial DM claim")
+    };
+    for expected in ["100", "102"] {
+        due(&state, &bot).await;
+        channel_poll_service::sweep_with_adapters(
+            &state,
+            vec![Box::new(XAdapter {
+                api_base: Some(server.uri()),
+            })],
+        )
+        .await
+        .unwrap();
+        let current = channel_bot_service::get_bot(&state.db, &bot.id)
+            .await
+            .unwrap();
+        assert_eq!(current.poll_cursor.as_deref(), Some(expected));
+        assert!(current.poll_lease_until.is_none());
+        if expected == "100" {
+            assert!(EventDedupStore::release(&state.db, &pending).await.unwrap());
+        }
+    }
+    let callbacks: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/callback")
+        .map(|r| r.body_json::<serde_json::Value>().unwrap()["raw_platform_data"]["id"].clone())
+        .collect();
+    assert_eq!(callbacks, [json!("102"), json!("101")]);
+}
+
+#[tokio::test]
 async fn followup_dms_keep_reaching_agent_across_poll_sweeps() {
     for errors in [
         None,

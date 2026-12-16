@@ -347,3 +347,16 @@ it("keeps login-child review Operation-only and explains external expiry", () =>
   expect(screen.queryByText(/original conversation/)).not.toBeInTheDocument();
   expect(api.post).not.toHaveBeenCalled();
 });
+
+
+it("refreshes chat history when an already approved proposal completes", async () => {
+  const onStateChange = vi.fn();
+  const queued = { ...proposal, state: "queued", can_decide: false };
+  card(queued, onStateChange);
+  await act(async () => {
+    client.setQueryData(["execution-permission-review", "request"], { ...queued, state: "completed" });
+  });
+  await waitFor(() => expect(onStateChange).toHaveBeenCalledOnce());
+  expect(screen.getByText("Operation completed")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Allow/ })).not.toBeInTheDocument();
+});

@@ -1684,4 +1684,115 @@ mod tests {
         let url = append_query_param("", "k", "v");
         assert_eq!(url.as_str(), "?k=v");
     }
+
+    #[tokio::test]
+    async fn node_proxy_executor_forwards_colons_and_percent_encoded_utf8_without_double_encoding()
+    {
+        use super::super::{config::NodeConfig, secret_backend::SecretBackend};
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, mut req_rx) = mpsc::channel::<String>(16);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let req_tx = req_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    if let Some(first_line) = raw.lines().next() {
+                        let _ = req_tx.send(first_line.to_string()).await;
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SecretBackend::new("file", "node", dir.path()).unwrap();
+        let mut config = NodeConfig::new("ws://localhost".into(), "node".into(), "file".into());
+        config
+            .add_header_credential_via(
+                "api-google-drive",
+                "Authorization",
+                "Bearer tok",
+                Some(&base_url),
+                &backend,
+            )
+            .unwrap();
+        let credentials = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
+        let replay = tokio::sync::Mutex::new(ReplayGuard::new());
+        let metrics = NodeMetrics::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let http_client = reqwest::Client::new();
+
+        for (method, path, query, expected_line) in [
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/A1:E2",
+                None,
+                "GET /v4/spreadsheets/book/values/A1:E2 HTTP/1.1",
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/A1%3AE2",
+                None,
+                "GET /v4/spreadsheets/book/values/A1%3AE2 HTTP/1.1",
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3",
+                None,
+                "GET /v4/spreadsheets/book/values/%E8%B4%B9%E7%94%A8%21A1%3AQ3 HTTP/1.1",
+            ),
+            (
+                "GET",
+                "/v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2",
+                None,
+                "GET /v4/spreadsheets/book/values/%27Sheet%27%21A1%3AE2 HTTP/1.1",
+            ),
+            (
+                "POST",
+                "/v4/spreadsheets/book/values/Sheet1%21A1:append",
+                Some("valueInputOption=RAW"),
+                "POST /v4/spreadsheets/book/values/Sheet1%21A1:append?valueInputOption=RAW HTTP/1.1",
+            ),
+        ] {
+            let mut frame = serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "service_slug": "api-google-drive",
+                "base_url": base_url,
+                "method": method,
+                "path": path,
+                "headers": {},
+            });
+            if let Some(q) = query {
+                frame["query"] = q.into();
+            }
+            execute_proxy_request(
+                &signed_test_request(&frame),
+                &credentials,
+                Some(TEST_SIGNING_SECRET),
+                &replay,
+                &metrics,
+                &tx,
+                false,
+                &http_client,
+            )
+            .await;
+            let NodeWsMessage::Text(resp) = rx.recv().await.unwrap() else {
+                panic!("expected text response");
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(parsed["status"], 200, "{resp}");
+            let received = req_rx.recv().await.unwrap();
+            assert_eq!(received, expected_line, "path={path}");
+        }
+        server.abort();
+    }
 }

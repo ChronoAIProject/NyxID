@@ -2,7 +2,7 @@
 //! snapshots. A plan is not an executed MongoDB fence or a Lago sync proof.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use super::policy::{self, PolicyError};
+use super::policy::{self, GovernanceValidation, PolicyError};
 use crate::models::service_billing::BillingMetric;
 use crate::models::service_billing::pricing_policy::*;
 use chrono::{DateTime, Utc};
@@ -61,8 +61,15 @@ fn digest_key(domain: &[u8], parts: &[&str]) -> String {
     hex::encode(hash.finalize())
 }
 
-impl OverrideTargetKey {
-    pub fn target_family_key(&self) -> Result<String, OverrideError> {
+pub(crate) trait OverrideTarget {
+    fn target_family_key(&self) -> Result<String, OverrideError>;
+    fn supports_target_all_components(&self) -> bool;
+    fn component_key(&self) -> Option<String>;
+    fn coverage_key(&self) -> Result<String, OverrideError>;
+}
+
+impl OverrideTarget for OverrideTargetKey {
+    fn target_family_key(&self) -> Result<String, OverrideError> {
         Ok(match self {
             Self::ModelTariff {
                 model_id,
@@ -96,16 +103,12 @@ impl OverrideTargetKey {
                 format!("service:{service_id}:pk:{slot}")
             }
             Self::CmaSandboxCard { .. } => "cma:sandbox_card".into(),
-            Self::RemoteMachineProfile { profile_version } if segment(profile_version) => {
-                format!("machine:{profile_version}")
-            }
-            _ => return Err(OverrideError::InvalidTarget),
         })
     }
-    pub fn supports_target_all_components(&self) -> bool {
+    fn supports_target_all_components(&self) -> bool {
         matches!(self, Self::ModelTariff { .. } | Self::CmaSandboxCard { .. })
     }
-    pub fn component_key(&self) -> Option<String> {
+    fn component_key(&self) -> Option<String> {
         match self {
             Self::ModelTariff { component_key, .. } => component_key.clone(),
             Self::CmaSandboxCard { metric } => metric.map(|m| {
@@ -121,10 +124,9 @@ impl OverrideTargetKey {
                 LegacySlotKind::Component(m) => m.as_str().into(),
                 LegacySlotKind::Operation(op) => op.clone(),
             }),
-            Self::RemoteMachineProfile { .. } => Some("machine_running_seconds".into()),
         }
     }
-    pub fn coverage_key(&self) -> Result<String, OverrideError> {
+    fn coverage_key(&self) -> Result<String, OverrideError> {
         Ok(format!(
             "{}:{}",
             self.target_family_key()?,
@@ -776,9 +778,6 @@ pub fn scoped_override_metric_code(
                 CmaSandboxMetric::DiskGibSeconds => BillingMetric::SandboxDiskGibSeconds,
             };
             format!("cma_{}_v{revision}_ov_{ov_tag}", metric.as_str())
-        }
-        OverrideTargetKey::RemoteMachineProfile { .. } => {
-            format!("remote_machine_running_seconds_ov_{ov_tag}")
         }
         _ => return Err(OverrideError::InvalidCode),
     };

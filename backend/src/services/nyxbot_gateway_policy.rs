@@ -54,3 +54,52 @@ pub(crate) fn next_version(body: &Value, expected_version: i64) -> Option<i64> {
         .as_i64()
         .filter(|version| *version > 0 && expected_version.checked_add(1) == Some(*version))
 }
+
+/// Full channel updates can commit several mutation-custody writes. Retain the
+/// exact acknowledged version rather than inferring a single-write increment.
+pub(crate) fn committed_version(body: &Value, expected_version: i64) -> Option<i64> {
+    body["version"]
+        .as_i64()
+        .filter(|version| *version > 0 && *version > expected_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_commits_advance_opaquely_but_routing_advances_exactly_once() {
+        assert_eq!(committed_version(&json!({"version": 6}), 5), Some(6));
+        assert_eq!(next_version(&json!({"version": 6}), 5), Some(6));
+        for version in [7, 9, i64::MAX] {
+            assert_eq!(
+                committed_version(&json!({"version": version}), 5),
+                Some(version)
+            );
+            assert_eq!(next_version(&json!({"version": version}), 5), None);
+        }
+        assert_eq!(
+            committed_version(&json!({"version": i64::MAX}), i64::MAX),
+            None
+        );
+        assert_eq!(next_version(&json!({"version": i64::MAX}), i64::MAX), None);
+    }
+
+    #[test]
+    fn management_versions_reject_stale_nonpositive_and_malformed_values() {
+        for body in [
+            json!({}),
+            json!({"version":null}),
+            json!({"version":-1}),
+            json!({"version":0}),
+            json!({"version":4}),
+            json!({"version":5}),
+            json!({"version":"9"}),
+            json!({"version":9.0}),
+            json!({"version":u64::MAX}),
+        ] {
+            assert_eq!(committed_version(&body, 5), None, "{body}");
+            assert_eq!(next_version(&body, 5), None, "{body}");
+        }
+    }
+}

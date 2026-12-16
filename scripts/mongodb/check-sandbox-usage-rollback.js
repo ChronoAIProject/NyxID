@@ -1,0 +1,42 @@
+// Run for a candidate that lacks billing:sandbox-raw-finance-v1. The release
+// controller holds the same exclusion boundary as raw financial activation.
+function present(collection, filter) {
+  return db.getCollection(collection).aggregate([
+    { $match: filter },
+    { $limit: 1 },
+    { $project: { _id: 0, found: { $literal: true } } },
+  ], { readConcern: { level: "majority" }, maxTimeMS: 10000 }).hasNext();
+}
+
+let result;
+try {
+  db.getMongo().setReadPref("primary");
+  const required = ["billing_wallet", "usage_meter"];
+  const names = [...required, "schema_migrations", "sandbox_usage_applications_v1"];
+  const hello = db.hello();
+  const collections = db.getCollectionInfos({ name: { $in: names } });
+  if (!hello.isWritablePrimary || (!hello.setName && hello.msg !== "isdbgrid") ||
+      !required.every((name) => collections.some((item) => item.name === name)) ||
+      collections.some((item) => item.type !== "collection")) {
+    throw new Error("Unverified NyxID database");
+  }
+
+  result = {
+    financialFloorPresent: present("schema_migrations", { _id: "sandbox_raw_financial_protocol_v1" }),
+    financialApplicationsPresent: present("sandbox_usage_applications_v1", {
+      $or: [{ status: { $ne: "shadow" } }, { "deliveries.0": { $exists: true } }],
+    }),
+    rawMetersPresent: present("usage_meter", {
+      operation: "raw_usage_v2",
+      metric: { $in: ["sandbox_cpu_millis_seconds", "sandbox_memory_mib_seconds", "sandbox_disk_gib_seconds"] },
+    }),
+    walletRevisionPresent: present("billing_wallet", { sandbox_financial_revision: { $exists: true } }),
+  };
+} catch {
+  print(JSON.stringify({ compatibility: "unknown" }));
+  quit(2);
+}
+
+const refused = Object.values(result).some(Boolean);
+print(JSON.stringify({ compatibility: refused ? "refused" : "compatible", ...result }));
+quit(refused ? 2 : 0);

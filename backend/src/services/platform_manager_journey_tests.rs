@@ -2460,6 +2460,7 @@ async fn default_and_configured_signup_login_mfa_review_and_same_chat_confirmati
             peer,
             HeaderMap::new(),
             Json(RegisterRequest {
+                from_mobile: false,
                 email: email.clone(),
                 password: password.to_string(),
                 invite_code: Some(invite.code),
@@ -2842,7 +2843,7 @@ async fn forwarded_quotes_links_and_complete_files_reach_only_the_bound_owner_tu
     )
     .await
     .unwrap();
-    assert_eq!(bytes, file);
+    assert_eq!(bytes.as_slice(), file);
     assert!(
         super::super::assistant_upload_service::owner_read(
             &j.state.db,

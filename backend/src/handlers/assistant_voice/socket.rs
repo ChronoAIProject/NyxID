@@ -73,6 +73,19 @@ enum ClientEvent {
     },
 }
 
+fn send_to_relay(
+    relay: &tokio::sync::mpsc::Sender<crate::services::voice::grok::ClientInput>,
+    input: crate::services::voice::grok::ClientInput,
+) -> AppResult<()> {
+    use tokio::sync::mpsc::error::TrySendError;
+    match relay.try_send(input) {
+        // The provider relay may stop before the authoritative session state
+        // arrives. Keep the control stream alive to deliver that snapshot.
+        Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(AppError::ClientDisconnected),
+    }
+}
+
 pub async fn stream(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -217,9 +230,10 @@ async fn serve(
                 let text = match frame {
                     Some(Ok(Message::Binary(bytes))) if input.is_some() && call.state == crate::models::assistant_voice_session::SessionState::Active => {
                         if bytes.is_empty() || bytes.len()>1920 || bytes.len()%2!=0 {return Err(AppError::ValidationError("Invalid voice audio frame".into()));}
-                        input.as_ref().expect("checked relay").try_send(ClientInput::Pcm(bytes.to_vec())).map_err(|_|AppError::ClientDisconnected)?;
+                        send_to_relay(input.as_ref().expect("checked relay"), ClientInput::Pcm(bytes.to_vec()))?;
                         continue;
                     }
+                    Some(Ok(Message::Binary(_))) if input.is_some() && call.end_requested => continue,
                     Some(Ok(Message::Text(text)))=>text,
                     _=>return Ok(()),
                 };
@@ -227,16 +241,20 @@ async fn serve(
                 match event {
                     ClientEvent::PttBegin | ClientEvent::PttCommit => {
                         let tx=input.as_ref().ok_or_else(||AppError::ValidationError("Unexpected voice media control".into()))?;
-                        tx.try_send(if matches!(event,ClientEvent::PttBegin) {ClientInput::Begin} else {ClientInput::Commit}).map_err(|_|AppError::ClientDisconnected)?;
+                        send_to_relay(tx, if matches!(event,ClientEvent::PttBegin) {ClientInput::Begin} else {ClientInput::Commit})?;
                     }
                     ClientEvent::Heartbeat{generation,playback_ms,playback_audible,revision}=> {
                         crate::services::voice::session::heartbeat(&state.db,&call,generation,playback_ms,playback_audible,revision).await?;
-                        if let Some(tx)=&input {tx.try_send(ClientInput::Playback{ms:playback_ms,audible:playback_audible}).map_err(|_|AppError::ClientDisconnected)?;}
+                        if let Some(tx)=&input {send_to_relay(tx,ClientInput::Playback{ms:playback_ms,audible:playback_audible})?;}
                     }
                 }
             },
             audio=async {match &mut output {Some(rx)=>rx.recv().await,None=>std::future::pending().await}}=>{
-                let Some(audio)=audio else {return Ok(());};
+                let Some(audio)=audio else {
+                    output=None;
+                    tick.reset_immediately();
+                    continue;
+                };
                 let result=tokio::time::timeout(std::time::Duration::from_secs(2),async {
                     match audio {
                         Output::Ready => {
@@ -298,7 +316,7 @@ async fn serve(
                 tokio::time::timeout(std::time::Duration::from_secs(2),socket.send(Message::Text(value.to_string().into())))
                     .await.map_err(|_|AppError::ClientDisconnected)?.map_err(|_|AppError::ClientDisconnected)?;
                 startup_reported |= call.state == crate::models::assistant_voice_session::SessionState::Active;
-                if !call.live_slot {return Ok(());}
+                if !call.live_slot || (input.is_some() && output.is_none()) {return Ok(());}
             }
         }
     }}.await;

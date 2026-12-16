@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select CodeQL languages conservatively and prepare the Rust PR scope."""
+"""Select CodeQL languages conservatively and prepare a consistent Rust scope."""
 
 from __future__ import annotations
 
@@ -28,13 +28,13 @@ def prepare_config(root: Path, event: str, destination: Path) -> list[str]:
     config = yaml.safe_load((root / ".github/codeql/codeql-config.yml").read_text())
     if not isinstance(config, dict):
         raise ValueError("CodeQL base config must be a mapping")
-    excluded = []
-    if event == "pull_request":
-        result = analyze_tree(root)
-        excluded = result.excluded()
-        print(json.dumps({"excluded_count": len(excluded), "poisoned": result.poisoned,
-                          "notes": result.notes}, sort_keys=True))
-        config["paths-ignore"] = [*config.get("paths-ignore", []), *excluded]
+    # Keep the event argument/CLI compatible, but use the same scope for PRs
+    # and branch baselines so CodeQL can correlate their results.
+    result = analyze_tree(root)
+    excluded = result.excluded()
+    print(json.dumps({"event": event, "excluded_count": len(excluded), "poisoned": result.poisoned,
+                      "notes": result.notes}, sort_keys=True))
+    config["paths-ignore"] = [*config.get("paths-ignore", []), *excluded]
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     destination.with_suffix(".excluded.txt").write_text(

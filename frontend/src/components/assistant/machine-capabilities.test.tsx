@@ -1,3 +1,4 @@
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => undefined,
@@ -126,7 +127,7 @@ describe("machine capability editor", () => {
   it("shows the recovery time or upgrade action, and a separate recovery error", () => {
     const deadline = "2026-10-16T02:43:26Z";
     const { rerender } = render(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_expires_at: deadline }} agentId="agent" />);
-    expect(screen.getByText(/They should stop by/)).toHaveTextContent(new Date(deadline).toLocaleString());
+    expect(screen.getByText(/They should stop by/)).toHaveTextContent(new Date(deadline).toLocaleString(getFormattingLocale()));
     rerender(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_diagnostic: "authority_timing_upgrade_required" }} agentId="agent" />);
     expect(screen.getByText(/Update and reconnect this machine to confirm permission changes/)).toBeInTheDocument();
     rerender(<MachineCapabilityForm machine={{ ...machine, revocation_pending: true, revocation_diagnostic: "revocation_deadline_invalid" }} agentId="agent" />);
@@ -183,26 +184,31 @@ it("keeps missing evidence actionable with flags off and requires affirmative le
   query.mockReturnValue({ data: [{ ...machine, mode: "selection_required", selection_required: true, selection_reason: "Old node: no capability report", separated: null }] });
   render(<MachineCapabilities agentId="agent" />);
   fireEvent.click(screen.getByRole("button", { name: /Work Mac/ }));
-  expect(screen.getAllByText("Needs owner selection")[0]).toBeInTheDocument();
+  expect(screen.getAllByText("Approval needed")[0]).toBeInTheDocument();
   expect(screen.getByText("Old node: no capability report")).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Save capabilities" }),
   ).not.toBeInTheDocument();
-  const request = screen.getByRole("button", { name: "Request shared legacy owner approval" });
+  const risks = screen.getByText("Shared access risks").closest("details");
+  expect(risks).not.toHaveAttribute("open");
+  expect(screen.getByText(/may read node tokens, signing secrets, and stored credentials/)).toBeVisible();
+  expect(screen.getByText(/Workspace roots constrain file tools/)).not.toBeVisible();
+  const request = screen.getByRole("button", { name: "Request approval for shared access" });
   expect(request).toBeDisabled();
-  fireEvent.click(screen.getByRole("switch", { name: /I explicitly choose shared legacy/ }));
+  fireEvent.click(screen.getByRole("switch", { name: "I choose shared access and understand the risk of running commands." }));
   fireEvent.click(request);
   await waitFor(() => expect(contextSave).toHaveBeenCalledWith({ node: "node", selection: { mode: "shared_legacy", expected_revision: 3, capabilities: off, saved_login_ids: [] } }));
-  expect(screen.getByText(/may read node tokens, signing secrets and stored credentials/)).toBeInTheDocument();
+  expect(await screen.findByRole("link", { name: "Review machine access approval" })).toBeInTheDocument();
+  expect(screen.getByText("Approval requested. Review the request to continue.")).toBeInTheDocument();
 });
 
 it("keeps owner selection available with capability editing off and removes the pending review in a read-only view", async () => {
   const pending = { ...machine, mode: "selection_required" as const, selection_required: true };
   const view = render(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} />);
-  const consent = screen.getByRole("switch", { name: /I explicitly choose shared legacy/ });
+  const consent = screen.getByRole("switch", { name: "I choose shared access and understand the risk of running commands." });
   expect(consent).toBeEnabled();
   fireEvent.click(consent);
-  fireEvent.click(screen.getByRole("button", { name: "Request shared legacy owner approval" }));
+  fireEvent.click(screen.getByRole("button", { name: "Request approval for shared access" }));
   expect(await screen.findByText("Review 11111111-1111-4111-8111-111111111111")).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Save capabilities" }),
@@ -210,7 +216,8 @@ it("keeps owner selection available with capability editing off and removes the 
   view.rerender(<MachineCapabilityForm machine={pending} agentId="agent" capabilityEditing={false} disabled />);
   expect(consent).toBeDisabled();
   expect(screen.queryByText("Review 11111111-1111-4111-8111-111111111111")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Request shared legacy owner approval" })).toBeDisabled();
+  expect(screen.queryByRole("link", { name: "Review machine access approval" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Request approval for shared access" })).toBeDisabled();
 });
 
 it("renders one selection explanation before the legacy warning and support note", () => {
@@ -219,11 +226,12 @@ it("renders one selection explanation before the legacy warning and support note
     execution_note: "machine_selection_required: Owner separation selection is required. Open Assistant → Machines to choose a mode.",
     selection_reason: "This assignment needs an owner separation selection before execution.",
   }} agentId="agent" />);
-  const note = screen.getByText(/Owner separation selection is required/);
+  const note = screen.getByText("This agent needs your approval to use this machine. Choose an access option below.");
+  expect(screen.queryByText(/Open Assistant → Machines/)).not.toBeInTheDocument();
   expect(screen.queryByText(/This assignment needs an owner/)).toBeNull();
   expect(screen.queryByText(/Execution is blocked until/)).toBeNull();
   expect(note.textContent).not.toContain("machine_selection_required:");
-  const warning = screen.getByText(/Shared legacy access gives agent commands/);
+  const warning = screen.getByText(/If shell commands are allowed/);
   expect(note.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(screen.getByLabelText("Separation support")).toBeInTheDocument();
 });
@@ -326,9 +334,9 @@ it("keeps healthy separated access calm and the legacy request explicit", () => 
   const advanced = screen.getByRole("button", { name: "Switch to shared legacy access (advanced)" });
   expect(advanced).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(screen.getByText("Switch to shared legacy access (advanced)"));
-  const request = screen.getByRole("button", { name: "Request shared legacy owner approval" });
+  const request = screen.getByRole("button", { name: "Request approval for shared access" });
   expect(request).toBeDisabled();
-  fireEvent.click(screen.getByRole("switch", { name: /I explicitly choose shared legacy/ }));
+  fireEvent.click(screen.getByRole("switch", { name: "I choose shared access and understand the risk of running commands." }));
   expect(request).toBeEnabled();
 });
 it("reveals a linked machine and makes assignment and permission state visible", () => {
@@ -350,9 +358,9 @@ it("lets owners remove a revoked login while Secure browser is off", async () =>
 it("removes stale owner-card feedback after a new revision", async () => {
   const view = render(<MachineCapabilityForm machine={machine} agentId="agent" contextEnabled />);
   fireEvent.click(screen.getByRole("button", { name: "Separate workspace and browser for this agent" }));
-  expect(await screen.findByRole("link", { name: "Open owner approval card" })).toHaveAttribute("href", "/assistant?c=conv-1&card=11111111-1111-4111-8111-111111111111");
+  expect(await screen.findByRole("link", { name: "Review machine access approval" })).toHaveAttribute("href", "/assistant?c=conv-1&card=11111111-1111-4111-8111-111111111111");
   view.rerender(<MachineCapabilityForm machine={{ ...machine, mode: "separated", revision: 4, saved_login_ids: [] }} agentId="agent" contextEnabled />);
-  expect(screen.queryByRole("link", { name: "Open owner approval card" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Review machine access approval" })).toBeNull();
   expect(screen.queryByText("Owner approval requested in the NyxBot Assistant thread.")).toBeNull();
 });
 it("keeps flags-off empty accounts clear while preserving recovery for existing machines", () => {

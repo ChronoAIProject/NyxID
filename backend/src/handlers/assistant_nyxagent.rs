@@ -36,7 +36,10 @@ use crate::services::assistant_nyxagent_runtime::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{assistant_conversation::AssistantConversation, assistant_message::AssistantMessage},
+    models::{
+        assistant_conversation::{AssistantConversation, TurnOrigin},
+        assistant_message::AssistantMessage,
+    },
     mw::{auth::AuthUser, rate_limit::DirectChatPermit},
     services::{
         assistant_acknowledgement_service as acknowledgements,
@@ -119,6 +122,33 @@ struct MemoryRecoveryResponse {
 }
 
 #[derive(Serialize)]
+pub struct ServiceToolOutcomeResponse {
+    stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    downstream_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection_id: Option<String>,
+}
+
+impl From<crate::models::assistant_conversation::ServiceToolOutcome>
+    for ServiceToolOutcomeResponse
+{
+    fn from(row: crate::models::assistant_conversation::ServiceToolOutcome) -> Self {
+        Self {
+            stage: row.stage,
+            downstream_status: row.downstream_status,
+            error_code: row.error_code,
+            operation: row.operation,
+            connection_id: row.connection_id,
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct ActivityResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<ActivityDecisionResponse>,
@@ -130,6 +160,8 @@ pub struct ActivityResponse {
     ended_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_outcome: Option<ServiceToolOutcomeResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_recovery: Option<MemoryRecoveryResponse>,
 }
@@ -148,6 +180,7 @@ impl From<crate::models::assistant_conversation::TurnActivity> for ActivityRespo
             started_at: row.started_at,
             ended_at: row.ended_at,
             failure: row.failure,
+            service_outcome: row.service_outcome.map(Into::into),
             memory_recovery: row
                 .memory_recovery
                 .filter(|part| !part.unlinked)
@@ -351,6 +384,8 @@ pub struct ConversationResponse {
     pending_acknowledgements: u32,
     active_turn: Option<ActiveTurnResponse>,
     context_reset_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_notice_at: Option<DateTime<Utc>>,
     context_reset_reason: Option<String>,
     role: crate::models::assistant_conversation::AgentRole,
     /// Presentation eligibility only; never an execution or permission grant.
@@ -428,8 +463,16 @@ impl ConversationResponse {
         self
     }
 }
-impl From<AssistantConversation> for ConversationResponse {
-    fn from(row: AssistantConversation) -> Self {
+impl ConversationResponse {
+    pub(crate) fn from_row(row: AssistantConversation, policy_enabled: bool) -> Self {
+        use crate::services::assistant_model_policy::{channel_work, preference};
+        let model = preference(
+            &row.model,
+            row.model_choice.as_deref(),
+            policy_enabled,
+            channel_work(&row),
+        )
+        .to_owned();
         let active_turn = engine::live_turn(&row, Utc::now()).map(|turn| ActiveTurnResponse {
             continued_after_restart: turn
                 .restart_admission
@@ -483,7 +526,7 @@ impl From<AssistantConversation> for ConversationResponse {
             id: row.id,
             title: row.title,
             title_source: row.title_source,
-            model: row.model,
+            model,
             model_unavailable: false,
             access_mode: crate::models::assistant_conversation::AccessMode::Full,
             created_at: row.created_at,
@@ -492,6 +535,7 @@ impl From<AssistantConversation> for ConversationResponse {
             pending_acknowledgements: 0,
             active_turn,
             context_reset_at: row.context_reset_at,
+            policy_notice_at: row.policy_notice_at,
             context_reset_reason: row.context_reset_reason,
             role: row.role,
             agent: row.shared_agent_thread.then(|| AgentRefResponse {
@@ -601,7 +645,21 @@ struct ChannelBotNoticeResponse {
 }
 
 #[derive(Serialize)]
+pub struct MachineHandoffResponse {
+    machine: String,
+    requested: bool,
+}
+
+#[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_handoff_turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_handoff: Option<MachineHandoffResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_policy_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_policy_notice: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     channel_bot_notices: Vec<Option<ChannelBotNoticeResponse>>,
     failure_reason: Option<TurnFailureReasonResponse>,
@@ -840,6 +898,19 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                desktop_handoff_turn_id: data.desktop_handoff_turn_id,
+                machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
+                    machine: handoff.machine,
+                    requested: handoff.requested,
+                }),
+                model_policy_reason: data.model_policy_reason,
+                model_policy_notice: data.model_policy_notice.map(|model| {
+                    if model.starts_with("nyxid/") {
+                        String::new()
+                    } else {
+                        model
+                    }
+                }),
                 channel_bot_notices: data
                     .channel_bot_notices
                     .into_iter()
@@ -1045,13 +1116,18 @@ pub async fn list(
     Query(query): Query<PageQuery>,
 ) -> AppResult<Json<IndexResponse>> {
     let user_id = auth.user_id.to_string();
-    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let snapshot = engine::require_personal_features(&state.db, &user_id).await?;
+    let features = &snapshot.enabled;
     let artifacts_enabled = features.iter().any(|key| {
         key == crate::services::feature_flag_service::ASSISTANT_GENERATED_ARTIFACTS_FLAG_KEY
     });
     let limit = limit(query.limit)?;
-    crate::services::assistant_team_service::ensure_nyxbot(&state.db, &user_id).await?;
-    let agents = crate::services::assistant_team_service::agents(&state.db, &user_id, true).await?;
+    let agents = crate::services::assistant_team_service::conversation_agents(
+        &state.db,
+        &user_id,
+        &snapshot.memberships,
+    )
+    .await?;
     let agent = query
         .agent_id
         .as_deref()
@@ -1073,25 +1149,45 @@ pub async fn list(
     rows.truncate(limit as usize);
     let next_cursor = more.then(|| engine::index_cursor(rows.last().expect("nonempty page")));
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
-    let counts = acknowledgements::pending_counts(&state.db, &user_id, &ids).await?;
-    let chats =
-        super::nyxbot::chats::thread_details(&state, &user_id, &rows.iter().collect::<Vec<_>>())
-            .await?;
+    let row_refs = rows.iter().collect::<Vec<_>>();
+    let (counts, chats) = tokio::try_join!(
+        acknowledgements::pending_counts(&state.db, &user_id, &ids),
+        super::nyxbot::chats::thread_details(&state, &user_id, &row_refs),
+    )?;
     let mut conversations: Vec<_> = rows
         .into_iter()
         .map(|row| {
             let count = counts.get(&row.id).copied().unwrap_or(0);
             let agent_id = row.agent_id.clone();
-            let mut dto = ConversationResponse::from(row)
-                .with_artifacts(artifacts_enabled)
-                .with_agent(agent_id.as_deref(), &agents)
-                .with_chat(&chats);
+            let mut dto = ConversationResponse::from_row(
+                row,
+                features
+                    .iter()
+                    .any(|k| k == crate::services::assistant_model_policy::FLAG),
+            )
+            .with_artifacts(artifacts_enabled)
+            .with_agent(agent_id.as_deref(), &agents)
+            .with_chat(&chats);
             dto.pending_acknowledgements = count;
             dto
         })
         .collect();
+    let selections = conversations
+        .iter()
+        .map(|c| c.model.as_str())
+        .filter(|id| id.starts_with("nyxid/"))
+        .collect();
+    let visible = crate::services::platform_model_service::visible_selections(
+        &state.db, &user_id, &snapshot, selections,
+    )
+    .await?;
     for dto in &mut conversations {
-        dto.project_model(&state.db, &user_id).await?;
+        if crate::services::assistant_platform_model::own::is_own(&dto.model) {
+            dto.project_model(&state.db, &user_id).await?;
+        } else if dto.model.starts_with("nyxid/") && !visible.contains(&dto.model) {
+            dto.model.clear();
+            dto.model_unavailable = true;
+        }
     }
     let receipts = conversations
         .iter_mut()
@@ -1146,6 +1242,8 @@ pub struct CmaOperationResponse {
 }
 #[derive(Clone, Serialize)]
 pub struct ChatApprovalResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_destination: Option<crate::services::approval_service::DecisionDestination>,
     execution_proposal:
         Option<crate::services::execution_permission_dispatch::proposals::ProposalView>,
     status: String,
@@ -1154,6 +1252,8 @@ pub struct ChatApprovalResponse {
     service_slug: String,
     service_name: String,
     summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<crate::services::approval_presentation::ApprovalPresentation>,
     approval_mode: crate::models::service_approval_config::ApprovalMode,
     agent_key_prefix: String,
     created_at: DateTime<Utc>,
@@ -1162,6 +1262,7 @@ pub struct ChatApprovalResponse {
 impl From<engine::ChatApproval> for ChatApprovalResponse {
     fn from(row: engine::ChatApproval) -> Self {
         Self {
+            decision_destination: row.decision_destination,
             execution_proposal: row.execution_proposal,
             status: row.status,
             review_path: row.review_path,
@@ -1169,6 +1270,7 @@ impl From<engine::ChatApproval> for ChatApprovalResponse {
             service_slug: row.service_slug,
             service_name: row.service_name,
             summary: row.summary,
+            presentation: row.presentation,
             approval_mode: row.approval_mode,
             agent_key_prefix: row.agent_key_prefix,
             created_at: row.created_at,
@@ -1345,9 +1447,14 @@ pub async fn history(
         crate::services::assistant_stream_checkpoint::reply_for_snapshot(&conversation, turn)
             .cloned()
     });
-    let mut conversation = ConversationResponse::from(conversation)
-        .with_agent(agent_id.as_deref(), &agents)
-        .with_chat(&chats);
+    let mut conversation = ConversationResponse::from_row(
+        conversation,
+        features
+            .iter()
+            .any(|k| k == crate::services::assistant_model_policy::FLAG),
+    )
+    .with_agent(agent_id.as_deref(), &agents)
+    .with_chat(&chats);
     conversation.project_model(&state.db, &user_id).await?;
     if let Some(turn) = conversation.active_turn.as_mut() {
         turn.reply = reply.map(Into::into);
@@ -1370,6 +1477,36 @@ pub async fn history(
             turn.attachments
                 .retain(|a| a.origin != "generated_artifact");
         }
+    }
+    // Platform names in an old notice follow the same live entitlement as the current selection.
+    let mut public_labels = std::collections::HashMap::new();
+    for notice in rows
+        .iter_mut()
+        .filter_map(|row| row.turn_metadata.as_mut()?.model_policy_notice.as_mut())
+    {
+        if !notice.starts_with("nyxid/") {
+            continue;
+        }
+        let label = if let Some(label) = public_labels.get(notice) {
+            String::clone(label)
+        } else {
+            let label = match crate::services::platform_model_service::authorized_model(
+                &state.db, &user_id, notice,
+            )
+            .await
+            {
+                Ok(model) => model.display_name,
+                Err(
+                    AppError::Forbidden(_)
+                    | AppError::NotFound(_)
+                    | AppError::SecurityReadinessUnavailable,
+                ) => String::new(),
+                Err(error) => return Err(error),
+            };
+            public_labels.insert(notice.clone(), label.clone());
+            label
+        };
+        *notice = label;
     }
     let mut messages: Vec<MessageResponse> = rows.into_iter().map(Into::into).collect();
     for message in &mut messages {
@@ -1416,12 +1553,21 @@ pub async fn history(
         attachments.extend(turn.attachments.iter_mut());
     }
     Box::pin(mark_expired_attachments(&state.db, &user_id, attachments)).await?;
+    let stale_updates =
+        acknowledgements::automation_updates_stale_map(&state.db, &user_id, &acknowledgements)
+            .await?;
     let approval_history: Vec<ChatApprovalResponse> =
         approvals.into_iter().map(Into::into).collect();
     Ok(Json(HistoryResponse {
         cma_operations,
         conversation,
-        acknowledgements: acknowledgements.into_iter().map(Into::into).collect(),
+        acknowledgements: acknowledgements
+            .into_iter()
+            .map(|row| {
+                let stale = stale_updates.get(&row.id).copied().unwrap_or(false);
+                AcknowledgementResponse::from(row).with_automation_stale(stale)
+            })
+            .collect(),
         approvals: approval_history
             .iter()
             .filter(|row| row.status == "pending" && row.expires_at > Utc::now())
@@ -1587,7 +1733,7 @@ pub async fn attachment(
         engine::AttachmentRead::Legacy(kind, bytes) => (kind, bytes),
         engine::AttachmentRead::Generated(read) => return generated_response(read),
     };
-    let mut response = bytes.into_response();
+    let mut response = bytes::Bytes::from_owner(bytes).into_response();
     let headers = response.headers_mut();
     for (name, value) in [
         ("content-type", content_type.as_str()),
@@ -1683,6 +1829,167 @@ pub async fn artifact_delivery(
     Ok(Json(json!({"status":"materialized"})))
 }
 #[derive(Serialize)]
+struct AutomationReviewScheduleResponse {
+    kind: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expression: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit: Option<crate::models::trigger_schedule::IntervalUnit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_runs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grace_seconds: Option<u32>,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewSchedule>
+    for AutomationReviewScheduleResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewSchedule) -> Self {
+        Self {
+            kind: row.kind,
+            description: row.description,
+            expression: row.expression,
+            timezone: row.timezone,
+            amount: row.amount,
+            unit: row.unit,
+            anchor: row.anchor,
+            at: row.at,
+            start: row.start,
+            end: row.end,
+            max_runs: row.max_runs,
+            grace_seconds: row.grace_seconds,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AutomationReviewDeliverToResponse {
+    Thread,
+    Notification,
+    Chat {
+        chat_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+    },
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewDeliverTo>
+    for AutomationReviewDeliverToResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewDeliverTo) -> Self {
+        match row {
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Thread => {
+                Self::Thread
+            }
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Notification => {
+                Self::Notification
+            }
+            crate::models::assistant_acknowledgement::AutomationReviewDeliverTo::Chat {
+                chat_id,
+                label,
+                platform,
+            } => Self::Chat {
+                chat_id,
+                label,
+                platform,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AutomationReviewStateResponse {
+    label: String,
+    status: crate::models::trigger::TriggerStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<AutomationReviewScheduleResponse>,
+    overlap: crate::models::trigger_schedule::OverlapPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_policy: Option<crate::models::trigger_schedule::ThreadPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deliver_to: Option<AutomationReviewDeliverToResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation_policy: Option<crate::models::trigger_schedule::ConfirmationPolicy>,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationReviewState>
+    for AutomationReviewStateResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationReviewState) -> Self {
+        Self {
+            label: row.label,
+            status: row.status,
+            schedule: row.schedule.map(Into::into),
+            overlap: row.overlap,
+            agent_id: row.agent_id,
+            agent_name: row.agent_name,
+            thread_policy: row.thread_policy,
+            instruction: row.instruction,
+            deliver_to: row.deliver_to.map(Into::into),
+            confirmation_policy: row.confirmation_policy,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AutomationUpdateReviewResponse {
+    trigger_id: String,
+    source: crate::models::trigger_schedule::TriggerSource,
+    changed_fields: Vec<String>,
+    unchanged_fields: Vec<String>,
+    current: AutomationReviewStateResponse,
+    proposed: AutomationReviewStateResponse,
+    stale: bool,
+}
+
+impl From<crate::models::assistant_acknowledgement::AutomationUpdateReview>
+    for AutomationUpdateReviewResponse
+{
+    fn from(row: crate::models::assistant_acknowledgement::AutomationUpdateReview) -> Self {
+        Self {
+            trigger_id: row.trigger_id,
+            source: row.source,
+            changed_fields: row.changed_fields,
+            unchanged_fields: row.unchanged_fields,
+            current: row.current.into(),
+            proposed: row.proposed.into(),
+            stale: false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct MachineContextReviewResponse {
+    agent_id: String,
+    node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    expected_revision: i64,
+}
+
+#[derive(Serialize)]
 pub struct AcknowledgementResponse {
     review_path: String,
     connect_own: Option<serde_json::Value>,
@@ -1690,6 +1997,10 @@ pub struct AcknowledgementResponse {
     /// The tool call (turn activity ID) this card or receipt belongs to.
     activity_id: Option<String>,
     authored_skill: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automation_update: Option<AutomationUpdateReviewResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_context: Option<MachineContextReviewResponse>,
     continuation_owner: Option<&'static str>,
     continuation_receipt_id: Option<String>,
     trigger_run_id: Option<String>,
@@ -1713,6 +2024,14 @@ pub struct AcknowledgementResponse {
     decided_at: Option<DateTime<Utc>>,
     expires_at: DateTime<Utc>,
 }
+impl AcknowledgementResponse {
+    fn with_automation_stale(mut self, stale: bool) -> Self {
+        if let Some(review) = self.automation_update.as_mut() {
+            review.stale = stale;
+        }
+        self
+    }
+}
 impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
     for AcknowledgementResponse
 {
@@ -1726,8 +2045,19 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,
             activity_id: row.activity_id,
-            continuation_owner: (row.continuation_receipt_id.is_some() || row.authored_skill.is_some() || row.automation_work.is_some()).then_some("server"),
+            continuation_owner: (row.continuation_receipt_id.is_some()
+                || row.authored_skill.is_some()
+                || row.automation_work.is_some()
+                || row.machine_context.is_some())
+            .then_some("server"),
             authored_skill: row.authored_skill.map(|s| json!({"agent_id":s.agent_id,"proposal_id":s.proposal_id,"revision":s.revision,"skills_revision":s.skills_revision})),
+            automation_update: row.automation_update.map(Into::into),
+            machine_context: row.machine_context.map(|action| MachineContextReviewResponse {
+                agent_id: action.agent_id,
+                node_id: action.node_id,
+                mode: action.selection.mode,
+                expected_revision: action.selection.expected_revision,
+            }),
             continuation_receipt_id: row.continuation_receipt_id,
             id: row.id,
             kind: row.kind,
@@ -1781,6 +2111,7 @@ pub async fn decide_acknowledgement(
         .await?
     {
         if card.authored_skill.is_some()
+            || card.machine_context.is_some()
             || acknowledgements::mandatory_confirmation(&card).is_some()
         {
             super::login_client_context::require_first_party_human(&auth)?;
@@ -1795,6 +2126,13 @@ pub async fn decide_acknowledgement(
             ))
             .await?;
             return Ok(Json(card.into()));
+        }
+        if card.machine_context.is_some() && matches!(body.decision, Decision::Allow) {
+            let row = Box::pin(super::machine_access::decide_and_apply_human_context(
+                &state, &auth, &id, card,
+            ))
+            .await?;
+            return Ok(Json(row.into()));
         }
     }
     let row = acknowledgements::decide(
@@ -1820,11 +2158,6 @@ pub async fn decide_acknowledgement(
             &state, &user, &row,
         ))
         .await;
-    }
-    if matches!(body.decision, Decision::Allow)
-        && let Some(action) = row.machine_context.as_ref()
-    {
-        super::machine_access::apply_human_context_action(&state, &user, action).await?;
     }
     Ok(Json(row.into()))
 }
@@ -1882,7 +2215,13 @@ pub async fn change_model(
     )
     .await;
     Ok(Json(
-        ConversationResponse::from(row).with_artifacts(artifacts_enabled),
+        ConversationResponse::from_row(
+            row,
+            features
+                .iter()
+                .any(|k| k == crate::services::assistant_model_policy::FLAG),
+        )
+        .with_artifacts(artifacts_enabled),
     ))
 }
 pub async fn rename(
@@ -1905,10 +2244,15 @@ pub async fn rename(
     let count = counts.get(&row.id).copied().unwrap_or(0);
     let agent_id = row.agent_id.clone();
     let chats = super::nyxbot::chats::thread_details(&state, &user_id, &[&row]).await?;
-    let mut dto = ConversationResponse::from(row)
-        .with_artifacts(artifacts_enabled)
-        .with_agent(agent_id.as_deref(), &agents)
-        .with_chat(&chats);
+    let mut dto = ConversationResponse::from_row(
+        row,
+        features
+            .iter()
+            .any(|k| k == crate::services::assistant_model_policy::FLAG),
+    )
+    .with_artifacts(artifacts_enabled)
+    .with_agent(agent_id.as_deref(), &agents)
+    .with_chat(&chats);
     dto.project_model(&state.db, &user_id).await?;
     dto.pending_acknowledgements = count;
     let receipts = dto
@@ -2120,6 +2464,8 @@ pub async fn delete(
 
 #[derive(Clone, Serialize)]
 pub struct ModelResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_order: Option<usize>,
     id: String,
     label: String,
     available: bool,
@@ -2136,6 +2482,7 @@ use crate::services::assistant_nyxagent_model_cache::{InferenceCredential, Model
 impl From<ModelInfo> for ModelResponse {
     fn from(row: ModelInfo) -> Self {
         Self {
+            policy_order: None,
             id: row.id,
             label: row.label,
             available: row.available,
@@ -2214,14 +2561,26 @@ async fn live_model_info(
     .await
 }
 
-/// Validate a model selection against the live list. When NyxAgent's list is
-/// unreachable a well-formed model is accepted; a turn that NyxAgent then
-/// refuses reports `model_unavailable` with the same guidance.
+/// Return the logical offering for a validated platform selection. Only
+/// legacy profiles tolerate an unreachable NyxAgent model list.
 pub(crate) async fn require_available_model(
     state: &AppState,
     auth: &AuthUser,
     model: &str,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
+    use crate::services::assistant_platform_model as adapter;
+    if crate::services::assistant_model_policy::automatic(model) {
+        return if crate::services::assistant_model_policy::active(
+            &state.db,
+            &auth.user_id.to_string(),
+        )
+        .await?
+        {
+            Ok(None)
+        } else {
+            Err(AppError::AssistantModelUnavailable)
+        };
+    }
     if !engine::valid_model(model) {
         return Err(AppError::AssistantModelUnavailable);
     }
@@ -2239,23 +2598,26 @@ pub(crate) async fn require_available_model(
             false,
         )
         .await?;
-        crate::services::assistant_platform_model::selection_plan(
-            state,
-            &auth.user_id.to_string(),
-            model,
-        )
-        .await?;
+        let person = auth.user_id.to_string();
+        let offering = if adapter::own::is_own(model) {
+            adapter::selected_manifest(state, &person, model).await?;
+            None
+        } else {
+            let plan = adapter::selection_plan(state, &person, model).await?;
+            adapter::manifest(&plan, state.config.llm_max_body_size)?;
+            Some(plan.offering.id)
+        };
         if !platform_bridge_ready(state, auth).await {
             return Err(AppError::AssistantModelUnavailable);
         }
-        return Ok(());
+        return Ok(offering);
     }
     // The same metered proxy classification as the models route itself.
     match live_models(state, auth, Some(SERVER_TURN_POLICY)).await {
         Some(rows) if !rows.iter().any(|row| row.id == model && row.available) => {
             Err(AppError::AssistantModelUnavailable)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -2306,18 +2668,72 @@ pub async fn models(
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
     let policy = request.extensions().get::<BillingRoutePolicy>().copied();
-    Ok(Json(
-        live_models(&state, &auth, policy).await.unwrap_or_else(|| {
-            vec![ModelResponse {
-                id: engine::DEFAULT_MODEL.into(),
-                label: "Default model".into(),
+    use crate::services::assistant_model_policy as policies;
+    let rows = if policies::active(&state.db, &user_id).await? {
+        super::login_client_context::require_first_party_human(&auth)?;
+        #[derive(Deserialize)]
+        struct Context {
+            agent_id: Option<String>,
+            conversation_id: Option<String>,
+        }
+        let Query(context) = Query::<Context>::try_from_uri(request.uri())
+            .map_err(|_| AppError::BadRequest("Invalid model selection context".into()))?;
+        let owner = match (context.agent_id, context.conversation_id) {
+            (Some(id), None) => {
+                crate::services::assistant_team_service::agent(&state.db, &user_id, &id)
+                    .await?
+                    .user_id
+            }
+            (None, Some(id)) => {
+                let row = engine::get_public(&state.db, &user_id, &id).await?;
+                crate::services::assistant_team_service::agent_for_conversation(&state.db, &row)
+                    .await?
+                    .user_id
+            }
+            (None, None) => user_id.clone(),
+            _ => {
+                return Err(AppError::BadRequest(
+                    "Choose one model selection context".into(),
+                ));
+            }
+        };
+        Some(policies::for_agent(&state.db, &user_id, &owner).await?)
+    } else {
+        None
+    };
+    let mut models = live_models(&state, &auth, policy).await.unwrap_or_else(|| {
+        vec![ModelResponse {
+            policy_order: None,
+            id: engine::DEFAULT_MODEL.into(),
+            label: "Default model".into(),
+            available: true,
+            inference_credential: None,
+            description: None,
+            input_modalities: None,
+        }]
+    });
+    if let Some(rows) = rows {
+        models.retain(|row| policies::allowed(&rows, &row.id));
+        if let Some(list) = rows.iter().find_map(|row| row.allowed_models.as_ref()) {
+            for row in &mut models {
+                row.policy_order = list.iter().position(|id| id == &row.id);
+            }
+            models.sort_by_key(|row| row.policy_order);
+        }
+        models.insert(
+            0,
+            ModelResponse {
+                policy_order: None,
+                id: policies::AUTO.into(),
+                label: "Auto".into(),
                 available: true,
                 inference_credential: None,
                 description: None,
                 input_modalities: None,
-            }]
-        }),
-    ))
+            },
+        );
+    }
+    Ok(Json(models))
 }
 
 // Fresh request: no caller query, Authorization, Cookie, debug capture, or other
@@ -2344,6 +2760,7 @@ async fn proxy(
         None,
         policy,
         None,
+        TurnOrigin::User,
     )
     .await
 }
@@ -2384,6 +2801,7 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
+    origin: TurnOrigin,
 ) -> AppResult<Response> {
     #[cfg(test)]
     if method == "GET"
@@ -2398,8 +2816,10 @@ async fn proxy_raw(
         )
         .await;
     }
-    let service =
-        assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG).await?;
+    let service = box_nyxagent_future(|| {
+        assistant_service::resolve_admin_service_by_slug(&state.db, engine::SERVICE_SLUG)
+    })
+    .await?;
     if !engine::row_contract(Some(&service), None).valid() {
         return Err(AppError::Internal(
             "NyxAgent catalog configuration is invalid".into(),
@@ -2416,8 +2836,10 @@ async fn proxy_raw(
             .find_one(doc! {"user_id":auth.user_id.to_string(),"active_turn.platform_model_context":handle,
                 "active_turn.stop_requested":false}).await?
             .ok_or(AppError::AssistantTurnRequired)?;
-        crate::services::assistant_platform_model::Orchestration::for_body(state, &row, body)
-            .await?
+        box_nyxagent_future(|| {
+            crate::services::assistant_platform_model::Orchestration::for_body(state, &row, body)
+        })
+        .await?
     } else {
         None
     };
@@ -2468,27 +2890,35 @@ async fn proxy_raw(
     if method == "POST" && path == "v1/responses" {
         request
             .extensions_mut()
-            .insert(super::proxy::NyxAgentAdmission);
+            .insert(super::proxy::NyxAgentAdmission(origin));
     }
-    let mut headers = vec![("authorization".into(), format!("Bearer {}", raw_key))];
+    let mut headers = crate::models::default_request_header::SecretHeaders::default();
+    headers.push_secret((
+        "authorization".into(),
+        nyxid_service_adapters::SecretText::concat(&["Bearer ", raw_key]).into_zeroizing(),
+    ));
     if let Some(turn_id) = turn_id {
         headers.push(("idempotency-key".into(), turn_id.into()));
     }
-    super::proxy::execute_admin_proxy(
-        state,
-        auth,
-        &service.id,
-        path,
-        request,
-        headers,
-        &mut String::new(),
-    )
+    let mut resolved_slug = String::new();
+    box_nyxagent_future(|| {
+        super::proxy::execute_admin_proxy(
+            state,
+            auth,
+            &service.id,
+            path,
+            request,
+            headers,
+            &mut resolved_slug,
+        )
+    })
     .await
 }
 
 struct HttpNyxAgentEgress {
     state: AppState,
     auth: AuthUser,
+    origin: TurnOrigin,
     turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
 }
 
@@ -2501,6 +2931,7 @@ pub(crate) fn http_egress(
         state,
         auth,
         turn_usage: None,
+        origin: TurnOrigin::User,
     })
 }
 
@@ -2512,6 +2943,10 @@ pub(crate) fn turn_http_egress(
     std::sync::Arc::new(HttpNyxAgentEgress {
         state,
         auth,
+        origin: row
+            .active_turn
+            .as_ref()
+            .map_or(TurnOrigin::User, |turn| turn.origin),
         turn_usage: crate::services::billing::turn_usage_identity(row),
     })
 }
@@ -2526,6 +2961,8 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
         if row.user_id != self.auth.user_id.to_string() {
             return Err(AppError::AssistantTurnRequired);
         }
+        crate::services::supervisor_write::restore_resume_source(&self.state.db, row, &resume)
+            .await?;
         let key = self
             .state
             .db
@@ -2732,19 +3169,22 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                 if user_id != &self.auth.user_id.to_string() {
                     return Err(AppError::Forbidden("Owner execution required".into()));
                 }
-                proxy_raw(
-                    &self.state,
-                    &self.auth,
-                    credential.raw_key.as_str(),
-                    request.method.as_str(),
-                    &request.relative_path,
-                    request.body,
-                    (!request.idempotency_key.is_empty())
-                        .then_some(request.idempotency_key.as_str()),
-                    request.destination,
-                    request.billing_policy,
-                    self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
-                )
+                box_nyxagent_future(|| {
+                    proxy_raw(
+                        &self.state,
+                        &self.auth,
+                        credential.raw_key.as_str(),
+                        request.method.as_str(),
+                        &request.relative_path,
+                        request.body,
+                        (!request.idempotency_key.is_empty())
+                            .then_some(request.idempotency_key.as_str()),
+                        request.destination,
+                        request.billing_policy,
+                        self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                        self.origin,
+                    )
+                })
                 .await
             },
         )
@@ -2758,7 +3198,9 @@ pub async fn turns(
     request: Request<Body>,
 ) -> AppResult<Response> {
     let user_id = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &user_id).await?;
+    use crate::services::assistant_model_policy as policies;
+    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let policy_enabled = features.iter().any(|key| key == policies::FLAG);
     let (parts, body) = request.into_parts();
     let bytes =
         super::body_limit::read_body(body, engine::MAX_REQUEST_BYTES, "Assistant turn").await?;
@@ -2802,20 +3244,22 @@ pub async fn turns(
             .and_then(|v| v.split(';').next())
             .and_then(crate::services::assistant_title_service::language);
     }
-    if start.conversation_id.is_none() && start.agent_id.is_none() && start.model.is_none() {
-        start.model = Some(
-            crate::services::assistant_profile_routing::model_for(
-                &state.db,
-                crate::services::assistant_profile_routing::RouteRole::Orchestrator,
-                engine::DEFAULT_MODEL,
-            )
-            .await,
-        );
+    if start.conversation_id.is_none()
+        && start.agent_id.is_none()
+        && start.model.is_none()
+        && !policy_enabled
+    {
+        start.model = Some(engine::DEFAULT_MODEL.into());
     }
     if let Some(model) = input.model.as_deref().filter(|m| m.starts_with("nyxid/")) {
         require_available_model(&state, &auth, model).await?;
     }
-    let (row, receiver) = start_turn(&state, auth, &start, policy, permit).await?;
+    let (row, receiver) = policies::with_request_cohort(
+        user_id,
+        policy_enabled,
+        start_turn(&state, auth, &start, policy, permit),
+    )
+    .await?;
     let mut response = subscribe_events(receiver);
     if let Ok(id) = row.id.parse() {
         response.headers_mut().insert("x-nyxid-conversation-id", id);
@@ -2848,6 +3292,12 @@ pub(crate) async fn start_turn(
     .await
 }
 
+// Keep large future construction out of the caller's debug poll frame.
+#[inline(never)]
+fn box_nyxagent_future<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
+
 pub(crate) async fn start_turn_with_voice(
     state: &AppState,
     auth: AuthUser,
@@ -2856,10 +3306,30 @@ pub(crate) async fn start_turn_with_voice(
     permit: DirectChatPermit,
     voice_request_id: Option<&str>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
+    Box::pin(start_turn_with_handoff(
+        state,
+        auth,
+        start,
+        policy,
+        permit,
+        voice_request_id,
+        None,
+    ))
+    .await
+}
+
+pub(crate) async fn start_turn_with_handoff(
+    state: &AppState,
+    auth: AuthUser,
+    start: &engine::TurnStart,
+    policy: Option<BillingRoutePolicy>,
+    permit: DirectChatPermit,
+    voice_request_id: Option<&str>,
+    handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
     let user_id = auth.user_id.to_string();
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
-    use crate::models::assistant_conversation::TurnOrigin;
     use crate::services::security_readiness_service as readiness;
     let team_candidate = matches!(start.origin, TurnOrigin::Orchestrator | TurnOrigin::Group)
         && start.automation_work.is_none()
@@ -2877,7 +3347,7 @@ pub(crate) async fn start_turn_with_voice(
     {
         let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
     }
-    let metadata = if engine::restart_enabled(&state.db, &user_id)
+    let mut metadata = if engine::restart_enabled(&state.db, &user_id)
         && (!team_candidate || team_ready)
         && voice_request_id.is_none()
         && !start.guest
@@ -2887,18 +3357,30 @@ pub(crate) async fn start_turn_with_voice(
                 && start.origin != TurnOrigin::Channel))
         && start.invocation_id.is_none()
     {
-        Some(Box::pin(restart_metadata(state, &auth, policy)).await)
+        Some(box_nyxagent_future(|| restart_metadata(state, &auth, policy)).await)
     } else {
         None
     };
-    let claim = Box::pin(engine::claim_turn(
-        &state.db,
-        &user_id,
-        &admitted,
-        &state.encryption_keys,
-        voice_request_id,
-        metadata,
-    ))
+    if let Some(snapshot) = box_nyxagent_future(|| {
+        model_policy_snapshot(state, &auth, start, voice_request_id.is_none())
+    })
+    .await?
+    {
+        metadata
+            .get_or_insert_with(Default::default)
+            .policy_snapshot = Some(snapshot);
+    }
+    let claim = box_nyxagent_future(|| {
+        engine::claim_turn_with_handoff(
+            &state.db,
+            &user_id,
+            &admitted,
+            &state.encryption_keys,
+            voice_request_id,
+            metadata,
+            handoff,
+        )
+    })
     .await?;
     let mut row = claim.conversation;
     let credential = claim.credential;
@@ -2921,7 +3403,7 @@ pub(crate) async fn start_turn_with_voice(
         text.push_str(&prelude);
     }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
-    let driver = run_turn(
+    let driver = box_turn_driver(
         state.clone(),
         auth,
         row.clone(),
@@ -2936,10 +3418,99 @@ pub(crate) async fn start_turn_with_voice(
             cursor: 0,
             reset_notified: false,
         },
-    )
-    .in_current_span();
+    );
     state.shutdown.spawn(driver);
     Ok((row, receiver))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn box_turn_driver(
+    state: AppState,
+    auth: AuthUser,
+    row: AssistantConversation,
+    text: String,
+    credential: AssistantCredential,
+    policy: Option<BillingRoutePolicy>,
+    permit: DirectChatPermit,
+    events: Events,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(run_turn(state, auth, row, text, credential, policy, permit, events).in_current_span())
+}
+
+pub(super) async fn model_policy_snapshot(
+    state: &AppState,
+    auth: &AuthUser,
+    start: &engine::TurnStart,
+    permit_platform: bool,
+) -> AppResult<Option<crate::services::assistant_model_policy::AdmissionSnapshot>> {
+    use crate::services::{assistant_model_policy as policy, assistant_team_service as team};
+    let actor = auth.user_id.to_string();
+    if !policy::active_for_turn(&state.db, &actor, start).await? {
+        return Ok(None);
+    }
+    let agent = if start.origin == TurnOrigin::Group
+        && let Some(access) = start.org_access.as_ref()
+        && access.shared().is_none()
+        && let Some(id) = &start.conversation_id
+    {
+        let row = access.conversation(&state.db, &actor, id).await?;
+        if row.collaboration.is_some() {
+            return Err(crate::services::org_group_service::missing());
+        }
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .ok_or_else(crate::services::org_group_service::missing)?;
+        access.agent(&state.db, &actor, agent_id).await?
+    } else if let Some(id) = &start.conversation_id {
+        let row = engine::get(&state.db, &actor, id).await?;
+        team::agent_for_conversation(&state.db, &row).await?
+    } else if let Some(id) = &start.agent_id {
+        team::agent(&state.db, &actor, id).await?
+    } else {
+        team::ensure_nyxbot(&state.db, &actor).await?
+    };
+    let policies = policy::for_agent(&state.db, &actor, &agent.user_id).await?;
+    let targets = policy::targets(&policies);
+    let mut unavailable_profiles = std::collections::HashSet::new();
+    if targets.iter().any(|id| id.starts_with("nyxagent/")) {
+        let models = live_models(state, auth, Some(SERVER_TURN_POLICY))
+            .await
+            .unwrap_or_default();
+        unavailable_profiles.extend(
+            targets
+                .iter()
+                .copied()
+                .filter(|id| {
+                    id.starts_with("nyxagent/")
+                        && !models.iter().any(|m| m.id == *id && m.available)
+                })
+                .map(str::to_owned),
+        );
+    }
+    let platform_rate_ttl = if permit_platform
+        && !start.guest
+        && targets.iter().any(|id| id.starts_with("nyxid/"))
+        && crate::services::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &actor,
+            crate::services::platform_model_service::FLAG,
+        )
+        .await?
+        && platform_bridge_ready(state, auth).await
+    {
+        Some(state.config.billing_rate_cache_ttl_secs)
+    } else {
+        None
+    };
+    Ok(Some(policy::AdmissionSnapshot {
+        actor,
+        agent_id: agent.id,
+        policies,
+        unavailable_profiles,
+        platform_rate_ttl,
+    }))
 }
 
 pub(super) async fn restart_metadata(
@@ -2957,18 +3528,21 @@ pub(super) async fn restart_metadata(
             runtime::CapabilityLookup::Admission,
             |destination| async move {
                 let credential = slot.insert(metadata_credential(state, auth).await?);
-                proxy_raw(
-                    state,
-                    auth,
-                    credential.raw_key.as_str(),
-                    "GET",
-                    "v1/capabilities",
-                    None,
-                    None,
-                    Some(destination),
-                    policy,
-                    None,
-                )
+                box_nyxagent_future(|| {
+                    proxy_raw(
+                        state,
+                        auth,
+                        credential.raw_key.as_str(),
+                        "GET",
+                        "v1/capabilities",
+                        None,
+                        None,
+                        Some(destination),
+                        policy,
+                        None,
+                        TurnOrigin::User,
+                    )
+                })
                 .await
             },
         )
@@ -2981,7 +3555,7 @@ pub(super) async fn restart_metadata(
     let models = if deployment.is_some() {
         tokio::time::timeout_at(
             deadline,
-            live_model_info(state, auth, policy, credential.as_ref()),
+            box_nyxagent_future(|| live_model_info(state, auth, policy, credential.as_ref())),
         )
         .await
         .ok()
@@ -2990,7 +3564,11 @@ pub(super) async fn restart_metadata(
     } else {
         Vec::new()
     };
-    engine::RestartMetadata { deployment, models }
+    engine::RestartMetadata {
+        deployment,
+        models,
+        policy_snapshot: None,
+    }
 }
 
 #[cfg(test)]
@@ -3111,6 +3689,9 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
                 Ok(LiveEvent::Notification { id, user_id: owner }) if owner == user_id => {
                     ("notification", json!({"type": "notification", "id": id}))
                 }
+                Ok(LiveEvent::Approvals { user_id: owner }) if owner == user_id => {
+                    ("approvals", json!({"type": "approvals"}))
+                }
                 Ok(LiveEvent::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     ("resync", json!({"type": "resync"}))
                 }
@@ -3157,16 +3738,18 @@ pub(crate) async fn run_turn(
     } else {
         turn_http_egress(&row, state.clone(), auth.clone())
     };
-    let settled = crate::services::assistant_nyxagent_runtime::run_owner_turn(
-        state.clone(),
-        egress,
-        row.clone(),
-        text,
-        credential,
-        policy,
-        permit,
-        events,
-    )
+    let settled = box_nyxagent_future(|| {
+        crate::services::assistant_nyxagent_runtime::run_owner_turn(
+            state.clone(),
+            egress,
+            row.clone(),
+            text,
+            credential,
+            policy,
+            permit,
+            events,
+        )
+    })
     .await;
     if let Some(settled) = settled {
         tracing::debug!(conversation_id = %row.id, message_id = %settled.message_id, "Assistant reply settled");
@@ -3204,7 +3787,7 @@ pub(crate) async fn run_turn(
 mod tests;
 
 #[path = "assistant_nyxagent_steering.rs"]
-mod steering;
+pub(super) mod steering;
 pub use steering::{capabilities, steer};
 
 #[cfg(test)]

@@ -365,12 +365,12 @@ async fn tax_ordering_counter_then_common_publication_is_invalidated_or_retried_
             publication_gate.resume.notify_one();
             let published = publication.await.unwrap();
             assert!(
-                fresh(&published, &wallet, 900),
+                is_fresh(&published, &wallet, 900),
                 "step one alone does not fence common publication"
             );
             if crash {
                 drop(invalidation);
-                assert!(fresh(&profile(&db).await.unwrap(), &wallet, 900));
+                assert!(is_fresh(&profile(&db).await.unwrap(), &wallet, 900));
                 invalidating(&db, owner).await.unwrap();
             } else {
                 invalidation_gate.resume.notify_one();
@@ -647,7 +647,7 @@ async fn tax_ordering_plan_partial_invalidation_error_requires_retry() {
         "row update failure must not report invalidation success"
     );
     let partial = profile(&db).await.unwrap();
-    assert!(!fresh(&partial, &wallet, 900));
+    assert!(!is_fresh(&partial, &wallet, 900));
     db.run_command(doc! {"collMod":COLLECTION_NAME,"validator":{}})
         .await
         .unwrap();

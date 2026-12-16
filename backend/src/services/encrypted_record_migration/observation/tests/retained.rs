@@ -38,6 +38,11 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
                 }
                 plain = br#"{"content_type":"text/plain","text":"hello","sections":[]}"#.to_vec();
             }
+            Adapter::GeminiCallSignature => {
+                row.extend(doc! {"public_model":"nyxid/gemini","call_id":"call_a_0"});
+                path.extend(["nyxid/gemini", "call_a_0"]);
+                marker = "encryption_version";
+            }
             Adapter::ToolResult => {
                 row.extend(doc!{"version":1,"actor_id":"actor","guest":false,"key_authority_fence":0_i64,"size":5_i64,"boundaries":[0_i64,5_i64]});
                 path.extend(["actor", "chat", "turn", "key", "agent", "owner", "v1"]);
@@ -188,7 +193,10 @@ async fn retained_storage_registry_matrix() {
             assert_eq!(materials(&cleared).count(), 0);
             let required = matches!(
                 f.entry.adapter,
-                Adapter::AssistantCredential | Adapter::Attachment | Adapter::ToolResult
+                Adapter::AssistantCredential
+                    | Adapter::Attachment
+                    | Adapter::ToolResult
+                    | Adapter::GeminiCallSignature
             ) || f.collection() == "platform_public_turns";
             assert_eq!(!cleared.findings.is_empty(), required, "{}", f.collection());
             for &field in f.entry.fields {
@@ -221,7 +229,7 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 10);
+    assert_eq!(seen.len(), 11);
 }
 
 #[tokio::test]

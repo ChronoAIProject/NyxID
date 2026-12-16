@@ -6,8 +6,8 @@ export function billingFigures(root: HTMLElement): string[] {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode;
-    if (!/\d|≥|^Unavailable$|^—$/.test(node.textContent ?? "")) continue;
     const parent = node.parentElement;
+    if (!parent?.closest(".tab-usage-summary dd") && !/\d|≥|^Unavailable$|^—$/.test(node.textContent ?? "")) continue;
     if (!parent || parent.closest('[hidden],[inert],[aria-hidden="true"],button,[role="combobox"],input,select,script,style,[data-usage-summary="compact"]')) continue;
     let block = parent;
     while (block.parentElement && /^(SPAN|SMALL|B|EM)$/.test(block.tagName)) block = block.parentElement;

@@ -425,26 +425,62 @@ fn validate_handshake(query: &std::collections::HashMap<String, String>) -> AppR
     Ok(())
 }
 
-pub(crate) async fn graph_json(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(super) fn append_guarded_chunk(
+    bytes: &mut zeroize::Zeroizing<Vec<u8>>,
+    chunk: &[u8],
+    limit: usize,
+) -> Result<(), ()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let Some(needed) = bytes.len().checked_add(chunk.len()) else {
+        return Err(());
+    };
+    if needed > limit {
+        return Err(());
+    }
+    if needed > bytes.capacity() {
+        let next_cap = bytes.capacity().saturating_mul(2).max(needed).min(limit);
+        let mut next = zeroize::Zeroizing::new(Vec::with_capacity(next_cap));
+        next.extend_from_slice(bytes);
+        let old = std::mem::replace(bytes, next);
+        drop(old);
+    }
+    debug_assert!(bytes.capacity() - bytes.len() >= chunk.len());
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+pub(crate) async fn graph_json(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     let response = request.timeout(TIMEOUT).send().await.map_err(|_| {
         AppError::ChannelPlatformError("Meta request could not complete; retry verification".into())
     })?;
     let status = response.status();
     let mut response = response;
-    let mut bytes = Vec::new();
+    let too_large = || {
+        AppError::ChannelPlatformError("Meta response exceeded limit; retry verification".into())
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT as u64)
+    {
+        return Err(too_large());
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(RESPONSE_LIMIT));
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(initial_capacity));
     while let Some(chunk) = response.chunk().await.map_err(|_| {
         AppError::ChannelPlatformError("Meta response interrupted; retry verification".into())
     })? {
-        if bytes.len().saturating_add(chunk.len()) > RESPONSE_LIMIT {
-            return Err(AppError::ChannelPlatformError(
-                "Meta response exceeded limit; retry verification".into(),
-            ));
-        }
-        bytes.extend_from_slice(&chunk);
+        append_guarded_chunk(&mut bytes, &chunk, RESPONSE_LIMIT).map_err(|()| too_large())?;
     }
-    let value: Value = match serde_json::from_slice(&bytes) {
+    let value: crate::crypto::secret_json::SecretJson = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
-        Err(_) if !status.is_success() => Value::Null,
+        Err(_) if !status.is_success() => crate::crypto::secret_json::SecretJson(Value::Null),
         Err(_) => {
             return Err(AppError::ChannelPlatformError(
                 "Invalid Meta response; retry verification".into(),
@@ -470,7 +506,9 @@ pub(crate) async fn graph_json(request: reqwest::RequestBuilder) -> AppResult<Va
 
 /// Idempotent Graph reads may be retried briefly after a transport or 5xx
 /// failure. Mutating requests continue to use `graph_json` exactly once.
-pub(crate) async fn graph_json_read(request: reqwest::RequestBuilder) -> AppResult<Value> {
+pub(crate) async fn graph_json_read(
+    request: reqwest::RequestBuilder,
+) -> AppResult<crate::crypto::secret_json::SecretJson> {
     let mut request = Some(request);
     for attempt in 0..3 {
         let current = request.take().ok_or_else(|| {
@@ -1549,4 +1587,136 @@ pub(crate) async fn with_test_graph_base<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     TEST_GRAPH_BASE.scope(base, future).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guarded_oauth_token_reader_owns_meta_access_and_page_tokens() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let dummy = "nyx1955-dummy-meta-oauth";
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"access_token":dummy,"data":[{"access_token":dummy}]}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let value: crate::crypto::secret_json::SecretJson =
+        graph_json(reqwest::Client::new().get(server.uri()))
+            .await
+            .unwrap();
+    assert_eq!(value["access_token"], dummy);
+    assert_eq!(value["data"][0]["access_token"], dummy);
+    assert!(!format!("{value:?}").contains(dummy));
+    server.verify().await;
+}
+
+#[cfg(test)]
+#[test]
+fn append_guarded_chunk_grows_within_limit_and_rejects_overflow() {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let limit = 64;
+    assert_eq!(append_guarded_chunk(&mut bytes, &[], limit), Ok(()));
+    assert!(bytes.is_empty());
+    let first = b"{\"access_token\":\"abc";
+    assert_eq!(first.len(), 20);
+    assert_eq!(append_guarded_chunk(&mut bytes, first, limit), Ok(()));
+    let first_ptr = bytes.as_ptr();
+    let first_cap = bytes.capacity();
+    let second = [b'x'; 36];
+    assert!(bytes.len() + second.len() > first_cap);
+    assert_eq!(append_guarded_chunk(&mut bytes, &second, limit), Ok(()));
+    assert_ne!(bytes.as_ptr(), first_ptr);
+    assert!(bytes.capacity() <= limit);
+    let expected = [first.as_slice(), second.as_slice()].concat();
+    assert_eq!(bytes.as_slice(), expected);
+    let grown_ptr = bytes.as_ptr();
+    assert_eq!(append_guarded_chunk(&mut bytes, &[b'x'; 9], limit), Err(()));
+    assert_eq!(bytes.len(), 56);
+    assert_eq!(bytes.as_ptr(), grown_ptr);
+    assert_eq!(bytes.as_slice(), expected);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn guarded_oauth_token_reader_handles_split_chunked_growth_and_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for oversized in [false, true] {
+        let (first, second) = if oversized {
+            let mut first = b"{\"access_token\":\"nyx1955-dummy-meta-over\",".to_vec();
+            first.resize(64, b' ');
+            (first, vec![b'a'; RESPONSE_LIMIT - 63])
+        } else {
+            (
+                b"{\"access_token\":\"nyx1955-dummy-meta-split-token\",".to_vec(),
+                format!(
+                    "\"data\":[{{\"access_token\":\"nyx1955-dummy-meta-split-page\"}}],\"pad\":\"{}\"}}",
+                    "a".repeat(2048)
+                )
+                .into_bytes(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let mut received = 0;
+            while !request[..received].ends_with(b"\r\n\r\n") {
+                let read = stream.read(&mut request[received..]).await.unwrap();
+                assert!(read > 0, "incomplete HTTP request headers");
+                received += read;
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream
+                .write_all(format!("{:x}\r\n", first.len()).as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&first).await.unwrap();
+            stream.write_all(b"\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let tail = [
+                format!("{:x}\r\n", second.len()).as_bytes(),
+                &second,
+                b"\r\n0\r\n\r\n",
+            ]
+            .concat();
+            // The bounded reader may close the socket as soon as it rejects the body.
+            let _ = stream.write_all(&tail).await;
+            let _ = stream.flush().await;
+        });
+        let response = graph_json(
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(format!("http://{address}")),
+        )
+        .await;
+        if oversized {
+            assert!(
+                response
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Meta response exceeded limit")
+            );
+        } else {
+            let value = response.unwrap();
+            assert_eq!(value["access_token"], "nyx1955-dummy-meta-split-token");
+            assert_eq!(
+                value["data"][0]["access_token"],
+                "nyx1955-dummy-meta-split-page"
+            );
+            assert!(!format!("{value:?}").contains("nyx1955-dummy-meta-split"));
+        }
+        server.await.unwrap();
+    }
 }

@@ -122,7 +122,7 @@ Two outcomes, either of which the review resolves:
 ### Current behaviour
 
 - Absent `proxy_operation_policy` means passthrough. The model field documents this
-  (`backend/src/models/downstream_service.rs:351-355`), `authorize_proxy_operation_fields`
+  (`nyxid-core/src/models/downstream_service.rs:351-355`), `authorize_proxy_operation_fields`
   implements `None => allow` (`backend/src/services/proxy_authorization.rs:227-233`), and both
   rule-evaluation call sites skip entirely on `None` (fact 2 above).
 - Existing test pinning the behaviour: `missing_policy_preserves_passthrough_behavior`

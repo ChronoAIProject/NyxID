@@ -12,8 +12,19 @@ use crate::errors::{AppError, AppResult};
 use crate::models::device_onboard_credential::{
     COLLECTION_NAME as DEVICE_ONBOARD_CREDENTIALS, DeviceOnboardCredential,
 };
+use crate::services::audit_service::{
+    AuditActor,
+    required::{self, TextField},
+};
 use crate::services::node_service::{DEVICE_ONBOARD_PROVISIONING_SOURCE, DeviceNodeInput};
-use crate::services::{key_service, node_service, org_service};
+use crate::services::{
+    api_key_mutation_service, key_service, node_service, org_service, security_effect_service,
+};
+
+pub enum DeviceOnboardAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+}
 
 use super::approve::{
     cleanup_partial_approval, resolve_default_service_ids, scope_api_key_to_node,
@@ -46,21 +57,46 @@ pub struct DeviceOnboardAuthorizationState {
 /// routing metadata. WiFi credentials are combined into the QR by the client so
 /// they are not sent to NyxID, and durable device credentials are minted only
 /// after the physical device redeems the bootstrap token.
+#[cfg(test)]
 pub async fn onboard(
     db: &Database,
     actor_user_id: &str,
     input: DeviceOnboardInput,
 ) -> AppResult<DeviceOnboard> {
-    onboard_with_id(db, actor_user_id, &uuid::Uuid::new_v4().to_string(), input).await
+    onboard_with_id_and_audit(
+        db,
+        actor_user_id,
+        &uuid::Uuid::new_v4().to_string(),
+        input,
+        None,
+    )
+    .await
+}
+
+pub async fn onboard_with_audit(
+    db: &Database,
+    actor_user_id: &str,
+    input: DeviceOnboardInput,
+    audit: DeviceOnboardAudit,
+) -> AppResult<DeviceOnboard> {
+    onboard_with_id_and_audit(
+        db,
+        actor_user_id,
+        &uuid::Uuid::new_v4().to_string(),
+        input,
+        Some(audit),
+    )
+    .await
 }
 
 /// Create a short-lived bootstrap whose safe device identity was reserved by
 /// an assistant receipt before any one-time provisioning material was minted.
-pub async fn onboard_with_id(
+pub async fn onboard_with_id_and_audit(
     db: &Database,
     actor_user_id: &str,
     bootstrap_id: &str,
     input: DeviceOnboardInput,
+    audit: Option<DeviceOnboardAudit>,
 ) -> AppResult<DeviceOnboard> {
     let bootstrap_id = uuid::Uuid::parse_str(bootstrap_id)
         .map_err(|_| AppError::ValidationError("bootstrap_id must be a UUID".to_string()))?
@@ -101,10 +137,56 @@ pub async fn onboard_with_id(
         created_at: now,
         expires_at,
     };
+    let audit_intent = match audit {
+        Some(DeviceOnboardAudit::Human { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "device_onboard_created",
+            Some(serde_json::json!({
+                "bootstrap_id": required::text(TextField::Identifier, &credential.id),
+                "label": required::text(TextField::Identifier, &credential.label),
+                "org_id": input.org_id.as_deref().map(|id| required::text(TextField::Identifier, id)),
+                "expires_at": expires_at.to_rfc3339(),
+            })),
+        )?),
+        Some(DeviceOnboardAudit::Assistant { actor }) => Some(required::intent_preserving_actor(
+            &actor,
+            "assistant_device_onboard_created",
+            Some(serde_json::json!({
+                "device_id": required::text(TextField::Identifier, &credential.id),
+                "owner_user_id": required::text(TextField::Identifier, &credential.owner_user_id),
+            })),
+        )?),
+        None => None,
+    };
 
-    db.collection::<DeviceOnboardCredential>(DEVICE_ONBOARD_CREDENTIALS)
-        .insert_one(&credential)
-        .await?;
+    let db_tx = db.clone();
+    let credential_tx = credential.clone();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                db_tx
+                    .collection::<DeviceOnboardCredential>(DEVICE_ONBOARD_CREDENTIALS)
+                    .insert_one(&credential_tx)
+                    .session(&mut *session)
+                    .await?;
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db_tx,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(api_key_mutation_service::map_transaction_error)?;
 
     let qr_payload = build_qr_payload(
         bootstrap_token.as_str(),
@@ -281,10 +363,20 @@ pub async fn redeem_onboard(
 
 /// Revoke an unredeemed QR bootstrap token owned by the actor or an org they
 /// can administer.
+#[cfg(test)]
 pub async fn revoke_onboard(
     db: &Database,
     actor_user_id: &str,
     bootstrap_id: &str,
+) -> AppResult<()> {
+    revoke_onboard_with_audit(db, actor_user_id, bootstrap_id, None).await
+}
+
+pub async fn revoke_onboard_with_audit(
+    db: &Database,
+    actor_user_id: &str,
+    bootstrap_id: &str,
+    audit_actor: Option<&AuditActor>,
 ) -> AppResult<()> {
     let collection = db.collection::<DeviceOnboardCredential>(DEVICE_ONBOARD_CREDENTIALS);
     let credential = collection
@@ -298,19 +390,52 @@ pub async fn revoke_onboard(
             "Device onboard bootstrap not found".to_string(),
         ));
     }
+    let audit_intent = match audit_actor {
+        Some(actor) => Some(required::intent_preserving_actor(
+            actor,
+            "device_onboard_revoked",
+            Some(serde_json::json!({
+                "bootstrap_id": required::text(TextField::Identifier, bootstrap_id),
+            })),
+        )?),
+        None => None,
+    };
 
-    let result = collection
-        .delete_one(doc! {
-            "_id": bootstrap_id,
-            "used": false,
-            "expires_at": { "$gt": bson::DateTime::from_chrono(Utc::now()) },
+    let db_tx = db.clone();
+    let bootstrap_id = bootstrap_id.to_owned();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let result = db_tx
+                    .collection::<DeviceOnboardCredential>(DEVICE_ONBOARD_CREDENTIALS)
+                    .delete_one(doc! {
+                        "_id": &bootstrap_id,
+                        "used": false,
+                        "expires_at": { "$gt": bson::DateTime::from_chrono(Utc::now()) },
+                    })
+                    .session(&mut *session)
+                    .await?;
+                if result.deleted_count == 0 {
+                    return Err(AppError::DeviceCodeExpired);
+                }
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db_tx,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            api_key_mutation_service::transaction_result(operation)
         })
-        .await?;
-    if result.deleted_count == 0 {
-        return Err(AppError::DeviceCodeExpired);
-    }
-
-    Ok(())
+        .await
+        .map_err(api_key_mutation_service::map_transaction_error)
 }
 
 fn validate_onboard_input(mut input: DeviceOnboardInput) -> AppResult<DeviceOnboardInput> {

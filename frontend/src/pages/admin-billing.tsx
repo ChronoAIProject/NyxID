@@ -1,5 +1,5 @@
 import { BillingFxRates } from "@/components/admin-billing/fx-rates";
-import { MachineRuntimeRates } from "@/components/admin-billing/machine-runtime-rates";
+import { TokenPricePreview } from "@/components/admin-billing/token-price-preview";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -121,7 +121,6 @@ export function AdminBillingPage() {
         <TabsContent value="settings" className="space-y-4">
           <SettingsTab canWrite={canWrite} />
           <CmaRateCards canWrite={canWrite} />
-          <MachineRuntimeRates canWrite={canWrite} />
           {canWrite && <BillingFxRates />}
         </TabsContent>
       </Tabs>
@@ -345,6 +344,21 @@ function LaneForm({
 function RatesTab() {
   useUiTranslation();
   const rates = useAdminBillingRates();
+  const overview = useAdminBillingOverview();
+  // A Lago code alone doesn't identify the billed unit.
+  const metrics = useMemo(() => {
+    const byCode = new Map<string, string | null>();
+    for (const service of overview.data ?? []) {
+      for (const group of service.effective.classes) {
+        for (const price of group.prices) {
+          const code = price.lago_metric_code;
+          const previous = byCode.get(code);
+          byCode.set(code, previous === undefined || previous === price.metric ? price.metric : null);
+        }
+      }
+    }
+    return byCode;
+  }, [overview.data]);
   return (
     <Card>
       <CardHeader>
@@ -380,7 +394,12 @@ function RatesTab() {
                     {rate.lago_metric_code}
                   </TableCell>
                   <TableCell>{rate.model ?? translateUi("Any")}</TableCell>
-                  <TableCell>{rate.credits_per_unit}</TableCell>
+                  <TableCell>
+                    {rate.credits_per_unit}{" "}
+                    {!rate.retired_at && (
+                      <TokenPricePreview metric={metrics.get(rate.lago_metric_code)} value={rate.credits_per_unit} />
+                    )}
+                  </TableCell>
                   <TableCell>{formatTime(rate.synced_at)}</TableCell>
                   <TableCell>{formatTime(rate.stale_after)}</TableCell>
                   <TableCell className="space-x-1">

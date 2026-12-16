@@ -6,7 +6,7 @@ import { GroupedDetailContext } from "@/lib/grouped-detail";
 import { CompactScroll } from "@/components/ui/compact-title";
 import { GroupedList, GroupedRow, GroupedDisclosure } from "@/components/ui/grouped-list";
 import { BILLING_SECTIONS, BILLING_SECTION_TITLES, billingSections, type BillingSection } from "@/lib/billing-sections";
-import { Wallet, Gift, ReceiptText, Activity, Monitor, ChartNoAxesCombined, Search } from "lucide-react";
+import { Wallet, Gift, ReceiptText, Activity, ChartNoAxesCombined, Search } from "lucide-react";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -46,7 +46,6 @@ import {
 } from "@/hooks/use-billing";
 import { useCatalog } from "@/hooks/use-keys";
 import { AvailableBenefits, AvailableBenefitsCount, AvailableBenefitsProvider } from "@/components/billing/available-benefits";
-import { BillingMachines } from "@/components/billing/billing-machines";
 import { TransferHistory, FundingLinkPanel } from "@/components/billing/billing-org-funding";
 import { BillingWalletActions } from "@/components/billing/billing-wallet-card";
 import { BillingTopUpHistory } from "@/components/billing/billing-topup-history";
@@ -99,6 +98,7 @@ export function BillingPage({
           panelOwnerId: next,
           panelService: undefined,
           panelServices: undefined,
+          panelUsageGroup: undefined,
           panelAction: undefined,
         },
         "push",
@@ -110,15 +110,17 @@ export function BillingPage({
           ...search,
           ownerId: next,
           services: [],
+          usageGroup: undefined,
           action: undefined,
         }),
       });
     }
   }
   return (
-    <div className="billing-page flex min-h-0 flex-1 flex-col gap-6">
+    <div data-page-viewport={presentation === "page" ? "" : undefined} className="billing-page flex min-h-0 flex-1 flex-col gap-6 data-page-viewport:h-full">
       {presentation === "page" && (
         <PageHeader
+          className="shrink-0"
           title={translateUi("Billing & Usage")}
           description={translateUi("Your balance, benefits, and usage in one place.")}
         />
@@ -180,12 +182,13 @@ function BillingContent({
   const search = normalizeBillingSearch(rawSearch);
   const navigate = useNavigate();
   const { tab, period } = search;
-  const availability = { "billing/machines": !ownerId, "billing/activity": !ownerId };
+  const availability = { "billing/activity": !ownerId };
   const { value: rawSection, settled } = useSectionSearchParam(presentation === "panel" ? "panelSection" : "section");
   const requested = billingSections.available(search.section, availability);
   const section = requested?.startsWith(`${tab}/`) ? requested : undefined;
   const [pageContainer, setPageContainer] = useState<HTMLDivElement | null>(null);
   const [topUpOpen, setTopUpOpen] = useState(false);
+  const topUpInvokerRef = useRef<HTMLElement | null>(null);
   const walletQuery = useBillingWallet(ownerId);
   const user = useAuthStore((state) => state.user);
   const revision = useBillingIdentityRevision();
@@ -201,9 +204,7 @@ function BillingContent({
   const topUpBilling = useTopUpBilling();
   const catalog = catalogQuery.data ?? [];
   const services = groupRows(catalog, usageQuery.data?.rows ?? [], "service");
-  const selected = search.services.filter((key) =>
-    services.some((group) => group.key === key),
-  );
+  const selected = search.services;
   const rows = selected.length
     ? services
         .filter((group) => selected.includes(group.key))
@@ -237,6 +238,7 @@ function BillingContent({
         ...("tab" in patch ? { panelTab: patch.tab } : {}),
         ...("section" in patch ? { panelSection: patch.section } : {}),
         ...("period" in patch ? { panelPeriod: patch.period } : {}),
+        ...("usageGroup" in patch ? { panelUsageGroup: patch.usageGroup } : {}),
         ...("services" in patch
           ? {
               panelServices: patch.services?.length
@@ -268,25 +270,13 @@ function BillingContent({
       replace,
     });
   }
-  // Prune selections without usage only once the authoritative usage query
-  // for this period has settled; this also migrates the legacy `service`.
-  const selectionStale =
-    selected.length !== search.services.length ||
-    rawSearch.service !== undefined;
-  const pruneSelection = useEffectEvent(() =>
+  const hasLegacyService = rawSearch.service !== undefined;
+  const migrateLegacyService = useEffectEvent(() =>
     updateSearch({ services: selected }, true),
   );
-  const selectionKey = JSON.stringify(selected);
   useEffect(() => {
-    if (usageQuery.isSuccess && !usageQuery.isFetching && selectionStale)
-      pruneSelection();
-  }, [
-    usageQuery.isSuccess,
-    usageQuery.isFetching,
-    selectionStale,
-    selectionKey,
-    search.tab,
-  ]);
+    if (hasLegacyService) migrateLegacyService();
+  }, [hasLegacyService]);
   const topUpReady = Boolean(wallet) && walletReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
   const topUpSettled =
     !walletQuery.isLoading && !(!ownerId && walletQuery.readiness?.retryable) && (topUpReady || !usageQuery.isLoading || !wallet);
@@ -362,26 +352,35 @@ function BillingContent({
     onRetry={() => void walletQuery.refetch()} onProvision={() => void handleProvisionWallet()} provisioning={provisionWallet.isPending}
     billingReady={walletReady} needsSubscription={needsSubscription} onTopUp={handleTopUp} topUpPending={topUpBilling.isPending}
     topUpOpen={topUpOpen} onTopUpOpenChange={setTopUpOpen}
+    topUpInvokerRef={topUpInvokerRef}
   />;
   function disclosures(root: BillingSection) {
     return <GroupedList>{BILLING_SECTIONS.filter(child => billingSections.parent(child) === root && availability[child as keyof typeof availability] !== false).map(child => {
-      const Icon = child.endsWith("topup") ? Wallet : child.includes("benefits") ? Gift : child.endsWith("bill") ? ReceiptText : child.endsWith("machines") ? Monitor : child.endsWith("activity") ? Activity : child.endsWith("explorer") ? Search : ChartNoAxesCombined;
+      const Icon = child.endsWith("topup") ? Wallet : child.includes("benefits") ? Gift : child.endsWith("bill") ? ReceiptText : child.endsWith("activity") ? Activity : child.endsWith("explorer") ? Search : ChartNoAxesCombined;
       return <GroupedDisclosure key={child} leading={root === "billing" || root === "usage" ? <Icon aria-hidden /> : undefined} accessory={child === "billing/benefits" ? <AvailableBenefitsCount /> : undefined} data-drawer-page-trigger={child} onClick={() => go(child)}>{translateUi(BILLING_SECTION_TITLES[child])}</GroupedDisclosure>;
     })}</GroupedList>;
   }
   const filters = <UsageFilters services={services} values={selected} disabled={usageQuery.isLoading || usageQuery.isError} onServicesChange={values => updateSearch({ services: values })} period={period} onPeriodChange={value => updateSearch({ period: value })} />;
   function detailPage(value: BillingSection) {
-    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={() => setTopUpOpen(true)}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
+    if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={(event) => { topUpInvokerRef.current = event.currentTarget; setTopUpOpen(true); }}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
     if (value === "billing/benefits") return <AvailableBenefits catalog={catalog} view="details" />;
     if (value === "billing/bill") return <BillingBill enabled={billingReady && (!ownerId || Boolean(wallet?.lago_subscription_id))} ownerId={ownerId} />;
-    if (value === "billing/machines") return <BillingMachines />;
     if (value === "billing/activity") return <BillingActivity />;
-    return <>{filters}{usageQuery.isError ? <ErrorBanner message={errorMessage(usageQuery.error, "Failed to load billing usage.")} onRetry={() => void usageQuery.refetch()} /> : usageQuery.isLoading ? <Skeleton className="h-[320px] w-full" /> : <BillingUsageExplorer catalog={catalog} rows={rows} totals={selected.length ? undefined : usageQuery.data?.totals} view={value === "usage/charts" ? "charts" : "explorer"} />}</>;
+    const fallback = usageQuery.isError
+      ? <ErrorBanner message={errorMessage(usageQuery.error, "Failed to load billing usage.")} onRetry={() => void usageQuery.refetch()} />
+      : usageQuery.isLoading && <Skeleton className="h-[320px] w-full" />;
+    return <>
+      {filters}
+      <BillingUsageExplorer catalog={catalog} rows={rows} totals={selected.length ? undefined : usageQuery.data?.totals}
+        dimension={search.usageGroup ?? "service"}
+        onDimensionChange={usageGroup => updateSearch({ usageGroup }, true, true)}
+        view={value === "usage/charts" ? "charts" : "explorer"} fallback={fallback} />
+    </>;
   }
-  return <AvailableBenefitsProvider key={ownerId ?? "personal"} ownerId={ownerId}><GroupedFormScope viewport><div className="billing-page flex min-h-0 flex-1 flex-col gap-6">
-    <Tabs value={tab} onValueChange={value => updateSearch({ tab: value === "usage" ? "usage" : "billing", section: undefined })} className="tabbed-billing flex min-h-0 flex-1 flex-col">
+  return <AvailableBenefitsProvider key={ownerId ?? "personal"} ownerId={ownerId}><GroupedFormScope viewport><div className={`billing-page flex flex-1 flex-col gap-6 ${presentation === "page" ? "min-h-min" : "min-h-0"}`}>
+    <Tabs value={tab} onValueChange={value => updateSearch({ tab: value === "usage" ? "usage" : "billing", section: undefined })} className={`tabbed-billing flex flex-1 flex-col ${presentation === "page" ? "min-h-min" : "min-h-0"}`}>
       <TabsList aria-label={translateUi("Billing and usage")}><TabsTrigger value="billing">{translateUi("Billing")}</TabsTrigger><TabsTrigger value="usage">{translateUi("Usage")}</TabsTrigger></TabsList>
-      <div ref={setPageContainer} className={`relative flex min-h-0 flex-1 flex-col${presentation === "page" ? " h-[min(48rem,80dvh)] min-h-96" : ""}`}>
+      <div ref={setPageContainer} className={`relative flex flex-1 flex-col ${presentation === "page" ? "min-h-120" : "min-h-0"}`}>
         <GroupedDetailContext.Provider value={{ container: pageContainer, visible: true }}>
           <CompactScroll active={!section} hidden={Boolean(section)} style={section ? { display: "none" } : undefined} className="assistant-scrollbar flex-1 space-y-6 pb-6">
             {filters}
@@ -404,6 +403,7 @@ function billingUrlSearch(search: BillingSearch) {
     tab: search.tab,
     section: search.section,
     period: search.period,
+    usageGroup: search.usageGroup,
     services: search.services.length ? search.services : undefined,
     action: search.action,
     ownerId: search.ownerId,
@@ -451,7 +451,7 @@ function UsageFilters({
           onChange={(value) => onPeriodChange(value as BillingUsagePeriod)}
           options={Object.entries(periods).map(([value, label]) => ({
             value,
-            label,
+            label: translateUi(label),
           }))}
         />
       </div>

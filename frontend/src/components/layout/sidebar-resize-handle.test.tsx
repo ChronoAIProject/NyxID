@@ -18,8 +18,8 @@ describe("SidebarResizeHandle", () => {
 
     fireEvent.pointerDown(handle, { button: 0, clientX: 200, pointerId: 1 });
     fireEvent.pointerMove(handle, { clientX: 260, pointerId: 1 });
-    expect(onPreview).toHaveBeenLastCalledWith(260);
-    expect(useThemeStore.getState().sidebarWidths.assistant).toBe(200);
+    expect(onPreview).toHaveBeenLastCalledWith(300);
+    expect(useThemeStore.getState().sidebarWidths.assistant).toBe(240);
 
     fireEvent.pointerMove(handle, { clientX: 900, pointerId: 1 });
     expect(onPreview).toHaveBeenLastCalledWith(360);

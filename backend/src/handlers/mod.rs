@@ -1,3 +1,4 @@
+pub mod account_credit_status;
 pub mod admin;
 pub mod admin_anonymous_endpoints;
 pub mod admin_billing;
@@ -9,7 +10,6 @@ pub mod admin_feature_flags;
 pub mod admin_groups;
 pub mod admin_helpers;
 pub(crate) mod admin_key_lifecycle;
-pub mod admin_machine_runtime_billing;
 pub mod admin_nodes;
 pub mod admin_ownership;
 pub mod admin_personal_erasure;
@@ -23,6 +23,7 @@ pub mod admin_service_accounts;
 pub mod admin_upload_retention;
 pub mod admin_usage;
 pub mod agent_bindings;
+pub mod agent_skill_drafts;
 pub mod api_keys;
 pub mod approvals;
 pub mod assistant;
@@ -75,17 +76,19 @@ pub mod credential_accept;
 #[cfg(test)]
 pub(crate) mod credential_record_fixtures;
 pub mod credential_verification;
+pub(crate) mod current_identity;
 pub mod delegation;
 pub mod demo;
 pub mod developer_apps;
 pub mod device_tokens;
 pub mod devices;
 pub mod docs;
+pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
+pub mod guest_handoff;
 pub mod health;
 pub mod invite_codes;
-pub(crate) mod job_metrics;
 #[cfg(test)]
 mod key_authority_audit_tests;
 pub mod key_updates;
@@ -101,8 +104,11 @@ pub mod mcp_transport;
 pub mod mfa;
 pub mod mobile_app_links;
 pub(crate) mod mobile_redirect;
+pub mod model_credit_eligibility;
 pub mod node_admin;
 pub mod node_agent;
+#[cfg(test)]
+mod node_lifecycle_audit_tests;
 pub mod node_ws;
 pub mod notifications;
 pub mod oauth;
@@ -165,6 +171,8 @@ pub mod catalog_curation;
 #[cfg(test)]
 mod catalog_editor_tests;
 #[cfg(test)]
+mod catalog_platform_key_audit_tests;
+#[cfg(test)]
 mod tools_tests;
 
 pub mod admin_assistant;
@@ -177,6 +185,7 @@ mod assistant_feedback_tests;
 pub mod assistant_group;
 mod assistant_group_task_worker;
 pub mod assistant_group_tasks;
+pub mod assistant_model_policy;
 pub mod assistant_notifications;
 pub mod assistant_nyxagent;
 pub mod assistant_onboarding;
@@ -222,9 +231,7 @@ pub mod assistant_voice;
 
 pub mod machine_access;
 pub mod machine_external_execution;
-pub mod remote_machine;
-pub mod remote_machine_bootstrap;
-pub mod remote_machine_usage;
+pub mod remote_machine_compat;
 
 pub mod admin_utility_inference;
 
@@ -238,8 +245,11 @@ mod service_preference_tests;
 pub mod catalog_icons;
 
 pub mod machine_external_grant;
+#[cfg(test)]
+mod machine_followups_audit_tests;
+#[cfg(test)]
+mod machine_platform_audit_tests;
 
-pub mod admin_remote_machine_platform;
 #[cfg(test)]
 mod tools_manager_tests;
 

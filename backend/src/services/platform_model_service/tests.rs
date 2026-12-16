@@ -768,7 +768,7 @@ async fn listing_and_single_authorization_agree_without_hidden_cursors() {
     let row = enabled_fixture(&db, &actor).await;
     let snapshot = EntitlementSnapshot::load(&db, &person).await.unwrap();
     assert_eq!(
-        list_authorized(&db, &snapshot, None, None, 10)
+        list_authorized(&db, &snapshot, None, None, None, 10)
             .await
             .unwrap()
             .len(),
@@ -786,13 +786,13 @@ async fn listing_and_single_authorization_agree_without_hidden_cursors() {
             .await
             .unwrap();
     }
-    let page = list_authorized(&db, &snapshot, None, None, 1)
+    let page = list_authorized(&db, &snapshot, None, None, None, 1)
         .await
         .unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].public_id, row.public_id);
     assert!(
-        list_authorized(&db, &snapshot, Some(&HashSet::new()), None, 10)
+        list_authorized(&db, &snapshot, Some(&HashSet::new()), None, None, 10)
             .await
             .unwrap()
             .is_empty()
@@ -810,7 +810,7 @@ async fn listing_and_single_authorization_agree_without_hidden_cursors() {
     .await
     .unwrap();
     assert!(
-        list_authorized(&db, &snapshot, None, None, 10)
+        list_authorized(&db, &snapshot, None, None, None, 10)
             .await
             .unwrap()
             .is_empty()

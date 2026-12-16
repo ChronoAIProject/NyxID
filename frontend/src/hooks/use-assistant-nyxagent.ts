@@ -88,6 +88,9 @@ export function useNyxAgentThreads({
   return { conversations, threadsLoaded: threads.isSuccess, threadsError: threads.error, agents };
 }
 
+const deleteConversation = (id: string) => nyxAgentTransport.delete(id);
+const renameConversation = (id: string, title: string) => nyxAgentTransport.rename(id, title);
+
 export function useNyxAgentAssistantChat({
   selectedConversationId,
   onConversationAdopted,
@@ -95,9 +98,11 @@ export function useNyxAgentAssistantChat({
   threadsAgentId,
   draftAgent,
   reviewCardId,
+  runId,
 }: {
   readonly selectedConversationId?: string;
   readonly reviewCardId?: string;
+  readonly runId?: string;
   readonly onConversationAdopted: (id: string) => void;
   readonly enabled?: boolean;
   /** List this agent's threads (for the sidebar and landing). */
@@ -125,14 +130,24 @@ export function useNyxAgentAssistantChat({
   const live = useNyxAgentLiveConnected();
   const threadsKey = nyxBotQueryKeys.threads(userId);
   const agentsKey = nyxBotQueryKeys.agents(userId);
-  const historyKey = [...nyxBotQueryKeys.history(userId, selectedConversationId), reviewCardId ?? null];
+  const historyKey = [...nyxBotQueryKeys.history(userId, selectedConversationId), reviewCardId ?? null, ...(runId ? [runId] : [])];
   const threads = useNyxAgentThreads({ agentId: threadsAgentId, enabled });
   const agents = threads.agents;
   const selected = nyxAgentTransport.getConversation(selectedConversationId);
   const history = useQuery({
     queryKey: historyKey,
-    queryFn: () =>
-      nyxAgentTransport.history(selectedConversationId!, undefined, reviewCardId ?? null),
+    queryFn: async ({ signal }) => {
+      const id = selectedConversationId!;
+      let page = await nyxAgentTransport.history(id, undefined, reviewCardId ?? null);
+      while (runId && page.before_seq && !page.messages.some((message) =>
+        message.automation?.run_id === runId || message.turn_id === runId)) {
+        signal.throwIfAborted();
+        const before = page.before_seq;
+        page = await nyxAgentTransport.history(id, before);
+        if (page.before_seq != null && page.before_seq >= before) break;
+      }
+      return page;
+    },
     enabled: enabled && Boolean(userId && selectedConversationId),
     retry: false,
     // Polling during a live turn also carries the turn's tool activity.
@@ -141,11 +156,23 @@ export function useNyxAgentAssistantChat({
     // this page) starts here reaches the thread row first: `streaming`.
     refetchInterval: (query) => {
       if (query.state.data?.conversation.gallery_skill?.state === "queued" || query.state.data?.conversation.gallery_skillset?.state === "queued") return 2000;
-      // An owner can decide a proxy approval outside this thread.
+      // An owner can decide a proxy approval outside this thread. Inspect both
+      // React Query's snapshot and the transport cache (which `send()` updates
+      // directly) so a pending approval never misses its settlement poll.
       const oldestDeadline = Date.now() - 15_000;
-      if (query.state.data?.approvals.some((row) =>
-        (!row.status || row.status === "pending") && Date.parse(row.expires_at) >= oldestDeadline
-      )) return 2000;
+      const hasPendingApproval = (
+        rows: readonly { readonly status?: string; readonly expires_at: string; readonly execution_proposal?: { readonly state: string } | null }[] | undefined,
+      ) =>
+        rows?.some((row) => {
+          if (row.status && row.status !== "pending") return false;
+          if (row.execution_proposal && row.execution_proposal.state !== "pending") return false;
+          const deadline = Date.parse(row.expires_at);
+          return !Number.isFinite(deadline) || deadline >= oldestDeadline;
+        }) ?? false;
+      if (
+        hasPendingApproval(query.state.data?.approvals) ||
+        hasPendingApproval(nyxAgentTransport.getHistory(selectedConversationId)?.approvals)
+      ) return 2000;
       return streaming || nyxAgentTransport.hasUnsettledInterruption(selectedConversationId) || query.state.data?.conversation.active_turn
         ? (live ? 5000 : 2000)
         : query.state.data?.cma_operations.some(isCmaOperationPending)
@@ -294,17 +321,30 @@ export function useNyxAgentAssistantChat({
     }
   });
 
-  const approvalDecision = useDecideApproval();
+  const { mutateAsync: submitApprovalDecision } = useDecideApproval();
   const decideApproval = useCallback(
     async (requestId: string, approved: boolean) => {
       try {
-        await approvalDecision.mutateAsync({ requestId, approved });
+        const result = await submitApprovalDecision({ requestId, approved });
+        if (selectedConversationId) {
+          const status =
+            result.status === "approved" ||
+            result.status === "rejected" ||
+            result.status === "expired" ||
+            result.status === "cancelled"
+              ? result.status
+              : approved
+                ? "approved"
+                : "rejected";
+          nyxAgentTransport.recordApprovalDecision(selectedConversationId, requestId, status);
+        }
       } finally {
-        await queryClient.invalidateQueries({ queryKey: historyKey });
+        await queryClient.invalidateQueries({
+          queryKey: nyxBotQueryKeys.history(userId, selectedConversationId),
+        }, { cancelRefetch: false });
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [approvalDecision.mutateAsync, queryClient, selectedConversationId, userId],
+    [submitApprovalDecision, queryClient, selectedConversationId, userId],
   );
 
   return {
@@ -321,6 +361,8 @@ export function useNyxAgentAssistantChat({
     session: viewId === selectedConversationId
       ? viewSession
       : { ...viewSession, clientId: "nyxagent-draft", conversationId: undefined },
+    runMessageId: runId ? viewSession.messages.find((message) =>
+      message.automation?.runId === runId || message.turnId === runId)?.id : undefined,
     continuations: nyxAgentTransport.continuations(viewId),
     isStreaming: nyxAgentTransport.isRunning(viewId),
     historyDenied,
@@ -346,8 +388,8 @@ export function useNyxAgentAssistantChat({
       source: nyxAgentDecisions.capture(selectedConversationId, userId, identityRevision),
     }),
     decidingAcknowledgement: decision.isPending ? decision.variables?.id : undefined,
-    deleteConversation: (id: string) => nyxAgentTransport.delete(id),
-    renameConversation: (id: string, title: string) => nyxAgentTransport.rename(id, title),
+    deleteConversation,
+    renameConversation,
     beforeSeq: nyxAgentTransport.getHistory(selectedConversationId)?.before_seq,
     loadOlder: async () => {
       const before = nyxAgentTransport.getHistory(selectedConversationId)?.before_seq;

@@ -590,12 +590,14 @@ async fn key_authority_request_command_counts() {
             Case::Rotate => 30,
             Case::Delete => 23,
             Case::Operations => 17,
-            // Provisioned key inserts pass the personal erasure fence (#2859).
-            Case::Provision => 73,
+            // Both scoped catalogs cover every allowed ID in one pass.
+            // The personal erasure fence still precedes the key insert.
+            Case::Provision => 49,
             Case::Grant => 4,
             // The new key insert passes the personal erasure fence (#2859)
-            // and catalog authority is read before endpoint metadata (CASA).
-            Case::Create => 20,
+            // and catalog authority is checked before credential use (CASA).
+            // Header defaults, frame defaults and policy share the catalog row.
+            Case::Create => 17,
             Case::Pause => 3,
             Case::Revoke => 13,
         };
@@ -956,7 +958,7 @@ async fn authority_audit_caps_do_not_reject_accepted_network_context() {
 }
 
 #[tokio::test]
-#[ignore = "Operating-range probe; cargo +1.98.1 test -p nyxid --bin nyxid-server key_authority_thousand_children_probe -- --ignored --nocapture --test-threads=2 (through cargo-slot.sh)"]
+#[ignore = "Operating-range probe; cargo +1.100.1 test -p nyxid --bin nyxid-server key_authority_thousand_children_probe -- --ignored --nocapture --test-threads=2 (through cargo-slot.sh)"]
 async fn key_authority_thousand_children_probe() {
     for case in [Case::Rotate] {
         let f = Box::pin(fixture(case)).await;
@@ -1073,7 +1075,7 @@ async fn permission_revoke_cleanup_failure_keeps_source_and_its_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "Operating-range probe, 20,000 login credentials; through cargo-slot.sh run cargo +1.98.1 test -p nyxid --bin nyxid-server key_authority_large_parent_delete_probe -- --ignored --nocapture --test-threads=1"]
+#[ignore = "Operating-range probe, 20,000 login credentials; through cargo-slot.sh run cargo +1.100.1 test -p nyxid --bin nyxid-server key_authority_large_parent_delete_probe -- --ignored --nocapture --test-threads=1"]
 async fn key_authority_large_parent_delete_probe() {
     let child_count: usize = std::env::var("NYXID_PARENT_DELETE_PROBE_CHILDREN")
         .map_or(20_000, |value| value.parse().expect("probe child count"));

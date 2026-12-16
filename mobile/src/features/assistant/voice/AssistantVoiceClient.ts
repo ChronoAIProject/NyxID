@@ -1,6 +1,11 @@
 import { localizedError } from "../../../i18n/localizedError";
 import { translateApp } from "../../../i18n/appTranslation";
 import {
+  isCurrentVoiceSession,
+  openAIControlRetryDelaysMs,
+  voiceHeartbeatWindowMs,
+} from "../../../../../shared/openaiVoiceRecovery";
+import {
   voicePreferencesSchema,
   voiceSessionSchema,
   voiceSnapshotSchema,
@@ -29,7 +34,7 @@ export type VoiceMediaEvent =
   | { type: "pcm"; bytes: ArrayBuffer }
   /** Mic and playback loudness, 0..1, about 20 Hz while either changes. */
   | { type: "level"; input: number; output: number }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; providerDisconnected?: boolean };
 
 /** Ephemeral device media only; this adapter never receives account credentials. */
 export interface VoiceMediaAdapter {
@@ -90,6 +95,7 @@ export interface AssistantVoiceApi {
 }
 
 export interface VoiceClientClock {
+  now?(): number;
   setInterval(callback: () => void, ms: number): unknown;
   clearInterval(handle: unknown): void;
   setTimeout(callback: () => void, ms: number): unknown;
@@ -104,6 +110,7 @@ export interface AssistantVoiceClientOptions {
   onSnapshot(snapshot: VoiceSnapshot): void;
   /** Provider and authoritative controls are ready, independently of mic mode. */
   onReady?(): void;
+  onReconnecting?(reconnecting: boolean): void;
   /** Mirrors the capture gate applied to the media adapter, independently of readiness. */
   onInputChanged?(enabled: boolean): void;
   onError(
@@ -128,14 +135,15 @@ export interface AssistantVoiceClientOptions {
   clock?: VoiceClientClock;
 }
 
-const defaultClock: VoiceClientClock = {
+const defaultClock = {
+  now: () => performance.now(),
   setInterval: (callback, ms) => setInterval(callback, ms),
   clearInterval: (handle) =>
     clearInterval(handle as ReturnType<typeof setInterval>),
   setTimeout: (callback, ms) => setTimeout(callback, ms),
   clearTimeout: (handle) =>
     clearTimeout(handle as ReturnType<typeof setTimeout>),
-};
+} satisfies VoiceClientClock;
 
 const simulatorMicrophoneMessage =
   "A test microphone is active. Select a real microphone and try again.";
@@ -160,6 +168,7 @@ export class AssistantVoiceClient {
   private started = false;
   private ready = false;
   private readyNotified = false;
+  private mediaDisconnected = false;
   private held = false;
   private inputEnabled = false;
   private speakerMuted = false;
@@ -170,9 +179,15 @@ export class AssistantVoiceClient {
   private snapshot?: VoiceSnapshot;
   private socket?: VoiceControlSocket;
   private heartbeat?: unknown;
+  private lastHeartbeatAt?: number;
+  private reconnectDeadline?: number;
+  private reconnectTimeout?: unknown;
+  private reconnectTimer?: unknown;
+  private reconnectAttempt = 0;
   private readinessTimeout?: unknown;
   private pendingAudio?: { endMs: number; discard: boolean };
   private controlPending = false;
+  private pendingMute?: boolean;
   private readonly endingSessions = new Set<string>();
   private endPromise?: Promise<void>;
   private outstandingEnd?: VoiceSession;
@@ -195,6 +210,14 @@ export class AssistantVoiceClient {
 
   get pendingStart() {
     return this.startInFlight;
+  }
+
+  recoverControlConnection(): boolean {
+    if (this.closed || this.mediaDisconnected || this.protocol !== "openai_live" || !this.readyNotified)
+      return false;
+    if (this.socket && this.reconnectDeadline === undefined)
+      this.controlDisconnected(this.socket);
+    return true;
   }
 
   private path() {
@@ -473,20 +496,24 @@ export class AssistantVoiceClient {
 
   private async openControls() {
     const session = this.session;
-    if (!session || this.closed) return;
+    if (!session || this.closed || this.recoveryExpired()) return;
+    const timeout = this.reconnectDeadline === undefined
+      ? TRANSPORT_START_TIMEOUT_MS
+      : Math.min(TRANSPORT_START_TIMEOUT_MS, this.reconnectDeadline - this.now());
     const socket = await this.startupOperation(
       (signal) =>
         this.options.createSocket(
           `${this.path()}/${session.id}/stream`,
           signal,
         ),
-      TRANSPORT_START_TIMEOUT_MS,
+      timeout,
       (late) => late.close(),
     );
-    if (this.closed) {
+    if (this.closed || this.recoveryExpired()) {
       socket.close();
       return;
     }
+    this.lastHeartbeatAt ??= this.now();
     this.socket = socket;
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
@@ -508,25 +535,80 @@ export class AssistantVoiceClient {
         }
         return;
       }
-      this.onMessage(data);
+      if (!this.recoveryExpired()) this.onMessage(data);
     };
-    const disconnected = () => {
-      if (this.closed || this.socket !== socket) return;
-      this.fail(
-        () => (translateApp("Voice connection lost. Start a new call to reconnect.")),
-      );
-    };
+    const disconnected = () => this.controlDisconnected(socket);
     socket.onclose = disconnected;
     socket.onerror = disconnected;
-    this.readinessTimeout = this.clock.setTimeout(() => {
-      if (!this.closed)
-        this.fail(
-          () => (translateApp(
+    if (this.reconnectDeadline === undefined) {
+      this.readinessTimeout = this.clock.setTimeout(() => {
+        if (!this.closed)
+          this.fail(() => translateApp(
             "Voice connection timed out. Start a new call to reconnect.",
-          )),
-        );
-    }, 15_000);
+          ));
+      }, TRANSPORT_START_TIMEOUT_MS);
+    }
     this.heartbeat = this.clock.setInterval(() => this.sendHeartbeat(), 1000);
+  }
+
+  private now() {
+    return this.clock.now?.() ?? defaultClock.now();
+  }
+
+  private controlDisconnected(socket: VoiceControlSocket) {
+    if (this.closed || this.socket !== socket || this.mediaDisconnected) return;
+    if (this.protocol !== "openai_live" || !this.readyNotified) {
+      this.failControlRecovery();
+      return;
+    }
+    this.ready = false;
+    this.closeControls();
+    const firstLoss = this.reconnectDeadline === undefined;
+    const deadline = this.reconnectDeadline ??
+      (this.lastHeartbeatAt ?? this.now()) + voiceHeartbeatWindowMs;
+    this.reconnectDeadline = deadline;
+    this.releaseHeldInput();
+    this.applyInput(false);
+    if (this.closed || this.mediaDisconnected || this.recoveryExpired()) return;
+    if (firstLoss) {
+      this.reconnectTimeout = this.clock.setTimeout(
+        () => this.failControlRecovery(), deadline - this.now(),
+      );
+      this.options.onReconnecting?.(true);
+    }
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect() {
+    if (this.closed || this.recoveryExpired()) return;
+    const delay = openAIControlRetryDelaysMs[this.reconnectAttempt++];
+    if (delay === undefined) {
+      this.failControlRecovery();
+      return;
+    }
+    this.reconnectTimer = this.clock.setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.recoveryExpired()) return;
+      void this.openControls().catch(() => this.scheduleReconnect());
+    }, delay);
+  }
+
+  private recoveryExpired() {
+    if (this.reconnectDeadline === undefined || this.now() < this.reconnectDeadline) return false;
+    this.failControlRecovery();
+    return true;
+  }
+
+  private failControlRecovery() {
+    this.fail(() => translateApp("Voice connection lost. Start a new call to reconnect."));
+  }
+
+  private clearReconnect() {
+    if (this.reconnectTimer !== undefined) this.clock.clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimeout !== undefined) this.clock.clearTimeout(this.reconnectTimeout);
+    this.reconnectTimer = this.reconnectTimeout = undefined;
+    this.reconnectDeadline = undefined;
+    this.reconnectAttempt = 0;
   }
 
   private onMedia(event: VoiceMediaEvent) {
@@ -543,13 +625,15 @@ export class AssistantVoiceClient {
       );
     } else if (event.type === "error") {
       // Media exception strings may include device/provider details. Keep UI bounded.
-      this.fail(
-        () => (event.message === translateApp(simulatorMicrophoneMessage)
+      const message = () =>
+        event.message === translateApp(simulatorMicrophoneMessage)
           ? translateApp(simulatorMicrophoneMessage)
           : translateApp(
               "Voice media stopped. Check microphone permission and start a new call.",
-            )),
-      );
+            );
+      if (event.providerDisconnected && this.readyNotified && this.reconnectDeadline === undefined)
+        void this.observeProviderDisconnect(message);
+      else this.fail(message);
     } else if (
       event.type === "pcm" &&
       this.protocol === "xai_realtime" &&
@@ -639,12 +723,7 @@ export class AssistantVoiceClient {
         return;
       }
       const snapshot = voiceSnapshotSchema.parse(event);
-      if (
-        snapshot.session.id !== this.session?.id ||
-        snapshot.session.generation < this.session.generation ||
-        (snapshot.session.generation === this.session.generation &&
-          snapshot.session.control_revision < this.session.control_revision)
-      )
+      if (!this.session || !isCurrentVoiceSession(snapshot.session, this.session))
         return;
       const generationChanged =
         snapshot.session.generation !== this.session.generation;
@@ -656,9 +735,16 @@ export class AssistantVoiceClient {
         this.releaseHeldInput();
       this.session = snapshot.session;
       this.snapshot = snapshot;
+      const recovered = this.reconnectDeadline !== undefined &&
+        snapshot.session.state === "active" && !snapshot.session.end_requested;
       this.ready = true;
+      if (recovered) {
+        if (!this.sendHeartbeat(true)) return;
+        this.clearReconnect();
+      }
       this.updateInput();
       this.options.onSnapshot(snapshot);
+      if (recovered && !this.closed) this.options.onReconnecting?.(false);
       this.notifyReady();
       if (
         snapshot.session.state === "closed" ||
@@ -670,9 +756,15 @@ export class AssistantVoiceClient {
               "The call ended during a server update. Start a new call.",
             )),
           );
+        else if (this.protocol === "openai_live" && snapshot.session.end_reason === "client_lost")
+          this.publishError(() => translateApp("Voice connection lost. Start a new call to reconnect."));
         this.dispose();
       }
     } catch {
+      if (this.reconnectDeadline !== undefined && this.socket) {
+        this.controlDisconnected(this.socket);
+        return;
+      }
       this.fail(
         () => (translateApp("Voice state could not be verified. Start a new call.")),
       );
@@ -681,6 +773,7 @@ export class AssistantVoiceClient {
 
   private inputBlocked(session: VoiceSession | undefined) {
     return (
+      this.mediaDisconnected ||
       !session ||
       session.state !== "active" ||
       session.end_requested ||
@@ -729,6 +822,7 @@ export class AssistantVoiceClient {
         !this.closed &&
         this.started &&
         this.ready &&
+        this.reconnectDeadline === undefined &&
         this.socket?.readyState === 1 &&
         !this.inputBlocked(this.session) &&
         !this.controlPending &&
@@ -739,25 +833,24 @@ export class AssistantVoiceClient {
 
   private send(data: string | ArrayBuffer) {
     if (this.closed) return false;
-    if (this.socket?.readyState !== 1) {
-      this.fail(
-        () => (translateApp("Voice connection lost. Start a new call to reconnect.")),
-      );
-      return false;
+    const socket = this.socket;
+    if (!socket) return false;
+    if (socket.readyState === 1) {
+      try {
+        socket.send(data);
+        return true;
+      } catch {
+        // A send can fail before the close event is delivered.
+      }
     }
-    try {
-      this.socket.send(data);
-      return true;
-    } catch {
-      this.fail(
-        () => (translateApp("Voice connection lost. Start a new call to reconnect.")),
-      );
-      return false;
-    }
+    this.controlDisconnected(socket);
+    return false;
   }
 
-  private sendHeartbeat() {
-    if (!this.ready || !this.session || this.closed) return;
+  private sendHeartbeat(confirmingRecovery = false) {
+    if (!this.ready || !this.session || this.closed || this.mediaDisconnected ||
+      (!confirmingRecovery && this.reconnectDeadline !== undefined))
+      return false;
     const playback = this.options.media.playback();
     if (
       !Number.isSafeInteger(playback.playback_ms) ||
@@ -768,9 +861,9 @@ export class AssistantVoiceClient {
       this.fail(
         () => (translateApp("Voice playback could not be verified. Start a new call.")),
       );
-      return;
+      return false;
     }
-    this.send(
+    const sent = this.send(
       JSON.stringify({
         type: "heartbeat",
         generation: this.session.generation,
@@ -779,6 +872,8 @@ export class AssistantVoiceClient {
         playback_audible: !this.speakerMuted && playback.playback_audible,
       }),
     );
+    if (sent) this.lastHeartbeatAt = this.now();
+    return sent;
   }
 
   hold(pressed: boolean): boolean {
@@ -787,6 +882,7 @@ export class AssistantVoiceClient {
     if (
       pressed &&
       (!this.ready ||
+        this.reconnectDeadline !== undefined ||
         !this.started ||
         this.socket?.readyState !== 1 ||
         this.inputBlocked(this.session) ||
@@ -894,40 +990,47 @@ export class AssistantVoiceClient {
   }
 
   async mute(muted: boolean) {
-    if (!this.session || this.closed || this.controlPending) return;
-    const session = this.session;
-    this.hold(false);
+    if (!this.session || this.closed) return;
+    if (this.controlPending && this.protocol !== "openai_live") return;
+    this.pendingMute = muted;
+    if (this.controlPending) return;
     this.controlPending = true;
+    this.hold(false);
     this.updateInput();
     try {
-      const next = voiceSessionSchema.parse(
-        await this.options.api.control(
-          this.options.conversationId,
-          session.id,
-          {
-            command_id: this.randomId(),
-            expected_revision: session.control_revision,
-            action: muted ? "mute" : "unmute",
-          },
-          this.abort.signal,
-        ),
-      );
-      if (this.closed) return;
-      if (next.id !== session.id) throw localizedError("Voice session changed");
-      if (
-        next.generation > this.session!.generation ||
-        (next.generation === this.session!.generation &&
-          next.control_revision >= this.session!.control_revision)
-      )
-        this.session = next;
-    } catch {
-      if (!this.closed)
-        this.fail(
-          () => (translateApp(
-            "Voice controls changed. End this call and start a new call.",
-          )),
-        );
+      while (this.pendingMute !== undefined && this.session && !this.closed) {
+        const desiredMute = this.pendingMute;
+        this.pendingMute = undefined;
+        try {
+          const next = voiceSessionSchema.parse(
+            await this.options.api.control(
+              this.options.conversationId,
+              this.session.id,
+              {
+                command_id: this.randomId(),
+                expected_revision: this.session.control_revision,
+                action: desiredMute ? "mute" : "unmute",
+              },
+              this.abort.signal,
+            ),
+          );
+          if (this.closed) return;
+          if (next.id !== this.session.id)
+            throw localizedError("Voice session changed");
+          if (isCurrentVoiceSession(next, this.session)) this.session = next;
+          if (this.protocol === "openai_live" && desiredMute && !this.session.muted)
+            throw localizedError("Voice state could not be verified. Start a new call.");
+        } catch {
+          if (this.closed) return;
+          if (!desiredMute && this.pendingMute !== undefined) continue;
+          this.fail(() =>
+            translateApp("Voice controls changed. End this call and start a new call."),
+          );
+          return;
+        }
+      }
     } finally {
+      this.pendingMute = undefined;
       this.controlPending = false;
       if (!this.closed) this.updateInput();
     }
@@ -955,6 +1058,50 @@ export class AssistantVoiceClient {
     return this.endCall(true);
   }
 
+  private async observeProviderDisconnect(message: () => string) {
+    if (this.mediaDisconnected || !this.session) return;
+    this.mediaDisconnected = true;
+    this.releaseHeldInput();
+    this.applyInput(false);
+    const session = this.session;
+    const isUserEnd = (value: VoiceSession) =>
+      value.end_requested &&
+      value.end_reason === "user_ended" &&
+      (value.state === "closing" || value.state === "closed");
+    try {
+      const status = this.options.api.status;
+      const next =
+        isUserEnd(session) || !status
+          ? session
+          : voiceSessionSchema.parse(
+              await this.startupOperation(
+                (signal) =>
+                  status(this.options.conversationId, session.id, signal),
+                2_000,
+              ),
+            );
+      if (this.closed) return;
+      const current = this.session;
+      if (
+        next.id === current.id &&
+        next.generation === current.generation &&
+        next.control_revision >= current.control_revision
+      ) {
+        this.session = next;
+      }
+    } catch {
+      // A newer control snapshot can still verify End while the GET fails.
+    }
+    if (this.closed) return;
+    if (isUserEnd(this.session)) {
+      // Preserve a newer control snapshot when the status GET is stale or fails.
+      this.closed = true;
+      this.endPromise = this.endRemote(this.session, true, false);
+      return;
+    }
+    this.fail(message);
+  }
+
   private endCall(graceful: boolean): Promise<void> {
     if (this.endPromise) return this.endPromise;
     if (this.closed) return Promise.resolve();
@@ -968,6 +1115,7 @@ export class AssistantVoiceClient {
       graceful &&
       !!session &&
       this.protocol === "openai_live" &&
+      this.reconnectDeadline === undefined &&
       this.socket?.readyState === 1;
     if (drain) {
       // Lock every input/output path synchronously, keeping only transport
@@ -1000,7 +1148,11 @@ export class AssistantVoiceClient {
     return this.endPromise;
   }
 
-  private async endRemote(session: VoiceSession, drain = false) {
+  private async endRemote(
+    session: VoiceSession,
+    drain = false,
+    requestEnd = true,
+  ) {
     if (this.endingSessions.has(session.id)) return;
     this.endingSessions.add(session.id);
     this.outstandingEnd = session;
@@ -1081,7 +1233,7 @@ export class AssistantVoiceClient {
       controller.abort();
       complete();
     }, 7_000);
-    void (async () => {
+    const sendEnd = async () => {
       try {
         const next = voiceSessionSchema.parse(
           await this.options.api.control(
@@ -1103,7 +1255,9 @@ export class AssistantVoiceClient {
       } finally {
         if (!drain) complete();
       }
-    })();
+    };
+    if (requestEnd) void sendEnd();
+    else accept(session);
     await finished;
     accepting = false;
     this.onDrainSnapshot = undefined;
@@ -1148,6 +1302,19 @@ export class AssistantVoiceClient {
     this.readinessTimeout = undefined;
   }
 
+  private closeControls() {
+    if (this.heartbeat !== undefined) this.clock.clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    const socket = this.socket;
+    this.socket = undefined;
+    if (!socket) return;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    socket.close();
+  }
+
   private dispose() {
     if (this.disposed) return;
     this.disposed = true;
@@ -1157,19 +1324,12 @@ export class AssistantVoiceClient {
     this.abort.abort();
     this.mediaAbort.abort();
     this.clearReadinessTimeout();
-    if (this.heartbeat !== undefined) this.clock.clearInterval(this.heartbeat);
-    this.heartbeat = undefined;
+    this.clearReconnect();
     this.pendingAudio = undefined;
     this.unsubscribe();
     this.applyInput(false);
     this.options.media.close();
-    if (this.socket) {
-      this.socket.onopen = null;
-      this.socket.onmessage = null;
-      this.socket.onclose = null;
-      this.socket.onerror = null;
-      this.socket.close();
-    }
+    this.closeControls();
     this.options.onClosed?.();
   }
 }

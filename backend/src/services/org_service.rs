@@ -34,6 +34,7 @@ mod deletion;
 pub(crate) mod diagnostics;
 pub(crate) mod membership;
 pub(crate) mod profile;
+pub(crate) mod removal_impact;
 
 /// Wall-clock timeout for the proxy fallback membership query.
 ///
@@ -644,6 +645,7 @@ pub async fn delete_org_user(
     }
     for collection in [
         crate::models::saved_login::COLLECTION_NAME,
+        crate::models::saved_login_create_receipt::COLLECTION_NAME,
         crate::models::machine_setup::COLLECTION_NAME,
         crate::models::machine_job::COLLECTION_NAME,
         crate::models::machine_desktop::COLLECTION_NAME,
@@ -1236,17 +1238,18 @@ pub async fn resolve_owner_access(
 
     // Check whether target_owner_id is an org. If it's a person we don't own
     // (and it's not us), it's just forbidden.
-    let owner = db
-        .collection::<User>(USERS)
-        .find_one(doc! { "_id": target_owner_id })
-        .await?;
-    let owner = match owner {
-        Some(u) if u.user_type.is_org() => u,
-        _ => return Ok(OwnerAccess::Forbidden),
-    };
-
-    let membership = get_active_membership(db, &owner.id, actor_user_id).await?;
-    let Some(m) = membership else {
+    let (owner, membership) = tokio::join!(
+        async {
+            db.collection::<User>(USERS)
+                .find_one(doc! { "_id": target_owner_id })
+                .await
+        },
+        get_active_membership(db, target_owner_id, actor_user_id),
+    );
+    if !owner?.is_some_and(|u| u.user_type.is_org()) {
+        return Ok(OwnerAccess::Forbidden);
+    }
+    let Some(m) = membership? else {
         return Ok(OwnerAccess::Forbidden);
     };
     let effective_scope =

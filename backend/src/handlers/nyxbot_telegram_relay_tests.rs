@@ -340,7 +340,10 @@ async fn quoted_files_stay_out_of_gateway_payload_but_reach_the_owner_turn() {
             )
             .await
             .unwrap();
-            assert_eq!(bytes, b"Complete quoted file.\nLast line survives.");
+            assert_eq!(
+                bytes.as_slice(),
+                b"Complete quoted file.\nLast line survives."
+            );
         }
         if own {
             settle(&state, &latest.conversation_id).await;

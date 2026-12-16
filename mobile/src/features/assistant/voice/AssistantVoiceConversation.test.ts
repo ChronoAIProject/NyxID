@@ -223,6 +223,8 @@ function setup(
     mediaAttempt: 1,
     starting: false,
     connected: input.active ?? false,
+    reconnecting: false,
+    recoverControlConnection: () => false,
     connectedAt: input.active ? Date.now() : undefined,
     disconnectedAt: undefined as number | undefined,
     inputEnabled: input.inputEnabled ?? input.active ?? false,
@@ -984,6 +986,35 @@ test("a verified quiet-call terminal state shows Close without the stale idle wa
   assert.equal(f.starts().length, 0);
   f.button("Return to chat").props.onPress();
   assert.deepEqual(f.events, [["close"]]);
+  f.harness.unmount();
+});
+
+test("a spoken hangup returns to chat once after the server closes the call", async () => {
+  const f = setup({ active: true });
+  f.voice.snapshot = {
+    ...snapshot,
+    session: {
+      ...snapshot.session,
+      state: "closing",
+      end_requested: true,
+      end_reason: "user_ended",
+    },
+  };
+  f.harness.render();
+  await f.harness.settle();
+  assert.deepEqual(f.events, []);
+
+  f.voice.connected = false;
+  f.voice.snapshot = {
+    ...f.voice.snapshot,
+    session: { ...f.voice.snapshot.session, state: "closed" },
+  };
+  f.harness.render();
+  await f.harness.settle();
+  f.harness.render();
+  await f.harness.settle();
+  assert.deepEqual(f.events, [["close"]]);
+  assert.equal(f.starts().length, 0);
   f.harness.unmount();
 });
 
@@ -2281,6 +2312,28 @@ test("offline and focus loss finish local cleanup and return to text without cla
     assert.equal(f.voice.confirmedEnded, false);
     f.harness.unmount();
   }
+});
+
+test("the open call view shows Reconnecting after OpenAI loses network and keeps End available", async () => {
+  const f = setup({ active: true });
+  const original = f.media().key;
+  f.voice.recoverControlConnection = () => {
+    f.voice.reconnecting = true;
+    f.voice.inputEnabled = false;
+    return true;
+  };
+  f.setOnline(false);
+  f.harness.render();
+  assert.match(f.text(), /Reconnecting/);
+  assert.equal(f.media().key, original);
+  assert.deepEqual(f.events, []);
+  f.setOnline(true);
+  assert.match(f.text(), /Reconnecting/);
+  assert.deepEqual(f.starts(), []);
+  f.button("End voice").props.onPress();
+  await f.harness.settle();
+  assert.deepEqual(f.events, [["end"], ["close"]]);
+  f.harness.unmount();
 });
 
 test("reduced motion keeps the shared level line while retaining live status", () => {

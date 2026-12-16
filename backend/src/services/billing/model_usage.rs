@@ -534,11 +534,11 @@ pub fn parse_usage(family: UsageFamily, value: &serde_json::Value) -> AppResult<
                     }
                 }
                 let aggregate = match kind {
-                    0 => e.input,
-                    1 => e.output,
-                    _ => e.cache_read,
+                    0 => count(e.input)?,
+                    1 => e.output.unwrap_or(0),
+                    _ => e.cache_read.unwrap_or(0),
                 };
-                if sum != count(aggregate)? {
+                if sum != aggregate {
                     return Err(invalid());
                 }
             }

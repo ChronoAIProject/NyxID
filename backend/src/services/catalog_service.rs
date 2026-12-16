@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::TryStreamExt;
 use mongodb::bson::doc;
 
@@ -7,7 +8,7 @@ use super::ownership_transfer_service::{catalog_owner, catalog_owner_filter};
 use crate::crypto::aes::EncryptionKeys;
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::{
-    COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
+    COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService, OfferingKind,
 };
 #[cfg(test)]
 use crate::models::org_membership::OrgMembership;
@@ -130,6 +131,7 @@ fn build_catalog_entry(
     spr: Option<&ServiceProviderRequirement>,
     oauth_client_id: Option<String>,
     platform_secret_present: bool,
+    platform_available: bool,
 ) -> CatalogEntry {
     // A service requires a credential if:
     // 1. It requires per-user credentials (connection services), OR
@@ -172,10 +174,6 @@ fn build_catalog_entry(
         let allowed = product.allowed_scopes();
         catalog.retain(|entry| allowed.contains(&entry.scope));
     }
-    let platform_available = super::platform_key_service::has_platform_key(&svc)
-        && svc.platform_key.as_ref().is_none_or(|p| {
-            p.audience == crate::models::downstream_service::PlatformKeyAudience::Public
-        });
     let capabilities = super::inference_service::capabilities(&svc);
     let inference =
         super::inference_service::view(&svc, provider.map(|p| p.slug.as_str()), platform_available);
@@ -196,13 +194,13 @@ fn build_catalog_entry(
     let icon_url = catalog_icon_url(&svc, provider);
     CatalogEntry {
         offering_kind: svc.offering_kind,
-        topics: svc.topics.clone(),
-        supplier: svc.supplier.clone(),
-        import_source: svc.import_source.clone(),
+        topics: svc.topics,
+        supplier: svc.supplier,
+        import_source: svc.import_source,
         inference,
         platform_key,
         byok_pricing,
-        service_type: svc.service_type.clone(),
+        service_type: svc.service_type,
         ssh_host: svc.ssh_config.as_ref().map(|c| c.host.clone()),
         ssh_port: svc.ssh_config.as_ref().map(|c| c.port),
         ssh_ca_public_key: svc
@@ -314,9 +312,7 @@ fn build_catalog_entry(
         skills_revision: svc.skills_revision,
         skills_manifest_digest,
         token_exchange_credential_fields: svc.token_exchange_config.map(|c| c.credential_fields),
-        default_request_headers: crate::models::default_request_header::stored_list_for_response(
-            svc.default_request_headers,
-        ),
+        default_request_headers: None,
     }
 }
 
@@ -401,6 +397,127 @@ fn legacy_service_category_filter(categories: &[&str]) -> mongodb::bson::Documen
     }
 }
 
+#[derive(Default, serde::Deserialize, utoipa::IntoParams)]
+pub struct CatalogListQuery {
+    pub offering_kind: Option<OfferingKind>,
+    /// Include all active services, including system services and tools.
+    #[serde(default)]
+    pub include_all: bool,
+    /// Page size. Without limit or cursor the response is unpaged.
+    #[param(minimum = 1, maximum = 60)]
+    pub limit: Option<u32>,
+    /// Opaque next_cursor from the previous response with the same filters.
+    pub cursor: Option<String>,
+    /// Literal case-insensitive substring of name, slug, category or description.
+    /// At most 100 characters after trimming.
+    pub q: Option<String>,
+    /// Up to 24 comma-separated exact catalog slugs.
+    pub slugs: Option<String>,
+    /// Only model providers for the assistant picker.
+    #[serde(default)]
+    pub models_only: bool,
+}
+
+pub struct CatalogPage {
+    pub entries: Vec<CatalogEntry>,
+    pub next_cursor: Option<String>,
+}
+
+impl CatalogListQuery {
+    pub fn search(&self) -> Option<&str> {
+        self.q.as_deref().map(str::trim).filter(|q| !q.is_empty())
+    }
+
+    fn filter(&self) -> AppResult<mongodb::bson::Document> {
+        let tools = self.offering_kind == Some(OfferingKind::Tool);
+        let mut clauses = vec![catalog_filter(self.include_all || tools)];
+        if !self.include_all {
+            clauses.push(if tools {
+                doc! { "offering_kind": "tool" }
+            } else {
+                doc! { "offering_kind": { "$ne": "tool" } }
+            });
+        }
+        if let Some(q) = self.search() {
+            if q.chars().count() > 100 || q.contains('\0') {
+                return Err(AppError::BadRequest("Invalid catalog search".into()));
+            }
+            let literal = regex::escape(q);
+            let mut fields = ["name", "slug", "description", "service_category"]
+                .map(|field| doc! { (field): { "$regex": &literal, "$options": "i" } })
+                .to_vec();
+            if "connection".contains(&q.to_lowercase()) {
+                fields.push(doc! { "service_category": { "$exists": false } });
+            }
+            clauses.push(doc! { "$or": fields });
+        }
+        if let Some(slugs) = &self.slugs {
+            let values: Vec<_> = slugs.split(',').collect();
+            if values.len() > 24 || values.iter().any(|slug| slug.is_empty()) {
+                return Err(AppError::BadRequest(
+                    "Expected 1 to 24 catalog slugs".into(),
+                ));
+            }
+            clauses.push(doc! { "slug": { "$in": values } });
+        }
+        if self.models_only {
+            clauses.push(doc! { "$or": [{"inference": {"$ne": null}}, {"slug": "chrono-llm"}] });
+        }
+        if let Some(cursor) = &self.cursor {
+            let (name, id) = URL_SAFE_NO_PAD
+                .decode(cursor)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<(String, String)>(&bytes).ok())
+                .filter(|(_, id)| !id.is_empty())
+                .ok_or_else(|| AppError::BadRequest("Invalid catalog cursor".into()))?;
+            clauses.push(doc! { "$or": [
+                {"name": {"$gt": &name}},
+                {"name": &name, "_id": {"$gt": id}},
+            ] });
+        }
+        Ok(doc! {"$and": clauses})
+    }
+}
+
+pub async fn browse_catalog(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    user_id: &str,
+    query: &CatalogListQuery,
+) -> AppResult<CatalogPage> {
+    let limit = query.limit.or(query.cursor.as_ref().map(|_| 24));
+    if limit.is_some_and(|n| !(1..=60).contains(&n)) {
+        return Err(AppError::BadRequest(
+            "Catalog limit must be between 1 and 60".into(),
+        ));
+    }
+    list_catalog_filtered(db, encryption_keys, user_id, query.filter()?, limit).await
+}
+
+fn catalog_filter(include_all: bool) -> mongodb::bson::Document {
+    let mut clauses = vec![
+        legacy_service_category_filter(&["connection", "internal"]),
+        doc! {
+            "$nor": [
+                { "service_category": "internal", "slug": { "$regex": "^platform-" } },
+                { "service_category": super::retired_service_service::RETIRED_CATEGORY },
+            ],
+        },
+    ];
+    if !include_all {
+        clauses.push(doc! {
+            "service_type": "http",
+            "$or": [
+                { "requires_user_credential": true },
+                { "requires_user_credential": { "$exists": false } },
+                { "provider_config_id": { "$ne": null } },
+                { "platform_key.enabled": true },
+            ],
+        });
+    }
+    doc! { "is_active": true, "$and": clauses }
+}
+
 /// List catalog entries available for user key creation.
 /// Filters to connection-category + provider-linked services.
 ///
@@ -410,40 +527,17 @@ fn legacy_service_category_filter(categories: &[&str]) -> mongodb::bson::Documen
 /// `default_request_headers` and other metadata for private services,
 /// which the slug endpoint already restricts — the list path used to
 /// undo that restriction.
+#[cfg(test)]
 pub async fn list_catalog(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
 ) -> AppResult<Vec<CatalogEntry>> {
-    // Legacy documents may lack requires_user_credential (defaults to true)
-    // and service_category (defaults to "connection").
-    list_catalog_filtered(
-        db,
-        encryption_keys,
-        user_id,
-        doc! {
-            "service_type": "http",
-            "is_active": true,
-            "$and": [
-                {
-                    "$or": [
-                        { "requires_user_credential": true },
-                        { "requires_user_credential": { "$exists": false } },
-                        { "provider_config_id": { "$ne": null } },
-                        { "platform_key.enabled": true },
-                    ],
-                },
-                legacy_service_category_filter(&["connection", "internal"]),
-                {
-                    "$nor": [
-                        { "service_category": "internal", "slug": { "$regex": "^platform-" } },
-                        { "service_category": crate::services::retired_service_service::RETIRED_CATEGORY },
-                    ],
-                },
-            ],
-        },
+    Ok(
+        list_catalog_filtered(db, encryption_keys, user_id, catalog_filter(false), None)
+            .await?
+            .entries,
     )
-    .await
 }
 
 /// A public discovery entry whose slug may be included in diagnostic metadata.
@@ -466,114 +560,138 @@ pub async fn list_catalog_all(
     encryption_keys: &EncryptionKeys,
     user_id: &str,
 ) -> AppResult<Vec<CatalogEntry>> {
-    let filter = doc! {
-        "is_active": true,
-        "$and": [
-            legacy_service_category_filter(&["connection", "internal"]),
-            {
-                "$nor": [
-                    { "service_category": "internal", "slug": { "$regex": "^platform-" } },
-                        { "service_category": crate::services::retired_service_service::RETIRED_CATEGORY },
-                ],
-            },
-        ],
-    };
-    list_catalog_filtered(db, encryption_keys, user_id, filter).await
+    Ok(
+        list_catalog_filtered(db, encryption_keys, user_id, catalog_filter(true), None)
+            .await?
+            .entries,
+    )
 }
 
 async fn list_catalog_filtered(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
-    mut filter: mongodb::bson::Document,
-) -> AppResult<Vec<CatalogEntry>> {
+    filter: mongodb::bson::Document,
+    limit: Option<u32>,
+) -> AppResult<CatalogPage> {
     let grants = super::platform_key_service::OwnerGrants::load_for_listing(db, user_id).await?;
     let owner_ids: Vec<&str> = grants
         .readable_owner_ids()
         .iter()
         .map(String::as_str)
         .collect();
-    filter
-        .get_array_mut("$and")
-        .map_err(|_| AppError::Internal("Missing catalog filter".into()))?
-        .push(visibility_filter(user_id, &owner_ids).into());
-    let services: Vec<DownstreamService> = db
-        .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-        .find(filter)
-        .sort(doc! { "name": 1 })
-        .await?
-        .try_collect()
-        .await?;
+    let visible = visibility_filter(user_id, &owner_ids);
+    let needs_grant = |svc: &DownstreamService| {
+        svc.visibility == "private"
+            && catalog_owner(svc) != user_id
+            && !grants.readable_owner_ids().contains(catalog_owner(svc))
+    };
 
-    // Batch-load all referenced provider configs
+    // A private platform row may still be denied by the provider or owner ACL.
+    // Read through one extra *unconditional* match so those holes can never
+    // truncate a page, while keeping a single provider batch for the request.
+    let collection = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
+    let find = collection
+        .find(doc! { "$and": [filter, visible] })
+        .projection(doc! {
+            "proxy_operation_policy": 0, "ws_frame_injections": 0, "anonymous_endpoints": 0,
+            "credential_verification": 0, "ssh_config.ca_private_key_encrypted": 0,
+        })
+        .sort(doc! { "name": 1, "_id": 1 });
+    let mut cursor = if let Some(n) = limit {
+        find.batch_size(n + 1).await?
+    } else {
+        find.await?
+    };
+    let mut services = Vec::new();
+    let mut certain = 0;
+    while let Some(svc) = cursor.try_next().await? {
+        if !needs_grant(&svc) {
+            certain += 1;
+        }
+        services.push(svc);
+        if limit.is_some_and(|n| certain > n) {
+            break;
+        }
+    }
+
     let provider_ids: Vec<&str> = services
         .iter()
         .filter_map(|s| s.provider_config_id.as_deref())
         .collect();
-
-    let providers: Vec<ProviderConfig> = if provider_ids.is_empty() {
-        vec![]
+    let providers: HashMap<String, ProviderConfig> = if provider_ids.is_empty() {
+        HashMap::new()
     } else {
         db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .find(doc! { "_id": { "$in": &provider_ids } })
             .await?
+            .map_ok(|p| (p.id.clone(), p))
             .try_collect()
             .await?
     };
-
-    // Batch-load service provider requirements to get actual auth injection config
-    let svc_ids: Vec<&str> = services.iter().map(|s| s.id.as_str()).collect();
-    let sprs: Vec<ServiceProviderRequirement> = if svc_ids.is_empty() {
-        vec![]
-    } else {
-        db.collection::<ServiceProviderRequirement>(SERVICE_PROVIDER_REQUIREMENTS)
-            .find(doc! { "service_id": { "$in": &svc_ids } })
-            .await?
-            .try_collect()
-            .await?
-    };
-
-    let mut resolved_entries = Vec::with_capacity(services.len());
+    let mut page: Vec<(DownstreamService, Option<&ProviderConfig>, bool)> = Vec::new();
+    let mut next_cursor = None;
     for svc in services {
         let provider = svc
             .provider_config_id
             .as_ref()
-            .and_then(|pid| providers.iter().find(|p| &p.id == pid));
-
-        let spr = sprs.iter().find(|r| {
-            r.service_id == svc.id
-                && svc
-                    .provider_config_id
-                    .as_deref()
-                    .is_none_or(|id| id == r.provider_config_id)
-        });
-
-        let oauth_client_id = match provider {
-            Some(provider) if provider.credential_mode != "user" => {
-                decrypt_provider_client_id(provider, encryption_keys).await?
-            }
-            _ => None,
-        };
-        // Confidential oauth2 also needs a decrypted non-empty secret (P1-3).
-        // Explicit public PKCE and device-code clients need only the ID.
-        let platform_secret_present = match provider {
-            Some(p) if p.credential_mode != "user" && p.provider_type == "oauth2" => {
-                provider_platform_secret_nonempty(p, encryption_keys).await?
-            }
-            _ => false,
-        };
-
+            .and_then(|id| providers.get(id));
         let available =
             super::platform_key_service::available_with_grants(&svc, provider, user_id, &grants);
-        if svc.visibility == "private"
-            && catalog_owner(&svc) != user_id
-            && !grants.readable_owner_ids().contains(catalog_owner(&svc))
-            && !available
-        {
+        if needs_grant(&svc) && !available {
             continue;
         }
-        let inference =
-            super::inference_service::view(&svc, provider.map(|p| p.slug.as_str()), available);
+        if limit.is_some_and(|n| page.len() == n as usize) {
+            let (last, _, _) = page.last().expect("nonzero page size");
+            next_cursor =
+                Some(URL_SAFE_NO_PAD.encode(serde_json::json!([last.name, last.id]).to_string()));
+            break;
+        }
+        page.push((svc, provider, available));
+    }
+
+    let svc_ids: Vec<&str> = page.iter().map(|(s, _, _)| s.id.as_str()).collect();
+    let mut requirements: HashMap<String, Vec<ServiceProviderRequirement>> = HashMap::new();
+    if !svc_ids.is_empty() {
+        let mut rows = db
+            .collection::<ServiceProviderRequirement>(SERVICE_PROVIDER_REQUIREMENTS)
+            .find(doc! { "service_id": { "$in": &svc_ids } })
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            requirements
+                .entry(row.service_id.clone())
+                .or_default()
+                .push(row);
+        }
+    }
+
+    // Sibling services can share a provider. Reuse only its public client ID
+    // and secret-presence bit, never decrypted secrets or cross-request state.
+    let mut oauth = HashMap::new();
+    let mut resolved_entries = Vec::with_capacity(page.len());
+    for (svc, provider, available) in page {
+        let spr = requirements.get(&svc.id).and_then(|rows| {
+            rows.iter().find(|r| {
+                svc.provider_config_id
+                    .as_deref()
+                    .is_none_or(|id| id == r.provider_config_id)
+            })
+        });
+        let (oauth_client_id, platform_secret_present) =
+            if let Some(p) = provider.filter(|p| p.credential_mode != "user") {
+                let info = match oauth.entry(&p.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let client_id = decrypt_provider_client_id(p, encryption_keys).await?;
+                        let has_secret = p.provider_type == "oauth2"
+                            && provider_platform_secret_nonempty(p, encryption_keys).await?;
+                        entry.insert((client_id, has_secret))
+                    }
+                };
+                info.clone()
+            } else {
+                (None, false)
+            };
         let headers = super::default_header_service::management(
             Some(encryption_keys),
             crate::models::downstream_service::COLLECTION_NAME,
@@ -582,15 +700,22 @@ async fn list_catalog_filtered(
             svc.default_request_headers.as_deref(),
         )
         .await?;
-        let mut entry =
-            build_catalog_entry(svc, provider, spr, oauth_client_id, platform_secret_present);
+        let mut entry = build_catalog_entry(
+            svc,
+            provider,
+            spr,
+            oauth_client_id,
+            platform_secret_present,
+            available,
+        );
         entry.default_request_headers = headers;
-        entry.platform_key.available = available;
-        entry.inference = inference;
         resolved_entries.push(entry);
     }
 
-    Ok(resolved_entries)
+    Ok(CatalogPage {
+        entries: resolved_entries,
+        next_cursor,
+    })
 }
 
 /// Look up the catalog entry's `required_permissions` list by id.
@@ -892,8 +1017,6 @@ pub async fn get_catalog_entry(
     };
 
     let available = super::platform_key_service::available(db, &svc, user_id).await?;
-    let inference =
-        super::inference_service::view(&svc, provider.as_ref().map(|p| p.slug.as_str()), available);
     let headers = super::default_header_service::management(
         Some(encryption_keys),
         crate::models::downstream_service::COLLECTION_NAME,
@@ -908,10 +1031,9 @@ pub async fn get_catalog_entry(
         spr.as_ref(),
         oauth_client_id,
         platform_secret_present,
+        available,
     );
     entry.default_request_headers = headers;
-    entry.platform_key.available = available;
-    entry.inference = inference;
     Ok(entry)
 }
 
@@ -1092,12 +1214,13 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
+                false,
                 false
             )
             .has_platform_oauth_credentials
         );
         assert!(
-            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false)
+            !super::build_catalog_entry(svc.clone(), Some(&provider), None, None, false, false)
                 .has_platform_oauth_credentials
         );
         provider.supports_pkce = false;
@@ -1107,6 +1230,7 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
+                false,
                 false
             )
             .has_platform_oauth_credentials
@@ -1119,7 +1243,8 @@ mod tests {
                 Some(&provider),
                 None,
                 Some("public-id".into()),
-                true
+                true,
+                false
             )
             .has_platform_oauth_credentials
         );
@@ -1280,6 +1405,56 @@ mod tests {
             tools_credential_frozen: false,
             ..dummy_service()
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_listing_projects_runtime_fields_and_rechecks_active_rows() {
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let handler = EventHandler::callback(move |event| {
+            if let CommandEvent::Started(ev) = event
+                && ev.command.get_str("find") == Ok(DOWNSTREAM_SERVICES)
+                && ev
+                    .command
+                    .get_document("projection")
+                    .ok()
+                    .is_some_and(|p| p.get_i32("proxy_operation_policy") == Ok(0))
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "catalog_projection",
+            handler,
+        )
+        .await;
+        let actor = uuid::Uuid::new_v4().to_string();
+        let mut service = make_catalog_service("llm-openai", "OpenAI", &actor);
+        service.inference = crate::services::inference_service::default_inference(&service.slug);
+        insert_service(&db, &service).await;
+        let keys = test_encryption_keys();
+        let entries = super::list_catalog(&db, &keys, &actor).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].inference.as_ref().unwrap().binding, "user");
+        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .update_one(
+                mongodb::bson::doc! {"_id":&service.id},
+                mongodb::bson::doc! {"$set":{"is_active":false}},
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::list_catalog(&db, &keys, &actor)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

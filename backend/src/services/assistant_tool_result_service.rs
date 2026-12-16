@@ -52,8 +52,19 @@ pub fn missing() -> AppError {
 pub fn unavailable() -> Value {
     json!({"result_unavailable":true,"operation_completed":true,"message":"The service completed, but its large result could not be retained within the turn's limits. Do not repeat a write. Request review; no provider paging is implied."})
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn envelope(text: &str) -> Value {
-    json!({"content":[{"type":"text","text":text}],"isError":false})
+    envelope_with_outcome(text, None)
+}
+pub fn envelope_with_outcome(
+    text: &str,
+    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
+) -> Value {
+    let mut value = json!({"content":[{"type":"text","text":text}],"isError":false});
+    if let Some(outcome) = service_outcome {
+        value["structuredContent"] = json!({"nyxid_service_outcome": outcome});
+    }
+    value
 }
 fn page(reference: &str, part: usize, parts: usize, size: usize, content: &str) -> Value {
     json!({"version":1,"ref":reference,"part":part,"parts":parts,"total_bytes":size,
@@ -101,7 +112,11 @@ fn render(row: &AssistantToolResult, part: usize, text: &str) -> AppResult<Value
         .get(row.boundaries[part] as usize..row.boundaries[part + 1] as usize)
         .ok_or_else(missing)?;
     let value = page(&row.id, part, parts, text.len(), content);
-    if envelope(&value.to_string()).to_string().len() > BUDGET {
+    if envelope_with_outcome(&value.to_string(), row.service_outcome.as_ref())
+        .to_string()
+        .len()
+        > BUDGET
+    {
         return Err(missing());
     }
     Ok(value)
@@ -157,12 +172,24 @@ async fn key_authority_fence(db: &Database, chat: &ChatAuthority) -> AppResult<i
         .ok_or_else(missing)?;
     Ok(row.get_i64("machine_external_fence").unwrap_or(0))
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn retain(
     db: &Database,
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     actor: &str,
     text: &str,
+) -> AppResult<Value> {
+    retain_with_outcome(db, keys, chat, actor, text, None).await
+}
+
+pub async fn retain_with_outcome(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    actor: &str,
+    text: &str,
+    service_outcome: Option<crate::models::assistant_conversation::ServiceToolOutcome>,
 ) -> AppResult<Value> {
     if text.len() > MAX_BYTES {
         return Err(missing());
@@ -182,6 +209,7 @@ pub async fn retain(
         size: text.len() as i64,
         boundaries: boundaries(text),
         data_encrypted: vec![],
+        service_outcome,
         encryption_version: keys.contextual_record_writes().then_some(3),
         expires_at: Utc::now() + Duration::minutes(30),
     };
@@ -223,6 +251,7 @@ pub async fn retain(
     }
     Ok(first)
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn read(
     db: &Database,
     keys: &EncryptionKeys,
@@ -230,9 +259,25 @@ pub async fn read(
     actor: &str,
     request: &ReadRequest,
 ) -> AppResult<Value> {
-    read_with_clock(db, keys, chat, actor, request, Utc::now).await
+    read_with_outcome_and_clock(db, keys, chat, actor, request, Utc::now)
+        .await
+        .map(|(value, _)| value)
 }
 
+pub async fn read_with_outcome(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    actor: &str,
+    request: &ReadRequest,
+) -> AppResult<(
+    Value,
+    Option<crate::models::assistant_conversation::ServiceToolOutcome>,
+)> {
+    read_with_outcome_and_clock(db, keys, chat, actor, request, Utc::now).await
+}
+
+#[cfg(test)]
 async fn read_with_clock(
     db: &Database,
     keys: &EncryptionKeys,
@@ -241,6 +286,22 @@ async fn read_with_clock(
     request: &ReadRequest,
     now: impl Fn() -> chrono::DateTime<Utc>,
 ) -> AppResult<Value> {
+    read_with_outcome_and_clock(db, keys, chat, actor, request, now)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn read_with_outcome_and_clock(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    actor: &str,
+    request: &ReadRequest,
+    now: impl Fn() -> chrono::DateTime<Utc>,
+) -> AppResult<(
+    Value,
+    Option<crate::models::assistant_conversation::ServiceToolOutcome>,
+)> {
     if Uuid::parse_str(&request.reference).is_err() {
         return Err(missing());
     }
@@ -273,7 +334,7 @@ async fn read_with_clock(
     if row.expires_at <= now() {
         return Err(missing());
     }
-    Ok(value)
+    Ok((value, row.service_outcome))
 }
 
 pub(crate) mod storage;

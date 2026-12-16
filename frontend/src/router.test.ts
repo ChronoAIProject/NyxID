@@ -172,7 +172,7 @@ afterEach(() => useAuthStore.setState(initialAuth));
 
 describe.each([
   ["/dashboard", "/billing", "?tab=usage"],
-  ["/assistant", "/assistant", "?panel=billing"],
+  [router.routesByPath["/assistant"].id, "/assistant", "?panel=billing"],
 ] as const)("Protected route transition %s", (id, pathname, searchStr) => {
   it("redirects inside the router so sign-out HTTP can finish", async () => {
     const route = Object.values(router.routesById).find(entry => entry.id === id);

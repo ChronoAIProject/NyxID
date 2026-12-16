@@ -1,5 +1,6 @@
 //! Production gateway callbacks exercised through the owner runtime.
 use super::*;
+use crate::services::assistant_continuation::ContinuationPolicy;
 use crate::services::{
     assistant_agent_credential_service as credentials, assistant_nyxagent as engine,
     assistant_nyxagent_runtime as runtime, platform_manager_contract as contract,
@@ -75,7 +76,7 @@ async fn model(
     .await
 }
 fn generation(text: &str) -> Value {
-    json!({"model":"m","messages":[{"role":"user","content":text}],
+    json!({"model":"team/model-A_v2.1:fast","messages":[{"role":"user","content":text}],
         "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object",
         "properties":{"prompt":{"type":"string"},"file_id":{"type":"string"}}}}},{"type":"web_search"}]})
 }
@@ -829,6 +830,11 @@ async fn actual_bootstrap_card_allow_resumes_model_tool_model_and_new_turn_asks_
         card.get_str("summary")
             .unwrap()
             .contains("Organization connection")
+    );
+    assert!(
+        card.get_str("summary")
+            .unwrap()
+            .ends_with(" / team/model-A_v2.1:fast for this turn")
     );
     assert_eq!(
         f.state

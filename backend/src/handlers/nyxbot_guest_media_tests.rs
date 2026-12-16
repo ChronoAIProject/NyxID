@@ -6,6 +6,157 @@ use crate::services::{
     assistant_upload_service as uploads,
 };
 
+#[tokio::test]
+async fn guest_handoff_admission_revocation_rollout_and_erasure() {
+    use crate::services::{
+        assistant_channel_media::handoff, assistant_team_service as team,
+        feature_flag_service as flags, personal_erasure_service,
+    };
+    crate::services::assistant_action_receipts::init_action_fingerprint_hmac_key(
+        zeroize::Zeroizing::new([19u8; 32]),
+    );
+    let (state, mut channel, _, calls, server) = media_fixture("guest_handoff", "direct").await;
+    let db = &state.db;
+    let (agent, _) = team::create_specialist(
+        db,
+        &state.encryption_keys,
+        OWNER,
+        team::CreateRequest {
+            machines: None,
+            logins: None,
+            name: "receipts".into(),
+            description: "Collect receipts".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: Default::default(),
+            account_read: false,
+            specialty: None,
+            created_by: "user",
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    channel.agent_id = Some(agent.id.clone());
+    expose(&state, &mut channel).await;
+    let destination = serde_json::json!({"node_id":Uuid::new_v4().to_string(),"directory":"/inbox","include_text":true});
+    let save = || {
+        handoff::configure(
+            &state,
+            OWNER,
+            &agent.id,
+            Some(serde_json::from_value(destination.clone()).unwrap()),
+        )
+    };
+    assert!(matches!(save().await, Err(AppError::Forbidden(_))));
+    db.collection::<bson::Document>("feature_flag_overrides")
+        .insert_one(doc! {
+            "_id":Uuid::new_v4().to_string(),"org_user_id":null,"flag_key":flags::GUEST_HANDOFF,
+            "target_kind":"user","target_key":OWNER,"enabled":true,"updated_by":"test",
+            "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+        })
+        .await
+        .unwrap();
+    let install = doc! {"revision":"test","destination":bson::to_document(&destination).unwrap()};
+    let agents = db.collection::<bson::Document>("assistant_agents");
+    agents
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"guest_handoff":install}},
+        )
+        .await
+        .unwrap();
+    crate::services::security_readiness_service::ready_test_replica(db).await;
+    let replicas =
+        db.collection::<bson::Document>(crate::models::security_replica::COLLECTION_NAME);
+    replicas
+        .update_many(
+            doc! {},
+            doc! {"$pull":{"capabilities":flags::GUEST_HANDOFF}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(save().await, Err(AppError::Forbidden(_))));
+    replicas
+        .update_many(
+            doc! {},
+            doc! {"$addToSet":{"capabilities":flags::GUEST_HANDOFF}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(save().await, Err(AppError::ValidationError(_))));
+    source(&state, &channel, "handoff-1", "visitor").await;
+    let (_watch, completion) = watch_relay_callback(&channel.id, "handoff-1");
+    direct_private(
+        &state,
+        &channel,
+        "handoff-1",
+        "visitor",
+        "submit private receipt",
+    )
+    .await;
+    done(completion).await;
+    assert!(
+        calls.lock().await.last().unwrap()["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("guest_media_disabled")
+    );
+    let events = db.collection::<bson::Document>(EVENTS);
+    let receipt = events
+        .find_one(doc! {"event_id":"handoff-1"})
+        .await
+        .unwrap()
+        .unwrap();
+    let metadata = receipt.get_document("guest_handoff").unwrap();
+    assert_eq!(metadata.get_str("code").unwrap(), "guest_media_disabled");
+    assert!(!metadata.to_string().contains("private receipt"));
+    handoff::configure(&state, OWNER, &agent.id, None)
+        .await
+        .unwrap();
+    assert!(
+        agents
+            .find_one(doc! {"_id":&agent.id,"guest_handoff":{"$exists":true}})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    source(&state, &channel, "handoff-2", "visitor").await;
+    let (_watch, completion) = watch_relay_callback(&channel.id, "handoff-2");
+    direct_private(&state, &channel, "handoff-2", "visitor", "submit again").await;
+    done(completion).await;
+    assert!(
+        !calls.lock().await.last().unwrap()["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("handoff failed")
+    );
+    for (collection, filter) in personal_erasure_service::local::inventory(OWNER) {
+        if matches!(collection, "assistant_agents" | "nyxbot_events") {
+            db.collection::<bson::Document>(collection)
+                .delete_many(filter)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        agents
+            .count_documents(doc! {"_id":&agent.id})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        events
+            .count_documents(doc! {"event_id":"handoff-1"})
+            .await
+            .unwrap(),
+        0
+    );
+    server.abort();
+}
+
 pub(super) async fn enable_guest(state: &AppState) {
     crate::services::security_readiness_service::ready_test_replica(&state.db).await;
     enable_media(state).await;
@@ -151,7 +302,8 @@ async fn channel_guest_media_first_message_setup_wait_image_owner_view_and_exact
         uploads::chat_bytes(&state.db, &state.encryption_keys, &chat, id, true)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         native_png()
     );
     assert!(uploads::for_chat(&state.db, &chat, id).await.is_err());
@@ -218,7 +370,8 @@ async fn channel_guest_media_first_message_setup_wait_image_owner_view_and_exact
         uploads::owner_read(&state.db, &state.encryption_keys, OWNER, &row.id, id)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         native_png()
     );
     assert!(
@@ -577,7 +730,8 @@ async fn channel_guest_media_document_input_is_bounded_untrusted_and_owner_retai
         )
         .await
         .unwrap()
-        .1,
+        .1
+        .as_slice(),
         bytes
     );
     server.abort();
@@ -654,7 +808,8 @@ async fn channel_guest_truncated_png_retains_original_names_without_signature_fa
             )
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
             bytes
         );
         server.abort();
@@ -666,6 +821,15 @@ async fn channel_guest_media_org_specialist_guest_stays_deferred_even_with_flag(
     let (state, _, server) = setup("guest_media_org_deferred").await;
     let (mut channel, _, _, org_id) =
         super::super::org_channel_tests::org_channel(&state, false).await;
+    assert!(matches!(
+        crate::services::assistant_channel_media::handoff::settings(
+            &state.db,
+            &org_id,
+            channel.agent_id.as_deref().unwrap()
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
     enable_guest(&state).await;
     channel.platform = "lark".into();
     state

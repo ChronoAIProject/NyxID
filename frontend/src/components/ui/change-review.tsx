@@ -58,7 +58,7 @@ export function ChangeReview({ entries, save, disabled, children }: {
   const latest = useRef(entries);
   useLayoutEffect(() => { latest.current = entries; });
   return <>
-    {children(() => { const dirty = entries.filter((entry) => entry.dirty); if (dirty.length && !saving) setReview(dirty.map((entry) => ({ id: entry.id, label: entry.label, changes: entry.changes?.() ?? [] }))); })}
+    {children(() => { const dirty = entries.filter((entry) => entry.dirty); if (dirty.length && !saving && !disabled) setReview(dirty.map((entry) => ({ id: entry.id, label: entry.label, changes: entry.changes?.() ?? [] }))); })}
     <Dialog open={review !== null} onOpenChange={(open) => { if (!open && !saving) setReview(null); }}>
       <DialogContent scrollMode="body" className="bg-background">
         <DialogHeader><DialogTitle>{translateUi("Review changes")}</DialogTitle><DialogDescription>{translateUi("Check what will be saved before continuing.")}</DialogDescription></DialogHeader>
@@ -77,14 +77,27 @@ export function ChangeReview({ entries, save, disabled, children }: {
           <Button type="button" variant="ghost" disabled={saving} onClick={() => setReview(null)}>{translateUi("Keep editing")}</Button>
           <Button type="button" variant="primary" disabled={saving || disabled} onClick={async () => {
             const attempted = entries.filter((entry) => entry.dirty);
+            const formatList = (labels: readonly string[]) =>
+              new Intl.ListFormat(getFormattingLocale(), { style: "long", type: "conjunction" }).format(labels);
+            const stillDirty = (entry: GroupedFormEntry) => {
+              const current = entry.id
+                ? latest.current.find((item) => item.id === entry.id)
+                : latest.current.find((item) => item.label === entry.label);
+              return Boolean(current && (current.isDirty?.() ?? current.dirty));
+            };
             setSaving(true);
             try {
               const result = await save();
               flushSync(() => {});
               await afterGroupedFormCommit();
               const saved = [...new Set(result ?? attempted.filter((entry) => entry.changes ? entry.changes().length === 0 : !latest.current.some((current) => current.label === entry.label && current.dirty)).map((entry) => entry.label))];
-              if (saved.length) toast.success(translateUi("Saved {{value1}}", { value1: new Intl.ListFormat(getFormattingLocale(), { style: "long", type: "conjunction" }).format(saved) }));
-            } catch { /* The form keeps its own error and draft. */ }
+              const failed = [...new Set(attempted.filter((entry) => !saved.includes(entry.label) && stillDirty(entry)).map((entry) => entry.label))];
+              if (saved.length) toast.success(translateUi("Saved {{value1}}", { value1: formatList(saved) }));
+              if (failed.length) toast.error(translateUi("Could not save {{value1}}", { value1: formatList(failed) }));
+            } catch {
+              const failed = [...new Set(attempted.map((entry) => entry.label))];
+              if (failed.length) toast.error(translateUi("Could not save {{value1}}", { value1: formatList(failed) }));
+            }
             finally { setReview(null); setSaving(false); }
           }}>{saving ? translateUi("Saving…") : translateUi("Save changes")}</Button>
         </DialogFooter>

@@ -5,7 +5,14 @@
     clippy::items_after_test_module
 )]
 
-use super::api_key_mutation_service::{map_transaction_error, transaction_result};
+use super::{
+    api_key_mutation_service::{map_transaction_error, transaction_result},
+    audit_service::{
+        AuditActor,
+        required::{self, TextField},
+    },
+    security_effect_service,
+};
 use crate::{
     errors::{AppError, AppResult},
     models::{platform_binding::*, platform_bot_config::PlatformBotConfig},
@@ -314,6 +321,7 @@ pub async fn preview(db: &Database, key: &[u8], code: &str) -> AppResult<Platfor
     Ok(row)
 }
 
+#[cfg(test)]
 pub async fn decide(
     db: &Database,
     key: &[u8],
@@ -323,7 +331,34 @@ pub async fn decide(
     approve: bool,
     replace: bool,
 ) -> AppResult<ReviewDecision> {
-    admit_decision(db, actor).await?;
+    decide_for_actor(
+        db,
+        key,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        code,
+        matched_code,
+        approve,
+        replace,
+    )
+    .await
+}
+
+pub async fn decide_for_actor(
+    db: &Database,
+    key: &[u8],
+    actor: &AuditActor,
+    code: &str,
+    matched_code: &str,
+    approve: bool,
+    replace: bool,
+) -> AppResult<ReviewDecision> {
+    admit_decision(db, &actor.user_id).await?;
     let hash = code_hash(key, code)?;
     if hash != code_hash(key, matched_code)? {
         return Err(AppError::ValidationError(
@@ -339,28 +374,86 @@ pub async fn decide(
         None
     };
     let db = db.clone();
-    let actor = actor.to_owned();
+    let actor = actor.clone();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<_> = async {
-            super::platform_setup_service::fence_owner(&db, &actor, session).await?;
+            super::platform_setup_service::fence_owner(&db, &actor.user_id, session).await?;
             let request = db.collection::<PlatformBindingRequest>(REQUESTS).find_one(doc! {"code_hmac": &hash, "state": "pending", "expires_at": {"$gt": bson::DateTime::now()}})
                 .session(&mut *session).await?.ok_or_else(unavailable)?;
             fence_profile(&db, &request.platform_config_id, request.profile_generation, session).await?;
             let previous = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one(doc! {"platform_config_id": &request.platform_config_id,
                 "manager_bot_id": &request.manager_bot_id, "telegram_sender_id": &request.telegram_sender_id}).session(&mut *session).await?;
-            if approve && !replace && previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor) {
+            if approve && !replace && previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor.user_id) {
                 return Err(AppError::Conflict("This chat has another account binding; explicitly review account replacement".into()));
             }
             let request = db.collection::<PlatformBindingRequest>(REQUESTS).find_one_and_update(doc! {"_id": &request.id, "state": "pending"},
-                doc! {"$set": {"state": if approve {"awaiting_chat_confirmation"} else {"denied"}, "approved_user_id": if approve {bson::Bson::String(actor.clone())} else {bson::Bson::Null}, "replace_existing": replace,
+                doc! {"$set": {"state": if approve {"awaiting_chat_confirmation"} else {"denied"}, "approved_user_id": if approve {bson::Bson::String(actor.user_id.clone())} else {bson::Bson::Null}, "replace_existing": replace,
                     "confirmation_hmac": &confirmation_hmac,
                     "binding_generation_at_review": previous.map(|b| bson::Bson::Int64(b.generation)).unwrap_or(bson::Bson::Null)}})
                 .return_document(ReturnDocument::After).session(&mut *session).await?.ok_or_else(unavailable)?;
+            let intent = required::intent_preserving_actor(
+                &actor,
+                if approve {
+                    "platform_binding_reviewed"
+                } else {
+                    "platform_binding_denied"
+                },
+                Some(serde_json::json!({
+                    "binding_request_id": required::text(TextField::Identifier, &request.id),
+                    "platform_config_id": required::text(TextField::Identifier, &request.platform_config_id),
+                })),
+            )?;
+            security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
             Ok(ReviewDecision {request, confirmation_code: approve.then(|| confirmation.clone())})
         }.await;
         transaction_result(result)
     }).await.map_err(map_transaction_error)
+}
+
+fn chat_actor(user_id: &str) -> AuditActor {
+    AuditActor {
+        user_id: user_id.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    }
+}
+
+fn chat_confirmed_intent(
+    binding: &PlatformBinding,
+    request_id: &str,
+    replaced_previous_owner: bool,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    required::intent_preserving_actor(
+        &chat_actor(&binding.user_id),
+        "platform_binding_confirmed",
+        Some(serde_json::json!({
+            "binding_id": required::text(TextField::Identifier, &binding.id),
+            "binding_request_id": required::text(TextField::Identifier, request_id),
+            "platform_config_id": required::text(TextField::Identifier, &binding.platform_config_id),
+            "generation": binding.generation,
+            "replaced_previous_owner": replaced_previous_owner,
+            "source": "telegram_chat",
+        })),
+    )
+}
+
+fn chat_revoked_intent(
+    binding: &PlatformBinding,
+    generation: i64,
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    required::intent_preserving_actor(
+        &chat_actor(&binding.user_id),
+        "platform_binding_revoked",
+        Some(serde_json::json!({
+            "binding_id": required::text(TextField::Identifier, &binding.id),
+            "platform_config_id": required::text(TextField::Identifier, &binding.platform_config_id),
+            "generation": generation,
+            "source": "telegram_chat",
+        })),
+    )
 }
 
 pub(crate) async fn confirm_from_chat(
@@ -380,7 +473,7 @@ pub(crate) async fn confirm_from_chat(
     let sender = sender.to_owned();
     let chat = chat.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<_> = async {
             fence_profile(&db, &profile.id, profile.generation, session).await?;
             let request = db.collection::<PlatformBindingRequest>(REQUESTS).find_one(doc! {"confirmation_hmac": &hash, "platform_config_id": &profile.id,
@@ -391,7 +484,8 @@ pub(crate) async fn confirm_from_chat(
             let filter = doc! {"platform_config_id": &profile.id, "manager_bot_id": &profile.manager_bot_id, "telegram_sender_id": &sender};
             let previous = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one(filter.clone()).session(&mut *session).await?;
             if previous.as_ref().map(|b| b.generation) != request.binding_generation_at_review { return Err(unavailable()); }
-            if previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor) && !request.replace_existing { return Err(unavailable()); }
+            let replaced_previous_owner = previous.as_ref().is_some_and(|b| b.is_active && b.user_id != actor);
+            if replaced_previous_owner && !request.replace_existing { return Err(unavailable()); }
             let id = previous.as_ref().map(|b| b.id.clone()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             if let Some(previous) = &previous { invalidate_setups(&db, &previous.id, &previous.user_id, previous.generation, !(previous.is_active && previous.user_id == actor), session).await?; }
             cancel_pending_requests(&db, &profile.id, &sender, Some(&request.id), session).await?;
@@ -401,6 +495,8 @@ pub(crate) async fn confirm_from_chat(
                 generation: previous.as_ref().map_or(1, |b| b.generation + 1), revocation_generation: previous.as_ref().map_or(0, |b| b.revocation_generation + i64::from(!b.is_active || b.user_id != actor)), is_active: true, created_at: previous.as_ref().map_or(now, |b| b.created_at), updated_at: now, expires_at: now + Duration::days(30) };
             db.collection::<PlatformBinding>(COLLECTION_NAME).replace_one(filter, &row).upsert(true).session(&mut *session).await?;
             db.collection::<PlatformBindingRequest>(REQUESTS).update_one(doc! {"_id": &request.id, "state": "awaiting_chat_confirmation"}, doc! {"$set": {"state": "bound", "binding_id": &id}}).session(&mut *session).await?;
+            let intent = chat_confirmed_intent(&row, &request.id, replaced_previous_owner)?;
+            security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
             Ok(row)
         }.await;
         transaction_result(result)
@@ -555,19 +651,49 @@ async fn cancel_pending_requests(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn revoke_owned(db: &Database, actor: &str, id: &str, generation: i64) -> AppResult<()> {
+    revoke_owned_for_actor(
+        db,
+        &AuditActor {
+            user_id: actor.to_owned(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        },
+        id,
+        generation,
+    )
+    .await
+}
+
+pub async fn revoke_owned_for_actor(
+    db: &Database,
+    actor: &AuditActor,
+    id: &str,
+    generation: i64,
+) -> AppResult<()> {
+    let intent = required::intent_preserving_actor(
+        actor,
+        "platform_binding_revoked",
+        Some(serde_json::json!({
+            "binding_id": required::text(TextField::Identifier, id),
+        })),
+    )?;
     let db = db.clone();
-    let actor = actor.to_owned();
+    let actor = actor.user_id.clone();
     let id = id.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
+    session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session| {
         let result: AppResult<()> = async {
             super::platform_setup_service::fence_owner(&db, &actor, session).await?;
             let binding = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one(doc! {"_id": &id, "user_id": &actor, "generation": generation, "is_active": true}).session(&mut *session).await?.ok_or_else(unavailable)?;
             if db.collection::<PlatformBinding>(COLLECTION_NAME).update_one(doc! {"_id": &id, "user_id": &actor, "generation": generation, "is_active": true},
                 doc! {"$set": {"is_active": false, "updated_at": bson::DateTime::now()}, "$inc": {"generation": 1_i64, "revocation_generation": 1_i64}}).session(&mut *session).await?.matched_count != 1 { return Err(unavailable()); }
             cancel_pending_requests(&db, &binding.platform_config_id, &binding.telegram_sender_id, None, session).await?;
-            invalidate_setups(&db, &id, &binding.user_id, generation, true, session).await
+            invalidate_setups(&db, &id, &binding.user_id, generation, true, session).await?;
+            security_effect_service::enqueue_in_session(&db, session, std::slice::from_ref(&intent)).await
         }.await;
         transaction_result(result)
     }).await.map_err(map_transaction_error)
@@ -600,24 +726,36 @@ pub(crate) async fn unlink_sender(
     let sender = sender.to_owned();
     let chat = chat.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
-        let result: AppResult<()> = async {
-            fence_profile(&db, &profile.id, profile.generation, session).await?;
-            cancel_pending_requests(&db, &profile.id, &sender, None, session).await?;
-            if let Some(binding) = db.collection::<PlatformBinding>(COLLECTION_NAME).find_one_and_update(
-                doc! {"platform_config_id": &profile.id, "manager_bot_id": &profile.manager_bot_id, "telegram_sender_id": &sender, "telegram_chat_id": &chat, "is_active": true},
-                doc! {"$set": {"is_active": false, "updated_at": bson::DateTime::now()}, "$inc": {"generation": 1_i64, "revocation_generation": 1_i64}}
-            ).session(&mut *session).await? {
-                invalidate_setups(&db, &binding.id, &binding.user_id, binding.generation, true, session).await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let result: AppResult<()> = async {
+                fence_profile(&db, &profile.id, profile.generation, session).await?;
+                if let Some(intent) = unlink_sender_in_session(
+                    &db,
+                    session,
+                    &profile.id,
+                    &profile.manager_bot_id,
+                    &sender,
+                    &chat,
+                )
+                .await?
+                {
+                    security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
+                }
+                Ok(())
             }
-            Ok(())
-        }.await;
-        transaction_result(result)
-    }).await.map_err(map_transaction_error)
+            .await;
+            transaction_result(result)
+        })
+        .await
+        .map_err(map_transaction_error)
 }
 
-/// Joins broad personal `/unlink`; the caller owns manager identity fencing and
-/// commit. This deliberately does not require the old guide to be enabled.
+/// Joins broad personal `/unlink`; the caller owns manager identity fencing,
+/// batched intent enqueueing, and commit. This deliberately does not require
+/// the old guide to be enabled.
 pub(crate) async fn unlink_sender_in_session(
     db: &Database,
     session: &mut mongodb::ClientSession,
@@ -625,7 +763,7 @@ pub(crate) async fn unlink_sender_in_session(
     manager_bot_id: &str,
     sender: &str,
     chat: &str,
-) -> AppResult<()> {
+) -> AppResult<Option<crate::models::security_effect_intent::SecurityEffectIntent>> {
     if sender != chat {
         return Err(unavailable());
     }
@@ -634,9 +772,11 @@ pub(crate) async fn unlink_sender_in_session(
         doc! {"platform_config_id":profile_id,"manager_bot_id":manager_bot_id,"telegram_sender_id":sender,"telegram_chat_id":chat,"is_active":true},
         doc! {"$set":{"is_active":false,"updated_at":bson::DateTime::now()},"$inc":{"generation":1_i64,"revocation_generation":1_i64}}
     ).session(&mut *session).await? {
+        let next_generation = binding.generation.checked_add(1).ok_or_else(unavailable)?;
         invalidate_setups(db, &binding.id, &binding.user_id, binding.generation, true, session).await?;
+        return Ok(Some(chat_revoked_intent(&binding, next_generation)?));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

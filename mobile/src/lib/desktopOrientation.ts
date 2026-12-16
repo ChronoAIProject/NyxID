@@ -27,11 +27,3 @@ export function createDesktopOrientation(
     restorePortrait: () => lock("PORTRAIT_UP"),
   };
 }
-
-// Load the native module only when used: an older dev client can keep running
-// management pages until the new binary has been installed.
-export const { lockDesktopLandscape, restorePortrait } =
-  createDesktopOrientation(undefined, async () => {
-    const { Platform } = await import("react-native");
-    return Platform.OS === "ios" && Platform.isPad;
-  });

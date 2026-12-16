@@ -3,11 +3,13 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { Label } from "@/components/ui/label";
-import { useState } from "react";
+import { useContext, useId, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { createPortal } from "react-dom";
 import { Link } from "@tanstack/react-router";
 import { Copy, ExternalLink, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { ServiceIcon } from "@/components/service-icon";
+import { BrandIcon } from "./brand-icon";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -23,6 +25,12 @@ import {
   GroupedSaveBar,
 } from "@/components/ui/grouped-list";
 import { Switch } from "@/components/ui/switch";
+import { AssistantButton } from "./ui/button";
+import { TunedSwitch } from "./ui/tuned-switch";
+import { PLUGIN_ICON_TILE, PluginSidePanel } from "./plugin-side-panel";
+import { ASSISTANT_FIELD } from "./grant-pills";
+// The problem-status colour (`workspace-status-destructive`) lives here.
+import "./workspace-pages.css";
 import {
   useDeleteKey,
   useCatalogEntry,
@@ -30,9 +38,10 @@ import {
   useUpdateExternalApiKey,
   useUpdateKey,
 } from "@/hooks/use-keys";
-import { ApiError } from "@/lib/api-client";
-import { formatDate } from "@/lib/utils";
+import { api, ApiError } from "@/lib/api-client";
+import { cn, formatDate } from "@/lib/utils";
 import { connectorInitial } from "@/lib/assistant/plugins";
+import { credentialVerificationMeta } from "@/lib/credential-verification";
 import {
   credentialStatusMeta,
   isProblemStatus,
@@ -115,6 +124,150 @@ function DetailRow({
 }) {
   useUiTranslation();
   return <GroupedRow title={label} accessory={children} />;
+}
+
+type PanelTone = "done" | "ask" | "stop" | "faint";
+
+const PANEL_TONE: Readonly<Record<PanelTone, { text: string; dot: string }>> = {
+  done: { text: "text-done", dot: "bg-done" },
+  ask: { text: "text-ask", dot: "bg-ask-dot" },
+  stop: { text: "text-stop", dot: "bg-stop" },
+  faint: { text: "text-faint", dot: "bg-faint" },
+};
+
+function panelTone(variant: string | undefined): PanelTone {
+  if (variant === "success") return "done";
+  if (variant === "warning") return "ask";
+  if (variant === "destructive") return "stop";
+  return "faint";
+}
+
+/** The side panel's status: a coloured dot and label (mockup `.pst`). */
+function PanelStatus({ label, tone }: { readonly label: string; readonly tone: PanelTone }) {
+  return (
+    <p className={cn("inline-flex items-center gap-1.5 type-secondary-emphasis", PANEL_TONE[tone].text)}>
+      <span aria-hidden className={cn("size-[7px] shrink-0 rounded-full", PANEL_TONE[tone].dot)} />
+      {label}
+    </p>
+  );
+}
+
+/** A small grey label above its value (mockup `.kv`). */
+function PanelField({ label, children }: { readonly label: string; readonly children: React.ReactNode }) {
+  return (
+    <div>
+      <dt className="type-secondary-emphasis text-faint">{label}</dt>
+      <dd className="break-words type-body text-muted-foreground">{children}</dd>
+    </div>
+  );
+}
+
+/**
+ * The real credential check behind the panel's "Check now": the same
+ * `POST /keys/{id}/verify` the shared CredentialCheck runs, then a refresh of
+ * the key queries so the new verdict shows.
+ */
+function useCredentialCheckNow(keyId: string) {
+  // Read from context like CredentialCheck: hosts that mock the key hooks
+  // render this panel without a QueryClientProvider.
+  const queryClient = useContext(QueryClientContext);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function check() {
+    setBusy(true);
+    setFailed(false);
+    try {
+      await api.post(`/keys/${encodeURIComponent(keyId)}/verify`, {});
+      await queryClient?.invalidateQueries({ queryKey: ["keys"] });
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { busy, failed, check };
+}
+
+/** The side panel's Replace: a label-above-value row that opens a field in place. */
+function PanelReplaceCredential({ apiKeyId }: { readonly apiKeyId: string }) {
+  useUiTranslation();
+  const [open, setOpen] = useState(false);
+  const [credential, setCredential] = useState("");
+  const updateApiKey = useUpdateExternalApiKey();
+  const hintId = useId();
+
+  function close() {
+    setCredential("");
+    setOpen(false);
+  }
+
+  function submit() {
+    const next = credential.trim();
+    if (!next) return;
+    updateApiKey.mutate(
+      { keyId: apiKeyId, credential: next },
+      {
+        onSuccess: () => {
+          toast.success(translateUi("Credential replaced"));
+          close();
+        },
+        onError: (error) =>
+          toast.error(
+            translateErrorMessage(error instanceof ApiError
+              ? error.message
+              : "Could not replace the credential."),
+          ),
+      },
+    );
+  }
+
+  if (!open)
+    return (
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="type-secondary-emphasis text-faint">{translateUi("Secret")}</p>
+          <p id={hintId} className="type-body text-muted-foreground">{translateUi("Paste a new secret to replace the stored one.")}</p>
+        </div>
+        <AssistantButton variant="quiet" aria-describedby={hintId} onClick={() => setOpen(true)}>
+          {translateUi("Replace")}
+        </AssistantButton>
+      </div>
+    );
+  return (
+    <div className="space-y-2.5">
+      <Label className="block text-faint">
+        {translateUi("New credential")}
+        <input
+          type="password"
+          autoFocus
+          autoComplete="off"
+          className={cn(ASSISTANT_FIELD, "mt-1.5 h-10 py-0")}
+          value={credential}
+          onChange={(event) => setCredential(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          placeholder={translateUi("Paste the new secret")}
+        />
+      </Label>
+      <div className="flex items-center justify-end gap-2">
+        <AssistantButton variant="text" disabled={updateApiKey.isPending} onClick={close}>
+          {translateUi("Cancel")}
+        </AssistantButton>
+        {credential ? (
+          <AssistantButton
+            size="sm"
+            disabled={!credential.trim()}
+            isLoading={updateApiKey.isPending}
+            onClick={submit}
+          >{translateUi("Save")}</AssistantButton>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 /** Inline credential replacement — the one rotation path a plugin user needs,
@@ -214,11 +367,16 @@ function ConnectionPanel({
   keyId,
   showLabel,
   onRevoked,
+  presentation,
+  actionsTarget,
 }: {
   readonly keyId: string;
   /** Multi-connection cards head each panel with its credential label. */
   readonly showLabel: boolean;
   readonly onRevoked: () => void;
+  readonly presentation: "dialog" | "panel";
+  /** Side panel with one connection: its actions render in the panel footer. */
+  readonly actionsTarget: HTMLElement | null;
 }) {
   useUiTranslation();
   const { data: key, isLoading, error, refetch } = useKey(keyId);
@@ -231,6 +389,7 @@ function ConnectionPanel({
   const [reconnectOpen, setReconnectOpen] = useState(false);
   const [cascadeDetails, setCascadeDetails] =
     useState<GrantCascadeDetails | null>(null);
+  const checkNow = useCredentialCheckNow(keyId);
 
   function toggleActive(nextActive: boolean) {
     if (!key) return;
@@ -313,9 +472,132 @@ function ConnectionPanel({
   const providerName =
     catalogEntry?.name ?? key.catalog_service_name ?? "provider";
   const reconnectable = canReconnect(key, catalogEntry);
+  const panel = presentation === "panel";
+  // The side panel puts the connection's actions in buttons: the fix first,
+  // the full settings page next, and Delete apart at the end.
+  const verification = credentialVerificationMeta(key);
+  const canCheckNow = Boolean(modifiable && key.credential_verification?.can_check);
+  const panelActions = (
+    <>
+      {canCheckNow ? (
+        <AssistantButton size="sm" isLoading={checkNow.busy} onClick={() => void checkNow.check()}>
+          {checkNow.busy ? translateUi("Checking…") : translateUi("Check now")}
+        </AssistantButton>
+      ) : null}
+      {reconnectable ? (
+        <AssistantButton size="sm" onClick={() => setReconnectOpen(true)}>
+          {key.credential_missing ? translateUi("Reconnect") : reconnectLabel(key.status)}
+        </AssistantButton>
+      ) : null}
+      <AssistantButton variant="quiet" asChild>
+        <Link to="/keys/$keyId" params={{ keyId: key.id }}>{translateUi("Advanced settings")}</Link>
+      </AssistantButton>
+      {modifiable ? (
+        <AssistantButton variant="deny" className="ml-auto" onClick={() => setConfirmingRevoke(true)}>
+          {translateUi("Delete")}
+        </AssistantButton>
+      ) : null}
+    </>
+  );
+
+  const problemNote = key.credential_missing ? (
+    <p className="type-body text-ask">{translateUi("The stored credential is missing. Reconnect or delete this service.")}</p>
+  ) : !verification && isProblemStatus(key.status) ? (
+    <div className="space-y-1">
+      <p className={cn("type-body", statusMeta.variant === "destructive" ? "text-stop" : "text-ask")}>
+        {translateUi(statusMeta.tooltip)}
+      </p>
+      {key.error_message ? <p className="break-words type-body text-muted-foreground">{key.error_message}</p> : null}
+    </div>
+  ) : null;
+
+  const panelBody = (
+    <div className="space-y-4">
+      {showLabel ? <h3 className="break-words type-card-title text-foreground">{key.label}</h3> : null}
+      <PanelStatus label={translateUi(statusMeta.label)} tone={panelTone(statusMeta.variant)} />
+      {problemNote}
+      {verification && !key.credential_missing ? (
+        <div className="space-y-1">
+          <p className="type-body text-muted-foreground">{translateUi(verification.tooltip)}</p>
+          {key.credential_verification?.reason_code ? (
+            <p className="type-secondary text-faint">
+              {translateUi("Check result")}: <code>{key.credential_verification.reason_code}</code>
+            </p>
+          ) : null}
+          {checkNow.failed ? (
+            <p role="alert" className="type-body text-stop">{translateUi("Could not check the credential. Try again in a moment.")}</p>
+          ) : null}
+        </div>
+      ) : null}
+      <dl className="space-y-4">
+        {showLabel || key.credential_missing ? (
+          <PanelField label={translateUi("Credential")}>
+            {key.credential_missing
+              ? translateUi("Missing - reconnect or delete")
+              : key.credential_type.replaceAll("_", " ")}
+          </PanelField>
+        ) : null}
+        {grantedScopes && grantedScopes.length > 0 ? (
+          <PanelField label={translateUi("Scopes")}>{grantedScopes.join(" · ")}</PanelField>
+        ) : null}
+        {key.proxy_url ? (
+          <PanelField label={translateUi("Proxy URL")}>
+            <span className="flex items-start gap-2">
+              <span className="min-w-0 break-all">{key.proxy_url}</span>
+              <AssistantButton
+                variant="text"
+                size="icon"
+                className="-my-1 size-7 shrink-0 text-faint"
+                aria-label={translateUi("Copy proxy URL")}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(key.proxy_url ?? "");
+                  toast.success(translateUi("Proxy URL copied"));
+                }}
+              >
+                <Copy aria-hidden />
+              </AssistantButton>
+            </span>
+          </PanelField>
+        ) : null}
+        <PanelField label={translateUi("Last used")}>
+          {key.last_used_at ? formatDate(key.last_used_at) : translateUi("Never")}
+        </PanelField>
+      </dl>
+      {modifiable ? (
+        <div className="flex items-center gap-3 border-t border-line pt-4">
+          <div className="min-w-0 flex-1">
+            <p className="type-row-title text-foreground">{translateUi("Enabled")}</p>
+            <p className="type-secondary text-faint">
+              {translateUi("Disable to stop the assistant using this connection. Your credential is kept — you can enable it again any time.")}
+            </p>
+          </div>
+          <TunedSwitch
+            checked={key.is_active}
+            disabled={
+              updateKey.isPending ||
+              (Boolean(key.credential_missing) && !key.is_active)
+            }
+            onCheckedChange={toggleActive}
+            aria-label={translateUi("Toggle connection enabled")}
+          />
+        </div>
+      ) : (
+        <p className="border-t border-line pt-4 type-secondary text-faint">{readOnlyReason(key)}</p>
+      )}
+      {modifiable && canReplaceCredential(key) && !key.credential_missing ? (
+        <div className="border-t border-line pt-4">
+          <PanelReplaceCredential apiKeyId={key.api_key_id as string} />
+        </div>
+      ) : null}
+      {actionsTarget ? createPortal(panelActions, actionsTarget) : (
+        <div className="flex flex-wrap items-center gap-2 pt-1">{panelActions}</div>
+      )}
+    </div>
+  );
 
   return (
     <>
+      {panel ? panelBody : (
       <div className="space-y-6">
         <GroupedList
           title={showLabel ? key.label : undefined}
@@ -432,6 +714,7 @@ function ConnectionPanel({
           ) : null}
         </GroupedList>
       </div>
+      )}
       {/* Confirmation is a modal, not an inline swap in the footer: the
           grant-revoking copy is a full sentence about de-authorizing an
           upstream account, and rendered in-card it read as an error the app
@@ -480,6 +763,8 @@ export function ManageConnectionModal({
   iconSlug,
   iconUrl,
   onClose,
+  presentation = "dialog",
+  subtitle,
 }: {
   readonly keyIds: readonly string[];
   readonly serviceName: string;
@@ -487,9 +772,57 @@ export function ManageConnectionModal({
   /** Uploaded icon; preferred over the slug glyph when present. */
   readonly iconUrl?: string | null;
   readonly onClose: () => void;
+  /** "panel" opens a right side panel (Plugins); "dialog" a centred modal (chat). */
+  readonly presentation?: "dialog" | "panel";
+  /** Side panel only: the line under the name for a single connection. */
+  readonly subtitle?: string;
 }) {
   useUiTranslation();
   const multiple = keyIds.length > 1;
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null);
+
+  if (presentation === "panel") {
+    return (
+      <PluginSidePanel
+        onOpenChange={(next) => (next ? undefined : onClose())}
+        icon={
+          <span className={PLUGIN_ICON_TILE}>
+            {iconSlug || iconUrl ? (
+              <BrandIcon slug={iconSlug} iconUrl={iconUrl} size="md" />
+            ) : (
+              connectorInitial(serviceName)
+            )}
+          </span>
+        }
+        title={serviceName}
+        description={
+          multiple
+            ? translateUi("{{count}} connections", { count: keyIds.length })
+            : subtitle ?? translateUi("Manage the credentials this service is connected with.")
+        }
+        descriptionHidden={!multiple && !subtitle}
+        footerRef={multiple ? undefined : setFooter}
+        footer={
+          multiple ? (
+            <AssistantButton variant="quiet" onClick={onClose}>{translateUi("Done")}</AssistantButton>
+          ) : undefined
+        }
+      >
+        <div className="space-y-8">
+          {keyIds.map((keyId) => (
+            <ConnectionPanel
+              key={keyId}
+              keyId={keyId}
+              showLabel={multiple}
+              presentation="panel"
+              actionsTarget={multiple ? null : footer}
+              onRevoked={multiple ? () => undefined : onClose}
+            />
+          ))}
+        </div>
+      </PluginSidePanel>
+    );
+  }
 
   return (
     <Dialog open onOpenChange={(next) => (next ? undefined : onClose())}>
@@ -498,7 +831,7 @@ export function ManageConnectionModal({
           <DialogTitle className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted type-body-strong text-muted-foreground">
               {iconSlug || iconUrl ? (
-                <ServiceIcon slug={iconSlug} iconUrl={iconUrl} size="md" />
+                <BrandIcon slug={iconSlug} iconUrl={iconUrl} size="md" />
               ) : (
                 connectorInitial(serviceName)
               )}
@@ -518,6 +851,8 @@ export function ManageConnectionModal({
               <ConnectionPanel
                 keyId={keyId}
                 showLabel={multiple}
+                presentation="dialog"
+                actionsTarget={null}
                 // Revoking the last connection empties the modal, so close it;
                 // with others left, the card stays open on what remains.
                 onRevoked={multiple ? () => undefined : onClose}

@@ -76,6 +76,7 @@ enum Adapter {
     AuthDevice,
     MetaConsentAssets,
     ChannelGuestReplyHandle,
+    GeminiCallSignature,
 }
 
 struct Entry {
@@ -398,6 +399,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::ChannelGuestReplyHandle,
         fields: &["thread_id"],
     },
+    Entry {
+        collection: "gemini_call_signatures",
+        adapter: Adapter::GeminiCallSignature,
+        fields: &["signature_encrypted"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -594,6 +600,13 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
     }
     let mode: Mode =
         bson::from_bson(row.get("mode").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let previous_fields = |entry: &Entry| {
+        if entry.collection == "channel_bots" {
+            &super::channel_bot_record::FIELDS[..6]
+        } else {
+            entry.fields
+        }
+    };
     let (collection, field_outcomes) = match row.get_str("registry_digest").ok() {
         Some(digest) if digest == registry_digest() => project_labels(
             &row,
@@ -601,16 +614,32 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some("804fae8a9107b7d2eaf7b37cbe34768ad53775c2cfba23874cfee39aff817fcb") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .map(|entry| (entry.collection, previous_fields(entry))),
+        )?,
+        Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST) => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GeminiCallSignature))
+                .map(|entry| (entry.collection, previous_fields(entry))),
+        )?,
         Some(previous_labels::BEFORE_CLIENT_SIGNING_DIGEST) => project_labels(
             &row,
-            REGISTRY.iter().map(|entry| {
-                let fields = if entry.collection == "provider_configs" {
-                    &["client_id_encrypted", "client_secret_encrypted"][..]
-                } else {
-                    entry.fields
-                };
-                (entry.collection, fields)
-            }),
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GeminiCallSignature))
+                .map(|entry| {
+                    let fields = if entry.collection == "provider_configs" {
+                        &["client_id_encrypted", "client_secret_encrypted"][..]
+                    } else {
+                        previous_fields(entry)
+                    };
+                    (entry.collection, fields)
+                }),
         )?,
         Some(previous_labels::BEFORE_CHANNEL_GUEST_DIGEST) => project_labels(
             &row,
@@ -626,7 +655,7 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                             "response_reply.ciphertext",
                         ]
                     } else {
-                        entry.fields
+                        previous_fields(entry)
                     };
                     (entry.collection, fields)
                 }),
@@ -925,6 +954,12 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::GeminiCallSignature => {
+            Box::pin(super::platform_model_execution::signatures::verify(
+                keys, row,
+            ))
+            .await
+        }
         Adapter::ChannelGuestReplyHandle => {
             if !has_material(entry, row) {
                 return Ok(());
@@ -1119,6 +1154,12 @@ async fn migrate(
         }
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::migrate(
+                db, keys, row,
+            ))
+            .await
+        }
+        Adapter::GeminiCallSignature => {
+            Box::pin(super::platform_model_execution::signatures::rewrap(
                 db, keys, row,
             ))
             .await

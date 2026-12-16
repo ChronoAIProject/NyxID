@@ -7,8 +7,11 @@ import {
 } from "../../features/services/serviceContracts";
 
 import { serviceOAuthReturnUri } from "../../features/services/serviceOAuthModel";
+import { createConsoleApi } from "../../features/services/console/consoleTransport";
 
 const keyPath = (id: string) => `/keys/${encodeURIComponent(id)}`;
+
+export const serviceMonitoringApi = createConsoleApi(requestJson);
 
 export const servicesApi = {
   async pluginConnections(signal?: AbortSignal) {
@@ -38,9 +41,13 @@ export const servicesApi = {
       throw localizedError("The server returned a different service. Please reload.");
     return entry;
   },
-  async connection(id: string, signal?: AbortSignal) {
+  async connection(
+    id: string,
+    signal?: AbortSignal,
+    authorityGuard?: () => void,
+  ) {
     const connection = serviceConnectionSchema.parse(
-      await requestJson(keyPath(id), { signal }),
+      await requestJson(keyPath(id), { signal, authorityGuard }),
     );
     if (connection.id !== id)
       throw localizedError("The server returned a different connection. Please reload.");

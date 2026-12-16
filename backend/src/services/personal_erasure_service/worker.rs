@@ -522,7 +522,6 @@ async fn run_domain(
             super::machine::Pass::Progress(cursor) => {
                 Outcome::Progress("machine_inventory_pending", cursor)
             }
-            super::machine::Pass::Pending => Outcome::Pending("machine_lifecycle_pending"),
             super::machine::Pass::Action => {
                 Outcome::OperatorAction("machine_lifecycle_reconciliation_required")
             }
@@ -615,7 +614,6 @@ pub(crate) async fn retry_domain(
             || previous.retry_generation != request.expected_retry_generation {
             return Err(AppError::Conflict("Erasure retry round changed; reload current evidence".into()));
         }
-        if domain == "machine" { super::machine::retry_in_session(db, &job, &mut *tx).await?; }
         let mut domains = job.domains;
         let checkpoint = domains.iter_mut().find(|entry|entry.domain == domain && entry.status == DomainStatus::OperatorAction)
             .ok_or_else(||AppError::Conflict("This erasure domain does not await operator action".into()))?;
@@ -1377,13 +1375,11 @@ mod tests {
     async fn worker_replays_each_erasure_domain_after_uncheckpointed_work() {
         use crate::models::user::{COLLECTION_NAME as USERS, User, UserType};
         use crate::models::{
-            channel_bot, oracle_pool, oracle_worker, platform_binding,
-            remote_machine::{self, AuthorizationState, ResourceState},
-            service_account, telemetry_erasure_job,
+            channel_bot, oracle_pool, oracle_worker, platform_binding, service_account,
+            telemetry_erasure_job,
         };
         use crate::services::{
-            personal_erasure_registry, remote_machine_service::CreateMachineInput,
-            service_account_service, telemetry_erasure_service,
+            personal_erasure_registry, service_account_service, telemetry_erasure_service,
         };
         use crate::test_utils::test_user;
         use futures::TryStreamExt;
@@ -1447,20 +1443,20 @@ mod tests {
             "status": "active", "is_active": true, "created_at": now, "updated_at": now,
         };
         bots.insert_one(&bot).await.unwrap();
-        let machine_input = CreateMachineInput::fixed(&user, true, "sha256:fixture");
         let machine_history: Vec<_> = (0..33)
             .map(|index| {
-                let mut machine =
-                    machine_input.preview(&format!("history-{index:02}"), chrono::Utc::now());
-                machine.resource_state = ResourceState::Deleted;
-                machine.authorization_state = AuthorizationState::Revoked;
-                machine.writer_admitted = false;
-                machine.cleanup_state = "complete".into();
-                machine.cleanup_evidence_digest = Some("synthetic-cleanup-evidence".into());
-                machine
+                doc! {
+                    "_id": format!("history-{index:02}"),
+                    "owner_id": &user,
+                    "resource_state": "deleted",
+                    "authorization_state": "revoked",
+                    "writer_admitted": false,
+                    "cleanup_state": "complete",
+                    "cleanup_evidence_digest": "synthetic-cleanup-evidence",
+                }
             })
             .collect();
-        db.collection::<remote_machine::ManagedMachine>(remote_machine::COLLECTION_NAME)
+        db.collection::<Document>("managed_machines")
             .insert_many(&machine_history)
             .await
             .unwrap();

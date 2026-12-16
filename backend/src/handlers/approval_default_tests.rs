@@ -99,7 +99,7 @@ impl Fixture {
             &self.service.id,
             path,
             request,
-            vec![],
+            vec![].into(),
             &mut String::new(),
         ))
         .await
@@ -358,6 +358,7 @@ async fn writes_only_catalog_inference_allows_stateless_chat_but_gates_provider_
     f.set_mode(GlobalApprovalMode::WritesOnly).await;
     f.service.inference = Some(ServiceInference {
         wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,

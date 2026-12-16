@@ -13,6 +13,7 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - 'backend/**'
+      - 'nyxid-core/**'
       - 'cli/**'
       - 'cloud-auth/**'
       - 'service-adapters/**'
@@ -62,11 +63,13 @@ jobs:
       LLVM_PROFILE_FILE_NAME: nyxid-%4m.profraw
       NYXID_TEST_DATABASE_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
         with:
@@ -84,7 +87,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/backend-build.log" --
           python3 .github/scripts/ci_resources.py backend-build
-          cargo nextest archive -p nyxid -p nyxid-service-adapters
+          cargo nextest archive -p nyxid -p nyxid-service-adapters -p nyxid-core
           --archive-file backend-tests.tar.zst
       - name: Release compile reserve before caching
         run: bash .github/scripts/prepare-backend-runner.sh --release
@@ -108,12 +111,13 @@ jobs:
       LLVM_PROFILE_FILE_NAME: nyxid-%4m.profraw
       NYXID_TEST_DATABASE_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: llvm-tools-preview
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -126,7 +130,7 @@ jobs:
         run: bash .github/scripts/prepare-backend-runner.sh
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.146
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146
       - name: Clear coverage counters
         run: cargo llvm-cov clean --profraw-only
       - name: Build instrumented test archive
@@ -134,7 +138,7 @@ jobs:
           python3 .github/scripts/retry_incremental.py
           --log-file "$RUNNER_TEMP/coverage-build.log" --
           python3 .github/scripts/ci_resources.py coverage-build
-          cargo llvm-cov nextest-archive --package nyxid
+          cargo llvm-cov nextest-archive --package nyxid --package nyxid-core
           --archive-file backend-tests.tar.zst --no-clean
       - name: Release compile reserve before caching
         run: bash .github/scripts/prepare-backend-runner.sh --release
@@ -156,12 +160,13 @@ jobs:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -207,12 +212,13 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -259,11 +265,13 @@ jobs:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
         with:
@@ -303,18 +311,19 @@ jobs:
     name: Warm raw AES KMS inventory
     continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 65
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_INCREMENTAL: 1
       RUST_MIN_STACK: 8388608
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: clippy
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -352,11 +361,13 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
         with:
@@ -401,14 +412,15 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: llvm-tools-preview
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -418,7 +430,7 @@ jobs:
           incremental: 'true'
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-llvm-cov@0.9.1
+          tool: cargo-llvm-cov@0.9.4
       - name: Build CLI coverage
         run: >-
           python3 .github/scripts/retry_incremental.py
@@ -448,9 +460,10 @@ jobs:
     env:
       CARGO_INCREMENTAL: 1
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: '1.100.1'
           components: rustfmt, clippy
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
@@ -491,11 +504,13 @@ jobs:
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         timeout-minutes: 5
         run: bash .github/scripts/install-linux-build-deps.sh
-      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
       - uses: ./.github/actions/ci-rust-cache
         id: rust-cache
         with:

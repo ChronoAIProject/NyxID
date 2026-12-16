@@ -48,12 +48,15 @@ function reducedMotion() {
  */
 export function FirstRunIntro({
   open,
+  suspended = false,
   state,
   onOpenChange,
   onStart,
   onTour,
 }: {
   readonly open: boolean;
+  /** Hide the dialog during a panel visit while keeping the intro session. */
+  readonly suspended?: boolean;
   readonly state: AssistantOnboarding;
   readonly onOpenChange: (open: boolean) => void;
   /** Close the intro and send the step's prompt to NyxBot. */
@@ -204,6 +207,8 @@ export function FirstRunIntro({
       current.includes(id) ? current.filter((topic) => topic !== id) : [...current, id],
     );
   }
+
+  if (suspended) return null;
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : skip())}>

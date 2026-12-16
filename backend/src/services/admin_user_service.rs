@@ -721,7 +721,6 @@ pub(crate) async fn apply_user_security_state_in_session(
             ));
         }
     }
-    let owner_deletion_policy = owner_deletion_policy.map(str::to_owned);
     let current = db
         .collection::<bson::Document>(USERS)
         .find_one(doc! {"_id":&user_id})
@@ -805,30 +804,6 @@ pub(crate) async fn apply_user_security_state_in_session(
         session,
     )
     .await?;
-    if let Some(policy) = &owner_deletion_policy {
-        // Same transaction as the account/source fence. These
-        // retained lifecycle records outlive the user cascade;
-        // replay preserves the original consent and timestamp.
-        let accepted_at = current
-            .get_datetime("deletion_requested_at")
-            .copied()
-            .unwrap_or(now);
-        let basis = crate::models::remote_machine::MachineDeletionBasis {
-            owner_id: user_id.to_owned(),
-            source: crate::models::remote_machine::MachineDeletionSource::AccountOwner,
-            policy_version: policy.clone(),
-            accepted_at: accepted_at.to_chrono(),
-        };
-        let basis = bson::to_bson(&basis)
-            .map_err(|_| AppError::Internal("Machine deletion basis encoding failed".into()))?;
-        db.collection::<bson::Document>(crate::models::remote_machine::COLLECTION_NAME)
-            .update_many(
-                doc! {"owner_id":&user_id,"deletion_basis":bson::Bson::Null},
-                doc! {"$set":{"deletion_basis":basis}},
-            )
-            .session(&mut *session)
-            .await?;
-    }
     if !active {
         super::machine_external_grant_service::user_security_changed_in_session(
             db,
@@ -1326,12 +1301,6 @@ mod tests {
     async fn machine_source_hook_failure_aborts_account_deletion_marker() {
         let db = connect_transaction_test_database("machine_user_rollback").await;
         let user = Uuid::new_v4().to_string();
-        let machine_id = Uuid::new_v4().to_string();
-        let machines = crate::models::remote_machine::COLLECTION_NAME;
-        db.collection::<bson::Document>(machines)
-            .insert_one(doc! {"_id":&machine_id,"owner_id":&user,"deletion_basis":bson::Bson::Null})
-            .await
-            .unwrap();
         db.collection::<User>(USERS)
             .insert_one(test_user(&user, crate::models::user::UserType::Person))
             .await
@@ -1371,16 +1340,6 @@ mod tests {
                 "aborted source fence must also abort {field}"
             );
         }
-        let machine = db
-            .collection::<bson::Document>(machines)
-            .find_one(doc! {"_id":&machine_id})
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(machine.get("deletion_basis"), Some(bson::Bson::Null)),
-            "aborted source fence must also abort erasure authority"
-        );
         assert_eq!(
             db.collection::<bson::Document>(crate::models::machine_access::OUTBOX)
                 .count_documents(doc! {})
@@ -1395,12 +1354,6 @@ mod tests {
     async fn machine_account_deletion_marker_survives_interruption_and_rejects_reenable() {
         let db = connect_transaction_test_database("machine_user_marker").await;
         let user = Uuid::new_v4().to_string();
-        let machine_id = Uuid::new_v4().to_string();
-        let machines = crate::models::remote_machine::COLLECTION_NAME;
-        db.collection::<bson::Document>(machines)
-            .insert_one(doc! {"_id":&machine_id,"owner_id":&user,"deletion_basis":bson::Bson::Null})
-            .await
-            .unwrap();
         db.collection::<User>(USERS)
             .insert_one(test_user(&user, crate::models::user::UserType::Person))
             .await
@@ -1434,26 +1387,6 @@ mod tests {
                 .unwrap(),
             1
         );
-        let first_machine = db
-            .collection::<bson::Document>(machines)
-            .find_one(doc! {"_id":&machine_id})
-            .await
-            .unwrap()
-            .unwrap();
-        let first_basis = first_machine
-            .get_document("deletion_basis")
-            .unwrap()
-            .clone();
-        assert_eq!(first_basis.get_str("owner_id").unwrap(), user);
-        assert_eq!(first_basis.get_str("source").unwrap(), "account_owner");
-        assert_eq!(
-            first_basis.get_str("policy_version").unwrap(),
-            ACCOUNT_DELETION_POLICY_VERSION
-        );
-        assert_eq!(
-            first_basis.get_datetime("accepted_at").unwrap(),
-            requested.get_datetime("deletion_requested_at").unwrap()
-        );
         assert!(
             set_user_active(&db, &Uuid::new_v4().to_string(), &user, true)
                 .await
@@ -1480,20 +1413,6 @@ mod tests {
             requested.get_datetime("deletion_requested_at").unwrap()
         );
         assert!(!replayed.get_bool("is_active").unwrap());
-        db.collection::<bson::Document>(USERS)
-            .delete_one(doc! {"_id":&user})
-            .await
-            .unwrap();
-        let retained = db
-            .collection::<bson::Document>(machines)
-            .find_one(doc! {"_id":&machine_id})
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            retained.get_document("deletion_basis").unwrap(),
-            &first_basis
-        );
         db.drop().await.unwrap();
     }
 

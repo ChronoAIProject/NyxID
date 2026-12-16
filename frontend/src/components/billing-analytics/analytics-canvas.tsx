@@ -27,16 +27,21 @@ import {
   Ellipsis,
   Trash2,
 } from "lucide-react";
-import { useUsageAnalytics } from "@/hooks/use-usage-analytics";
+import {
+  useUsageAnalyticsBatch,
+  type PanelAnalyticsState,
+} from "@/hooks/use-usage-analytics";
 import { usePanelVisibility } from "@/hooks/use-panel-visibility";
 import {
   BREAKDOWN_LABELS,
   MEASURE_LABELS,
+  analyticsPanelSpecKey,
   filterError,
   formatAnalyticsValue,
   newPanel,
   duplicatePanel,
   panelSpan,
+  summaryPanelSpec,
 } from "@/lib/usage-analytics";
 import type {
   AnalyticsFilters,
@@ -75,18 +80,17 @@ function AnalyticsPanelCard({
   panel,
   view,
   onChange,
-  sample,
+  query,
   children,
 }: {
   panel: AnalyticsPanel;
   view: AnalyticsView;
   onChange: (view: AnalyticsView) => void;
-  sample?: AnalyticsSample;
+  query: PanelAnalyticsState;
   children?: React.ReactNode;
 }) {
   useUiTranslation();
-  const { ref, visible, hasEntered } = usePanelVisibility();
-  const query = useUsageAnalytics(view.filters, panel, sample, visible);
+  const { ref, hasEntered } = usePanelVisibility();
   const compact = view.layout === "operations";
   function drilldown(id: string) {
     const field =
@@ -160,7 +164,7 @@ function AnalyticsPanelCard({
         >{translateUi("Choose a valid time range to query usage.")}</div>
       ) : !hasEntered || query.isPending ? (
         <Skeleton className={compact ? "h-[260px]" : "h-[330px]"} />
-      ) : query.isError ? (
+      ) : query.isError || !query.data ? (
         <div
           className={cn(
             "flex items-center",
@@ -169,7 +173,7 @@ function AnalyticsPanelCard({
         >
           <ErrorBanner
             message={
-              query.error.message ||
+              query.error?.message ||
               translateUi("Could not load analytics. Try a narrower range.")
             }
             onRetry={() => void query.refetch()}
@@ -193,24 +197,13 @@ function AnalyticsPanelCard({
 }
 function Summary({
   view,
-  sample,
+  query,
 }: {
   view: AnalyticsView;
-  sample?: AnalyticsSample;
+  query: PanelAnalyticsState;
 }) {
   useUiTranslation();
   const [tokenTypes, setTokenTypes] = useState<TokenMetric[]>(["total_tokens"]);
-  const query = useUsageAnalytics(
-    view.filters,
-    {
-      ...view.panels[0]!,
-      measure: "cost",
-      metric: "tokens",
-      breakdown: "service",
-      top: 5,
-    },
-    sample,
-  );
   if (filterError(view.filters)) return null;
   if (query.isPending)
     return (
@@ -318,6 +311,16 @@ export function AnalyticsCanvas({
 }) {
   useUiTranslation();
   const operations = view.layout === "operations";
+  const summaryPanel =
+    view.layout === "explorer" ? null : summaryPanelSpec(view);
+  const batchPanels = summaryPanel
+    ? [summaryPanel, ...view.panels]
+    : [view.panels[0]!];
+  const panelStates = useUsageAnalyticsBatch(
+    view.filters,
+    batchPanels,
+    sample,
+  );
   const dragId = useId();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
@@ -387,7 +390,7 @@ export function AnalyticsCanvas({
           panel={panel}
           view={view}
           onChange={onChange}
-          sample={sample}
+          query={panelStates.get(analyticsPanelSpecKey(panel))!}
         />
       </div>
     );
@@ -402,7 +405,10 @@ export function AnalyticsCanvas({
       <span className="sr-only" aria-label={translateUi("Panel order")} aria-live="polite">
         {announcement}
       </span>
-      <Summary view={view} sample={sample} />
+      <Summary
+        view={view}
+        query={panelStates.get(analyticsPanelSpecKey(summaryPanel!))!}
+      />
       {operations && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="type-table-header uppercase tracking-[1.5px] text-muted-foreground">{translateUi("Usage monitors")}{" "}
@@ -463,7 +469,7 @@ export function AnalyticsCanvas({
                     panel={panel}
                     view={view}
                     onChange={onChange}
-                    sample={sample}
+                    query={panelStates.get(analyticsPanelSpecKey(panel))!}
                   >
                     <div className="flex shrink-0 items-center gap-0.5">
                       {handle}

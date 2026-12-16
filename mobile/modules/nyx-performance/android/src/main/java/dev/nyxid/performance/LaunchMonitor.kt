@@ -20,6 +20,7 @@ internal object LaunchMonitor {
   private val main = Handler(Looper.getMainLooper())
   private var application: Application? = null
   private var binding: String? = null
+  @Volatile private var memory: MemorySignals? = null
   private var registered = false
   private var bootstrapIdle: MessageQueue.IdleHandler? = null
   private val startedActivities = mutableSetOf<Activity>()
@@ -49,13 +50,22 @@ internal object LaunchMonitor {
     }
   }
   private fun register() {
-    if (!registered) { registered = true; application!!.registerActivityLifecycleCallbacks(callbacks) }
+    if (registered) return
+    registered = true
+    val app = application!!
+    app.registerActivityLifecycleCallbacks(callbacks)
+    // Only the UI process owns the exit-history cursor and the app visibility state.
+    if (Build.VERSION.SDK_INT < 28 || Application.getProcessName() == app.applicationInfo.processName) {
+      memory = MemorySignals(app, preferences()) { startedActivities.isNotEmpty() }.also { it.start() }
+    }
   }
   fun consent(value: String?, activity: Activity?) {
     val approved = value != null && value == binding
     if (approved && allowed()) return
     // Unregister and invalidate before a durable revoke or a new grant is written.
     detachFrame(); clearBootstrapIdle(); state.seed(null); startedActivities.clear()
+    memory?.stop()
+    memory = null
     if (registered) application!!.unregisterActivityLifecycleCallbacks(callbacks)
     registered = false
     // commit() can update SharedPreferences' memory even when its disk write
@@ -63,6 +73,7 @@ internal object LaunchMonitor {
     val revision = runCatching { preferences().getLong("revision", 0) }.getOrDefault(0)
     val written = preferences().edit().apply {
       if (approved) putString("binding", value) else remove("binding")
+      if (approved) putLong(MemorySignals.EXIT_CURSOR, System.currentTimeMillis()) else remove(MemorySignals.EXIT_CURSOR)
       putLong("revision", if (revision == Long.MAX_VALUE) 0 else revision + 1)
     }.commit()
     check(written) { "native_launch_consent_write_failed" }
@@ -102,6 +113,7 @@ internal object LaunchMonitor {
     window.addOnFrameMetricsAvailableListener(listener, main)
     main.postDelayed(timeout, 15000)
   }
+  fun readMemorySignals(): List<Map<String, Any>> = memory?.read().orEmpty()
   fun snapshot(): Map<String, Any>? = if (allowed()) state.snapshot() else null
   fun milestone(id: Long): Double? = if (allowed()) state.milestone(id) else null
   fun invalidate() { detachFrame(); clearBootstrapIdle(); state.invalidate() }

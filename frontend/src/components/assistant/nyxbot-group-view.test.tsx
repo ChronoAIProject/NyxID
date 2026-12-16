@@ -76,6 +76,8 @@ vi.mock("@/components/assistant/upload-composer", () => ({
     placeholder?: string;
     mentions?: readonly { id: string; name: string; shared?: boolean }[];
     recipients?: ReactNode;
+    recipientPicker?: ReactNode;
+    controls?: ReactNode;
     onContentChange?: (content: string) => void;
     onSend: (text: string, uploads?: unknown) => Promise<void>;
   }) => {
@@ -84,6 +86,8 @@ vi.mock("@/components/assistant/upload-composer", () => ({
     return (
       <div>
         {props.recipients}
+        {props.recipientPicker}
+        {props.controls}
         <textarea
           aria-label="Message"
           placeholder={props.placeholder}
@@ -257,6 +261,8 @@ describe("group recipient pills", () => {
       screen.getByRole("button", { name: "Remove recipient researcher" }),
     );
     expect(pills()).toEqual([]);
+    await send();
+    expect(post).not.toHaveBeenCalled();
     expect(screen.getByRole("status")).toHaveTextContent(
       "Choose at least one recipient.",
     );

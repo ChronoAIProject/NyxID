@@ -159,13 +159,31 @@ pub fn project_current(raw: &Value, profile: &BillingTaxProfile) -> AppResult<Cu
         total: cents(usage, "total_amount_cents")?,
     })
 }
+// Flag-off compatibility entrypoint retained for existing behavioral fixtures.
+#[cfg(test)]
 pub async fn current(
     db: &mongodb::Database,
     lago: &dyn LagoApi,
     wallet: &BillingWallet,
     ttl: u64,
 ) -> AppResult<CurrentBill> {
+    current_with_country(db, lago, wallet, ttl, false).await
+}
+pub async fn current_with_country(
+    db: &mongodb::Database,
+    lago: &dyn LagoApi,
+    wallet: &BillingWallet,
+    ttl: u64,
+    country_tax_required: bool,
+) -> AppResult<CurrentBill> {
     let profile = super::taxes::ensure_fresh(db, lago, wallet, ttl).await?;
+    #[cfg(test)]
+    super::country_tax::test_point(super::country_tax::TestPhase::AfterEnsureFresh).await;
+    let profile = if country_tax_required {
+        super::country_tax::require_ready_profile(db, wallet, ttl).await?
+    } else {
+        profile
+    };
     let subscription = wallet.lago_subscription_id.as_deref().ok_or_else(invalid)?;
     let usage = lago
         .current_usage(&wallet.lago_customer_id, subscription)

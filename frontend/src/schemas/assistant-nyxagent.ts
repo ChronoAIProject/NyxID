@@ -17,6 +17,26 @@ const conversationId = z.string().regex(/^nyxa-[a-f0-9]{32}$/);
 
 export const nyxAgentTitleSchema = z.object({ title: z.string().trim().min(1).max(200) });
 
+export const serviceToolOutcomeStageSchema = historyEnum([
+  "downstream",
+  "response_body",
+  "policy_refusal",
+  "invalid_request",
+  "connection_unavailable",
+  "transport_unreachable",
+  "transport_unknown",
+  "turn_stopped",
+]);
+
+export const serviceToolOutcomeSchema = z.object({
+  stage: serviceToolOutcomeStageSchema,
+  downstream_status: z.number().int().min(100).max(599).nullish().transform((value) => value ?? undefined).optional(),
+  error_code: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+  operation: z.string().max(120).nullish().transform((value) => value ?? undefined).optional(),
+  connection_id: z.string().max(64).nullish().transform((value) => value ?? undefined).optional(),
+}).nullish().transform((value) => value ?? undefined).catch(undefined).optional();
+export type ServiceToolOutcome = NonNullable<z.infer<typeof serviceToolOutcomeSchema>>;
+
 /// A tool call the assistant made during a turn: identifier and status only.
 export const nyxAgentTurnActivitySchema = z.object({
   decision: z.object({ kind: z.string(), id: z.string(), state: z.string() }).nullish(),
@@ -38,6 +58,7 @@ export const nyxAgentTurnActivitySchema = z.object({
     total: z.number().int().min(1).max(10),
     committed: z.boolean().default(false),
   }).refine(({ part, total }) => part <= total).nullish().catch(undefined),
+  service_outcome: serviceToolOutcomeSchema,
 });
 export type NyxAgentTurnActivity = z.infer<typeof nyxAgentTurnActivitySchema>;
 
@@ -150,6 +171,7 @@ export const nyxAgentConversationSchema = z.object({
     })
     .nullable(),
   context_reset_at: z.string().nullable(),
+  policy_notice_at: z.string().nullish(),
   context_reset_reason: z.string().nullable().optional(),
   /** `orchestrator` on NyxBot's threads, `subagent` on a specialist's. */
   role: historyEnum(["orchestrator", "subagent"]).default("orchestrator"),
@@ -209,6 +231,8 @@ const channelBotNoticeSchema = z.object({
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
 const turnMetadataSchema = z.object({
+  machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
+  model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
   attempts: z.number().int().nonnegative().nullish(),
   capacity_wait_ms: z.number().nonnegative().nullish(),
@@ -291,6 +315,7 @@ export type NyxAgentActionConfirmation = z.infer<typeof nyxAgentActionConfirmati
 
 /** One NyxAgent model offered for selection. */
 export const nyxAgentModelSchema = z.object({
+  policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
   available: z.boolean(),
@@ -298,6 +323,59 @@ export const nyxAgentModelSchema = z.object({
   input_modalities: z.array(z.string()).nullish().catch(undefined),
 });
 export type NyxAgentModel = z.infer<typeof nyxAgentModelSchema>;
+
+const automationReviewScheduleSchema = z.object({
+  kind: z.string(),
+  description: z.string(),
+  expression: z.string().nullish(),
+  timezone: z.string().nullish(),
+  amount: z.number().int().positive().nullish(),
+  unit: z.enum(["minutes", "hours", "days"]).nullish(),
+  anchor: z.string().nullish(),
+  at: z.string().nullish(),
+  start: z.string().nullish(),
+  end: z.string().nullish(),
+  max_runs: z.number().int().positive().nullish(),
+  grace_seconds: z.number().int().positive().nullish(),
+});
+export type AutomationReviewSchedule = z.infer<typeof automationReviewScheduleSchema>;
+
+const automationReviewDeliverToSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("thread") }),
+  z.object({ type: z.literal("notification") }),
+  z.object({
+    type: z.literal("chat"),
+    chat_id: z.string(),
+    label: z.string().nullish(),
+    platform: z.string().nullish(),
+  }),
+]);
+export type AutomationReviewDeliverTo = z.infer<typeof automationReviewDeliverToSchema>;
+
+const automationReviewStateSchema = z.object({
+  label: z.string(),
+  status: z.enum(["active", "disabled"]),
+  schedule: automationReviewScheduleSchema.nullish(),
+  overlap: z.enum(["skip", "queue"]),
+  agent_id: z.string().nullish(),
+  agent_name: z.string().nullish(),
+  thread_policy: z.enum(["home", "dedicated", "new"]).nullish(),
+  instruction: z.string().nullish(),
+  deliver_to: automationReviewDeliverToSchema.nullish(),
+  confirmation_policy: z.enum(["changes", "destructive"]).nullish(),
+});
+export type AutomationReviewState = z.infer<typeof automationReviewStateSchema>;
+
+export const nyxAgentAutomationUpdateReviewSchema = z.object({
+  trigger_id: z.string(),
+  source: z.enum(["schedule", "webhook"]),
+  changed_fields: z.array(z.string()),
+  unchanged_fields: z.array(z.string()),
+  current: automationReviewStateSchema,
+  proposed: automationReviewStateSchema,
+  stale: z.boolean().default(false),
+});
+export type NyxAgentAutomationUpdateReview = z.infer<typeof nyxAgentAutomationUpdateReviewSchema>;
 
 export const nyxAgentAcknowledgementSchema = z.object({
   review_path: z.string().optional(),
@@ -309,6 +387,13 @@ export const nyxAgentAcknowledgementSchema = z.object({
   /** The tool call (turn activity) this card or receipt belongs to. */
   activity_id: z.string().nullish(),
   authored_skill: z.object({ agent_id: z.string(), proposal_id: z.string(), revision: z.number(), skills_revision: z.number() }).nullish(),
+  automation_update: nyxAgentAutomationUpdateReviewSchema.nullish(),
+  machine_context: z.object({
+    agent_id: z.string(),
+    node_id: z.string(),
+    mode: z.string().nullish(),
+    expected_revision: z.number().int(),
+  }).nullish(),
   continuation_owner: z.literal("server").nullish(),
   continuation_receipt_id: z.string().uuid().nullish(),
   trigger_run_id: z.string().nullable().optional(),
@@ -331,16 +416,26 @@ export const nyxAgentAcknowledgementSchema = z.object({
 });
 export type NyxAgentAcknowledgement = z.infer<typeof nyxAgentAcknowledgementSchema>;
 
-/// A pending proxy approval raised by the chat's key; decided through the
-/// ordinary approvals API.
+export const approvalPresentationSchema = z.object({
+  operation: z.string(),
+  target: z.string().nullish(),
+  raw_request: z.string().nullish(),
+  agent_note: z.string().nullish(),
+});
+export type ApprovalPresentationSchema = z.infer<typeof approvalPresentationSchema>;
+
+/// A proxy approval raised by the chat's key. A decision destination can bind
+/// it to the original owner chat instead of the ordinary approvals API.
 export const nyxAgentApprovalSchema = z.object({
+  decision_destination: z.literal("originating_owner_chat").nullish(),
   execution_proposal: executionProposalSchema.nullish(),
-  status: z.enum(["pending", "approved", "rejected", "expired"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "expired", "cancelled"]).optional(),
   review_path: z.string().optional(),
   id: z.string(),
   service_slug: z.string(),
   service_name: z.string(),
   summary: z.string(),
+  presentation: approvalPresentationSchema.nullish(),
   approval_mode: z.enum(["per_request", "grant"]),
   agent_key_prefix: z.string().default(""),
   created_at: z.string(),
@@ -711,12 +806,23 @@ export const assistantAgentCreatedSchema = z.object({
 });
 
 export const ASSISTANT_AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const ASSISTANT_AGENT_RESERVED_NAMES: ReadonlySet<string> = new Set([
+  "user",
+  "nyxbot",
+  "nyxid",
+  "owner",
+  "system",
+]);
 const agentName = z
   .string()
   .trim()
   .regex(
     ASSISTANT_AGENT_NAME,
-    "Use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit",
+    "Use 1 to 32 lowercase letters, digits or hyphens, starting with a letter or digit. Use Display name for other characters or spaces.",
+  )
+  .refine(
+    (value) => !ASSISTANT_AGENT_RESERVED_NAMES.has(value),
+    "That @handle is reserved. Choose another name.",
   );
 const agentDescription = z
   .string()
@@ -857,6 +963,7 @@ export const nyxAgentChannelAgentSchema = z.object({
   gateway_native_phase: z.string().optional(),
   gateway_native_activation: z.string().optional(),
   gateway_native_activation_detail: z.string().optional(),
+  gateway_fallback_reason: z.string().optional(),
   gateway_native_delivery: z.string().optional(),
   discord_intake: discordIntakeSchema.optional(),
   gateway_next_retry_at: z.string().optional(),
@@ -872,6 +979,7 @@ export const nyxAgentChannelAgentSchema = z.object({
   /** Who may talk to the agent in private chats with the bot. */
   private_chats: z.enum(["owner", "everyone"]).catch("owner"),
   private_chat_posts: z.boolean().default(false),
+  listen_only: z.boolean().optional(),
   /** `ok`, `failing`, `interrupted`, or `media_failed`; null before a message is judged. */
   delivery_status: z.string().nullable().default(null),
   delivery_error: z.string().nullable().default(null),
@@ -927,6 +1035,7 @@ export const nyxAgentChannelChatSchema = z.object({
   agent_id: z.string().nullable().default(null),
   /** `all` answers every message; `mention` only mentions and replies. */
   reply_mode: z.enum(["mention", "all"]).catch("mention"),
+  listen_only: z.boolean().nullish(),
   /**
    * Who may talk to the agent: members too, or only the user (private
    * chats: the bot's setting). Groups open once the user has talked there.
@@ -952,6 +1061,7 @@ export const nyxAgentChannelChatUpdatedSchema = z.object({
 });
 export type NyxAgentChannelChatUpdated = z.infer<typeof nyxAgentChannelChatUpdatedSchema>;
 export type NyxAgentChannelChatSettings = Partial<{
+  listen_only: boolean | null;
   threads: "follow" | "off";
   reply_mode: "mention" | "all";
   /** `default` lets members talk once the user has talked there. */

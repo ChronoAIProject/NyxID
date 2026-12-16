@@ -1,260 +1,234 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ArrowRight, Plus, RefreshCw, Search } from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
+import { ChevronRight, Plus, RefreshCw, SlidersHorizontal, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "@tanstack/react-router";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  GroupedList,
-  GroupedRow,
-  GroupedInput,
-  GroupedSelectTrigger,
-} from "@/components/ui/grouped-list";
-import {
-  SegmentedControl,
-  SegmentedControlList,
-  SegmentedControlTrigger,
-  SegmentedControlContent,
-} from "@/components/ui/segmented-control";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectValue,
-} from "@/components/ui/select";
-import { AssistantLinkModal } from "./assistant-link-modals";
-import { WorkspacePageHeader } from "./workspace-page-header";
-import { ManageConnectionModal } from "./manage-connection-modal";
+import { PLUGIN_ICON_TILE, PluginSidePanel } from "./plugin-side-panel";
+import { AssistantButton } from "./ui/button";
+import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
+import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_ROW_PRESS, PLUGIN_CARD, PLUGIN_GRID } from "./ui/surfaces";
 import { ServiceIcon } from "@/components/service-icon";
-import { ServiceCardSummary } from "@/components/shared/service-card-summary";
+import { BrandIcon } from "./brand-icon";
 import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
-import { useCatalog, useKeys } from "@/hooks/use-keys";
-import {
-  useAgentSkills,
-  useAttachLatestSkill,
-  useSetAgentSkills,
-  useSkillSearch,
-} from "@/hooks/use-agent-skills";
-import { useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
-import { agentTitle } from "@/lib/assistant/nyxbot-labels";
-import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
-import {
-  deriveConnectorItems,
-  matchesPluginQuery,
-  type ConnectorCardItem,
-} from "@/lib/assistant/plugins";
+import { useKeys } from "@/hooks/use-keys";
+import { useConnectedCatalog, useModelCatalog, usePluginCatalog } from "@/hooks/use-plugin-catalog";
+import { cn } from "@/lib/utils";
+import { deriveConnectorItems, type ConnectorCardItem } from "@/lib/assistant/plugins";
+import { EmptyNote, PageEnd, PluginSearch, Section } from "./plugin-grid";
 
-interface PluginCardShape {
-  readonly id: string;
-  readonly name: string;
-  readonly initial: string;
-  readonly iconSlug?: string | null;
-  readonly iconUrl?: string | null;
-  readonly description: string;
-  readonly meta: string;
-  readonly added: boolean;
-  readonly disabled?: boolean;
+const SkillsTab = lazy(() => import("./plugin-skills-tab"));
+const ManageConnectionModal = lazy(async () => ({
+  default: (await import("./manage-connection-modal")).ManageConnectionModal,
+}));
+const AssistantLinkModal = lazy(async () => ({
+  default: (await import("./assistant-link-modals")).AssistantLinkModal,
+}));
+
+/** A 30 px icon tile for the connected-app pills and the provider rows. */
+const SMALL_ICON_TILE =
+  "flex size-[30px] shrink-0 items-center justify-center rounded-[9px] border border-line bg-box type-secondary-strong text-muted-foreground";
+
+const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep";
+
+function ConnectorIcon({ item, size }: { readonly item: ConnectorCardItem; readonly size: "xs" | "md" }) {
+  if (item.iconSlug || item.iconUrl) return <BrandIcon slug={item.iconSlug} iconUrl={item.iconUrl} size={size} />;
+  return <>{item.initial}</>;
 }
 
-/** The primary native control covers the card. Secondary controls are siblings
- * above it, so they never nest interactive elements or trigger the primary. */
-function PluginCard({
+type StatusTone = "done" | "ask" | "stop" | "faint";
+
+const STATUS_TONE: Readonly<Record<StatusTone, { text: string; dot: string }>> = {
+  done: { text: "text-done", dot: "bg-done" },
+  ask: { text: "text-ask", dot: "bg-ask-dot" },
+  stop: { text: "text-stop", dot: "bg-stop" },
+  faint: { text: "text-faint", dot: "bg-faint" },
+};
+
+/** "Connected", "Disabled" or the credential check, with its colour, for a connected app. */
+function connectedStatus(item: ConnectorCardItem): { label: string; tone: StatusTone } {
+  const count = item.manageKeyIds?.length ?? 0;
+  const base = item.disabled ? "Disabled" : item.verificationLabel ?? "Connected";
+  const label = count > 1
+    ? translateUi("{{value1}} · {{count}} connections", { value1: translateUi(base), count })
+    : translateUi(base);
+  if (item.disabled) return { label, tone: "faint" };
+  if (!item.verificationLabel) return { label, tone: "done" };
+  const variant = item.verificationVariant;
+  const tone: StatusTone = variant === "success" ? "done" : variant === "warning" ? "ask" : variant === "destructive" ? "stop" : "faint";
+  return { label, tone };
+}
+
+function StatusLabel({ id, label, tone }: { readonly id?: string; readonly label: string; readonly tone: StatusTone }) {
+  return (
+    <span id={id} className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-secondary-emphasis", STATUS_TONE[tone].text)}>
+      <span aria-hidden className={cn("size-[7px] shrink-0 rounded-full", STATUS_TONE[tone].dot)} />
+      {label}
+    </span>
+  );
+}
+
+/** A connected app as a pill. The pill opens its side panel; "Connect your own" sits beside it. */
+function ConnectedPill({
   item,
-  status,
-  actionLabel,
-  onActivate,
-  href,
-  skillAgentId,
-  secondary,
-  add = false,
-  disabled = false,
-}: {
-  readonly item: PluginCardShape;
-  readonly status: string;
-  readonly actionLabel: string;
-  readonly onActivate?: () => void;
-  readonly href?: { slug?: string };
-  readonly skillAgentId?: string;
-  readonly secondary?: ReactNode;
-  readonly add?: boolean;
-  readonly disabled?: boolean;
-}) {
-  useUiTranslation();
-  const controlClass =
-    "absolute inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed";
-  return (
-    <article
-      data-plugin-card=""
-      className="assistant-plugin-card relative flex flex-col gap-3 rounded-xl border border-border/50 bg-card p-4 text-left transition-colors has-[button:not(:disabled):hover]:bg-overlay has-[a:hover]:bg-overlay"
-    >
-      {skillAgentId ? (
-        <Link
-          to="/assistant"
-          search={{ agent: skillAgentId, details: "skills" }}
-          className={controlClass}
-          aria-label={`${actionLabel} ${item.name}`}
-        />
-      ) : href ? (
-        <Link
-          to="/keys"
-          search={{ tab: "services", action: "add-service", ...href }}
-          className={controlClass}
-          aria-label={`${actionLabel} ${item.name}`}
-        />
-      ) : onActivate ? (
-        <button
-          type="button"
-          className={controlClass}
-          aria-label={add ? item.name : `${actionLabel} ${item.name}`}
-          disabled={disabled}
-          onClick={onActivate}
-        />
-      ) : null}
-      <ServiceCardSummary
-        description={item.description}
-        name={item.name}
-        subtitleTitle={status}
-        className="pointer-events-none"
-        icon={
-          add ? <Plus aria-hidden className="size-[1.5em]" /> : item.iconSlug || item.iconUrl ? (
-            <ServiceIcon
-              slug={item.iconSlug}
-              iconUrl={item.iconUrl}
-              size="md"
-            />
-          ) : (
-            item.initial
-          )
-        }
-        subtitle={
-          <>
-            {item.added && !item.disabled ? (
-              <span
-                aria-hidden
-                className="mr-1.5 inline-block size-[0.5em] rounded-full bg-success align-middle"
-              />
-            ) : null}
-            {status}
-          </>
-        }
-      />
-      <div className="pointer-events-none mt-auto flex min-h-8 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-13">
-        <div className="pointer-events-auto relative flex min-w-0 items-center gap-2">
-          {secondary}
-        </div>
-        <span
-          aria-hidden
-          className="flex items-center gap-1 type-row-title"
-        >
-          {actionLabel}
-          {onActivate || href ? <ArrowRight className="size-[1em]" /> : null}
-        </span>
-      </div>
-    </article>
-  );
-}
-
-function SectionHeading({
-  children,
-  actions,
-}: {
-  readonly children: ReactNode;
-  readonly actions?: ReactNode;
-}) {
-  useUiTranslation();
-  return (
-    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
-      <h2 className="type-card-title">{children}</h2>
-      {actions}
-    </div>
-  );
-}
-function CardGrid({ children }: { readonly children: ReactNode }) {
-  useUiTranslation();
-  return <div className="assistant-plugin-grid shell-card-grid grid">{children}</div>;
-}
-function LoadingGrid() {
-  useUiTranslation();
-  return (
-    <div role="status" aria-label={translateUi("Loading the plugin catalog")}>
-      <CardGrid>
-        {Array.from({ length: 6 }, (_, i) => (
-          <Skeleton key={i} className="assistant-plugin-card rounded-xl" />
-        ))}
-      </CardGrid>
-    </div>
-  );
-}
-function ConnectorCard({
-  item,
+  isModel,
   onManage,
   onConnect,
   busy,
 }: {
   readonly item: ConnectorCardItem;
+  readonly isModel: boolean;
   readonly onManage: (id: string) => void;
   readonly onConnect: (slug: string, personal: boolean) => void;
   readonly busy: boolean;
 }) {
   useUiTranslation();
-  const count = item.manageKeyIds?.length ?? 0;
+  const statusId = useId();
+  const status = connectedStatus(item);
   return (
-    <PluginCard
-      item={item}
-      status={
-        item.added
-          ? `${translateUi(item.disabled ? "Disabled" : item.verificationLabel ?? "Connected")} · ${count} ${count === 1 ? "connection" : "connections"}`
-          : item.meta
-      }
-      actionLabel={
-        item.added
-          ? translateUi("Manage")
-          : item.advancedSetupSlug
-            ? translateUi("Advanced setup")
-            : translateUi("Connect")
-      }
-      href={
-        item.advancedSetupSlug ? { slug: item.advancedSetupSlug } : undefined
-      }
-      disabled={!item.added && busy}
-      onActivate={
-        item.added
-          ? () => onManage(item.id)
-          : item.connectSlug
-            ? () => onConnect(item.connectSlug!, false)
-            : undefined
-      }
-      secondary={
-        item.connectOwnSlug ? (
-          <button
-            type="button"
-            disabled={busy}
-            className="min-h-8 type-row-title text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => onConnect(item.connectOwnSlug!, true)}
-          >{translateUi("Connect your own")}</button>
-        ) : undefined
-      }
-    />
+    <div data-plugin-card="" className="flex max-w-full min-w-0 items-center gap-1">
+      <button
+        type="button"
+        aria-label={translateUi("Manage {{value1}}", { value1: item.name })}
+        aria-describedby={statusId}
+        title={item.name}
+        onClick={() => onManage(item.id)}
+        className={cn(
+          "assistant-ui inline-flex h-10 max-w-full min-w-0 cursor-pointer items-center gap-2 rounded-full border border-line bg-box pr-3.5 pl-1.5",
+          "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay-strong active:scale-[0.97] active:duration-100",
+          FOCUS_RING,
+        )}
+      >
+        <span className={SMALL_ICON_TILE}>
+          <ConnectorIcon item={item} size="xs" />
+        </span>
+        <span className="max-w-[170px] min-w-0 truncate type-body text-foreground">{item.name}</span>
+        {isModel ? <span className="shrink-0 type-badge text-faint">{translateUi("AI model")}</span> : null}
+        <StatusLabel id={statusId} label={status.label} tone={status.tone} />
+      </button>
+      {item.connectOwnSlug ? (
+        <AssistantButton
+          variant="text"
+          disabled={busy}
+          onClick={() => onConnect(item.connectOwnSlug!, true)}
+        >{translateUi("Connect your own")}</AssistantButton>
+      ) : null}
+    </div>
   );
 }
-function ConnectorsTab({ query }: { readonly query: string }) {
+
+/** An app to connect: icon, name, how it connects, what it does, and the action at the foot. */
+function BrowseCard({
+  item,
+  onConnect,
+  busy,
+}: {
+  readonly item: ConnectorCardItem;
+  readonly onConnect: (slug: string, personal: boolean) => void;
+  readonly busy: boolean;
+}) {
   useUiTranslation();
+  return (
+    <article data-plugin-card="" className={PLUGIN_CARD}>
+      <div className="flex items-start gap-3">
+        <span className={PLUGIN_ICON_TILE}>
+          <ConnectorIcon item={item} size="md" />
+        </span>
+        <div className="min-w-0">
+          <h3 title={item.name} className="line-clamp-2 break-words type-card-title text-foreground">{item.name}</h3>
+          <p className="type-secondary text-faint">{item.meta}</p>
+        </div>
+      </div>
+      {item.description ? (
+        <p title={item.description} className="line-clamp-2 break-words type-body text-muted-foreground">{item.description}</p>
+      ) : null}
+      <div className="mt-auto flex items-center gap-2 pt-1">
+        {item.advancedSetupSlug ? (
+          <AssistantButton solid variant="quiet" asChild>
+            <Link
+              to="/keys"
+              search={{ tab: "services", action: "add-service", slug: item.advancedSetupSlug }}
+              aria-label={translateUi("Advanced setup {{value1}}", { value1: item.name })}
+            >{translateUi("Advanced setup")}</Link>
+          </AssistantButton>
+        ) : item.connectSlug ? (
+          <AssistantButton
+            solid
+            size="sm"
+            disabled={busy}
+            aria-label={translateUi("Connect {{value1}}", { value1: item.name })}
+            onClick={() => onConnect(item.connectSlug!, false)}
+          >{translateUi("Connect")}</AssistantButton>
+        ) : null}
+      </div>
+    </article>
+  );
+}
+
+function LoadingGrid() {
+  useUiTranslation();
+  return (
+    <div role="status" aria-label={translateUi("Loading the plugin catalog")} className="flex flex-col gap-8">
+      <div className="flex flex-wrap gap-2">
+        {Array.from({ length: 3 }, (_, i) => (
+          <Skeleton key={i} className="h-10 w-44 rounded-full" />
+        ))}
+      </div>
+      <div className={PLUGIN_GRID}>
+        {Array.from({ length: 8 }, (_, i) => (
+          <Skeleton key={i} className="h-[170px] rounded-2xl" />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The row at the foot of Connectors that opens the full service setup. */
+function AdvancedSetupRow() {
+  useUiTranslation();
+  const titleId = useId();
+  const descriptionId = useId();
+  return (
+    <Link
+      to="/keys"
+      search={{ tab: "services", action: "add-service" }}
+      aria-labelledby={titleId}
+      aria-describedby={descriptionId}
+      className={cn(ASSISTANT_BOX, ASSISTANT_ROW_PRESS, "assistant-ui -mt-[22px] flex w-full items-center gap-3.5 rounded-2xl p-4 text-left hover:shadow-lift")}
+    >
+      <span className={PLUGIN_ICON_TILE}>
+        <SlidersHorizontal aria-hidden />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span id={titleId} className="block type-card-title text-foreground">{translateUi("Advanced setup")}</span>
+        <span id={descriptionId} className="block type-body text-muted-foreground">{translateUi("Add a service that isn't listed, using its web address and a key.")}</span>
+      </span>
+      <ChevronRight aria-hidden className="text-faint" />
+    </Link>
+  );
+}
+
+/** A provider row in the model picker: name, a short line under it and a chevron. */
+const PROVIDER_ROW = cn(
+  "assistant-ui flex w-full cursor-pointer items-center gap-3 rounded-xl border border-line px-3.5 py-3 text-left",
+  "transition-[background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay active:scale-[0.985] active:duration-100",
+  "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep disabled:cursor-not-allowed disabled:opacity-35",
+);
+
+function ConnectorsTab() {
+  useUiTranslation();
+  const [query, setQuery] = useState("");
   const keysQuery = useKeys();
-  const catalogQuery = useCatalog();
+  const catalogQuery = usePluginCatalog(query);
+  const connected = useConnectedCatalog(keysQuery.data ?? []);
   const [manageCardId, setManageCardId] = useState<string | null>(null);
   const [connectHref, setConnectHref] = useState<string | null>(null);
   const [modelPicker, setModelPicker] = useState(false);
+  const models = useModelCatalog(modelPicker);
   const createConnect = useCreateAssistantConnectLink();
+  const customDescriptionId = useId();
   function openConnect(slug: string, personal: boolean) {
     if (createConnect.isPending) return;
     void createConnect
@@ -271,12 +245,20 @@ function ConnectorsTab({ query }: { readonly query: string }) {
         );
       });
   }
-  const items = useMemo(
-    () => deriveConnectorItems(keysQuery.data ?? [], catalogQuery.data ?? []),
-    [keysQuery.data, catalogQuery.data],
+  const { added, models: connectedModels } = useMemo(
+    () => deriveConnectorItems(keysQuery.data ?? [], connected.data ?? []),
+    [keysQuery.data, connected.data],
   );
-  const manageItem = items.added.find((item) => item.id === manageCardId);
-  const loadFailed = Boolean(keysQuery.error ?? catalogQuery.error);
+  const modelSlugs = new Set(connectedModels.map((item) => item.iconSlug));
+  const available = useMemo(() => {
+    if (!keysQuery.data) return [];
+    const entries = catalogQuery.data?.pages.flatMap((page) => page.entries) ?? [];
+    // An older replica may ignore the cursor and return its entire catalog.
+    const unique = new Map(entries.map((entry) => [entry.slug, entry]));
+    return deriveConnectorItems(keysQuery.data, [...unique.values()]).available;
+  }, [catalogQuery.data, keysQuery.data]);
+  const manageItem = added.find((item) => item.id === manageCardId);
+  const loadFailed = Boolean(keysQuery.error ?? connected.error ?? catalogQuery.error);
   useEffect(() => {
     if (loadFailed)
       toast.error(translateErrorMessage("Could not load plugins"), {
@@ -285,383 +267,220 @@ function ConnectorsTab({ query }: { readonly query: string }) {
           "The assistant backend did not respond. Showing what has already loaded — retry below.",
       });
   }, [loadFailed]);
-  if (keysQuery.isLoading || catalogQuery.isLoading) return <LoadingGrid />;
-  const searching = Boolean(query.trim());
-  const added = items.added.filter((item) => matchesPluginQuery(item, query));
-  const available = items.available.filter((item) =>
-    matchesPluginQuery(item, query),
-  );
-  const addModel: PluginCardShape = {
-    id: "add-model",
+  if (keysQuery.isLoading) return <LoadingGrid />;
+  const loading = catalogQuery.debouncing || catalogQuery.isLoading;
+  const addModel = {
     name: "Add a model connection",
-    initial: "+",
     description:
       "Use your own provider account or a custom OpenAI-compatible endpoint.",
-    meta: "Model providers",
-    added: false,
+    category: "Models",
   };
-  const showModels = !searching || matchesPluginQuery({ ...addModel, category: "Models" }, query) || items.models.some((item) => matchesPluginQuery(item, query));
-  function cards(rows: readonly ConnectorCardItem[]) {
-    return rows.map((item) => (
-      <ConnectorCard
-        key={item.id}
-        item={item}
-        onManage={setManageCardId}
-        onConnect={openConnect}
-        busy={createConnect.isPending}
-      />
-    ));
-  }
   return (
-    <div className="space-y-7">
+    <div className="flex flex-col gap-8">
       {loadFailed ? (
-        <GroupedList footer={translateUi("Some plugins may be missing until the catalog loads.")}>
-          <GroupedRow asChild interactive>
-            <button
-              type="button"
-              onClick={() => {
-                void keysQuery.refetch();
-                void catalogQuery.refetch();
-              }}
-            >
-              <RefreshCw aria-hidden className="size-[1.125em]" />{translateUi("Retry")}</button>
-          </GroupedRow>
-        </GroupedList>
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-dashed border-line-strong px-4 py-3">
+          <p className="min-w-0 flex-1 type-body text-muted-foreground">{translateUi("Some plugins may be missing until the catalog loads.")}</p>
+          <AssistantButton
+            variant="quiet"
+            onClick={() => {
+              void keysQuery.refetch();
+              if (connected.error) void connected.refetch();
+              if (catalogQuery.isFetchNextPageError) void catalogQuery.fetchNextPage();
+              else void catalogQuery.refetch();
+            }}
+          >
+            <RefreshCw aria-hidden />{translateUi("Retry")}</AssistantButton>
+        </div>
       ) : null}
-      {(added.length > 0 || !searching) && (
-        <section aria-label={translateUi("Connected")}>
-          <SectionHeading>{translateUi("Connected")}</SectionHeading>
-          {added.length ? (
-            <CardGrid>{cards(added)}</CardGrid>
+      <Section title={translateUi("Connected")} count={added.length || undefined}>
+        {added.length ? (
+          <div className="flex flex-wrap gap-2">
+            {added.map((item) => (
+              <ConnectedPill
+                key={item.id}
+                item={item}
+                isModel={Boolean(item.iconSlug && modelSlugs.has(item.iconSlug))}
+                onManage={setManageCardId}
+                onConnect={openConnect}
+                busy={createConnect.isPending}
+              />
+            ))}
+          </div>
+        ) : (
+          <EmptyNote>
+            {loadFailed
+              ? translateUi("Connected services could not be loaded right now.")
+              : translateUi("No connected services yet. Connect one below and your assistant can call it through the NyxID proxy.")}
+          </EmptyNote>
+        )}
+      </Section>
+      <Section title={translateUi("AI models")}>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+          <AssistantButton variant="quiet" onClick={() => setModelPicker(true)}>
+            <Plus aria-hidden />{translateUi("Add a model connection")}</AssistantButton>
+          <span className="type-body text-faint">{translateUi(addModel.description)}</span>
+        </div>
+      </Section>
+      <Section title={translateUi("Find an app")}>
+        <PluginSearch
+          value={query}
+          onChange={setQuery}
+          label={translateUi("Search apps")}
+          placeholder={translateUi("Search apps")}
+        />
+        <div className={PLUGIN_GRID}>
+          {!loading && available.map((item) => (
+            <BrowseCard key={item.id} item={item} onConnect={openConnect} busy={createConnect.isPending} />
+          ))}
+          {(loading || catalogQuery.isFetchingNextPage) && Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-[170px] rounded-2xl" />
+          ))}
+        </div>
+        {!loading && !catalogQuery.isFetching && !catalogQuery.error && keysQuery.data && (
+          !catalogQuery.hasNextPage && !available.length && query.trim() ? (
+            <EmptyNote title={translateUi("No apps match “{{value1}}”", { value1: query.trim() })}>
+              {translateUi("Try a shorter word, or the kind of app, like “email”.")}
+            </EmptyNote>
           ) : (
-            <p className="px-4 py-6 text-14 text-text-tertiary">
-              {loadFailed
-                ? translateUi("Connected services could not be loaded right now.")
-                : translateUi("No connected services yet. Connect one below and your assistant can call it through the NyxID proxy.")}
-            </p>
-          )}
-        </section>
-      )}
-      {showModels && (
-        <section aria-label={translateUi("Models")}>
-          <SectionHeading>{translateUi("Models")}</SectionHeading>
-          <CardGrid>
-            <PluginCard
-              item={addModel}
-              status="Model providers"
-              actionLabel={translateUi("Choose provider")}
-              add
-              onActivate={() => setModelPicker(true)}
-            />
-          </CardGrid>
-        </section>
-      )}
-      {available.length > 0 && (
-        <section aria-label={translateUi("Browse")}>
-          <SectionHeading>{translateUi("Browse")}</SectionHeading>
-          <CardGrid>{cards(available)}</CardGrid>
-        </section>
-      )}
-      {searching &&
-      !added.length &&
-      !available.length &&
-      !showModels ? (
-        <p className="py-12 text-center text-14 text-text-tertiary">{translateUi("No plugins match this search.")}</p>
-      ) : null}
-      <GroupedList>
-        <GroupedRow asChild interactive>
-          <Link to="/keys" search={{ tab: "services", action: "add-service" }}>
-            <span className="flex-1">{translateUi("Advanced setup")}</span>
-            <ArrowRight
-              aria-hidden
-              className="size-[1.125em] text-text-tertiary"
-            />
-          </Link>
-        </GroupedRow>
-      </GroupedList>
-      {manageItem && (
+            <PageEnd more={catalogQuery.hasNextPage} load={() => void catalogQuery.fetchNextPage({ cancelRefetch: false })} />
+          )
+        )}
+      </Section>
+      <AdvancedSetupRow />
+      {manageItem && <Suspense fallback={null}>
         <ManageConnectionModal
+          presentation="panel"
           keyIds={manageItem.manageKeyIds ?? []}
           serviceName={manageItem.name}
+          // The status sits in the panel body; the header says how it connects.
+          subtitle={manageItem.meta}
           iconSlug={manageItem.iconSlug}
           iconUrl={manageItem.iconUrl}
           onClose={() => setManageCardId(null)}
         />
-      )}
-      <Dialog open={modelPicker} onOpenChange={setModelPicker}>
-        <DialogContent className="bg-background sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{translateUi("Add a model connection")}</DialogTitle>
-            <DialogDescription>{translateUi("Use your own provider account or model endpoint.")}</DialogDescription>
-          </DialogHeader>
-          <GroupedList>
-            {items.models.map((item) => (
-              <GroupedRow asChild interactive key={item.id}>
-                <button
-                  type="button"
-                  disabled={createConnect.isPending}
-                  onClick={() => openConnect(item.connectSlug!, true)}
-                >
-                  <ServiceIcon slug={item.iconSlug} size="sm" />
-                  <span className="flex-1">{item.name}</span>
-                  <ArrowRight
-                    aria-hidden
-                    className="size-[1.125em] text-text-tertiary"
-                  />
-                </button>
-              </GroupedRow>
-            ))}
-            <GroupedRow asChild interactive>
-              <Link
-                to="/keys"
-                search={{ tab: "services", action: "add-service" }}
-              >
-                <ServiceIcon slug="custom" size="sm" />{translateUi("Custom OpenAI-compatible endpoint")}<ArrowRight
-                  aria-hidden
-                  className="ml-auto size-[1.125em] text-text-tertiary"
-                />
-              </Link>
-            </GroupedRow>
-          </GroupedList>
-        </DialogContent>
-      </Dialog>
-      <AssistantLinkModal
-        href={connectHref}
-        onClose={() => setConnectHref(null)}
-      />
-    </div>
-  );
-}
-
-/** The agent whose skills the tab manages: NyxBot unless the owner picks another. */
-function SkillAgentPicker({
-  agents,
-  value,
-  onChange,
-}: {
-  readonly agents: readonly AssistantAgent[];
-  readonly value: string;
-  readonly onChange: (id: string) => void;
-}) {
-  useUiTranslation();
-  return (
-    <GroupedList>
-      <GroupedRow
-        title={translateUi("Agent")}
-        accessory={
-          <Select value={value} onValueChange={onChange}>
-            <GroupedSelectTrigger aria-label={translateUi("Agent for skills")}>
-              <SelectValue placeholder={translateUi("Choose an agent")} />
-            </GroupedSelectTrigger>
-            <SelectContent>
-              {agents.map((agent) => (
-                <SelectItem key={agent.id} value={agent.id}>
-                  {agentTitle(agent)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+      </Suspense>}
+      <PluginSidePanel
+        open={modelPicker}
+        onOpenChange={setModelPicker}
+        icon={
+          <span className={PLUGIN_ICON_TILE}>
+            <Sparkles aria-hidden className="size-5 text-violet-deep" />
+          </span>
         }
-      />
-    </GroupedList>
-  );
-}
-
-function SkillsTab({
-  query,
-  agentId: initialAgentId,
-}: {
-  readonly query: string;
-  readonly agentId?: string;
-}) {
-  useUiTranslation();
-  const agents = useNyxBotAgents();
-  // Destroyed agents and agents the owner cannot maintain keep their skills.
-  const manageable = (agents.data?.agents ?? []).filter(
-    (agent) => agent.status !== "destroyed" && agent.can_maintain !== false,
-  );
-  const [chosen, setChosen] = useState(initialAgentId ?? "");
-  const agent =
-    manageable.find((item) => item.id === chosen) ??
-    manageable.find((item) => item.kind === "nyxbot") ??
-    manageable[0];
-  const agentId = agent?.id ?? "";
-  const search = useSkillSearch(query.trim(), 1);
-  const attached = useAgentSkills(agentId);
-  const detach = useSetAgentSkills(agentId);
-  const attach = useAttachLatestSkill(agentId);
-  const pins = attached.data?.skills ?? [];
-  const busy = !attached.data || detach.isPending || attach.isPending;
-  const full = pins.length >= 16;
-  const items: PluginCardShape[] = (search.data?.items ?? []).map((skill) => ({
-    id: skill.id,
-    name: skill.name,
-    initial: skill.name.slice(0, 2).toUpperCase(),
-    description: skill.description,
-    meta: "Ornn catalog",
-    added: pins.some((pin) => pin.skill_id === skill.id),
-  }));
-  const errors = [
-    agents.error,
-    attached.error,
-    search.error,
-    attach.error,
-    detach.error,
-  ].filter((error): error is Error => Boolean(error));
-
-  function card(item: PluginCardShape) {
-    return (
-      <PluginCard
-        key={item.id}
-        item={item}
-        status={item.added ? "Attached" : "Ornn catalog"}
-        disabled={busy || full}
-        actionLabel={item.added ? translateUi("View") : translateUi("Attach")}
-        skillAgentId={item.added ? agentId : undefined}
-        onActivate={
-          item.added
-            ? undefined
-            : () => {
-                if (busy || !attached.data) return;
-                if (full) {
-                  toast.info(
-                    translateUi("This agent already has 16 skills. Detach one first."),
-                  );
-                  return;
-                }
-                attach.mutate({ skillId: item.id, current: attached.data });
-              }
-        }
-      />
-    );
-  }
-
-  return (
-    <div className="space-y-5">
-      {agents.isPending ? (
-        <Skeleton className="h-8 w-[300px]" />
-      ) : manageable.length === 0 && !agents.error ? (
-        <p className="text-14 text-muted-foreground">{translateUi("No agent you can maintain is available.")}</p>
-      ) : agent ? (
-        <SkillAgentPicker
-          agents={manageable}
-          value={agent.id}
-          onChange={setChosen}
-        />
-      ) : null}
-      {errors.map((error, index) => (
-        <p key={index} role="alert" className="text-14 text-destructive">
-          {error.message}
-        </p>
-      ))}
-      {agent && attached.data ? (
-        <GroupedList
-          title={translateUi("Attached to {{value1}} · {{value2}}/16", { value1: agentTitle(agent), value2: pins.length })}
-          footer={
-            <>
-              <p>{translateUi("Versions, tests and edits live in the agent's settings.")}</p>
-              {full ? (
-                <p>{translateUi("This agent already has 16 skills. Detach one first.")}</p>
-              ) : null}
-            </>
-          }
-        >
-          {pins.length ? (
-            pins.map((pin) => (
-              <GroupedRow
-                key={pin.skill_id}
-                title={pin.name}
-                description={pin.disabled ? translateUi("Disabled") : undefined}
-                accessory={
-                  <>
-                    <span>{pin.version}</span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() =>
-                        detach.mutate({
-                          expected_revision: attached.data.revision,
-                          skills: pins.filter(
-                            (item) => item.skill_id !== pin.skill_id,
-                          ),
-                        })
-                      }
-                    >{translateUi("Detach {{value1}}", { value1: pin.name })}</Button>
-                  </>
-                }
-              />
-            ))
-          ) : (
-            <GroupedRow
-              title={translateUi("No skills attached")}
-              description={translateUi("Search the catalog to attach one.")}
-            />
+        title={translateUi("Add a model connection")}
+        description={translateUi("Use your own provider account or model endpoint.")}
+      >
+        <ul className="flex flex-col gap-2">
+          {models.isLoading && <li><Skeleton className="h-12 rounded-xl" /></li>}
+          {models.error && (
+            <li>
+              <AssistantButton variant="quiet" onClick={() => void models.refetch()}>
+                <RefreshCw aria-hidden />{translateUi("Retry")}
+              </AssistantButton>
+            </li>
           )}
-        </GroupedList>
-      ) : null}
-      {!query.trim() && !items.length ? (
-        <GroupedList>
-          <GroupedRow
-            title={translateUi("Find a skill")}
-            description={translateUi("Search by name or workflow to explore the Ornn catalog.")}
-          />
-        </GroupedList>
-      ) : null}
-      {query.trim() && items.length === 0 && search.data ? (
-        <p className="py-14 text-center text-13 text-text-tertiary">{translateUi("No plugins match this search.")}</p>
-      ) : null}
-      {items.length > 0 && (
-        <div>
-          <SectionHeading>{translateUi("Ornn catalog")}</SectionHeading>
-          <CardGrid>{items.map(card)}</CardGrid>
-        </div>
-      )}
+          {deriveConnectorItems([], models.data ?? []).models.map((item) => (
+            <li key={item.id}>
+              <ModelProviderRow
+                item={item}
+                disabled={createConnect.isPending}
+                onChoose={() => openConnect(item.connectSlug!, true)}
+              />
+            </li>
+          ))}
+          <li>
+            <Link
+              to="/keys"
+              search={{ tab: "services", action: "add-service" }}
+              aria-label={translateUi("Custom OpenAI-compatible endpoint")}
+              aria-describedby={customDescriptionId}
+              className={PROVIDER_ROW}
+            >
+              <span className={SMALL_ICON_TILE}>
+                <ServiceIcon slug="custom" size="xs" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-15 text-foreground">{translateUi("Custom OpenAI-compatible endpoint")}</span>
+                <span id={customDescriptionId} className="block type-secondary text-faint">{translateUi("Any service that works like OpenAI. You'll need its web address and a key.")}</span>
+              </span>
+              <ChevronRight aria-hidden className="text-faint" />
+            </Link>
+          </li>
+        </ul>
+      </PluginSidePanel>
+      {connectHref && <Suspense fallback={null}>
+        <AssistantLinkModal href={connectHref} onClose={() => setConnectHref(null)} />
+      </Suspense>}
     </div>
+  );
+}
+
+function ModelProviderRow({
+  item,
+  disabled,
+  onChoose,
+}: {
+  readonly item: ConnectorCardItem;
+  readonly disabled: boolean;
+  readonly onChoose: () => void;
+}) {
+  useUiTranslation();
+  const descriptionId = useId();
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={item.name}
+      aria-describedby={item.description ? descriptionId : undefined}
+      onClick={onChoose}
+      className={PROVIDER_ROW}
+    >
+      <span className={SMALL_ICON_TILE}>
+        <BrandIcon slug={item.iconSlug} iconUrl={item.iconUrl} size="xs" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-15 text-foreground">{item.name}</span>
+        {item.description ? (
+          <span id={descriptionId} className="line-clamp-2 type-secondary text-faint">{item.description}</span>
+        ) : null}
+      </span>
+      <ChevronRight aria-hidden className="text-faint" />
+    </button>
   );
 }
 
 export function PluginsView({ agentId }: { readonly agentId?: string } = {}) {
   useUiTranslation();
   const [tab, setTab] = useState("connector");
-  const [query, setQuery] = useState("");
   return (
-    <div className="shell-page-stack pb-4">
-      <WorkspacePageHeader
-        title={translateUi("Plugins")}
-        description={translateUi("Connect your services and model accounts. Add skills to teach your assistant new workflows.")}
-      />
-      <SegmentedControl
-        value={tab}
-        onValueChange={setTab}
-        className="space-y-6"
-      >
-        <SegmentedControlList aria-label={translateUi("Plugin type")} className="max-w-80">
-          <SegmentedControlTrigger value="connector">{translateUi("Connectors")}</SegmentedControlTrigger>
-          <SegmentedControlTrigger value="skill">{translateUi("Skills")}</SegmentedControlTrigger>
-        </SegmentedControlList>
-        <GroupedList className="max-w-2xl">
-          <GroupedRow leading={<Search aria-hidden />}>
-            <Search
-              aria-hidden
-              className="size-[1.125em] shrink-0 text-text-tertiary"
-            />
-            <GroupedInput
-              className="min-w-0 flex-1"
-              aria-label={translateUi("Search plugins")}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder={translateUi("Search the catalog...")}
-            />
-          </GroupedRow>
-        </GroupedList>
-        <SegmentedControlContent value="connector">
-          <ConnectorsTab query={query} />
-        </SegmentedControlContent>
-        <SegmentedControlContent value="skill">
-          <SkillsTab query={query} agentId={agentId} />
-        </SegmentedControlContent>
-      </SegmentedControl>
+    <div className={cn(ASSISTANT_PAGE_WIDTH, "pt-2.5 pb-4")}>
+      <header className="mb-8">
+        <p className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+          {translateUi("Workspace · Plugins")}
+        </p>
+        <h1 className="type-assistant-headline text-foreground">
+          {translateUi("The apps NyxBot")} <em>{translateUi("works in")}</em>.
+        </h1>
+        <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
+          {translateUi("Connect your services and model accounts. Add skills to teach your assistant new workflows.")}
+        </p>
+      </header>
+      <AssistantTabs value={tab} onValueChange={setTab}>
+        <div className="mb-6">
+          <AssistantTabList aria-label={translateUi("Plugin type")}>
+            <AssistantTab value="connector">{translateUi("Connectors")}</AssistantTab>
+            <AssistantTab value="skill">{translateUi("Skills")}</AssistantTab>
+          </AssistantTabList>
+        </div>
+        <AssistantTabPanel value="connector">
+          <ConnectorsTab />
+        </AssistantTabPanel>
+        <AssistantTabPanel value="skill">
+          <Suspense fallback={<LoadingGrid />}>
+            <SkillsTab agentId={agentId} />
+          </Suspense>
+        </AssistantTabPanel>
+      </AssistantTabs>
     </div>
   );
 }

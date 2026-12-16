@@ -3,9 +3,9 @@ use crate::models::usage_meter::{UsageFunding, UsageMeterRow};
 use mongodb::bson::Document;
 use uuid::Uuid;
 
-const OWNER: &str = "machine-owner";
-const WALLET: &str = "machine-wallet";
-const SKU: &str = "remote-machine-runtime";
+const OWNER: &str = "runtime-owner";
+const WALLET: &str = "runtime-wallet";
+const SKU: &str = "sandbox-runtime";
 const RATE_PICO: i64 = 40_000_000;
 
 fn credits(seconds: i64) -> Credits {
@@ -14,9 +14,10 @@ fn credits(seconds: i64) -> Credits {
 
 fn layer(seconds: i64) -> LayerReservation {
     LayerReservation {
+        country_tax_required: false,
         layer: BillingLayer::Platform,
-        metric: BillingMetric::MachineRunningSeconds,
-        lago_metric_code: "remote_machine_running_seconds_version_one".into(),
+        metric: BillingMetric::SandboxCpuMillisSeconds,
+        lago_metric_code: "sandbox_cpu_millis_seconds_version_one".into(),
         estimated_quantity: seconds,
         credits_per_unit_micros: 40,
         credits_per_unit_pico: Some(RATE_PICO),
@@ -29,13 +30,13 @@ fn layer(seconds: i64) -> LayerReservation {
 }
 
 #[test]
-fn machine_funding_requires_a_finite_distinct_positive_reservation() {
-    let candidates = MachineFundingCandidates {
+fn runtime_funding_requires_a_finite_distinct_positive_reservation() {
+    let candidates = RuntimeFundingCandidates {
         owner_id: OWNER.into(),
         service_id: None,
         service_slug: SKU.into(),
         periods: vec![],
-        metric: BillingMetric::MachineRunningSeconds,
+        metric: BillingMetric::SandboxCpuMillisSeconds,
         maximum_quantity: MAX_RUNTIME_WINDOW_SECONDS,
     };
     assert!(validate_layer(OWNER, &candidates, &layer(300)).is_ok());
@@ -92,7 +93,7 @@ async fn fixture(name: &str, balance_seconds: i64) -> mongodb::Database {
 async fn benefits(db: &mongodb::Database) {
     let now = bson::DateTime::now();
     for (id, metric, quantity) in [
-        ("matching", "machine_running_seconds", 2_i64),
+        ("matching", "sandbox_cpu_millis_seconds", 2_i64),
         ("voice", "voice_seconds", 100_i64),
     ] {
         db.collection::<Document>(ALLOWANCES)
@@ -144,7 +145,17 @@ fn row(id: &str, reservation: &BillingReservation) -> UsageMeterRow {
 }
 
 async fn reserve(db: &mongodb::Database, seconds: i64, id: &str) -> AppResult<BillingReservation> {
-    let candidates = prepare_machine_window_funding(db, OWNER, None, SKU, Utc::now()).await?;
+    let candidates = prepare_sandbox_window_funding(
+        db,
+        OWNER,
+        None,
+        SKU,
+        BillingMetric::SandboxCpuMillisSeconds,
+        1,
+        MAX_RUNTIME_WINDOW_SECONDS,
+        Utc::now(),
+    )
+    .await?;
     reserve_prepared(db, seconds, id, candidates).await
 }
 
@@ -152,7 +163,7 @@ async fn reserve_prepared(
     db: &mongodb::Database,
     seconds: i64,
     id: &str,
-    candidates: MachineFundingCandidates,
+    candidates: RuntimeFundingCandidates,
 ) -> AppResult<BillingReservation> {
     let mut session = db.client().start_session().await?;
     let db = db.clone();
@@ -161,7 +172,7 @@ async fn reserve_prepared(
         .start_transaction()
         .and_run2(async move |session| {
             let result: AppResult<BillingReservation> = async {
-                let reservation = reserve_machine_window_in_session(
+                let reservation = reserve_runtime_window_in_session(
                     &db,
                     session,
                     OWNER,
@@ -283,9 +294,18 @@ async fn concurrent_machine_and_service_reservations_conserve_shared_balance() {
     // Nineteen funded slots for twenty contenders guarantees both consumer
     // classes commit, regardless of which class reaches MongoDB first.
     let db = fixture("machine_p3_race", 190).await;
-    let candidates = prepare_machine_window_funding(&db, OWNER, None, SKU, Utc::now())
-        .await
-        .unwrap();
+    let candidates = prepare_sandbox_window_funding(
+        &db,
+        OWNER,
+        None,
+        SKU,
+        BillingMetric::SandboxCpuMillisSeconds,
+        1,
+        MAX_RUNTIME_WINDOW_SECONDS,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(20));
     let tasks = (0..20).map(|index| {
         let db = db.clone();
@@ -339,9 +359,18 @@ async fn concurrent_machine_and_service_reservations_conserve_shared_grant() {
         )
         .await
         .unwrap();
-    let candidates = prepare_machine_window_funding(&db, OWNER, None, SKU, Utc::now())
-        .await
-        .unwrap();
+    let candidates = prepare_sandbox_window_funding(
+        &db,
+        OWNER,
+        None,
+        SKU,
+        BillingMetric::SandboxCpuMillisSeconds,
+        1,
+        MAX_RUNTIME_WINDOW_SECONDS,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
     let tasks = (0..4).map(|index| {
         let db = db.clone();
@@ -524,7 +553,7 @@ async fn machine_settlement_honors_expired_holds_and_never_spends_new_benefits()
         .update_one(
             doc! { "_id": "voice" },
             doc! {
-                "$set": { "metric": "machine_running_seconds" },
+                "$set": { "metric": "sandbox_cpu_millis_seconds" },
             },
         )
         .await

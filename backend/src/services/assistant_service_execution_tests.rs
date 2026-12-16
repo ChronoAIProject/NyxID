@@ -68,6 +68,7 @@ async fn catalog(f: &Fixture) -> String {
     let mut row = test_utils::test_auto_connected_catalog_service();
     row.inference = Some(crate::models::downstream_service::ServiceInference {
         wire_protocol: crate::models::downstream_service::InferenceWireProtocol::OpenaiCompletions,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,
@@ -987,6 +988,7 @@ fn guest_model_2121_absent_preconditions_preserve_route_fingerprint() {
     service.id = "test-model-catalog".into();
     service.inference = Some(ServiceInference {
         wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+        accepts_own_keys: true,
         model_list: true,
         realtime: false,
         voice: None,

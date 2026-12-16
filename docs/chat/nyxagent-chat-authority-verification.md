@@ -8,10 +8,10 @@ previous engine and review-round changes remain in the worktree.
 
 | File | Change |
 | --- | --- |
-| `backend/src/models/assistant_acknowledgement.rs` | New persistent acknowledgement record, BSON timestamps and redacted Debug. |
-| `backend/src/models/assistant_agent_credential.rs` | Conversation identity on encrypted credential rows; legacy compatibility. |
-| `backend/src/models/assistant_conversation.rs` | Ask/Full access mode with Ask default for legacy documents. |
-| `backend/src/models/mod.rs` | Register the acknowledgement model. |
+| `nyxid-core/src/models/assistant_acknowledgement.rs` | New persistent acknowledgement record, BSON timestamps and redacted Debug. |
+| `nyxid-core/src/models/assistant_agent_credential.rs` | Conversation identity on encrypted credential rows; legacy compatibility. |
+| `nyxid-core/src/models/assistant_conversation.rs` | Ask/Full access mode with Ask default for legacy documents. |
+| `nyxid-core/src/models/mod.rs` | Register the acknowledgement model. |
 | `backend/src/services/assistant_acknowledgement_service.rs` | Transactional requests and decisions, permission grants, denial retention, expiry, canonical digests and one-time action consumption. |
 | `backend/src/services/assistant_account_tools.rs` | Closed 22-tool native account inventory, schemas, owner checks, safe projections, service dispatch, mode gates and audits. |
 | `backend/src/services/assistant_access_mode_service.rs` | Atomic mode/key changes, live-turn refusal, retained individual grants and mode audit. |

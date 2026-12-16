@@ -5,7 +5,7 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { rememberBillingCheckout } from "@/lib/billing-checkout-return";
 import { useAuthStore } from "@/stores/auth-store";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -44,31 +44,57 @@ export function BillingTopUpHistory({
   useUiTranslation();
   const [period, setPeriod] = useState<BillingUsagePeriod>("30d");
   return (
-    <TopUpHistory
-      key={`${ownerId ?? "personal"}:${period}`}
-      period={period}
-      onPeriod={setPeriod}
-      ownerId={ownerId}
-      presentation={presentation}
-    />
+    <Card className="topup-history-card">
+      <CardHeader className="history-heading">
+        <div>
+          <CardTitle>{translateUi(BILLING_FIELD_LABELS.topupHistory)}</CardTitle>
+          <p className="mt-1 text-14 text-muted-foreground">{translateUi("Payments, their status, and downloadable receipts.")}</p>
+        </div>
+        <Select
+          value={period}
+          onValueChange={(value) => setPeriod(value as BillingUsagePeriod)}
+        >
+          <SelectTrigger
+            aria-label={translateUi("Top-up history period")}
+            className="w-[148px]"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {Object.entries(periods).map(([key, label]) => (
+              <SelectItem key={key} value={key}>
+                {translateUi(label)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </CardHeader>
+      <TopUpHistoryRows
+        key={`${ownerId ?? "personal"}:${period}`}
+        period={period}
+        ownerId={ownerId}
+        presentation={presentation}
+      />
+    </Card>
   );
 }
 
-function TopUpHistory({
+function TopUpHistoryRows({
   period,
-  onPeriod,
   ownerId,
   presentation,
 }: {
   period: BillingUsagePeriod;
   ownerId?: string;
   presentation: "page" | "panel";
-  onPeriod: (period: BillingUsagePeriod) => void;
 }) {
   useUiTranslation();
   const actorId = useAuthStore((state) => state.user?.id);
   const [page, setPage] = useState(1);
   const historyQuery = useTopUpHistory(page, 10, period, ownerId);
+  const results = (body: ReactNode) => (
+    <CardContent aria-busy={historyQuery.isFetching}>{body}</CardContent>
+  );
   const visible = historyQuery.data?.topups ?? [];
   const total = historyQuery.data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / 10));
@@ -86,9 +112,9 @@ function TopUpHistory({
       );
     }
   }
-  if (historyQuery.isLoading) return <Skeleton className="h-[200px] w-full" />;
+  if (historyQuery.isLoading) return results(<Skeleton className="h-[200px] w-full" />);
   if (historyQuery.isError)
-    return (
+    return results(
       <ErrorBanner
         message={translateUi("Failed to load top-up history.")}
         onRetry={() => void historyQuery.refetch()}
@@ -183,36 +209,8 @@ function TopUpHistory({
           )}
         </>;
   };
-  return (
-    <Card className="topup-history-card">
-      <CardHeader className="history-heading">
-        <div>
-          <CardTitle>{translateUi(BILLING_FIELD_LABELS.topupHistory)}</CardTitle>
-          <p className="mt-1 text-14 text-muted-foreground">{translateUi("Payments, their status, and downloadable receipts.")}</p>
-        </div>
-        <Select
-          value={period}
-          onValueChange={(value) => {
-            onPeriod(value as BillingUsagePeriod);
-            setPage(1);
-          }}
-        >
-          <SelectTrigger
-            aria-label={translateUi("Top-up history period")}
-            className="w-[148px]"
-          >
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {Object.entries(periods).map(([key, label]) => (
-              <SelectItem key={key} value={key}>
-                {label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </CardHeader>
-      <CardContent>
+  return results(
+      <>
         <div className="topup-desktop overflow-hidden rounded-lg border border-border">
           <Table>
             <TableHeader>
@@ -322,7 +320,6 @@ function TopUpHistory({
             </div>
           </div>
         )}
-      </CardContent>
-    </Card>
+      </>
   );
 }

@@ -513,7 +513,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "Local cleanup deletes assistant_agents owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
+        why: "Local cleanup deletes assistant_agents including guest_handoff settings and health owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
     },
     Entry {
         collection: "assistant_analytics_settings",
@@ -836,12 +836,12 @@ pub static ENTRIES: &[Entry] = &[
         why: "assistant_onboarding stores the person-owned assistant onboarding record keyed by _id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
-        collection: "assistant_profile_routes",
-        owner: OwnerSelector::NotPersonal,
-        erasure: Erasure::NotPersonal("shared or coordination record"),
-        export: Export::Excluded(ExclusionReason::NotPersonal),
-        export_selector: ExportSelector::None,
-        why: "assistant_profile_routes is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+        collection: "assistant_model_policies",
+        owner: OwnerSelector::Fields(&["_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("_id"),
+        why: "assistant_model_policies keys person overrides by owner UUID for export and erasure. Global and organization overrides use disjoint keys and retain administrator attribution.",
     },
     Entry {
         collection: "assistant_resources",
@@ -1141,7 +1141,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::NotPersonal("singleton billing recovery coordination"),
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "billing_stuck_request_recovery stores the fixed ordinary singleton id, cursor_0/cursor_1/cursor_2 as opaque usage-meter row ids, next_source as a rotating source index, aggregate ended_requests/ended_rows counters, and last_ended_at; it has no person, owner, wallet, or request identifiers and no financial amounts.",
+        why: "billing_stuck_request_recovery stores ordinary recovery cursors and totals plus the platform model write-off serialization clock and aggregate counts and credits. Neither singleton contains person, owner, wallet, or request identifiers.",
     },
     Entry {
         collection: "billing_tax_profiles",
@@ -1229,6 +1229,22 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Section("billing"),
         export_selector: ExportSelector::Person("owner_id"),
         why: "billing_invoice_fx_snapshots retains invoice identity and exact numeric USD/SGD presentation and correction history; no mutable buyer or seller details.",
+    },
+    Entry {
+        collection: "billing_country_tax_states",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("billing"),
+        export_selector: ExportSelector::Person("owner_id"),
+        why: "billing_country_tax_states retains prospective owner-scoped ISO country readiness and provider-operation metadata; deleted on erasure or organization deletion, with no buyer names, address, UEN or GST ID.",
+    },
+    Entry {
+        collection: "billing_lago_customer_claims",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "billing_lago_customer_claims contains only transient common per-owner outbound profile/country coordination and is deleted on erasure or organization deletion.",
     },
     Entry {
         collection: "billing_profiles",
@@ -1364,7 +1380,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("channels"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "channel_bots stores the person-owned channel bots record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "channel_bots stores the person-owned channel bot and guest_handoff_serial quota fence keyed by user_id. Local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "channel_connect_links",
@@ -1987,14 +2003,6 @@ pub static ENTRIES: &[Entry] = &[
         why: "machine_desktops: Person-owned Machine session, setup, update or consent metadata is keyed by user_id and removed by the explicit local inventory after admission closes.",
     },
     Entry {
-        collection: "machine_effect_outbox",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::MachineLifecycle),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_effect_outbox is retained as MachineLifecycle evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
         collection: "machine_external_grants",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::Retained(RetainedCategory::MachineLifecycle),
@@ -2019,28 +2027,12 @@ pub static ENTRIES: &[Entry] = &[
         why: "machine_jobs retains signed Machine authority, execution, cleanup or investigation evidence under the existing Machine lifecycle; personal erasure does not assert its destruction.",
     },
     Entry {
-        collection: "machine_lifecycle_events",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::MachineLifecycle),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_lifecycle_events is retained as MachineLifecycle evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
         collection: "machine_oauth_consent_requests",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
         why: "machine_oauth_consent_requests: Person-owned Machine session, setup, update or consent metadata is keyed by user_id and removed by the explicit local inventory after admission closes.",
-    },
-    Entry {
-        collection: "machine_operations",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::MachineLifecycle),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_operations is retained as MachineLifecycle evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
         collection: "machine_orphan_inventory",
@@ -2059,44 +2051,12 @@ pub static ENTRIES: &[Entry] = &[
         why: "machine_revocations retains signed Machine authority, execution, cleanup or investigation evidence under the existing Machine lifecycle; personal erasure does not assert its destruction.",
     },
     Entry {
-        collection: "machine_runtime_heads",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_runtime_heads is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
-        collection: "machine_runtime_intervals",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_runtime_intervals is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
-        collection: "machine_runtime_quotes",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_runtime_quotes is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
         collection: "machine_runtime_rates",
         owner: OwnerSelector::Fields(&["owner_id"]),
         erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
         why: "machine_runtime_rates is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
-        collection: "machine_runtime_runs",
-        owner: OwnerSelector::Fields(&["owner_id"]),
-        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
-        export: Export::Excluded(ExclusionReason::RetainedRecord),
-        export_selector: ExportSelector::None,
-        why: "machine_runtime_runs is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
         collection: "machine_separation_compatibility",
@@ -2137,14 +2097,6 @@ pub static ENTRIES: &[Entry] = &[
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
         why: "managed_executions is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
-    },
-    Entry {
-        collection: "managed_machine_bootstrap_deliveries",
-        owner: OwnerSelector::NotPersonal,
-        erasure: Erasure::NotPersonal("shared or coordination record"),
-        export: Export::Excluded(ExclusionReason::NotPersonal),
-        export_selector: ExportSelector::None,
-        why: "managed_machine_bootstrap_deliveries is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
         collection: "managed_machines",
@@ -2294,7 +2246,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "nyxbot_events stores the person-owned nyxbot events record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "nyxbot_events includes guest_handoff metadata receipts keyed by user_id. Local cleanup removes the event and receipt together after the erasure admission fence.",
     },
     Entry {
         collection: "nyxbot_gateway_releases",
@@ -2767,6 +2719,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "platform_manager_ingress_receipts: PlatformManagerIngress contains opaque sender, execution payer and recovery identities. Non-TTL admission receipts fence replay and pending delivery; they contain no message body and survive as restricted access/recovery bookkeeping.",
     },
     Entry {
+        collection: "gemini_call_signatures",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::SecretMaterial),
+        export_selector: ExportSelector::None,
+        why: "gemini_call_signatures holds private provider continuation state for the acting person. Account erasure deletes it and exports exclude the secret.",
+    },
+    Entry {
         collection: "platform_model_attempts",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("platform-wide configuration or coordination"),
@@ -3139,12 +3099,76 @@ pub static ENTRIES: &[Entry] = &[
         why: "sandbox_billing_windows is retained as FinancialBilling evidence because deleting it would change shared, financial, lifecycle, or erasure accountability; only permitted opaque attribution remains.",
     },
     Entry {
+        collection: "sandbox_prepaid_policies_v1",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("shared policy configuration"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "sandbox_prepaid_policies_v1 holds versioned Sandbox-wide prepaid policy without owner identifiers.",
+    },
+    Entry {
         collection: "sandbox_rate_cards",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared or coordination record"),
         export: Export::Excluded(ExclusionReason::NotPersonal),
         export_selector: ExportSelector::None,
         why: "sandbox_rate_cards is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
+    },
+    Entry {
+        collection: "sandbox_usage_applications_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_applications_v1 retains deduplication and settlement evidence for applied metrics.",
+    },
+    Entry {
+        collection: "sandbox_usage_completeness_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_completeness_v1 retains immutable producer coverage proofs and their validation receipts.",
+    },
+    Entry {
+        collection: "sandbox_usage_events_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_events_v1 retains exact producer event bytes and their durable custody receipts.",
+    },
+    Entry {
+        collection: "sandbox_usage_fact_heads_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_fact_heads_v1 retains correction lineage and pinned prices for applied facts.",
+    },
+    Entry {
+        collection: "sandbox_usage_policy_epochs_v1",
+        owner: OwnerSelector::Fields(&["account_ref"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_policy_epochs_v1 retains immutable prospective billing cutoffs and evidence fences.",
+    },
+    Entry {
+        collection: "sandbox_usage_streams_v1",
+        owner: OwnerSelector::Fields(&["owner_id"]),
+        erasure: Erasure::Retained(RetainedCategory::FinancialBilling),
+        export: Export::Excluded(ExclusionReason::RetainedRecord),
+        export_selector: ExportSelector::None,
+        why: "sandbox_usage_streams_v1 retains validated owner bindings and the custody and validation positions.",
+    },
+    Entry {
+        collection: "saved_login_create_receipts",
+        owner: OwnerSelector::Fields(&["user_id", "actor_user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "saved_login_create_receipts links a short-lived create attempt to its owner and acting person. Bounded erasure removes it after the corresponding admission fence closes.",
     },
     Entry {
         collection: "saved_logins",
@@ -4055,13 +4079,19 @@ mod tests {
                     .entry(captures[1].to_owned())
                     .or_default()
                     .insert(captures[2].to_owned());
-                if let Some(stem) = std::path::Path::new(label)
+                if let Some((_, module)) = label.rsplit_once("/models/")
+                    && let Some(module) = module.strip_suffix(".rs")
+                {
+                    let module = module.replace('/', "::");
+                    global
+                        .entry(format!("crate::models::{module}::{}", &captures[1]))
+                        .or_default()
+                        .insert(captures[2].to_owned());
+                } else if let Some(stem) = std::path::Path::new(label)
                     .file_stem()
                     .and_then(|s| s.to_str())
                 {
-                    let module = if label.contains("/models/") {
-                        "models"
-                    } else if label.contains("/services/") {
+                    let module = if label.contains("/services/") {
                         "services"
                     } else {
                         "src"
@@ -4298,6 +4328,11 @@ mod tests {
             }
         }
         gather(&root, &registry, &mut files);
+        gather(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src"),
+            &registry,
+            &mut files,
+        );
         let source_seen = scan_collection_calls(&files)
             .unwrap_or_else(|errors| panic!("unresolved production collection calls: {errors:?}"));
         let registered: BTreeSet<String> = ENTRIES
@@ -4955,7 +4990,7 @@ mod tests {
 
     #[test]
     fn persisted_history_actor_shapes_and_redaction_registry_are_complete() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src/models");
         let structures = regex::Regex::new(r"(?s)pub struct (\w+)\s*\{(.*?)\n\}").unwrap();
         let fields = regex::Regex::new(
             r"(?m)^\s*pub\s+(\w+):[^\n]*\b(HistoryActor|HistoryContext|ServiceChangeSummary)\b",
@@ -5421,30 +5456,68 @@ mod tests {
         }
     }
 
+    const MODEL_FIELD_PATTERN: &str =
+        r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:";
+
     #[test]
-    fn every_personal_owner_selector_names_a_model_or_document_field() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models");
-        let mut fields = BTreeSet::new();
-        let field_regex =
-            regex::Regex::new(r"(?m)^\s*(?:pub\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:").unwrap();
-        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
-            let Ok(entries) = fs::read_dir(path) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    gather(&path, fields, field_regex);
-                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
-                    && let Ok(source) = fs::read_to_string(path)
-                {
-                    for capture in field_regex.captures_iter(&source) {
-                        fields.insert(capture[1].to_owned());
-                    }
-                }
+    fn model_field_scanner_accepts_scoped_visibility() {
+        let source = r"
+            struct Model {
+                private_field: String,
+                pub public_field: String,
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
             }
-        }
-        gather(&root, &mut fields, &field_regex);
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields: Vec<_> = field_regex
+            .captures_iter(source)
+            .map(|capture| capture.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "private_field",
+                "public_field",
+                "crate_field",
+                "parent_field",
+                "module_field",
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "scoped_owner_fixture uses owner field missing_owner absent from model/document declarations"
+    )]
+    fn model_field_scanner_rejects_absent_owner_fields() {
+        let source = r"
+            struct Model {
+                pub(crate) crate_field: String,
+                pub(super) parent_field: String,
+                pub(in crate::models) module_field: String,
+            }
+        ";
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        let fields = field_regex
+            .captures_iter(source)
+            .map(|capture| capture[1].to_owned())
+            .collect();
+        let entry = Entry {
+            collection: "scoped_owner_fixture",
+            owner: OwnerSelector::Fields(&[
+                "crate_field",
+                "parent_field",
+                "module_field",
+                "missing_owner",
+            ]),
+            ..ENTRIES[0]
+        };
+        assert_owner_fields_declared(&[entry], &fields);
+    }
+
+    fn assert_owner_fields_declared(entries: &[Entry], fields: &BTreeSet<String>) {
         let documented = BTreeSet::from([
             "actor".to_owned(),
             "usages".to_owned(),
@@ -5474,7 +5547,7 @@ mod tests {
             // The storage model is in services::openclaw_channel_service.
             "nyxid_user_id".to_owned(),
         ]);
-        for entry in ENTRIES {
+        for entry in entries {
             let OwnerSelector::Fields(owner_fields) = entry.owner else {
                 continue;
             };
@@ -5488,6 +5561,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_personal_owner_selector_names_a_model_or_document_field() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut fields = BTreeSet::new();
+        let field_regex = regex::Regex::new(MODEL_FIELD_PATTERN).unwrap();
+        fn gather(path: &Path, fields: &mut BTreeSet<String>, field_regex: &regex::Regex) {
+            let Ok(entries) = fs::read_dir(path) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    gather(&path, fields, field_regex);
+                } else if path.extension().and_then(|value| value.to_str()) == Some("rs")
+                    && let Ok(source) = fs::read_to_string(path)
+                {
+                    for capture in field_regex.captures_iter(&source) {
+                        fields.insert(capture[1].to_owned());
+                    }
+                }
+            }
+        }
+        gather(
+            &root.join("../nyxid-core/src/models"),
+            &mut fields,
+            &field_regex,
+        );
+        assert_owner_fields_declared(ENTRIES, &fields);
     }
 
     #[test]

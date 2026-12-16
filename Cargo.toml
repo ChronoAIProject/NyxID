@@ -1,11 +1,11 @@
 [workspace]
-members = ["backend", "cli", "cloud-auth", "mcp-demo", "nyxid-crypto", "service-adapters", "machine", "machine-updater", "permissions"]
+members = ["backend", "nyxid-core", "cli", "cloud-auth", "mcp-demo", "nyxid-crypto", "service-adapters", "machine", "machine-updater", "permissions"]
 resolver = "3"
 
 [workspace.package]
 license = "Apache-2.0"
 repository = "https://github.com/ChronoAIProject/NyxID"
-rust-version = "1.93"
+rust-version = "1.100"
 
 [workspace.dependencies]
 axum = { version = "0.8.8", features = ["macros", "ws"] }

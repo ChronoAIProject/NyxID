@@ -182,19 +182,24 @@ async fn stripe_enrollment_accepts_nonzero_lago_usage_gst() {
 
 #[tokio::test]
 async fn stripe_purchase_through_billing_routes_recovers_paid_credits_and_late_document() {
-    exercise_stripe_purchase_route(None, false).await;
+    exercise_stripe_purchase_route(None, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires a local pinned Lago instance with the external purchase extension"]
 async fn stripe_purchase_through_billing_routes_with_local_lago() {
-    exercise_stripe_purchase_route(Some(local_lago_fixture()), false).await;
+    exercise_stripe_purchase_route(Some(local_lago_fixture()), false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires a local pinned Lago instance with the external purchase extension"]
 async fn stripe_purchase_through_billing_routes_with_local_lago_refund() {
-    exercise_stripe_purchase_route(Some(local_lago_fixture()), true).await;
+    exercise_stripe_purchase_route(Some(local_lago_fixture()), true, false).await;
+}
+
+#[tokio::test]
+async fn stripe_purchase_invalid_buyer_details_preserves_exactly_once_credit_ledger_and_receipt() {
+    exercise_stripe_purchase_route(None, false, true).await;
 }
 
 fn local_lago_fixture() -> (String, String, String) {
@@ -207,6 +212,7 @@ fn local_lago_fixture() -> (String, String, String) {
 async fn exercise_stripe_purchase_route(
     local_lago: Option<(String, String, String)>,
     refund_after_use: bool,
+    buyer_details: bool,
 ) {
     let db = crate::test_utils::connect_transaction_test_database("stripe_purchase_route").await;
     create_usage_index(&db).await;
@@ -222,6 +228,12 @@ async fn exercise_stripe_purchase_route(
         ..Default::default()
     });
     let mut state = billing_route_state(db.clone(), lago.clone(), 0);
+    state.config.billing_stripe_checkout_buyer_details = buyer_details;
+    state.billing = Arc::new(BillingService::new_with_lago(
+        db.clone(),
+        Arc::new(state.config.clone()),
+        lago.clone(),
+    ));
     let mut real_connector = None;
     let catalog_id = Uuid::new_v4().to_string();
     let fixture_metric = format!("nx_stripe_fixture_{}", Uuid::new_v4().simple());
@@ -420,15 +432,21 @@ async fn exercise_stripe_purchase_route(
                 .collect::<std::collections::HashMap<_, _>>();
             for key in form.keys() {
                 assert!(
-                    ![
-                        "automatic_tax",
-                        "tax_id_collection",
-                        "tax_behavior",
-                        "tax_code"
-                    ]
-                    .iter()
-                    .any(|forbidden| key.contains(forbidden)),
+                    !["automatic_tax", "tax_behavior", "tax_code"]
+                        .iter()
+                        .any(|forbidden| key.contains(forbidden)),
                     "unexpected purchase tax parameter: {key}"
+                );
+            }
+            if buyer_details {
+                assert_eq!(form["tax_id_collection[enabled]"], "true");
+                assert_eq!(form["tax_id_collection[required]"], "never");
+            } else {
+                assert!(
+                    !form
+                        .keys()
+                        .any(|key| key.contains("tax_id_collection")
+                            || key.contains("custom_fields"))
                 );
             }
             assert_eq!(
@@ -501,6 +519,11 @@ async fn exercise_stripe_purchase_route(
                 if state == 0 { "unpaid" } else { "paid" },
                 state >= 2,
             );
+            if buyer_details {
+                // Financial JSON stays valid while buyer metadata is unusable.
+                response["custom_fields"] = json!({"malformed":"buyer details"});
+                response["customer_details"] = json!({"name":"PRIVATE-CARDHOLDER"});
+            }
             match state {
                 10 => response["total_details"]["amount_tax"] = json!(900),
                 11 => response["automatic_tax"]["enabled"] = json!(true),
@@ -716,6 +739,37 @@ async fn exercise_stripe_purchase_route(
         StatusCode::NO_CONTENT
     );
     assert_eq!(wallet_balance(&db, &owner).await, Credits::from_whole(100));
+    if buyer_details {
+        let order = db
+            .collection::<crate::models::billing_topup_session::BillingTopUpSession>(
+                "billing_topup_sessions",
+            )
+            .find_one(doc! {"_id":&order})
+            .await
+            .unwrap()
+            .unwrap();
+        let purchase = order.stripe_purchase.unwrap();
+        assert!(purchase.credits_available_at.is_some());
+        let capture = purchase.profile_capture.unwrap();
+        assert_eq!(
+            capture.state,
+            crate::models::billing_topup_session::StripeProfileCaptureState::Skipped
+        );
+        assert_eq!(
+            capture.reason_code,
+            Some(crate::models::billing_topup_session::StripeProfileCaptureReason::InvalidField)
+        );
+        assert_eq!(
+            purchase.customer_resync,
+            Some(crate::models::billing_topup_session::StripeCustomerResyncStatus::Done)
+        );
+        assert!(
+            crate::services::billing::profile::get(&db, &owner)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     if let Some(connector) = &real_connector {
         let lots = connector
             .wallet_transactions(wallet.lago_wallet_id.as_deref().unwrap())

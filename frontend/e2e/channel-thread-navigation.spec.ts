@@ -3,7 +3,6 @@ import { openAssistant, waitForAssistantNavigation } from "./helpers";
 
 async function seedChannelThreads(page: Page) {
   await page.route("**/api/v1/machines/updates", (route) => route.fulfill({ json: [] }));
-  await page.route("**/api/v1/remote-machines", (route) => route.fulfill({ json: { machines: [], next_cursor: null } }));
   await page.route("**/api/v1/service-pools", (route) => route.fulfill({ json: { pools: [] } }));
   await page.route("**/api/v1/assistant/nyxagent/machines?**", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/v1/assistant/nyxagent/cma-sessions?**", (route) => route.fulfill({ json: { sessions: [] } }));

@@ -284,6 +284,10 @@ fn execute_service_response<'a>(
     header_timeout: u64,
 ) -> futures::future::BoxFuture<'a, ()> {
     Box::pin(async move {
+        let request_method = request.parameters["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .to_owned();
         let response = tokio::time::timeout(
             Duration::from_secs(header_timeout),
             authorize_and_execute(state, session, node_id, request, rx),
@@ -295,26 +299,58 @@ fn execute_service_response<'a>(
             Err(_) => AppError::NodeProxyTimeout.into_response(),
         };
         let status = response.status().as_u16();
-        let headers: Vec<_> = response
-            .headers()
+        // Machine calls execute the proxy directly, outside the public router.
+        let mut forwarded = axum::http::HeaderMap::new();
+        for (name, value) in response.headers() {
+            if nyxid_machine::gateway::should_forward_response_header(name.as_str(), status) {
+                forwarded.append(name.clone(), value.clone());
+            }
+        }
+        nyxid_service_adapters::response_cache::prevent_shared_caching(&mut forwarded);
+        let headers: Vec<_> = forwarded
             .iter()
-            .filter(|(k, _)| {
-                matches!(
-                    k.as_str(),
-                    "content-type"
-                        | "content-encoding"
-                        | "content-length"
-                        | "cache-control"
-                        | "retry-after"
-                        | "content-disposition"
-                )
-            })
             .filter_map(|(k, v)| {
                 v.to_str()
                     .ok()
                     .map(|v| (k.as_str().to_owned(), v.to_owned()))
             })
             .collect();
+        if nyxid_machine::gateway::is_bodyless_response(&request_method, status) {
+            // Drain the empty stream before sending headers so proxy billing
+            // settlement and diagnostics finish before the node completes the
+            // bodyless response.
+            let mut body = response.into_body().into_data_stream();
+            while let Some(Ok(_)) = body.next().await {}
+            if session
+                .sender
+                .send(NodeOutboundMessage::Text(
+                    (json!({
+                        "type":"machine_service_response",
+                        "request_id":id,
+                        "status":status,
+                        "headers":headers
+                    })
+                    .to_string())
+                    .into(),
+                ))
+                .await
+                .is_ok()
+                && let Ok(frame) = (Frame {
+                    kind: Kind::GatewayDownload,
+                    end: true,
+                    id: uuid,
+                    sequence: 0,
+                    bytes: &[],
+                })
+                .encode()
+            {
+                let _ = session
+                    .sender
+                    .send(NodeOutboundMessage::Binary(frame))
+                    .await;
+            }
+            return;
+        }
         if session
             .sender
             .send(NodeOutboundMessage::Text(
@@ -502,6 +538,7 @@ async fn authorize_and_execute(
     };
     let selected;
     let git;
+    let gateway_prefix;
     let (slug, path) = if raw_path.starts_with("/git/") {
         let (host, path) = crate::services::machine_gateway_service::git_path(raw_path, method)?;
         selected = available.iter().filter(is_declared).find(|row| {
@@ -512,6 +549,7 @@ async fn authorize_and_execute(
             format!("Declare the connected git host service for {host} in services on nyx__machine_exec"),
         ))?;
         git = selected.git.clone();
+        gateway_prefix = format!("/git/{host}/");
         (selected.slug.as_str(), path)
     } else {
         let (slug, path) = raw_path
@@ -525,6 +563,7 @@ async fn authorize_and_execute(
                 "Declare {slug} in services on nyx__machine_exec; this job may only call its declared, still-accessible services"
             )))?;
         git = None;
+        gateway_prefix = format!("/s/{slug}/");
         (slug, path)
     };
     if slug.is_empty()
@@ -582,7 +621,7 @@ async fn authorize_and_execute(
     };
     let mut builder = Request::builder()
         .method(method)
-        .uri(format!("/api/v1/proxy/s/{slug}/{resource}{suffix}"));
+        .uri(format!("{gateway_prefix}{resource}{suffix}"));
     if let Some(headers) = p["headers"].as_array() {
         if headers.len() > 64 {
             return Err(AppError::ValidationError("Too many gateway headers".into()));

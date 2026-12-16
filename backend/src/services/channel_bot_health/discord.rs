@@ -18,7 +18,29 @@ pub const RELAY_STOPPED: &str = "discord_relay_stopped";
 pub const RELAY_BLOCKED: &str = "discord_relay_blocked";
 pub const RELAY_UNCONFIRMED: &str = "discord_relay_unconfirmed";
 pub const NATIVE_UNCONFIRMED: &str = "discord_native_intake_unconfirmed";
+pub const NATIVE_BLOCKED: &str = "discord_native_intake_blocked";
 pub const NATIVE_CONNECTION_DOWN: &str = "discord_native_connection_down";
+pub const MESSAGE_CONTENT_REQUIRED: &str =
+    crate::services::nyxbot_gateway_source::MESSAGE_CONTENT_REQUIRED;
+
+fn native_activation_block(state: Option<&str>) -> Option<&'static str> {
+    match state? {
+        "capacity_exceeded" => Some("capacity_exceeded"),
+        "not_selected" => Some("not_selected"),
+        "admissions_paused" => Some("admissions_paused"),
+        "disabled" => Some("disabled"),
+        "routing_required" => Some("routing_required"),
+        "provider_unavailable" => Some("provider_unavailable"),
+        _ => None,
+    }
+}
+
+fn message_content_refused(channel: Option<&NyxbotChannel>) -> bool {
+    channel.is_some_and(|c| {
+        c.transport == "direct"
+            && c.gateway_native_activation.as_deref() == Some(MESSAGE_CONTENT_REQUIRED)
+    })
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Intake {
@@ -75,6 +97,25 @@ pub(crate) fn project(
         if !crate::services::nyxbot_gateway_source::ready(row) {
             return intake;
         }
+        let evidence = row
+            .gateway_intake
+            .as_ref()
+            .filter(|i| row.binding_id.as_ref() == Some(&i.binding_id));
+        let last_inbound = evidence.and_then(|i| {
+            i.last_inbound_at
+                .filter(|at| i.handed_over_at.is_none_or(|handover| *at >= handover))
+        });
+        let superseded_by_inbound = last_inbound
+            .is_some_and(|at| row.delivery_checked_at.is_none_or(|checked| at > checked));
+        if let Some(activation_block) =
+            native_activation_block(row.gateway_native_activation.as_deref())
+            && !superseded_by_inbound
+        {
+            intake.state = "not_started".into();
+            intake.code = Some(NATIVE_BLOCKED);
+            intake.block_reason = Some(activation_block);
+            return intake;
+        }
         let same_source = |binding: &str, remote: &str, bot_id: &str| {
             row.binding_id.as_deref() == Some(binding)
                 && row.gateway_channel_id.as_deref() == Some(remote)
@@ -87,10 +128,6 @@ pub(crate) fn project(
             intake.state = "connection_down".into();
             intake.code = Some(NATIVE_CONNECTION_DOWN);
         }
-        let evidence = row
-            .gateway_intake
-            .as_ref()
-            .filter(|i| row.binding_id.as_ref() == Some(&i.binding_id));
         if let Some(attempt) = row.gateway_discord_attempt.as_ref().filter(|failure| {
             same_source(
                 &failure.binding_id,
@@ -114,20 +151,26 @@ pub(crate) fn project(
         .discord_gateway
         .as_ref()
         .map_or("unknown", |s| s.state.as_str());
-    let code = if block.is_some() {
-        Some(RELAY_BLOCKED)
+    let (state_str, code, block_reason) = if block.is_some() {
+        (state, Some(RELAY_BLOCKED), block)
+    } else if message_content_refused(channel) && (state != "connected" || !live_lease) {
+        (
+            "message_content_required",
+            Some(MESSAGE_CONTENT_REQUIRED),
+            Some("message_content_required"),
+        )
     } else if state == "stopped" {
-        Some(RELAY_STOPPED)
+        (state, Some(RELAY_STOPPED), None)
     } else if state != "connected" || !live_lease {
-        Some(RELAY_UNCONFIRMED)
+        (state, Some(RELAY_UNCONFIRMED), None)
     } else {
-        None
+        (state, None, None)
     };
     Intake {
         receiving_side: "nyxid_relay",
-        state: state.into(),
+        state: state_str.into(),
         code,
-        block_reason: block,
+        block_reason,
         last_connection_failure: None,
         handed_over_at: None,
         last_inbound_at: bot.diagnostics.last_inbound_at.map(|t| t.to_rfc3339()),
@@ -241,13 +284,19 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
             continue;
         }
         if !native(channel) && !enabled.contains(&bot.user_id) {
+            let refused = message_content_refused(channel);
             result.insert(
                 bot.id.clone(),
                 Intake {
                     receiving_side: "interactions_only",
-                    state: "not_enabled".into(),
-                    code: None,
-                    block_reason: None,
+                    state: if refused {
+                        "message_content_required"
+                    } else {
+                        "not_enabled"
+                    }
+                    .into(),
+                    code: refused.then_some(MESSAGE_CONTENT_REQUIRED),
+                    block_reason: refused.then_some("message_content_required"),
                     last_connection_failure: None,
                     handed_over_at: None,
                     last_inbound_at: bot.diagnostics.last_inbound_at.map(|at| at.to_rfc3339()),
@@ -416,6 +465,38 @@ pub fn advice(intake: &Intake) -> Option<super::Recommendation> {
             "verify",
             "Discord relay intake is not confirmed connected. Check the reported state, bot token, Message Content Intent and channel permissions. A stale connected report is not live connection proof.",
         ),
+        NATIVE_BLOCKED if intake.block_reason == Some("capacity_exceeded") => (
+            "contact_admin",
+            "The Agent Event Gateway did not start native Discord intake because its native Discord capacity is full (capacity_exceeded). Ask a gateway administrator to increase native Discord capacity or free a slot. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED if intake.block_reason == Some("not_selected") => (
+            "contact_admin",
+            "The Agent Event Gateway did not select this bot for native Discord intake (not_selected). Ask a gateway administrator to check native Discord rollout selection for this channel. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED if intake.block_reason == Some("admissions_paused") => (
+            "contact_admin",
+            "The Agent Event Gateway paused native Discord admissions (admissions_paused), so this bot was not started. Ask a gateway administrator to resume native Discord admissions. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED if intake.block_reason == Some("disabled") => (
+            "contact_admin",
+            "Native Discord intake is disabled on the Agent Event Gateway (disabled), so this bot was not started. Ask a gateway administrator to check CMA native Discord configuration. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED if intake.block_reason == Some("routing_required") => (
+            "contact_admin",
+            "The Agent Event Gateway did not start native Discord intake because channel routing is required (routing_required). Ask a gateway administrator to inspect this channel's routing state. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED if intake.block_reason == Some("provider_unavailable") => (
+            "contact_admin",
+            "The Agent Event Gateway did not start native Discord intake because its Discord provider is unavailable (provider_unavailable). Ask a gateway administrator to check CMA native Discord intake. NyxID retains this channel's native assignment.",
+        ),
+        NATIVE_BLOCKED => (
+            "contact_admin",
+            "The Agent Event Gateway did not start native Discord intake. Ask a gateway administrator to check CMA native Discord activation. NyxID retains this channel's native assignment.",
+        ),
+        MESSAGE_CONTENT_REQUIRED => (
+            "verify",
+            "Native Discord intake was refused because Message Content Intent is off. Open Discord Developer Portal > Bot > Privileged Gateway Intents, enable Message Content Intent and save your changes, then retry native gateway activation. Verified apps need Discord approval.",
+        ),
         NATIVE_CONNECTION_DOWN => (
             "contact_admin",
             "The Agent Event Gateway reports that its native Discord connection is down or stale. Ask an administrator to check CMA native intake and restore the connection. NyxID retains this channel’s native assignment.",
@@ -434,7 +515,9 @@ pub const INTAKE_CODES: &[&str] = &[
     RELAY_BLOCKED,
     RELAY_UNCONFIRMED,
     NATIVE_UNCONFIRMED,
+    NATIVE_BLOCKED,
     NATIVE_CONNECTION_DOWN,
+    MESSAGE_CONTENT_REQUIRED,
 ];
 
 pub fn is_intake_code(code: &str) -> bool {

@@ -345,7 +345,7 @@ pub(crate) fn for_url(
 tokio::task_local! { static TEST_POOLS: Pools; }
 
 #[cfg(test)]
-pub(super) fn test_lookup(name: &str) -> Option<Resolving> {
+pub(crate) fn test_lookup(name: &str) -> Option<Resolving> {
     TEST_POOLS
         .try_with(|p| p.network.dns.resolve(name.parse().unwrap()))
         .ok()

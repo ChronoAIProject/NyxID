@@ -89,22 +89,13 @@ fn force_stream_usage_bytes_for_provider(
     path: &str,
     body_bytes: bytes::Bytes,
 ) -> bytes::Bytes {
-    if body_bytes.is_empty() || !supports_stream_options_include_usage(provider_slug) {
+    if body_bytes.is_empty()
+        || !supports_stream_options_include_usage(provider_slug)
+        || !path.contains("chat/completions")
+    {
         return body_bytes;
     }
-
-    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&body_bytes) else {
-        return body_bytes;
-    };
-    if !should_force_stream_usage(provider_slug, path, &body) {
-        return body_bytes;
-    }
-    if !llm_usage_service::force_stream_options_include_usage(&mut body) {
-        return body_bytes;
-    }
-    serde_json::to_vec(&body)
-        .map(bytes::Bytes::from)
-        .unwrap_or(body_bytes)
+    llm_usage_service::force_stream_usage_bytes(body_bytes)
 }
 
 fn chatgpt_usage_callback(
@@ -1100,12 +1091,12 @@ async fn llm_proxy_request_inner(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(body),
-                vec![], // no identity headers for LLM proxy
+                vec![].into(), // no identity headers for LLM proxy
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -1463,12 +1454,18 @@ async fn gateway_provider_request(
 
     // Try to find the user's active token for the resolved provider.
     // For OpenAI models, fall back to openai-codex if openai is not connected.
-    let provider_slug = resolve_provider_slug_for_caller(&state, &auth_user, primary_slug).await?;
+    let (provider_slug, selected) =
+        resolve_provider_slug_for_caller(&state, &auth_user, primary_slug).await?;
     body_json = force_stream_usage_for_provider(&provider_slug, &path, body_json);
 
-    // Resolve the downstream service
-    let (service, _provider) =
-        llm_gateway_service::resolve_llm_service_by_slug(&state.db, &provider_slug).await?;
+    let service = match selected {
+        Some(service) => *service,
+        None => {
+            llm_gateway_service::resolve_llm_service_by_slug(&state.db, &provider_slug)
+                .await?
+                .0
+        }
+    };
     crate::services::shutdown::diagnostics::resolved_catalog(&service);
 
     let service_id = service.id.clone();
@@ -1493,6 +1490,7 @@ async fn gateway_provider_request(
         // M-2: body_bytes guaranteed non-empty (validated above), use directly
         (path.clone(), Some(body_bytes.clone()), vec![])
     };
+    drop(body_json);
 
     Box::pin(preflight_llm_deny_before_resolution(
         &state,
@@ -1891,6 +1889,7 @@ async fn gateway_provider_request(
             state.config.llm_max_body_size,
         );
     billing_ctx.capture_requested_model(&body_bytes);
+    drop(body_bytes);
     let concurrency = crate::services::service_concurrency_service::acquire(
         &state.db,
         &target.service,
@@ -2106,12 +2105,12 @@ async fn gateway_provider_request(
                 query.as_deref(),
                 reqwest_headers,
                 proxy_service::ProxyBody::Buffered(final_body_bytes),
-                vec![],
+                vec![].into(),
                 delegated,
                 None,
                 &state.token_exchange_cache,
                 &state.cloud_response_cache,
-                vec![llm_usage_service::identity_encoding_header()],
+                vec![llm_usage_service::identity_encoding_header()].into(),
                 billing_egress_permit,
                 egress_guard.as_ref(),
             )
@@ -2249,11 +2248,16 @@ fn check_channel_guest_model_request(
 /// Assistant selection is resolved before legacy provider fallback. In
 /// particular an org primary must reach its exact consent gate instead of
 /// silently becoming a personal Codex request.
+type ProviderSelection = (
+    String,
+    Option<Box<crate::models::downstream_service::DownstreamService>>,
+);
+
 async fn resolve_provider_slug_for_caller(
     state: &AppState,
     auth: &AuthUser,
     primary: &str,
-) -> AppResult<String> {
+) -> AppResult<ProviderSelection> {
     let Some(chat) = auth.assistant_chat.as_deref() else {
         return resolve_provider_slug_with_fallback(
             &state.db,
@@ -2275,7 +2279,7 @@ async fn resolve_provider_slug_for_caller(
     if primary == "openai" {
         slugs.push("openai-codex");
     }
-    let mut primary_available = false;
+    let mut primary_available = None;
     for slug in slugs {
         let (service, _) =
             match llm_gateway_service::resolve_llm_service_by_slug(&state.db, slug).await {
@@ -2291,7 +2295,7 @@ async fn resolve_provider_slug_for_caller(
                     .and_then(|op| op.get_str("provider").ok())
                     == Some(service.id.as_str())
         }) {
-            return Ok(slug.to_owned());
+            return Ok((slug.to_owned(), Some(Box::new(service))));
         }
         if slug == primary {
             let memberships = crate::services::org_service::list_memberships_for_member(
@@ -2306,7 +2310,7 @@ async fn resolve_provider_slug_for_caller(
                     ids: None, catalog_service_id: Some(&service.id),
                 },
             ).await?;
-            primary_available = rows.iter().any(|row| {
+            if rows.iter().any(|row| {
                 !matches!(
                     row.source,
                     crate::services::user_service_service::CredentialSource::Org {
@@ -2316,11 +2320,13 @@ async fn resolve_provider_slug_for_caller(
                 ) && (auth.allow_all_services
                     || auth.allowed_service_ids.contains(&row.service.id)
                     || service.inference.is_some())
-            });
+            }) {
+                primary_available = Some(Box::new(service));
+            }
         }
     }
-    if primary_available {
-        return Ok(primary.to_owned());
+    if primary_available.is_some() {
+        return Ok((primary.to_owned(), primary_available));
     }
     resolve_provider_slug_with_fallback(&state.db, &chat.user_id, primary).await
 }
@@ -2330,12 +2336,9 @@ async fn resolve_provider_slug_with_fallback(
     db: &mongodb::Database,
     user_id: &str,
     primary_slug: &str,
-) -> AppResult<String> {
+) -> AppResult<ProviderSelection> {
     use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
-    use crate::models::user_provider_token::{
-        COLLECTION_NAME as USER_PROVIDER_TOKENS, UserProviderToken,
-    };
-
+    use crate::models::user_provider_token::COLLECTION_NAME as USER_PROVIDER_TOKENS;
     use futures::TryStreamExt;
 
     // Both candidates share one provider batch and one owner-grant snapshot.
@@ -2350,6 +2353,7 @@ async fn resolve_provider_slug_with_fallback(
         .try_collect()
         .await?;
     let primary_provider = providers.iter().find(|p| p.slug == primary_slug);
+    let mut primary_service = None;
     if let Some(provider) = primary_provider
         && let Ok(service) =
             llm_gateway_service::resolve_llm_service_for_provider(db, provider).await
@@ -2363,53 +2367,55 @@ async fn resolve_provider_slug_with_fallback(
             user_id,
             &grants,
         ) {
-            return Ok(primary_slug.to_string());
+            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
         }
         // A new-path BYOK connection may not have a legacy provider token.
-        if crate::services::user_service_service::find_by_catalog_service_id(
+        if crate::services::user_service_service::has_active_catalog_connection(
             db,
             user_id,
             &service.id,
         )
         .await?
-        .is_some()
         {
-            return Ok(primary_slug.to_string());
+            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
         }
+        primary_service = Some(Box::new(service));
     }
 
-    if let Some(provider) = primary_provider {
-        // Check if user has an active token
-        let token = db
-            .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
-            .find_one(doc! {
+    // Only presence matters for routing. Credential resolution reads the
+    // selected provider's token independently at dispatch.
+    #[derive(serde::Deserialize)]
+    struct ConnectedProvider {
+        provider_config_id: String,
+    }
+    let fallback = providers
+        .iter()
+        .find(|p| primary_slug == "openai" && p.slug == "openai-codex");
+    let candidates = [primary_provider, fallback];
+    let ids: Vec<_> = candidates.iter().flatten().map(|p| &p.id).collect();
+    if !ids.is_empty() {
+        let connected: Vec<ConnectedProvider> = db
+            .collection::<ConnectedProvider>(USER_PROVIDER_TOKENS)
+            .find(doc! {
                 "user_id": user_id,
-                "provider_config_id": &provider.id,
+                "provider_config_id": {"$in":ids},
                 "status": { "$in": ["active", "expired"] },
             })
+            .projection(doc! {"_id":0,"provider_config_id":1})
+            .await?
+            .try_collect()
             .await?;
-
-        if token.is_some() {
-            return Ok(primary_slug.to_string());
-        }
-    }
-
-    // Fall back to openai-codex for OpenAI models
-    if primary_slug == "openai" {
-        let codex_provider = providers.iter().find(|p| p.slug == "openai-codex");
-
-        if let Some(provider) = codex_provider {
-            let token = db
-                .collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
-                .find_one(doc! {
-                    "user_id": user_id,
-                    "provider_config_id": &provider.id,
-                    "status": { "$in": ["active", "expired"] },
-                })
-                .await?;
-
-            if token.is_some() {
-                return Ok("openai-codex".to_string());
+        for provider in candidates.into_iter().flatten() {
+            if connected
+                .iter()
+                .any(|token| token.provider_config_id == provider.id)
+            {
+                let selected = if provider.slug == primary_slug {
+                    primary_service
+                } else {
+                    None
+                };
+                return Ok((provider.slug.clone(), selected));
             }
         }
     }
@@ -3397,6 +3403,7 @@ mod tests {
         service.id = uuid::Uuid::new_v4().to_string();
         service.inference = Some(ServiceInference {
             wire_protocol: InferenceWireProtocol::OpenaiCompletions,
+            accepts_own_keys: true,
             model_list: true,
             realtime: false,
             voice: None,
@@ -3613,13 +3620,37 @@ mod tests {
             })
             .await
             .unwrap();
-        for expected in ["openai", "openai-codex"] {
+        for (expected, token_reads) in [("openai", 0), ("openai-codex", 1), ("openai", 1)] {
             commands.lock().unwrap().clear();
             let selected = super::resolve_provider_slug_with_fallback(&db, &actor, "openai").await;
-            assert_eq!(selected.unwrap(), expected);
+            let (slug, selected) = selected.unwrap();
+            assert_eq!(slug, expected);
+            assert_eq!(
+                selected.as_ref().map(|row| &row.id),
+                (expected == "openai").then_some(&catalog.id)
+            );
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(database, found)| database == db.name()
+                        && found == user_provider_token::COLLECTION_NAME)
+                    .count(),
+                token_reads
+            );
+            if expected == "openai-codex" {
+                db.collection::<bson::Document>(user_provider_token::COLLECTION_NAME)
+                    .insert_one(doc! {
+                        "_id": uuid::Uuid::new_v4().to_string(), "user_id": &actor,
+                        "provider_config_id": &providers[0].id, "token_type": "oauth2", "status": "expired",
+                        "created_at": now, "updated_at": now,
+                    }).await.unwrap();
+            }
             for collection in [
                 org_membership::COLLECTION_NAME,
                 provider_config::COLLECTION_NAME,
+                downstream_service::COLLECTION_NAME,
             ] {
                 assert_eq!(
                     commands

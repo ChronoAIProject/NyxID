@@ -35,21 +35,17 @@ it("validates workspace queries without propagating unrelated fields", () => {
   ).toEqual({
     tab: undefined,
     machine: "machine-1",
-    operation: "operation-1",
-    confirmation: "confirmation-1",
   });
-  expect(
-    parseMachinesSearch({
-      operation: "x".repeat(129),
-      confirmation: "../secret?token=x",
-    }),
-  ).toEqual({ tab: undefined });
 });
 
 it("allows known setup modes without propagating an arbitrary mode", () => {
-  for (const where of ["hosted", "this_computer", "vm", "docker"] as const) {
+  for (const where of ["this_computer", "vm", "docker"] as const) {
     expect(parseMachineSetupSearch({ where })).toMatchObject({ where });
   }
+  expect(parseMachineSetupSearch({ where: "hosted" })).not.toHaveProperty(
+    "where",
+    "hosted",
+  );
   expect(parseMachineSetupSearch({ where: "unknown" })).not.toHaveProperty(
     "where",
     "unknown",

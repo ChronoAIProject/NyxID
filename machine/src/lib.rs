@@ -2,12 +2,10 @@
 
 pub mod authority;
 pub mod binary;
-pub mod bootstrap;
 pub mod config;
 pub mod context;
 pub mod desktop;
 pub mod gateway;
-pub mod managed;
 pub mod signing;
 pub mod text;
 pub mod update;
@@ -23,6 +21,7 @@ pub const MAX_FRAME_BYTES: usize = 5 * 1024 * 1024;
 /// Encrypted user uploads and their signed transfer to a machine share this cap.
 /// Owner tool images and clipboard transfers retain their separate 5 MiB limit.
 pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+pub mod handoff;
 /// Git receive-pack sends the pack before receiving response headers. The
 /// command's own lifetime and stream idle limits still bound this allowance.
 pub const GIT_UPLOAD_TIMEOUT_SECS: u64 = 3600;
@@ -42,6 +41,27 @@ pub enum ComputerMode {
     #[default]
     Standard,
     Unrestricted,
+}
+
+pub const SECURE_BROWSER_SCREENSHOT_GUIDANCE: &str = concat!(
+    "Secure browser screenshots are not saved as attachments because the page can show passwords and private account data. ",
+    "For a page that needs no sign-in, use nyx__machine_browser on the same machine with browser=dev, action=navigate and the page URL. ",
+    "Then use browser=dev and action=screenshot with the returned snapshot.tab_id. The developer browser has a separate profile and no saved logins. ",
+    "If Computer is enabled and granted, use nyx__machine_computer with an advertised tool."
+);
+
+pub fn is_secure_browser_screenshot(parameters: &serde_json::Value) -> bool {
+    parameters["action"] == "screenshot"
+        && parameters["browser"].as_str().unwrap_or("secure") == "secure"
+}
+
+pub const BROWSER_POLICY_MISMATCH_REASON: &str = "browser_policy_extension_mismatch";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserPolicyMismatch {
+    pub reason: String,
+    pub setup_command: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -66,6 +86,14 @@ pub struct MachineProfile {
     pub authority_timing_v1: bool,
     /// Exact turn/job cancellation; absent on older nodes.
     pub exact_cancel: bool,
+    /// Queued owner desktop input with fast insertion of unmapped text.
+    #[serde(default)]
+    pub owner_paste_chunks: bool,
+    /// Echoes desktop takeover IDs and the acknowledged controller revision.
+    #[serde(default)]
+    pub takeover_correlation: bool,
+    #[serde(default)]
+    pub guest_handoff_v1: bool,
     /// Absent on old nodes; never inferred from protocol v2 alone.
     pub separated: Option<context::Support>,
     /// Live mechanism evidence for new setup selection; absent on older nodes.
@@ -86,6 +114,10 @@ pub struct MachineProfile {
     pub saved_login_ready: bool,
     /// Browser action protocol support, independent of transient readiness.
     pub browser_tools: bool,
+    /// Set when installed managed browser policies or native-host manifest name a
+    /// different extension ID than this binary's pinned extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_policy_mismatch: Option<BrowserPolicyMismatch>,
     pub installation: Option<update::Installation>,
     pub updater_ready: bool,
     pub updater: Option<update::CompanionStatus>,
@@ -124,6 +156,7 @@ pub enum Operation {
     WriteFile,
     EditFile,
     SaveAttachment,
+    GuestHandoff,
     ShareFile,
     Computer,
     Browser,
@@ -147,6 +180,7 @@ impl Operation {
         }
         match self {
             Self::ProxyUpload => false,
+            Self::GuestHandoff => profile.files && profile.guest_handoff_v1,
             Self::AuthorityRenew | Self::AuthorityRevoke => profile.authority_v2(),
             Self::CancelExact => profile.enabled() && profile.exact_cancel,
             Self::Cancel | Self::Upgrade | Self::UpgradeStatus => profile.enabled(),
@@ -261,5 +295,44 @@ mod exact_cancel_tests {
             "cancel_exact"
         );
         assert_eq!(serde_json::to_value(Operation::Cancel).unwrap(), "cancel");
+    }
+
+    #[test]
+    fn owner_paste_chunks_requires_explicit_support() {
+        let old: MachineProfile =
+            serde_json::from_value(serde_json::json!({"version": 1})).unwrap();
+        assert!(!old.owner_paste_chunks);
+        assert!(!old.takeover_correlation);
+    }
+
+    #[test]
+    fn browser_policy_mismatch_is_additive_and_omitted_when_absent() {
+        let old: MachineProfile =
+            serde_json::from_value(serde_json::json!({"version": PROTOCOL_VERSION, "shell": true}))
+                .unwrap();
+        assert!(old.browser_policy_mismatch.is_none());
+        let encoded = serde_json::to_value(&old).unwrap();
+        assert!(encoded.get("browser_policy_mismatch").is_none());
+
+        let with_mismatch = MachineProfile {
+            version: PROTOCOL_VERSION,
+            browser: Some(true),
+            browser_policy_mismatch: Some(BrowserPolicyMismatch {
+                reason: BROWSER_POLICY_MISMATCH_REASON.into(),
+                setup_command: "nyxid node setup --machine --browser".into(),
+            }),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&with_mismatch).unwrap();
+        assert_eq!(
+            encoded["browser_policy_mismatch"]["reason"],
+            BROWSER_POLICY_MISMATCH_REASON
+        );
+        assert_eq!(
+            encoded["browser_policy_mismatch"]["setup_command"],
+            "nyxid node setup --machine --browser"
+        );
+        let decoded: MachineProfile = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, with_mismatch);
     }
 }

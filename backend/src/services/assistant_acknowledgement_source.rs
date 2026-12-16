@@ -408,7 +408,8 @@ pub(crate) async fn publish_owner_denial(
             doc! {"_id":id,"user_id":owner,"conversation_id":conversation,"status":"denied"},doc! {"$inc":{"continuation_fence":1_i64}})
             .session(&mut *tx).await? else {return Ok(false)};
         if row.automation_work.is_some() || row.decider!="user" || row.trigger_run_id.is_some()
-            || row.voice_request_id.is_some() || row.invocation_id.is_some() {return Ok(false)}
+            || row.voice_request_id.is_some() || row.invocation_id.is_some()
+            || row.machine_context.is_some() {return Ok(false)}
         super::super::erasure_admission::fence_in_session(db,owner,tx).await?;
         for turn in [row.creation_turn_id.as_deref(),row.requested_turn_id.as_deref()].into_iter().flatten() {
             for proof in super::super::channel_meta_service::scopes::assistant_turn_references(db,tx,owner,conversation,turn).await? {

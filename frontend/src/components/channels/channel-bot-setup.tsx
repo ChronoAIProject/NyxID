@@ -8,7 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { ArrowRight, Check, ExternalLink } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { useChannelPlatformViews } from "@/hooks/use-channel-platforms";
 import { useOrgs } from "@/hooks/use-orgs";
@@ -260,7 +260,7 @@ export function ChannelBotSetup({
     const payload = channelBotRegistrationPayload(data, descriptor);
     createBot.mutate(payload, {
       onSuccess: (result) => {
-        if (result.webhook_secret || fullPage || stayInPlace) {
+        if (result.webhook_secret || result.setup_warning || fullPage || stayInPlace) {
           setCreatedBot(result);
           if (fullPage) onComplete?.();
           if (!fullPage) reset();
@@ -313,7 +313,9 @@ export function ChannelBotSetup({
             {completedId
               ? createdBot?.webhook_secret
                 ? translateUi("Store this verification secret now. It will not be shown again.")
-                : translateUi("Your bot has been added to NyxID.")
+                : createdBot?.setup_warning
+                  ? translateUi("Your bot has been added to NyxID. Review the setup warning below.")
+                  : translateUi("Your bot has been added to NyxID.")
               : translateUi("Connect a messaging platform bot to your AI agents.")}
           </DialogDescription>
         </DialogHeader>
@@ -350,6 +352,25 @@ export function ChannelBotSetup({
                     : createdBot?.webhook_secret
                     ? translateUi("Save the verification secret below. It will not be shown again.")
                     : translateUi("Your bot has been added to NyxID. Open it to review setup and assign an agent."))}
+                </p>
+              </div>
+            </div>
+          )}
+          {createdBot?.setup_warning && (
+            <div
+              role="alert"
+              className="flex items-start gap-3 rounded-lg border border-warning/30 bg-warning/10 p-4 text-warning"
+            >
+              <AlertTriangle
+                className="mt-0.5 size-4 shrink-0"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <p className="type-secondary-strong">
+                  {translateUi("Action needed for Discord chat")}
+                </p>
+                <p className="type-secondary">
+                  {translateUi(createdBot.setup_warning)}
                 </p>
               </div>
             </div>

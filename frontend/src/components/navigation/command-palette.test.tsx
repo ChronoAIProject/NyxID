@@ -3,7 +3,8 @@ import { act, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
-import { CommandPalette } from "./command-palette";
+import { ALL_ITEMS, CommandPalette } from "./command-palette";
+import type { User } from "@/types/api";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useThemeStore } from "@/stores/theme-store";
 
@@ -44,6 +45,34 @@ function expectNoHardcodedBackground(container: HTMLElement) {
 beforeEach(() => {
   navigate.mockClear();
   useAuthStore.setState({ user: null });
+});
+
+it.each([
+  ["admin", { role: "admin", is_admin: true }, ALL_ITEMS.filter((item) => item.group === "admin").map((item) => item.label)],
+  ["operator", { role: "operator", is_operator: true }, ALL_ITEMS.filter((item) => item.group === "admin" && !item.requiresAdminWrite).map((item) => item.label)],
+  ["usage viewer", { role: "user", capabilities: { read_admin_usage: true } }, ["Usage"]],
+  ["organization admin", { role: "user", org_role: "admin" }, []],
+  ["ordinary user", { role: "user" }, []],
+] as const)("matches sidebar admin visibility when searching as %s", async (_, user, expected) => {
+  useAuthStore.setState({ user: { id: "palette-user", is_admin: false, ...user } as User });
+  render(<Palette />);
+  await userEvent.type(screen.getByRole("combobox"), "/");
+  for (const item of ALL_ITEMS.filter((item) => item.group === "admin")) {
+    expect(Boolean(screen.queryByRole("option", { name: item.label }))).toBe(new Set<string>(expected).has(item.label));
+  }
+  expect(screen.getByRole("option", { name: /^Connect a Service/ })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: /^Create API key/ })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: /^Review approvals/ })).toBeInTheDocument();
+});
+
+it("removes Usage search access when the backend capability is revoked", async () => {
+  const user = { id: "viewer", role: "user", is_admin: false, capabilities: { read_admin_usage: true } } as User;
+  useAuthStore.setState({ user });
+  render(<Palette />);
+  await userEvent.type(screen.getByRole("combobox"), "usage");
+  expect(screen.getByRole("option", { name: "Usage" })).toBeInTheDocument();
+  act(() => useAuthStore.setState({ user: { ...user, capabilities: {} } }));
+  expect(screen.queryByRole("option", { name: "Usage" })).not.toBeInTheDocument();
 });
 
 describe("CommandPalette", () => {

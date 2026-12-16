@@ -523,10 +523,14 @@ mobile drawer and workspace search. It reads the authenticated curated catalog,
 shows the configured featured entry when eligible, links to the existing [workspace tour](NYXBOT_FIRST_RUN.md) and usage guides,
 and groups the same eligible curated entries as the [public gallery](#public-gallery)
 under Research, Communications, Operations and Engineering. Each card explains
-its inputs and expected result, including with `assistant:skill-runs` off.
+its inputs and expected result, including with `assistant:skill-runs` off. A
+category link such as `/assistant/learn#learn-engineering` brings the heading
+into view once the catalog loads, including on refresh and in a new tab.
 
 **Try this** opens the selected template's overview inside the NyxBot workspace
-at `/assistant?skill=<slug>&from=learn`. The screen displays verified,
+at `/assistant?skill=<slug>&from=learn`. Focus moves into the overview. The
+preview’s Back link and browser Back restore the Learn entry’s category,
+scroll position and focused card action. The screen displays verified,
 author-written content, including Details and members. The overview scrolls
 within the workspace's available height; its complete content, Start and Back
 remain reachable on desktop and mobile. Browsing, Back and Cancel before Start

@@ -190,8 +190,9 @@ pub fn snapshot(profile: &BillingTaxProfile, metric: &str) -> AppResult<AppliedU
     })
 }
 
-fn fresh(profile: &BillingTaxProfile, wallet: &BillingWallet, ttl: u64) -> bool {
+pub(crate) fn is_fresh(profile: &BillingTaxProfile, wallet: &BillingWallet, ttl: u64) -> bool {
     !profile.fingerprint.is_empty()
+        && profile.fetched_at > chrono::DateTime::UNIX_EPOCH
         && wallet.lago_subscription_id.as_deref() == Some(profile.subscription_id.as_str())
         && profile.fetched_at
             >= Utc::now() - Duration::seconds(ttl.min(i64::MAX as u64 / 1000) as i64)
@@ -203,6 +204,59 @@ async fn load_profile(db: &Database, owner: &str) -> AppResult<Option<BillingTax
         .await?)
 }
 
+/// Captured before a policy-validating provider read. Publication always fences
+/// the wallet generation, plan epoch and exact prior profile, even on a warm cache.
+pub(crate) struct TaxCapture {
+    pub(crate) wallet: BillingWallet,
+    profile: Option<BillingTaxProfile>,
+    epoch: i64,
+}
+
+pub(crate) async fn begin_capture(db: &Database, wallet: &BillingWallet) -> AppResult<TaxCapture> {
+    let wallet = db
+        .collection::<BillingWallet>(crate::models::billing_wallet::COLLECTION_NAME)
+        .find_one(doc! {
+            "_id": &wallet.id, "owner_id": &wallet.owner_id,
+            "lago_customer_id": &wallet.lago_customer_id,
+            "lago_subscription_id": &wallet.lago_subscription_id,
+            "lago_wallet_id": &wallet.lago_wallet_id,
+        })
+        .await?
+        .ok_or_else(unavailable)?;
+    let profile = load_profile(db, &wallet.owner_id).await?;
+    let epoch = ordering::capture_plan_epoch(db).await?;
+    Ok(TaxCapture {
+        wallet,
+        profile,
+        epoch,
+    })
+}
+
+pub(crate) async fn publish_resolved(
+    db: &Database,
+    capture: &TaxCapture,
+    resolved: BillingTaxProfile,
+) -> AppResult<Option<BillingTaxProfile>> {
+    ordering::publish_fenced(
+        db,
+        &capture.wallet,
+        capture.profile.as_ref(),
+        capture.epoch,
+        resolved,
+    )
+    .await
+}
+
+pub(crate) async fn fence_published_in_session(
+    db: &Database,
+    session: &mut ClientSession,
+    capture: &TaxCapture,
+    published: &BillingTaxProfile,
+) -> mongodb::error::Result<bool> {
+    ordering::fence_published_in_session(db, session, &capture.wallet, capture.epoch, published)
+        .await
+}
+
 pub async fn refresh(
     db: &Database,
     lago: &dyn LagoApi,
@@ -210,7 +264,7 @@ pub async fn refresh(
     ttl: u64,
 ) -> AppResult<BillingTaxProfile> {
     let captured = load_profile(db, &wallet.owner_id).await?;
-    if let Some(profile) = captured.as_ref().filter(|p| fresh(p, wallet, ttl)) {
+    if let Some(profile) = captured.as_ref().filter(|p| is_fresh(p, wallet, ttl)) {
         return Ok(profile.clone());
     }
     refresh_captured(db, lago, wallet, ttl, captured, None)
@@ -266,7 +320,7 @@ async fn refresh_captured(
             // Only inline admission may recapture and try once more.
             Ok(load_profile(db, &wallet.owner_id)
                 .await?
-                .filter(|p| fresh(p, wallet, ttl)))
+                .filter(|p| is_fresh(p, wallet, ttl)))
         }
         Err(error) => {
             // Empty fingerprint is an unverified cold-cache failure marker,
@@ -344,7 +398,7 @@ pub async fn ensure_fresh(
             let current_wallet = retry_wallet.as_ref().unwrap_or(wallet);
             let captured = load_profile(db, &wallet.owner_id).await?;
             if let Some(profile) = &captured {
-                if fresh(profile, current_wallet, ttl) {
+                if is_fresh(profile, current_wallet, ttl) {
                     return Ok(profile.clone());
                 }
                 if profile.refresh_failed_at.is_some_and(|failed| {
@@ -400,33 +454,43 @@ pub async fn reserve_gross_in_session(
     layer: &mut LayerReservation,
     base: Credits,
 ) -> AppResult<Credits> {
-    if let Some(enrollment) = &wallet.stripe_enrollment {
-        if !enrollment.reversal_holds.is_empty() {
-            return Err(AppError::WalletPaymentReview);
-        }
-        if wallet.lago_wallet_id.as_deref() != Some(enrollment.lago_wallet_id.as_str())
+    if let Some(enrollment) = &wallet.stripe_enrollment
+        && !enrollment.reversal_holds.is_empty()
+    {
+        return Err(AppError::WalletPaymentReview);
+    }
+    if base == Credits::ZERO {
+        return Ok(base);
+    }
+    let certified = if layer.country_tax_required {
+        Some(super::country_tax::require_ready_in_session(db, session, wallet).await?)
+    } else {
+        None
+    };
+    if let Some(enrollment) = &wallet.stripe_enrollment
+        && (wallet.lago_wallet_id.as_deref() != Some(enrollment.lago_wallet_id.as_str())
             || wallet.lago_subscription_id.as_deref()
                 != Some(enrollment.lago_subscription_id.as_str())
             || wallet.has_payment_instrument
             || !enrollment
                 .usage_verified_until
-                .is_some_and(|until| until > Utc::now())
-        {
-            return Err(AppError::BillingProviderUnavailable(
-                "The Stripe-funded Lago usage period requires verification".into(),
-            ));
+                .is_some_and(|until| until > Utc::now()))
+    {
+        return Err(AppError::BillingProviderUnavailable(
+            "The Stripe-funded Lago usage period requires verification".into(),
+        ));
+    }
+    let profile = match certified {
+        Some(profile) => Some(profile),
+        None => {
+            db.collection::<BillingTaxProfile>(COLLECTION_NAME)
+                .find_one(doc! {"owner_id": &wallet.owner_id})
+                .session(session)
+                .await?
         }
     }
-    if base == Credits::ZERO {
-        return Ok(base);
-    }
-    let profile = db
-        .collection::<BillingTaxProfile>(COLLECTION_NAME)
-        .find_one(doc! {"owner_id": &wallet.owner_id})
-        .session(session)
-        .await?
-        .filter(|p| fresh(p, wallet, layer.tax_cache_ttl_secs))
-        .ok_or_else(unavailable)?;
+    .filter(|p| is_fresh(p, wallet, layer.tax_cache_ttl_secs))
+    .ok_or_else(unavailable)?;
     let applied = snapshot(&profile, &layer.lago_metric_code)?;
     let gross = gross_ceiling(base, applied.rate_percent)?;
     layer.applied_tax = Some(applied);

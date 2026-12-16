@@ -28,6 +28,13 @@ use super::{
 
 pub mod reversals;
 
+#[derive(Default)]
+pub(super) struct CheckoutProfileContext<'a> {
+    pub version: crate::models::billing_topup_session::StripeCheckoutParamsVersion,
+    pub profile_version: Option<i64>,
+    pub actor: Option<&'a str>,
+}
+
 const MAX_STRIPE_USD_MINOR: i64 = 99_999_999;
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -399,6 +406,7 @@ pub(super) async fn create(
     wallet: &BillingWallet,
     amount_credits: i64,
     idempotency_key: &str,
+    context: CheckoutProfileContext<'_>,
 ) -> AppResult<TopUpCheckout> {
     super::exact_migration::require_ready(db).await?;
     let key = provisioning::normalize_idempotency_key(idempotency_key)?;
@@ -438,6 +446,11 @@ pub(super) async fn create(
                 amount_credits,
                 lago_wallet_id: wallet.lago_wallet_id.clone().ok_or_else(unavailable)?,
                 stripe_purchase: Some(StripePurchase {
+                    checkout_params_version: context.version,
+                    profile_version_at_checkout: context.profile_version,
+                    initiated_by_user_id: context.actor.map(str::to_owned),
+                    profile_capture: None,
+                    customer_resync: None,
                     account_id: stripe.settings.account_id.clone(),
                     livemode: stripe.settings.mode.livemode(),
                     customer_id: customer_id.clone(),
@@ -570,7 +583,7 @@ async fn recover_checkout(
         .map_err(Into::into)
 }
 
-fn quote_subtotal(stripe: &Stripe, quantity: i64) -> AppResult<i64> {
+pub(super) fn quote_subtotal(stripe: &Stripe, quantity: i64) -> AppResult<i64> {
     provisioning::validate_new_topup_amount(quantity)?;
     let subtotal = stripe
         .settings
@@ -597,6 +610,7 @@ pub(super) async fn handle_event(
     stripe: &Stripe,
     signature: &str,
     body: &[u8],
+    audit_key: &[u8],
 ) -> AppResult<()> {
     let event = stripe.verify_event(signature, body)?;
     let object = event.data.object;
@@ -625,7 +639,7 @@ pub(super) async fn handle_event(
         _ => return Ok(()),
     };
     if let Some(order) = sessions(db).find_one(filter).await? {
-        reconcile_order(db, lago, stripe, &order).await?;
+        reconcile_order(db, lago, stripe, &order, audit_key).await?;
         if event.kind == "checkout.session.async_payment_failed" {
             sessions(db).update_one(
                 doc! {"_id": &order.id, "paid_at": null, "stripe_purchase.payment_intent_id": null},
@@ -640,6 +654,7 @@ pub(super) async fn reconcile(
     db: &Database,
     lago: &dyn LagoApi,
     stripe: &Stripe,
+    audit_key: &[u8],
 ) -> AppResult<u64> {
     let rows = sessions(db);
     let permitted = doc! {
@@ -666,22 +681,53 @@ pub(super) async fn reconcile(
         doc! {"$lte": bson::DateTime::from_chrono(Utc::now() - Duration::hours(1))},
     );
 
+    let capture = doc! {
+        "stripe_purchase.account_id":&stripe.settings.account_id,
+        "stripe_purchase.livemode":stripe.settings.mode.livemode(),
+        "stripe_purchase.credits_available_at":{"$type":"date"},
+        "$or":[
+            {"stripe_purchase.customer_resync":"pending","stripe_purchase.profile_capture.state":{"$ne":"pending"}},
+            {"stripe_purchase.profile_capture.state":"pending","$or":[
+                {"stripe_purchase.profile_capture.next_attempt_at":null},
+                {"stripe_purchase.profile_capture.next_attempt_at":{"$lte":bson::DateTime::now()}}
+            ]}
+        ]
+    };
     // A larger recent-payment backlog must not delay a newly paid order.
     let mut count = 0;
-    for (filter, limit) in [(pending, 64), (recent, 64)] {
+    for (filter, limit, metadata_only) in [
+        (pending, 64, false),
+        (capture, 64, true),
+        (recent, 64, false),
+    ] {
         if !super::reconcile::continue_reconcile() {
             break;
         }
-        let mut cursor = rows
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let query = rows
             .find(filter)
             .sort(doc! {"updated_at": 1, "_id": 1})
-            .limit(limit)
-            .await?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            .limit(limit);
+        let mut cursor = if metadata_only {
+            match tokio::time::timeout_at(deadline, async { query.await }).await {
+                Ok(result) => result?,
+                Err(_) => continue,
+            }
+        } else {
+            query.await?
+        };
         while tokio::time::Instant::now() < deadline && super::reconcile::continue_reconcile() {
             let mut batch = Vec::with_capacity(8);
             for _ in 0..8 {
-                let Some(order) = cursor.try_next().await? else {
+                let row = if metadata_only {
+                    match tokio::time::timeout_at(deadline, cursor.try_next()).await {
+                        Ok(result) => result?,
+                        Err(_) => break,
+                    }
+                } else {
+                    cursor.try_next().await?
+                };
+                let Some(order) = row else {
                     break;
                 };
                 batch.push(order);
@@ -690,9 +736,19 @@ pub(super) async fn reconcile(
                 break;
             }
             use futures::StreamExt;
+            let rows = &rows;
             let completed = futures::stream::iter(batch)
                 .map(|order| async move {
-                    let result = reconcile_candidate(db, lago, stripe, &order).await;
+                    let result = if metadata_only {
+                        tokio::time::timeout_at(deadline, async {
+                            // Rotate before work so decode poison or a deadline
+                            // cannot pin the first page of metadata recovery.
+                            rows.update_one(doc! {"_id":&order.id},
+                                doc! {"$set":{"updated_at":bson::DateTime::now()}}).await?;
+                            super::checkout_profile::after_settlement(db,lago,stripe,&order.id,audit_key,None).await;
+                            Ok::<(), AppError>(())
+                        }).await.unwrap_or_else(|_| Err(AppError::Internal("Checkout profile sweep deadline reached".into())))
+                    } else {reconcile_candidate(db,lago,stripe,&order,audit_key).await};
                     match result {
                         Ok(()) => 1_u64,
                         Err(error) => {
@@ -715,6 +771,7 @@ async fn reconcile_candidate(
     lago: &dyn LagoApi,
     stripe: &Stripe,
     order: &BillingTopUpSession,
+    audit_key: &[u8],
 ) -> AppResult<()> {
     sessions(db)
         .update_one(
@@ -724,7 +781,7 @@ async fn reconcile_candidate(
         .await?;
     let purchase = order.stripe_purchase.as_ref().ok_or_else(unavailable)?;
     if purchase.checkout_session_id.is_some() {
-        return reconcile_order(db, lago, stripe, order).await;
+        return reconcile_order(db, lago, stripe, order, audit_key).await;
     }
     if Utc::now() >= purchase.checkout_expires_at - Duration::minutes(31) {
         return recover_checkout(db, stripe, order).await.map(|_| ());
@@ -752,6 +809,7 @@ async fn reconcile_order(
     lago: &dyn LagoApi,
     stripe: &Stripe,
     order: &BillingTopUpSession,
+    audit_key: &[u8],
 ) -> AppResult<()> {
     super::exact_migration::require_ready(db).await?;
     let rows = sessions(db);
@@ -924,6 +982,15 @@ async fn reconcile_order(
         if pending_reversal {
             reversals::apply(db, lago, stripe, order).await?;
         }
+        super::checkout_profile::after_settlement(
+            db,
+            lago,
+            stripe,
+            &order.id,
+            audit_key,
+            Some(&checkout),
+        )
+        .await;
         return Ok(());
     }
     let wallet = provisioning::get_wallet(db, &order.owner_id)
@@ -938,13 +1005,19 @@ async fn reconcile_order(
         purchase_id: order.id.clone(),
         stripe_account_id: purchase.account_id.clone(),
         stripe_customer_id: purchase.customer_id.clone(),
-        stripe_checkout_id: checkout.id,
+        stripe_checkout_id: checkout.id.clone(),
         stripe_payment_intent_id: intent_id.into(),
         currency: purchase.currency.clone(),
         credits: order.amount_credits,
         subtotal_minor: purchase.subtotal_minor,
         total_minor: checkout.amount_total,
     };
+    super::country_tax::before_credit(db, order, stripe.country_tax.enabled, audit_key).await?;
+    // Invalidation is durable before the external credit commit: Lago can emit
+    // wallet.updated before our local balance refresh or metadata capture.
+    if stripe.country_tax.enabled {
+        super::taxes::invalidate_owner(db, &order.owner_id).await?;
+    }
     let receipt = lago
         .record_external_credit_purchase(&wallet, &provider_payment, stripe.lago_secret.as_str())
         .await?;
@@ -977,7 +1050,7 @@ async fn reconcile_order(
     .await?;
     rows.update_one(
         doc! {"_id": &order.id, "stripe_purchase.credits_available_at": null},
-        doc! {"$set": {"stripe_purchase.credits_available_at": bson::DateTime::now()}},
+        doc! {"$set": {"stripe_purchase.credits_available_at": bson::DateTime::now(), "stripe_purchase.customer_resync":"pending"}},
     )
     .await?;
     if authorized_reversal {
@@ -987,6 +1060,15 @@ async fn reconcile_order(
             .ok_or_else(unavailable)?;
         reversals::apply(db, lago, stripe, &current).await?;
     }
+    super::checkout_profile::after_settlement(
+        db,
+        lago,
+        stripe,
+        &order.id,
+        audit_key,
+        Some(&checkout),
+    )
+    .await;
     Ok(())
 }
 

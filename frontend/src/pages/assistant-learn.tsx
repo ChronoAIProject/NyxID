@@ -1,4 +1,5 @@
-import { Link } from "@tanstack/react-router";
+import { useLayoutEffect, useRef, type MouseEvent } from "react";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
 import { ArrowDown, ArrowRight, BookOpen, Compass } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useFeature } from "@/hooks/use-feature-flag";
@@ -7,6 +8,13 @@ import { type SkillTemplate } from "@/lib/assistant/skill-templates";
 import { useSkillTemplates } from "@/hooks/use-skill-templates";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
+
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    learnReturn?: { cardId: string; scrollTop: number };
+    learnOriginHash?: string;
+  }
+}
 
 const categories = ["research", "communications", "operations", "engineering"] as const;
 
@@ -37,6 +45,34 @@ export function AssistantLearnPage() {
   const templates = nyxagentEnabled ? catalog.data ?? [] : [];
   const featured = templates.find((template) => template.featured);
   const groups = categories.map((category) => ({ category, templates: templates.filter((template) => template.category === category) })).filter((group) => group.templates.length > 0);
+  const router = useRouter();
+  const hash = useRouterState({ select: (state) => state.location.hash });
+  const root = useRef<HTMLDivElement>(null);
+  const ready = templates.length > 0;
+  useLayoutEffect(() => {
+    if (!ready) return;
+    const saved = router.history.location.state.learnReturn;
+    const opener = saved && document.getElementById(saved.cardId);
+    const viewport = root.current?.closest<HTMLElement>(".shell-page-content");
+    if (saved && opener && root.current?.contains(opener) && viewport) {
+      viewport.scrollTop = saved.scrollTop;
+      opener.focus({ preventScroll: true });
+    } else if (categories.some((category) => hash === `learn-${category}`)) {
+      document.getElementById(hash)?.scrollIntoView({ block: "start" });
+    }
+  }, [hash, owner, ready, router]);
+
+  function rememberCard(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const viewport = root.current?.closest<HTMLElement>(".shell-page-content");
+    const { href, state } = router.history.location;
+    router.history.replace(href, {
+      ...state, __hashScrollIntoViewOptions: false,
+      learnReturn: { cardId: event.currentTarget.id, scrollTop: viewport?.scrollTop ?? 0 },
+    });
+    router.history.flush();
+  }
+
   const labels = {
     research: t("Research"),
     communications: t("Communications"),
@@ -45,7 +81,7 @@ export function AssistantLearnPage() {
   };
 
   return (
-    <div key={owner} className="mx-auto w-full max-w-5xl space-y-8 text-foreground">
+    <div key={owner} ref={root} className="mx-auto w-full max-w-5xl space-y-8 text-foreground">
       <h1 className="type-compact-page-title sm:type-page-title">{t("Learn")}</h1>
       {!nyxagentEnabled ? <p role="status" className="type-body text-muted-foreground">{t("Enable NyxBot to use this template.")}</p>
         : catalog.isPending ? <p role="status">{t("Loading templates…")}</p>
@@ -57,7 +93,7 @@ export function AssistantLearnPage() {
             <h2 id="learn-featured" className="type-group-heading text-text-tertiary">{t("Featured template")}</h2>
             <h3 className="type-section-heading">{featured.title()}</h3>
             <p className="line-clamp-3 type-body text-muted-foreground">{featured.description()}</p>
-            <Button asChild variant="primary"><Link to="/assistant" search={{ skill: featured.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button>
+            <Button asChild variant="primary"><Link id={`learn-featured-${featured.slug}`} to="/assistant" search={{ skill: featured.slug, from: "learn" }} state={{ learnOriginHash: hash }} onClick={rememberCard}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button>
           </div>
           <div className="rounded-xl bg-overlay p-4">
             <TemplateDetails template={featured} />
@@ -94,9 +130,9 @@ export function AssistantLearnPage() {
           <h2 id="learn-browse" className="type-section-heading">{t("Browse by task")}</h2>
           <nav aria-labelledby="learn-browse" className="flex flex-wrap gap-2">
             {groups.map(({ category }) => (
-              <a key={category} href={`#learn-${category}`} className={`inline-flex min-h-control items-center gap-1.5 rounded-lg border border-hairline px-3 py-1.5 type-button hover:bg-overlay ${focusClass}`}>
+              <Link key={category} to="/assistant/learn" hash={`learn-${category}`} className={`inline-flex min-h-control items-center gap-1.5 rounded-lg border border-hairline px-3 py-1.5 type-button hover:bg-overlay ${focusClass}`}>
                 {labels[category]} <ArrowDown aria-hidden="true" className="size-3" />
-              </a>
+              </Link>
             ))}
           </nav>
         </div>
@@ -112,7 +148,7 @@ export function AssistantLearnPage() {
                   <p className="line-clamp-3 type-body text-muted-foreground">{template.description()}</p>
                   {template.freshness === "stale" && <span className="type-secondary text-text-tertiary">{t("Source verification is older than 24 hours")}</span>}
                   <TemplateDetails template={template} />
-                  <div className="mt-auto"><Button asChild variant="outline"><Link to="/assistant" search={{ skill: template.slug, from: "learn" }}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button></div>
+                  <div className="mt-auto"><Button asChild variant="outline"><Link id={`learn-card-${template.slug}`} to="/assistant" search={{ skill: template.slug, from: "learn" }} state={{ learnOriginHash: hash }} onClick={rememberCard}>{t("Try this")} <ArrowRight aria-hidden="true" /></Link></Button></div>
                 </li>
               ))}
             </ul>

@@ -45,6 +45,7 @@ pub(super) async fn run(state: &AppState, document: &Document) -> AppResult<()> 
         automation_work: None,
         automation_parent: None,
         execution_enrollment: false,
+        supervisor_parent: None,
         execution_parent: None,
         channel_context: None,
         capacity: None,

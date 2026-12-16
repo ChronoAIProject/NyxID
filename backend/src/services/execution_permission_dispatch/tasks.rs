@@ -365,12 +365,11 @@ async fn voice_task(
 }
 
 pub(super) fn live_filter(task: &TaskAdmission) -> AppResult<Document> {
-    if task.version != VERSION
-        || task.cancelled
-        || task.epoch < 1
-        || task.hard_deadline <= Utc::now()
-    {
-        return Err(refused());
+    if task.version != VERSION {
+        return Err(refused_task_unsupported());
+    }
+    if task.cancelled || task.epoch < 1 || task.hard_deadline <= Utc::now() {
+        return Err(refused_task_inactive());
     }
     let mut filter = doc! {"_id":&task.task.root_id,"execution_task.version":VERSION as i32,
     "execution_task_completed":{"$ne":true},
@@ -404,7 +403,7 @@ pub(super) async fn check(db: &Database, task: &TaskAdmission) -> AppResult<()> 
         .await?
         .is_none()
     {
-        return Err(refused());
+        return Err(refused_task_inactive());
     }
     Ok(())
 }
@@ -558,6 +557,7 @@ pub(crate) fn settle<'a>(
                 {"execution_proposal.v1.state":"completed",
                     "execution_proposal.v1.delivered_turn_id":null,
                     "execution_proposal.v1.owner_continuation.version":{"$in":[1,2,3]},
+
                     "execution_proposal.v1.owner_continuation.blocked":{"$ne":true},
                     "execution_proposal.v1.owner_continuation.released_turn_id":null}
             ],

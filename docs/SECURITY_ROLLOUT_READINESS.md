@@ -1,11 +1,12 @@
 # Security readiness from observed fleet support
 
-No configuration or operator step is required for security readiness. Start any
-number of backend replicas with the default environment. Each process publishes
-its generation and capabilities before serving, then renews every ten seconds.
-A new capability becomes usable after every live generation supports it across a
-90-second observation window. Roster names and drain declarations are optional
-advisories; they never authorize or refuse a request.
+The shared serving gate works with the default environment and requires no
+operator step. Each backend process publishes its generation and capabilities
+before serving, then renews every ten seconds. A new capability can activate
+after every live generation supports it across a 90-second observation window.
+The shared gate treats roster names and drain declarations as advisories. Raw
+Sandbox finance follows the strict readiness exception described under
+[Entry points and what requires a clean roster](#entry-points-and-what-requires-a-clean-roster).
 
 Feature flags retain their defaults and precedence. The security-gated flags are
 default off and still need an admin enable; recording capability support does not
@@ -34,10 +35,11 @@ and **no hard blocker**:
   database error prevents a complete assessment.
 - No durable activation record exists yet (this is what the heartbeat resolves).
 
-All roster conditions and `old_replicas_not_declared_drained` are **advisory**.
+The shared serving gate treats roster conditions and
+`old_replicas_not_declared_drained` as **advisory**.
 Missing or duplicate declared names, undeclared names, differing or empty rosters,
-and a false drain declaration locally or on any live row never refuse serving,
-publication, enables or recording. They still appear in the legacy strict result.
+and a false drain declaration locally or on any live row appear in the strict
+result. Raw Sandbox finance uses that strict result.
 
 The heartbeat records immediately when the legacy `ready` assessment is clean.
 Otherwise it records after consecutive assessments without a hard blocker across
@@ -88,10 +90,13 @@ Optional declarations preserve the old diagnostic and immediate-recording path:
   identically on every replica and set drained true to obtain legacy `ready: true`
   and immediate first recording while that declaration matches observations.
 - If a Deployment uses generated pod names but an optional roster omits them,
-  those generations are reported as undeclared. This is advisory, never a refusal.
+  those generations are reported as undeclared. The shared serving gate treats
+  this as an advisory.
 
-These settings are still parsed and published unchanged so older binaries can read
-them. In this binary, false and unset drain values have the same advisory meaning.
+Older binaries can read both declarations. For the shared serving gate, false
+and unset drain values have the same advisory meaning. Raw Sandbox finance
+requires a complete declared roster and a positive drain declaration under the
+[strict readiness exception](#entry-points-and-what-requires-a-clean-roster).
 A declaration exists for mismatch logging when the local process or a live row
 contains a nonempty roster or a positive `drained=true` assertion; historical false
 booleans cannot distinguish explicit false from an unset variable.
@@ -109,7 +114,7 @@ Public `/health` remains process health, not a fleet-support signal.
 
 | Field | Meaning |
 | --- | --- |
-| `ready`, `blockers` | Unchanged legacy clean, declared, drained-roster assessment. Pure diagnostic and immediate-recording signal; nothing enforces it. |
+| `ready`, `blockers` | Strict clean, declared, drained-roster assessment. A diagnostic and immediate-recording signal for the shared serving gate. Raw Sandbox finance also enforces it. |
 | `activated`, `active_since` | Durable evidence exists and its first UTC timestamp (null without evidence). |
 | `serving_ready`, `serving_blockers` | Durable activation plus no hard blocker; the sorted blocker list includes `capability_not_activated` until evidence exists. |
 | `serving_with_roster_warnings`, `roster_warnings` | Serving with advisory roster/drain conditions; sorted existing blocker strings, also shown when hard blockers refuse serving. The drain condition is included here so all declaration advisories share the existing report/diagnostic envelope. |
@@ -117,7 +122,11 @@ Public `/health` remains process health, not a fleet-support signal.
 | `expected_replicas`, `live_generations` | Optional local declaration and the observed live-generation count. |
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
-Use `serving_blockers`, not `ready`, to diagnose an unavailable capability.
+Use `serving_blockers` to diagnose the shared serving gate. For
+`billing:sandbox-raw-finance-v1`, inspect `ready`, `blockers` and `activated`.
+Raw financial work requires both strict readiness and activation. A duplicate
+replica name can stop raw finance while `serving_ready=true`. See
+[CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 A missing record with a pending countdown converges automatically. A persistent
 hard blocker identifies the unsupported process, policy issue, or unavailable
 assessment. Recording errors have distinct `Security capability activation
@@ -194,15 +203,16 @@ written by the settle path for its supported capabilities; with no declarations 
 fails closed again. A later roll-forward reuses the same records and rechecks current
 support. This does not make unrelated new data formats safe for old readers:
 feature-specific upgrade/rollback and retained-work requirements below still apply.
-No clean-roster window, drain assertion, manual activation write or reset is required
-for this readiness system. Use feature flags and authorization to disable behaviour;
-deleting support evidence only delays it until a heartbeat records it again.
+The heartbeat can record activation without a clean-roster window or drain
+assertion. It handles activation without a manual write or reset. Use feature
+flags and authorization to disable behaviour. Deleting support evidence only
+delays it until a heartbeat records it again.
 
 ## Entry points and what requires a clean roster
 
-**Nothing is refused for roster or drain warnings once a capability is recorded.**
-A clean legacy assessment only makes first recording immediate rather than waiting
-90 seconds. Empty rosters and missing declared names can settle too.
+The shared serving gate treats roster and drain warnings as advisory after
+activation. A clean assessment makes first recording immediate. Empty rosters
+and missing declared names can converge after the settle period.
 
 - `require_serving` / `serving_report(...).serving_ready`: user/worker execution,
   model and tariff publication, routes, model-only credentials, model-evidence
@@ -212,11 +222,35 @@ A clean legacy assessment only makes first recording immediate rather than waiti
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
+- `billing:sandbox-raw-finance-v1` uses the strict report. Financial application,
+  delivery and marked-wallet balance publication require `ready=true` and
+  `activated=true`, including a clean declared roster. A duplicate replica name
+  stops those operations. See [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
 revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
+
+`triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
+
+### Saved-login create receipts
+
+`machine:saved-login-create-receipts-v1` covers keyed saved-login creation
+and receipt-aware erasure and organization deletion. Compatible API and
+worker replicas advertise it after startup creates the receipt indexes.
+New claims require recorded activation, live fleet readiness and the
+default-off `assistant:saved-login-creations` authoring flag. Personal and
+organization-owned creates use the acting person’s resolved flag. An
+organization create also requires current organization-admin access. Authorized
+recovery of existing receipts remains available while new authoring is disabled
+or fleet readiness is lost.
+
+For rollback, disable new claims and drain admitted transactions. Keep
+receipt-aware deletion and erasure available until physical receipt removal is
+verified, including the database-clock purge grace of two minutes and TTL lag.
+Keep the receipt indexes available during recovery. D16 defines the
+[saved-login retry window](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
 
 Admin activation (`enabled=true`, global/user/org override) of the following
 feature flags requires deployment readiness:
@@ -227,6 +261,7 @@ feature flags requires deployment readiness:
 | `nyxbot:guest-audience-v1` | Global-only channel guest access with per-bot opt-in, rollout selection, and work revision checks. |
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
+| `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
 | `assistant:org-agents` | Creation/configuration and use-oriented organization-agent discovery gate (`delegation_summaries`); direct use retains live membership/resource ACLs. |
 | `assistant:org-agent-access-lists-v1` | Organization specialist access-list authoring. Effective flag enables, clearing an override that enables authoring, and each policy PUT require durable activation and live fleet support. |
 | `assistant:operation-scopes` | Scope editing gate; stored scopes are enforced during authentication and execution with the flag off. |
@@ -240,6 +275,8 @@ feature flags requires deployment readiness:
 | `permissions:execution-authoring-v2` | B1 personal external-key, standalone LLM, native-key, watch and human voice-task proposals. Default connected waits never become background work; external background execution requires explicit async opt-in. Required for person/org/global activation alongside the existing capabilities. |
 | `permissions:execution-authoring-private-conversations-v1` | Optional v3 assistant proposal reader/writer and explicit across-private-conversations choice. Gates v3 creation, decisions, resume and send; does not become a prerequisite for existing cohort activation or v1/v2 sources. Every live reader and worker must advertise support. |
 | `permissions:execution-owner-continuation-v3` | Optional personal owner private/channel success-to-model handoff with independent original decision proofs, atomically joined handoffs, receipt reconciliation and v2 original-root covered-dispatch evidence. Gates eligible fresh personal owner root evidence, continuation-capable retained dispatch and atomic release after model preparation. Version-0 original/prospective-union intent and mixed-wake refusal commit with normal named-event admission before optional readiness work; only observed readiness promotes/joins an eligible v3 handoff. Fresh otherwise authorized effects on prior v2-marked or unmarked legacy roots retain one-send receipt-only behavior while optional readiness is unavailable; existing positive pending continuations refuse. Every reader, admission, dispatch, settlement and recovery worker must support v3; v1/v2 support is insufficient. Startup installs the versioned release indexes before advertisement. Disable execution cohorts and drain/cancel pending continuations and marked original tasks on upgraded workers before binary rollback; old binaries must not rejoin activated work. See [exact resume and recovery](EXECUTION_PERMISSIONS.md#exact-resume-and-recovery). |
+| `permissions:execution-supervisor-write-v5` | Personal supervisor ledger-write protocol for both unmarked v1 and marked v2 owner-chat-only approvals. Durable activation and support from every live decision writer gate creation, delivery, DM decisions and final dispatch. Unready unmarked work uses ordinary PerRequest approval; marked work refuses execution. Disable marked admission and drain pending owner-chat reviews on upgraded binaries before rollback so an older decision writer cannot persist a false Allow/Deny. See [verified-owner channel proposals](EXECUTION_PERMISSIONS.md#verified-owner-channel-proposals-v4) for admission, decision, send, readback and rollback boundaries. |
+
 | `permissions:execution-enrollment-v1` | Broad enrollment snapshot, scoped hints and live admission integration. Advertised by production heartbeats with complete auth/admission and Phase B integration. Required for global/org activation and clear-that-enables. |
 | `assistant:org-instruction-v1` | Exact owner instruction or a single-use owner card before covered org credential effects, in every access mode. |
 | `assistant:hosted-connect-intent-v1` | New assistant MCP and Plugins links persist immutable personal/platform intent; completion always enforces an existing lock. |
@@ -412,6 +449,21 @@ remains v1 with a Channel audience; it never becomes a private permission.
 
 ## Platform model foundation
 
+The default-off `assistant:own-model-keys` capability gates
+[personal model keys](PLATFORM_MODELS.md#personal-model-keys).
+Enablement and serving require this capability and the assistant bridge,
+registry, pricing, execution, image, family contract and hosted intent gates.
+
+`billing:model-resolution-v1` requires recorded activation and live serving
+support for [post-disconnect streaming and automatic review](PLATFORM_MODELS.md#pr-3-execution-contract).
+Upgrade all executors, reconcilers and ledger readers before activation.
+Unsupported live replicas pause new automatic releases. Existing intent and
+terminal reservation recovery continue. Retain compatible ledger readers on rollback.
+
+Reviewed write-offs also require serving readiness for `billing:model-review-v1`.
+All ledger readers must recognize zero-credit reviewed memos before activation
+and on rollback. Older replicas can continue automatic resolution during rollout.
+
 PRs 1–3 advertise `inference:platform-model-registry-v1` for registry/entitlements,
 `billing:model-prices-v1` for exact tariffs and `inference:platform-models-v1` for
 the bounded stateless Chat executor. They do not advertise the paired NyxAgent
@@ -429,6 +481,14 @@ text tariffs do not acquire an image dependency. The assistant guard remains;
 this capability does not advertise `assistant:platform-models-v1`. No new
 environment setting or automatic model/rate activation is introduced.
 
+### Channel listening and forwarding
+
+`channel:listen-forward-v1` requires observed support on every live executor
+and durable activation for writes to channel or chat `listen_only` and bot
+`forward_url`, including resets. Saved settings apply independently of
+readiness. Older readers ignore the optional fields and retain their existing
+reply modes. Keep supported executors in service while any settings are saved.
+
 ### Channel guest media
 
 `assistant:channel-guest-media` is a separate default-off flag and replica
@@ -438,6 +498,14 @@ must be recorded and supported by every observed API/async worker before a linki
 person opts in; no roster/drain declaration is required. Flag-off denies new guest
 fetch/model reads, including model-setup waits, without deleting retained
 human-owner uploads. Retention and erasure continue normally.
+
+### Guest file handoff
+
+`assistant:guest-handoff` is a default-off per-person flag and an independent
+fleet readiness capability. Require both for the specialist owner on save and
+admission. Delivery additionally requires [channel guest media](#channel-guest-media).
+Clearing stays available during rollback. Disable and drain before downgrading.
+See [machine authority](MACHINE_NODES.md#guest-file-handoff).
 
 ### Platform model family contracts
 

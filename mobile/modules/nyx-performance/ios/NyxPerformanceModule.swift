@@ -14,6 +14,7 @@ public class NyxPerformanceModule: Module {
   private var previousTimestamp: Double?
   private var previousBudget: Double?
   private var expiry: DispatchWorkItem?
+  private var memoryObserver: NSObjectProtocol?
   private func now() -> Double { CACurrentMediaTime() * 1000 }
   private func cancel() {
     link?.invalidate(); link = nil; target = nil
@@ -55,11 +56,23 @@ public class NyxPerformanceModule: Module {
   }
   public func definition() -> ModuleDefinition {
     Name("NyxPerformance")
+    Events("onMemorySignal")
+    OnCreate {
+      self.memoryObserver = NotificationCenter.default.addObserver(forName: MemoryPressureMonitor.didRecord,
+        object: nil, queue: .main) { [weak self] _ in self?.sendEvent("onMemorySignal", [:]) }
+    }
+    AsyncFunction("readMemorySignals") { () -> [[String: Any]] in
+      MemoryPressureMonitor.shared.drain()
+    }.runOnQueue(.main)
+    AsyncFunction("getPeakRssBytes") { () -> Int? in peakProcessResidentBytes() }
     AsyncFunction("setLaunchConsent") { (binding: String?) in try LaunchPerformance.shared.setConsent(binding) }.runOnQueue(.main)
     AsyncFunction("getLaunchSnapshot") { () -> [String: Any]? in LaunchPerformance.shared.snapshot() }.runOnQueue(.main)
     AsyncFunction("measureLaunchMilestone") { (id: Int) -> Double? in LaunchPerformance.shared.milestone(id) }.runOnQueue(.main)
     OnAppEntersBackground { DispatchQueue.main.async { self.cancel() } }
-    OnDestroy { DispatchQueue.main.async { self.cancel() } }
+    OnDestroy {
+      if let observer = self.memoryObserver { NotificationCenter.default.removeObserver(observer) }
+      DispatchQueue.main.async { self.cancel() }
+    }
     AsyncFunction("startFrames") { (token: String) -> Bool in self.start(token) }.runOnQueue(.main)
     AsyncFunction("stopFrames") { (token: String) -> [String: Any]? in
       let value = self.sessions.removeValue(forKey: token)?.result(now: self.now())

@@ -418,6 +418,42 @@ pub struct Output {
     pub last: bool,
     pub error: bool,
 }
+async fn send_output_chunks(
+    state: &AppState,
+    session: &CallSession,
+    sender: &mpsc::Sender<Output>,
+    turn_id: &str,
+    mut text: &str,
+) -> bool {
+    const CHUNK_BYTES: usize = 1024;
+    while !text.is_empty() {
+        let mut end = text.len().min(CHUNK_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, rest) = text.split_at(end);
+        text = rest;
+        if session::fence(state, session).await.is_err()
+            || !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    sender.send(Output {
+                        turn_id: turn_id.to_owned(),
+                        generation: session.generation,
+                        text: part.to_owned(),
+                        last: false,
+                        error: false,
+                    }),
+                )
+                .await,
+                Ok(Ok(()))
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
 pub(crate) async fn turn(
     state: AppState,
     b: &Binding,
@@ -428,7 +464,20 @@ pub(crate) async fn turn(
     mpsc::Receiver<Output>,
     tokio::task::JoinHandle<Option<runtime::OwnerTurnSettlement>>,
 )> {
-    turn_with_history(state, b, s, event, text, None).await
+    turn_with_history_and_lang(state, b, s, event, text, None, None).await
+}
+pub(crate) async fn turn_with_lang(
+    state: AppState,
+    b: &Binding,
+    s: &CallSession,
+    event: &str,
+    text: &str,
+    lang: Option<&str>,
+) -> AppResult<(
+    mpsc::Receiver<Output>,
+    tokio::task::JoinHandle<Option<runtime::OwnerTurnSettlement>>,
+)> {
+    turn_with_history_and_lang(state, b, s, event, text, None, lang).await
 }
 pub(crate) async fn turn_with_history(
     state: AppState,
@@ -437,6 +486,20 @@ pub(crate) async fn turn_with_history(
     event: &str,
     text: &str,
     history: Option<Vec<String>>,
+) -> AppResult<(
+    mpsc::Receiver<Output>,
+    tokio::task::JoinHandle<Option<runtime::OwnerTurnSettlement>>,
+)> {
+    turn_with_history_and_lang(state, b, s, event, text, history, None).await
+}
+pub(crate) async fn turn_with_history_and_lang(
+    state: AppState,
+    b: &Binding,
+    s: &CallSession,
+    event: &str,
+    text: &str,
+    history: Option<Vec<String>>,
+    lang: Option<&str>,
 ) -> AppResult<(
     mpsc::Receiver<Output>,
     tokio::task::JoinHandle<Option<runtime::OwnerTurnSettlement>>,
@@ -450,7 +513,7 @@ pub(crate) async fn turn_with_history(
         )
         .await?
         .ok_or(AppError::VoiceQueueFull)?;
-    let claim = session::admit(&state, b, s, event, text, history).await?;
+    let claim = session::admit_with_lang(&state, b, s, event, text, history, lang).await?;
     let (events, mut receiver) = broadcast::channel::<Value>(256);
     let (sender, output) = mpsc::channel(64);
     let row = claim.conversation;
@@ -465,6 +528,7 @@ pub(crate) async fn turn_with_history(
     let stream_session = s.clone();
     let terminal = sender.clone();
     let relay = crate::services::shutdown::process().spawn(async move {
+        let mut streamed = String::new();
         loop {
             match receiver.recv().await {
                 Ok(event) => {
@@ -498,10 +562,11 @@ pub(crate) async fn turn_with_history(
                             &stream_session.conversation_id,
                         )
                         .await;
-                        return false;
+                        return (false, streamed);
                     }
+                    streamed.push_str(text);
                 }
-                Err(broadcast::error::RecvError::Closed) => return true,
+                Err(broadcast::error::RecvError::Closed) => return (true, streamed),
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let _ = engine::request_stop(
                         &stream_state.db,
@@ -509,7 +574,7 @@ pub(crate) async fn turn_with_history(
                         &stream_session.conversation_id,
                     )
                     .await;
-                    return false;
+                    return (false, streamed);
                 }
             }
         }
@@ -538,7 +603,7 @@ pub(crate) async fn turn_with_history(
             },
         )
         .await;
-        let relayed = relay.await.unwrap_or(false);
+        let (relayed, streamed) = relay.await.unwrap_or((false, String::new()));
         let guest_refusal = result
             .as_ref()
             .and_then(|s| guest_route_refusal(s.error.as_ref()));
@@ -546,22 +611,33 @@ pub(crate) async fn turn_with_history(
             && result
                 .as_ref()
                 .is_some_and(|s| s.error.is_none() || guest_refusal.is_some());
-        if complete && let Some(refusal) = guest_refusal {
-            complete = session::fence(&state, &worker_session).await.is_ok()
-                && matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        terminal.send(Output {
-                            turn_id: terminal_turn_id.clone(),
-                            generation: worker_session.generation,
-                            text: refusal.into(),
-                            last: false,
-                            error: false,
-                        }),
+        if complete {
+            if let Some(refusal) = guest_refusal {
+                complete = send_output_chunks(
+                    &state,
+                    &worker_session,
+                    &terminal,
+                    &terminal_turn_id,
+                    refusal,
+                )
+                .await;
+            } else if let Some(settled) = result.as_ref() {
+                let unsent = if streamed.is_empty() {
+                    settled.text.as_str()
+                } else {
+                    settled.text.strip_prefix(streamed.as_str()).unwrap_or("")
+                };
+                if !unsent.is_empty() {
+                    complete = send_output_chunks(
+                        &state,
+                        &worker_session,
+                        &terminal,
+                        &terminal_turn_id,
+                        unsent,
                     )
-                    .await,
-                    Ok(Ok(()))
-                );
+                    .await;
+                }
+            }
         }
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -927,18 +1003,25 @@ async fn socket_inner(
         ));
     }
     state.db.collection::<CallSession>(SESSIONS).update_one(doc!{"_id":&s.id,"claim_id":&claim},doc!{"$set":{"provider_session_id":session_id,"lease_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(30))}}).await?;
+    struct QueuedUtterance {
+        text: String,
+        lang: Option<String>,
+    }
     let mut output: Option<mpsc::Receiver<Output>> = None;
     let mut worker: Option<tokio::task::JoinHandle<Option<runtime::OwnerTurnSettlement>>> = None;
     let mut playback = Playback::default();
-    let mut queued = std::collections::VecDeque::<String>::new();
-    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut queued = std::collections::VecDeque::<QueuedUtterance>::new();
+    let keepalive = std::time::Duration::from_secs(5);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Every final enters the same FIFO. A completed producer does not imply
         // its bounded output has drained; both must finish before the next turn.
         if output.is_none()
             && worker.is_none()
-            && let Some(text) = queued.pop_front()
+            && let Some(utterance) = queued.pop_front()
         {
+            session::fence(state, &s).await?;
             s = session::load(state, &s.id).await?;
             session::fence(state, &s).await?;
             let event = format!(
@@ -946,49 +1029,209 @@ async fn socket_inner(
                 s.provider_session_id.as_deref().unwrap_or_default(),
                 s.next_utterance
             );
-            let (rx, task) = turn(state.clone(), b, &s, &event, &text).await?;
-            output = Some(rx);
-            worker = Some(task);
+            match turn_with_lang(
+                state.clone(),
+                b,
+                &s,
+                &event,
+                &utterance.text,
+                utterance.lang.as_deref(),
+            )
+            .await
+            {
+                Ok((rx, task)) => {
+                    output = Some(rx);
+                    worker = Some(task);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        binding_id = %b.id,
+                        session_id = %s.id,
+                        error_code = error.error_code(),
+                        "Recoverable call turn admission failure"
+                    );
+                    session::fence(state, &s).await?;
+                }
+            }
         }
         tokio::select! {
             item=async {match output.as_mut(){Some(rx)=>rx.recv().await,None=>std::future::pending().await}}=>{
                 if let Some(item)=item {
-                    if item.error{return Err(AppError::ChannelRelayFailed("Agent response failed or stream was lost".into()));}
-                    session::fence(state,&s).await?;
-                    if item.generation==s.generation {
-                        if playback.bytes()+item.text.len()>262144{return Err(AppError::RequestBodyTooLarge{max_bytes:262144,context:"Relay playback window".into()});}
-                        tokio::time::timeout(std::time::Duration::from_secs(5),socket.send(Message::Text(adapter.text(&item.text,item.last).to_string().into()))).await.map_err(|_|AppError::AssistantTurnRequired)?.map_err(|_|AppError::AssistantTurnRequired)?;
-                        playback.append(&item.turn_id,&item.text)?;
+                    if item.error {
+                        tracing::warn!(
+                            binding_id = %b.id,
+                            session_id = %s.id,
+                            "Recoverable call turn failure; keeping relay open while session fence passes"
+                        );
+                        output = None;
+                        session::fence(state, &s).await?;
+                        continue;
                     }
-                    if item.last{output=None;}
-                } else {return Err(AppError::ChannelRelayFailed("Agent stream ended without terminal evidence".into()));}
+                    session::fence(state, &s).await?;
+                    if item.generation == s.generation {
+                        if !playback.can_append(&item.turn_id, item.text.len()) {
+                            tracing::warn!(
+                                binding_id = %b.id,
+                                session_id = %s.id,
+                                "Call reply exceeded playback tracking window; stopping turn"
+                            );
+                            output = None;
+                            let _ = engine::request_stop(&state.db, &s.user_id, &s.conversation_id).await;
+                            session::fence(state, &s).await?;
+                            continue;
+                        }
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            socket.send(Message::Text(adapter.text(&item.text, item.last).to_string().into())),
+                        )
+                        .await
+                        .map_err(|_| AppError::AssistantTurnRequired)?
+                        .map_err(|_| AppError::AssistantTurnRequired)?;
+                        playback.append(&item.turn_id, &item.text)?;
+                    }
+                    if item.last {
+                        output = None;
+                    }
+                } else {
+                    tracing::warn!(
+                        binding_id = %b.id,
+                        session_id = %s.id,
+                        "Call turn output closed without terminal frame; checking session fence"
+                    );
+                    output = None;
+                    session::fence(state, &s).await?;
+                }
             }
             done=async {match worker.as_mut(){Some(task)=>task.await,None=>std::future::pending().await}}=>{
-                done.map_err(|_|AppError::AssistantTurnRequired)?;worker=None;
+                worker = None;
+                if done.is_err() {
+                    tracing::warn!(
+                        binding_id = %b.id,
+                        session_id = %s.id,
+                        "Call turn worker exited unexpectedly; checking session fence"
+                    );
+                    output = None;
+                    let _ = engine::request_stop(&state.db, &s.user_id, &s.conversation_id).await;
+                    session::fence(state, &s).await?;
+                }
             }
             incoming=socket.recv()=>{
-                let Some(Ok(message))=incoming else{break};
-                if matches!(message,Message::Close(_)){break;}
-                if matches!(message,Message::Ping(_)|Message::Pong(_)){continue;}
-                match adapter.frame(&message.into_data())? {
-                    RelayFrame::Prompt{text,last:true}=>{
-                        if queued.len()>=4 || text.is_empty() || text.len()>8192{return Err(AppError::VoiceQueueFull);}
-                        queued.push_back(text);
+                let Some(Ok(message)) = incoming else { break };
+                if matches!(message, Message::Close(_)) { break; }
+                if matches!(message, Message::Ping(_) | Message::Pong(_)) { continue; }
+                let frame = match adapter.frame(&message.into_data()) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        tracing::warn!(
+                            binding_id = %b.id,
+                            session_id = %s.id,
+                            error_code = error.error_code(),
+                            "Ignoring malformed carrier relay frame"
+                        );
+                        continue;
                     }
-                    RelayFrame::Prompt{last:false,..}|RelayFrame::Eager{}|RelayFrame::Resumed{}=>{},
-                    RelayFrame::Interrupt{heard_prefix,duration_ms}=>{
-                        let reply=playback.correlate(&heard_prefix);
-                        session::record_interruption(state,&s,&heard_prefix,reply.map(|(_,text)|text).unwrap_or(""),duration_ms,reply.map(|(turn,_)|turn)).await?;
-                        s=session::load(state,&s.id).await?;s=session::interrupt(state,&s).await?;output=None;
-                        if let Some(task)=worker.take(){tokio::time::timeout(std::time::Duration::from_secs(10),task).await.map_err(|_|AppError::AssistantTurnRequired)?.map_err(|_|AppError::AssistantTurnRequired)?;}
+                };
+                match frame {
+                    RelayFrame::Prompt { text, last: true, lang } => {
+                        if text.trim().is_empty() {
+                            tracing::debug!(
+                                binding_id = %b.id,
+                                session_id = %s.id,
+                                "Ignoring empty carrier prompt"
+                            );
+                            continue;
+                        }
+                        if text.len() > 8192 {
+                            tracing::warn!(
+                                binding_id = %b.id,
+                                session_id = %s.id,
+                                text_bytes = text.len(),
+                                "Ignoring oversized carrier prompt"
+                            );
+                            continue;
+                        }
+                        if queued.len() >= 4 {
+                            queued.pop_front();
+                            tracing::warn!(
+                                binding_id = %b.id,
+                                session_id = %s.id,
+                                "Call prompt queue full; dropped oldest queued utterance"
+                            );
+                        }
+                        queued.push_back(QueuedUtterance {
+                            text,
+                            lang: protocol::validated_lang(lang.as_deref()),
+                        });
                     }
-                    RelayFrame::Dtmf{digit}=>{if digit.len()!=1 || !"0123456789*#ABCD".contains(&digit){return Err(AppError::BadRequest("Invalid DTMF".into()));}},
-                    _=>break,
+                    RelayFrame::Prompt { last: false, .. } | RelayFrame::Eager {} | RelayFrame::Resumed {} => {},
+                    RelayFrame::Interrupt { heard_prefix, duration_ms } => {
+                        queued.clear();
+                        let reply = playback.correlate(&heard_prefix);
+                        session::record_interruption(
+                            state,
+                            &s,
+                            &heard_prefix,
+                            reply.map(|(_, text)| text).unwrap_or(""),
+                            duration_ms,
+                            reply.map(|(turn, _)| turn),
+                        )
+                        .await?;
+                        session::fence(state, &s).await?;
+                        s = session::load(state, &s.id).await?;
+                        s = session::interrupt(state, &s).await?;
+                        output = None;
+                    }
+                    RelayFrame::Dtmf { digit } => {
+                        if digit.len() != 1 || !"0123456789*#ABCD".contains(&digit) {
+                            tracing::warn!(
+                                binding_id = %b.id,
+                                session_id = %s.id,
+                                "Ignoring invalid carrier DTMF frame"
+                            );
+                        }
+                    }
+                    RelayFrame::Error {} => {
+                        tracing::warn!(
+                            binding_id = %b.id,
+                            session_id = %s.id,
+                            "Ignoring carrier relay error frame"
+                        );
+                    }
+                    RelayFrame::Unknown { kind } => {
+                        tracing::info!(
+                            binding_id = %b.id,
+                            session_id = %s.id,
+                            frame_type = %kind,
+                            "Ignoring unknown carrier relay frame"
+                        );
+                    }
+                    RelayFrame::Setup { .. } => {
+                        tracing::info!(
+                            binding_id = %b.id,
+                            session_id = %s.id,
+                            frame_type = "setup",
+                            "Ignoring duplicate carrier setup frame"
+                        );
+                    }
                 }
             }
             _=ticker.tick()=>{
-                session::fence(state,&s).await?;
-                state.db.collection::<CallSession>(SESSIONS).update_one(doc!{"_id":&s.id,"claim_id":&claim,"state":"active"},doc!{"$set":{"lease_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(30))}}).await?;
+                session::fence(state, &s).await?;
+                state
+                    .db
+                    .collection::<CallSession>(SESSIONS)
+                    .update_one(
+                        doc! {"_id":&s.id,"claim_id":&claim,"state":"active"},
+                        doc! {"$set":{"lease_expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(30))}},
+                    )
+                    .await?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    socket.send(Message::Ping(bytes::Bytes::new())),
+                )
+                .await
+                .map_err(|_| AppError::AssistantTurnRequired)?
+                .map_err(|_| AppError::AssistantTurnRequired)?;
             }
         }
     }
@@ -1127,6 +1370,17 @@ pub(crate) struct Playback {
 impl Playback {
     fn bytes(&self) -> usize {
         self.replies.iter().map(|(_, text)| text.len()).sum()
+    }
+    fn can_append(&self, turn: &str, text_len: usize) -> bool {
+        if self.bytes() + text_len > 262144 {
+            return false;
+        }
+        let existing = self
+            .replies
+            .back()
+            .filter(|(id, _)| id == turn)
+            .map_or(0, |(_, sent)| sent.len());
+        existing + text_len <= 65536
     }
     pub(crate) fn append(&mut self, turn: &str, text: &str) -> AppResult<()> {
         if self.replies.back().is_none_or(|(id, _)| id != turn) {

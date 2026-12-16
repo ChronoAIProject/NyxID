@@ -1078,7 +1078,8 @@ Only sealed authoritative input segments whose speech starts strictly after
 this boundary qualify: GPT-Live sideband input transcript, or xAI completed input
 transcription. Segments overlapping any assistant playback are discarded.
 Discard segments whose normalized text is contained in nearby assistant output,
-including an echoed “yes”: require
+including an echoed “yes”. Closed command equivalents follow
+[Restart, rejoin and durable End](#restart-rejoin-and-durable-end). Require
 `user.start_ms < output.end_ms + playback_lag_ms + 1500` and
 `user.end_ms > output.start_ms`. Temporal playback overlap always
 rejects input; containment alone cannot reject a reply matching older speech
@@ -1765,16 +1766,74 @@ keep their existing independent recovery rules; no provider session or device
 operation is recreated. Legacy client-delegation calls may still reattach under
 a fresh fence. xAI's process-local relay is never replayed after restart.
 
-The browser keeps the WebRTC media object alive while its control WebSocket reconnects
-with bounded 1, 2, 4, 8, 15 and 30 second backoff. A recovered snapshot may carry a new
-generation for the same session and is adopted after the session-id check. A closed
-snapshot with `server_update` is shown as “The call ended during a server update; start
-a new call”. `GET .../voice-sessions/active` exposes only the caller's metadata for a
+Web and native OpenAI clients keep the existing WebRTC peer during a control
+WebSocket outage and show **Reconnecting**. Up to six retries use 1, 2, 3, 4, 5
+and 6 second backoff. Connection setup and snapshot delivery share one deadline,
+estimated from the last heartbeat successfully sent plus the server's 30-second
+window. Both clients measure elapsed time with a monotonic clock. The server
+measures liveness from the last persisted heartbeat and owns expiry. If wall time
+advances at least one heartbeat interval beyond monotonic time while Web is
+waiting for an active OpenAI snapshot, it discards that replacement socket and
+requires a snapshot from a new connection within the existing recovery budget.
+Opening the socket alone leaves the microphone paused. An active snapshot
+from the current socket must match the session ID and meet its current generation
+and control revision. The client sends a heartbeat on that socket before it
+restores input. Input stays paused while a mute or unmute request is pending.
+If the user changes mute again before the request completes on Web or on native
+OpenAI, the client keeps the newest intent and submits it with the latest control
+revision. An unconfirmed mute ends the local call with input disabled. Hold to talk
+requires a new press. Expiry, retry exhaustion, confirmed
+media failure and explicit End release local audio and cancel recovery. A new
+session requires another explicit Start. A closed snapshot with `server_update`
+is shown as “The call ended during a server update; start a new call”.
+`GET .../voice-sessions/active` exposes only the caller's metadata for a
 live call, so a 409 start can offer **Rejoin** when the session is resumable and **End
 call** always. End is a durable control operation even without a worker or provider
 socket; recovery performs best-effort close, uncertain settlement and a
 `close_unconfirmed` audit. An expired lease is recovered or closed before a new start
 can acquire the person's single live slot.
+
+First-party calls also accept a short, explicit spoken End in English or
+Mandarin, including Traditional Chinese: for example “hang up”/“hangup”, “end this call”,
+“挂吧” or “掛斷電話”. The closed matcher preserves quotes, question marks and
+negations; discussion of hanging up is ordinary conversation. Only a sealed,
+complete, authoritative caller segment can request End. Assistant text, tool
+output, browser captions, unfinished speech and Agent Key calls cannot do so.
+This call control is separate from task Stop and the action-confirmation protocol
+in §11; the farewell delay is not a second confirmation turn.
+
+OpenAI spoken End uses the shared bounded echo guard: reject temporal playback
+overlap and nearby normalized partial-output matches. The guard reuses the
+matcher's closed command forms for `hangup`/`hang up` and Simplified/Traditional
+Mandarin equivalents, preserving English word boundaries. Mandarin command forms
+match anywhere in recent assistant speech after compacting transcription
+whitespace, including inside a longer word such as `掛吧台`. The guard favors
+suppression because a missed echo can end the call. Its window includes the
+observed playback lag plus 1,500 ms after output; a genuine command spoken within
+that tail after matching assistant speech is ignored and must be repeated outside
+the window. Negated, quoted and questioned caller commands remain ineligible for End.
+Each advancing heartbeat atomically stores `playback_advance` with its watermark,
+server timestamp and generation alongside the monotonic playback maximum.
+The hangup tracker samples only a matching watermark/generation pair, so a later
+repeated or lower watermark cannot retime an earlier advance during silence.
+Missing or mismatched samples from older writers add no lag until a new valid
+advance arrives; `heartbeat_at` remains the independent liveness timestamp.
+This sampling rule applies to spoken End; §11 confirmation readback retains its
+separate server-elapsed playback boundary. The comparison uses the existing
+bounded in-memory recent-output buffer and pending output checkpoints. A later
+real command outside that window remains eligible. These checks supplement AEC;
+they do not establish acoustic speaker identity. Grok retains its relay-owned
+input/echo acceptance gate before arming End.
+
+Once armed, NyxID stops admitting new voice delegations and waits for a complete
+post-command assistant utterance to reach the playback watermark, or at most
+five seconds. It then requests `closing` with `end_reason: user_ended` through
+the current session-generation/lease fence and the existing close/settlement
+lifecycle. Accepted background tasks and pending owner cards retain their
+independent lifetimes; spoken End never approves or cancels them. The provider
+is instructed to say one short farewell without tools, not to claim that it has
+already disconnected. Native provider-first closure follows the verified drain
+in [Voice link, startup and mobile lifecycle contracts](#voice-link-startup-and-mobile-lifecycle-contracts).
 
 The voice instruction names NyxBot as the owner's chief of staff and includes the
 selected specialist's bounded profile. Small talk may be answered directly; capability
@@ -1819,10 +1878,13 @@ it does not restart the call. The active panel is a compact composer control bar
 inside the same composer surface with status, microphone mute, speaker mute and
 End. Settings, tasks, resume, conflict/rejoin and Grok Hold to talk remain
 accessible. Prices, payer and billing explanations live under **Credit usage** in
-voice settings, outside the active controls. The waveform intentionally requests
-microphone permission and starts the exact available saved configuration
-after source validation. First use opens account settings before capture. The
-composer chevron opens the same account editor, including before a thread exists;
+voice settings, outside the active controls. The Web disclosure shows duration
+and each applicable token or start rate on separate rows in the interface
+language. It displays the full precision of configured rates, including zero,
+with the payer and billing explanations below the rates. The waveform
+intentionally requests microphone permission and starts the exact available
+saved configuration after source validation. First use opens account settings
+before capture. The composer chevron opens the same account editor, including before a thread exists;
 it saves defaults without starting media. Changes there apply to the next call. OpenAI defaults to Automatic hands-free input;
 an explicit saved mode remains authoritative and Grok requires Hold to talk. An
 unavailable saved source never silently selects another paid provider. The
@@ -2199,6 +2261,15 @@ still-connecting calls end with a specific localized reason. In
 [AssistantVoiceClient.ts](../../mobile/src/features/assistant/voice/AssistantVoiceClient.ts),
 End is sent before media teardown. A dispatched start POST keeps its own deadline
 and is never aborted by local End; `closeLateStart` ends the exact late session.
+When native provider media closes, capture stops immediately. A verified
+`user_ended` closing snapshot enters an observe-only drain for that exact call;
+it does not send a second End. After a status read, the newest verified session
+generation and control revision win, including a control snapshot received while
+the read was pending or failed. A stale active response cannot replace a newer
+closing snapshot or turn it into a microphone failure. A verified terminal
+snapshot releases the media and restores the ordinary composer. A provider
+failure with no verified End still follows the existing error/End recovery path.
+
 Owned-session recovery re-sends End when needed and polls that session with
 backoff while mounted and active, bounded to 45 seconds per recovery attempt.
 Owner-only active reads include optional `client_request_id`. If a start response

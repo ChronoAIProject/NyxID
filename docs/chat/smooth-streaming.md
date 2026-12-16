@@ -80,11 +80,12 @@ Guarantees, each held by `use-smooth-reveal.test.tsx`:
 - **Log-time convergence.** Drain rate is proportional to backlog, so backlog
   decays exponentially; six times the text costs well under twice the frames.
 
-### 2.2 Stable-prefix markdown split — `frontend/src/lib/assistant/markdown-stream.ts`
+### 2.2 Stable-prefix Markdown split
 
 Re-parsing the entire accumulated markdown per paint is linear in length, so
-long answers write themselves progressively more slowly. `splitStableMarkdown`
-splits the revealed text into a settled `prefix` (parsed once, memoized by
+long answers write themselves progressively more slowly. The shared TypeScript
+utility `shared/assistantMarkdownStream.ts`
+splits the visible Web or React Native text into a settled `prefix` (parsed once, memoized by
 string identity) and a live `tail` (re-parsed per frame).
 
 It is deliberately conservative — markdown is not a prefix-stable language
@@ -98,14 +99,15 @@ only where the boundary is provably inert:
   trailing info string); boundaries inside fences are never offered, and an
   unterminated trailing fence stays whole in the tail.
 - A text containing footnote references or link-reference definitions
-  **never splits** — both resolve against later text.
+  **never splits** — both resolve against later text. Raw HTML and ambiguous
+  line endings also keep the full document together.
 - Below `MIN_SPLIT_CHARS = 600` (or a prefix under `MIN_PREFIX_CHARS = 200`)
   there is nothing to win and the whole text is the tail.
 
 Declining costs speed, never correctness: the no-split result is exactly the
 previous whole-text behavior.
 
-### 2.3 Rendering — `frontend/src/components/assistant/blocks/text-block.tsx`
+### 2.3 Rendering
 
 `TextBlock` feeds the block text through `useSmoothReveal`, splits the result,
 and renders prefix and tail as two memoized `MarkdownSegment`s (full
@@ -113,7 +115,13 @@ react-markdown + GFM + sanitize pipeline for both — the live tail is **not**
 plain text, so promotion cannot cause layout jumps). A `"\n"` is restored at
 the seam so split output is byte-identical to a whole parse
 (`text-block.split.test.tsx` proves DOM equivalence). While streaming, a
-blinking caret is glued to the end of the last line.
+blinking caret is glued to the end of the last line. Handoff Markdown stays
+together when rendering its single actionable work proposal.
+
+React Native memoizes the Markdown-It parse and native render of each side.
+Both sides emit into one block sequence, so native sibling keys and block
+spacing follow the document order across split boundaries. Footnote anchors,
+link actions and connector button deduplication follow the whole reply.
 
 ### 2.4 Invariants
 

@@ -123,7 +123,9 @@ def load_target(name, raw):
 
 
 class NewerCommit(Exception):
-    pass
+    def __init__(self, message, commit=""):
+        super().__init__(message)
+        self.commit = commit
 
 
 def resolve_commit(app, observed):
@@ -148,7 +150,7 @@ def already_current(app, observed, target):
     if ancestor == full:
         return False
     if ancestor == target:
-        raise NewerCommit(f"{app.role} already runs newer commit {observed}")
+        raise NewerCommit(f"{app.role} already runs newer commit {observed}", full)
     raise DeployError(f"{app.role} commit {observed} and candidate {target[:12]} have diverged")
 
 
@@ -219,6 +221,9 @@ class Rollout:
             self.redactions.add(apps.path.rstrip("/"))
         self.redactions |= {quote_plus(value) for value in self.redactions}
         self.applied_digests = {}
+        self.superseded_commit = ""
+        self.started_at = None
+        self.stage = "preflight"
         self.status = {}
         self.last_error = ""
 
@@ -327,7 +332,21 @@ class Rollout:
         ready = phase == "ready" and (app != self.target.backend or version.get("status") == "ok")
         return observed, current, current and ready
 
+    def start_update(self, previous):
+        self.started_at = time.time()
+        if self.target.name != "production" or not os.getenv("NYXID_DEPLOY_LARK_URL"):
+            return
+        # Keep the webhook and its deadline outside the rollout's request loop.
+        script = os.path.join(os.path.dirname(__file__), "deploy_notices.py")
+        keys = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_SHA", "NYXID_DEPLOY_LARK_URL")
+        try:
+            subprocess.Popen([sys.executable, script, "production", "--start", previous],
+                             env={key: os.environ[key] for key in keys if key in os.environ})
+        except OSError:
+            print("::warning::Could not start deployment notice.")
+
     def ensure(self, app, sha, was_current, rollback_from=None, digest=None):
+        self.stage = app.role
         self.status[app] = f"{app.role} phase=unknown pod reasons=unknown"
         replaced = None
         consecutive = 0
@@ -344,6 +363,8 @@ class Rollout:
                     if digest:
                         image += "@" + digest
                     body = json.dumps({"services": {app.service: {"image": image}}}).encode()
+                    if not rollback_from and self.started_at is None:
+                        self.start_update(observed)
                     self.app_request(app, "PATCH", body=body)
                     replaced = observed
                 if ready and app == self.target.frontend:
@@ -367,6 +388,7 @@ class Rollout:
             if not re.fullmatch(r"[0-9a-f]{40}", sha):
                 raise DeployError(f"expected the full {self.target.branch} commit SHA")
             current, observed = self.check_pair(sha)
+            self.stage = "authenticate"
             self.login(client_id, secret)
             digests = {}
             if os.getenv("NYXID_PIN_CHECK_IMAGES") == "true" and not any(current.values()):
@@ -379,6 +401,7 @@ class Rollout:
                 self.applied_digests = digests
             self.remaining()
         except NewerCommit as error:
+            self.superseded_commit = error.commit
             print(self.redact(f"Skipping further {self.target.name} updates for {sha[:12]}: {error}."))
             return
         except DeployError as error:
@@ -416,17 +439,26 @@ def main():
     parser.add_argument("target", choices=TARGETS)
     name = parser.parse_args().target
     credentials = f"NYXID_{name.upper()}_DEPLOY_CLIENT"
+    rollout = None
     try:
         target = load_target(name, os.getenv(TARGET_SECRET))
         rollout = Rollout(target)
         previous = rollout.run(os.getenv("GITHUB_SHA", ""), os.getenv(credentials + "_ID"),
                                os.getenv(credentials + "_SECRET"))
-        if previous is not None and os.getenv("GITHUB_OUTPUT"):
+        if os.getenv("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                print("deployed=true", f"previous={previous}", sep="\n", file=output)
-                for role, digest in rollout.applied_digests.items():
-                    print(f"{role}_digest={digest}", file=output)
+                if previous is not None:
+                    print("deployed=true", f"previous={previous}", sep="\n", file=output)
+                    if rollout.started_at is not None and os.getenv("NYXID_DEPLOY_NOTICES") == "true":
+                        print(f"started_at={rollout.started_at}", file=output)
+                    for role, digest in rollout.applied_digests.items():
+                        print(f"{role}_digest={digest}", file=output)
+                elif rollout.superseded_commit:
+                    print("superseded=true", f"superseded_commit={rollout.superseded_commit}", sep="\n", file=output)
     except DeployError as exc:
+        if os.getenv("GITHUB_OUTPUT") and os.getenv("NYXID_DEPLOY_NOTICES") == "true":
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("failure_stage=" + (rollout.stage if rollout else "configuration"), file=output)
         sys.exit(f"Deploy failed: {exc}")
 
 

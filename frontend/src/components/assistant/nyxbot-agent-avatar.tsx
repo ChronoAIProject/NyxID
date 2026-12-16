@@ -30,6 +30,8 @@ const SIZES = {
   sm: "h-5 w-5 type-avatar-initials",
   md: "h-6 w-6 type-avatar-initials",
   lg: "h-8 w-8 type-avatar-initials-large",
+  /** Home agent cards. */
+  card: "h-10 w-10 type-avatar-initials-header",
   /** Spans a two-line thread header (28px name line + 16px handle line). */
   xl: "h-11 w-11 type-avatar-initials-header",
   "2xl": "h-14 w-14 type-avatar-initials-header",
@@ -45,6 +47,7 @@ const BLOB_SIZES: Readonly<Record<AgentAvatarSize, string>> = {
   sm: "h-5 w-5",
   md: "h-6 w-6",
   lg: "h-8 w-8",
+  card: "h-10 w-10",
   xl: "h-11 w-11",
   "2xl": "h-14 w-14",
   "3xl": "h-18 w-18",
@@ -55,6 +58,7 @@ const PIXELS: Readonly<Record<AgentAvatarSize, number>> = {
   sm: 20,
   md: 24,
   lg: 32,
+  card: 40,
   xl: 44,
   "2xl": 56,
   "3xl": 72,
@@ -66,6 +70,7 @@ const BADGE_PIXELS: Readonly<Record<AgentAvatarSize, number>> = {
   sm: 12,
   md: 12,
   lg: 14,
+  card: 16,
   xl: 16,
   "2xl": 18,
   "3xl": 20,

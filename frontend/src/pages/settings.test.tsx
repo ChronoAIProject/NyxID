@@ -292,6 +292,50 @@ describe.each(["/settings", "/assistant"] as const)(
       expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Reader");
       expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
       expect(transport.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(1);
+      expect(toastError).toHaveBeenCalledWith("Could not save Profile");
+    });
+
+    it("saves non-ASCII profile names and ignores stale profile reads admitted before the write", async () => {
+      const previousName = securityUser.display_name;
+      Object.assign(securityUser, { display_name: "mia" });
+      try {
+        const original = transport.getMockImplementation()!;
+        transport.mockImplementation(async (url, options) => url === "/api/v1/users/me" && options?.method === "PUT"
+          ? new Response(JSON.stringify({ ...securityUser, id: "owner", display_name: "小秘书" })) : original(url, options));
+        const { client } = await open(route);
+        const name = screen.getByRole("textbox", { name: "Name" });
+        expect(name).toHaveValue("mia");
+        await userEvent.clear(name);
+        await userEvent.type(name, "小秘书");
+        await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+        const review = screen.getByRole("dialog", { name: "Review changes" });
+        expect(review).toHaveTextContent("Name: mia → 小秘书");
+
+        let finishStaleRead!: (value: User) => void;
+        const staleRead = client
+          .fetchQuery({
+            queryKey: ["user", "me"],
+            queryFn: () => new Promise<User>((resolve) => { finishStaleRead = resolve; }),
+          })
+          .catch(() => undefined);
+
+        await userEvent.click(within(review).getByRole("button", { name: "Save changes" }));
+        await waitFor(() => expect(review).not.toBeInTheDocument());
+        await act(async () => {
+          finishStaleRead({ ...useAuthStore.getState().user!, display_name: "mia" });
+          await staleRead;
+        });
+
+        expect(transport).toHaveBeenCalledWith("/api/v1/users/me", expect.objectContaining({
+          method: "PUT",
+          body: JSON.stringify({ display_name: "小秘书" }),
+        }));
+        expect(useAuthStore.getState().user?.display_name).toBe("小秘书");
+        expect(client.getQueryData<User>(["user", "me"])?.display_name).toBe("小秘书");
+        expect(name).toHaveValue("小秘书");
+      } finally {
+        Object.assign(securityUser, { display_name: previousName });
+      }
     });
 
     it("keeps password validation and hides passwords from the change review", async () => {

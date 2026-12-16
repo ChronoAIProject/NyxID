@@ -74,6 +74,7 @@ export function setupSettingsScreen(
     connectedTelegram = false,
     pushDevices = 0,
     voiceEnabled = false,
+    nyxagentEnabled = false,
     watchAvailable = false,
     watchLink,
     loginCodes,
@@ -92,6 +93,7 @@ export function setupSettingsScreen(
     connectedTelegram?: boolean;
     pushDevices?: number;
     voiceEnabled?: boolean;
+    nyxagentEnabled?: boolean;
     /** iOS build with the Apple Watch companion module. */
     watchAvailable?: boolean;
     /** The native Apple Watch link the screen talks to. */
@@ -123,6 +125,9 @@ export function setupSettingsScreen(
   const deviceChoices: boolean[] = [];
   const pushes: unknown[][] = [];
   const preferences: unknown[] = [];
+  const browserUrls: string[] = [];
+  const invalidations: unknown[] = [];
+  let refreshOnFocus: (() => void) | undefined;
   const sheets: Array<{ options: string[]; pick: (index: number) => void }> =
     [];
   const alerts: Array<{
@@ -228,8 +233,25 @@ export function setupSettingsScreen(
       Circle: "Circle",
       Path: "Path",
     },
+    "expo-web-browser": {
+      openBrowserAsync: async (url: string) => {
+        browserUrls.push(url);
+        return { type: "opened" };
+      },
+    },
+    "./useAccountSecurityRefresh": {
+      useAccountSecurityRefresh: (refresh: () => void) => {
+        refreshOnFocus = refresh;
+        return () => true;
+      },
+    },
     "@tanstack/react-query": {
-      useQueryClient: () => ({ clear() {} }),
+      useQueryClient: () => ({
+        clear() {},
+        invalidateQueries: async (filter: unknown) => {
+          invalidations.push(filter);
+        },
+      }),
       useQuery: ({ queryKey }: { queryKey: string[] }) => ({
         isFetching: false,
         isError: false,
@@ -241,6 +263,7 @@ export function setupSettingsScreen(
                   display_name: "Alex Example",
                   email: "alex.long-address@example.test",
                   social_provider: null,
+                  capabilities: { enabled_features: nyxagentEnabled ? ["assistant:nyxagent-engine"] : [] },
                 }
               : queryKey[1] === "notificationSettings"
                 ? {
@@ -433,6 +456,9 @@ export function setupSettingsScreen(
     sheets,
     pushes,
     preferences,
+    browserUrls,
+    invalidations,
+    resume: () => refreshOnFocus?.(),
     harness,
     render: (node: Element) => renderRows(node, dimensions.fontScale),
     language: (value: Language) => {

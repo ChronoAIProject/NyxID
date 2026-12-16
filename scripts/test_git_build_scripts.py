@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from rust_fixture import requires_rust, rust_command, rust_environment
+from rust_fixture import TOOLCHAIN, requires_rust, rust_command, rust_environment
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,7 +39,7 @@ class GitBuildScriptsTests(unittest.TestCase):
                    "NYXID_GIT_HASH", "CARGO_ENCODED_RUSTFLAGS",
                    "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT")}
         env.update(CARGO_TARGET_DIR=str(directory / "target"), RUSTFLAGS="-Dwarnings",
-                   RUSTUP_TOOLCHAIN="1.98.1", CARGO_TERM_COLOR="never")
+                   RUSTUP_TOOLCHAIN=TOOLCHAIN, CARGO_TERM_COLOR="never")
         if old_git:
             shim_dir = directory / "bin"
             shim_dir.mkdir()
@@ -182,7 +182,8 @@ class GitBuildScriptsTests(unittest.TestCase):
                     env = {"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]}
                     self.assertEqual(build(extra=env), (first, True))
                     self.assertEqual(build(extra=env), (first, True))
-                    outputs = list((directory / "repo-target/debug/build").glob("*/output"))
+                    build_root = directory / "repo-target/debug/build"
+                    outputs = list(build_root.glob("*/*/run/stdout")) or list(build_root.glob("*/output"))
                     self.assertEqual(len(outputs), 1)
                     self.assertIn("cargo:rerun-if-changed=build.rs/git-stamp-unavailable",
                                   outputs[0].read_text().splitlines())

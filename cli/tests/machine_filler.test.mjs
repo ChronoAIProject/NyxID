@@ -144,7 +144,7 @@ function browserFixture() {
   const rows = [new Element(), new Element(), new Element(), new Element()];
   rows[1].type = 'password'; rows[2].autocomplete = 'section-login current-password'; rows[3].autocomplete = 'one-time-code';
   let typed = 0;
-  const document = {title: 'Fixture', readyState: 'complete', body: {}, activeElement: rows[0],
+  const document = {title: 'Fixture', readyState: 'complete', visibilityState: 'visible', hasFocus: () => true, body: {}, activeElement: rows[0],
     querySelectorAll(selector) { return selector.includes('h1') ? [] : rows; },
     getElementById() {}, createTreeWalker() { return {nextNode() {return null;}}; },
     execCommand() { typed++; return true; },
@@ -152,14 +152,120 @@ function browserFixture() {
   document.body.querySelectorAll = document.querySelectorAll;
   document.elementFromPoint = () => document.activeElement;
   let painted = 0;
-  const context = vm.createContext({document, crypto:{randomUUID}, HTMLInputElement:Element, HTMLSelectElement:class {},
+  const historyMoves = [];
+  const history = {
+    length: 1,
+    back() { historyMoves.push('back'); },
+    forward() { historyMoves.push('forward'); },
+  };
+  const context = vm.createContext({document, history, crypto:{randomUUID}, HTMLInputElement:Element, HTMLSelectElement:class {},
     TextEncoder, NodeFilter:{SHOW_TEXT:4}, location:{href:origin}, getComputedStyle:()=>({}),
     setTimeout, clearTimeout, requestAnimationFrame:callback=>{painted++;queueMicrotask(callback);},
     innerWidth:1280,innerHeight:720,outerWidth:1280,outerHeight:800,devicePixelRatio:1,screenX:0,screenY:0,scrollX:0,scrollY:0,
     Event:class {}, window:{},
   });
   vm.runInContext(source('browser-actions'), context);
-  return {api:context.NyxIdBrowser, rows, document, typed:()=>typed, painted:()=>painted};
+  return {api:context.NyxIdBrowser, rows, document, history, historyMoves, typed:()=>typed, painted:()=>painted};
+}
+
+function selectFixture(optionSpecs, {selectedIndex = 0, multiple = false, size = 0} = {}) {
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.bubbles = Boolean(init.bubbles);
+    }
+  }
+  class FakeOption {
+    constructor(spec) {
+      this.label = spec.label ?? spec.value;
+      this.value = spec.value;
+      this.disabled = Boolean(spec.disabled);
+      this.hidden = Boolean(spec.hidden);
+      this.optgroupDisabled = Boolean(spec.optgroupDisabled);
+      this.optgroupHidden = Boolean(spec.optgroupHidden);
+      this.displayNone = Boolean(spec.displayNone);
+    }
+    closest(sel) {
+      if (sel === 'optgroup[disabled]' && this.optgroupDisabled) return {};
+      if (sel === 'optgroup[hidden]' && this.optgroupHidden) return {};
+      return null;
+    }
+  }
+  class FakeSelect {
+    isConnected = true; disabled = false; tagName = 'SELECT'; name = 'priority'; id = 'priority';
+    labels = []; listeners = new Map();
+    constructor(specs) {
+      this.options = specs.map(spec => new FakeOption(spec));
+      this.selectedIndex = selectedIndex;
+      this.multiple = multiple;
+      this.size = size;
+    }
+    get value() {
+      return this.options[this.selectedIndex]?.value ?? '';
+    }
+    set value(next) {
+      // Mirrors HTMLSelectElement.value setter: picks the first matching option, even if disabled.
+      const idx = this.options.findIndex(o => o.value === next);
+      this.selectedIndex = idx;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(event) {
+      for (const fn of Array.from(this.listeners.get(event.type) || [])) fn.call(this, event);
+      return true;
+    }
+    getClientRects() { return [{}]; }
+    getBoundingClientRect() { return {left: 10, top: 10, right: 180, bottom: 40}; }
+    scrollIntoView() {}
+    contains(element) { return element === this; }
+    closest() { return null; }
+    getAttribute(name) { return name === 'aria-label' ? 'Priority' : null; }
+    matches(sel) { return sel.includes('select'); }
+    focus() { document.activeElement = this; }
+  }
+  const select = new FakeSelect(optionSpecs);
+  const rows = [select];
+  const document = {
+    title: 'Priority fixture', readyState: 'complete', visibilityState: 'visible',
+    hasFocus: () => true, body: {}, activeElement: null,
+    querySelectorAll(sel) { return sel.includes('h1') ? [] : rows; },
+    getElementById() {}, createTreeWalker() { return {nextNode() { return null; }}; },
+    elementFromPoint: () => select,
+  };
+  document.body.querySelectorAll = document.querySelectorAll;
+  const context = vm.createContext({
+    document, history: {length: 1}, crypto: {randomUUID},
+    HTMLInputElement: class {}, HTMLSelectElement: FakeSelect,
+    TextEncoder, NodeFilter: {SHOW_TEXT: 4}, location: {href: origin},
+    getComputedStyle: el => ({display: el?.displayNone ? 'none' : 'block'}),
+    setTimeout, clearTimeout, requestAnimationFrame: cb => queueMicrotask(cb),
+    innerWidth: 1280, innerHeight: 720, outerWidth: 1280, outerHeight: 800,
+    devicePixelRatio: 1, screenX: 0, screenY: 0, scrollX: 0, scrollY: 0,
+    Event: FakeEvent, window: {},
+  });
+  vm.runInContext(source('browser-actions'), context);
+  const stepNativePopup = steps => {
+    // Models Chromium's native <select> popup keyboard traversal: HOME jumps to
+    // the first enabled, visible option and each DOWN skips disabled/hidden options.
+    const navigable = select.options.filter(
+      o => !o.disabled && !o.optgroupDisabled && !o.hidden && !o.optgroupHidden && !o.displayNone,
+    );
+    assert(navigable.length > 0);
+    const chosen = navigable[Math.min(steps, navigable.length - 1)];
+    const nextIdx = select.options.indexOf(chosen);
+    const changed = nextIdx !== select.selectedIndex;
+    select.selectedIndex = nextIdx;
+    if (changed) {
+      select.dispatchEvent(new FakeEvent('input', {bubbles: true}));
+      select.dispatchEvent(new FakeEvent('change', {bubbles: true}));
+    }
+  };
+  return {api: context.NyxIdBrowser, select, document, FakeEvent, stepNativePopup};
 }
 
 test('browser refs remain stable, protected inputs cannot be typed or read, and snapshots are bounded', async () => {
@@ -188,6 +294,264 @@ test('trusted keyboard preparation confirms focus and presentation without readi
   assert.equal(fixture.document.activeElement,fixture.rows[0]);
   assert.equal(fixture.painted(),2);
   assert.equal(fixture.typed(),0,'preflight does not dispatch input');
+});
+
+test('trusted keyboard preparation reports focused false when browser chrome holds OS focus', async () => {
+  const fixture=browserFixture();
+  const ref=fixture.api.snapshot().elements[0].ref;
+  fixture.document.hasFocus=()=>false;
+  const omnibox=await fixture.api.act({action:'_prepare',input_action:'type',ref,text:'approved 42'});
+  assert.equal(fixture.document.activeElement,fixture.rows[0]);
+  assert.equal(omnibox.focused,false,'activeElement inside an unfocused document must not skip OS focus transfer');
+  assert.equal(omnibox.text_entry,true);
+  fixture.document.hasFocus=()=>true;
+  fixture.document.visibilityState='hidden';
+  const hidden=await fixture.api.act({action:'_prepare',input_action:'type',ref,text:'approved 42'});
+  assert.equal(hidden.focused,false,'hidden documents must not report keyboard focus');
+  // Submit inputs and buttons/links must never be classified as text_entry.
+  fixture.document.visibilityState='visible';
+  const submit=new fixture.rows[0].constructor();
+  submit.type='submit';
+  const button={...new fixture.rows[0].constructor(),tagName:'BUTTON',type:'button',
+    getClientRects:()=>[{}],getBoundingClientRect:()=>({left:10,top:10,right:110,bottom:40}),
+    scrollIntoView(){},contains(e){return e===this;},closest(s){return s.includes('button')?this:null;},
+    getAttribute(){return 'Record ticket';},matches(s){return s.includes('button');},
+    focus(){fixture.document.activeElement=this;}};
+  fixture.rows.push(submit,button);
+  const snap=fixture.api.snapshot();
+  const submitPrep=await fixture.api.act({action:'_prepare',input_action:'press',ref:snap.elements[4].ref,key:'Enter'});
+  assert.equal(submitPrep.text_entry,false);
+  const buttonPrep=await fixture.api.act({action:'_prepare',input_action:'press',ref:snap.elements[5].ref,key:'Enter'});
+  assert.equal(buttonPrep.text_entry,false);
+});
+
+test('content history action traverses session history only when entries exist', async () => {
+  const fixture=browserFixture();
+  const plain=value=>JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'back'})),{moved:false,length:1});
+  assert.deepEqual(fixture.historyMoves,[]);
+  fixture.history.length=3;
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'back'})),{moved:true,length:3});
+  assert.deepEqual(plain(await fixture.api.act({action:'_history',direction:'forward'})),{moved:true,length:3});
+  assert.deepEqual(fixture.historyMoves,['back','forward']);
+});
+
+test('select computes enabled option index with disabled options before target (#3387)', async () => {
+  const f = selectFixture([
+    {value: 'Normal'},
+    {value: 'Retired', disabled: true},
+    {value: 'High'},
+    {value: 'Urgent'},
+  ]);
+  const snap = f.api.snapshot();
+  const ref = snap.elements[0].ref;
+  const prepared = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  assert.equal(prepared.option, 1, 'enabled index must skip disabled option before High');
+  assert.equal(snap.elements[0].options[1].disabled, true);
+  assert.equal(snap.elements[0].options[2].disabled, undefined);
+  assert.equal(prepared.already_selected, false);
+  assert.equal(typeof prepared.select_token, 'string');
+  f.stepNativePopup(prepared.option);
+  assert.equal(f.select.value, 'High');
+  assert.equal(f.select.selectedIndex, 2);
+  const verified = await f.api.act({
+    action: '_verify_select', ref, select_token: prepared.select_token, finish: true,
+  });
+  assert.equal(verified.matched, true);
+  assert.equal(verified.value_matched, true);
+  assert.equal(verified.input_fired, true);
+  assert.equal(verified.change_fired, true);
+
+  // Disabled placeholder first, plus disabled optgroup and hidden option before target.
+  const f2 = selectFixture([
+    {value: '', label: 'Choose...', disabled: true},
+    {value: 'Normal'},
+    {value: 'Retired', optgroupDisabled: true},
+    {value: 'Hidden', hidden: true},
+    {value: 'Invisible', displayNone: true},
+    {value: 'High'},
+    {value: 'Urgent'},
+  ], {selectedIndex: 0});
+  const ref2 = f2.api.snapshot().elements[0].ref;
+  const prepNormal = await f2.api.act({action: '_prepare', input_action: 'select', ref: ref2, value: 'Normal'});
+  assert.equal(prepNormal.option, 0);
+  assert.equal(prepNormal.already_selected, false);
+  f2.stepNativePopup(prepNormal.option);
+  assert.equal(f2.select.value, 'Normal');
+  const verNormal = await f2.api.act({
+    action: '_verify_select', ref: ref2, select_token: prepNormal.select_token, finish: true,
+  });
+  assert.equal(verNormal.matched, true);
+
+  const prepHigh = await f2.api.act({action: '_prepare', input_action: 'select', ref: ref2, value: 'High'});
+  assert.equal(prepHigh.option, 1);
+  f2.stepNativePopup(prepHigh.option);
+  assert.equal(f2.select.value, 'High');
+  const verHigh = await f2.api.act({
+    action: '_verify_select', ref: ref2, select_token: prepHigh.select_token, finish: true,
+  });
+  assert.equal(verHigh.matched, true);
+});
+
+test('select handles disabled options after target and selects enabled duplicate over disabled one', async () => {
+  const f = selectFixture([
+    {value: 'Normal'},
+    {value: 'High'},
+    {value: 'Retired', disabled: true},
+    {value: 'Urgent'},
+  ]);
+  const ref = f.api.snapshot().elements[0].ref;
+  const prepHigh = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  assert.equal(prepHigh.option, 1);
+  f.stepNativePopup(prepHigh.option);
+  assert.equal(f.select.value, 'High');
+  const verHigh = await f.api.act({
+    action: '_verify_select', ref, select_token: prepHigh.select_token, finish: true,
+  });
+  assert.equal(verHigh.matched, true);
+
+  const prepUrgent = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'Urgent'});
+  assert.equal(prepUrgent.option, 2);
+  f.stepNativePopup(prepUrgent.option);
+  assert.equal(f.select.value, 'Urgent');
+  const verUrgent = await f.api.act({
+    action: '_verify_select', ref, select_token: prepUrgent.select_token, finish: true,
+  });
+  assert.equal(verUrgent.matched, true);
+
+  // Duplicate value where the first copy is disabled: dom_fallback must pick the enabled option.
+  const dup = selectFixture([
+    {value: 'High', label: 'High (old)', disabled: true},
+    {value: 'Normal'},
+    {value: 'High', label: 'High'},
+  ], {selectedIndex: 1});
+  const dupRef = dup.api.snapshot().elements[0].ref;
+  await dup.api.act({action: 'select', ref: dupRef, value: 'High'});
+  assert.equal(dup.select.selectedIndex, 2);
+  assert.equal(dup.select.options[dup.select.selectedIndex].disabled, false);
+});
+
+test('select refuses disabled option targets without mutating value or firing events', async () => {
+  const f = selectFixture([
+    {value: 'Normal'},
+    {value: 'Retired', disabled: true},
+    {value: 'Legacy', optgroupDisabled: true},
+    {value: 'High'},
+  ]);
+  const fired = [];
+  f.select.addEventListener('input', () => fired.push('input'));
+  f.select.addEventListener('change', () => fired.push('change'));
+  const ref = f.api.snapshot().elements[0].ref;
+
+  for (const disabledValue of ['Retired', 'Legacy']) {
+    await assert.rejects(
+      f.api.act({action: '_prepare', input_action: 'select', ref, value: disabledValue}),
+      /invalid_option: option is disabled/,
+    );
+    await assert.rejects(
+      f.api.act({action: 'select', ref, value: disabledValue}),
+      /invalid_option: option is disabled/,
+    );
+  }
+  assert.equal(f.select.value, 'Normal');
+  assert.equal(f.select.selectedIndex, 0);
+  assert.deepEqual(fired, []);
+});
+
+test('select verification fails when value mismatches or input/change events do not fire', async () => {
+  const f = selectFixture([
+    {value: 'Normal'},
+    {value: 'Retired', disabled: true},
+    {value: 'High'},
+    {value: 'Urgent'},
+  ]);
+  const ref = f.api.snapshot().elements[0].ref;
+
+  // Wrong option selected (e.g. Urgent instead of High): matched must be false.
+  const prepMismatch = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  f.stepNativePopup(2); // lands on Urgent instead of High
+  assert.equal(f.select.value, 'Urgent');
+  const verMismatch = await f.api.act({
+    action: '_verify_select', ref, select_token: prepMismatch.select_token, finish: true,
+  });
+  assert.equal(verMismatch.matched, false);
+  assert.equal(verMismatch.value_matched, false);
+  assert.equal(verMismatch.input_fired, true);
+  assert.equal(verMismatch.change_fired, true);
+
+  // Value changed without firing input/change: matched must be false.
+  f.select.selectedIndex = 0;
+  const prepNoEvents = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  f.select.selectedIndex = 2; // direct mutation, no events
+  const verNoEvents = await f.api.act({
+    action: '_verify_select', ref, select_token: prepNoEvents.select_token, finish: true,
+  });
+  assert.equal(verNoEvents.matched, false);
+  assert.equal(verNoEvents.value_matched, true);
+  assert.equal(verNoEvents.input_fired, false);
+  assert.equal(verNoEvents.change_fired, false);
+
+  // Only input fired (missing change): matched must be false.
+  f.select.selectedIndex = 0;
+  const prepOnlyInput = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  f.select.selectedIndex = 2;
+  f.select.dispatchEvent(new f.FakeEvent('input', {bubbles: true}));
+  const verOnlyInput = await f.api.act({
+    action: '_verify_select', ref, select_token: prepOnlyInput.select_token, finish: true,
+  });
+  assert.equal(verOnlyInput.matched, false);
+  assert.equal(verOnlyInput.value_matched, true);
+  assert.equal(verOnlyInput.input_fired, true);
+  assert.equal(verOnlyInput.change_fired, false);
+
+  // Already-selected enabled option confirms without requiring a no-op change event.
+  const prepSame = await f.api.act({action: '_prepare', input_action: 'select', ref, value: 'High'});
+  assert.equal(prepSame.already_selected, true);
+  const verSame = await f.api.act({
+    action: '_verify_select', ref, select_token: prepSame.select_token, finish: true,
+  });
+  assert.equal(verSame.matched, true);
+  assert.equal(verSame.already_selected, true);
+
+  // dom_fallback refuses if a page change handler reverts the selected value.
+  f.select.selectedIndex = 0;
+  f.select.addEventListener('change', () => { f.select.selectedIndex = 0; });
+  await assert.rejects(
+    f.api.act({action: 'select', ref, value: 'High'}),
+    /select_not_applied/,
+  );
+});
+
+test('browser background routes _verify_select to target frame and refuses cleanly on channel failure', async () => {
+  const tab = {id: 12, title: 'Fixture', url: origin, active: true, windowId: 1};
+  let failNext = false;
+  const seen = [];
+  const chrome = {
+    windows: {update: async () => {}},
+    webNavigation: {getAllFrames: async () => [{frameId: 0, parentFrameId: -1}, {frameId: 7, parentFrameId: 0}]},
+    tabs: {
+      query: async () => [tab],
+      get: async () => tab,
+      update: async () => tab,
+      sendMessage: async (_tab, request, {frameId}) => {
+        seen.push({action: request.action, frameId, ref: request.ref, token: request.select_token});
+        if (failNext) throw new Error('frame detached');
+        return {status: 'ok', snapshot: {matched: true, value_matched: true, input_fired: true, change_fired: true}};
+      },
+    },
+  };
+  const context = vm.createContext({chrome, URL, TextEncoder, Date, crypto: {randomUUID}, setTimeout: cb => cb()});
+  const api = vm.runInContext(source('browser-background') + '\nNyxIdBrowserBackground', context);
+
+  const ok = await api.perform({action: '_verify_select', ref: 'f7:sel1', select_token: 'tok-1', finish: true});
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.matched, true);
+  assert.deepEqual(seen[0], {action: '_verify_select', frameId: 7, ref: 'sel1', token: 'tok-1'});
+
+  failNext = true;
+  const failed = await api.perform({action: '_verify_select', ref: 'f7:sel1', select_token: 'tok-2', finish: true});
+  assert.equal(failed.status, 'refused');
+  assert.match(failed.reason, /^select_not_applied:/);
 });
 
 test('partially visible tall frames retain their visible intersection', () => {
@@ -219,6 +583,132 @@ test('browser navigation waits for a loaded document and never replays a click w
   assert.equal(result.status,'ok');assert.equal(result.snapshot.tab_id,'12');
   assert.equal(result.snapshot.tabs[0].id,'12');
   await assert.rejects(api.perform({action:'navigate',url:'file:///etc/passwd'}),/invalid_url/);
+});
+
+test('back and forward restore direct-navigate history and refuse cleanly without browser_unavailable', async () => {
+  function eventBus() {
+    const handlers=new Set();
+    return {
+      addListener(fn){handlers.add(fn);},
+      removeListener(fn){handlers.delete(fn);},
+      emit(...args){for(const fn of Array.from(handlers))fn(...args);},
+      size:()=>handlers.size,
+    };
+  }
+  const onBeforeNavigate=eventBus(), onCommitted=eventBus(), onHistoryStateUpdated=eventBus(),
+    onReferenceFragmentUpdated=eventBus(), onErrorOccurred=eventBus(), onUpdated=eventBus();
+  const pages={
+    'http://127.0.0.1:4100/queue':{title:'Shift queue',text:'Shift queue',doc:'doc-queue'},
+    'http://127.0.0.1:4100/ticket':{title:'Ticket 100',text:'Ticket 100',doc:'doc-ticket'},
+    'about:blank':{title:'about:blank',text:'',doc:'doc-blank',noScript:true},
+  };
+  let stack=['about:blank'], index=0, goBackCalls=0, goForwardCalls=0;
+  const tab=()=>({id:12,url:stack[index],title:pages[stack[index]].title,active:true,status:'complete'});
+  const chrome={
+    webNavigation:{
+      onBeforeNavigate,onCommitted,onHistoryStateUpdated,onReferenceFragmentUpdated,onErrorOccurred,
+      getAllFrames:async()=>[{frameId:0,parentFrameId:-1,documentId:pages[stack[index]].doc}],
+    },
+    tabs:{
+      onUpdated,
+      query:async()=>[tab()],
+      get:async()=>tab(),
+      update:async(_id,{url})=>{
+        stack=stack.slice(0,index+1);stack.push(url);index=stack.length-1;return tab();
+      },
+      goBack:async()=>{
+        goBackCalls++;
+        // Model Chromium's History Manipulation Intervention on direct navigates.
+        throw new Error('Cannot find a next page in history.');
+      },
+      goForward:async()=>{
+        goForwardCalls++;
+        throw new Error('Cannot find a next page in history.');
+      },
+      sendMessage:async(_id,request)=>{
+        const current=pages[stack[index]];
+        if(current.noScript)throw new Error('Could not establish connection.');
+        if(request.action==='_history'){
+          if(stack.length<=1)return {status:'ok',snapshot:{moved:false,length:1}};
+          const next=index+(request.direction==='back'?-1:1);
+          if(next>=0&&next<stack.length){
+            index=next;
+            const targetUrl=stack[index];
+            queueMicrotask(()=>{
+              onBeforeNavigate.emit({tabId:12,frameId:0,url:targetUrl});
+              onCommitted.emit({tabId:12,frameId:0,url:targetUrl});
+            });
+          }
+          return {status:'ok',snapshot:{moved:true,length:stack.length}};
+        }
+        return {status:'ok',snapshot:{url:stack[index],title:current.title,text:current.text,ready:'complete',elements:[],headings:[],total:0,more:{elements:false,text:false}}};
+      },
+    },
+  };
+  const context=vm.createContext({chrome,URL,TextEncoder,Date,setTimeout:(cb)=>setTimeout(cb,0),clearTimeout});
+  const api=vm.runInContext(source('browser-background')+'\nNyxIdBrowserBackground',context);
+
+  const nav1=await api.perform({action:'navigate',url:'http://127.0.0.1:4100/queue'});
+  assert.equal(nav1.status,'ok');assert.equal(nav1.snapshot.url,'http://127.0.0.1:4100/queue');
+  const nav2=await api.perform({action:'navigate',url:'http://127.0.0.1:4100/ticket'});
+  assert.equal(nav2.status,'ok');assert.equal(nav2.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  const back1=await api.perform({action:'back'});
+  assert.equal(back1.status,'ok',JSON.stringify(back1));
+  assert.equal(back1.snapshot.url,'http://127.0.0.1:4100/queue');
+  assert.equal(back1.snapshot.title,'Shift queue');
+  assert.equal(goBackCalls,0,'direct-navigate back uses session history instead of UI goBack');
+
+  const fwd1=await api.perform({action:'forward'});
+  assert.equal(fwd1.status,'ok',JSON.stringify(fwd1));
+  assert.equal(fwd1.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  // Forward at end of history refuses with a history-specific reason, never browser_unavailable.
+  const fwdEnd=await api.perform({action:'forward'});
+  assert.equal(fwdEnd.status,'refused',JSON.stringify(fwdEnd));
+  assert.match(fwdEnd.reason,/^no_forward_history/);
+  assert.notEqual(fwdEnd.reason,'browser_unavailable');
+  assert.equal(fwdEnd.snapshot.url,'http://127.0.0.1:4100/ticket');
+
+  // Multi-entry tab already at index 0 refuses back cleanly when no navigation occurs.
+  stack=['http://127.0.0.1:4100/queue','http://127.0.0.1:4100/ticket'];index=0;
+  const startBack=await api.perform({action:'back'});
+  assert.equal(startBack.status,'refused',JSON.stringify(startBack));
+  assert.match(startBack.reason,/^no_back_history/);
+  assert.equal(startBack.snapshot.url,'http://127.0.0.1:4100/queue');
+
+  // Single-entry tab refuses back immediately with no_back_history and a live snapshot.
+  stack=['http://127.0.0.1:4100/queue'];index=0;
+  const noBack=await api.perform({action:'back'});
+  assert.equal(noBack.status,'refused',JSON.stringify(noBack));
+  assert.match(noBack.reason,/^no_back_history/);
+  assert.equal(noBack.snapshot.url,'http://127.0.0.1:4100/queue');
+
+  // Non-script page (e.g. about:blank / error page) falls back to chrome.tabs.goBack
+  // and turns missing-history errors into no_back_history, never browser_unavailable.
+  stack=['about:blank'];index=0;
+  const blankBack=await api.perform({action:'back'});
+  assert.equal(blankBack.status,'refused',JSON.stringify(blankBack));
+  assert.match(blankBack.reason,/^no_back_history/);
+  assert.equal(goBackCalls,1);
+
+  // Non-script page with a real forward entry still traverses through chrome.tabs.goForward.
+  stack=['about:blank','http://127.0.0.1:4100/queue'];index=0;
+  chrome.tabs.goForward=async()=>{
+    goForwardCalls++;
+    index=1;
+    queueMicrotask(()=>{
+      onBeforeNavigate.emit({tabId:12,frameId:0,url:stack[1]});
+      onCommitted.emit({tabId:12,frameId:0,url:stack[1]});
+    });
+  };
+  const blankFwd=await api.perform({action:'forward'});
+  assert.equal(blankFwd.status,'ok',JSON.stringify(blankFwd));
+  assert.equal(blankFwd.snapshot.url,'http://127.0.0.1:4100/queue');
+  assert.equal(goForwardCalls,1);
+  assert.equal(onBeforeNavigate.size(),0,'listeners cleaned up');
+  assert.equal(onCommitted.size(),0,'listeners cleaned up');
+  assert.equal(onUpdated.size(),0,'listeners cleaned up');
 });
 
 test('large pages paginate every element and queries narrow labels without reading values', () => {

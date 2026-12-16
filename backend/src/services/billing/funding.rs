@@ -40,9 +40,7 @@ const WALLET_ADMISSION_BUSY: &str = "Purchased credit settlement is completing; 
 
 mod machine;
 pub use machine::{
-    MachineFundingCandidates, RuntimeFundingCandidates, prepare_machine_window_funding,
-    prepare_sandbox_window_funding, reserve_machine_window_in_session,
-    reserve_runtime_window_in_session,
+    RuntimeFundingCandidates, prepare_sandbox_window_funding, reserve_runtime_window_in_session,
 };
 
 /// Pool admission has a cancellation deadline. Commit every funding hold and
@@ -1963,6 +1961,7 @@ mod tests {
         )
         .with_platform_metering(true);
         let layer = LayerReservation {
+            country_tax_required: false,
             layer: BillingLayer::Platform,
             metric,
             lago_metric_code: ctx.platform_lago_metric_code.clone(),

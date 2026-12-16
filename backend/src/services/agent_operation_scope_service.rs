@@ -282,6 +282,57 @@ pub fn mcp_catalog_id(service: &mcp_service::McpToolService) -> Option<&str> {
     }
 }
 
+/// Whether `broader` covers `narrower` as a path template: same segment count,
+/// with every segment either equal or a single-use `{variable}` segment in
+/// `broader` replaced by a literal accepted by the variable's default grammar.
+fn path_template_covers(method: &str, broader: &str, narrower: &str) -> bool {
+    let broader_segments: Vec<_> = broader.split('/').collect();
+    let narrower_segments: Vec<_> = narrower.split('/').collect();
+    let uses = |segment: &str| {
+        broader_segments
+            .iter()
+            .filter(|s| proxy_authorization::split_template_segment(s).0 == segment)
+            .count()
+    };
+    broader_segments.len() == narrower_segments.len()
+        && broader_segments
+            .iter()
+            .zip(narrower_segments)
+            .all(|(previous, next)| {
+                *previous == next
+                    || (previous.starts_with('{')
+                        && previous.ends_with('}')
+                        && uses(previous) == 1
+                        && !(next.starts_with('{') && next.ends_with('}'))
+                        && CanonicalPath::from_mcp_literal(next).is_ok_and(|path| {
+                            proxy_authorization::rule_matches(
+                                &ProxyOperationRule {
+                                    method: method.to_owned(),
+                                    path_template: format!("/{previous}"),
+                                    ..Default::default()
+                                },
+                                method,
+                                &path,
+                            )
+                        }))
+            })
+}
+
+/// Visibility-only check: whether a compiled scope entry reveals an endpoint
+/// route whose path is equal to the saved rule or a template narrowed by it
+/// via `path_template_covers`. Never grants execution authority.
+fn operation_reveals_route(operation: &ScopedOperation, method: &str, path: &str) -> bool {
+    let rule = &operation.rule;
+    if rule.method != method || rule.target_id.is_some() {
+        return false;
+    }
+    if rule.path_template == path {
+        return operation.endpoint_id.is_some() || rule.path_parameter_constraints.is_empty();
+    }
+    rule.path_parameter_constraints.is_empty()
+        && path_template_covers(method, path, &rule.path_template)
+}
+
 pub fn endpoint_visible(
     scopes: &OperationScopes,
     service: &mcp_service::McpToolService,
@@ -296,11 +347,9 @@ pub fn endpoint_visible(
             } else if let Some(id) = &operation.endpoint_id {
                 (id == &endpoint.endpoint_id
                     || mcp_service::producer_operation_generation(service, endpoint).is_none())
-                    && operation.rule.method == endpoint.method
-                    && operation.rule.path_template == endpoint.path
+                    && operation_reveals_route(operation, &endpoint.method, &endpoint.path)
             } else {
-                operation.rule.method == endpoint.method
-                    && operation.rule.path_template == endpoint.path
+                operation_reveals_route(operation, &endpoint.method, &endpoint.path)
             }
         })
     })
@@ -357,31 +406,11 @@ fn operation_covers(old: &ScopedOperation, new: &ScopedOperation) -> bool {
     {
         return false;
     }
-    let old_segments: Vec<_> = old.rule.path_template.split('/').collect();
-    let new_segments: Vec<_> = new.rule.path_template.split('/').collect();
-    let uses = |segment: &str| old_segments.iter().filter(|s| **s == segment).count();
-    old_segments.len() == new_segments.len()
-        && old_segments
-            .iter()
-            .zip(new_segments)
-            .all(|(previous, next)| {
-                *previous == next
-                    || (previous.starts_with('{')
-                        && previous.ends_with('}')
-                        && uses(previous) == 1
-                        && !(next.starts_with('{') && next.ends_with('}'))
-                        && (CanonicalPath::from_mcp_literal(next).is_ok_and(|path| {
-                            proxy_authorization::rule_matches(
-                                &ProxyOperationRule {
-                                    method: old.rule.method.clone(),
-                                    path_template: format!("/{previous}"),
-                                    ..Default::default()
-                                },
-                                &old.rule.method,
-                                &path,
-                            )
-                        })))
-            })
+    path_template_covers(
+        &old.rule.method,
+        &old.rule.path_template,
+        &new.rule.path_template,
+    )
 }
 
 fn revision(agent: &AssistantAgent, service: &str) -> i64 {
@@ -449,6 +478,50 @@ enum EndpointChoice<'a> {
     ReadOnly(Option<&'a AgentOperationScope>),
 }
 
+/// Parse closed operation-scope input for HTTP and tool boundaries, refusing
+/// any unenforced field (such as `inputs` placed inside `rules[]`) with HTTP 400.
+pub fn parse_selection_value(value: serde_json::Value) -> AppResult<OperationSelection> {
+    if let Some(rules) = value.get("rules").and_then(serde_json::Value::as_array) {
+        for (index, item) in rules.iter().enumerate() {
+            if let Some(fields) = item.as_object() {
+                if fields.contains_key("inputs") {
+                    return Err(ScopeReason::InputsInvalid.invalid(format!(
+                        "selection.rules[{index}].inputs is not enforced: input limits are only supported on selected endpoint IDs, not explicit rules."
+                    )));
+                }
+                if fields.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "method" | "path_template" | "target_id" | "path_parameter_constraints"
+                    )
+                }) {
+                    return Err(ScopeReason::RulesInvalid.invalid(format!(
+                        "selection.rules[{index}] contains an unsupported field that would not be enforced; explicit rules only accept method and path_template."
+                    )));
+                }
+            }
+        }
+    }
+    serde_json::from_value(value).map_err(|error| {
+        let text = error.to_string();
+        if text.contains("unknown field") {
+            ScopeReason::ArgumentsInvalid.invalid(
+                "Operation selection contains an unsupported field that would not be enforced.",
+            )
+        } else {
+            ScopeReason::ArgumentsInvalid.invalid("Invalid operation selection.")
+        }
+    })
+}
+
+pub fn parse_selection_json(
+    payload: Result<axum::Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> AppResult<OperationSelection> {
+    let axum::Json(value) = payload
+        .map_err(|_| ScopeReason::ArgumentsInvalid.invalid("Request body must be valid JSON."))?;
+    parse_selection_value(value)
+}
+
 async fn compile_for(
     db: &Database,
     holder: &Holder<'_>,
@@ -475,10 +548,12 @@ async fn compile_for(
         );
     }
     if input.all_operations {
-        if !input.endpoint_ids.is_empty() || !input.rules.is_empty() {
-            return Err(
-                ScopeReason::SelectionMixed.invalid("All operations cannot include a selection")
-            );
+        if !input.endpoint_ids.is_empty() || !input.rules.is_empty() || !input.inputs.is_empty() {
+            return Err(ScopeReason::SelectionMixed.invalid(if !input.inputs.is_empty() {
+                "All operations cannot include input limits because input limits are only enforced on selected endpoint IDs"
+            } else {
+                "All operations cannot include a selection"
+            }));
         }
         return Ok(None);
     }
@@ -1515,8 +1590,27 @@ pub fn route_visible(
     path: &str,
 ) -> bool {
     applicable(scopes, id, catalog).all(|scope| {
+        scope
+            .operations
+            .iter()
+            .any(|operation| operation_reveals_route(operation, method, path))
+    })
+}
+
+pub fn service_endpoint_visible(
+    scopes: &OperationScopes,
+    service_id: &str,
+    endpoint_id: &str,
+    method: &str,
+    path: &str,
+) -> bool {
+    applicable(scopes, service_id, None).all(|scope| {
         scope.operations.iter().any(|operation| {
-            operation.rule.method == method && operation.rule.path_template == path
+            operation
+                .endpoint_id
+                .as_deref()
+                .is_none_or(|id| id == endpoint_id)
+                && operation_reveals_route(operation, method, path)
         })
     })
 }

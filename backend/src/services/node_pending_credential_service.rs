@@ -15,9 +15,32 @@ use crate::models::node_pending_credential::{
     FanOutNodeState, InjectionMethod, NodePendingCredential, RemoteCryptoState,
 };
 use crate::models::user::{COLLECTION_NAME as USERS, User};
-use crate::services::{
-    node_fanout_resolver, node_service, org_service, rci_audit_service, url_validation,
+use crate::services::audit_service::{
+    AuditActor,
+    required::{self, TextField},
 };
+use crate::services::{
+    node_fanout_resolver, node_service, org_service, rci_audit_service, security_effect_service,
+    url_validation,
+};
+
+const NODE_PENDING_CREDENTIALS_ACTIVE_SLUG_UNIQUE_INDEX: &str =
+    "node_pending_credentials_active_slug_unique";
+
+pub enum CreatePendingCredentialAudit {
+    Human {
+        actor: AuditActor,
+    },
+    Assistant {
+        actor: AuditActor,
+        action: &'static str,
+    },
+}
+
+pub enum CancelPendingCredentialAudit {
+    Human { actor: AuditActor },
+    Assistant { actor: AuditActor },
+}
 
 pub const MAX_CIPHERTEXT_SIZE: usize = 16 * 1024;
 pub const MAX_FAN_OUT_TARGETS: usize = 10;
@@ -438,12 +461,31 @@ pub async fn create_pending_credential(
     node_id: &str,
     input: CreatePendingCredentialInput,
 ) -> AppResult<NodePendingCredential> {
-    create_pending_credential_with_id(
+    create_pending_credential_with_id_and_audit(
         db,
         actor_user_id,
         node_id,
         &Uuid::new_v4().to_string(),
         input,
+        None,
+    )
+    .await
+}
+
+pub async fn create_pending_credential_with_audit(
+    db: &mongodb::Database,
+    actor_user_id: &str,
+    node_id: &str,
+    input: CreatePendingCredentialInput,
+    audit: CreatePendingCredentialAudit,
+) -> AppResult<NodePendingCredential> {
+    create_pending_credential_with_id_and_audit(
+        db,
+        actor_user_id,
+        node_id,
+        &Uuid::new_v4().to_string(),
+        input,
+        Some(audit),
     )
     .await
 }
@@ -451,12 +493,25 @@ pub async fn create_pending_credential(
 /// Create pending credential metadata using a caller-reserved UUID. The raw
 /// credential is deliberately absent: the browser encrypts it to the node's
 /// ephemeral public key through the existing RCI flow.
+#[cfg(test)]
 pub async fn create_pending_credential_with_id(
     db: &mongodb::Database,
     actor_user_id: &str,
     node_id: &str,
     pending_id: &str,
     input: CreatePendingCredentialInput,
+) -> AppResult<NodePendingCredential> {
+    create_pending_credential_with_id_and_audit(db, actor_user_id, node_id, pending_id, input, None)
+        .await
+}
+
+pub async fn create_pending_credential_with_id_and_audit(
+    db: &mongodb::Database,
+    actor_user_id: &str,
+    node_id: &str,
+    pending_id: &str,
+    input: CreatePendingCredentialInput,
+    audit: Option<CreatePendingCredentialAudit>,
 ) -> AppResult<NodePendingCredential> {
     let pending_id = Uuid::parse_str(pending_id)
         .map_err(|_| AppError::ValidationError("pending_id must be a UUID".to_string()))?
@@ -483,21 +538,6 @@ pub async fn create_pending_credential_with_id(
     }
 
     let node = node_service::ensure_node_writable_by_actor(db, actor_user_id, node_id).await?;
-    let existing = db
-        .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
-        .find_one(doc! {
-            "node_id": node_id,
-            "service_slug": &input.service_slug,
-            "is_active": true,
-        })
-        .await?;
-    if let Some(existing) = existing {
-        return Err(AppError::Conflict(format!(
-            "A pending credential already exists for service '{}' on this node (id: {})",
-            input.service_slug, existing.id
-        )));
-    }
-
     let now = Utc::now();
     let expires_at = now + Duration::seconds(input.ttl_secs.max(1));
     let crypto = input.remote_crypto.then(|| CryptoBundle {
@@ -531,12 +571,106 @@ pub async fn create_pending_credential_with_id(
         fan_out_nodes: Vec::new(),
         fan_out_revision: 0,
     };
+    let audit_intent = match audit {
+        Some(CreatePendingCredentialAudit::Human { actor }) => {
+            Some(required::intent_preserving_actor(
+                &actor,
+                "node_credential_push_created",
+                Some(serde_json::json!({
+                    "node_id": required::text(TextField::Identifier, &pending.node_id),
+                    "service_slug": required::text(TextField::Identifier, &pending.service_slug),
+                    "injection_method": pending.injection_method.as_str(),
+                    "owner_user_id": required::text(TextField::Identifier, &pending.owner_user_id),
+                })),
+            )?)
+        }
+        Some(CreatePendingCredentialAudit::Assistant { actor, action }) => {
+            Some(required::intent_preserving_actor(
+                &actor,
+                "assistant_node_credential_push_created",
+                Some(serde_json::json!({
+                    "node_id": required::text(TextField::Identifier, &pending.node_id),
+                    "pending_credential_id": required::text(TextField::Identifier, &pending.id),
+                    "action": action,
+                })),
+            )?)
+        }
+        None => None,
+    };
 
-    db.collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
-        .insert_one(&pending)
-        .await?;
+    let db_tx = db.clone();
+    let pending_tx = pending.clone();
+    let mut session = db.client().start_session().await?;
+    let committed = session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<()> = async {
+                let existing = db_tx
+                    .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
+                    .find_one(doc! {
+                        "node_id": &pending_tx.node_id,
+                        "service_slug": &pending_tx.service_slug,
+                        "is_active": true,
+                    })
+                    .session(&mut *session)
+                    .await?;
+                if let Some(existing) = existing {
+                    return Err(AppError::Conflict(format!(
+                        "A pending credential already exists for service '{}' on this node (id: {})",
+                        pending_tx.service_slug, existing.id
+                    )));
+                }
+                db_tx
+                    .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
+                    .insert_one(&pending_tx)
+                    .session(&mut *session)
+                    .await?;
+                if let Some(intent) = audit_intent.as_ref() {
+                    security_effect_service::enqueue_in_session(
+                        &db_tx,
+                        session,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            super::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error);
 
-    Ok(pending)
+    match committed {
+        Ok(()) => Ok(pending),
+        Err(AppError::DatabaseError(err))
+            if node_service::is_duplicate_key_on_index(
+                &err,
+                NODE_PENDING_CREDENTIALS_ACTIVE_SLUG_UNIQUE_INDEX,
+            ) =>
+        {
+            let existing = db
+                .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
+                .find_one(doc! {
+                    "node_id": &pending.node_id,
+                    "service_slug": &pending.service_slug,
+                    "is_active": true,
+                })
+                .await?;
+            Err(match existing {
+                Some(existing) => AppError::Conflict(format!(
+                    "A pending credential already exists for service '{}' on this node (id: {})",
+                    pending.service_slug, existing.id
+                )),
+                None => AppError::Conflict(format!(
+                    "A pending credential already exists for service '{}' on this node",
+                    pending.service_slug
+                )),
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Minimal authority state for assistant postcondition reads. Cancel softly
@@ -1813,11 +1947,22 @@ pub async fn record_fan_out_decrypt_result(
     update_fan_out_nodes_with_revision(db, pending, revision, &[], now).await
 }
 
+#[cfg(test)]
 pub async fn cancel_pending_credential(
     db: &mongodb::Database,
     actor_user_id: &str,
     node_id: &str,
     pending_id: &str,
+) -> AppResult<NodePendingCredential> {
+    cancel_pending_credential_with_audit(db, actor_user_id, node_id, pending_id, None).await
+}
+
+pub async fn cancel_pending_credential_with_audit(
+    db: &mongodb::Database,
+    actor_user_id: &str,
+    node_id: &str,
+    pending_id: &str,
+    audit: Option<CancelPendingCredentialAudit>,
 ) -> AppResult<NodePendingCredential> {
     node_service::ensure_node_writable_by_actor(db, actor_user_id, node_id).await?;
 
@@ -1830,19 +1975,77 @@ pub async fn cancel_pending_credential(
     // proves *this* cancellation happened, which absence cannot: a 404 is
     // equally consistent with "never existed" and "not yours". It also keeps
     // the row the cancellation audit entry refers to.
-    let now = bson::DateTime::from_chrono(Utc::now());
-    db.collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
-        .find_one_and_update(
-            doc! {
-                "_id": pending_id,
-                "node_id": node_id,
-                "is_active": true,
-            },
-            doc! { "$set": { "is_active": false, "declined_at": &now, "updated_at": &now } },
-        )
-        .return_document(ReturnDocument::After)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Pending credential not found".to_string()))
+    let db = db.clone();
+    let node_id = node_id.to_owned();
+    let pending_id = pending_id.to_owned();
+    let mut session = db.client().start_session().await?;
+    session
+        .start_transaction()
+        .write_concern(mongodb::options::WriteConcern::majority())
+        .and_run2(async move |session| {
+            let operation: AppResult<NodePendingCredential> = async {
+                let now = Utc::now();
+                let now_bson = bson::DateTime::from_chrono(now);
+                let pending = db
+                    .collection::<NodePendingCredential>(NODE_PENDING_CREDENTIALS)
+                    .find_one_and_update(
+                        doc! {
+                            "_id": &pending_id,
+                            "node_id": &node_id,
+                            "is_active": true,
+                        },
+                        doc! { "$set": { "is_active": false, "declined_at": &now_bson, "updated_at": &now_bson } },
+                    )
+                    .return_document(ReturnDocument::After)
+                    .session(&mut *session)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Pending credential not found".to_string()))?;
+
+                if let Some(audit) = audit.as_ref() {
+                    let intent = match audit {
+                        CancelPendingCredentialAudit::Assistant { actor } => {
+                            required::intent_preserving_actor(
+                                actor,
+                                "assistant_pending_credential_cancelled",
+                                Some(serde_json::json!({
+                                    "node_id": required::text(TextField::Identifier, &pending.node_id),
+                                    "pending_credential_id": required::text(TextField::Identifier, &pending.id),
+                                })),
+                            )?
+                        }
+                        CancelPendingCredentialAudit::Human { actor } => {
+                            if rci_audit_service::RciAuditSubject::pending_is_rci(&pending) {
+                                let subject =
+                                    rci_audit_service::RciAuditSubject::from_pending(&pending);
+                                rci_audit_service::rci_intent_for_actor(
+                                    actor,
+                                    &subject,
+                                    rci_audit_service::RciAuditEventKind::Canceled,
+                                    now,
+                                )?
+                            } else {
+                                required::intent_preserving_actor(
+                                    actor,
+                                    "node_credential_push_canceled",
+                                    Some(serde_json::json!({
+                                        "node_id": required::text(TextField::Identifier, &pending.node_id),
+                                        "pending_credential_id": required::text(TextField::Identifier, &pending.id),
+                                        "service_slug": required::text(TextField::Identifier, &pending.service_slug),
+                                        "owner_user_id": required::text(TextField::Identifier, &pending.owner_user_id),
+                                    })),
+                                )?
+                            }
+                        }
+                    };
+                    security_effect_service::enqueue_in_session(&db, session, &[intent]).await?;
+                }
+                Ok(pending)
+            }
+            .await;
+            super::api_key_mutation_service::transaction_result(operation)
+        })
+        .await
+        .map_err(super::api_key_mutation_service::map_transaction_error)
 }
 
 pub async fn consume_pending_credential_for_node(

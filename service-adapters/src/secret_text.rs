@@ -11,6 +11,11 @@ impl SecretText {
         &self.0
     }
 
+    /// Transfer the same allocation to another zeroizing secret owner.
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+
     pub fn concat(parts: &[&str]) -> Self {
         Self(parts.concat())
     }
@@ -73,4 +78,16 @@ pub fn render_credential_frame(template: &str, credential: &str) -> Zeroizing<Ve
         bytes.extend_from_slice(part.as_bytes());
     }
     bytes
+}
+
+#[cfg(test)]
+#[test]
+fn zeroizing_debug_redacts_owned_secret_buffers() {
+    let dummy = "nyx1955-dummy-guarded-buffer";
+    let text = zeroize::Zeroizing::new(dummy.to_owned());
+    let bytes = zeroize::Zeroizing::new(dummy.as_bytes().to_vec());
+    assert!(!format!("{text:?} {text:#?}").contains(dummy));
+    assert!(!format!("{bytes:?} {bytes:#?}").contains(&format!("{:?}", dummy.as_bytes())));
+    let secret = SecretText::from(dummy);
+    assert!(!format!("{secret:?} {secret:#?}").contains(dummy));
 }

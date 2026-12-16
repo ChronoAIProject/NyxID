@@ -4,11 +4,15 @@ import { AssistantAccountPanel } from "./assistant-account-panel";
 import { useAssistantViewport } from "@/hooks/use-assistant-viewport";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { ThreadTitle } from "@/components/assistant/thread-title";
-import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import {
+  createContext, useCallback, useContext, useEffect, useId, useLayoutEffect,
+  useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode,
+} from "react";
+import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
 import { ASSISTANT_OVERLAY_BASE } from "@/lib/overlay-layer";
 import { Link, useRouter } from "@tanstack/react-router";
-import { Menu, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
+import { Menu, X } from "lucide-react";
 import { NyxidIcon } from "@/components/brand/nyxid-icon";
 import { SidebarRailContext } from "./sidebar-rail-context";
 import { AssistantThreadsContext, AssistantMobileThreadsContext } from "./assistant-threads-context";
@@ -26,6 +30,9 @@ import { OfflineBanner } from "./offline-banner";
 import { ChatGripSlotContext } from "./chat-header-context";
 import { AssistantSearchButton, AssistantSearchDialog } from "./assistant-search";
 import { NotificationsBell } from "./notifications-bell";
+import { PanelGlyph } from "./sidebar-nav-glyphs";
+import { HeaderTooltipGroup, HeaderTooltips } from "./header-tooltips";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useAssistantSearchShortcut } from "@/hooks/use-assistant-search-shortcut";
 import { CmaSessionObserver } from "./cma-session-card";
 import { useMachinePaneStore } from "@/stores/machine-pane-store";
@@ -77,17 +84,115 @@ function AssistantShellLayout({
   cmaCards,
 }: AssistantShellProps & { readonly cmaCards: ReactNode }) {
   useUiTranslation();
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
-  const threadsId = useId();
   const desktop = useMediaQuery("(min-width: 768px)");
   const wideScreen = useMediaQuery("(min-width: 1024px)");
   const savedPreviewPercent = useMachinePaneStore((state) => state.percent);
   const setPreviewPercent = useMachinePaneStore((state) => state.setPercent);
   const hasPreview = Boolean(aside || (wideScreen && cmaCards));
-  const shellTitle = contentTitle ? null : onRenameTitle ? (
+  const shellTitle = useMemo(() => contentTitle ? null : onRenameTitle ? (
     <ThreadTitle key={titleKey} title={title} displayTitle={displayTitle} onRename={onRenameTitle} heading />
-  ) : <h1 className="truncate type-card-title text-foreground" title={title}>{displayTitle ?? title}</h1>;
+  ) : <h1 className="truncate type-card-title text-foreground" title={title}>{displayTitle ?? title}</h1>,
+  [contentTitle, onRenameTitle, titleKey, title, displayTitle]);
+  const [gripSlot, setGripSlot] = useState<HTMLDivElement | null>(null);
+  const [asidePreview, setAsidePreview] = useState<number | null>(null);
+  const shownAsidePercent = asidePreview ?? asidePercent ?? savedPreviewPercent;
+  const asideWidth = `${shownAsidePercent}%`;
+  useDocumentTitle(`nyxid - ${title}`);
+  const setChrome = useContext(AssistantChromeContext);
+  useLayoutEffect(() => {
+    // A lazy route can suspend between pages. Keep the previous controls
+    // mounted until their replacements commit in this account's frame.
+    setChrome?.({ sidebar, headerActions, shellTitle });
+  }, [setChrome, sidebar, headerActions, shellTitle]);
+
+  const slab = (
+    <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-2.5 md:mb-2">
+      <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-[18px] md:border md:border-r-0 md:border-line md:bg-slab md:backdrop-blur-[2px]">
+        <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
+          {!wideScreen && cmaCards ? (
+            <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
+          ) : null}
+          <div className="min-h-0 flex-1">
+            {resizableContent ? (
+              <ChatGripSlotContext value={gripSlot}>
+                <ChatContentLayout>{children}</ChatContentLayout>
+              </ChatGripSlotContext>
+            ) : children}
+          </div>
+        </div>
+        {hasPreview ? (
+          // One shared stack for machine, CMA, and other preview cards.
+          <aside
+            aria-label={translateUi("Preview")}
+            className="hidden h-full shrink-0 lg:block"
+            style={{ width: asideWidth }}
+          >
+            <div className="assistant-scrollbar h-full space-y-3 overflow-y-auto overscroll-contain py-3 pl-3">
+              {aside}
+              {wideScreen ? cmaCards : null}
+            </div>
+          </aside>
+        ) : null}
+      </main>
+      {hasPreview ? (
+        <AsideDivider
+          percent={shownAsidePercent}
+          onPreview={setAsidePreview}
+          onChange={onAsidePercentChange ?? setPreviewPercent}
+        />
+      ) : null}
+      {/* Unclipped layer over the chat column for the chat width grips,
+          whose tabs stand in the gap above the slab. */}
+      <div
+        ref={setGripSlot}
+        className="pointer-events-none absolute inset-y-0 left-0 right-0 lg:right-[var(--assistant-aside-width,0px)]"
+        style={{ "--assistant-aside-width": hasPreview ? asideWidth : "0px" } as CSSProperties}
+      />
+    </div>
+  );
+  return setChrome ? slab : (
+    <AssistantFrame sidebar={sidebar} headerActions={headerActions} shellTitle={shellTitle}>
+      {slab}
+    </AssistantFrame>
+  );
+}
+
+interface AssistantChrome {
+  sidebar: ReactNode;
+  headerActions?: ReactNode;
+  shellTitle: ReactNode;
+}
+
+const AssistantChromeContext = createContext<((chrome: AssistantChrome) => void) | null>(null);
+
+// Route-specific controls change in place. The frame keeps its theme and
+// navigation mounted while the outlet switches between workspace and chat.
+export function AssistantRouteLayout({ children }: { readonly children: ReactNode }) {
+  const account = useSyncExternalStore(subscribeAssistantIdentity, getAssistantIdentityRevision);
+  return <AccountFrame key={account}>{children}</AccountFrame>;
+}
+
+function AccountFrame({ children }: { readonly children: ReactNode }) {
+  const [chrome, setChrome] = useState<AssistantChrome | null>(null);
+  return (
+    <AssistantChromeContext value={setChrome}>
+      <AssistantFrame sidebar={chrome?.sidebar} headerActions={chrome?.headerActions} shellTitle={chrome?.shellTitle}>
+        {children}
+      </AssistantFrame>
+    </AssistantChromeContext>
+  );
+}
+
+function AssistantFrame({ sidebar, headerActions, shellTitle, children }: AssistantChrome & { children: ReactNode }) {
+  useUiTranslation();
+  const desktop = useMediaQuery("(min-width: 768px)");
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [threadsSlot, setThreadsSlot] = useState<HTMLElement | null>(null);
+  const threadsId = useId();
+  // The threads panel stays beside the chat down to 960 px (mockup); below
+  // that an agent's threads fold into the sidebar instead.
+  const threadsScreen = useMediaQuery("(min-width: 960px)");
   const viewportRef = useAssistantViewport();
   useScrollFades(viewportRef);
   const savedSidebarWidth = useThemeStore((s) => s.sidebarWidths.assistant);
@@ -95,12 +200,8 @@ function AssistantShellLayout({
   const sidebarWidth = previewWidth ?? savedSidebarWidth;
   const dismissDrawer = useCallback(() => setMobileSidebarOpen(false), []);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [gripSlot, setGripSlot] = useState<HTMLDivElement | null>(null);
   const sidebarHidden = useAssistantLayoutStore((state) => state.sidebarHidden);
   const setSidebarHidden = useAssistantLayoutStore((state) => state.setSidebarHidden);
-  const [asidePreview, setAsidePreview] = useState<number | null>(null);
-  const shownAsidePercent = asidePreview ?? asidePercent ?? savedPreviewPercent;
-  const asideWidth = `${shownAsidePercent}%`;
   const openSearch = useCallback(() => setSearchOpen(true), []);
   useAssistantSearchShortcut(openSearch);
   const router = useRouter();
@@ -117,8 +218,6 @@ function AssistantShellLayout({
     [router, dismissDrawer],
   );
   useApplyTheme("assistant");
-
-  useDocumentTitle(`nyxid - ${title}`);
 
   useEffect(() => {
     if (!mobileSidebarOpen) return;
@@ -137,20 +236,21 @@ function AssistantShellLayout({
   }, [mobileSidebarOpen]);
 
   return (
-    <AssistantThreadsContext value={wideScreen ? threadsSlot : null}>
+    <AssistantThreadsContext value={threadsScreen ? threadsSlot : null}>
     <AssistantDrawerDismissContext value={dismissDrawer}>
       <OverlayLayer layer={ASSISTANT_OVERLAY_BASE}>
         <div
           ref={viewportRef}
           // Desktop: the window is the sidebar's surface and the content
           // area sits on it as one rounded slab, with no divider lines.
-          className="fixed inset-x-0 top-0 flex h-dvh flex-col overflow-hidden overscroll-none bg-background md:bg-sidebar"
+          className="fixed inset-x-0 top-0 flex h-dvh flex-col overflow-hidden overscroll-none bg-background"
           style={{
             paddingTop: "var(--sat)",
             paddingLeft: "var(--sal)",
             paddingRight: "var(--sar)",
           }}
         >
+          <div aria-hidden="true" className="assistant-sky" />
           <OfflineBanner />
           {/* Mobile only: the drawer opener. On desktop the sidebar column
               carries the brand and there is no top row. */}
@@ -158,6 +258,7 @@ function AssistantShellLayout({
             <div className="min-w-0 flex-1 truncate text-14 text-muted-foreground">
               {!desktop ? shellTitle : null}
             </div>
+            <HeaderTooltips>
             <div data-header-actions="" className="-ml-1.5 flex shrink-0 flex-nowrap items-center gap-1">
               <button
                 type="button"
@@ -165,6 +266,7 @@ function AssistantShellLayout({
                 className="flex shrink-0 items-center justify-center rounded-lg border border-hairline text-text-tertiary"
                 aria-label={translateUi("Open chats")}
                 data-icon-button=""
+                data-tour="workspace-menu"
                 data-assistant-account-fallback="drawer"
               >
                 <Menu className="h-4 w-4" />
@@ -173,13 +275,14 @@ function AssistantShellLayout({
               <NotificationsBell />
               <AssistantSearchButton onOpen={openSearch} />
             </div>
+            </HeaderTooltips>
           </header>
 
-          <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="relative z-[1] flex min-h-0 flex-1 overflow-hidden">
             {sidebarHidden ? (
               // Hidden sidebar: a slim rail with home, the sidebar toggle and
               // search, then the sidebar itself drawn as icons and avatars.
-              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 md:flex">
+              <aside data-tour="sidebar" className="hidden w-max shrink-0 flex-col items-center bg-sidebar px-2 backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex">
                 <div className="flex shrink-0 flex-col items-center gap-1 pt-2.5 pb-1">
                   <Link
                     to="/assistant"
@@ -189,12 +292,14 @@ function AssistantShellLayout({
                   >
                     <NyxidIcon className="h-5 w-5" />
                   </Link>
+                  <HeaderTooltips>
                   <div data-header-actions="" className="flex shrink-0 flex-col flex-nowrap items-center gap-1">
                     <SidebarToggle hidden onToggle={() => setSidebarHidden(false)} />
                     <NotificationsBell />
                     <AssistantSearchButton onOpen={openSearch} />
                     {desktop ? headerActions : null}
                   </div>
+                  </HeaderTooltips>
                 </div>
                 <SidebarRailContext value>
                   <div className="min-h-0 w-full flex-1">{sidebar}</div>
@@ -203,19 +308,27 @@ function AssistantShellLayout({
             ) : (
               <aside
                 data-tour="sidebar"
-                className="relative hidden shrink-0 flex-col bg-sidebar md:flex"
+                className="relative hidden shrink-0 flex-col bg-sidebar backdrop-blur-[30px] backdrop-saturate-[1.6] md:flex"
                 style={{ width: sidebarWidth }}
               >
-                <div className="flex min-h-[max(3.25rem,calc(1.5rem+var(--spacing)*6))] shrink-0 flex-wrap items-center justify-between gap-1 pl-4 pr-3 py-1">
-                  <Link to="/assistant" search={{}} aria-label={translateUi("Assistant home")} className="mr-auto">
-                    <NyxidLogo className="h-5 w-auto" />
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 pt-4 pr-4 pb-2.5 pl-5">
+                  <Link
+                    to="/assistant"
+                    search={{}}
+                    aria-label={translateUi("Assistant home")}
+                    className="mr-auto flex items-center gap-1.5 rounded-lg type-assistant-logo text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep"
+                  >
+                    <NyxidIcon className="h-[22px] w-[22px]" />
+                    <span aria-hidden="true">NyxID</span>
                   </Link>
+                  <HeaderTooltips>
                   <div data-header-actions="" className="-ml-1.5 flex shrink-0 flex-nowrap items-center gap-1">
                     {desktop ? headerActions : null}
                     <NotificationsBell />
                     <AssistantSearchButton onOpen={openSearch} />
                     <SidebarToggle hidden={false} onToggle={() => setSidebarHidden(true)} />
                   </div>
+                  </HeaderTooltips>
                 </div>
                 <div className="min-h-0 flex-1 overflow-hidden">{sidebar}</div>
                 <SidebarResizeHandle
@@ -226,52 +339,7 @@ function AssistantShellLayout({
               </aside>
             )}
             <aside id={threadsId} ref={setThreadsSlot} aria-label={translateUi("Threads")} className="assistant-threads-column" />
-            {/* The slab is glued to the window's right edge: no gap, and only
-                its sidebar-facing corners are rounded. */}
-            <div className="relative flex min-h-0 min-w-0 flex-1 md:mt-3 md:mb-2">
-              <main className="flex min-w-0 flex-1 overflow-hidden bg-background md:rounded-l-2xl md:shadow-sm">
-                <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-                  {desktop && shellTitle ? <div className="shrink-0 px-6 pt-3 pb-2">{shellTitle}</div> : null}
-                  {!wideScreen && cmaCards ? (
-                    <div className="mx-3 my-3 max-h-[min(40dvh,50%)] min-h-0 shrink-0 overflow-y-auto">{cmaCards}</div>
-                  ) : null}
-                  <div className="min-h-0 flex-1">
-                    {resizableContent ? (
-                      <ChatGripSlotContext value={gripSlot}>
-                        <ChatContentLayout>{children}</ChatContentLayout>
-                      </ChatGripSlotContext>
-                    ) : children}
-                  </div>
-                </div>
-                {hasPreview ? (
-                  // One shared stack for machine, CMA, and other preview cards.
-                  <aside
-                    aria-label={translateUi("Preview")}
-                    className="hidden h-full shrink-0 lg:block"
-                    style={{ width: asideWidth }}
-                  >
-                    <div className="assistant-scrollbar h-full space-y-3 overflow-y-auto overscroll-contain py-3 pl-3">
-                      {aside}
-                      {wideScreen ? cmaCards : null}
-                    </div>
-                  </aside>
-                ) : null}
-              </main>
-              {hasPreview ? (
-                <AsideDivider
-                  percent={shownAsidePercent}
-                  onPreview={setAsidePreview}
-                  onChange={onAsidePercentChange ?? setPreviewPercent}
-                />
-              ) : null}
-              {/* Unclipped layer over the chat column for the chat width grips,
-                  whose tabs stand in the gap above the slab. */}
-              <div
-                ref={setGripSlot}
-                className="pointer-events-none absolute inset-y-0 left-0 right-0 lg:right-[var(--assistant-aside-width,0px)]"
-                style={{ "--assistant-aside-width": hasPreview ? asideWidth : "0px" } as CSSProperties}
-              />
-            </div>
+            {children}
           </div>
 
           {mobileSidebarOpen && (
@@ -294,6 +362,7 @@ function AssistantShellLayout({
               >
                 <div className="flex min-h-[max(3.25rem,calc(1.5rem+var(--spacing)*6))] shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border/60 px-4 py-1">
                   <NyxidLogo className="mr-auto h-5 w-auto" />
+                  <HeaderTooltips>
                   <div data-header-actions="" className="-ml-1.5 flex shrink-0 flex-nowrap items-center gap-1">
                     <NotificationsBell />
                     <AssistantSearchButton onOpen={openSearch} />
@@ -307,6 +376,7 @@ function AssistantShellLayout({
                       <X className="h-4 w-4" />
                     </button>
                   </div>
+                  </HeaderTooltips>
                 </div>
                 <div
                   className="min-h-0 flex-1"
@@ -434,15 +504,21 @@ function SidebarToggle({ hidden, onToggle }: { readonly hidden: boolean; readonl
   useUiTranslation();
   const label = hidden ? "Show sidebar" : "Hide sidebar";
   return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-label={label}
-      data-icon-button=""
-      title={label}
-      className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-    >
-      {hidden ? <PanelLeftOpen aria-hidden="true" className="h-4 w-4" /> : <PanelLeftClose aria-hidden="true" className="h-4 w-4" />}
-    </button>
+    <HeaderTooltipGroup>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-label={label}
+          data-icon-button=""
+          className="flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-[color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:bg-overlay hover:text-foreground active:scale-[0.97] active:duration-100 focus-visible:outline-2 focus-visible:outline-ring"
+        >
+          <PanelGlyph className="h-4 w-4" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" sideOffset={6}>{label}</TooltipContent>
+    </Tooltip>
+    </HeaderTooltipGroup>
   );
 }

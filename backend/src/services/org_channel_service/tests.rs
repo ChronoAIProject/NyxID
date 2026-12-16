@@ -822,6 +822,7 @@ fn charge(
         "metric":"requests","lago_metric_code":"test","credential_class":"nyxid_managed_master","funding":bson::to_bson(&funding).unwrap(),
         "status":"reserved","forwarded":false,"released":false,"lago_acked":false,"attempt":0,"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).unwrap();
     let layer = crate::services::billing::reservation::LayerReservation {
+        country_tax_required: false,
         layer: BillingLayer::Platform,
         metric: BillingMetric::Requests,
         lago_metric_code: "test".into(),

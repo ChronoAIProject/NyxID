@@ -11,7 +11,7 @@ import { publicUrl } from "./public-origin.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dist = path.join(root, "dist");
-const css = (await fs.readFile(path.join(root, "src/features/website-a/public-design.css"), "utf8")).replace(/^@import[^;]+;\s*/, "") +
+const css = await fs.readFile(path.join(root, "src/features/website-a/public-design.css"), "utf8") +
   await fs.readFile(path.join(root, "scripts", "legal-page.css"), "utf8");
 const footerGroups = JSON.parse(await fs.readFile(path.join(root, "src/features/public-site/public-footer-links.json"), "utf8"));
 const etags = {};
@@ -59,7 +59,7 @@ for (const slug of ["privacy", "terms", "data-deletion"]) {
     <link rel="icon" type="image/svg+xml" href="/nyxid-coloured-icon.svg">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@300..800&family=JetBrains+Mono:wght@400;500&display=swap">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@300..800&family=JetBrains+Mono:wght@400;500&family=Mona+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;700&display=swap">
     <title>${escapeHtml(displayTitle)} | NyxID</title>
     <script src="${themePath}"></script>
     <style>${css}</style>

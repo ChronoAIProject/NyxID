@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 51 entries for 49 collections, with 51 implemented adapters
+The registry has 52 entries for 50 collections, with 52 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -45,7 +45,7 @@ A collection may use separate adapters for different fields.
 | `auth_device_codes` | `delivery_access_token_encrypted`, `delivery_refresh_token_encrypted` | [Device delivery](../../backend/src/services/auth_device_service/record.rs) | Implemented |
 | `auth_device_codes_v2` | `agent_key_grant.delivery_credential_encrypted`, `delivery_access_token_encrypted`, `delivery_refresh_token_encrypted` | [Device delivery](../../backend/src/services/auth_device_service/record.rs) | Implemented |
 | `device_codes` | `delivery_api_key_encrypted`, `delivery_refresh_token_encrypted` | [Node device delivery](../../backend/src/services/device_code_service/record.rs) | Implemented |
-| `channel_bots` | `registration_pin_encrypted`, `webhook_secret_encrypted`, `bot_token_encrypted`, `app_secret_encrypted`, `lark_verification_token_encrypted`, `lark_encrypt_key_encrypted` | [channel_bot_record.rs](../../backend/src/services/channel_bot_record.rs) | Implemented |
+| `channel_bots` | `registration_pin_encrypted`, `webhook_secret_encrypted`, `bot_token_encrypted`, `app_secret_encrypted`, `lark_verification_token_encrypted`, `lark_encrypt_key_encrypted`, `forward_url_encrypted` | [channel_bot_record.rs](../../backend/src/services/channel_bot_record.rs) | Implemented |
 | `channel_connect_links` | `receiver.secret_encrypted` | [channel_connect_link_service.rs](../../backend/src/services/channel_connect_link_service.rs) | Implemented |
 | `downstream_services` | `credential_encrypted` | [catalog_credential_record_service.rs](../../backend/src/services/catalog_credential_record_service.rs) | Implemented |
 | `downstream_services` | `ssh_config.ca_private_key_encrypted` | [ssh_ca_record_service.rs](../../backend/src/services/ssh_ca_record_service.rs) | Implemented |
@@ -73,6 +73,7 @@ A collection may use separate adapters for different fields.
 | `approval_requests` | `execution_proposal.v1.payload`, `execution_proposal.v1.result`, `execution_proposal.v2.payload`, `execution_proposal.v2.result`, `execution_proposal.v3.payload`, `execution_proposal.v3.result`, `execution_proposal.v4.payload`, `execution_proposal.v4.result` | [Approval proposal storage](../../backend/src/services/execution_permission_dispatch/proposals/record.rs) | Implemented |
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
+| `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
 
 For `channel_messages.thread_id`, the walk selects sealed Discord guest reply
 handles with the `guest-interaction.v3:` prefix. The relay adapter authenticates
@@ -200,11 +201,11 @@ The dedicated connector store owns `oauth_states.pending_callback.encrypted_code
 
 - The migration generation’s `provider_proof` authenticates its selected primary
   provider. The runner verifies it separately from the application field registry.
-- Managed machine bootstrap seals for the recipient public key. The server
-  stores that envelope in `managed_machine_bootstrap_deliveries` and the node
-  opens it with its private key. For `node_pending_credentials` the server
-  queues and forwards a sender-encrypted delivery. Recipient key lifecycle
-  and expiry govern both protocols independently of server KEK rewrap.
+- For `node_pending_credentials`, the server queues and forwards a
+  sender-encrypted delivery; recipient key lifecycle and expiry govern it
+  independently of server KEK rewrap. Retained recipient-sealed rows in
+  `managed_machine_bootstrap_deliveries` stay untouched with no active reader or
+  writer and remain outside the server KEK rewrap registry.
 - `assistant_upload.rs` re-exports the `assistant_attachments` collection name;
   there is no separate `assistant_uploads` collection. Text and binary attachment
   fields have separate contexts.

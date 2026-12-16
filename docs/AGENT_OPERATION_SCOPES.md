@@ -34,10 +34,15 @@ endpoint ID and its method/path contract at selection time; changing an endpoint
 cannot silently widen a saved selection. Where no endpoint rows exist, explicit
 `ProxyOperationPolicy` rules are permitted: exact method, root-anchored
 template, one segment per variable, no globs, no targets, no credential
-injection.
+injection, and no rule-level `inputs` or unknown fields. An explicit rule may
+replace one or more single-use `{variable}` segments of a templated spec path
+with literals accepted by the default single-segment grammar (same method and
+segment count; repeated variables, parameter grammars and targets never match
+this way).
 
 Each selected endpoint may also carry **input limits** (`ScopedOperation.inputs`,
-type `nyxid_permissions::values::InputRules`), the same closed rules the Google
+type `nyxid_permissions::values::InputRules`), keyed by selected `endpoint_id`
+on `OperationSelection.inputs` and evaluated by the same closed rules the Google
 permission engine uses:
 
 - `path`: template variables pinned to literal `exact` / `one_of` strings;
@@ -63,7 +68,16 @@ body, so a body limit refuses them. Authoring is through the API or CLI
 (`--inputs`); the UI shows a "Value limits" mark and preserves saved limits for
 operations that stay selected.
 
-Native `nyxid__set_agent_operations` and `nyxid__request_agent_operations`
+HTTP operation-scope saves (`PUT /api/v1/assistant/nyxagent/agents/{id}/operations/{service_id}`,
+`PUT /api/v1/assistant/nyxagent/agents/{id}/guest-operations/{service_id}`, and
+`PUT /api/v1/api-keys/{key_id}/operations/{service_id}`) and native
+`nyxid__set_agent_operations` / `nyxid__request_agent_operations` /
+`nyxid__set_guest_access` reject any unenforced input limit or unsupported field
+with HTTP 400 (`validation_error`) before mutating state or advancing the
+revision: `inputs` or unknown fields inside `selection.rules[]`, `inputs` paired
+with `all_operations: true` or guest level `none`, and `inputs` keys that do not
+name a selected `endpoint_id`. Native `nyxid__set_agent_operations` and
+`nyxid__request_agent_operations` also
 validate the `selection.inputs` dictionary before reading or changing scope
 state. Malformed entries return a bounded field path such as
 `selection.inputs[0].body: expected path/query/body rules`. The zero-based
@@ -116,8 +130,13 @@ webhook automation policy.
 - Voice resolves the selected BYOK connection's identity first, like proxy/LLM.
 - MCP endpoint tools enforce stored endpoint identity and the final method/path;
   dynamic instance-spec and generic calls enforce the selected method/path
-  contract. Search, list and discovery omit out-of-scope operations. Refusals
-  name at most 20 allowed operations within 2 KiB and never echo arguments.
+  contract. Search, list and discovery omit out-of-scope operations. A
+  literal-narrowed explicit rule (for example `GET /api/front_door/latest.jpg`)
+  reveals the matching templated spec operation (`GET /api/{camera}/latest.jpg`)
+  in discovery when every applicable scope allows it, while execution stays
+  limited to the saved literal path and refuses any other value before
+  downstream dispatch. Refusals name at most 20 allowed operations within 2 KiB
+  and never echo arguments.
 - Canonicalization reuses `proxy_authorization::CanonicalPath` and the raw URI
   guard on REST routes; LLM routes canonicalize the Axum-decoded path (decoded
   separators, percent signs and controls are rejected). Path case is

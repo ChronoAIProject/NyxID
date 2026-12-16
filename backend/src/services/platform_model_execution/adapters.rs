@@ -379,12 +379,15 @@ fn text(content: &Value) -> AppResult<String> {
     }
     Ok(result)
 }
-fn gemini_request(request: &Request) -> AppResult<Value> {
+fn gemini_request(
+    request: &Request,
+    signatures: &super::signatures::Signatures,
+) -> AppResult<Value> {
     if request.body.get("parallel_tool_calls").is_some() {
         return Err(unsupported());
     }
     let mut system = vec![];
-    let mut contents = vec![];
+    let mut contents: Vec<Value> = vec![];
     let mut names = std::collections::HashMap::new();
     for message in request.body["messages"]
         .as_array()
@@ -425,18 +428,35 @@ fn gemini_request(request: &Request) -> AppResult<Value> {
         if let Some(calls) = message["tool_calls"].as_array() {
             for call in calls {
                 let name = call["function"]["name"].as_str().ok_or_else(unsupported)?;
-                names.insert(call["id"].as_str().ok_or_else(unsupported)?, name);
+                let id = call["id"].as_str().ok_or_else(unsupported)?;
+                names.insert(id, name);
                 let args: Value = serde_json::from_str(
                     call["function"]["arguments"]
                         .as_str()
                         .ok_or_else(unsupported)?,
                 )
                 .map_err(|_| unsupported())?;
-                parts.push(json!({"functionCall":{"name":name,"args":args}}));
+                let mut part = json!({"functionCall":{"name":name,"args":args}});
+                if let Some(signature) = signatures.get(id) {
+                    part["thoughtSignature"] = json!(signature);
+                }
+                parts.push(part);
             }
         }
         if parts.is_empty() {
             return Err(unsupported());
+        }
+        // Chat carries one message per tool result. Vertex expects the results
+        // of parallel calls together in one user content, in their given order.
+        if role == "tool"
+            && let Some(previous) = contents.last_mut()
+            && previous["parts"][0].get("functionResponse").is_some()
+        {
+            previous["parts"]
+                .as_array_mut()
+                .ok_or_else(unsupported)?
+                .extend(parts);
+            continue;
         }
         contents.push(
             json!({"role": if role == "assistant" { "model" } else { "user" },"parts":parts}),
@@ -481,6 +501,16 @@ pub(super) fn prepare(
     route: &ModelRoute,
     tariff: &ModelTariff,
     request: &Request,
+) -> AppResult<Prepared> {
+    prepare_with_signatures(model, route, tariff, request, &Default::default())
+}
+
+pub(super) fn prepare_with_signatures(
+    model: &PlatformModel,
+    route: &ModelRoute,
+    tariff: &ModelTariff,
+    request: &Request,
+    signatures: &super::signatures::Signatures,
 ) -> AppResult<Prepared> {
     crate::services::platform_model_service::validate_route(model, route)?;
     request.validate_bounds(model, tariff)?;
@@ -565,7 +595,7 @@ pub(super) fn prepare(
     super::certification::certify(native, &route.target, tariff, request.has_images())?;
     super::certification::request_limits(native, &request.images)?;
     let mut body = match native {
-        Native::Gemini => gemini_request(request)?,
+        Native::Gemini => gemini_request(request, signatures)?,
         Native::Claude => {
             crate::services::pool_ai_service::validate_translated_chat(&request.body, true)?;
             let mut body = crate::services::pool_ai_service::anthropic_request(&request.body)?;
@@ -645,10 +675,26 @@ pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
             total: Some(n(usage, "total_tokens")?),
             ..Default::default()
         }
-    } else {
-        model_usage::parse_usage(native.family(), usage)?
-    };
-    if native == Native::Gemini {
+    } else if native == Native::Gemini {
+        let mut e =
+            model_usage::parse_usage(native.family(), usage).map_err(|_| invalid_response())?;
+        // ProtoJSON omits zero scalars. Prompt and total anchor the final
+        // snapshot, and cached tokens are a subset of prompt tokens.
+        let prompt = e.input.ok_or_else(invalid_response)?;
+        let total = e.total.ok_or_else(invalid_response)?;
+        let candidates = *e.output.get_or_insert(0);
+        let thoughts = *e.reasoning.get_or_insert(0);
+        let tool = *e.tool_input.get_or_insert(0);
+        let cached = *e.cache_read.get_or_insert(0);
+        if cached > prompt
+            || prompt
+                .checked_add(candidates)
+                .and_then(|n| n.checked_add(thoughts))
+                .and_then(|n| n.checked_add(tool))
+                != Some(total)
+        {
+            return Err(invalid_response());
+        }
         // parse_usage already proved each supplied modality array sums exactly
         // to its aggregate. A complete all-text partition proves image zero;
         // an absent array still supplies no such evidence.
@@ -658,15 +704,13 @@ pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
         if usage.get("cacheTokensDetails").is_some() && e.cached_image.is_none() {
             e.cached_image = Some(0);
         }
-    }
-    // Missing priced counters stay unknown. Only costs impossible for this
-    // stateless request subset may be established as zero without a counter.
-    // No adapter accepts cache-creation directives or server-hosted tools.
+        e
+    } else {
+        model_usage::parse_usage(native.family(), usage)?
+    };
+    // No adapter accepts cache-creation directives.
     if e.cache_write.is_none() {
         e.cache_write = Some(0);
-    }
-    if native == Native::Gemini && e.tool_input.is_none() {
-        e.tool_input = Some(0);
     }
     e.requests = Some(1);
     Ok(e)
@@ -676,66 +720,62 @@ pub(super) fn evidence(native: Native, usage: &Value) -> AppResult<Evidence> {
 pub(super) struct Output {
     pub text: String,
     pub calls: Vec<Value>,
+    pub signatures: super::signatures::Signatures,
     pub finish: &'static str,
 }
-/// Modern thinking is priced in aggregate output and never exposed. Signed
-/// function continuation needs a separate opaque-state contract; do not invent
-/// a signature, strip one from a function call, or silently downgrade it.
+pub(super) fn gemini_call_signature(
+    part: &Value,
+    family_contract: bool,
+) -> AppResult<Option<&str>> {
+    let Some(signature) = part.get("thoughtSignature") else {
+        return Ok(None);
+    };
+    if part["functionCall"].is_object() && part.get("text").is_none() && part["thought"] != true {
+        return signature
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or_else(invalid_response);
+    }
+    if family_contract && part.get("functionCall").is_none() && part["text"].is_string() {
+        return Ok(None);
+    }
+    Err(invalid_response())
+}
+
 pub(super) fn output_contract(
     native: Native,
     body: &Value,
     request_id: &str,
     contract: &crate::models::platform_model_tariff::UsageContract,
 ) -> AppResult<Output> {
-    if !super::certification::family_contract(contract) {
-        return output(native, body, request_id);
-    }
-    let mut public_body = body.clone();
-    match native {
-        Native::Claude => {
-            let parts = public_body["content"]
-                .as_array_mut()
-                .ok_or_else(invalid_response)?;
-            let thinking = parts
-                .iter()
-                .any(|p| matches!(p["type"].as_str(), Some("thinking" | "redacted_thinking")));
-            if thinking && parts.iter().any(|p| p["type"] == "tool_use") {
-                return Err(invalid_response());
-            }
-            parts.retain(|p| !matches!(p["type"].as_str(), Some("thinking" | "redacted_thinking")));
-        }
-        Native::Gemini => {
-            let parts = public_body["candidates"][0]["content"]["parts"]
-                .as_array_mut()
-                .ok_or_else(invalid_response)?;
-            for p in parts {
-                if p.get("thoughtSignature").is_some() {
-                    if !p["text"].is_string() {
-                        return Err(invalid_response());
-                    }
-                    p.as_object_mut()
-                        .ok_or_else(invalid_response)?
-                        .remove("thoughtSignature");
-                }
-            }
-        }
-        _ => {}
-    }
-    output(native, &public_body, request_id)
+    let family_contract = super::certification::family_contract(contract);
+    output(native, body, request_id, family_contract)
 }
-pub(super) fn output(native: Native, body: &Value, request_id: &str) -> AppResult<Output> {
+
+pub(super) fn output(
+    native: Native,
+    body: &Value,
+    request_id: &str,
+    family_contract: bool,
+) -> AppResult<Output> {
     let mut out = Output {
         text: String::new(),
         calls: vec![],
+        signatures: Default::default(),
         finish: "stop",
     };
-    let mut call = |name: &Value, args: Value| -> AppResult<()> {
+    let mut call = |name: &Value, args: Value, signature: Option<&str>| -> AppResult<()> {
         let name = name
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(invalid_response)?;
+        let id = format!("call_{request_id}_{}", out.calls.len());
+        if let Some(value) = signature {
+            out.signatures.insert(id.clone(), value.to_owned());
+        }
         out.calls.push(json!({
-            "id": format!("call_{request_id}_{}", out.calls.len()),
+            "id": id,
             "type": "function",
             "function": {
                 "name": name,
@@ -755,13 +795,16 @@ pub(super) fn output(native: Native, body: &Value, request_id: &str) -> AppResul
                 Some("max_tokens") => "length",
                 _ => return Err(invalid_response()),
             };
-            for p in body["content"].as_array().ok_or_else(invalid_response)? {
+            let parts = body["content"].as_array().ok_or_else(invalid_response)?;
+            let has_tool = parts.iter().any(|p| p["type"] == "tool_use");
+            for p in parts {
                 match p["type"].as_str() {
                     Some("text") => out
                         .text
                         .push_str(p["text"].as_str().ok_or_else(invalid_response)?),
+                    Some("thinking" | "redacted_thinking") if family_contract && !has_tool => {}
                     Some("tool_use") if p["input"].is_object() => {
-                        call(&p["name"], p["input"].clone())?
+                        call(&p["name"], p["input"].clone(), None)?
                     }
                     _ => return Err(invalid_response()),
                 }
@@ -794,7 +837,7 @@ pub(super) fn output(native: Native, body: &Value, request_id: &str) -> AppResul
                             item["arguments"].as_str().ok_or_else(invalid_response)?,
                         )
                         .map_err(|_| invalid_response())?;
-                        call(&item["name"], args)?;
+                        call(&item["name"], args, None)?;
                     }
                     Some("reasoning") => { /* Never emit provider continuation/signature state. */ }
                     _ => return Err(invalid_response()),
@@ -817,16 +860,14 @@ pub(super) fn output(native: Native, body: &Value, request_id: &str) -> AppResul
                 .as_array()
                 .ok_or_else(invalid_response)?
             {
-                if p.get("thoughtSignature").is_some() {
-                    return Err(invalid_response());
-                }
+                let signature = gemini_call_signature(p, family_contract)?;
                 if p["thought"] == true {
                     continue;
                 }
                 if let Some(t) = p["text"].as_str() {
                     out.text.push_str(t);
                 } else if let Some(f) = p.get("functionCall") {
-                    call(&f["name"], f["args"].clone())?;
+                    call(&f["name"], f["args"].clone(), signature)?;
                 } else {
                     return Err(invalid_response());
                 }
@@ -859,7 +900,7 @@ pub(super) fn output(native: Native, body: &Value, request_id: &str) -> AppResul
                             .ok_or_else(invalid_response)?,
                     )
                     .map_err(|_| invalid_response())?;
-                    call(&c["function"]["name"], args)?;
+                    call(&c["function"]["name"], args, None)?;
                 }
             }
         }

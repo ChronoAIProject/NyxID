@@ -41,7 +41,7 @@ fn wire(native: Native) -> Value {
     }
     v
 }
-async fn save(state: &crate::AppState, plan: &Plan) {
+pub(super) async fn save(state: &crate::AppState, plan: &Plan) {
     crate::services::security_readiness_service::ready_test_replica(&state.db).await;
     state
         .db
@@ -481,7 +481,7 @@ async fn unsupported_usage_preserves_holds_without_fallback_or_recovery_redispat
 }
 
 #[test]
-fn modern_thinking_is_aggregate_private_and_signed_tool_continuations_are_refused() {
+fn modern_thinking_stays_private_and_claude_thinking_with_tools_is_refused() {
     for native in [Native::Claude, Native::Gemini] {
         let (mut plan, _) = configuration(native, native == Native::Gemini);
         let name = plan.model.public_id.trim_start_matches("nyxid/").to_owned();
@@ -502,13 +502,11 @@ fn modern_thinking_is_aggregate_private_and_signed_tool_continuations_are_refuse
                 .as_array_mut()
                 .unwrap()
                 .push(json!({"type":"tool_use","name":"tool","input":{}}));
-        } else {
-            body["candidates"][0]["content"]["parts"][0] = json!({"functionCall":{"name":"tool","args":{}},"thoughtSignature":"private signature"});
+            assert!(
+                adapters::output_contract(native, &body, "public", &plan.tariff.tariff().contract)
+                    .is_err()
+            );
         }
-        assert!(
-            adapters::output_contract(native, &body, "public", &plan.tariff.tariff().contract)
-                .is_err()
-        );
     }
 }
 #[test]
@@ -656,7 +654,7 @@ fn zero_write_aggregate_proves_zero_partitions_but_missing_or_positive_does_not(
 fn nonterminal_provider_responses_never_supply_final_usage() {
     for native in [Native::Responses, Native::Claude, Native::Gemini] {
         let mut body = wire(native);
-        assert!(contract_usage::final_response(native, &body).is_ok());
+        assert!(contract_usage::final_response(native, &body, true).is_ok());
         match native {
             Native::Responses => body["status"] = json!("in_progress"),
             Native::Claude => body["stop_reason"] = Value::Null,
@@ -668,7 +666,7 @@ fn nonterminal_provider_responses_never_supply_final_usage() {
             }
             _ => unreachable!(),
         }
-        assert!(contract_usage::final_response(native, &body).is_err());
+        assert!(contract_usage::final_response(native, &body, true).is_err());
     }
 }
 
@@ -793,4 +791,252 @@ fn gemini_usage_only_final_frame_accepts_empty_candidates_with_exact_evidence() 
     let (output, evidence) = decoder.finish(true, "public").unwrap();
     assert_eq!(output.unwrap().text, "Hello");
     assert!(plan.tariff.usage(&evidence).is_ok());
+}
+
+#[tokio::test]
+async fn gemini_omitted_zero_counters_settle_exact_components() {
+    let cases = [
+        (
+            json!({"candidatesTokenCount":5,"thoughtsTokenCount":26,"toolUsePromptTokenCount":0}),
+            40,
+            9,
+            0,
+            31,
+        ),
+        (
+            json!({"candidatesTokenCount":5,"thoughtsTokenCount":26,"cachedContentTokenCount":3}),
+            40,
+            6,
+            3,
+            31,
+        ),
+        (
+            json!({"candidatesTokenCount":5,"cachedContentTokenCount":3,"toolUsePromptTokenCount":0}),
+            14,
+            6,
+            3,
+            5,
+        ),
+        (
+            json!({"thoughtsTokenCount":26,"cachedContentTokenCount":3,"toolUsePromptTokenCount":0}),
+            35,
+            6,
+            3,
+            26,
+        ),
+        (json!({}), 9, 9, 0, 0),
+        (
+            json!({"cacheTokensDetails":[],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":0}],
+            "toolUsePromptTokensDetails":[]}),
+            9,
+            9,
+            0,
+            0,
+        ),
+        (
+            json!({"candidatesTokenCount":5,"thoughtsTokenCount":26,"trafficType":"ON_DEMAND",
+            "promptTokensDetails":[{"modality":"TEXT","tokenCount":9}],
+            "candidatesTokensDetails":[{"modality":"TEXT","tokenCount":5}]}),
+            40,
+            9,
+            0,
+            31,
+        ),
+    ];
+    for streaming in [false, true] {
+        for (fields, total, input, cached, output) in &cases {
+            let mut usage = fields.clone();
+            usage["promptTokenCount"] = json!(9);
+            usage["totalTokenCount"] = json!(total);
+            let (result, quantities) = consume_gemini_usage(usage, streaming).await;
+            result.unwrap();
+            assert_eq!(quantities[&Selector::Input], Some(*input));
+            assert_eq!(quantities[&Selector::CacheRead], Some(*cached));
+            assert_eq!(quantities[&Selector::Output], Some(*output));
+            assert_eq!(quantities[&Selector::Requests], Some(1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn gemini_invalid_final_usage_keeps_component_holds() {
+    for streaming in [false, true] {
+        for usage in [
+            json!({"promptTokenCount":9,"totalTokenCount":10}),
+            json!({"promptTokenCount":9,"totalTokenCount":9,"cachedContentTokenCount":null}),
+            json!({"promptTokenCount":9,"totalTokenCount":9,"cachedContentTokenCount":10}),
+            json!({"promptTokenCount":9,"totalTokenCount":9,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":1}]}),
+            json!({"totalTokenCount":0}),
+            json!({"promptTokenCount":9}),
+        ] {
+            let (result, quantities) = consume_gemini_usage(usage, streaming).await;
+            assert!(
+                matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_usage_pending")
+            );
+            assert!(quantities.values().all(Option::is_none));
+        }
+    }
+}
+
+async fn consume_gemini_usage(
+    usage: Value,
+    streaming: bool,
+) -> (AppResult<Value>, BTreeMap<Selector, Option<i64>>) {
+    let mut body = wire(Native::Gemini);
+    body["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = json!("private signature");
+    body["usageMetadata"] = usage;
+    consume_gemini_reply(body, streaming, Some("gemini-4-hydrogen")).await
+}
+
+#[tokio::test]
+async fn gemini_image_safety_settles_v1_and_keeps_v2_pending() {
+    let mut body = wire(Native::Gemini);
+    body["candidates"][0]["finishReason"] = json!("IMAGE_SAFETY");
+    for streaming in [false, true] {
+        let (result, quantities) = consume_gemini_reply(body.clone(), streaming, None).await;
+        assert!(
+            matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_response_unavailable")
+        );
+        assert_eq!(quantities[&Selector::Input], Some(90));
+        assert_eq!(quantities[&Selector::CacheRead], Some(10));
+        assert_eq!(quantities[&Selector::Output], Some(25));
+        assert_eq!(quantities[&Selector::Requests], Some(1));
+
+        let (result, quantities) =
+            consume_gemini_reply(body.clone(), streaming, Some("gemini-4-hydrogen")).await;
+        assert!(
+            matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_usage_pending")
+        );
+        assert!(quantities.values().all(Option::is_none));
+    }
+}
+
+#[tokio::test]
+async fn gemini_blocked_prompt_without_candidates_keeps_both_contracts_pending() {
+    let body = json!({
+        "promptFeedback": {"blockReason": "SAFETY"},
+        "usageMetadata": wire(Native::Gemini)["usageMetadata"],
+    });
+    for model in [None, Some("gemini-4-hydrogen")] {
+        let (result, quantities) = consume_gemini_reply(body.clone(), false, model).await;
+        assert!(
+            matches!(result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_usage_pending")
+        );
+        assert!(quantities.values().all(Option::is_none));
+    }
+}
+
+#[test]
+fn gemini_v1_unspecified_finish_reason_needs_a_later_terminal_candidate() {
+    let mut partial = wire(Native::Gemini);
+    partial["candidates"][0]["finishReason"] = json!("FINISH_REASON_UNSPECIFIED");
+    let mut decoder = stream::Decoder::new(Native::Gemini);
+    decoder
+        .push(format!("data: {partial}\n\n").as_bytes())
+        .unwrap();
+    assert!(decoder.finish(true, "public").is_err());
+
+    let mut decoder = stream::Decoder::new(Native::Gemini);
+    decoder
+        .push(format!("data: {partial}\n\n").as_bytes())
+        .unwrap();
+    let last = wire(Native::Gemini);
+    decoder
+        .push(format!("data: {last}\n\n").as_bytes())
+        .unwrap();
+    let (_, evidence) = decoder.finish(true, "public").unwrap();
+    assert_eq!(evidence.total, Some(125));
+}
+
+async fn consume_gemini_reply(
+    mut body: Value,
+    streaming: bool,
+    v2_model: Option<&str>,
+) -> (AppResult<Value>, BTreeMap<Selector, Option<i64>>) {
+    let (state, mut plan, mut request) = fixture(Native::Gemini, true).await;
+    if let Some(model) = v2_model {
+        upgrade(&mut plan, model);
+    }
+    request.body["model"] = json!(plan.model.public_id);
+    request.body["stream"] = json!(streaming);
+    request.streaming = streaming;
+    save(&state, &plan).await;
+    let response = if streaming {
+        let usage = body
+            .as_object_mut()
+            .unwrap()
+            .remove("usageMetadata")
+            .unwrap();
+        let last = json!({"candidates":[],"usageMetadata":usage});
+        ResponseTemplate::new(200).set_body_raw(
+            format!("data: {body}\n\ndata: {last}\n\n"),
+            "text/event-stream",
+        )
+    } else {
+        ResponseTemplate::new(200).set_body_json(body)
+    };
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path_regex("^/v1/.*"))
+        .respond_with(response)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = Runtime::mocked(&server.uri());
+    let ctx = context(&state, &runtime, &Allowed);
+    let accepted = dispatch(&ctx, &plan, &request).await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let result = consume(&ctx, &plan, accepted, streaming.then_some(&tx)).await;
+    let mut quantities = BTreeMap::new();
+    for component in &plan.tariff.tariff().components {
+        let row = state
+            .db
+            .collection::<UsageMeterRow>("usage_meter")
+            .find_one(doc! {"lago_metric_code": &component.lago_metric_code})
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(&result, Err(AppError::BillingProviderUnavailable(reason)) if reason == "model_usage_pending")
+        {
+            assert!(row.forwarded && !row.released);
+            assert_eq!(row.last_error.as_deref(), Some("model_usage_pending"));
+        }
+        quantities.insert(component.selector, row.quantity);
+    }
+    (result, quantities)
+}
+
+#[test]
+fn gemini_v1_omitted_zero_counters_require_terminal_usage() {
+    let (plan, _) = configuration(Native::Gemini, true);
+    let mut body = wire(Native::Gemini);
+    body["usageMetadata"] = json!({"promptTokenCount":9,"totalTokenCount":9});
+    let mut decoder = stream::Decoder::new(Native::Gemini);
+    decoder
+        .push(format!("data: {body}\n\n").as_bytes())
+        .unwrap();
+    let (_, evidence) = decoder.finish(true, "public").unwrap();
+    let quantities =
+        billing::model_usage::normalize(&plan.tariff.tariff().contract, &evidence).unwrap();
+    assert_eq!(quantities[&Selector::Input], 9);
+    assert_eq!(quantities[&Selector::CacheRead], 0);
+    assert_eq!(quantities[&Selector::Output], 0);
+
+    let mut decoder = stream::Decoder::new(Native::Gemini);
+    body["candidates"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("finishReason");
+    decoder
+        .push(format!("data: {body}\n\n").as_bytes())
+        .unwrap();
+    let partial = decoder.partial_evidence().unwrap();
+    assert_eq!(partial.input, Some(9));
+    assert_eq!(partial.output, None);
+    assert_eq!(partial.cache_read, None);
+    decoder
+        .push(b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n")
+        .unwrap();
+    assert!(decoder.finish(true, "public").is_err());
 }

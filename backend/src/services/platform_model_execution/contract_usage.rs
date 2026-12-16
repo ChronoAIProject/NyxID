@@ -1,5 +1,5 @@
 //! Closed v2 wire evidence. Unknown usage is an unsettled obligation, including
-//! unknown zero-valued fields. Historical v1 tariff semantics are unchanged.
+//! unknown zero-valued fields.
 use super::adapters::{self, Native, invalid_response};
 use crate::{errors::AppResult, models::platform_model_tariff::UsageContract};
 use serde_json::Value;
@@ -174,7 +174,11 @@ pub(super) fn validate(native: Native, usage: &Value) -> AppResult<()> {
                         "candidatesTokensDetails" => "candidatesTokenCount",
                         _ => "toolUsePromptTokenCount",
                     };
-                    if usage[aggregate].as_i64() != Some(sum) {
+                    let count = match usage.get(aggregate) {
+                        None if aggregate != "promptTokenCount" => Some(0),
+                        value => value.and_then(Value::as_i64),
+                    };
+                    if count != Some(sum) {
                         return Err(invalid_response());
                     }
                 }
@@ -216,9 +220,43 @@ pub(super) fn envelope(native: Native, body: &Value) -> AppResult<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum GeminiFinish {
+    InProgress,
+    Terminal,
+    Unsupported,
+}
+
+pub(super) fn gemini_finish(reason: &Value, family_contract: bool) -> GeminiFinish {
+    if reason.is_null() || !family_contract && reason == "FINISH_REASON_UNSPECIFIED" {
+        return GeminiFinish::InProgress;
+    }
+    if !family_contract
+        || matches!(
+            reason.as_str(),
+            Some(
+                "STOP"
+                    | "MAX_TOKENS"
+                    | "SAFETY"
+                    | "RECITATION"
+                    | "OTHER"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "MALFORMED_FUNCTION_CALL"
+                    | "UNEXPECTED_TOOL_CALL"
+            )
+        )
+    {
+        GeminiFinish::Terminal
+    } else {
+        GeminiFinish::Unsupported
+    }
+}
+
 /// Non-stream responses must carry terminal evidence too. A cumulative usage
 /// object on a queued/in-progress response is not the final billed quantity.
-pub(super) fn final_response(native: Native, body: &Value) -> AppResult<()> {
+pub(super) fn final_response(native: Native, body: &Value, family_contract: bool) -> AppResult<()> {
     envelope(native, body)?;
     let terminal = match native {
         Native::Responses => matches!(body["status"].as_str(), Some("completed" | "incomplete")),
@@ -238,21 +276,8 @@ pub(super) fn final_response(native: Native, body: &Value) -> AppResult<()> {
         }
         Native::Gemini => {
             body["candidates"].as_array().is_some_and(|c| c.len() == 1)
-                && matches!(
-                    body["candidates"][0]["finishReason"].as_str(),
-                    Some(
-                        "STOP"
-                            | "MAX_TOKENS"
-                            | "SAFETY"
-                            | "RECITATION"
-                            | "OTHER"
-                            | "BLOCKLIST"
-                            | "PROHIBITED_CONTENT"
-                            | "SPII"
-                            | "MALFORMED_FUNCTION_CALL"
-                            | "UNEXPECTED_TOOL_CALL"
-                    )
-                )
+                && gemini_finish(&body["candidates"][0]["finishReason"], family_contract)
+                    == GeminiFinish::Terminal
         }
         Native::GptOss => false,
     };
@@ -272,7 +297,6 @@ pub(super) fn evidence(
     }
     validate(native, usage)?;
     let mut e = adapters::evidence(native, usage).map_err(|_| invalid_response())?;
-    // No missing priced field is turned into zero for the new contracts.
     match native {
         Native::Responses => {
             e.cache_write = usage
@@ -294,12 +318,7 @@ pub(super) fn evidence(
             }
         }
         Native::Gemini => {
-            e.tool_input = usage["toolUsePromptTokenCount"].as_i64();
-            if e.total.is_none()
-                || e.reasoning.is_none()
-                || e.tool_input.is_none()
-                || !c.bill_tool_input && e.tool_input != Some(0)
-            {
+            if !c.bill_tool_input && e.tool_input != Some(0) {
                 return Err(invalid_response());
             }
         }

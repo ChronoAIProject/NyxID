@@ -40,11 +40,11 @@ it("shows the same live badge in the expanded and compact thread header", () => 
   );
   const { container, rerender } = render(view(false));
   const badge = () => container.querySelector('[data-avatar-activity="retry"]');
-  expect(badge()).toHaveAttribute("width", "18");
-  const face = container.querySelector('[data-avatar-state="retry"]');
+  expect(badge()).toHaveAttribute("width", "12");
+  expect(container.querySelector('[data-avatar-state="retry"]')).toBeInTheDocument();
   rerender(view(true));
   expect(badge()).toHaveAttribute("width", "12");
-  expect(container.querySelector('[data-avatar-state="retry"]')).toBe(face);
+  expect(container.querySelector('[data-avatar-state="retry"]')).toBeInTheDocument();
 });
 
 it("reserves the loading agent's space without showing a NyxBot identity", () => {

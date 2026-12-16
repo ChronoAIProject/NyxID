@@ -35,7 +35,7 @@ export function ThreadTitle({
         className={cn(
           "group flex min-w-0 max-w-full items-center gap-2 text-left",
           heading
-            ? "px-0 py-1 type-card-title text-foreground"
+            ? "assistant-ui px-0 py-0.5 type-assistant-chat-title text-foreground"
             : "text-14 text-muted-foreground hover:text-foreground",
         )}
         onClick={() => {
@@ -49,7 +49,9 @@ export function ThreadTitle({
           aria-hidden
           className={cn(
             "h-3 w-3 shrink-0 opacity-50 group-hover:opacity-100",
-            heading && "text-text-tertiary",
+            // The shared icon rule sizes icons by font size; keep the
+            // pencil small beside the 20 px title.
+            heading && "text-12 text-faint",
           )}
         />
       </button>

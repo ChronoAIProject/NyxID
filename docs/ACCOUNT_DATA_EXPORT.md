@@ -204,6 +204,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_invocations` | `user_id`, `conversation_id`, `created_at` |
 | `assistant` | `assistant_message_feedback` | `user_id`, `message_id`, `vote`, `comment`, `created_at`, `updated_at` |
 | `assistant` | `assistant_messages` | `user_id`, `conversation_id`, `role`, `text`, `created_at` |
+| `assistant` | `assistant_model_policies` | `revision`, `updated_at` |
 | `assistant` | `assistant_notifications` | `user_id`, `kind`, `created_at`, `updated_at`, `expires_at` |
 | `assistant` | `assistant_onboarding` | `intro_version`, `outcome`, `topics`, `work_style`, `created_at`, `updated_at` |
 | `assistant` | `assistant_resources` | `user_id`, `conversation_id`, `created_at`, `expires_at` |
@@ -225,6 +226,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `nyxbot_watches` | `user_id`, `conversation_id`, `kind`, `status`, `created_at`, `expires_at` |
 | `assistant` | `oracle_sessions` | `owner_user_id`, `origin`, `tag`, `turn_count`, `last_task_id`, `chatgpt_url`, `owner_worker_label`, `closed_at`, `created_at`, `updated_at` |
 | `assistant` | `oracle_tasks` | `submitter_user_id`, `kind`, `target_url`, `prompt`, `model_label`, `project_url`, `tag`, `pdf_name`, `attachment_name`, `status`, `conversation_id`, `required_worker_label`, `phase`, `phase_detail`, `response`, `response_chars`, `chatgpt_url`, `failure_reason`, `observed_model_switcher`, `observed_model_effort`, `created_at`, `updated_at`, `completed_at`, `expires_at` |
+| `billing` | `country_tax` | `owner_id`, `status`, `reason`, `country`, `evaluated_profile_version`, `managed_country`, `managed_tax_code`, `updated_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |
 | `billing` | `credit_schedule_recipients` | `schedule_id`, `recipient_user_id`, `anchor_at`, `next_due_at`, `is_eligible`, `created_at`, `updated_at` |
 | `billing` | `invoice_fx_snapshots` | `owner_id`, `lago_invoice_id`, `invoice_number`, `issuing_date`, `applied_sg_tax_codes`, `revision`, `current.fx_rate_id`, `current.sgd.currency`, `current.sgd.fx_rate_id`, `current.sgd.fx_rate`, `current.sgd.fx_effective_date`, `current.sgd.fx_source`, `current.sgd.rounding_mode`, `current.sgd.subtotal_cents`, `current.sgd.tax_cents`, `current.sgd.rounding_adjustment_cents`, `current.sgd.total_cents`, `current.sgd.prepaid_credits_applied_cents`, `current.sgd.amount_due_cents`, `current.usd.subtotal`, `current.usd.tax_total`, `current.usd.total`, `current.usd.prepaid_credits_applied`, `current.usd.amount_due`, `current.computed_at` |
@@ -307,7 +309,12 @@ OAuth codes and states, raw access or refresh tokens, API-key prefixes and
 hints, push and webhook tokens, private keys, KMS/JWK identifiers, wrapped
 keys, DEKs, nonces, signatures, HMACs, ciphertext, binary payloads, encrypted
 file contents, transient lease/coordination/deduplication records, erasure
-bookkeeping, and retained financial or integrity content. MCP session IDs and their storage hashes are excluded, along with the session's
+bookkeeping, and retained financial or integrity content. The retained raw
+Sandbox usage collections follow the
+[financial retention rules](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules).
+Saved-login create receipts are transient coordination records and their request
+identifiers and keyed fingerprints are excluded. The account section includes
+only the existing safe saved-login metadata. MCP session IDs and their storage hashes are excluded, along with the session's
 `absolute_expires_at` and `slot_recovery_revision`. Notification and slot projections
 use the fields listed above across both formats. The shared `security_rollouts`
 issuance fence revision is excluded as fleet metadata. Decimal128 values are emitted as decimal strings;
@@ -371,7 +378,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `assistant_service_execution` | `assistant_service_execution::check_inner/attach_org_offer`: acknowledgement-to-execution binding envelope. |
 | `encrypted_record_migration_findings` | `encrypted_record_migration::advance`: keyed diagnostic document, excluded from export. |
 | `encrypted_record_migration_runs` | `encrypted_record_migration::start`: migration coordination document, excluded from export. |
-| `machine_orphan_inventory` | `remote_machine_events::record_investigation`: diagnostic resource investigation document. |
+| `machine_orphan_inventory` | Retained read-only diagnostic investigation document (no active writer; historical rows remain exportable). |
 | `platform_guide_selections` | `platform_setup_service::guide_select_current`: binding/generation selection counter. |
 | `platform_native_replies` | `platform_binding_service::admit_native_reply_in_session`: provider reply deduplication document. |
 | `platform_personal_decision_spacing` | `platform_link_intent_service::admit_decision`: per-person timestamp counter. |

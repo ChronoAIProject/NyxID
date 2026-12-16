@@ -191,6 +191,34 @@ pub async fn add_service_to_configured_role_scope(
     Ok(())
 }
 
+pub async fn add_service_to_configured_role_scope_in_session(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+    org_user_id: &str,
+    role: OrgRole,
+    service_id: &str,
+    actor_id: &str,
+) -> AppResult<()> {
+    db.collection::<OrgRoleScope>(COLLECTION_NAME)
+        .update_one(
+            doc! {
+                "org_user_id": org_user_id,
+                "role": role.as_str(),
+                "allowed_service_ids": { "$type": "array" },
+            },
+            doc! {
+                "$addToSet": { "allowed_service_ids": service_id },
+                "$set": {
+                    "updated_at": bson::DateTime::from_chrono(Utc::now()),
+                    "updated_by": actor_id,
+                },
+            },
+        )
+        .session(session)
+        .await?;
+    Ok(())
+}
+
 pub async fn delete_all_for_org(db: &mongodb::Database, org_user_id: &str) -> AppResult<()> {
     db.collection::<OrgRoleScope>(COLLECTION_NAME)
         .delete_many(doc! { "org_user_id": org_user_id })

@@ -437,12 +437,12 @@ async fn control(
             None,
             headers,
             proxy_service::ProxyBody::Buffered(Some(bytes::Bytes::copy_from_slice(&bytes))),
-            vec![],
+            vec![].into(),
             vec![],
             None,
             &state.token_exchange_cache,
             &state.cloud_response_cache,
-            vec![("x-nyxid-public-authority".into(), token.to_string())],
+            vec![("x-nyxid-public-authority".into(), token.to_string())].into(),
             permit,
         )
         .await

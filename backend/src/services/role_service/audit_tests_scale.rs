@@ -249,7 +249,7 @@ async fn measured_operation(s: &Scale, action: Action, repetition: usize, expect
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Timing-dependent contention probe; run: cargo +1.98.1 test -p nyxid --bin nyxid-server services::role_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
+#[ignore = "Timing-dependent contention probe; run: cargo +1.100.1 test -p nyxid --bin nyxid-server services::role_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
 async fn twenty_thousand_users_bulk_and_delete_converge_under_rotating_writes() {
     let s = scale_fixture().await;
     let db = &s.f.state.db;
@@ -278,7 +278,7 @@ async fn twenty_thousand_users_bulk_and_delete_converge_under_rotating_writes() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Timing-dependent contention probe; run: cargo +1.98.1 test -p nyxid --bin nyxid-server services::role_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
+#[ignore = "Timing-dependent contention probe; run: cargo +1.100.1 test -p nyxid --bin nyxid-server services::role_service::audit_tests::scale:: -- --ignored --test-threads=1 --nocapture"]
 async fn twenty_thousand_users_intent_failure_rolls_back_bulk_and_delete_under_load() {
     let s = scale_fixture().await;
     let db = &s.f.state.db;

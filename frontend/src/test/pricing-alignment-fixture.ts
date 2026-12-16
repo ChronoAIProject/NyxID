@@ -1,29 +1,3 @@
-export const runtimeRate = {
-  rate_version: "runtime-rate-1",
-  profile_version: "remote-machine",
-  profile: {
-    profile_version: "remote-machine",
-    cpu_millis: 2000,
-    memory_mib: 2048,
-    workspace_gib: 20,
-    ephemeral_gib: null,
-  },
-  metric: "machine_running_seconds",
-  credits_per_second: "0.000040",
-  sync_status: "pending",
-  retired: false,
-  verified_at: null,
-  created_at: "2026-12-01T00:00:00Z",
-} as const;
-export const runtimeBilling = {
-  sku: "remote-machine-runtime",
-  allowance_service_ref: "remote-machine-runtime",
-  allowance_metrics: ["machine_running_seconds"],
-  credential_service: false,
-  no_instance_cap: true,
-  paused_storage_free: true,
-  rates: [runtimeRate],
-};
 export const pricingModel = {
   id: "nyxid/test-model",
   display_name: "Published Model",

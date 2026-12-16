@@ -105,6 +105,15 @@ function renderWith(node: React.ReactNode) {
   return userEvent.setup({ skipHover: true });
 }
 
+it.each(["Default model", "Research"])("shows the profile label %s verbatim on Home", async (label) => {
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => json(
+    endpoint.endsWith("/models") ? [{ id: "nyxagent/chat", label, available: true }] : settings,
+  );
+  renderWith(<div data-composer-inline=""><ComposerSettings model="nyxagent/chat" onDraftModelChange={vi.fn()} /></div>);
+  const trigger = await screen.findByRole("button", { name: new RegExp("Model and permissions: " + label) });
+  expect(trigger.textContent).toBe(label);
+});
+
 it("keeps a model NyxAgent no longer offers visible as unavailable", () => {
   const rows = modelOptions([{ id: "nyxagent/chat", label: "chat", available: true }], "nyxagent/old");
   expect(rows).toEqual([
@@ -315,4 +324,29 @@ it("preserves image capability notices and routing IDs in the grouped model pick
   await user.click(screen.getByRole("option", { name: "Unknown model" }));
   expect(onChange).toHaveBeenCalledExactlyOnceWith("provider/unknown");
   expect(writes).toEqual([]);
+});
+
+it("keeps Auto first when the saved choice leaves the allowed list", () => {
+  const auto = { id: "auto", label: "Auto", available: true };
+  expect(modelOptions([auto], "nyxagent/removed")).toEqual([
+    auto, { id: "nyxagent/removed", label: "removed", available: false },
+  ]);
+});
+
+it("saves Thinking as an Auto preference in a policy cohort", async () => {
+  const user = useAuthStore.getState().user!;
+  useAuthStore.getState().setUser({ ...user, capabilities: { billing_available: false, enabled_features: ["assistant:model-policy"] } });
+  const choose = vi.fn();
+  const events = renderWith(<ComposerSettings model="auto" onDraftModelChange={choose} />);
+  await events.click(await screen.findByRole("button", { name: /Model and permissions/ }));
+  await events.click(await screen.findByRole("menuitemcheckbox", { name: "Thinking mode" }));
+  expect(choose).toHaveBeenCalledWith("auto-thinking");
+});
+
+it("shows the inherited Auto Thinking preference as available in the model picker", () => {
+  const auto = { id: "auto", label: "Auto", available: true };
+  expect(modelOptions([auto], "auto-thinking")).toEqual([
+    auto,
+    { id: "auto-thinking", label: "auto-thinking", available: true },
+  ]);
 });

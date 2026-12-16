@@ -71,7 +71,7 @@ export function BillingActivity() {
       <CardHeader className="usage-explorer-heading">
         <div>
           <CardTitle>{translateUi("Daily agent activity")}</CardTitle>
-          <CardDescription>{translateUi("Personal agent requests across all services. Billing filters apply to the breakdown below.")}</CardDescription>
+          <CardDescription>{translateUi("Daily personal agent requests across all services. Open Usage to filter by service.")}</CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <AnalyticsSelect

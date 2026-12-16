@@ -2,8 +2,12 @@
 use super::{audit_service::AuditActor, tools_manager_service};
 use crate::{
     errors::{AppError, AppResult},
-    models::downstream_service::{COLLECTION_NAME, DownstreamService, OfferingKind},
+    models::{
+        downstream_service::{COLLECTION_NAME, DownstreamService, OfferingKind},
+        security_effect_intent::SecurityEffectIntent,
+    },
 };
+use chrono::{DateTime, Utc};
 use mongodb::{
     ClientSession, Database,
     bson::{self, Document, doc},
@@ -200,15 +204,28 @@ pub async fn commit_update(
     filter: &Document,
     audit_key: &[u8],
 ) -> AppResult<DownstreamService> {
+    commit_update_with_intents(db, observed, authority, fields, filter, audit_key, &[]).await
+}
+
+pub async fn commit_update_with_intents(
+    db: &Database,
+    observed: &DownstreamService,
+    authority: &Authority,
+    fields: &Document,
+    filter: &Document,
+    audit_key: &[u8],
+    intents: &[SecurityEffectIntent],
+) -> AppResult<DownstreamService> {
     let db = db.clone();
     let observed = observed.clone();
     let authority = authority.clone();
     let fields = fields.clone();
     let filter = filter.clone();
     let key = zeroize::Zeroizing::new(audit_key.to_vec());
-    let context = (&db, &observed, &authority, &fields, &filter, &key);
+    let intents = intents.to_vec();
+    let context = (&db, &observed, &authority, &fields, &filter, &key, &intents);
     super::transaction_service::run_db_only(&db, &context, |session, context| {
-        let &(db, observed, authority, fields, filter, key) = context;
+        let &(db, observed, authority, fields, filter, key, intents) = context;
         Box::pin(async move {
             let (live, admin) = fence(db, session, observed, Some(authority)).await?;
             let tool = live.offering_kind == OfferingKind::Tool;
@@ -245,9 +262,135 @@ pub async fn commit_update(
                     serde_json::json!({"service_id":live.id,"authority":if admin {"admin"} else {"tools_manager"},"fields":fields.keys().filter(|k| k.as_str() != "updated_at").collect::<Vec<_>>()})).await?;
             }
             super::caller_token_approval::audit_change(db, session, key, Some(&authority.actor), &live, &updated.caller_token_approved_destinations).await?;
+            super::security_effect_service::enqueue_in_session(db, session, intents).await?;
             Ok(updated)
         })
     }).await
+}
+
+pub struct DeactivationCommit {
+    pub already_inactive: bool,
+    pub cleanup_marker: Option<DateTime<Utc>>,
+    pub deactivated_oauth_client_id: Option<String>,
+}
+
+/// Deactivate a catalog service atomically with its OIDC OAuth client (if any),
+/// a durable legacy-connection cleanup marker, and the `service_deleted` audit
+/// intent. Calling on an already-inactive service verifies authority without
+/// emitting a duplicate `service_deleted` intent.
+pub async fn commit_deactivation(
+    db: &Database,
+    observed: &DownstreamService,
+    authority: &Authority,
+    now: DateTime<Utc>,
+    audit_key: &[u8],
+    intent: &SecurityEffectIntent,
+) -> AppResult<DeactivationCommit> {
+    let db = db.clone();
+    let observed = observed.clone();
+    let authority = authority.clone();
+    let key = zeroize::Zeroizing::new(audit_key.to_vec());
+    let intent = intent.clone();
+    let context = (&db, &observed, &authority, now, &key, &intent);
+    super::transaction_service::run_db_only(&db, &context, |session, context| {
+        let &(db, observed, authority, now, key, intent) = context;
+        Box::pin(async move {
+            let now_bson = bson::DateTime::from_chrono(now);
+            let deactivate_fields = doc! {
+                "is_active": false,
+                "updated_at": now_bson,
+                super::catalog_deactivation_service::MARKER_FIELD: now_bson,
+            };
+            if !observed.is_active {
+                let (live, admin) = validate_parent(db, session, observed, Some(authority)).await?;
+                require_desired_kind(&live, &deactivate_fields, authority, admin)?;
+                validate_update_fields(
+                    db,
+                    session,
+                    &live,
+                    &deactivate_fields,
+                    authority,
+                    admin,
+                    Some(key),
+                )
+                .await?;
+                return Ok(DeactivationCommit {
+                    cleanup_marker: live.deactivation_cleanup_pending_at,
+                    already_inactive: true,
+                    deactivated_oauth_client_id: None,
+                });
+            }
+            let (live, admin) = fence(db, session, observed, Some(authority)).await?;
+            let tool = live.offering_kind == OfferingKind::Tool;
+            require_desired_kind(&live, &deactivate_fields, authority, admin)?;
+            validate_update_fields(
+                db,
+                session,
+                &live,
+                &deactivate_fields,
+                authority,
+                admin,
+                Some(key),
+            )
+            .await?;
+            let _updated = db
+                .collection::<DownstreamService>(COLLECTION_NAME)
+                .find_one_and_update(
+                    doc! { "_id": &live.id, "is_active": true },
+                    doc! { "$set": &deactivate_fields, "$unset": { "api_spec_url": "" } },
+                )
+                .return_document(mongodb::options::ReturnDocument::After)
+                .session(&mut *session)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Conflict(
+                        "Service changed or identity reconciliation is pending".into(),
+                    )
+                })?;
+            if let Some(client_id) = live.oauth_client_id.as_deref() {
+                db.collection::<Document>(crate::models::oauth_client::COLLECTION_NAME)
+                    .update_one(
+                        doc! { "_id": client_id },
+                        doc! {
+                            "$set": {
+                                "is_active": false,
+                                "updated_at": now_bson,
+                            },
+                            "$inc": { "machine_external_security_revision": 1_i64 },
+                        },
+                    )
+                    .session(&mut *session)
+                    .await?;
+            }
+            if tool {
+                super::audit_service::log_actor_event_in_session(
+                    db,
+                    session,
+                    key,
+                    &authority.actor,
+                    "tools_manager_updated",
+                    serde_json::json!({
+                        "service_id": live.id,
+                        "authority": if admin { "admin" } else { "tools_manager" },
+                        "fields": ["is_active"],
+                    }),
+                )
+                .await?;
+            }
+            super::security_effect_service::enqueue_in_session(
+                db,
+                session,
+                std::slice::from_ref(intent),
+            )
+            .await?;
+            Ok(DeactivationCommit {
+                deactivated_oauth_client_id: live.oauth_client_id,
+                cleanup_marker: Some(now),
+                already_inactive: false,
+            })
+        })
+    })
+    .await
 }
 
 /// Recheck the field-dependent boundaries against live rows within the same
@@ -261,6 +404,11 @@ pub(crate) async fn validate_update_fields(
     admin: bool,
     audit_key: Option<&[u8]>,
 ) -> AppResult<()> {
+    if fields.get_bool("is_active") == Ok(true) && live.deactivation_cleanup_pending_at.is_some() {
+        return Err(AppError::Conflict(
+            "Service deactivation cleanup is still in progress; retry shortly".into(),
+        ));
+    }
     if let Some(provider_id) = &live.provider_config_id
         && let Some(provider) = db
             .collection::<crate::models::provider_config::ProviderConfig>(
@@ -479,6 +627,8 @@ pub async fn commit_oidc_update(
     let mut session = db.client().start_session().await?;
     session
         .start_transaction()
+        .read_concern(mongodb::options::ReadConcern::snapshot())
+        .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             let result = async {
                 let (live, _) = fence(&db, session, &observed, Some(&authority)).await?;

@@ -1,11 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  handlePreloadError,
+  prefetchChunk,
   isAssetLoadError,
   recoverFromAssetError,
   retryAfterAssetError,
 } from "@/lib/chunk-recovery";
 
 const KEY = "nyxid_chunk_reload";
+
+it("ignores only the rejected prefetch when another import fails concurrently", async () => {
+  vi.useFakeTimers();
+  try {
+    const event = (payload: Error) => Object.assign(new Event("vite:preloadError"), { payload });
+    const failed = new Error("offline");
+    const pending = prefetchChunk(async () => {
+      handlePreloadError(event(failed));
+      throw failed;
+    });
+    await expect(pending).resolves.toBeUndefined();
+    vi.runOnlyPendingTimers();
+    expect(sessionStorage.getItem(KEY)).toBeNull();
+    await prefetchChunk(async () => {
+      handlePreloadError(event(new Error("another chunk")));
+      return true;
+    });
+    vi.runOnlyPendingTimers();
+    expect(sessionStorage.getItem(KEY)).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 beforeEach(() => {
   // Restore the real storage object first: a stub installed by the previous

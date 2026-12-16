@@ -175,6 +175,7 @@ frontend/src/lib/assistant/connect-watch.ts
 frontend/src/lib/assistant/identity.ts
 frontend/src/lib/assistant/shell-routes.ts
 frontend/src/lib/auth-revision.ts
+frontend/src/lib/billing-price.ts
 frontend/src/lib/credits-denial.ts
 frontend/src/lib/drawer-search.ts
 frontend/src/lib/drawer-section-info.ts
@@ -216,3 +217,4 @@ frontend/src/types/options.ts
 frontend/src/typography.css
 frontend/src/wizard-entry.tsx
 frontend/wizard.html
+shared/tokenPrice.ts

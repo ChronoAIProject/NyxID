@@ -1,4 +1,6 @@
 import { ServicePricing } from "@/components/services/service-pricing";
+import { SshTerminalAction } from "@/components/dashboard/ssh-terminal-action";
+import { useCatalogSshTerminalAvailability } from "@/hooks/use-catalog-ssh-terminal-availability";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -69,7 +71,6 @@ import { ApiError } from "@/lib/api-client";
 import {
   Pencil,
   Trash2,
-  Terminal,
   Router,
   ExternalLink,
   Send,
@@ -128,7 +129,9 @@ export function ServiceDetailPage() {
   const user = useAuthStore((state) => state.user);
   const { serviceId } = useParams({ strict: false }) as { serviceId: string };
   const navigate = useNavigate();
-  const { data: service, isLoading, error, refetch } = useService(serviceId);
+  const serviceQuery = useService(serviceId);
+  const { availability: terminalAvailability } = useCatalogSshTerminalAvailability(serviceQuery);
+  const { data: service, isPending, error, refetch } = serviceQuery;
   const { data: provider } = useProvider(
     service?.offering_kind !== "tool" ? (service?.provider_config_id ?? "") : "",
   );
@@ -166,7 +169,7 @@ export function ServiceDetailPage() {
     }
   }
 
-  if (isLoading) {
+  if (isPending) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-10 w-64" />
@@ -177,14 +180,15 @@ export function ServiceDetailPage() {
   }
 
   if (error || !service) {
+    const notFound = error instanceof ApiError && error.status === 404;
     return (
       <div className="space-y-8">
-        <PageHeader title={translateUi("Service Not Found")} />
+        <PageHeader title={notFound ? translateUi("Service Not Found") : translateUi("Service details unavailable")} />
         <ErrorBanner
           message={
             error instanceof ApiError
               ? error.message
-              : translateUi("The service you are looking for does not exist or has been deleted.")
+              : translateUi("Failed to load services. Please try again.")
           }
           onRetry={refetch}
         />
@@ -198,11 +202,6 @@ export function ServiceDetailPage() {
     service.ssh_config?.ssh_auth_mode,
     service.ssh_config?.certificate_auth_enabled,
   );
-  const terminalSupported =
-    isSshService &&
-    service.ssh_config != null &&
-    sshAuthMode !== "proxy_only" &&
-    service.ssh_config.allowed_principals.length > 0;
 
   if (service.offering_kind === "tool" && !user?.is_admin) {
     return canWriteTool(user, service) ? (
@@ -240,23 +239,21 @@ export function ServiceDetailPage() {
         }
         actions={
           <>
-            {terminalSupported && (
-              <Button
-                variant="outline"
-                className="text-text-tertiary hover:text-muted-foreground"
-                onClick={() =>
+            {isSshService && (
+              <SshTerminalAction
+                availability={terminalAvailability}
+                onLaunch={() =>
                   void navigate({
                     to: "/ssh/$serviceId/terminal",
                     params: { serviceId },
                     search: {
-                      principal: service.ssh_config?.allowed_principals[0],
+                      principal: terminalAvailability.status === "available"
+                        ? terminalAvailability.principal
+                        : undefined,
                     },
                   })
                 }
-              >
-                <ButtonIcon>
-                  <Terminal className="h-3 w-3" />
-                </ButtonIcon>{translateUi("Terminal")}</Button>
+              />
             )}
             <Button
               variant="outline"

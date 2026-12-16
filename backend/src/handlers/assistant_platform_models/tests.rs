@@ -21,6 +21,8 @@ use wiremock::{
     matchers::{method, path},
 };
 
+mod own_models;
+
 const PERSON: &str = "00000000-0000-4000-8000-000000000001";
 
 async fn cleanup(state: &AppState) {
@@ -898,7 +900,8 @@ async fn image_input_requires_this_turn_read_and_live_retention() {
         uploads::chat_bytes(&state.db, &state.encryption_keys, &chat, &upload.id, true)
             .await
             .unwrap()
-            .1,
+            .1
+            .as_slice(),
         bytes
     );
     adapter::check_images(&state.db, &chat, handle, &digests)

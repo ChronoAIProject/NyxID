@@ -13,6 +13,17 @@ import type { MachineReceipt } from "@/schemas/machine-activity";
 import { Button } from "@/components/ui/button";
 import { ToolImage } from "./blocks/tool-image";
 
+function machineErrorMessage(code: number) {
+  switch (code) {
+    case 12423:
+      return translateUi("File not found. Check the filename or relative path in this workspace.");
+    case 12424:
+      return translateUi("Secure browser screenshots can show passwords and private account data, so they aren’t saved as attachments. For a page that needs no sign-in, open it in the developer browser, which has a separate profile and no saved logins. You can also use the Computer tool if it’s enabled on this machine.");
+    default:
+      return translateUi("Machine error ") + code;
+  }
+}
+
 export function MachineToolCard({
   receipt,
   decision,
@@ -109,7 +120,7 @@ export function MachineToolCard({
         </dl>
       </details>
       {(!gated || gated.status === "error") && receipt.error_code !== null && (
-        <p role="alert">{translateUi("Machine error ")}{receipt.error_code}</p>
+        <p role="alert">{machineErrorMessage(receipt.error_code)}</p>
       )}
       {image && <ToolImage image={image} />}
       {receipt.preview_id && root && (

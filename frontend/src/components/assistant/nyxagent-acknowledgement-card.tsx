@@ -5,13 +5,18 @@ import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
 import { DecisionReceipt } from "./decision-receipt";
 import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { AuthoredSkillCard } from "./authored-skill-card";
+import { AutomationUpdateReviewCard } from "./automation-update-review";
 import { usePinnedDecisionCard } from "./decision-card-presentation";
 import { ownerConfirmationBypassed } from "@/lib/assistant/pending-decisions";
 import { DecisionCardActions } from "./decision-card-actions";
 import { ToolImage } from "./blocks/tool-image";
 import { DecisionReview } from "./decision-review";
 import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { Check, RotateCcw, X } from "lucide-react";
+import { AssistantButton } from "./ui/button";
+import { ASSISTANT_BOX } from "./ui/surfaces";
+import { TimeLeft, URGENT_THRESHOLD_MS, remainingLabel } from "./blocks/approval-card";
+import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 
@@ -54,9 +59,21 @@ export function NyxAgentAcknowledgementCard({
   const [error, setError] = useState<string>();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const delay = Date.parse(acknowledgement.expires_at) - Date.now();
-    if (delay <= 0 || delay > 2_147_483_647 || !["pending", "allowed"].includes(acknowledgement.status)) return;
-    const timer = setTimeout(() => setNow(Date.now()), delay);
+    const deadline = Date.parse(acknowledgement.expires_at);
+    if (!["pending", "allowed"].includes(acknowledgement.status)) return;
+    // A pending card shows the time left, so it ticks every 30 s; an allowed
+    // action only needs to wake at its deadline.
+    const step = acknowledgement.status === "pending" ? 30_000 : Number.POSITIVE_INFINITY;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const delay = Math.min(step, deadline - Date.now());
+      if (!(delay > 0) || delay > 2_147_483_647) return;
+      timer = setTimeout(() => {
+        setNow(Date.now());
+        schedule();
+      }, delay);
+    };
+    schedule();
     return () => clearTimeout(timer);
   }, [acknowledgement.expires_at, acknowledgement.status]);
   const expired = acknowledgement.decided_by !== "access_mode" &&
@@ -69,12 +86,20 @@ export function NyxAgentAcknowledgementCard({
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
+    const receiptSummary = row.automation_update
+      ? translateUi("Update automation: {{name}}", { name: row.automation_update.current.label })
+      : undefined;
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
-      <DecisionReceipt acknowledgement={row}
+      <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
+      {row.status === "allowed" && row.automation_update?.stale ? (
+        <p role="alert" className="text-13 text-stop">
+          {translateUi("This automation changed after this confirmation was requested. This approval can no longer be used.")}
+        </p>
+      ) : null}
       {row.status === "expired" && !confirmationsBypassed ? <>
         <p className="text-13 text-muted-foreground">{translateUi("This confirmation can no longer be allowed. Ask for a new request to retry.")}</p>
-        {onRequestAgain ? <Button variant="outline" size="sm" disabled={deciding} onClick={onRequestAgain}>{translateUi("Ask for a new confirmation")}</Button> : null}
+        {onRequestAgain ? <AssistantButton variant="quiet" disabled={deciding} onClick={onRequestAgain}><RotateCcw aria-hidden />{translateUi("Ask for a new confirmation")}</AssistantButton> : null}
       </> : null}
       {row.review_path ? <a className="type-row-title underline" href={row.review_path}>{translateUi("Open request")}</a> : null}
     </section>;
@@ -90,26 +115,48 @@ export function NyxAgentAcknowledgementCard({
     }
   }
 
-  const actions = <div className="flex flex-wrap justify-end gap-2">
-    <Button variant="outline" disabled={deciding} onClick={() => void decide("deny")}>{translateUi("Deny")}</Button>
-    <Button variant="primary" disabled={deciding} onClick={() => void decide("allow")}>{translateUi("Allow")}</Button>
+  if (acknowledgement.automation_update) {
+    return (
+      <AutomationUpdateReviewCard
+        acknowledgement={acknowledgement}
+        review={acknowledgement.automation_update}
+        pinned={pinned}
+        now={now}
+        deciding={deciding}
+        error={error}
+        onDecision={(choice) => void decide(choice)}
+      />
+    );
+  }
+
+  const remainingMs = Date.parse(acknowledgement.expires_at) - now;
+  // The same look as an approval card (DESIGN.md "Approval cards"): main
+  // action first, then Deny, then the reassurance.
+  const actions = <div className="flex flex-wrap items-center gap-2">
+    <AssistantButton size="sm" disabled={deciding} onClick={() => void decide("allow")}>
+      <Check aria-hidden />{translateUi("Allow")}</AssistantButton>
+    <AssistantButton variant="deny" disabled={deciding} onClick={() => void decide("deny")}>
+      <X aria-hidden />{translateUi("Deny")}</AssistantButton>
+    <span className="type-body text-faint">{translateUi("Nothing happens until you decide.")}</span>
   </div>;
   const content = <>
-      {routed ? (
-        <p className="type-group-label uppercase tracking-[1.5px] text-text-tertiary">{translateUi("Requested from NyxBot")}</p>
-      ) : null}
-      <p className="type-card-title text-foreground">{label}</p>
-      {acknowledgement.confirmation?.image_publication ? <PublicationPreview preview={acknowledgement.confirmation.image_publication} /> : null}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 type-secondary-emphasis text-muted-foreground">
+        <span>{routed ? translateUi("Requested from NyxBot") : translateUi("Waiting for your OK")}</span>
+        <TimeLeft label={remainingLabel(translateUi, remainingMs)} urgent={remainingMs < URGENT_THRESHOLD_MS} />
+      </div>
+      <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
       {acknowledgement.confirmation ? (
-        <p className="text-13 text-muted-foreground">
+        <p className="mt-1.5 break-words text-15 text-muted-foreground">
           <span
-            className={
+            className={cn(
+              "font-medium",
               acknowledgement.confirmation.risk === "destructive"
-                ? "font-medium text-destructive"
+                ? "text-stop"
                 : acknowledgement.confirmation.risk === "sensitive"
-                  ? "font-medium text-warning"
-                  : "font-medium text-foreground"
-            }
+                  ? "text-ask"
+                  : "text-foreground",
+            )}
           >
             {actionRiskLabel(acknowledgement.confirmation.risk, translateUi)}
           </span>
@@ -127,7 +174,7 @@ export function NyxAgentAcknowledgementCard({
         allowing it attaches nothing and wakes nobody. Orchestrator-card help
         (the `routed` branch) is unchanged.
       */}
-      <p className="text-14 text-muted-foreground">
+      <p className="my-3.5 border-y border-line py-3 type-body text-muted-foreground">
         {acknowledgement.kind === "skills"
           ? routed
             ? translateUi("Allowing this proposal asks NyxBot to resolve the exact version. Adding or re-pinning the skill follows NyxBot's permission mode.")
@@ -142,22 +189,22 @@ export function NyxAgentAcknowledgementCard({
             : translateUi("This permission applies to this chat only.")}
         {routed ? "" : translateUi(" Allowing lets the assistant continue as soon as it finishes its reply.")}
       </p>
-      {acknowledgement.review_path ? <a className="type-row-title underline" href={acknowledgement.review_path}>{translateUi("Open request")}</a> : null}
+      {acknowledgement.review_path ? <a className="mb-3.5 inline-block rounded-sm type-secondary-emphasis text-violet-deep underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep" href={acknowledgement.review_path}>{translateUi("Open request")}</a> : null}
       {error ? (
-        <p role="alert" className="text-14 text-destructive">
+        <p role="alert" className="mb-3.5 type-body text-stop">
           {translateUi(error)}
         </p>
       ) : null}
       {acknowledgement.connect_own?.supported && acknowledgement.connect_own.service_slug ? (
-        <ConnectOwnAction slug={acknowledgement.connect_own.service_slug} />
+        <div className="mb-3.5 space-y-2"><ConnectOwnAction slug={acknowledgement.connect_own.service_slug} /></div>
       ) : null}
   </>;
   if (pinned && (acknowledgement.kind === "account" || label.length > 200 || label.split("\n").length > 3)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
-    ><div className="space-y-3">{content}</div></DecisionReview>;
+    ><div>{content}</div></DecisionReview>;
   }
-  return <section lang={language} aria-label={label} className={pinned ? "space-y-3 p-4" : `${STATUS_CARD_MAX_W} ml-[30px] space-y-3 rounded-xl border border-border/50 bg-card p-4`}>
+  return <section lang={language} aria-label={label} className={pinned ? "p-4" : cn(ASSISTANT_BOX, STATUS_CARD_MAX_W, "ml-[30px] rounded-[18px] p-5")}>
     {content}
     <DecisionCardActions>{actions}</DecisionCardActions>
   </section>;
@@ -169,13 +216,13 @@ function ConnectOwnAction({ slug }: { readonly slug: string }) {
   const [error, setError] = useState<string>();
   const connect = useCreateAssistantConnectLink();
   return <>
-    <Button variant="outline" disabled={connect.isPending} onClick={() => {
+    <AssistantButton variant="quiet" disabled={connect.isPending} onClick={() => {
       setError(undefined);
       void connect.mutateAsync({ serviceSlug: slug, personal: true }).then(setHref).catch((cause: unknown) => {
         setError(cause instanceof Error ? cause.message : "Could not create connection link.");
       });
-    }}>{translateUi("Connect your own")}</Button>
-    {error ? <p role="alert" className="text-14 text-destructive">{translateUi(error)}</p> : null}
+    }}>{translateUi("Connect your own")}</AssistantButton>
+    {error ? <p role="alert" className="type-body text-stop">{translateUi(error)}</p> : null}
     <AssistantLinkModal href={href} onClose={() => setHref(null)} />
   </>;
 }

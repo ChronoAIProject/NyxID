@@ -481,7 +481,15 @@ async fn list_user_services_inner(
     user_id: &str,
     include_disabled: bool,
 ) -> AppResult<Vec<UserService>> {
-    list_user_services_selected(db, user_id, include_disabled, None, None).await
+    let mut services =
+        list_user_services_selected(db, user_id, include_disabled, None, None).await?;
+    let retired = retired_catalog_ids(db, services.iter()).await?;
+    services.retain(|s| {
+        s.catalog_service_id
+            .as_ref()
+            .is_none_or(|id| !retired.contains(id))
+    });
+    Ok(services)
 }
 
 async fn list_user_services_selected(
@@ -501,41 +509,42 @@ async fn list_user_services_selected(
     if !include_disabled {
         filter.insert("is_active", true);
     }
-    let mut services: Vec<UserService> =
+    let services: Vec<UserService> =
         crate::services::service_history::collection::<UserService>(db, COLLECTION_NAME)
             .find(filter)
             .sort(doc! { "created_at": -1 })
             .await?
             .try_collect()
             .await?;
-    let catalog_ids: Vec<_> = services
-        .iter()
+    Ok(services)
+}
+
+async fn retired_catalog_ids<'a>(
+    db: &Database,
+    services: impl Iterator<Item = &'a UserService>,
+) -> AppResult<std::collections::HashSet<String>> {
+    let catalog_ids: std::collections::HashSet<_> = services
         .filter_map(|s| s.catalog_service_id.as_deref())
         .collect();
-    if !catalog_ids.is_empty() {
-        let retired: Vec<mongodb::bson::Document> = db
-            .collection::<mongodb::bson::Document>(
-                crate::models::downstream_service::COLLECTION_NAME,
-            )
-            .find(doc! { "_id": { "$in": catalog_ids }, "$or": [
+    if catalog_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let retired: Vec<mongodb::bson::Document> = db
+        .collection::<mongodb::bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .find(
+            doc! { "_id": { "$in": catalog_ids.into_iter().collect::<Vec<_>>() }, "$or": [
                 { "service_category": super::retired_service_service::RETIRED_CATEGORY },
                 { "service_category": "internal", "slug": { "$regex": "^platform-" } },
-            ] })
-            .projection(doc! { "_id": 1 })
-            .await?
-            .try_collect()
-            .await?;
-        let retired_ids: std::collections::HashSet<_> = retired
-            .iter()
-            .filter_map(|row| row.get_str("_id").ok())
-            .collect();
-        services.retain(|s| {
-            s.catalog_service_id
-                .as_deref()
-                .is_none_or(|id| !retired_ids.contains(id))
-        });
-    }
-    Ok(services)
+            ] },
+        )
+        .projection(doc! { "_id": 1 })
+        .await?
+        .try_collect()
+        .await?;
+    Ok(retired
+        .iter()
+        .filter_map(|row| row.get_str("_id").ok().map(str::to_owned))
+        .collect())
 }
 
 /// Provenance tag distinguishing personal credentials from org-shared ones.
@@ -592,6 +601,68 @@ pub async fn list_user_services_with_sources(
     user_id: &str,
 ) -> AppResult<Vec<UserServiceWithSource>> {
     list_user_services_with_sources_impl(db, user_id, false, false).await
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct CatalogDisplay {
+    #[serde(rename = "_id")]
+    id: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    slug: String,
+    #[serde(default)]
+    service_category: String,
+}
+
+pub(crate) async fn list_for_display(
+    db: &Database,
+    user_id: &str,
+) -> AppResult<(
+    Vec<UserServiceWithSource>,
+    std::collections::HashMap<String, CatalogDisplay>,
+)> {
+    let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
+    let mut services = scoped_service_candidates(
+        db,
+        user_id,
+        false,
+        false,
+        &memberships,
+        ServiceSelection {
+            ids: None,
+            catalog_service_id: None,
+        },
+    )
+    .await?;
+    let ids: std::collections::HashSet<_> = services
+        .iter()
+        .filter_map(|row| row.service.catalog_service_id.as_deref())
+        .collect();
+    let mut catalog = std::collections::HashMap::new();
+    if !ids.is_empty() {
+        let rows: Vec<CatalogDisplay> = db
+            .collection(DOWNSTREAM_SERVICES)
+            .find(doc! {"_id":{"$in":ids.into_iter().collect::<Vec<_>>()}})
+            .projection(doc! {"name":1,"description":1,"slug":1,"service_category":1})
+            .await?
+            .try_collect()
+            .await?;
+        catalog.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
+        services.retain(|row| {
+            row.service
+                .catalog_service_id
+                .as_ref()
+                .and_then(|id| catalog.get(id))
+                .is_none_or(|entry| {
+                    !super::retired_service_service::is_retired_category(
+                        &entry.service_category,
+                        &entry.slug,
+                    )
+                })
+        });
+    }
+    Ok((services, catalog))
 }
 
 /// Source-tagged listing that also returns disabled services.
@@ -687,6 +758,33 @@ pub(crate) struct ServiceSelection<'a> {
 }
 
 pub(crate) async fn list_user_services_with_sources_selected_in_group(
+    db: &mongodb::Database,
+    user_id: &str,
+    include_scope_denied: bool,
+    include_disabled: bool,
+    memberships: &[crate::models::org_membership::OrgMembership],
+    selection: ServiceSelection<'_>,
+) -> AppResult<Vec<UserServiceWithSource>> {
+    let mut services = scoped_service_candidates(
+        db,
+        user_id,
+        include_scope_denied,
+        include_disabled,
+        memberships,
+        selection,
+    )
+    .await?;
+    let retired = retired_catalog_ids(db, services.iter().map(|row| &row.service)).await?;
+    services.retain(|row| {
+        row.service
+            .catalog_service_id
+            .as_ref()
+            .is_none_or(|id| !retired.contains(id))
+    });
+    Ok(services)
+}
+
+async fn scoped_service_candidates(
     db: &mongodb::Database,
     user_id: &str,
     include_scope_denied: bool,
@@ -869,6 +967,27 @@ pub async fn resolve_service_id(
     Err(AppError::NotFound(format!("service {value} not found")))
 }
 
+fn active_catalog_filter(user_id: &str, catalog_service_id: &str) -> mongodb::bson::Document {
+    doc! { "user_id": user_id, "catalog_service_id": catalog_service_id, "is_active": true }
+}
+
+pub(crate) async fn has_active_catalog_connection(
+    db: &mongodb::Database,
+    user_id: &str,
+    catalog_service_id: &str,
+) -> AppResult<bool> {
+    Ok(
+        crate::services::service_history::collection::<mongodb::bson::Document>(
+            db,
+            COLLECTION_NAME,
+        )
+        .find_one(active_catalog_filter(user_id, catalog_service_id))
+        .projection(doc! { "_id": 1 })
+        .await?
+        .is_some(),
+    )
+}
+
 /// Find a user service by catalog_service_id for a given user.
 pub async fn find_by_catalog_service_id(
     db: &mongodb::Database,
@@ -877,11 +996,7 @@ pub async fn find_by_catalog_service_id(
 ) -> AppResult<Option<UserService>> {
     Ok(
         crate::services::service_history::collection::<UserService>(db, COLLECTION_NAME)
-            .find_one(doc! {
-                "user_id": user_id,
-                "catalog_service_id": catalog_service_id,
-                "is_active": true,
-            })
+            .find_one(active_catalog_filter(user_id, catalog_service_id))
             .await?,
     )
 }
@@ -1034,13 +1149,20 @@ pub async fn create_user_service(
         ws_frame_injections,
         admin_only,
         None,
+        None,
     )
     .await
 }
 
+pub(super) struct HostedResources<'a> {
+    pub link: &'a crate::models::connect_link::ConnectLink,
+    pub endpoint: &'a crate::models::user_endpoint::UserEndpoint,
+    pub key: Option<&'a crate::models::user_api_key::UserApiKey>,
+}
+
 /// Create a user service with an optional caller-reserved UUID.
 #[allow(clippy::too_many_arguments)]
-pub async fn create_user_service_with_id(
+pub(super) async fn create_user_service_with_id(
     db: &mongodb::Database,
     user_id: &str,
     actor_user_id: &str,
@@ -1061,6 +1183,7 @@ pub async fn create_user_service_with_id(
     ws_frame_injections: Option<&[WsFrameInjection]>,
     admin_only: bool,
     reserved_id: Option<&str>,
+    hosted: Option<HostedResources<'_>>,
 ) -> AppResult<UserService> {
     validate_slug(slug)?;
     validate_auth_method(auth_method)?;
@@ -1146,32 +1269,46 @@ pub async fn create_user_service_with_id(
         ));
     }
 
-    // Verify endpoint exists and belongs to user
-    let ep_count =
-        crate::services::service_history::collection::<mongodb::bson::Document>(db, USER_ENDPOINTS)
-            .count_documents(doc! { "_id": endpoint_id, "user_id": user_id })
-            .await?;
-    if ep_count == 0 {
-        return Err(AppError::NotFound(
-            "Endpoint not found or does not belong to user".to_string(),
-        ));
-    }
-
-    // Verify api_key exists and belongs to user (skip for no-auth services)
-    if let Some(ak_id) = api_key_id {
-        let ak_count = crate::services::service_history::collection::<mongodb::bson::Document>(
+    if let Some(rows) = &hosted {
+        if rows.link.user_id != user_id
+            || rows.endpoint.user_id != user_id
+            || rows.endpoint.id != endpoint_id
+            || rows.key.map(|k| k.id.as_str()) != api_key_id
+            || rows.key.is_some_and(|k| k.user_id != user_id)
+            || node_id.is_some()
+            || catalog_service_id.is_some()
+        {
+            return Err(AppError::ConnectLinkNotFound);
+        }
+    } else {
+        // Verify endpoint exists and belongs to user
+        let ep_count = crate::services::service_history::collection::<mongodb::bson::Document>(
             db,
-            USER_API_KEYS,
+            USER_ENDPOINTS,
         )
-        .count_documents(doc! { "_id": ak_id, "user_id": user_id })
+        .count_documents(doc! { "_id": endpoint_id, "user_id": user_id })
         .await?;
-        if ak_count == 0 {
+        if ep_count == 0 {
             return Err(AppError::NotFound(
-                "API key not found or does not belong to user".to_string(),
+                "Endpoint not found or does not belong to user".to_string(),
             ));
         }
-    }
 
+        // Verify api_key exists and belongs to user (skip for no-auth services)
+        if let Some(ak_id) = api_key_id {
+            let ak_count = crate::services::service_history::collection::<mongodb::bson::Document>(
+                db,
+                USER_API_KEYS,
+            )
+            .count_documents(doc! { "_id": ak_id, "user_id": user_id })
+            .await?;
+            if ak_count == 0 {
+                return Err(AppError::NotFound(
+                    "API key not found or does not belong to user".to_string(),
+                ));
+            }
+        }
+    }
     // Check slug uniqueness for active services
     let existing = find_by_slug(db, user_id, slug).await?;
     if existing.is_some() {
@@ -1237,7 +1374,38 @@ pub async fn create_user_service_with_id(
         credential_verification: None,
     };
 
-    if let (Some(target), Some(catalog)) = (target.as_ref(), catalog_service_id) {
+    if let Some(rows) = hosted {
+        let context = (db, &service, &rows);
+        transaction::run_send(db, &context, |tx, &(db, service, rows)| {
+            Box::pin(async move {
+                super::connect_link_service::finish_custom_claim(db, tx, rows.link, &service.id)
+                    .await?;
+                service_history::collection::<crate::models::user_endpoint::UserEndpoint>(
+                    db,
+                    USER_ENDPOINTS,
+                )
+                .insert_one(rows.endpoint)
+                .session(&mut *tx)
+                .await?;
+                if let Some(key) = rows.key {
+                    service_history::collection::<crate::models::user_api_key::UserApiKey>(
+                        db,
+                        USER_API_KEYS,
+                    )
+                    .insert_one(key)
+                    .session(&mut *tx)
+                    .await?;
+                }
+                service_history::collection::<UserService>(db, COLLECTION_NAME)
+                    .insert_one(service)
+                    .session(&mut *tx)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(map_transaction_error)?;
+    } else if let (Some(target), Some(catalog)) = (target.as_ref(), catalog_service_id) {
         let context = (db, &service, catalog, target);
         transaction::run_send(db, &context, |tx, &(db, service, catalog, target)| {
             Box::pin(async move {
@@ -1327,6 +1495,28 @@ pub async fn set_source_app_id(
     Ok(())
 }
 
+/// Validate a `custom_user_agent` update value. Empty/whitespace-only clears
+/// the override (`Ok(None)`); non-empty values must fit in 256 bytes and be
+/// valid HTTP header values (visible ASCII + space/HTAB, no controls or
+/// non-ASCII) so outbound requests succeed under `http` 1.6+.
+pub(crate) fn validate_custom_user_agent_update(ua: &str) -> AppResult<Option<&str>> {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 {
+        return Err(AppError::ValidationError(
+            "custom_user_agent must not exceed 256 characters".to_string(),
+        ));
+    }
+    if reqwest::header::HeaderValue::from_str(trimmed).is_err() {
+        return Err(AppError::ValidationError(
+            "custom_user_agent must contain only visible ASCII characters (no control or non-ASCII characters)".to_string(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
 /// Update service config (auth method, node routing, identity propagation, etc.).
 ///
 /// `user_id` is the *effective owner* of the service (caller for personal,
@@ -1410,8 +1600,41 @@ pub async fn update_user_service_with_keys(
         admin_only,
     )
     .await?;
+    let header_intent = prepared
+        .audit_default_header_names
+        .as_deref()
+        .map(|names| build_default_headers_audit_intent(actor_user_id, user_id, service_id, names))
+        .transpose()?;
     let matched = if node_id.is_some() {
-        prepared.commit_route(db).await?
+        prepared
+            .commit_route_with_intents(db, header_intent.as_slice())
+            .await?
+    } else if let Some(intent) = header_intent.as_ref() {
+        let context = (db, &prepared.filter, &prepared.update, intent);
+        transaction::run_send(db, &context, |tx, &(db, filter, update, intent)| {
+            Box::pin(async move {
+                let result: AppResult<bool> = async {
+                    let updated = service_history::collection::<UserService>(db, COLLECTION_NAME)
+                        .update_one(filter.clone(), update.clone())
+                        .session(&mut *tx)
+                        .await?;
+                    if updated.matched_count == 0 {
+                        return Ok(false);
+                    }
+                    super::security_effect_service::enqueue_in_session(
+                        db,
+                        tx,
+                        std::slice::from_ref(intent),
+                    )
+                    .await?;
+                    Ok(true)
+                }
+                .await;
+                transaction_result(result)
+            })
+        })
+        .await
+        .map_err(map_transaction_error)?
     } else {
         service_history::collection::<UserService>(db, COLLECTION_NAME)
             .update_one(prepared.filter, prepared.update)
@@ -1439,48 +1662,73 @@ pub async fn update_user_service_with_keys(
         .await?;
     }
 
-    // Audit per-user default header mutations (NyxID#356). Names only —
-    // values never reach the audit store, even when non-sensitive,
-    // because clients sometimes mistake which entries hold secrets.
-    // Mirrors the admin `service_default_headers_updated` event so org
-    // observability covers both surfaces uniformly.
-    if let Some(names) = prepared.audit_default_header_names {
-        crate::services::audit_service::log_async(
-            db.clone(),
-            Some(actor_user_id.to_string()),
-            "user_service_default_headers_updated".to_string(),
-            Some(serde_json::json!({
-                "user_service_id": service_id,
-                "owner_user_id": user_id,
-                "header_names": names,
-            })),
-            None,
-            None,
-            None,
-            None,
-        );
-    }
-
     Ok(())
 }
 
-pub(super) struct PreparedServiceUpdate {
-    filter: Document,
-    update: Document,
+/// Build the durable metadata-only audit intent for per-user default header
+/// mutations (NyxID#356). Preserves exact parity with the historical detached
+/// row (`user_id = Some(actor_user_id)`, network/key actor fields `None`) and
+/// bounds `header_names` with `required::identifier_list`.
+pub(crate) fn build_default_headers_audit_intent(
+    actor_user_id: &str,
+    owner_user_id: &str,
+    service_id: &str,
+    names: &[String],
+) -> AppResult<crate::models::security_effect_intent::SecurityEffectIntent> {
+    let actor = crate::services::audit_service::AuditActor {
+        user_id: actor_user_id.to_owned(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let mut data = crate::services::audit_service::required::identifier_list("header_names", names);
+    data.insert("user_service_id".into(), serde_json::json!(service_id));
+    data.insert("owner_user_id".into(), serde_json::json!(owner_user_id));
+    crate::services::audit_service::required::intent_preserving_actor(
+        &actor,
+        "user_service_default_headers_updated",
+        Some(serde_json::Value::Object(data)),
+    )
+}
+
+pub(crate) struct PreparedServiceUpdate {
+    pub(crate) filter: Document,
+    pub(crate) update: Document,
     target: Option<node_service::RouteNode>,
-    audit_default_header_names: Option<Vec<String>>,
+    pub(crate) audit_default_header_names: Option<Vec<String>>,
 }
 
 impl PreparedServiceUpdate {
     async fn commit_route(&self, db: &Database) -> AppResult<bool> {
-        transaction::run_send(db, &(db, self), |tx, &(db, edit)| {
-            Box::pin(async move { transaction_result(edit.apply_route(db, tx).await) })
+        self.commit_route_with_intents(db, &[]).await
+    }
+
+    async fn commit_route_with_intents(
+        &self,
+        db: &Database,
+        intents: &[crate::models::security_effect_intent::SecurityEffectIntent],
+    ) -> AppResult<bool> {
+        let context = (db, self, intents);
+        transaction::run_send(db, &context, |tx, &(db, edit, intents)| {
+            Box::pin(async move {
+                transaction_result(edit.apply_route_with_intents(db, tx, intents).await)
+            })
         })
         .await
         .map_err(map_transaction_error)
     }
 
     async fn apply_route(&self, db: &Database, tx: &mut Transaction) -> AppResult<bool> {
+        self.apply_route_with_intents(db, tx, &[]).await
+    }
+
+    async fn apply_route_with_intents(
+        &self,
+        db: &Database,
+        tx: &mut Transaction,
+        intents: &[crate::models::security_effect_intent::SecurityEffectIntent],
+    ) -> AppResult<bool> {
         let before = service_history::collection::<UserService>(db, COLLECTION_NAME)
             .find_one_and_update(self.filter.clone(), self.update.clone())
             .return_document(ReturnDocument::Before)
@@ -1498,6 +1746,7 @@ impl PreparedServiceUpdate {
             self.target.as_ref(),
         )
         .await?;
+        super::security_effect_service::enqueue_in_session(db, tx, intents).await?;
         Ok(true)
     }
 }
@@ -1540,7 +1789,7 @@ fn versioned_service_update(mut fields: Document) -> Document {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare_service_update(
+pub(crate) async fn prepare_service_update(
     db: &mongodb::Database,
     encryption_keys: Option<&crate::crypto::aes::EncryptionKeys>,
     user_id: &str,
@@ -1749,21 +1998,13 @@ async fn prepare_service_update(
         set_doc.insert("delegation_token_scope", &id_config.delegation_token_scope);
     }
     if let Some(ua) = custom_user_agent {
-        let trimmed = ua.trim();
-        if trimmed.is_empty() {
-            set_doc.insert("custom_user_agent", bson::Bson::Null);
-        } else {
-            if trimmed.len() > 256 {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not exceed 256 characters".to_string(),
-                ));
+        match validate_custom_user_agent_update(ua)? {
+            None => {
+                set_doc.insert("custom_user_agent", bson::Bson::Null);
             }
-            if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not contain control characters".to_string(),
-                ));
+            Some(trimmed) => {
+                set_doc.insert("custom_user_agent", trimmed);
             }
-            set_doc.insert("custom_user_agent", trimmed);
         }
     }
 
@@ -2075,23 +2316,11 @@ pub async fn validate_update_inputs(
         normalize_identity_config(cfg)?;
     }
 
-    // Custom User-Agent: mirror the trim/length/control-char rules applied
+    // Custom User-Agent: mirror the trim/length/header-value rules applied
     // inside `update_user_service`. Empty (post-trim) is a "clear" and
     // always valid; non-empty has caps.
     if let Some(ua) = custom_user_agent {
-        let trimmed = ua.trim();
-        if !trimmed.is_empty() {
-            if trimmed.len() > 256 {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not exceed 256 characters".to_string(),
-                ));
-            }
-            if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
-                return Err(AppError::ValidationError(
-                    "custom_user_agent must not contain control characters".to_string(),
-                ));
-            }
-        }
+        validate_custom_user_agent_update(ua)?;
     }
 
     // default_request_headers: run the same reconcile + validate pipeline
@@ -3282,6 +3511,7 @@ mod tests {
             service_category: "connection".to_string(),
             requires_user_credential: false,
             is_active: true,
+            deactivation_cleanup_pending_at: None,
             created_by: "test".to_string(),
             caller_token_approved_destinations: Default::default(),
             approved_private_base_url: None,
@@ -4906,6 +5136,29 @@ mod tests {
                     .await
                     .unwrap()
                     .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn custom_user_agent_validation_rejects_non_ascii_and_del() {
+        assert_eq!(
+            validate_custom_user_agent_update("  NyxID-Client/1.0  ").unwrap(),
+            Some("NyxID-Client/1.0")
+        );
+        assert_eq!(validate_custom_user_agent_update("   ").unwrap(), None);
+        for invalid in [
+            "MyApp/1.0 (café)",
+            "MyApp/1.0\r\nX-Injected: 1",
+            "MyApp/1.0\x7f",
+            "MyApp/1.0\0",
+        ] {
+            assert!(
+                matches!(
+                    validate_custom_user_agent_update(invalid),
+                    Err(AppError::ValidationError(_))
+                ),
+                "expected ValidationError for {invalid:?}"
             );
         }
     }

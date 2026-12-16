@@ -3093,11 +3093,13 @@ async fn org_agent_concurrent_member_admissions_avoid_shared_document_writes() {
         {
             settlement_attempts.fetch_add(1, Ordering::SeqCst);
         }
+        // Each admission attempt reads the owner row with the cleanup exclusion.
         if event.command.get_str("find") == Ok("assistant_conversations")
             && event
                 .command
                 .get_document("filter")
-                .is_ok_and(|filter| filter.get_bool("platform_cleanup_pending") == Ok(true))
+                .and_then(|filter| filter.get_document("platform_cleanup_pending"))
+                .is_ok_and(|condition| condition.get_bool("$ne") == Ok(true))
         {
             observed.fetch_add(1, Ordering::SeqCst);
         }

@@ -253,7 +253,20 @@ async fn reauthorization_request_command_counts() {
         "REAUTHORITY_REQUEST count={} commands={commands:?}",
         commands.len()
     );
-    assert_eq!(commands.len(), 41, "one intent insert and commit per unit");
+    assert_eq!(commands.len(), 29, "one pass over the scoped catalog");
+    for (command, collection) in [
+        ("insert", "security_effect_intents"),
+        ("commitTransaction", ""),
+    ] {
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|(c, name)| c == command && name == collection)
+                .count(),
+            2,
+            "one {command} per unit"
+        );
+    }
     cleanup(&f.state.db).await;
 }
 
@@ -531,7 +544,7 @@ async fn reauthorization_missing_key_and_stale_plan_preserve_errors_without_inte
 }
 
 #[tokio::test]
-#[ignore = "Operating-range probe; through cargo-slot.sh: cargo +1.98.1 test -p nyxid --bin nyxid-server reauthorization_scale_probe -- --ignored --nocapture --test-threads=1"]
+#[ignore = "Operating-range probe; through cargo-slot.sh: cargo +1.100.1 test -p nyxid --bin nyxid-server reauthorization_scale_probe -- --ignored --nocapture --test-threads=1"]
 async fn reauthorization_scale_probe() {
     let mut f = Box::pin(reauth_fixture()).await;
     let db = f.state.db.clone();

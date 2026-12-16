@@ -502,6 +502,37 @@ pub fn twilio(b: &Binding, fields: &BTreeMap<String, String>) -> AppResult<Ingre
     })
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn sanitize_frame_kind(kind: &str) -> String {
+    let trimmed = kind.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        "other".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn validated_lang(lang: Option<&str>) -> Option<String> {
+    let lang = lang?.trim();
+    if lang.is_empty()
+        || lang.len() > 32
+        || !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(lang.to_owned())
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type")]
 pub enum RelayFrame {
@@ -519,9 +550,12 @@ pub enum RelayFrame {
     },
     #[serde(rename = "prompt")]
     Prompt {
-        #[serde(rename = "voicePrompt")]
+        #[serde(rename = "voicePrompt", default)]
         text: String,
+        #[serde(default = "default_true")]
         last: bool,
+        #[serde(default)]
+        lang: Option<String>,
     },
     #[serde(rename = "interrupt")]
     Interrupt {
@@ -538,6 +572,8 @@ pub enum RelayFrame {
     Eager {},
     #[serde(rename = "turnResumed")]
     Resumed {},
+    #[serde(skip)]
+    Unknown { kind: String },
 }
 impl std::fmt::Debug for RelayFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -551,7 +587,21 @@ pub fn relay_frame(bytes: &[u8]) -> AppResult<RelayFrame> {
             context: "Relay frame".into(),
         });
     }
-    serde_json::from_slice(bytes).map_err(|_| AppError::BadRequest("Invalid relay frame".into()))
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| AppError::BadRequest("Invalid relay frame".into()))?;
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::BadRequest("Invalid relay frame".into()))?;
+    match kind {
+        "setup" | "prompt" | "interrupt" | "dtmf" | "error" | "eagerEndOfTurn" | "turnResumed" => {
+            serde_json::from_value(value)
+                .map_err(|_| AppError::BadRequest("Invalid relay frame".into()))
+        }
+        other => Ok(RelayFrame::Unknown {
+            kind: sanitize_frame_kind(other),
+        }),
+    }
 }
 pub fn text_frame(text: &str, last: bool) -> Value {
     json!({"type":"text","token":text,"last":last})

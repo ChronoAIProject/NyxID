@@ -1,8 +1,8 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type MutateOptions, type UseMutationOptions } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type MutateOptions, type UseMutationOptions } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
 import { api, apiClient, ApiError } from "@/lib/api-client";
 import { useAuthStore } from "@/stores/auth-store";
-import { machineGrantListSchema, machineGrantReadSchema, machineGrantSchema, machineGrantSelectionSchema, type MachineGrantSelection, type MachineGrantSource } from "@/schemas/machine-grants";
+import { machineGrantReadSchema, machineGrantSchema, machineGrantSelectionSchema, type MachineGrantSelection, type MachineGrantSource } from "@/schemas/machine-grants";
 
 export function machineGrantPath(source: MachineGrantSource) {
   return source.kind === "api_key"
@@ -131,34 +131,4 @@ export async function readProtectedConsentRequest(handle: string, signal?: Abort
   });
   if (typeof response.token !== "string" || !response.token) throw new Error("The protected authorization request is unavailable");
   return response.token;
-}
-
-export function useMachineGrantList(machineId: string) {
-  const owner = useAuthStore((state) => state.user?.id);
-  useSourceInvalidationReset(owner, "machine", machineId);
-  const query = useInfiniteQuery({
-    queryKey: ["machine-grants", owner, "machine", machineId],
-    initialPageParam: null as string | null,
-    queryFn: async ({ pageParam, signal }) => {
-      const params = new URLSearchParams({ limit: "100" });
-      if (pageParam) params.set("cursor", pageParam);
-      const result = machineGrantListSchema.parse(await apiClient(`/remote-machines/${encodeURIComponent(machineId)}/grants?${params}`, { ...authority(owner), signal }));
-      if (result.external_grants.some((grant) => !Object.hasOwn(grant.assignments, machineId))) throw new Error("The server returned an external grant for a different Machine.");
-      if (result.next_cursor !== null && result.next_cursor === pageParam) throw new Error("The server returned an invalid cursor.");
-      return result;
-    },
-    getNextPageParam: (page) => page.next_cursor ?? undefined,
-    enabled: Boolean(owner && machineId),
-    retry: false,
-    staleTime: 0,
-    gcTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: "always",
-    refetchInterval: (query) => query.state.status === "error" ? false : 15000,
-  });
-  const data = query.isError || !query.data ? undefined : {
-    external_grants: query.data.pages.flatMap((page) => page.external_grants),
-    next_cursor: query.data.pages.at(-1)?.next_cursor,
-  };
-  return { ...query, data };
 }

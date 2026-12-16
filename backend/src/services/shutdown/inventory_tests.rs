@@ -391,13 +391,13 @@ fn keyword(tokens: &[TokenTree]) -> Option<(usize, String)> {
     None
 }
 
-fn walk(root: &Path) -> (Inventory, BTreeSet<PathBuf>) {
+fn walk(root: &Path, entry: &str) -> (Inventory, BTreeSet<PathBuf>) {
     let mut walk = Walk {
         root,
         production: Inventory::new(),
         reached: BTreeSet::new(),
     };
-    walk.file(&root.join("main.rs"), root.to_owned(), false);
+    walk.file(&root.join(entry), root.to_owned(), false);
     (walk.production, walk.reached)
 }
 
@@ -535,13 +535,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): finite managed-provider setup progress and terminal result, not an idle subscription.",
     ),
     (
-        "handlers/job_metrics.rs",
-        "start",
-        "tokio::spawn",
-        1,
-        "Server owns an AbortOnDropHandle. The metrics listener reads memory during drain and closes on the runtime stop token. Scrapes hold no execution or cleanup work.",
-    ),
-    (
         "handlers/llm_gateway.rs",
         "build_filtered_response",
         "body_stream",
@@ -578,7 +571,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     ),
     (
         "handlers/mcp_transport.rs",
-        "content_result_with_notifications_and_diagnostic",
+        "content_result_with_notifications_and_outcome_and_diagnostic",
         "sse",
         1,
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
@@ -661,6 +654,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "handlers/public_proxy.rs",
+        "sanitize_public_response",
+        "body_stream",
+        1,
+        "The HTTP body owns the upstream stream and polls it on demand. Shutdown middleware tracks the body through completion or drop and cancels it at the drain cutoff.",
+    ),
+    (
         "handlers/service_pool_attempt.rs",
         "direct_response",
         "body_stream",
@@ -740,6 +740,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::billing::sandbox_usage::validation::spawn",
+        1,
+        "Validation runs in a tracked worker only when ingest is enabled.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::wallet_setup::spawn",
         1,
         "Personal wallet lifecycle wrapper enters shutdown Runtime; discovery stops at owner boundaries while the current fenced provisioning protocol finishes.",
@@ -775,13 +782,6 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
-        "services::remote_machine_manager::spawn",
-        1,
-        "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
-    ),
-    (
-        "main.rs",
-        "server_run",
         "services::skill_template_catalog_service::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -799,6 +799,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
+        "services/assistant_channel_media/handoff/admission.rs",
+        "deliver",
+        "body_stream",
+        1,
+        "Work (a): the admitted channel turn awaits the bounded signed upload. The tracked node upload owns the body until EOF or cancellation through ProxyUploadTask on receiver close.",
     ),
     (
         "services/assistant_nyxagent_runtime.rs",
@@ -911,6 +918,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Status awaits a bounded local HMAC keyset read and commitment calculation. The blocking task owns no database writes or provider requests.",
+    ),
+    (
+        "services/job_health/metrics.rs",
+        "serve",
+        "tokio::spawn",
+        1,
+        "Memory-only metrics listener: Listener retains its handle through intentional drain and aborts it on server-scope exit. No durable work or ownership; scrapes must not hold the drain open.",
     ),
     (
         "services/key_lifecycle/load_gate.rs",
@@ -1078,9 +1092,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
 #[test]
 fn shutdown_spawn_inventory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (found, reached) = walk(&root);
+    let (mut found, mut reached) = walk(&root, "main.rs");
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nyxid-core/src");
+    let (core_found, core_reached) = walk(&core, "lib.rs");
+    found.extend(
+        core_found
+            .into_iter()
+            .map(|((file, function, primitive), count)| {
+                ((format!("nyxid-core/{file}"), function, primitive), count)
+            }),
+    );
+    reached.extend(core_reached);
     let mut sources = BTreeSet::new();
     all_sources(&root, &mut sources);
+    all_sources(&core, &mut sources);
     assert_eq!(
         sources, reached,
         "unreachable source file: review module inventory"

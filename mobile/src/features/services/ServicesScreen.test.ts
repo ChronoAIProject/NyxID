@@ -98,6 +98,7 @@ function setup({
   add = false,
   browse = false,
   sharedGrant = false,
+  latest = row,
 }: {
   row?: ServiceConnection;
   catalogEntry?: CatalogEntry;
@@ -105,6 +106,7 @@ function setup({
   browse?: boolean;
   /** The first removal reports a provider grant shared with other services. */
   sharedGrant?: boolean;
+  latest?: ServiceConnection;
 } = {}) {
   let shared = sharedGrant;
   const calls: ApiCall[] = [];
@@ -121,7 +123,16 @@ function setup({
     invalidateQueries: async () => {},
     setQueryData: () => {},
   };
-  const navigation = { setOptions: () => {} };
+  let blur = () => {};
+  let focused = true;
+  const navigation = {
+    setOptions: () => {},
+    addListener: (_event: string, listener: () => void) => {
+      blur = listener;
+      return () => {};
+    },
+    isFocused: () => focused,
+  };
   const record =
     (method: string, result?: unknown) =>
     async (...args: unknown[]) => {
@@ -169,7 +180,7 @@ function setup({
       StyleSheet: { create: (styles: unknown) => styles, hairlineWidth: 0.5 },
     },
     "@react-navigation/native": {
-      useIsFocused: () => true,
+      useIsFocused: () => focused,
       useNavigation: () => navigation,
     },
     "@tanstack/react-query": {
@@ -231,8 +242,9 @@ function setup({
         }),
         connection: async (id: string) => {
           calls.push({ method: "connection", args: [id] });
+          await pendingAction;
           return {
-            ...row,
+            ...latest,
             id,
             status: "active",
             last_authorized_at: "2026-10-15T06:00:00Z",
@@ -262,6 +274,7 @@ function setup({
     "../../theme/ThemeContext": { useTheme: () => ({ colors: {} }) },
     "./serviceContracts": serviceContracts,
     "./connectionPresentation": connectionPresentation,
+    "./console/ServiceMonitoringCard": { ServiceMonitoringCard: "ServiceMonitoringCard" },
     "../plugins/PluginConnectionHistory": {
       PluginConnectionHistory: "PluginConnectionHistory",
     },
@@ -307,6 +320,10 @@ function setup({
   return {
     harness,
     navigationDisabled: () => navigationDisabled,
+    blur: () => {
+      focused = false;
+      blur();
+    },
     defer: (promise: Promise<unknown>) => {
       pendingAction = promise;
     },
@@ -714,7 +731,7 @@ test("service refresh, documentation, browser and clipboard actions do not regis
     "Refresh status",
     "Read provider documentation",
     "Copy proxy address",
-    "Open advanced settings in Web",
+    "Edit advanced settings in Web",
   ]) {
     const env = setup({
       catalogEntry: {
@@ -724,7 +741,7 @@ test("service refresh, documentation, browser and clipboard actions do not regis
     });
     if (
       label === "Copy proxy address" ||
-      label === "Open advanced settings in Web"
+      label === "Edit advanced settings in Web"
     )
       env.tab("Advanced");
     const pending = deferred<void>();
@@ -736,6 +753,44 @@ test("service refresh, documentation, browser and clipboard actions do not regis
     await env.harness.settle();
     env.harness.unmount();
   }
+});
+
+test("advanced handoff uses the exact connection and the current Web tab", async () => {
+  for (const [label, tab, changes] of [
+    ["Edit advanced settings in Web", "advanced", {}],
+    ["View advanced settings in Web", "advanced", { can_edit_configuration: false }],
+    ["View connection details in Web", "overview", { auto_connected: true }],
+  ] as const) {
+    const row = { ...connection, ...changes };
+    const env = setup({ row });
+    env.tab("Advanced");
+    env.button(label).props.onPress();
+    await env.harness.settle();
+    assert.deepEqual(env.calls, [{ method: "connection", args: [row.id] }]);
+    assert.deepEqual(env.browsers, [`https://nyxid.example/keys/${row.id}?tab=${tab}`]);
+    env.harness.unmount();
+  }
+});
+
+test("advanced handoff stops if edit access changes or the screen loses focus", async () => {
+  const restricted = setup({ latest: { ...connection, can_edit_configuration: false } });
+  restricted.tab("Advanced");
+  restricted.button("Edit advanced settings in Web").props.onPress();
+  await restricted.harness.settle();
+  assert.match(restricted.text(), /Connection permissions changed/);
+  assert.deepEqual(restricted.browsers, []);
+  restricted.harness.unmount();
+
+  const env = setup();
+  const pending = deferred<void>();
+  env.tab("Advanced");
+  env.defer(pending.promise);
+  env.button("Edit advanced settings in Web").props.onPress();
+  env.blur();
+  pending.resolve();
+  await env.harness.settle();
+  assert.deepEqual(env.browsers, []);
+  env.harness.unmount();
 });
 
 test("service credential writes retain their critical guard until completion", async () => {

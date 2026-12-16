@@ -2567,7 +2567,7 @@ async fn catalog_pin_dispatch_check(via_node: bool) {
         if via_node {
             for priority in 0..if change == "http_fallback" { 1 } else { 2 } {
                 let node_id = uuid::Uuid::new_v4().to_string();
-                let material = crate::services::node_service::prepare_managed_credentials(
+                let material = crate::services::node_service::prepare_test_node_credentials(
                     &f.state.encryption_keys,
                     &node_id,
                     &f.owner,
@@ -2979,7 +2979,7 @@ async fn guidance_snapshot_adds_no_flag_off_turn_reads_and_empty_config_is_one_r
         "main authoring gate performs one bounded find"
     );
     commands.lock().unwrap().clear();
-    let (authoring, system_skills) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
+    let (authoring, system_skills, _) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
     assert!(!authoring && !system_skills);
     assert!(
         guidance(
@@ -3005,7 +3005,7 @@ async fn guidance_snapshot_adds_no_flag_off_turn_reads_and_empty_config_is_one_r
         .await
         .unwrap();
     commands.lock().unwrap().clear();
-    let (_, eligible) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
+    let (_, eligible, _) = guidance_flags(&db, &agent.user_id, false).await.unwrap();
     assert!(eligible);
     assert_eq!(commands.lock().unwrap().len(), 1, "one shared flag lookup");
     commands.lock().unwrap().clear();

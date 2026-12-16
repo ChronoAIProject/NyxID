@@ -7,7 +7,7 @@ const task =
 async function specialistReply(page: Page, text: string): Promise<string> {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   const sourceId = await page.evaluate((reply) => {
-    const key = "nyxagent-http-fixture-v4";
+    const key = "nyxagent-http-fixture-v5";
     const state = JSON.parse(sessionStorage.getItem(key)!);
     const agent = state.agents.find(
       (row: { kind: string }) => row.kind === "specialist",
@@ -42,7 +42,7 @@ for (const width of [1440, 390]) {
     await expect(card.getByText(task, { exact: true })).toBeVisible();
     const before = await page.evaluate(
       () =>
-        JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v4")!).rows
+        JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v5")!).rows
           .length,
     );
     await page.screenshot({
@@ -55,7 +55,7 @@ for (const width of [1440, 390]) {
       .poll(() =>
         page.evaluate(() => {
           const state = JSON.parse(
-            sessionStorage.getItem("nyxagent-http-fixture-v4")!,
+            sessionStorage.getItem("nyxagent-http-fixture-v5")!,
           );
           const id = new URL(window.location.href).searchParams.get("c");
           const row = state.rows.find(
@@ -89,7 +89,7 @@ for (const width of [1440, 390]) {
     expect(
       await page.evaluate(
         () =>
-          JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v4")!).rows
+          JSON.parse(sessionStorage.getItem("nyxagent-http-fixture-v5")!).rows
             .length,
       ),
     ).toBe(before + 1);

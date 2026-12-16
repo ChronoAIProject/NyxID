@@ -82,6 +82,7 @@ export function useAssistantUploads({
   );
   const [, setVersion] = useState(0);
   const [picking, setPicking] = useState(false);
+  const [nativePickerOpen, setNativePickerOpen] = useState(false);
   const [sourceChoices, setSourceChoices] = useState<AttachmentSourceChoice[]>();
   const [error, setError] = useLocalizedState<string>();
   const live = useRef({
@@ -354,6 +355,14 @@ export function useAssistantUploads({
       session.add(pending.files);
     }
   });
+  async function presentPicker<T>(present: () => Promise<T>) {
+    setNativePickerOpen(true);
+    try {
+      return await present();
+    } finally {
+      setNativePickerOpen(false);
+    }
+  }
   async function pick(source: "files" | "photos" | "camera" = "files") {
     if (
       current.current !== session ||
@@ -426,7 +435,9 @@ export function useAssistantUploads({
           quality: 1,
         } satisfies Parameters<typeof ImagePicker.launchImageLibraryAsync>[0];
         if (source === "camera") {
-          const permission = await ImagePicker.requestCameraPermissionsAsync();
+          const permission = await presentPicker(() =>
+            ImagePicker.requestCameraPermissionsAsync(),
+          );
           if (
             current.current !== session ||
             epoch !== getAuthEpoch() ||
@@ -441,16 +452,22 @@ export function useAssistantUploads({
                 "Camera access is off. Allow NyxID to use the camera in Settings, or choose Photos or Files.",
               ),
             );
+            setNativePickerOpen(true);
             Alert.alert(
               translateApp("Allow camera access"),
               translateApp(
                 "NyxID needs camera access to take photos to attach in chats. You can allow access in Settings.",
               ),
               [
-                { text: translateApp("Not now"), style: "cancel" },
+                {
+                  text: translateApp("Not now"),
+                  style: "cancel",
+                  onPress: () => setNativePickerOpen(false),
+                },
                 {
                   text: translateApp("Open Settings"),
                   onPress: () => {
+                    setNativePickerOpen(false);
                     if (current.current !== session || epoch !== getAuthEpoch())
                       return;
                     void Linking.openSettings().catch(() => {
@@ -467,19 +484,21 @@ export function useAssistantUploads({
                   },
                 },
               ],
+              { onDismiss: () => setNativePickerOpen(false) },
             );
             return;
           }
         }
         // The photo library picker needs access only to the chosen images.
         // Captures enter the same conversion, validation and upload session.
-        const result =
+        const result = await presentPicker(() =>
           source === "camera"
-            ? await ImagePicker.launchCameraAsync({
+            ? ImagePicker.launchCameraAsync({
                 mediaTypes: ["images"],
                 quality: 1,
               })
-            : await ImagePicker.launchImageLibraryAsync(photoOptions);
+            : ImagePicker.launchImageLibraryAsync(photoOptions),
+        );
         if (result.canceled) return;
         files = result.assets.map((asset, index) => ({
           uri: asset.uri,
@@ -536,11 +555,13 @@ export function useAssistantUploads({
           }
         }
       } else {
-        const result = await DocumentPicker.getDocumentAsync({
-          type: "*/*",
-          multiple: true,
-          copyToCacheDirectory: true,
-        });
+        const result = await presentPicker(() =>
+          DocumentPicker.getDocumentAsync({
+            type: "*/*",
+            multiple: true,
+            copyToCacheDirectory: true,
+          }),
+        );
         if (result.canceled) return;
         files = result.assets.map((asset) => ({
           uri: asset.uri,
@@ -597,6 +618,7 @@ export function useAssistantUploads({
   ) {
     if (
       pickerLock.current ||
+      nativePickerOpen ||
       sourceChoices ||
       current.current !== session ||
       pendingPicker.current ||
@@ -624,6 +646,7 @@ export function useAssistantUploads({
       },
     }));
     if (Platform.OS === "ios") {
+      setNativePickerOpen(true);
       ActionSheetIOS.showActionSheetWithOptions(
         {
           title: translateApp("Add attachments"),
@@ -637,6 +660,7 @@ export function useAssistantUploads({
           cancelButtonIndex: 3 + extra.length,
         },
         (index) => {
+          setNativePickerOpen(false);
           if (index === 0) void pick("camera");
           if (index === 1) void pick("photos");
           if (index === 2) void pick("files");
@@ -705,6 +729,7 @@ export function useAssistantUploads({
       }
     },
     picking: picking || session.restoring,
+    pickerVisible: nativePickerOpen || !!sourceChoices,
     error,
     notice: session.notice,
     pick,
