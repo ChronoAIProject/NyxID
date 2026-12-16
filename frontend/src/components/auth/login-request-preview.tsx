@@ -67,33 +67,36 @@ export function PreviewPanel({
     preview.client_timezone !== null &&
     localTimezone !== null &&
     preview.client_timezone.toLowerCase() !== localTimezone.toLowerCase();
-  const timezoneDifferences = [
-    reportedTimezoneDiffers ? "this device" : null,
-    preview.client_timezone !== null &&
-    preview.client_timezone_matches_ip === false
-      ? "IP location"
-      : null,
-  ].filter((value): value is string => value !== null);
+  const differsFromIp = preview.client_timezone !== null &&
+    preview.client_timezone_matches_ip === false;
+  const timezoneDiffers = reportedTimezoneDiffers || differsFromIp;
   const timezoneValue = preview.client_timezone
-    ? timezoneDifferences.length > 0
-      ? `${preview.client_timezone} · differs from ${timezoneDifferences.join(" and ")}`
+    ? timezoneDiffers
+      ? t(reportedTimezoneDiffers
+          ? differsFromIp
+            ? "{{zone}} · differs from this device and IP location"
+            : "{{zone}} · differs from this device"
+          : "{{zone}} · differs from IP location", { zone: preview.client_timezone })
       : preview.client_timezone
-    : "Not reported";
+    : t("Not reported");
   const location = formatVerifiedLocation(preview);
   const screenDescription = formatScreenDescription(preview);
   const originValue = initiatingOriginValue(preview);
   const appDescription =
     preview.client_app ??
-    (preview.client_kind === "unknown"
-      ? "Not identified"
-      : `${preview.client_kind[0]?.toUpperCase()}${preview.client_kind.slice(1)} client`);
+    t({
+      cli: "CLI client",
+      browser: "Browser client",
+      mobile: "Mobile client",
+      unknown: "Not identified",
+    }[preview.client_kind]);
   // Upstream's caution sentence owns one accent. Keep at most one additional
   // value tint, prioritizing the security signal over recognition details.
   const originTone: DetailValueTone = originValue ? "danger" : "default";
   const timezoneTone: DetailValueTone =
-    !originValue && timezoneDifferences.length > 0 ? "warning" : "default";
+    !originValue && timezoneDiffers ? "warning" : "default";
   const expiryTone: DetailValueTone =
-    originValue || timezoneDifferences.length > 0
+    originValue || timezoneDiffers
       ? "default"
       : expired
         ? "danger"
@@ -148,7 +151,7 @@ export function PreviewPanel({
           />
         </div>
       )}
-      {timezoneDifferences.length > 0 && (
+      {timezoneDiffers && (
         <ApprovalDetailRow
           label={t("Timezone")}
           value={timezoneValue}
@@ -195,12 +198,12 @@ export function PreviewPanel({
           />
           <ApprovalDetailRow
             label={t("Reported model")}
-            value={preview.client_model ?? "Not provided"}
+            value={preview.client_model ?? t("Not provided")}
           />
           <ApprovalDetailRow label={t("Reported client")} value={appDescription} />
           <ApprovalDetailRow
             label={t("Platform")}
-            value={preview.client_platform ?? "Not identified"}
+            value={preview.client_platform ?? t("Not identified")}
           />
           {requestedProfile && (
             <ApprovalDetailRow
@@ -212,40 +215,40 @@ export function PreviewPanel({
             label={t("Form factor")}
             value={
               preview.client_form_factor
-                ? capitalize(preview.client_form_factor)
-                : "Not reported"
+                ? t(capitalize(preview.client_form_factor))
+                : t("Not reported")
             }
           />
-          {timezoneDifferences.length === 0 && (
+          {!timezoneDiffers && (
             <ApprovalDetailRow label={t("Timezone")} value={timezoneValue} />
           )}
           <ApprovalDetailRow
             label={t("Locale")}
-            value={preview.client_locale ?? "Not reported"}
+            value={preview.client_locale ?? t("Not reported")}
           />
           <ApprovalDetailRow
             label={t("Screen")}
-            value={screenDescription ?? "Not reported"}
+            value={screenDescription ?? t("Not reported")}
           />
           <ApprovalDetailRow
             label={t("Processor")}
             value={
               preview.client_hardware_concurrency === null
-                ? "Not reported"
-                : `${preview.client_hardware_concurrency} logical processors`
+                ? t("Not reported")
+                : t("{{count}} logical processors", { count: preview.client_hardware_concurrency })
             }
           />
           <ApprovalDetailRow
             label={t("Memory")}
             value={
               preview.client_device_memory === null
-                ? "Not reported"
+                ? t("Not reported")
                 : `${preview.client_device_memory} GB`
             }
           />
           <ApprovalDetailRow
             label={t("Raw user agent")}
-            value={preview.client_user_agent ?? "Not provided"}
+            value={preview.client_user_agent ?? t("Not provided")}
             mono
           />
         </div>
@@ -264,11 +267,11 @@ function initiatingOriginValue(
     return null;
   }
   if (preview.initiating_origin_status === "mismatched") {
-    return originHost(preview.initiating_origin) ?? "Another site";
+    return originHost(preview.initiating_origin) ?? translateUi("Another site");
   }
   return preview.initiating_origin_status === "non_http"
-    ? "Non-HTTP origin"
-    : "Malformed origin";
+    ? translateUi("Non-HTTP origin")
+    : translateUi("Malformed origin");
 }
 
 function originHost(origin: string | null): string | null {
@@ -334,7 +337,7 @@ function formatScreenDescription(
   const ratio =
     preview.client_device_pixel_ratio === null
       ? ""
-      : ` at ${preview.client_device_pixel_ratio}x`;
+      : translateUi(" at {{ratio}}x", { ratio: preview.client_device_pixel_ratio });
   return `${preview.client_screen_width} x ${preview.client_screen_height} CSS px${ratio}`;
 }
 
@@ -375,7 +378,7 @@ function ApprovalDetailRow({
 
 function formatAbsoluteDateTime(value: string): string {
   const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) return "Unknown";
+  if (!Number.isFinite(timestamp)) return translateUi("Unknown");
   return new Intl.DateTimeFormat(getFormattingLocale(), {
     dateStyle: "medium",
     timeStyle: "medium",

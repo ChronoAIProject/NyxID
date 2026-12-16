@@ -1,4 +1,6 @@
 import { getFormattingLocale } from "@/lib/formatting-locale";
+import { appI18n, translate } from "@/i18n";
+import { initialLanguage, LANGUAGE_STORAGE_KEY } from "@/i18n/language";
 import {
   act,
   cleanup,
@@ -137,7 +139,167 @@ async function scope(flow: "device" | "agent-key" = "device") {
 }
 const approvals = () =>
   mocks.post.mock.calls.filter(([path]) => String(path).includes("/approve"));
+
+function requestChatServices() {
+  mocks.query += "&key_source=new&permissions=proxy&services=chrono-llm-public,llm-nyx";
+  inventory.catalog = [
+    { slug: "chrono-llm-public", name: "Chrono LLM" },
+    { slug: "llm-nyx", name: "NyxAgent" },
+  ];
+  inventory.connections = inventory.catalog.map(({ name, slug }) => ({
+    ...inventory.connections[0]!,
+    id: slug,
+    label: name,
+    catalog_service_slug: slug,
+    granted_scopes: null,
+  }));
+  inventory.options.connections = inventory.connections;
+  inventory.options.services = inventory.catalog.map(({ name, slug }) => ({
+    id: slug, name, owner_id: "user",
+  }));
+  inventory.options.keys = [];
+}
+
+describe("Agent Key consent language", () => {
+  afterEach(async () => {
+    cleanup();
+    vi.unstubAllGlobals();
+    await appI18n.changeLanguage("en");
+    localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+  });
+
+  it.each([
+    { saved: null, browser: "zh-SG", expected: "zh-CN", title: "批准智能体密钥登录" },
+    { saved: "zh-TW", browser: "en-US", expected: "zh-TW", title: "核准代理程式金鑰登入" },
+  ])("uses $expected throughout verification and review (saved $saved)", async ({
+    saved, browser, expected, title,
+  }) => {
+    if (saved) localStorage.setItem(LANGUAGE_STORAGE_KEY, saved);
+    else localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    vi.stubGlobal("navigator", { languages: [browser], language: browser });
+    expect(initialLanguage()).toBe(expected);
+    await appI18n.changeLanguage(initialLanguage());
+    mocks.auth = false;
+    mocks.config.social_providers = ["google"];
+    requestChatServices();
+    Object.assign(preview, { client_locale: "en-US", client_kind: "browser", client_form_factor: "desktop" });
+    const view = mount("agent-key");
+    await act(async () => {});
+    // Include hidden steps, request details, accessible names and help text.
+    // Only technical identifiers, brands and fixture data stay verbatim.
+    function checkCopy() {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const copy: string[] = [];
+      while (walker.nextNode()) copy.push(walker.currentNode.textContent ?? "");
+      for (const element of document.body.querySelectorAll("[aria-label], [title], [placeholder], [alt]")) {
+        for (const name of ["aria-label", "title", "placeholder", "alt"])
+          copy.push(element.getAttribute(name) ?? "");
+      }
+      const english = copy.filter((value) => /[a-z]{2,}/i.test(value.replace(
+        /NyxID|Google|workstation|ABCD-EFGH|home-agent|en-US|User-Agent|API|OpenID|IP|UTC|Chrono LLM|NyxAgent|chrono-llm-public|llm-nyx|proxy|read|write|admin|openid|profile|email|services|codex|claude-code|openclaw/g, "",
+      )));
+      expect.soft([...new Set(english)]).toEqual([]);
+    }
+    checkCopy();
+    expect.soft(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title);
+    expect.soft(screen.queryByRole("button", { name: translate("Continue with the NyxID app") })).toBeTruthy();
+    view.unmount();
+    mocks.auth = true;
+    mount("agent-key");
+    await act(async () => {});
+    await click(translate("Continue"));
+    await click(translate("Continue to approval"));
+    await click(translate("Create new Agent Key"));
+    for (const option of document.querySelectorAll("[data-consent-connection]"))
+      await act(async () => { fireEvent.click(option); });
+    checkCopy();
+    expect(approvals()).toHaveLength(0);
+  });
+
+  it("keeps an English preference over Chinese browser and requester locales", async () => {
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+    vi.stubGlobal("navigator", { languages: ["zh-CN"] });
+    Object.assign(preview, { client_locale: "zh-CN" });
+    await appI18n.changeLanguage(initialLanguage());
+    mount("agent-key");
+    await act(async () => {});
+    expect(screen.getByRole("heading", { name: "Approve Agent Key login" })).toBeVisible();
+  });
+
+  it.each(["zh-CN", "zh-TW"])("rejects a language override with localized errors in %s", async (language) => {
+    await appI18n.changeLanguage(language);
+    mocks.query += "&lang=en&show_details=1";
+    mount("agent-key");
+    await act(async () => {});
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("lang");
+    expect(alert).toHaveTextContent("show_details");
+    expect(alert).not.toHaveTextContent(/Unsupported|Invalid/);
+    expect(mocks.preview).not.toHaveBeenCalled();
+  });
+});
+
 describe("three-step device approval", () => {
+  it("tracks outstanding service choices separately from permission filters", async () => {
+    requestChatServices();
+    await scope("agent-key");
+    expect.soft(screen.getByRole("status")).toHaveTextContent("3 permission filters");
+    await click("Create new Agent Key");
+    const submit = screen.getByRole("button", { name: "Create key & approve device" });
+    const first = screen.getByRole("checkbox", { name: /Grant connection Chrono LLM/ });
+    const second = screen.getByRole("checkbox", { name: /Grant connection NyxAgent/ });
+    expect(first).not.toBeChecked();
+    expect(second).not.toBeChecked();
+    expect(submit).toBeDisabled();
+    expect.soft(submit).toHaveAccessibleDescription("Choose connections for 2 services: Chrono LLM, NyxAgent.");
+    await act(async () => { fireEvent.click(first); });
+    expect(submit).toBeDisabled();
+    expect.soft(submit).toHaveAccessibleDescription("Choose a connection for 1 service: NyxAgent.");
+    await act(async () => { fireEvent.click(second); });
+    expect(submit).toBeEnabled();
+    expect(submit).not.toHaveAccessibleDescription();
+    expect(screen.queryByText(/Choose .* for \d+ service/)).toBeNull();
+    expect(approvals()).toHaveLength(0);
+  });
+
+  it("omits a prefilled exact match from outstanding service choices", async () => {
+    requestChatServices();
+    mocks.query += "&service_permissions=chrono-llm-public::chat";
+    inventory.connections[0]!.granted_scopes = ["chat"];
+    await scope("agent-key");
+    await click("Create new Agent Key");
+    const submit = screen.getByRole("button", { name: "Create key & approve device" });
+    const prefilled = screen.getByRole("checkbox", { name: /Grant connection Chrono LLM/ });
+    const pending = screen.getByRole("checkbox", { name: /Grant connection NyxAgent/ });
+    expect(prefilled).toBeChecked();
+    expect(pending).not.toBeChecked();
+    expect(submit).toBeDisabled();
+    const prompt = "Choose a connection for 1 service: NyxAgent.";
+    expect(screen.getAllByText(prompt)).toHaveLength(2);
+    expect(submit).toHaveAccessibleDescription(prompt);
+    await act(async () => { fireEvent.click(pending); });
+    expect(submit).toBeEnabled();
+    expect(screen.queryByText(prompt)).toBeNull();
+    expect(approvals()).toHaveLength(0);
+  });
+
+  it("separates built-in read from two unreported connections in summary and rows", async () => {
+    requestChatServices();
+    await scope("agent-key");
+    await click("Create new Agent Key");
+    for (const option of screen.getAllByRole("checkbox", { name: /Grant connection/ }))
+      await act(async () => { fireEvent.click(option); });
+    expect.soft(screen.queryByText("2 connections with unreported provider access")).toBeTruthy();
+    expect.soft(screen.queryAllByText("1 extra permission")).toHaveLength(2);
+    expect(screen.getByLabelText("NyxID access")).toHaveTextContent("read");
+    for (const name of ["Chrono LLM", "NyxAgent"]) {
+      const row = screen.getByLabelText(name + " access");
+      expect.soft(row.querySelector("summary")).toHaveTextContent("1 connection with unreported provider access");
+      expect.soft(row).not.toHaveTextContent("extra permission");
+      expect(row).toHaveTextContent("Provider access not reported");
+    }
+    expect(approvals()).toHaveLength(0);
+  });
   it.each(["device", "agent-key"] as const)(
     "requires manual code entry for a code-free CLI %s link with preferences",
     async (flow) => {
@@ -301,9 +463,9 @@ describe("three-step device approval", () => {
       if (hinted) {
         expect(reset).toBeVisible();
         await click("Clear filters");
-        expect(screen.getByRole("status")).toHaveTextContent("0 selected");
+        expect(screen.getByRole("status")).toHaveTextContent("0 permission filters");
         await click("Reset to link filters");
-        expect(screen.getByRole("status")).toHaveTextContent("1 selected");
+        expect(screen.getByRole("status")).toHaveTextContent("1 permission filter");
       } else expect(reset).not.toBeInTheDocument();
     },
   );

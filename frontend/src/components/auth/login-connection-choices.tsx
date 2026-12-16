@@ -9,6 +9,7 @@ import {
   connectionOwnerLabel,
   connectionSlug,
   permissionOptions,
+  providerScopes,
   requestedGroups,
   type LoginInventory,
 } from "@/lib/login-permissions";
@@ -43,35 +44,21 @@ function loginConnectionChoices(
       const required = [
         ...(groups.get(group) ?? []),
         ...requested.service_permissions.filter((p) => !p.includes("::")),
-      ];
+      ].map((scope) => canonicalScope(group, scope));
       const constrained = groups.has(group) || required.length > 0;
       const ready = connectionReady(connection);
       const covers = connectionCovers(connection, required, requested);
-      const permissions = (connection.granted_scopes ?? []).map((scope) => {
+      const permissions = providerScopes(connection).map((scope) => {
         const option = options.find(
-          (o) => o.value === `${group}::${canonicalScope(group, scope)}`,
+          (o) => o.value === `${group}::${scope}`,
         );
         return {
           scope,
           label: option?.label ?? scope,
           description: option?.description,
-          requested: required.includes(canonicalScope(group, scope)),
         };
       });
-      const extras = permissions.filter(
-        (p) => !required.includes(canonicalScope(group, p.scope)),
-      ).length;
-      const status = !ready
-        ? "Unavailable"
-        : !connection.granted_scopes?.length
-          ? "Provider access not reported"
-          : constrained && covers
-            ? extras
-              ? `Matched + ${extras} extra${extras === 1 ? "" : "s"}`
-              : "Exact match"
-            : constrained
-              ? "Missing requested permissions"
-              : `${permissions.length} permission${permissions.length === 1 ? "" : "s"}`;
+      const extras = permissions.filter((p) => !required.includes(p.scope)).length;
       return [
         {
           service,
@@ -82,7 +69,6 @@ function loginConnectionChoices(
           covers,
           constrained,
           ready,
-          status,
         },
       ];
     })
@@ -121,7 +107,8 @@ export function LoginConnectionChoices({
           {t("Choosing a connection grants its provider permissions and keeps your NyxID sign-in.")}
         </p>
       )}
-      {choices.map(({ service, connection, permissions, ready, status, extras }) => {
+      {choices.map(({ service, connection, permissions, ready, covers, constrained, extras }) => {
+        const exact = ready && connection.granted_scopes != null && constrained && covers && !extras;
         const implied =
           selection.allowAll || selection.impliedIds.includes(service.id);
         const checked = implied || selection.selectedIds.includes(service.id);
@@ -148,9 +135,14 @@ export function LoginConnectionChoices({
                   {connection.label || service.name}
                 </span>
                 <span
-                  className={`text-10 ${status === "Exact match" ? "text-success" : "text-muted-foreground"}`}
+                  className={`text-10 ${exact ? "text-success" : "text-muted-foreground"}`}
                 >
-                  {status.startsWith("Matched +") ? t("Matched + {{count}} extra permissions", { count: extras }) : /^\d+ permissions?$/.test(status) ? t("{{count}} permissions", { count: permissions.length }) : t(status)}
+                  {!ready ? t("Unavailable")
+                    : connection.granted_scopes == null ? t("Provider access not reported")
+                    : !constrained ? t("{{count}} permissions", { count: permissions.length })
+                    : !covers ? t("Missing requested permissions")
+                    : exact ? t("Exact match")
+                    : t("Matched + {{count}} extra permissions", { count: extras })}
                 </span>
               </span>
               <span className="block break-words text-10 text-muted-foreground">

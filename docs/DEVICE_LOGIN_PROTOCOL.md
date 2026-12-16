@@ -105,6 +105,11 @@ The phone sends a staging scan to the production API using its ordinary session.
 
 ## Requester hints in `/login/device` and `/login/agent-key`
 
+Both pages use the [web language preference](MULTILINGUAL.md#choosing-a-language)
+throughout verification and access review, including when signed out. The
+requester's reported locale is a device detail. Approval links accept no
+language override.
+
 | Parameter | Accepted values / limit | Meaning |
 |---|---|---|
 | `user_code` | One valid eight-character code or prior v2 marker | Public request lookup; never sufficient authority to approve |
@@ -426,8 +431,9 @@ key or creates a new one. Approval issues an independent child credential.
 
 ## Matching and consent freshness
 
-Search edits matching filters. The selected-filter panel groups filters by
-service with counts and removable pills. Group selection uses the full group
+Search edits matching filters. The selected-filter panel counts permission
+filters independently of connection choices and groups them by service with
+removable pills. Group selection uses the full group
 during search. Enter selects the highlighted item when present. Escape returns
 focus to search, and pill removal keeps focus in the panel. Filter edits retain
 the prior draft, and the review identifies retained access and any differences
@@ -466,6 +472,12 @@ consent. New platform rows added later remain covered by the disclosed future gr
 A new draft prefills a connection only when exactly one eligible personal,
 non-node-backed exact connection exists for the requested service. Broader,
 ambiguous, unknown and node-backed connections require an explicit choice.
+The form and final action show the count and names of services still requiring
+a connection after prefill and as selections change.
+The review summary and each service row count known extra permissions separately
+from connections whose provider access is unreported. Each reported scope counts
+once per connection after alias normalization. An empty reported scope list
+has no provider permissions. An absent list means the access is unknown.
 The rows show selected connections, their effective provider permissions,
 missing requirements and optional access. Ready to approve means the draft
 passes validation and meets current filters. Customize holds filters and

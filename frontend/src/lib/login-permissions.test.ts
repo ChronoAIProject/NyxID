@@ -228,6 +228,18 @@ describe("device login permission comparisons", () => {
       [],
     );
   });
+  it("counts a canonical provider permission once per connection", () => {
+    const inventory = loginInventory();
+    const connection = inventory.connections[0]!;
+    connection.catalog_service_slug = "api-google-drive";
+    connection.granted_scopes = ["email", "https://www.googleapis.com/auth/userinfo.email"];
+    const comparison = compareKey(inventory.options.keys[0]!, {
+      permissions: ["proxy", "read"],
+      services: ["api-google-drive"],
+      service_permissions: [],
+    }, inventory);
+    expect(comparison.extras).toHaveLength(1);
+  });
   it("uses catalog slug and canonicalizes Google identity aliases only for Google", () => {
     const inventory = loginInventory();
     inventory.catalog.push({
