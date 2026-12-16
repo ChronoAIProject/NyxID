@@ -487,8 +487,96 @@ async fn proven_zero_refusal_releases_only_that_attempt_and_falls_back() {
         .unwrap();
     assert_eq!(first.len(), plan.tariff.tariff().components.len());
     assert!(first.iter().all(|r| r.released && !r.forwarded));
+    let row = state
+        .db
+        .collection::<Document>(ATTEMPTS)
+        .find_one(doc! {"state":"zero_consumption"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_i32("provider_status").unwrap(), 429);
+    assert_eq!(
+        row.get_document("provider_refusal").unwrap(),
+        &doc! {"type":"rate_limit_error","code":"rate_limit_exceeded"}
+    );
     server.verify().await;
 }
+#[tokio::test]
+async fn exhausted_routes_report_the_last_certified_refusal() {
+    for (statuses, expected) in [([403, 429], 11405), ([429, 403], 1002)] {
+        let (state, mut plan, request) = fixture(Native::Responses, false).await;
+        let mut backup = plan.routes[0].clone();
+        backup.id = uuid::Uuid::new_v4().to_string();
+        plan.routes.push(backup);
+        let server = MockServer::start().await;
+        for (priority, status) in [1, 2].into_iter().zip(statuses) {
+            let code = if status == 403 {
+                "permission_denied"
+            } else {
+                "rate_limit_exceeded"
+            };
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(json!({"error":{"code":code}})),
+                )
+                .with_priority(priority)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let runtime = Runtime::mocked(&server.uri());
+        let ctx = context(&state, &runtime, &Allowed);
+        let error = dispatch(&ctx, &plan, &request).await.err().unwrap();
+        assert_eq!(error.error_code(), expected);
+        server.verify().await;
+        state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn oversized_or_uncertified_refusals_never_grant_fallback() {
+    for (body, expected) in [
+        (
+            json!({"error":{"code":"permission_denied","message":"x".repeat(16_384)}}),
+            doc! {},
+        ),
+        (
+            json!({"error":{"code":"permission_denied","type":"a".repeat(65)}, "usage":{}}),
+            doc! {"code":"permission_denied"},
+        ),
+    ] {
+        let (state, plan, request) = fixture(Native::Responses, false).await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let runtime = Runtime::mocked(&server.uri());
+        let ctx = context(&state, &runtime, &Allowed);
+        assert!(matches!(
+            dispatch(&ctx, &plan, &request).await,
+            Err(AppError::BillingProviderUnavailable(_))
+        ));
+        let row = state
+            .db
+            .collection::<Document>(ATTEMPTS)
+            .find_one(doc! {"state":"pending_review"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get_str("reason").unwrap(),
+            "uncertified_provider_refusal"
+        );
+        assert_eq!(row.get_i32("provider_status").unwrap(), 403);
+        assert_eq!(row.get_document("provider_refusal").unwrap(), &expected);
+        server.verify().await;
+        state.db.drop().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn cooled_routes_do_not_hide_a_healthy_later_route() {
     let (state, mut plan, request) = fixture(Native::Responses, false).await;

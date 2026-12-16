@@ -103,7 +103,7 @@ impl Review {
             .map_or_else(|| UNKNOWN.into(), |s| s.to_string())
     }
 
-    fn warn(&self, reason: &'static str) {
+    fn warn(&self, reason: &'static str, refusal: Option<&refusal::Refusal<'_>>) {
         let target_kind = self
             .target_kind
             .as_deref()
@@ -123,6 +123,8 @@ impl Review {
             attempt_id = self.id(), reason, public_model = self.model(), target_kind, provider,
             streaming = %self.streaming.map_or(UNKNOWN, |s| if s { "true" } else { "false" }),
             provider_status = %self.status(),
+            route_id = refusal.map(|r| r.route_id),
+            provider_refusal = refusal.map(|r| tracing::field::display(&r.codes)),
             "platform_model_usage_pending"
         );
     }
@@ -236,11 +238,15 @@ pub(super) async fn transition(
     filter: Document,
     reason: &'static str,
     status: Option<u16>,
+    refusal: Option<&refusal::Refusal<'_>>,
 ) -> AppResult<u64> {
     let mut fields =
         doc! {"state":"pending_review","reason":reason,"updated_at":bson::DateTime::now()};
     if let Some(status) = status {
         fields.insert("provider_status", i32::from(status));
+    }
+    if let Some(refusal) = refusal {
+        fields.insert("provider_refusal", refusal.codes.clone());
     }
     let row = db.collection::<Document>(ATTEMPTS)
         .find_one_and_update(filter, doc! {"$set":fields,"$unset":{"recovery_token":""}})
@@ -250,7 +256,7 @@ pub(super) async fn transition(
     let Some(row) = row else { return Ok(0) };
     bson::from_document::<Review>(row)
         .unwrap_or_default()
-        .warn(reason);
+        .warn(reason, refusal);
     Ok(1)
 }
 

@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn review_transitions_emit_one_private_safe_warning_each() {
+fn capture_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
     let capture = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
@@ -9,8 +8,233 @@ async fn review_transitions_emit_one_private_safe_warning_each() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(capture.reopen().unwrap())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let guard = tracing::subscriber::set_default(subscriber);
     tracing::callsite::rebuild_interest_cache();
+    (capture, guard)
+}
+
+#[tokio::test]
+async fn vertex_billing_denial_is_private_and_exact() {
+    let (capture, _guard) = capture_warnings();
+    let (state, mut plan, mut request) = fixture(Native::Gemini, true).await;
+    contract_tests::upgrade(&mut plan, "gemini-4-carbon");
+    contract_tests::save(&state, &plan).await;
+    request.body["model"] = json!(plan.model.public_id);
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    let message = "Access requires an eligible paid billing account in a supported region, subject to our terms and policies.";
+    let exact = json!({"error":{"status":"PERMISSION_DENIED","message":message}});
+    let mut with_code = exact.clone();
+    with_code["error"]["code"] = json!(403);
+    let mut near_match = with_code.clone();
+    near_match["error"]["message"] = json!(format!("{message} "));
+    let mut usage = exact.clone();
+    usage["usageMetadata"] = json!({"promptTokenCount":1});
+    let mut conflicting = exact.clone();
+    conflicting["error"]["code"] = json!(429);
+    let mut unknown = exact.clone();
+    unknown["error"]["message"] = json!("private-other-message");
+    for (body, known, certified) in [
+        (exact, true, true),
+        (with_code, true, true),
+        (near_match, false, true),
+        (usage, true, false),
+        (conflicting, true, false),
+        (unknown, false, false),
+    ] {
+        let runtime = Runtime::mocked(&server.uri());
+        let ctx = context(&state, &runtime, &Allowed);
+        let mock = Mock::given(method("POST"))
+            .and(path_regex(".*:generateContent$"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(body))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let error = dispatch(&ctx, &plan, &request).await.err().unwrap();
+        let expected_state = if certified {
+            assert!(matches!(error, AppError::Forbidden(_)));
+            assert_eq!(error.error_code(), 1002);
+            assert!(
+                error
+                    .to_string()
+                    .contains("The model provider refused access to this model.")
+            );
+            assert!(!error.to_string().contains("billing"));
+            "zero_consumption"
+        } else {
+            assert!(matches!(error, AppError::BillingProviderUnavailable(_)));
+            "pending_review"
+        };
+        assert_eq!(runtime.cooldowns.lock().await.len(), usize::from(certified));
+        drop(mock);
+        let row = state
+            .db
+            .collection::<Document>(ATTEMPTS)
+            .find_one_and_delete(doc! {"state":expected_state})
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = doc! {"status":"PERMISSION_DENIED"};
+        if known {
+            expected.insert("reason", "billing_account_ineligible");
+        }
+        assert_eq!(row.get_document("provider_refusal").unwrap(), &expected);
+        let log = std::fs::read_to_string(capture.path()).unwrap();
+        let event = log
+            .lines()
+            .find(|line| line.contains(row.get_str("_id").unwrap()))
+            .unwrap();
+        assert_eq!(event.contains("billing_account_ineligible"), known);
+        assert!(!log.contains("eligible paid billing account"));
+        assert!(!row.to_string().contains("eligible paid billing account"));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn vertex_permission_refusal_records_only_codes_and_exhausts_as_forbidden() {
+    let (capture, _guard) = capture_warnings();
+    let (state, plan, mut request) = fixture(Native::Gemini, true).await;
+    request.streaming = true;
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path_regex(".*:streamGenerateContent$"))
+        .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "60").set_body_json(json!({"error":{
+            "code":403, "status":"PERMISSION_DENIED", "message":"private-message",
+            "details":[
+                {"@type":"type.googleapis.com/google.rpc.DebugInfo","reason":"IGNORE_ME"},
+                {"@type":"type.googleapis.com/google.rpc.ErrorInfo",
+                 "reason":"IAM_PERMISSION_DENIED","domain":"iam.googleapis.com",
+                 "metadata":{"permission":"private-permission","resource":"private-project"}},
+                {"@type":"type.googleapis.com/google.rpc.ErrorInfo",
+                 "reason":"BAD\nLINE","domain":"https://example.test/?token=private-url"}
+            ]
+        }})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = Runtime::mocked(&server.uri());
+    let ctx = context(&state, &runtime, &Allowed);
+    let error = dispatch(&ctx, &plan, &request).await.err().unwrap();
+    assert!(matches!(error, AppError::Forbidden(_)));
+    assert_eq!(error.status_code(), http::StatusCode::FORBIDDEN);
+    assert_eq!(error.error_code(), 1002);
+    // A fresh request with only a cooling route has no new permission refusal.
+    assert!(matches!(
+        dispatch(&ctx, &plan, &request).await,
+        Err(AppError::ServicePoolCoolingDown)
+    ));
+    let row = state
+        .db
+        .collection::<Document>(ATTEMPTS)
+        .find_one(doc! {"state":"zero_consumption"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_i32("provider_status").unwrap(), 403);
+    assert_eq!(
+        row.get_document("provider_refusal").unwrap(),
+        &doc! {
+            "status":"PERMISSION_DENIED",
+            "error_info":[{"reason":"IAM_PERMISSION_DENIED","domain":"iam.googleapis.com"}]
+        }
+    );
+    let log = std::fs::read_to_string(capture.path()).unwrap();
+    let id = row.get_str("_id").unwrap();
+    let mut events = log.lines().filter(|line| line.contains(id));
+    let event = events.next().unwrap();
+    assert!(events.next().is_none());
+    for field in [
+        "WARN",
+        "platform_model_provider_refusal",
+        &plan.model.public_id,
+        &plan.routes[0].id,
+        "provider_status=403",
+        "PERMISSION_DENIED",
+        "IAM_PERMISSION_DENIED",
+        "iam.googleapis.com",
+    ] {
+        assert!(event.contains(field));
+    }
+    for private in [
+        "private-",
+        "IGNORE_ME",
+        "BAD",
+        "test-google-token",
+        "Say hello",
+        &plan.routes[0].credential_service_id,
+        "credential_version",
+    ] {
+        assert!(!log.contains(private));
+    }
+    for private in [
+        "private-",
+        "PERMISSION_DENIED",
+        "googleapis.com",
+        &plan.routes[0].id,
+    ] {
+        assert!(!error.to_string().contains(private));
+    }
+    server.verify().await;
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn ambiguous_anthropic_refusal_keeps_codes_private_and_holds_pending() {
+    let (capture, _guard) = capture_warnings();
+    let (state, plan, request) = fixture(Native::Claude, false).await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(529).set_body_json(json!({
+            "type":"error","error":{"type":"overloaded_error","code":"sk-private-value",
+                "message":"private-message","metadata":{"code":"private-field"}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = Runtime::mocked(&server.uri());
+    let ctx = context(&state, &runtime, &Allowed);
+    assert!(matches!(
+        dispatch(&ctx, &plan, &request).await,
+        Err(AppError::BillingProviderUnavailable(_))
+    ));
+    let row = state
+        .db
+        .collection::<Document>(ATTEMPTS)
+        .find_one(doc! {"state":"pending_review"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("reason").unwrap(), "provider_refusal_ambiguous");
+    assert_eq!(
+        row.get_document("provider_refusal").unwrap(),
+        &doc! {"type":"overloaded_error"}
+    );
+    let log = std::fs::read_to_string(capture.path()).unwrap();
+    let mut events = log
+        .lines()
+        .filter(|line| line.contains(row.get_str("_id").unwrap()));
+    let event = events.next().unwrap();
+    assert!(events.next().is_none());
+    for field in [
+        "platform_model_usage_pending",
+        &plan.routes[0].id,
+        "provider_status=529",
+        "overloaded_error",
+    ] {
+        assert!(event.contains(field));
+    }
+    let page = serde_json::to_string(&list_pending(&state.db, 20, None).await.unwrap()).unwrap();
+    assert!(!page.contains("overloaded_error") && !page.contains(&plan.routes[0].id));
+    assert!(!log.contains("private-"));
+    server.verify().await;
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_transitions_emit_one_private_safe_warning_each() {
+    let (capture, _guard) = capture_warnings();
 
     for (reason, status) in [
         ("transport_ambiguous", None),
@@ -120,10 +344,12 @@ async fn review_transitions_emit_one_private_safe_warning_each() {
             .unwrap();
         assert!(details.contains(id) && details.contains(reason));
         let private = row.get_document("private_route").unwrap();
+        let refused = status.is_some_and(|s| !(200..300).contains(&s));
+        assert_eq!(event.contains(&plan.routes[0].id), refused);
+        assert!(!details.contains(&plan.routes[0].id));
         for secret in [
             "test-direct-secret",
             "private-error-marker",
-            &plan.routes[0].id,
             &plan.routes[0].credential_service_id,
             private.get_str("credential_version").unwrap(),
             &ctx.request_id,
