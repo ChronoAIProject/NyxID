@@ -123,7 +123,7 @@ Public `/health` remains process health, not a fleet-support signal.
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
 Use `serving_blockers` to diagnose the shared serving gate. For
-`billing:sandbox-raw-finance-v1`, inspect `ready`, `blockers` and `activated`.
+`billing:sandbox-raw-finance-v2`, inspect `ready`, `blockers` and `activated`.
 Raw financial work requires both strict readiness and activation. A duplicate
 replica name can stop raw finance while `serving_ready=true`. See
 [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
@@ -222,10 +222,12 @@ and missing declared names can converge after the settle period.
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
-- `billing:sandbox-raw-finance-v1` uses the strict report. Financial application,
-  delivery and marked-wallet balance publication require `ready=true` and
-  `activated=true`, including a clean declared roster. A duplicate replica name
-  stops those operations. See [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
+- `billing:sandbox-raw-finance-v2` uses the strict report. Cursor rotation,
+  shadow settlement, financial application, delivery and marked-wallet balance
+  publication require `ready=true` and `activated=true`, including a clean
+  declared roster. A cursor-only replica or a duplicate replica name blocks
+  v2 readiness. Keep raw debit disabled through the full v2 rollout. See
+  [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
 revision, validation, funding, entitlement and protocol fences remain unchanged.
