@@ -3,6 +3,7 @@
 pub(crate) mod adapters;
 pub(crate) mod certification;
 mod contract_usage;
+mod refusal;
 mod review;
 pub(crate) use review::{PendingPage, diagnostics, list_pending};
 pub(crate) mod images;
@@ -310,6 +311,7 @@ pub(crate) async fn dispatch(
     let work = async {
         let mut signatures = None;
         let mut attempts = 0;
+        let mut last_refusal = None;
         for route in &plan.routes {
             if attempts == 4 {
                 break;
@@ -345,6 +347,7 @@ pub(crate) async fn dispatch(
             // Inspect the bounded route set, but spend the attempt budget only
             // on eligible routes. Cooling routes must not hide a healthy backup.
             attempts += 1;
+            last_refusal = None;
             // Scope concurrency by project/location/model (not by credential), so
             // changing a key cannot evade the local project pressure budget.
             let resource = format!(
@@ -510,49 +513,56 @@ pub(crate) async fn dispatch(
                     ctx.billing
                         .reject_before_send(&metered, "model_connect_unsent", false)
                         .await?;
-                    complete_attempt(ctx.db, &id, "unsent").await?;
+                    complete_attempt(ctx.db, &id, "unsent", doc! {}).await?;
                     ctx.runtime.cool(health, Duration::from_secs(1)).await;
                 }
                 Err(_) => {
-                    pending(ctx.db, &id, "transport_ambiguous", None).await?;
+                    pending(ctx.db, &id, "transport_ambiguous", None, None).await?;
                     return Err(adapters::invalid_response());
                 }
-                Ok(response) if matches!(response.status().as_u16(), 401 | 403 | 429) => {
+                Ok(response) if !response.status().is_success() => {
                     let status = response.status().as_u16();
+                    let eligible = matches!(status, 401 | 403 | 429);
                     let wait = crate::services::pool_failover::parse_retry_after(
                         response.headers(),
                         Utc::now(),
                     )
                     .unwrap_or(Duration::from_secs(1));
-                    let zero = bounded_body(response, 16_384).await.is_ok_and(|body| {
-                        (!certification::family_contract(&plan.tariff.tariff().contract)
-                            || contract_usage::parse(&body).is_ok())
-                            && adapters::zero_consumption(prepared.native, status, &body)
-                    });
-                    if !zero {
-                        pending(ctx.db, &id, "uncertified_provider_refusal", Some(status)).await?;
+                    let refusal = refusal::read(
+                        response,
+                        route,
+                        prepared.native,
+                        certification::family_contract(&plan.tariff.tariff().contract),
+                    )
+                    .await;
+                    if !refusal.zero_consumption {
+                        let reason = if eligible {
+                            "uncertified_provider_refusal"
+                        } else {
+                            "provider_refusal_ambiguous"
+                        };
+                        pending(ctx.db, &id, reason, Some(status), Some(&refusal)).await?;
                         return Err(adapters::invalid_response());
                     }
+                    tracing::warn!(
+                        attempt_id = %id, public_model = %plan.model.public_id,
+                        route_id = refusal.route_id, provider_status = status,
+                        provider_refusal = %refusal.codes, "platform_model_provider_refusal"
+                    );
                     ctx.billing
                         .reject_before_send(&metered, "model_zero_consumption_refusal", false)
                         .await?;
-                    complete_attempt(ctx.db, &id, "zero_consumption").await?;
+                    complete_attempt(
+                        ctx.db, &id, "zero_consumption",
+                        doc! {"provider_status": i32::from(status), "provider_refusal": refusal.codes},
+                    ).await?;
+                    last_refusal = Some(status);
                     ctx.runtime
                         .cool(
                             health,
                             wait + Duration::from_millis(rand::random::<u64>() % 250),
                         )
                         .await;
-                }
-                Ok(response) if !response.status().is_success() => {
-                    pending(
-                        ctx.db,
-                        &id,
-                        "provider_refusal_ambiguous",
-                        Some(response.status().as_u16()),
-                    )
-                    .await?;
-                    return Err(adapters::invalid_response());
                 }
                 Ok(response) => {
                     let mime = response
@@ -570,6 +580,7 @@ pub(crate) async fn dispatch(
                             &id,
                             "invalid_content_type",
                             Some(response.status().as_u16()),
+                            None,
                         )
                         .await?;
                         return Err(adapters::invalid_response());
@@ -595,6 +606,11 @@ pub(crate) async fn dispatch(
                     });
                 }
             }
+        }
+        if last_refusal == Some(403) {
+            return Err(AppError::Forbidden(
+                "The model provider refused access to this model.".into(),
+            ));
         }
         Err(AppError::ServicePoolCoolingDown)
     };
@@ -652,12 +668,18 @@ async fn mark_dispatched(
     ).await
 }
 
-async fn complete_attempt(db: &mongodb::Database, id: &str, state: &str) -> AppResult<()> {
+async fn complete_attempt(
+    db: &mongodb::Database,
+    id: &str,
+    state: &str,
+    mut fields: Document,
+) -> AppResult<()> {
+    fields.extend(doc! {"state":state,"updated_at":bson::DateTime::now()});
     let result = db
         .collection::<Document>(ATTEMPTS)
         .update_one(
             doc! {"_id":id,"state":{"$ne":"written_off"}},
-            doc! {"$set":{"state":state,"updated_at":bson::DateTime::now()}},
+            doc! {"$set":fields},
         )
         .await?;
     if result.matched_count != 1 {
@@ -670,8 +692,16 @@ async fn pending(
     id: &str,
     reason: &'static str,
     status: Option<u16>,
+    refusal: Option<&refusal::Refusal<'_>>,
 ) -> AppResult<()> {
-    review::transition(db, doc! {"_id":id,"state":"dispatched"}, reason, status).await?;
+    review::transition(
+        db,
+        doc! {"_id":id,"state":"dispatched"},
+        reason,
+        status,
+        refusal,
+    )
+    .await?;
     db.collection::<Document>("usage_meter")
         .update_many(
             doc! {"billing_request_id":id,"quantity":bson::Bson::Null,"released":false},
@@ -890,6 +920,7 @@ pub(crate) async fn consume(
                 &id,
                 "missing_or_invalid_final_evidence",
                 Some(status),
+                None,
             )
             .await?;
             return Err(error);
@@ -903,7 +934,7 @@ pub(crate) async fn consume(
     let usage = match plan.tariff.usage(&evidence) {
         Ok(v) => v,
         Err(error) => {
-            pending(ctx.db, &id, "invalid_usage_contract", Some(status)).await?;
+            pending(ctx.db, &id, "invalid_usage_contract", Some(status), None).await?;
             return Err(
                 if certification::family_contract(&plan.tariff.tariff().contract) {
                     adapters::invalid_response()
@@ -916,7 +947,7 @@ pub(crate) async fn consume(
     ctx.billing
         .settle_deferred(&metered, usage, None, Some(plan.model.public_id.clone()))
         .await?;
-    complete_attempt(ctx.db, &id, "evidence_saved").await?;
+    complete_attempt(ctx.db, &id, "evidence_saved", doc! {}).await?;
     if sender.is_some()
         && (delivery.is_none()
             || ctx.cancel.is_cancelled()
@@ -1063,7 +1094,7 @@ pub(crate) async fn recover(db: &mongodb::Database) -> AppResult<u64> {
                         doc! {"$set":{"last_error":"model_usage_pending"}},
                     )
                     .await?;
-                return review::transition(db,fence,"executor_lost",None).await;
+                return review::transition(db,fence,"executor_lost",None,None).await;
             }
             let result = db
                 .collection::<Document>(ATTEMPTS)
