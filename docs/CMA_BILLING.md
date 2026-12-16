@@ -221,10 +221,13 @@ See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ### Investigating held settlement
 
-Each validated held event stores the current fact's internal `hold_reason`.
-The worker replaces it on retry and clears it when the fact cursor advances or
-the event finishes. Each process logs the first hold and then at most one
-warning per reason every five minutes. Logs include the reason, fact index
+An upgraded worker stores the current fact's internal `hold_reason` on each
+validated held event. It replaces the reason on a failed retry and clears it
+when the fact cursor advances or the event finishes. Older replicas leave the
+field untouched. During a mixed rollout or after a rollback, a row can show the
+previous fact's reason until an upgraded replica retries the event. Each process
+logs the first hold and then at most one warning per reason every five minutes.
+Logs include the reason, fact index
 and any canonical stream and event IDs. Each reconciliation worker warns on
 the first application sweep failure and again if its text changes or five
 minutes elapse. The warning limit persists across successful application passes.
