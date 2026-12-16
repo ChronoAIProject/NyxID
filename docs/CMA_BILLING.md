@@ -258,9 +258,9 @@ original start or the pinned epoch for a correction.
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
 | `lineage_invalid` | Verify the predecessor heads and applications, their epoch, and the original price and provider references. |
 | `fleet_unready` | Restore strict fleet readiness and activation. |
-| `provider_unproven` | Check the wallet and subscription binding, provider prices, and tax proof. |
+| `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
-| `internal_retry` | Check service and database health. Investigate persistent failures and proof drift. |
+| `internal_retry` | Check service and database health, fail-closed billing, and CMA catalog service resolution. Check for authority changes since proof, including an inactive or deleting owner, a fenced producer, an inactive catalog service, or changed owner resolution. Investigate persistent failures and proof drift. |
 
 Restore genuine evidence or service readiness and let the worker retry.
 Verify cursor progress and exactly-once financial effects or shadow application.

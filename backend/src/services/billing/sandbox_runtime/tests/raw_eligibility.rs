@@ -17,7 +17,7 @@ use crate::{
         security_replica::COLLECTION_NAME as REPLICAS,
     },
     services::{
-        billing::sandbox_usage::{self, Error, contract::digest},
+        billing::sandbox_usage::{self, Error, contract::digest, hold::Reason},
         feature_flag_service::{
             BILLING_FLAG_KEY, CMA_SANDBOX_BILLING_FLAG_KEY, FlagTarget, set_platform_override,
         },
@@ -224,15 +224,30 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
     accept_statement(&f, &producer, &completeness_statement(&event, &bytes)).await;
     let event_id = event["event_id"].as_str().unwrap();
 
-    for entitlement in [
-        EntitlementProof::Missing,
-        EntitlementProof::TimedOut,
-        EntitlementProof::FleetUndrained,
-        EntitlementProof::DisableRollout(BILLING_FLAG_KEY),
-        EntitlementProof::DisableRollout(CMA_SANDBOX_BILLING_FLAG_KEY),
-        EntitlementProof::ReplacePrepaidPolicy,
-        EntitlementProof::InsertApplicableEpoch,
-        EntitlementProof::SuspendBeforeCommit,
+    for (entitlement, reason) in [
+        (EntitlementProof::Missing, Reason::DebitIneligible),
+        (EntitlementProof::TimedOut, Reason::ProviderUnproven),
+        (EntitlementProof::FleetUndrained, Reason::FleetUnready),
+        (
+            EntitlementProof::DisableRollout(BILLING_FLAG_KEY),
+            Reason::DebitIneligible,
+        ),
+        (
+            EntitlementProof::DisableRollout(CMA_SANDBOX_BILLING_FLAG_KEY),
+            Reason::DebitIneligible,
+        ),
+        (
+            EntitlementProof::ReplacePrepaidPolicy,
+            Reason::InternalRetry,
+        ),
+        (
+            EntitlementProof::InsertApplicableEpoch,
+            Reason::InternalRetry,
+        ),
+        (
+            EntitlementProof::SuspendBeforeCommit,
+            Reason::DebitIneligible,
+        ),
     ] {
         f.db.collection::<Document>(REPLICAS)
             .update_one(doc! {"_id":"test-process"}, doc! {"$set":{"drained":true}})
@@ -250,6 +265,7 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
         ));
         let held = raw_event_status(&f.db.collection(EVENTS), event_id).await;
         SettlementState::assert_receipt_held(&prior, &held);
+        assert_eq!(held.hold_reason.as_deref(), Some(reason.as_str()));
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
         if matches!(entitlement, EntitlementProof::SuspendBeforeCommit) {
             before.wallet.insert("suspended", true);

@@ -1,6 +1,7 @@
 use mongodb::Database;
 
 use crate::{
+    errors::AppError,
     models::{credits::Credits, user::User},
     services::billing::{
         BillingService,
@@ -45,7 +46,13 @@ impl BillingService {
                 CMA_SLUG,
                 receipt_id.to_owned(),
             );
-            require_sandbox_entitlement(lago, &target.subscription_id, &context).await?;
+            let entitlement =
+                require_sandbox_entitlement(lago, &target.subscription_id, &context).await;
+            let reason = match &entitlement {
+                Err(AppError::PlanEntitlementRequired(_)) => Reason::DebitIneligible,
+                _ => Reason::ProviderUnproven,
+            };
+            entitlement.hold(reason)?;
             Ok(proof.prepaid.buffer)
         }
         .await

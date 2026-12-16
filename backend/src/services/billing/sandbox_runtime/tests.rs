@@ -16,6 +16,7 @@ struct Provider {
     plan: String,
     rates: Mutex<Vec<PlanRate>>,
     available: AtomicBool,
+    tax_available: AtomicBool,
     lost_ack: AtomicBool,
     balance_readback: AtomicBool,
     attempts: AtomicUsize,
@@ -123,6 +124,9 @@ impl LagoApi for Provider {
         }])
     }
     async fn tax_config(&self, _: &str, _: &str) -> AppResult<LagoTaxConfig> {
+        if !self.tax_available.load(Ordering::SeqCst) {
+            return Err(unavailable("Tax read unavailable in this fixture"));
+        }
         Ok(super::super::taxes::zero_config())
     }
     async fn verify_sandbox_wallet(&self, customer_id: &str, wallet_id: &str) -> AppResult<()> {
@@ -274,6 +278,7 @@ async fn fixture(name: &str) -> Fixture {
         plan: config.lago_plan_code.clone(),
         rates: Mutex::new(rates),
         available: AtomicBool::new(true),
+        tax_available: AtomicBool::new(true),
         lost_ack: AtomicBool::new(false),
         balance_readback: AtomicBool::new(false),
         attempts: AtomicUsize::new(0),
