@@ -286,6 +286,13 @@ export function connectionCovers(
     )
   );
 }
+function effectiveNyxidScopes(permissions: string[]) {
+  const scopes = new Set(["read", ...permissions]);
+  if (scopes.has("admin")) scopes.add("write");
+  if (scopes.delete("proxy:*")) scopes.add("proxy");
+  return scopes;
+}
+
 export function compareKey(
   key: AgentKeySummary,
   requested: RequestedPermissions,
@@ -296,19 +303,17 @@ export function compareKey(
   );
   const matched: AccessEntry[] = [],
     extras: AccessEntry[] = [];
-  // Read is implicit for API keys; admin implies management write, not provider scopes.
-  const scopes = new Set(["read", ...key.scopes.split(/\s+/).filter(Boolean)]);
-  if (scopes.has("admin")) scopes.add("write");
-  if (scopes.delete("proxy:*")) scopes.add("proxy");
-  if (
-    (requested.services.length || requested.service_permissions.length) &&
-    !scopes.has("proxy")
-  )
-    missing.push("NyxID proxy permission is required to use services");
+  const scopes = effectiveNyxidScopes(key.scopes.split(/\s+/).filter(Boolean));
+  const required = effectiveNyxidScopes(requested.permissions);
+  if (requested.services.length || requested.service_permissions.length) {
+    required.add("proxy");
+    if (!scopes.has("proxy"))
+      missing.push("NyxID proxy permission is required to use services");
+  }
   for (const scope of requested.permissions)
     if (!scopes.has(scope)) missing.push(`NyxID · ${scope}`);
   for (const scope of scopes)
-    (requested.permissions.includes(scope) ? matched : extras).push({
+    (required.has(scope) ? matched : extras).push({
       group: "nyxid",
       service: "NyxID",
       label: scope,

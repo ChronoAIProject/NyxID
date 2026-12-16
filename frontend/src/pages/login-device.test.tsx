@@ -216,6 +216,28 @@ describe("Agent Key consent language", () => {
     expect(approvals()).toHaveLength(0);
   });
 
+  it.each([
+    ["en", "Choose connections for 3 services: GitHub OAuth, Google API, and Notion."],
+    ["zh-CN", "请为 3 个服务选择连接：GitHub OAuth、Google API和Notion。"],
+    ["zh-TW", "請為 3 個服務選擇連線：GitHub OAuth、Google API和Notion。"],
+  ])("separates outstanding service names in %s", async (language, prompt) => {
+    await appI18n.changeLanguage(language);
+    mocks.query += "&key_source=new&services=api-github,api-google,api-notion";
+    inventory.catalog = [
+      { slug: "api-github", name: "GitHub OAuth" },
+      { slug: "api-google", name: "Google API" },
+      { slug: "api-notion", name: "Notion" },
+    ];
+    mount("agent-key");
+    await act(async () => {});
+    await click(translate("Continue"));
+    await click(translate("Continue to approval"));
+    await click(translate("Create new Agent Key"));
+    expect(screen.getByRole("button", { name: translate("Create key & approve device") }))
+      .toHaveAccessibleDescription(prompt);
+    expect(screen.getAllByText(prompt)).toHaveLength(2);
+  });
+
   it("keeps an English preference over Chinese browser and requester locales", async () => {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     vi.stubGlobal("navigator", { languages: ["zh-CN"] });
@@ -251,7 +273,7 @@ describe("three-step device approval", () => {
     expect(first).not.toBeChecked();
     expect(second).not.toBeChecked();
     expect(submit).toBeDisabled();
-    expect.soft(submit).toHaveAccessibleDescription("Choose connections for 2 services: Chrono LLM, NyxAgent.");
+    expect.soft(submit).toHaveAccessibleDescription("Choose connections for 2 services: Chrono LLM and NyxAgent.");
     await act(async () => { fireEvent.click(first); });
     expect(submit).toBeDisabled();
     expect.soft(submit).toHaveAccessibleDescription("Choose a connection for 1 service: NyxAgent.");
@@ -283,6 +305,36 @@ describe("three-step device approval", () => {
     expect(approvals()).toHaveLength(0);
   });
 
+  it("shows built-in read and required proxy without extras for a services-only draft", async () => {
+    mocks.query += "&key_source=new&services=github";
+    inventory.connections[0]!.granted_scopes = [];
+    await scope("agent-key");
+    await click("Create new Agent Key");
+    const row = screen.getByLabelText("NyxID access");
+    expect(row).toHaveTextContent("read");
+    expect(row).toHaveTextContent("proxy");
+    expect.soft(screen.queryAllByText(/extra permission/)).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: /Grant connection GitHub/ }));
+    });
+    expect(screen.queryAllByText(/extra permission/)).toHaveLength(0);
+    expect(approvals()).toHaveLength(0);
+  });
+
+  it("counts only write as extra in the existing key picker, summary and NyxID row", async () => {
+    mocks.query += "&services=github";
+    inventory.connections[0]!.granted_scopes = [];
+    inventory.options.keys[0]!.scopes = "read proxy write";
+    await scope("agent-key");
+    expect.soft(screen.getByRole("button", { name: "Reader" })).toHaveTextContent("1 extra permission");
+    await click("Reader");
+    expect(screen.getAllByText("1 extra permission")).toHaveLength(2);
+    const row = screen.getByLabelText("NyxID access");
+    expect(row.querySelector("summary")).toHaveTextContent("1 extra permission");
+    expect(within(row).getAllByRole("listitem").map((item) => item.textContent))
+      .toEqual(["read", "proxy", "write"]);
+  });
+
   it("separates built-in read from two unreported connections in summary and rows", async () => {
     requestChatServices();
     await scope("agent-key");
@@ -290,7 +342,7 @@ describe("three-step device approval", () => {
     for (const option of screen.getAllByRole("checkbox", { name: /Grant connection/ }))
       await act(async () => { fireEvent.click(option); });
     expect.soft(screen.queryByText("2 connections with unreported provider access")).toBeTruthy();
-    expect.soft(screen.queryAllByText("1 extra permission")).toHaveLength(2);
+    expect.soft(screen.queryAllByText(/extra permission/)).toHaveLength(0);
     expect(screen.getByLabelText("NyxID access")).toHaveTextContent("read");
     for (const name of ["Chrono LLM", "NyxAgent"]) {
       const row = screen.getByLabelText(name + " access");
