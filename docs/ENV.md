@@ -465,7 +465,8 @@ CAE notification intents commit with revocation; receiver outages never block or
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RATE_LIMIT_PER_SECOND` | `10` | Cluster-wide sustained request rate |
-| `RATE_LIMIT_BURST` | `30` | Cluster-wide burst capacity and per-IP limit |
+| `RATE_LIMIT_BURST` | `30` | Cluster-wide burst capacity and default per-IP limit |
+| `RATE_LIMIT_PER_IP_PER_SECOND` | `RATE_LIMIT_BURST` | Maximum requests per client IP in each fixed one-second window. Accepts a positive `u32`. Unset, invalid or zero values use the configured burst capacity. |
 | `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND` | `0` | Sustained requests/second per user for each platform-credentialed service. Defaults to `0` (disabled): enabling a cap on a shared credential is a deliberate operator decision taken after observing real traffic, so it never arrives with a deploy. |
 | `PLATFORM_SERVICE_RATE_LIMIT_BURST` | `10` | Burst capacity per user for each platform-credentialed service. |
 | `PLATFORM_REQUIRE_OPERATION_POLICY` | `false` | Initially false. The first true process observation persists a sticky platform-policy cutover marker before serving. Actor-addressed master credentials then require durable activation and live observed support; roster/drain declarations are advisory, with this env true locally and on every live generation, plus explicit policies on the conservative inventory of active master-capable catalog rows. Missing policy blocks readiness; an explicit empty policy is distinct and denies all operations. Expired siblings or changing this env to false do not undo cutover. See [activation and maintenance recovery](SECURITY_ROLLOUT_READINESS.md). Server-chosen surfaces retain their separate policy contract. |
