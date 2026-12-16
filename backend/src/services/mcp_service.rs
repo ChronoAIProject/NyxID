@@ -1544,7 +1544,11 @@ async fn load_user_tools_with_grants(
     // Phase 2: Load UserService tools (personal + org-shared)
     // -----------------------------------------------------------------------
 
-    let (all_user_services, shadowed_connections) = load_callable_user_services(
+    let CallableUserServices {
+        selected: all_user_services,
+        shadowed_connections,
+        catalogs,
+    } = load_callable_user_services(
         db,
         node_ws_manager,
         user_id,
@@ -1691,20 +1695,6 @@ async fn load_user_tools_with_grants(
     endpoint_service_ids.sort_unstable();
     endpoint_service_ids.dedup();
 
-    let catalog_policy_services: Vec<DownstreamService> = if endpoint_service_ids.is_empty() {
-        Vec::new()
-    } else {
-        db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
-            .find(doc! { "_id": { "$in": &endpoint_service_ids } })
-            .await?
-            .try_collect()
-            .await?
-    };
-    let catalog_policy_by_id: HashMap<&str, &DownstreamService> = catalog_policy_services
-        .iter()
-        .map(|service| (service.id.as_str(), service))
-        .collect();
-
     let all_endpoints: Vec<ServiceEndpoint> = if endpoint_service_ids.is_empty() {
         vec![]
     } else {
@@ -1780,7 +1770,7 @@ async fn load_user_tools_with_grants(
         let catalog_policy = us
             .catalog_service_id
             .as_deref()
-            .and_then(|id| catalog_policy_by_id.get(id).copied());
+            .and_then(|id| catalogs.get(id));
         // Hidden model infrastructure must not leak through ordinary tools or
         // unavailable-connection diagnostics, even for stale own-key bindings.
         if catalog_policy.is_some_and(crate::services::platform_key_service::model_only) {
@@ -2390,6 +2380,13 @@ struct ResolvedUserService {
     executable: bool,
 }
 
+struct CallableUserServices {
+    selected: Vec<ResolvedUserService>,
+    shadowed_connections: usize,
+    // Classification and tool projection share the same live rows for this load.
+    catalogs: HashMap<String, DownstreamService>,
+}
+
 /// Load all callable UserServices for the user: personal + org-shared (where
 /// the membership allows proxy access). Filters out services with unsatisfied
 /// credentials unless they are node-routed with an online node.
@@ -2401,7 +2398,7 @@ async fn load_callable_user_services(
     node_scope: NodeScope<'_>,
     grants: &crate::services::platform_key_service::OwnerGrants,
     options: &UserToolLoadOptions<'_, '_>,
-) -> AppResult<(Vec<ResolvedUserService>, usize)> {
+) -> AppResult<CallableUserServices> {
     let providers = options.providers;
     let service_scope = options.service_scope;
     // -- Personal services --
@@ -2509,8 +2506,7 @@ async fn load_callable_user_services(
             .try_collect()
             .await?
     };
-    let catalog_map: HashMap<&str, &DownstreamService> =
-        catalogs.iter().map(|c| (c.id.as_str(), c)).collect();
+    let catalog_map: HashMap<_, _> = catalogs.into_iter().map(|c| (c.id.clone(), c)).collect();
 
     // Batch-load active API keys
     all_api_key_ids.sort_unstable();
@@ -2727,7 +2723,11 @@ async fn load_callable_user_services(
     if !include_non_executable {
         selected.retain(|candidate| candidate.executable);
     }
-    Ok((selected, shadowed_connections))
+    Ok(CallableUserServices {
+        selected,
+        shadowed_connections,
+        catalogs: catalog_map,
+    })
 }
 
 struct CredentialClassification {
@@ -2745,7 +2745,7 @@ struct CredentialClassification {
 fn platform_credential_classification(
     service: &UserService,
     principal: &str,
-    catalogs: &HashMap<&str, &DownstreamService>,
+    catalogs: &HashMap<String, DownstreamService>,
     providers: &HashMap<String, crate::models::provider_config::ProviderConfig>,
     grants: &crate::services::platform_key_service::OwnerGrants,
 ) -> Option<CredentialClassification> {
@@ -13493,7 +13493,7 @@ mod tests {
             authorization_targets: None,
         };
 
-        let (visible_while_disabled, _) = load_callable_user_services(
+        let visible_while_disabled = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -13504,8 +13504,8 @@ mod tests {
         )
         .await
         .expect("load member-callable services");
-        assert_eq!(visible_while_disabled.len(), 1);
-        assert_eq!(visible_while_disabled[0].service.id, service_id);
+        assert_eq!(visible_while_disabled.selected.len(), 1);
+        assert_eq!(visible_while_disabled.selected[0].service.id, service_id);
 
         db.collection::<UserService>(USER_SERVICES)
             .update_one(
@@ -13515,7 +13515,7 @@ mod tests {
             .await
             .expect("enable admin-only policy");
 
-        let (hidden_while_enabled, _) = load_callable_user_services(
+        let hidden_while_enabled = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -13528,7 +13528,7 @@ mod tests {
         .expect("reload member-callable services after enabling policy");
 
         assert!(
-            hidden_while_enabled.is_empty(),
+            hidden_while_enabled.selected.is_empty(),
             "admin-only org services must not be advertised as callable to regular members"
         );
 
@@ -13540,7 +13540,7 @@ mod tests {
             .await
             .expect("disable admin-only policy");
 
-        let (visible_again, _) = load_callable_user_services(
+        let visible_again = load_callable_user_services(
             &db,
             &NodeWsManager::new(30, 100),
             &member_id,
@@ -13551,8 +13551,8 @@ mod tests {
         )
         .await
         .expect("reload member-callable services after disabling policy");
-        assert_eq!(visible_again.len(), 1);
-        assert_eq!(visible_again[0].service.id, service_id);
+        assert_eq!(visible_again.selected.len(), 1);
+        assert_eq!(visible_again.selected[0].service.id, service_id);
     }
 
     #[tokio::test]

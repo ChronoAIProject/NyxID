@@ -158,6 +158,26 @@ struct ChainTail {
     entry_hash: String,
 }
 
+#[derive(serde::Deserialize)]
+struct AppendTail {
+    seq: Option<i64>,
+    entry_hash: Option<String>,
+}
+
+// Read the predecessor inside the caller's transaction on every attempt.
+// Duplicate recovery and verification still need the complete audit entry.
+async fn append_tail(
+    db: &mongodb::Database,
+    session: &mut mongodb::ClientSession,
+) -> mongodb::error::Result<Option<AppendTail>> {
+    db.collection::<AppendTail>(AUDIT_LOG)
+        .find_one(doc! { "seq": { "$exists": true } })
+        .sort(doc! { "seq": -1 })
+        .projection(doc! { "_id": 0, "seq": 1, "entry_hash": 1 })
+        .session(session)
+        .await
+}
+
 pub fn compute_entry_hash(entry: &AuditLog, key: &[u8]) -> AppResult<String> {
     let canonical = canonical_audit_bytes(entry)?;
     Ok(hmac_sha256_hex(key, &canonical))
@@ -214,11 +234,7 @@ async fn append_serialized(
             .write_concern(mongodb::options::WriteConcern::majority())
             .await?;
         let attempt_result = async {
-            let tail = collection
-                .find_one(doc! {"seq": {"$exists": true}})
-                .sort(doc! {"seq": -1})
-                .session(&mut session)
-                .await?;
+            let tail = append_tail(db, &mut session).await?;
             let tail = tail.and_then(|row| {
                 Some(ChainTail {
                     seq: row.seq?,
@@ -284,11 +300,7 @@ pub async fn append_chained_entry_in_session(
     key: &[u8],
 ) -> AppResult<()> {
     let collection = db.collection::<AuditLog>(AUDIT_LOG);
-    let tail = collection
-        .find_one(doc! {"seq": {"$exists": true}})
-        .sort(doc! {"seq": -1})
-        .session(&mut *session)
-        .await?;
+    let tail = append_tail(db, session).await?;
     let (seq, hash) = match tail {
         Some(tail) => (
             tail.seq.unwrap_or(0) + 1,
