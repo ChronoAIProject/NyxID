@@ -251,29 +251,10 @@ pub async fn get_llm_status(
     Ok(LlmStatusResponse {
         providers: statuses,
         gateway_url: format!("{base}/api/v1/llm/gateway/v1"),
-        // L-3: This list is derived from resolve_provider_for_model() above.
-        // Update both when adding new providers or model families.
-        supported_models: vec![
-            "gpt-*".to_string(),
-            "o1-*".to_string(),
-            "o3-*".to_string(),
-            "o4-*".to_string(),
-            "chatgpt-*".to_string(),
-            "claude-*".to_string(),
-            "gemini-*".to_string(),
-            "mistral-*".to_string(),
-            "codestral-*".to_string(),
-            "pixtral-*".to_string(),
-            "ministral-*".to_string(),
-            "open-mistral-*".to_string(),
-            "devstral-*".to_string(),
-            "magistral-*".to_string(),
-            "command-*".to_string(),
-            "embed-*".to_string(),
-            "rerank-*".to_string(),
-            "deepseek-*".to_string(),
-            "grok-*".to_string(),
-        ],
+        supported_models: MODEL_FAMILIES
+            .iter()
+            .map(|(prefix, _)| format!("{prefix}*"))
+            .collect(),
     })
 }
 
@@ -409,46 +390,131 @@ fn build_llm_service_filter(provider_config_id: Option<&str>) -> mongodb::bson::
 // Model-to-provider resolution (Phase 3)
 // ---------------------------------------------------------------------------
 
-/// Determine which provider to route to based on the model name.
-///
-/// L-5: This uses hardcoded prefix matching. Adding a new provider requires
-/// modifying this function. A future improvement could store model prefixes
-/// in the database alongside provider configs for a data-driven approach.
-pub fn resolve_provider_for_model(model: &str) -> Option<&'static str> {
-    let model_lower = model.to_lowercase();
+// In /llm/status display order. Only ordinary model routes use this registry.
+const MODEL_FAMILIES: &[(&str, &str)] = &[
+    ("gpt-", "openai"),
+    ("o1-", "openai"),
+    ("o3-", "openai"),
+    ("o4-", "openai"),
+    ("chatgpt-", "openai"),
+    ("claude-", "anthropic"),
+    ("gemini-", "google-ai"),
+    ("mistral-", "mistral"),
+    ("codestral-", "mistral"),
+    ("pixtral-", "mistral"),
+    ("ministral-", "mistral"),
+    ("open-mistral-", "mistral"),
+    ("devstral-", "mistral"),
+    ("magistral-", "mistral"),
+    ("command-", "cohere"),
+    ("embed-", "cohere"),
+    ("rerank-", "cohere"),
+    ("deepseek-", "deepseek"),
+    ("grok-", "xai"),
+];
 
-    if model_lower.starts_with("gpt-")
-        || model_lower.starts_with("o1-")
-        || model_lower.starts_with("o3-")
-        || model_lower.starts_with("o4-")
-        || model_lower.starts_with("chatgpt-")
-    {
-        Some("openai")
-    } else if model_lower.starts_with("claude-") {
-        Some("anthropic")
-    } else if model_lower.starts_with("gemini-") {
-        Some("google-ai")
-    } else if model_lower.starts_with("mistral-")
-        || model_lower.starts_with("codestral-")
-        || model_lower.starts_with("pixtral-")
-        || model_lower.starts_with("ministral-")
-        || model_lower.starts_with("open-mistral-")
-        || model_lower.starts_with("devstral-")
-        || model_lower.starts_with("magistral-")
-    {
-        Some("mistral")
-    } else if model_lower.starts_with("command-")
-        || model_lower.starts_with("embed-")
-        || model_lower.starts_with("rerank-")
-    {
-        Some("cohere")
-    } else if model_lower.starts_with("grok-") {
-        Some("xai")
-    } else if model_lower.starts_with("deepseek-") {
-        Some("deepseek")
-    } else {
-        None
+pub fn resolve_provider_for_model(model: &str) -> Option<&'static str> {
+    let lower = model.to_lowercase();
+    MODEL_FAMILIES
+        .iter()
+        .find_map(|&(prefix, provider)| lower.starts_with(prefix).then_some(provider))
+}
+
+pub(crate) fn provider_candidates(primary: &str) -> Vec<&str> {
+    match primary {
+        "openai" => vec![primary, "openai-codex"],
+        _ => vec![primary],
     }
+}
+
+pub(crate) type ProviderSelection = (String, Option<Box<DownstreamService>>);
+
+/// Try primary slug, then fall back to openai-codex for OpenAI models.
+pub(crate) async fn resolve_provider_slug_with_fallback(
+    db: &mongodb::Database,
+    user_id: &str,
+    primary_slug: &str,
+) -> AppResult<ProviderSelection> {
+    // Both candidates share one provider batch and one owner-grant snapshot.
+    let candidate_slugs = provider_candidates(primary_slug);
+    let fallback_slug = candidate_slugs.get(1).copied();
+    let providers: Vec<ProviderConfig> = db
+        .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+        .find(doc! { "slug": { "$in": candidate_slugs }, "is_active": true })
+        .await?
+        .try_collect()
+        .await?;
+    let primary_provider = providers.iter().find(|p| p.slug == primary_slug);
+    let mut primary_service = None;
+    if let Some(provider) = primary_provider
+        && let Ok(service) = resolve_llm_service_for_provider(db, provider).await
+    {
+        let grants =
+            crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id)
+                .await?;
+        if crate::services::platform_key_service::available_with_grants(
+            &service,
+            Some(provider),
+            user_id,
+            &grants,
+        ) {
+            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
+        }
+        // A new-path BYOK connection may not have a legacy provider token.
+        if crate::services::user_service_service::has_active_catalog_connection(
+            db,
+            user_id,
+            &service.id,
+        )
+        .await?
+        {
+            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
+        }
+        primary_service = Some(Box::new(service));
+    }
+
+    // Only presence matters for routing. Credential resolution reads the
+    // selected provider's token independently at dispatch.
+    #[derive(serde::Deserialize)]
+    struct ConnectedProvider {
+        provider_config_id: String,
+    }
+    let fallback = providers
+        .iter()
+        .find(|p| Some(p.slug.as_str()) == fallback_slug);
+    let candidates = [primary_provider, fallback];
+    let ids: Vec<_> = candidates.iter().flatten().map(|p| &p.id).collect();
+    if !ids.is_empty() {
+        let connected: Vec<ConnectedProvider> = db
+            .collection::<ConnectedProvider>(USER_PROVIDER_TOKENS)
+            .find(doc! {
+                "user_id": user_id,
+                "provider_config_id": {"$in":ids},
+                "status": { "$in": ["active", "expired"] },
+            })
+            .projection(doc! {"_id":0,"provider_config_id":1})
+            .await?
+            .try_collect()
+            .await?;
+        for provider in candidates.into_iter().flatten() {
+            if connected
+                .iter()
+                .any(|token| token.provider_config_id == provider.id)
+            {
+                let selected = if provider.slug == primary_slug {
+                    primary_service
+                } else {
+                    None
+                };
+                return Ok((provider.slug.clone(), selected));
+            }
+        }
+    }
+
+    // Neither primary nor fallback available
+    Err(AppError::BadRequest(format!(
+        "Provider '{primary_slug}' not connected. Connect at /providers."
+    )))
 }
 
 // ---------------------------------------------------------------------------
