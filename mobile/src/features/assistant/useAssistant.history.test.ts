@@ -680,40 +680,63 @@ async function openStream(context: test.TestContext) {
   return { ...x, sending, delta, subscription, signal, posts: () => posts, text: () => liveReplyText(x.h.flush().live!) };
 }
 
-test("an accepted Stop keeps the reader open for the cancelled completion", async (context) => {
-  let emit!: Parameters<typeof streamAssistantTurn>[1];
-  let signal!: AbortSignal;
-  const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
-    emit = onEvent;
-    signal = controller.signal;
-    admitted?.(CHAT, "live-turn");
-    await x.terminal.promise;
-  } });
-  context.after(() => x.h.unmount());
-  x.request(0).pending.resolve(savedHistory());
-  await x.h.settle();
-  const sending = x.h.value().send("Question");
-  emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
-  const stopping = x.h.flush().stop();
-  await x.h.settle();
-  const saved = savedHistory();
-  saved.messages.push({
-    ...saved.messages.at(-1)!, id: "cancelled-reply", role: "assistant", turn_id: "live-turn",
-    status: "failed", error_code: "cancelled", text: "",
+for (const outcome of ["saved cancellation", "live cancellation", "connection loss"] as const) {
+  test(`an accepted Stop handles ${outcome} through the reply reader`, async (context) => {
+    let emit!: Parameters<typeof streamAssistantTurn>[1];
+    let signal!: AbortSignal;
+    const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
+      emit = onEvent;
+      signal = controller.signal;
+      admitted?.(CHAT, "live-turn");
+      signal.addEventListener("abort", () => x.terminal.reject(new Error("Reader aborted")), { once: true });
+      await x.terminal.promise;
+    } });
+    context.after(() => x.h.unmount());
+    x.request(0).pending.resolve(savedHistory());
+    await x.h.settle();
+    const sending = x.h.value().send("Question");
+    emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
+    const stopping = x.h.flush().stop();
+    await x.h.settle();
+    const running = savedHistory();
+    running.conversation.active_turn = {
+      turn_id: "live-turn", started_at: DATE, activities: [], attachments: [],
+    };
+    const saved = savedHistory();
+    saved.messages.push({
+      ...saved.messages.at(-1)!, id: "cancelled-reply", role: "assistant", turn_id: "live-turn",
+      status: "failed", error_code: "cancelled", text: "",
+    });
+    x.request(1).pending.resolve(outcome === "saved cancellation" ? saved : running);
+    await stopping;
+    assert.equal(signal.aborted, false);
+    assert.equal(x.h.flush().error, undefined);
+    if (outcome === "connection loss") {
+      x.terminal.reject(new Error("Connection lost before the terminal frame"));
+    } else {
+      emit({ event: "turn.completed", turn_id: "live-turn", status: "cancelled", error: null, cursor: 2 });
+      assert.equal(x.h.flush().live?.terminal, "cancelled");
+      x.terminal.resolve();
+    }
+    await x.h.settle();
+    const { error, interrupted, recoveryRequired } = x.h.value();
+    if (outcome === "connection loss") {
+      assert.match(error ?? "", /Connection interrupted/);
+      assert.equal(interrupted, true);
+      assert.equal(recoveryRequired, true);
+    } else {
+      assert.equal(error, undefined);
+      assert.equal(interrupted, false);
+      assert.equal(recoveryRequired, false);
+    }
+    x.request(2).pending.resolve(saved);
+    assert.equal(await sending, true);
+    assert.equal(x.h.flush().recoveryRequired, false);
+    assert.equal(x.h.value().error, undefined);
+    assert.equal(x.h.value().interrupted, false);
+    assert.deepEqual(x.mutations, ["stop"]);
   });
-  x.request(1).pending.resolve(saved);
-  await stopping;
-  assert.equal(signal.aborted, false);
-  emit({ event: "turn.completed", turn_id: "live-turn", status: "cancelled", error: null, cursor: 2 });
-  assert.equal(x.h.flush().live?.terminal, "cancelled");
-  x.terminal.resolve();
-  await x.h.settle();
-  x.request(2).pending.resolve(saved);
-  assert.equal(await sending, true);
-  assert.equal(x.h.flush().recoveryRequired, false);
-  assert.equal(x.h.value().interruption, undefined);
-  assert.deepEqual(x.mutations, ["stop"]);
-});
+}
 
 test("history requested before admission cannot replace the newly accepted turn", async (context) => {
   const admission = deferred<void>();
