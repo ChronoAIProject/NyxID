@@ -79,6 +79,8 @@ impl Active {
 
 // Driver duration covers send to reply, excluding the wait reported by CMAP
 // checkout warnings. Keep replies, command documents and errors out of scope.
+// `getMore` is skipped: change streams and tailable cursors use it to wait for
+// new data up to their await time, so its duration is not a slow-query signal.
 fn warn_slow_command(
     limiter: &WarningLimiter,
     duration: Duration,
@@ -87,7 +89,8 @@ fn warn_slow_command(
     server: &ServerAddress,
     request_id: i32,
 ) {
-    if duration >= Duration::from_millis(500)
+    if command_name != "getMore"
+        && duration >= Duration::from_millis(500)
         && let Some(suppressed) = limiter.admit()
     {
         tracing::warn!(
@@ -184,6 +187,16 @@ mod tests {
             };
             log(499, "failed", 1);
             log(499, "succeeded", 2);
+            // A change-stream wait neither logs nor takes the once-per-second
+            // slot, and it is not counted as suppressed.
+            warn_slow_command(
+                &limiter,
+                Duration::from_millis(1000),
+                "getMore",
+                "succeeded",
+                &server,
+                9,
+            );
             log(500, "succeeded", 3);
             log(700, "failed", 4);
             tokio::time::advance(Duration::from_secs(1)).await;
