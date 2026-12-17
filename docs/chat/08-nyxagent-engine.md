@@ -697,6 +697,27 @@ user's own words when the user spoke to the specialist). Action confirmations
 keep `decider: "user"`. Decided rows record `decided_by` (`user`, `orchestrator`, or `access_mode`)
 and NyxBot's bounded `reason`.
 
+The first-party human Approvals view reads `kind: action` cards for the
+signed-in person through `GET /action-cards`. Waiting requires a live pending
+owner card and its current thread key. History includes human decisions
+(`allowed` and `used` mean approved, `denied` means denied) and expired cards.
+An overdue pending card counts as expired even before lazy expiry runs. A
+human approval remains a decision if its unused allowance later expires.
+Automatic `decided_by: access_mode` receipts, orchestrator decisions and
+permission requests stay out of this list. The read never consumes or decides
+a card.
+
+Each page scans up to `limit` owner candidates, earliest expiry first for
+Waiting and newest creation first for History, with the card UUID breaking
+ties. The cursor advances past filtered rows even on an empty page. Each
+source must pass conversation history access and applicable live group
+participation checks. Hidden collaboration and guest execution are excluded.
+The response contains only card ID, fixed action title, agent label, status,
+creation, expiry and decision times and a server-built review path. Arguments,
+summaries, excerpts, credentials and routing details stay out of the response.
+Owner action-card inserts and status changes emit the same metadata-only
+`approvals` event to the acting person. Automatic receipts emit no such event.
+
 Automatic allowance receipts are action rows with `status: allowed`,
 `decider: user`, `decided_by: access_mode`, and
 `confirmation: {risk, access_mode: autopilot, reason: access_mode|webhook|policy|approval}`. They are
@@ -1200,6 +1221,7 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /conversations` | `limit` 1–100 (default 50), optional `cursor`, optional `agent_id` | `{conversations,next_cursor}` |
+| `GET /action-cards` | First-party human with engine enabled, `status=pending\|history`, optional `limit` 1–100 (default 50) and `cursor` | `{cards,next_cursor}` per [Acknowledgements](#acknowledgements) |
 | `GET /conversations/{id}` | `limit` 1–100 (default 50), optional positive `before_seq` | `{conversation,messages,acknowledgements,approvals,before_seq}` |
 | `PATCH /conversations/{id}` | closed `{title}`; trimmed nonempty, max 200 Unicode scalars | conversation DTO |
 | `DELETE /conversations/{id}` | no body | 204; stops/cancels active work, then locally hard-deletes, with best-effort upstream session delete |

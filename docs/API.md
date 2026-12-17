@@ -9082,6 +9082,9 @@ View approval history, manage grants, and approve/reject requests via the web UI
 
 ### List Approval Requests (History)
 
+This endpoint lists service approval requests. The assistant Approvals page
+also reads [NyxBot action cards](chat/08-nyxagent-engine.md#acknowledgements).
+
 ```
 GET /api/v1/approvals/requests?status=pending&page=1&per_page=20
 Authorization: Bearer <access_token>

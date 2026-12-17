@@ -130,10 +130,8 @@ export function AutomationPreferences({
         }
         hourly={hourly}
         daily={daily}
-        save={async (v) => {
-          await update.mutateAsync(v);
-          if (!detail) setOpen(false);
-        }}
+        save={update.mutateAsync}
+        onSaved={detail ? undefined : () => setOpen(false)}
       />
     </GroupedDraftOwnerContext>
   );
@@ -227,6 +225,7 @@ function AutomationPreferencesForm({
   hourly,
   daily,
   save,
+  onSaved,
   loadError,
 }: {
   readonly loadError?: ReactNode;
@@ -239,7 +238,8 @@ function AutomationPreferencesForm({
     schedule_minimum_minutes: number;
     trigger_runs_per_hour: number;
     trigger_runs_per_day: number;
-  }>) => Promise<void>;
+  }>) => Promise<unknown>;
+  readonly onSaved?: () => void;
 }) {
   useUiTranslation();
   const id = useId();
@@ -257,10 +257,19 @@ function AutomationPreferencesForm({
   useEffect(() => {
     reset({ timezone, schedule_minimum_minutes: minimum, trigger_runs_per_hour: hourly, trigger_runs_per_day: daily }, { keepDirtyValues: true });
   }, [timezone, minimum, hourly, daily, reset]);
+  // ChangeReview reads the last committed draft after saving. Let it see
+  // the reset before closing the inline editor unmounts the review.
+  const { isDirty, isSubmitSuccessful } = form.formState;
+  useEffect(() => {
+    if (isSubmitSuccessful && !isDirty && !error) onSaved?.();
+  }, [isSubmitSuccessful, isDirty, error, onSaved]);
   const submit = form.handleSubmit(async (v) => {
     setError(undefined);
     try {
-      await save(Object.fromEntries(Object.entries(v).filter(([key]) => form.formState.dirtyFields[key as keyof typeof v])));
+      const changes = Object.entries(v).filter(
+        ([key, value]) => value !== form.formState.defaultValues?.[key as keyof typeof v],
+      );
+      if (changes.length) await save(Object.fromEntries(changes));
       form.reset(v);
     } catch (e) {
       setError(message(e));
@@ -313,7 +322,7 @@ function AutomationPreferencesForm({
       <GroupedFormActions
           changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "timezone", label: AUTOMATION_TIMEZONE_LABEL }, ...AUTOMATION_BUDGET_ROWS.map(([key, label]) => ({ key, label }))])}
         label={translateUi("automation preferences")}
-        dirty={form.formState.isDirty}
+        dirty={isDirty}
         pending={form.formState.isSubmitting}
         save={submit}
         discard={() => {

@@ -508,19 +508,29 @@ pub async fn edit_owned(
     )
     .await?;
     let limits = bson::to_bson(limits).map_err(|_| invalid("Malformed limits"))?;
-    mutate_owned(db, owner, id, revision, doc! {"$set": {"facts_context_version":super::platform_setup_record_service::version(keys).map(i32::from),"facts_ciphertext": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted},
+    mutate_owned(db, owner, &row, revision, doc! {"$set": {"facts_context_version":super::platform_setup_record_service::version(keys).map(i32::from),"facts_ciphertext": bson::Binary {subtype: bson::spec::BinarySubtype::Generic, bytes: encrypted},
         "limits": limits, "state": "collecting", "approved_digest": bson::Bson::Null, "approved_revision": bson::Bson::Null,
         "approved_by": bson::Bson::Null, "approved_at": bson::Bson::Null, "delivery_tested": false, "delivery_test_message_id": bson::Bson::Null,
         "updated_at": bson::DateTime::now()}, "$inc": {"revision": 1_i64, "authority_generation": 1_i64}}).await
 }
 
-pub(crate) async fn mutate_owned(
+async fn mutate_owned(
     db: &Database,
     owner: &str,
-    id: &str,
+    row: &PlatformSetup,
     revision: i64,
     mut update: bson::Document,
 ) -> AppResult<PlatformSetup> {
+    if row.revision != revision || matches!(row.state, SetupState::Cancelled | SetupState::Expired)
+    {
+        return Err(AppError::Conflict(
+            "Setup revision changed; review the latest facts".into(),
+        ));
+    }
+    // Provisioning can change state without advancing the setup revision.
+    let state = bson::to_bson(&row.state).map_err(|_| invalid("Malformed setup state"))?;
+    let filter =
+        doc! {"_id": &row.id, "owner_user_id": owner, "revision": revision, "state": state};
     if !update.contains_key("$unset") {
         update.insert("$unset", doc! {});
     }
@@ -529,18 +539,26 @@ pub(crate) async fn mutate_owned(
     }
     let db = db.clone();
     let owner = owner.to_owned();
-    let id = id.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
-        let result: AppResult<_> = async {
-            fence_owner(&db, &owner, session).await?;
-            db.collection::<PlatformSetup>(COLLECTION_NAME).find_one_and_update(
-                doc! {"_id": &id, "owner_user_id": &owner, "revision": revision, "state": {"$nin": ["cancelled", "expired"]}}, update.clone()
-            ).return_document(ReturnDocument::After).session(&mut *session).await?
-                .ok_or_else(|| AppError::Conflict("Setup revision changed; review the latest facts".into()))
-        }.await;
-        transaction_result(result)
-    }).await.map_err(map_transaction_error)
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let result: AppResult<_> = async {
+                fence_owner(&db, &owner, session).await?;
+                db.collection::<PlatformSetup>(COLLECTION_NAME)
+                    .find_one_and_update(filter.clone(), update.clone())
+                    .return_document(ReturnDocument::After)
+                    .session(&mut *session)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::Conflict("Setup revision changed; review the latest facts".into())
+                    })
+            }
+            .await;
+            transaction_result(result)
+        })
+        .await
+        .map_err(map_transaction_error)
 }
 
 pub async fn pause_or_cancel(
@@ -550,11 +568,56 @@ pub async fn pause_or_cancel(
     revision: i64,
     cancel: bool,
 ) -> AppResult<PlatformSetup> {
-    get_owned(db, owner, id).await?;
-    let row = mutate_owned(db, owner, id, revision, doc! {"$set": {"state": if cancel {"cancelled"} else {"paused"},
+    let target = if cancel {
+        SetupState::Cancelled
+    } else {
+        SetupState::Paused
+    };
+    transition_owned(db, owner, id, revision, target).await
+}
+
+pub async fn resume_owned(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    revision: i64,
+) -> AppResult<PlatformSetup> {
+    transition_owned(db, owner, id, revision, SetupState::Collecting).await
+}
+
+async fn transition_owned(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    revision: i64,
+    target: SetupState,
+) -> AppResult<PlatformSetup> {
+    let row = get_owned(db, owner, id).await?;
+    if row.state == target {
+        return Ok(row);
+    }
+    if target == SetupState::Collecting && row.state != SetupState::Paused {
+        return Err(AppError::Conflict("Only paused setups can resume".into()));
+    }
+    let cancel = target == SetupState::Cancelled;
+    let state = bson::to_bson(&target).map_err(|_| invalid("Malformed setup state"))?;
+    let result = mutate_owned(db, owner, &row, revision, doc! {"$set": {"state": state,
         "approved_digest": bson::Bson::Null, "approved_revision": bson::Bson::Null, "delivery_tested": false,
         "updated_at": bson::DateTime::now(), "purge_after": if cancel { bson::Bson::DateTime(bson::DateTime::from_chrono(Utc::now() + Duration::days(30))) } else { bson::Bson::Null }},
-        "$inc": {"revision": 1_i64, "authority_generation": 1_i64}}).await?;
+        "$inc": {"revision": 1_i64, "authority_generation": 1_i64}}).await;
+    let row = match result {
+        Err(error @ AppError::Conflict(_)) => {
+            // Another request may have completed this transition. Its transaction
+            // owns any follow-up work, including releasing a cancelled request.
+            let current = get_owned(db, owner, id).await?;
+            return if current.state == target {
+                Ok(current)
+            } else {
+                Err(error)
+            };
+        }
+        other => other?,
+    };
     if cancel {
         release_terminal_request(db, id).await?;
     }
@@ -609,6 +672,9 @@ pub async fn request_review(
     revision: i64,
 ) -> AppResult<PlatformSetup> {
     let row = get_owned(db, owner, id).await?;
+    if row.revision != revision {
+        return Err(AppError::Conflict("Setup revision changed".into()));
+    }
     if !matches!(
         row.state,
         SetupState::Collecting
@@ -641,10 +707,14 @@ pub async fn request_review(
             }
         }
     }
+    // Publishing can enter awaiting_approval before a resource plan exists.
+    if row.state == SetupState::AwaitingApproval && row.resources == resources {
+        return Ok(row);
+    }
     mutate_owned(
         db,
         owner,
-        id,
+        &row,
         revision,
         doc! {"$set": {"resources": bson::to_bson(&resources).map_err(|_| invalid("Malformed resource plan"))?, "state": "awaiting_approval", "approved_digest": bson::Bson::Null, "approved_revision": bson::Bson::Null, "delivery_tested": false, "updated_at": bson::DateTime::now()}, "$inc": {"revision": 1_i64, "authority_generation": 1_i64}},
     )
@@ -664,12 +734,20 @@ pub async fn publish_reviewed(
     }
     let facts = decrypt_facts(keys, &row).await?;
     validate_facts(row.template, &facts, true)?;
+    if row.state == SetupState::AwaitingApproval
+        && row
+            .published
+            .as_ref()
+            .is_some_and(|content| content.facts == facts)
+    {
+        return Ok(row);
+    }
     let content = PublishedSetupContent {
         revision: revision + 1,
         facts,
         published_at: Utc::now(),
     };
-    mutate_owned(db, owner, id, revision, doc! {"$set": {"published": bson::to_bson(&content).map_err(|_| invalid("Malformed publication"))?,
+    mutate_owned(db, owner, &row, revision, doc! {"$set": {"published": bson::to_bson(&content).map_err(|_| invalid("Malformed publication"))?,
         "state": "awaiting_approval", "approved_digest": bson::Bson::Null, "approved_revision": bson::Bson::Null,
         "delivery_tested": false, "updated_at": bson::DateTime::now()}, "$inc": {"revision": 1_i64, "authority_generation": 1_i64}}).await
 }
@@ -1130,6 +1208,126 @@ mod tests {
         assert_ne!(approval_digest(&edited, &facts).unwrap(), old_digest);
         assert!(edited.approved_digest.is_none());
         assert!(!edited.delivery_tested);
+    }
+
+    #[tokio::test]
+    async fn platform_onboarding_pause_race_and_lifecycle_replays_write_once() {
+        let (state, owner, other) = fixture("setup_pause_race").await;
+        let db = &state.db;
+        let draft = create_owned(
+            db,
+            &state.encryption_keys,
+            &owner,
+            &uuid::Uuid::new_v4().to_string(),
+            SetupTemplate::RestaurantStarter,
+            &restaurant(),
+        )
+        .await
+        .unwrap();
+        let id = &draft.id;
+        let users = db.collection::<bson::Document>(crate::models::user::COLLECTION_NAME);
+        let owner_revision = || async {
+            users
+                .find_one(doc! {"_id": &owner})
+                .await
+                .unwrap()
+                .unwrap()
+                .get_i64("onboarding_revision")
+                .unwrap()
+        };
+        let before = owner_revision().await;
+        let (first, second) = tokio::join!(
+            pause_or_cancel(db, &owner, id, draft.revision, false),
+            pause_or_cancel(db, &owner, id, draft.revision, false),
+        );
+        let paused = first.unwrap();
+        assert_eq!(paused.state, SetupState::Paused);
+        assert_eq!(paused.revision, draft.revision + 1);
+        assert_eq!(paused.authority_generation, draft.authority_generation + 1);
+        assert_eq!(second.unwrap().revision, paused.revision);
+        let repeat = pause_or_cancel(db, &owner, id, paused.revision, false)
+            .await
+            .unwrap();
+        assert_eq!(repeat.revision, paused.revision);
+        assert_eq!(repeat.updated_at, paused.updated_at);
+        assert_eq!(repeat.authority_generation, paused.authority_generation);
+        assert_eq!(owner_revision().await, before + 1);
+        assert!(
+            pause_or_cancel(db, &other, id, paused.revision, false)
+                .await
+                .is_err()
+        );
+
+        let resumed = resume_owned(db, &owner, id, paused.revision).await.unwrap();
+        assert_eq!(resumed.state, SetupState::Collecting);
+        assert_eq!(resumed.revision, paused.revision + 1);
+        assert!(resumed.approved_digest.is_none() && !resumed.delivery_tested);
+        assert_eq!(
+            resume_owned(db, &owner, id, resumed.revision)
+                .await
+                .unwrap()
+                .revision,
+            resumed.revision
+        );
+        assert!(matches!(
+            pause_or_cancel(db, &owner, id, draft.revision, false).await,
+            Err(AppError::Conflict(_))
+        ));
+        let cancelled = pause_or_cancel(db, &owner, id, resumed.revision, true)
+            .await
+            .unwrap();
+        let repeat = pause_or_cancel(db, &owner, id, cancelled.revision, true)
+            .await
+            .unwrap();
+        assert_eq!(repeat.state, SetupState::Cancelled);
+        assert_eq!(repeat.revision, cancelled.revision);
+        assert_eq!(repeat.purge_after, cancelled.purge_after);
+        assert!(
+            resume_owned(db, &owner, id, cancelled.revision)
+                .await
+                .is_err()
+        );
+        assert!(
+            pause_or_cancel(db, &owner, id, cancelled.revision, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(owner_revision().await, before + 3);
+    }
+
+    #[tokio::test]
+    async fn platform_onboarding_repeated_review_and_publication_keep_the_plan() {
+        let (state, owner, _) = fixture("setup_review_replay").await;
+        let db = &state.db;
+        let keys = &state.encryption_keys;
+        let draft = create_owned(
+            db,
+            keys,
+            &owner,
+            &uuid::Uuid::new_v4().to_string(),
+            SetupTemplate::RestaurantStarter,
+            &restaurant(),
+        )
+        .await
+        .unwrap();
+        let id = &draft.id;
+        let published = publish_reviewed(db, keys, &owner, id, draft.revision)
+            .await
+            .unwrap();
+        let planned = request_review(db, keys, &owner, id, published.revision)
+            .await
+            .unwrap();
+        assert!(planned.resources.agent_id.is_some());
+        assert_eq!(planned.revision, published.revision + 1);
+        let reviewed = request_review(db, keys, &owner, id, planned.revision)
+            .await
+            .unwrap();
+        assert_eq!(reviewed.revision, planned.revision);
+        let again = publish_reviewed(db, keys, &owner, id, reviewed.revision)
+            .await
+            .unwrap();
+        assert_eq!(again.revision, planned.revision);
+        assert_eq!(again.published.unwrap().revision, published.revision);
     }
 
     #[tokio::test]

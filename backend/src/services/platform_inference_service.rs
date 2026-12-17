@@ -2032,7 +2032,7 @@ mod tests {
         .await
         .unwrap();
         let digest = setups::approval_digest(&row, &facts).unwrap();
-        let approved = p::approve_owned(
+        let (approved, _) = p::approve_owned(
             &f.state.db,
             &f.state.encryption_keys,
             &owner,

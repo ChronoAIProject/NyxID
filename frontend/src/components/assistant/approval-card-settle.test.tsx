@@ -412,6 +412,7 @@ describe("issue #3211: approval card settling, plain-language display, and live 
     expect(parsed).toEqual({ type: "approvals" });
 
     const refresh = nyxAgentLiveRefresh("owner", parsed!, new Map());
+    expect(refresh.now).toContainEqual(["assistant", "nyxagent", "owner", "action-cards"]);
     expect(refresh.now.some((key) => key[0] === "approvals")).toBe(true);
     expect(refresh.now.some((key) => key[0] === "assistant" && key[1] === "nyxagent")).toBe(true);
 

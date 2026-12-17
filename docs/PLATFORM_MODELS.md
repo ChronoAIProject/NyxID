@@ -802,6 +802,18 @@ matching 401/403/429 status. A status alone, arbitrary proxy error page, 408, 5x
 redirect, timeout or broken accepted body never permits fallback. Once successful
 headers commit a route, neither output failure nor cancellation can switch it.
 
+A certified zero-consumption refusal releases that attempt and cools its
+route. The planner tries the next eligible route without resending to the
+same route. On exhaustion, if the last attempted route returned a certified
+403, the gateway returns HTTP 403 (`forbidden`, 1002) with “The model
+provider refused access to this model.” A final 401 or 429, or a request
+with only cooling routes, returns `service_pool_cooling_down` (11405).
+An uncertified 403 retains the hold for review. For Gemini, the exact Vertex
+billing eligibility denial also certifies zero consumption without a numeric
+code when the duplicate-free body contains only `error` with exactly
+`status: PERMISSION_DENIED` and the recognized `message`. Extra fields or
+a conflicting code do not qualify for this exception.
+
 All tariff components reserve atomically through the PR 2 funding transaction.
 A snapshot/majority transaction marks the full meter vector forwarded and creates
 one private attempt marker before provider I/O. Final normalized evidence is
@@ -830,8 +842,31 @@ ID, target kind, provider or publisher, and streaming flag. The provider HTTP
 status is recorded when available. These optional fields support older attempts
 and mixed-version workers. A successful transition to `pending_review` emits one
 `platform_model_usage_pending` warning with the attempt UUID, reason and those
-optional fields. It excludes private route references, credential metadata,
-account, project, location, native identifiers and payloads.
+optional fields.
+
+For a non-2xx response, the attempt also stores a private `provider_refusal`
+document. Its codes and the route UUID appear in the same pending warning,
+or in one `platform_model_provider_refusal` warning for a certified rejection
+with zero consumption. Both warnings include the attempt UUID, public model
+ID and HTTP status. Other warnings omit the route UUID. No warning includes
+credential metadata, account, project, location, native model, message text,
+request or response content, URLs or provider metadata values. The codes and
+route UUID stay out of public responses and operator review summaries.
+
+The executor reads at most 16 KiB of error JSON. For Vertex it keeps
+`error.status` and up to four `reason` and `domain` pairs in `error_info`
+from typed `google.rpc.ErrorInfo` details. A Gemini 403 with
+`PERMISSION_DENIED` and Google's exact paid-account and supported-region
+eligibility message sets `reason: billing_account_ineligible`. No message
+text is stored or logged. Other messages add no reason.
+For Anthropic and OpenAI it
+keeps `error.type` and string `error.code`. Codes are at most 64 ASCII
+characters, start with a letter and contain letters of the provider's
+case (uppercase for Google, lowercase otherwise), digits and underscores.
+Google domains use lowercase DNS labels under `googleapis.com` or
+`googleapis.com` itself, up to 64 bytes. Invalid fields are omitted in full.
+An unreadable, oversized or malformed body leaves an empty document.
+Diagnostic extraction never establishes zero consumption or permits fallback.
 
 The reconcile tick CAS-claims at most 100 expired attempts, recognizes persisted
 component intents and otherwise flags `pending_review` with reason `executor_lost`.
