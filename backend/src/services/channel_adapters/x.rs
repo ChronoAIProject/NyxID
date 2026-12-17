@@ -620,6 +620,23 @@ impl PlatformAdapter for XAdapter {
     fn display_name(&self) -> &str {
         "X (Twitter)"
     }
+    fn is_addressable_target(&self, target: &str) -> bool {
+        !is_public_conversation(target)
+    }
+
+    fn conversation_capabilities(
+        &self,
+        target: &str,
+    ) -> crate::services::channel_platform::ChannelCapabilities {
+        let mut capabilities = self.platform_capabilities();
+        if !self.is_addressable_target(target) {
+            capabilities.outbound.initiated_send = false;
+            capabilities.outbound.reply_to = true;
+            capabilities.media.outbound = &[];
+        }
+        capabilities
+    }
+
     fn media_capabilities(&self) -> MediaCapabilities {
         MediaCapabilities {
             inbound: &[MediaKind::Image, MediaKind::Video],
