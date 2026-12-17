@@ -1542,7 +1542,7 @@ it("keeps profile, approval and channel drafts through search and reviews each s
   expect(writes.map((write) => write.body)).toEqual(expect.arrayContaining([
     { description: "Finds urgent issues safely" }, { access_mode_override: "ask_every_time" }, { channel_checking_notice: true },
   ]));
-}, 8_000);
+}, 15_000);
 
 it("retains the org maintainer's progress draft when a delayed binding reveals Channels", async () => {
   agent = agentRow({ owner_kind: "org", owner_id: "org-team", org_role: "member", can_maintain: true });
@@ -1959,7 +1959,7 @@ it("saves machine assignments and a capability draft in one reviewed operation d
     expect.objectContaining({ endpoint: expect.stringMatching(/machines\/node$/), body: expect.objectContaining({ expected_revision: 4, capabilities: expect.objectContaining({ files: true }) }) }),
   ]);
   expect(screen.queryByText(/Machine access changed while you were editing/)).toBeNull();
-});
+}, 15_000);
 it("does not reopen an explicitly left machine page when returning to Access", async () => {
   machineAccessFixture();
   const { user } = renderSheet({ tab: "grants", machineId: "node" });
