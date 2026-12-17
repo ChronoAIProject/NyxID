@@ -7,6 +7,8 @@ pub mod openclaw;
 pub mod slack;
 pub mod telegram;
 pub mod telegram_new;
+#[cfg(test)]
+mod test_support;
 mod thread_facts;
 mod thread_support;
 #[cfg(test)]
@@ -114,8 +116,8 @@ pub fn resolve_adapter(
     token_exchange_cache: &Arc<TokenExchangeCache>,
 ) -> AppResult<Box<dyn PlatformAdapter>> {
     #[cfg(test)]
-    if platform == "test-targets" {
-        return Ok(crate::handlers::channel_relay::target_test_adapter());
+    if platform == test_support::PLATFORM {
+        return Ok(test_support::target_test_adapter());
     }
     let adapters = registered_adapters(token_exchange_cache);
     let supported = adapters

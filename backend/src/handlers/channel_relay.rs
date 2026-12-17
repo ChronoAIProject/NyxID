@@ -2874,9 +2874,6 @@ pub async fn resolve_sender(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) use tests::target_test_adapter;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::handlers::credential_record_fixtures::BotSecret;
@@ -2906,15 +2903,6 @@ mod tests {
         outbound_message: ChannelMessage,
     }
 
-    pub(crate) fn target_test_adapter()
-    -> Box<dyn crate::services::channel_platform::PlatformAdapter> {
-        Box::new(RecordingSendAdapter {
-            edit_platform: Some("test-targets"),
-            media: true,
-            ..Default::default()
-        })
-    }
-
     #[derive(Default)]
     struct RecordingSendAdapter {
         whatsapp_base: Option<String>,
@@ -2937,17 +2925,6 @@ mod tests {
         }
         fn message_ids_are_chat_scoped(&self) -> bool {
             matches!(self.edit_platform, Some("telegram" | "telegram-new"))
-        }
-        fn conversation_capabilities(
-            &self,
-            target: &str,
-        ) -> crate::services::channel_platform::ChannelCapabilities {
-            let mut caps = self.platform_capabilities();
-            if self.platform_id() == "test-targets" && target == "text-only" {
-                caps.outbound.initiated_send = false;
-                caps.media.outbound = &[];
-            }
-            caps
         }
         fn media_capabilities(&self) -> crate::services::channel_platform::MediaCapabilities {
             if self.media {
@@ -3069,13 +3046,7 @@ mod tests {
             target: &str,
             reply: &OutboundReply,
         ) -> AppResult<Option<String>> {
-            if self.platform_id() == "test-targets" {
-                assert!(
-                    target == "chat_123" || (target == "text-only" && reply.attachments.is_empty())
-                );
-            } else {
-                assert_eq!(target, "chat_123");
-            }
+            assert_eq!(target, "chat_123");
             assert_eq!(credentials.token, "bot-token");
             if !self.media {
                 assert!(reply.reply_to_platform_message_id.is_none());
