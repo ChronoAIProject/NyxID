@@ -1514,9 +1514,11 @@ query strings.
 - `MongoDB command was slow` records `command_name`, `duration_ms`, `outcome`
   (`succeeded` or `failed`), `server` (`host:port`) and driver `request_id` for
   commands taking at least 500 ms on the main client. The driver measures
-  send to reply, excluding [pool checkout](#mongodb-pool-saturation). This
-  warning omits database and collection names, command contents, replies
-  and error details.
+  send to reply, excluding [pool checkout](#mongodb-pool-saturation). It
+  skips `getMore`, which change streams and tailable cursors use to wait for
+  new data up to their await time; a slow query still reports its initial
+  command. This warning omits database and collection names, command
+  contents, replies and error details.
 
 ### Audit Log
 
