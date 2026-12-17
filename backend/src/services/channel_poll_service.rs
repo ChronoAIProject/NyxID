@@ -215,7 +215,7 @@ pub(crate) async fn poll_bot(
             });
             // The expiry is also the cursor write fence. If work finishes
             // during the update, resolve that write before using the fence.
-            let (reply, finished) = finish_renewal(&mut work, update).await;
+            let (reply, finished) = Box::pin(finish_renewal(&mut work, update)).await;
             if !matches!(reply, Some(Ok(result)) if result.modified_count == 1) {
                 break None;
             }

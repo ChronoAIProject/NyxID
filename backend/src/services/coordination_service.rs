@@ -218,7 +218,7 @@ impl ClusterLeaseRuntime {
     where
         F: Future<Output = T>,
     {
-        self.run_with_renewal(token, operation, || LeaseStore::renew(db, token, self.ttl))
+        Box::pin(self.run_with_renewal(token, operation, || LeaseStore::renew(db, token, self.ttl)))
             .await
     }
 
