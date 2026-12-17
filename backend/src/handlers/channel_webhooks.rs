@@ -1913,6 +1913,7 @@ mod tests {
             csrf_trusted_origins: vec![],
             database_url,
             database_max_connections: 10,
+            database_stall_restart_enabled: true,
             environment: "development".to_string(),
             jwt_private_key_path: key_dir.join("private.pem").display().to_string(),
             jwt_public_key_path: key_dir.join("public.pem").display().to_string(),
