@@ -613,6 +613,27 @@ async fn lark_approval_bot_http_dispatch() {
         }
     };
     let list = rpc("tools/list", json!({})).await;
+    let service = loaded(&u, &authenticate(&u.f).await).await;
+    let endpoint = |name: &str| service.endpoints.iter().find(|ep| ep.name == name).unwrap();
+    let effects = |name: &str| {
+        let ep = endpoint(name);
+        mcp_service::operation_effects(
+            &reqwest::Method::POST,
+            service.durable_endpoint_metadata[&ep.endpoint_id],
+        )
+    };
+    assert!(effects("contact_users_batch_get_id").reads);
+    assert!(!effects("approval_instance_create").reads);
+    assert!(!effects("approval_instance_cancel").uses);
+    let upload = endpoint(attachment::APPROVAL_UPLOAD);
+    assert!(
+        attachment::validate_response(upload, 200, r#"{"code":0,"data":{"file_token":"wrong"}}"#)
+            .is_err()
+    );
+    assert!(
+        attachment::validate_response(upload, 200, r#"{"code":1,"data":{"code":"wrong"}}"#)
+            .is_err()
+    );
     for op in [
         "approval_definition_get",
         "approval_instances_list",

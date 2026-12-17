@@ -271,7 +271,8 @@ mod tests {
     #[test]
     fn lark_approval_upload_escapes_disposition_and_preserves_binary() {
         let args = json!({"attachment_id":"id","file_name":"票\"a\r\n.pdf"});
-        let encode = |args| encode_approval(args, "default.pdf", "application/pdf", b"\0\xff");
+        let encode =
+            |args: &Value| encode_approval(args, "default.pdf", "application/pdf", b"\0\xff");
         let (body, content_type) = encode(&args).unwrap();
         let boundary = content_type.split_once("boundary=").unwrap().1;
         let expected = format!(
