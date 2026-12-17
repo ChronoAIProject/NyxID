@@ -155,9 +155,13 @@ and hyphens, and have a 63-character limit. The namespace scope also permits
 colons after the first character and has a 128-character limit.
 
 Open **Actions → Publish Images → the main run → deploy-production** for
-progress. A push to `main` or **Run workflow** on `main` deploys once the
-CI gate and multi-architecture manifests succeed. Version tags only publish
-images. Production deploy jobs serialize. Each compares the live versions
+progress. A push to `main` or **Run workflow** on `main` deploys when the
+[CI gate and signed amd64 builds](ci/MAIN_GATE_REUSE.md) succeed and the
+production environment allows the job. Production runs on linux/amd64.
+Each PATCH pins the platform manifest as `main-<sha7>@sha256:<digest>`.
+The digest controls the pull even before the public tag exists. A missing
+or invalid pair stops rollout before authentication. Version tags only
+publish images. Production deploy jobs serialize. Each compares the live versions
 to the candidate before updating either app and checks the app again before
 its PATCH. A newer observed commit stops the run. A divergent or unknown
 commit fails it.
@@ -248,12 +252,13 @@ owner invocations for this owner after the fleet supports them. See
 | Secret `NYXID_DEPLOY_LARK_URL` | Optional HTTPS custom bot webhook for the deployment group. An empty or missing value disables group notices. It has no effect on check eligibility, acceptance or rollback. |
 | Variable `NYXID_ROLLBACK_PAIR` | Optional compatibility approval in the form `<previous full SHA>..<candidate full SHA>`. An empty or stale value permits checks and blocks automatic restoration. |
 
-When check credentials are configured and both apps need updating, the job
-resolves both published manifests and pins each PATCH to its digest. The
-passing `nyxbot-<env>-passed-<attempt>-<backend>-<frontend>` artifact name and
-JSON record the two digests actually applied. If registry lookup is
-unavailable, the usual SHA-tag rollout and check can proceed. Only a passing
-pair deployed by digest establishes a rollback target.
+Production pins every update, including partial retries and deployments
+without check credentials. Staging resolves both published manifests when
+check credentials are configured and both apps need updating. If staging
+cannot resolve the digests, its SHA-tag rollout and checks can proceed.
+Only a passing pair deployed together by digest supplies the two digests
+in the `nyxbot-<env>-passed-<attempt>-<backend>-<frontend>` artifact name
+and JSON.
 
 An always-run (`!cancelled()`) summarization step
 (`.github/scripts/deploy_acceptance.py summarize <env>`) evaluates the check
@@ -324,7 +329,14 @@ On NyxBot/channel probe failure the job requires the same predecessor SHA
 observed at **both** live version endpoints before rollout and immediately before
 their respective updates. It verifies commit ancestry, the exact compatibility
 approval and an unexpired passing check artifact from the latest run and
-attempt of that SHA's branch publish workflow. That run must have succeeded.
+attempt of that SHA's branch publish workflow. Staging requires a successful
+publish run. Production requires one successful `deploy-production` job and
+an unexpired `release-acceptance-production-pass-<attempt>` report alongside
+the passing digest pair. It checks both linux/amd64 manifests and verifies
+each signed subject against the main workflow, commit and run. A retry can
+reuse an image signed by an earlier attempt of that run. Missing, expired
+or ambiguous evidence blocks restoration. An arm64 or public manifest
+failure leaves a qualifying production pair eligible.
 Both live apps must still serve the failed candidate. Restoration uses the same
 deployer and the two recorded digests, updating the backend first and verifying
 both apps together when the frontend is ready. A changed live pair, missing
@@ -360,14 +372,16 @@ deploy.
 Coordinate the rollback with any active or queued Publish Images deploys.
 In the deployment platform, select the project and namespace identified by
 `apps_url` and `org_id` in the production environment's `NYXID_DEPLOY_TARGET`.
-Choose the seven-character SHA of a known-good, rollback-compatible `main`
-build. Update the backend and frontend apps and services named in the
+Choose a known-good, rollback-compatible `main` build. Use both verified
+amd64 digests from its [passing deployment](#nyxbot-deployment-check) or
+resolve each `main-<sha7>` index to its linux/amd64 manifest and verify its
+provenance against the selected publish run. Update the apps and services named in the
 environment's `NYXID_DEPLOY_TARGET` in this order.
 
-1. Set the backend image to `ghcr.io/chronoaiproject/nyxid/backend:main-<sha7>`.
+1. Set the backend image to `ghcr.io/chronoaiproject/nyxid/backend:main-<sha7>@sha256:<backend>`.
    Wait for the app to report ready and for `backend.version_url` to return
    `status: ok` and the expected 12-character commit.
-2. Set the frontend image to `ghcr.io/chronoaiproject/nyxid/frontend:main-<sha7>`.
+2. Set the frontend image to `ghcr.io/chronoaiproject/nyxid/frontend:main-<sha7>@sha256:<frontend>`.
    Verify the same commit at `frontend.version_url`.
 
 Land the revert or fix on `main` so the next automatic deployment carries it.
@@ -429,6 +443,20 @@ to either Cargo layer. Without a nonempty runtime value, standalone server
 binaries retain their build-time stamp. CLI/node binaries retain their existing
 build-time identity. The credential-accept bundle still receives its own commit
 stamp and release-integrity manifest.
+
+On a push to `main`, Publish Images can take the linux/amd64 server binary
+from the second parent of a two-parent merge. The parent and merge must
+have identical Git trees. Both workflows use the repo root, `backend/Dockerfile`,
+the default runtime target and the same Cargo build arguments. The newest matching
+`publish-dev-images.yml` push to `dev` must succeed in this repository and
+record one backend digest for that attempt. Publish Images inspects the
+image by digest and checks its platform, full revision label and runtime
+stamp. Only the source of the server COPY changes. BuildKit skips the unused
+Rust stages and builds the credential bundle and runtime with the main
+commit. This keeps the health, rollout, audit and release-integrity identities
+on main. Missing evidence or a failed copy build selects the ordinary build.
+The workflow attests both platform images and the merged index. The arm64
+and other component builds always use their ordinary Dockerfiles.
 
 A separate Python recipe stage copies only workspace manifests and `Cargo.lock`
 and normalizes the nine workspace packages to version `0.0.0` in both. It leaves

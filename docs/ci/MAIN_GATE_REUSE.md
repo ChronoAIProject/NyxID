@@ -26,6 +26,22 @@ attempt. A replacement run, failure, cancellation, timeout or uncertain
 lookup selects the full gate. The summary records the wait and outcome.
 Native image builds start independently of this wait.
 
+On `main`, `deploy-production` requires `ci-gate` and the two `build-amd64`
+jobs for backend and frontend. Each job signs a single platform digest and
+verifies its registry manifest, revision and signed provenance before
+exporting its own component output. The certificate must identify this
+repository, workflow, ref, source commit, run and attempt. Missing or
+ambiguous evidence blocks deployment. [Backend promotion](../DEPLOYMENT.md#building-images)
+can shorten a build without changing the gate.
+
+The other eight native builds run in parallel. The public manifest merges
+require both build matrices and the gate. They publish and attest the
+multi-architecture indexes, then `make-public` requests public visibility on
+pushes. A build or merge failure on this path fails the workflow independently
+of production.
+See [production deployment](../DEPLOYMENT.md#automatic-production-deploys)
+and [rollback eligibility](../DEPLOYMENT.md#nyxbot-deployment-check).
+
 The checked-out `ci.yml` blob is compared with the blob at the pushed commit.
 The strict loader rejects duplicate keys, aliases, anchors, merge keys, tags,
 non-string keys, and unsupported scalar types. Job identities are expanded
