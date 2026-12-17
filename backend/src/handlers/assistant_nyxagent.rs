@@ -3764,7 +3764,7 @@ fn sse_response(
 
 /// How long one live stream stays open before the browser reconnects (and
 /// is authenticated again).
-const LIVE_STREAM_SECS: u64 = 300;
+const LIVE_STREAM_SECS: u64 = 280;
 
 /// `GET /assistant/nyxagent/live`: the owner's assistant changes as they
 /// happen, so the browser refreshes a thread, the agents or a group the
@@ -3795,7 +3795,10 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
             .insert("retry-after", "30".parse().unwrap());
         return Ok(response);
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(LIVE_STREAM_SECS);
+    let lifetime = Duration::from_secs(LIVE_STREAM_SECS);
+    #[cfg(test)]
+    let lifetime = state.assistant_live.stream_lifetime.unwrap_or(lifetime);
+    let deadline = tokio::time::Instant::now() + lifetime;
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(
             Event::default().event("ready").data(json!({"type": "ready"}).to_string()),
@@ -3803,7 +3806,6 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
         loop {
             let event = tokio::select! {
                 event = subscription.events.recv() => event,
-                _ = tokio::time::sleep_until(deadline) => break,
                 // The change stream dropped: end, so the browser polls again.
                 _ = open.wait_for(|open| !*open) => break,
             };
@@ -3850,7 +3852,8 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
             yield Ok(Event::default().event(name).data(data.to_string()));
         }
     };
-    let mut response = sse_response(stream);
+    // Expiry must also end the body while a group's access check is pending.
+    let mut response = sse_response(stream.take_until(tokio::time::sleep_until(deadline)));
     response
         .extensions_mut()
         .insert(crate::services::shutdown::RecoverableSubscription);

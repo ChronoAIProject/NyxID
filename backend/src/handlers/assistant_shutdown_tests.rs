@@ -1211,6 +1211,148 @@ async fn shutdown_fallback_settles_unstarted_turn_preserves_stop_and_fences_repl
 }
 
 #[tokio::test]
+async fn assistant_live_deadline_ends_cleanly_and_reuses_connection() {
+    use crate::{
+        downstream_disconnect::{DisconnectAwareListener, DisconnectAwareMakeService},
+        services::assistant_live::LiveEvent,
+    };
+    use http::Version;
+    use hyper_util::client::legacy::connect::HttpInfo;
+    assert_eq!(LIVE_STREAM_SECS, 280);
+
+    let _guard = crate::tests::BROKER_FAILPOINT.lock().await;
+    let fixture = connect_transaction_test_database("live_deadline").await;
+    let admin = fixture.client().database("admin");
+    let mut options =
+        mongodb::options::ClientOptions::parse(crate::test_utils::selected_test_database_uri())
+            .await
+            .unwrap();
+    options.app_name = Some(fixture.name().to_owned());
+    let db = mongodb::Client::with_options(options)
+        .unwrap()
+        .database(fixture.name());
+    db.collection(USERS)
+        .insert_one(test_user(OWNER, UserType::Person))
+        .await
+        .unwrap();
+    let mut state = test_app_state(db);
+    state.config.metrics_bind_addr = Some("127.0.0.1:0".into());
+    Arc::make_mut(&mut state.assistant_live).stream_lifetime = Some(Duration::from_secs(1));
+    state.assistant_live.set_open_for_tests(true);
+    let tokens = crate::services::token_service::create_session_and_issue_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        OWNER,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/v1/assistant/nyxagent/live",
+        listener.local_addr().unwrap()
+    );
+    let app = crate::app_router::build(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            DisconnectAwareListener::new(listener),
+            DisconnectAwareMakeService::new(app),
+        )
+        .await
+        .unwrap();
+    });
+    for version in [Version::HTTP_11, Version::HTTP_2] {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10));
+        let client = if version == Version::HTTP_11 {
+            client.http1_only()
+        } else {
+            client.http2_prior_knowledge()
+        }
+        .build()
+        .unwrap();
+        let mut socket = None;
+        for with_lookup in [true, false] {
+            let mut response = client
+                .get(&url)
+                .bearer_auth(&tokens.access_token)
+                .header("accept", "text/event-stream")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.version(), version);
+            if version == Version::HTTP_11 {
+                assert_eq!(response.headers()["transfer-encoding"], "chunked");
+            }
+            let local = response
+                .extensions()
+                .get::<HttpInfo>()
+                .unwrap()
+                .local_addr();
+            assert_eq!(
+                *socket.get_or_insert(local),
+                local,
+                "connection was replaced"
+            );
+            let mut wire = Vec::new();
+            while !wire.ends_with(b"\n\n") {
+                wire.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            }
+            assert!(String::from_utf8_lossy(&wire).contains("event: ready"));
+            let lookup = if with_lookup {
+                // Stall this client's next group permission read beyond the live deadline.
+                let point = admin
+                    .run_command(doc! {
+                        "configureFailPoint":"failCommand", "mode":{"times":1},
+                        "data":{"failCommands":["find"], "appName":fixture.name(),
+                                "blockConnection":true, "blockTimeMS":5000},
+                    })
+                    .await
+                    .unwrap();
+                state.assistant_live.publish(LiveEvent::OrgGroup {
+                    id: "pending".into(),
+                    user_id: OWNER.into(),
+                });
+                Some(point)
+            } else {
+                None
+            };
+            let rest = tokio::time::timeout(Duration::from_secs(3), response.bytes()).await;
+            if let Some(point) = lookup {
+                let count = point
+                    .get_i32("count")
+                    .map(i64::from)
+                    .or_else(|_| point.get_i64("count"))
+                    .unwrap();
+                let started = admin
+                    .run_command(doc! {
+                        "waitForFailPoint":"failCommand",
+                        "timesEntered":count + 1, "maxTimeMS":2000,
+                    })
+                    .await;
+                admin
+                    .run_command(doc! {"configureFailPoint":"failCommand","mode":"off"})
+                    .await
+                    .unwrap();
+                started.expect("group authorization should start before expiry");
+            }
+            let rest = rest
+                .expect("live deadline must cover an in-flight authorization check")
+                .expect("live stream must end with clean EOF");
+            assert!(rest.is_empty());
+            assert_eq!(state.shutdown.counts().subscriptions, 0);
+            assert_eq!(state.shutdown.subscriptions_ended(), 0);
+        }
+    }
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_mcp_and_live_subscriptions_end_cleanly_after_grace_with_recoverable_events() {
     use axum::{middleware, routing::get};
     use tower::ServiceExt;

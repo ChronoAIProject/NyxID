@@ -169,6 +169,8 @@ pub struct AssistantLive {
     /// Whether this process's change stream is open right now. Browsers are
     /// only promised live updates (and slow their polls) while it is.
     open: watch::Sender<bool>,
+    #[cfg(test)]
+    pub(crate) stream_lifetime: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -214,6 +216,8 @@ impl AssistantLive {
             sender,
             owners: Arc::default(),
             open,
+            #[cfg(test)]
+            stream_lifetime: None,
         }
     }
 
