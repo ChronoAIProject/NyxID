@@ -730,12 +730,14 @@ Monitor MongoDB availability separately (see
 
 In server mode, the [local stall detector](#mongodb-pool-saturation)
 also starts this drain when the restart conditions hold. The
-`mongodb_pool_saturation` trigger uses a fixed 30-second budget regardless of
+`mongodb_pool_saturation` trigger uses a fixed 180-second budget regardless of
 `SHUTDOWN_DRAIN_TIMEOUT_SECS`, including when that setting is zero. The same
 settlement, exact-fence release and chained audit paths run through the
 fresh client, including registrations that retain the application database
-name. The drain reserves the last three seconds for bounded cleanup. The
-handover write has a two-second limit. The exit deadline applies even if
+name. Admitted streams can finish during the first 175 seconds. The drain
+reserves the last five seconds for bounded cleanup. The handover write has
+a two-second limit and releases its checkout before cleanup even when idle
+or a second signal ends the wait early. The exit deadline applies even if
 an admitted request, release or audit never completes. After cleanup or
 at the deadline the process exits with status 1 so the container supervisor
 restarts it. A signal during this drain skips the remaining work wait.
@@ -2393,8 +2395,10 @@ After 60 continuous seconds of withdrawal, the detector verifies the exact
 lease by renewal and checks the shared ping and command progress again.
 Recovery cancels restart, restores readiness unless draining and releases
 the exact lease through the independent client. A failed lease check also
-cancels withdrawal. On restart the lease survives drain and expires by
-server time. One error log records elapsed time,
+cancels withdrawal. The renewal and final shared ping each have a two-second
+limit. Together with the restart drain they budget at most 184 seconds of
+the renewed 600-second lease. The lease survives exit and expires by server
+time. One error log records elapsed time,
 ping and lease outcomes and pool summaries immediately before the
 [bounded restart drain](#rolling-deploys-and-graceful-drain).
 
