@@ -1,4 +1,5 @@
 import { findTurnReply, turnReplyKey } from "../../../../shared/assistantReplyIdentity";
+import { readTurnSubscription } from "../../../../shared/assistantTurnResume";
 import { modelDisplayName } from "./nyxbot-labels";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
@@ -80,6 +81,8 @@ function withholdDelta(recovery: ReplyRecovery, delta: ReplyDelta) {
 interface LiveTurn {
   /** Bound by this send's turn ID or a checkpoint matching its streamed block. */
   streamTurnId?: string;
+  resumeController: AbortController;
+  stopRequested?: boolean;
   streamBlockId?: string;
   state: DirectTurnState;
   conversation: NyxAgentConversation;
@@ -928,8 +931,24 @@ export class NyxAgentTransport {
 
   async stop(id: string) {
     this.identity();
+    const live = this.live.get(id);
     await assistantJson(`${path(id)}/stop`, { method: "POST" });
+    if (live) {
+      live.stopRequested = true;
+      live.resumeController.abort();
+    }
     // The server settles/persists before we remove the live state. No resend.
+  }
+
+  cancelResume(id: string) {
+    this.live.get(id)?.resumeController.abort();
+  }
+
+  allowResume(id: string) {
+    const live = this.live.get(id);
+    if (live?.resumeController.signal.aborted && !live.stopRequested) {
+      live.resumeController = new AbortController();
+    }
   }
 
   /**
@@ -1301,6 +1320,7 @@ export class NyxAgentTransport {
     const userMessageId = crypto.randomUUID();
     const baseMessages = this.histories.get(key)?.messages ?? [];
     const turn: LiveTurn = {
+      resumeController: new AbortController(),
       baseMessageIds: new Set(baseMessages.map((message) => message.id)),
       replyKey: `assistant-reply:${userMessageId}`,
       controller,
@@ -1363,12 +1383,13 @@ export class NyxAgentTransport {
       if (errorReported || generation !== this.generation) return;
       // Deadline aborts are failures; identity changes and user stops are not.
       const recoveredFailure = turn.settled?.status === "failed" && turn.settled.error_code !== "cancelled";
-      if (controller.signal.aborted && !(controller.signal.reason instanceof NyxAgentDeadlineError) && !recoveredFailure) return;
+      const timedOut = error instanceof NyxAgentDeadlineError || controller.signal.reason instanceof NyxAgentDeadlineError;
+      if (controller.signal.aborted && !timedOut && !recoveredFailure) return;
       errorReported = true;
       const http = error instanceof ApiError ? error : undefined;
       captureNyxbotError({
         code: upstreamCode ? "NYXBOT_RUN_ERROR" : http ? httpErrorCode(http.status)
-          : controller.signal.reason instanceof NyxAgentDeadlineError ? (responded ? "NYXBOT_STREAM_TIMEOUT" : "NYXBOT_START_TIMEOUT")
+          : timedOut ? (responded ? "NYXBOT_STREAM_TIMEOUT" : "NYXBOT_START_TIMEOUT")
           : responded ? "NYXBOT_STREAM_ERROR" : "NYXBOT_UNKNOWN_ERROR",
         engine: "nyxagent", stage: responded ? "stream" : "request", endpoint: `${ROOT}/turns`,
         status: http?.status || (responded ? 200 : undefined),
@@ -1430,155 +1451,179 @@ export class NyxAgentTransport {
         }
       }
       if (!response.body) throw new Error("The assistant returned no stream.");
-      const reader = response.body.getReader();
-      const cancel = () => void reader.cancel().catch(() => undefined);
-      controller.signal.addEventListener("abort", cancel, { once: true });
-      const decoder = new TextDecoder("utf-8", { fatal: true });
-      let buffer = "";
-      let total = 0;
-      try {
-        for (;;) {
-          const { done, value } = await subscriptionDeadline(reader.read(), 135_000, controller);
-          this.current(generation);
-          if (done) break;
-          total += value.byteLength;
-          if (total > 12 * 1024 * 1024) throw new Error("Assistant response exceeded its limit.");
-          buffer += decoder.decode(value, { stream: true });
-          const drained = drainDirectSseBuffer(buffer);
-          buffer = drained.rest;
-          for (const payload of drained.payloads) {
-            const event = nyxAgentEventSchema.parse(JSON.parse(payload));
-            if (event.cursor <= turn.state.lastCursor) continue;
-            if (event.event === "turn.status") {
-              if (turn.streamTurnId && turn.streamTurnId !== event.turn_id) {
-                turn.replyId = undefined;
-                turn.missingReply = undefined;
-                turn.streamBlockId = undefined;
-                turn.recovery = undefined;
-                turn.replyCursor = undefined;
+      const resumeId = response.headers.get("X-NyxID-Turn-Id");
+      turn.streamTurnId = resumeId ?? undefined;
+      const read = async (body: ReadableStream<Uint8Array>, attempt: AbortController) => {
+        const reader = body.getReader();
+        const cancel = () => void reader.cancel().catch(() => undefined);
+        attempt.signal.addEventListener("abort", cancel, { once: true });
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        let buffer = "";
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await subscriptionDeadline(reader.read(), 135_000, attempt);
+            this.current(generation);
+            if (attempt.signal.aborted) throw attempt.signal.reason;
+            if (controller.signal.aborted || this.live.get(key) !== turn) break;
+            if (done) break;
+            total += value.byteLength;
+            if (total > 12 * 1024 * 1024) throw new Error("Assistant response exceeded its limit.");
+            buffer += decoder.decode(value, { stream: true });
+            const drained = drainDirectSseBuffer(buffer);
+            buffer = drained.rest;
+            for (const payload of drained.payloads) {
+              const event = nyxAgentEventSchema.parse(JSON.parse(payload));
+              if (event.cursor <= turn.state.lastCursor) continue;
+              if (resumeId && "turn_id" in event && event.turn_id !== resumeId) {
+                throw new Error("Assistant turn mismatch.");
               }
-              if (adopted && event.conversation_id !== key) {
-                throw new Error("Assistant conversation mismatch.");
-              }
-              if (!adopted) {
-                this.live.delete(key);
-                key = event.conversation_id;
-                this.live.set(key, turn);
-                adopted = true;
-                turn.conversation = { ...turn.conversation, id: key };
-                onAdopt(key);
-              }
-              turn.streamTurnId = event.turn_id;
-              if (this.terminalOutcomes.get(key)?.turnId !== event.turn_id) this.terminalOutcomes.delete(key);
-              if (event.engine_accepted) this.acceptedTurns.set(key, event.turn_id);
-              const accepted = this.acceptedTurns.get(key) === event.turn_id;
-              const previous = turn.conversation.active_turn?.turn_id === event.turn_id
-                ? turn.conversation.active_turn : undefined;
-              turn.conversation = {
-                ...turn.conversation,
-                active_turn: {
-                  turn_id: event.turn_id,
-                  started_at: event.started_at ?? previous?.started_at ?? now,
-                  activities: previous?.activities ?? [],
-                  attachments: previous?.attachments ?? [],
-                  waiting_for_capacity: !accepted && (event.waiting_for_capacity ?? false),
-                  queued: !accepted && event.status === "waiting" && (event.queued ?? false),
-                  capacity_wait_note_origin: !accepted && event.status === "waiting" ? event.capacity_wait_note_origin ?? previous?.capacity_wait_note_origin : null,
-                  engine_request_started_at: event.engine_request_started_at ?? previous?.engine_request_started_at,
-                  capacity_wait_started_at: event.capacity_wait_started_at ?? previous?.capacity_wait_started_at,
-                  capacity_wait_deadline: event.capacity_wait_deadline ?? previous?.capacity_wait_deadline,
-                },
-              };
-              this.index.set(key, turn.conversation);
-            }
-            if (!adopted) throw new Error("Assistant did not identify the conversation.");
-            const expectedCursor = turn.state.lastCursor + 1;
-            const gap = event.cursor > expectedCursor;
-            const startsRecovery = gap && !turn.recovery;
-            if (gap) {
-              if (turn.recovery) {
-                turn.recovery.throughCursor = event.cursor - 1;
-              } else {
-                turn.recovery = {
-                  firstMissingCursor: expectedCursor, throughCursor: event.cursor - 1, deltas: [], bufferedBytes: 0,
+              if (event.event === "turn.status") {
+                if (turn.streamTurnId && turn.streamTurnId !== event.turn_id) {
+                  turn.replyId = undefined;
+                  turn.missingReply = undefined;
+                  turn.streamBlockId = undefined;
+                  turn.recovery = undefined;
+                  turn.replyCursor = undefined;
+                }
+                if (adopted && event.conversation_id !== key) {
+                  throw new Error("Assistant conversation mismatch.");
+                }
+                if (!adopted) {
+                  this.live.delete(key);
+                  key = event.conversation_id;
+                  this.live.set(key, turn);
+                  adopted = true;
+                  turn.conversation = { ...turn.conversation, id: key };
+                  onAdopt(key);
+                }
+                turn.streamTurnId = event.turn_id;
+                if (this.terminalOutcomes.get(key)?.turnId !== event.turn_id) this.terminalOutcomes.delete(key);
+                if (event.engine_accepted) this.acceptedTurns.set(key, event.turn_id);
+                const accepted = this.acceptedTurns.get(key) === event.turn_id;
+                const previous = turn.conversation.active_turn?.turn_id === event.turn_id
+                  ? turn.conversation.active_turn : undefined;
+                turn.conversation = {
+                  ...turn.conversation,
+                  active_turn: {
+                    turn_id: event.turn_id,
+                    started_at: event.started_at ?? previous?.started_at ?? now,
+                    activities: previous?.activities ?? [],
+                    attachments: previous?.attachments ?? [],
+                    waiting_for_capacity: !accepted && (event.waiting_for_capacity ?? false),
+                    queued: !accepted && event.status === "waiting" && (event.queued ?? false),
+                    capacity_wait_note_origin: !accepted && event.status === "waiting" ? event.capacity_wait_note_origin ?? previous?.capacity_wait_note_origin : null,
+                    engine_request_started_at: event.engine_request_started_at ?? previous?.engine_request_started_at,
+                    capacity_wait_started_at: event.capacity_wait_started_at ?? previous?.capacity_wait_started_at,
+                    capacity_wait_deadline: event.capacity_wait_deadline ?? previous?.capacity_wait_deadline,
+                  },
                 };
+                this.index.set(key, turn.conversation);
               }
-            }
-            if (event.event === "turn.notice" && event.code === "context_reset") {
-              turn.resetBeforeMessageId = turn.state.messages.at(-1)?.id;
-              this.changed();
-              // Fetch the reset timestamp so a prior failed turn keeps its note
-              // before this turn's user message; a rebind moves it before the reply.
-              void this.history(key).then((refreshed) => {
-                if (generation !== this.generation || this.live.get(key) !== turn) return;
-                if (refreshed?.conversation.context_reset_at) {
-                  turn.conversation = refreshed.conversation;
-                  const user = [...refreshed.messages]
-                    .reverse()
-                    .find((message) => message.role === "user" && !message.steering);
-                  if (user) {
-                    // Optimistic timestamps may predate a reset performed during admission.
-                    turn.state = {
-                      ...turn.state,
-                      messages: turn.state.messages.map((message) =>
-                        message.id === userMessageId
-                          ? { ...message, created_at: user.created_at }
-                          : message,
-                      ),
-                    };
-                    const resetTime = Date.parse(turn.conversation.context_reset_at!);
-                    if (Date.parse(user.created_at) > resetTime) {
-                      delete turn.resetBeforeMessageId;
+              if (!adopted) throw new Error("Assistant did not identify the conversation.");
+              const expectedCursor = turn.state.lastCursor + 1;
+              const gap = event.cursor > expectedCursor;
+              const startsRecovery = gap && !turn.recovery;
+              if (gap) {
+                if (turn.recovery) {
+                  turn.recovery.throughCursor = event.cursor - 1;
+                } else {
+                  turn.recovery = {
+                    firstMissingCursor: expectedCursor, throughCursor: event.cursor - 1, deltas: [], bufferedBytes: 0,
+                  };
+                }
+              }
+              if (event.event === "turn.notice" && event.code === "context_reset") {
+                turn.resetBeforeMessageId = turn.state.messages.at(-1)?.id;
+                this.changed();
+                // Fetch the reset timestamp so a prior failed turn keeps its note
+                // before this turn's user message; a rebind moves it before the reply.
+                void this.history(key).then((refreshed) => {
+                  if (generation !== this.generation || this.live.get(key) !== turn) return;
+                  if (refreshed?.conversation.context_reset_at) {
+                    turn.conversation = refreshed.conversation;
+                    const user = [...refreshed.messages]
+                      .reverse()
+                      .find((message) => message.role === "user" && !message.steering);
+                    if (user) {
+                      // Optimistic timestamps may predate a reset performed during admission.
+                      turn.state = {
+                        ...turn.state,
+                        messages: turn.state.messages.map((message) =>
+                          message.id === userMessageId
+                            ? { ...message, created_at: user.created_at }
+                            : message,
+                        ),
+                      };
+                      const resetTime = Date.parse(turn.conversation.context_reset_at!);
+                      if (Date.parse(user.created_at) > resetTime) {
+                        delete turn.resetBeforeMessageId;
+                      }
                     }
                   }
-                }
+                  this.changed();
+                }).catch(() => undefined);
+              } else if (startsRecovery || (event.event === "turn.notice" && event.code === "image_input_unavailable")) {
+                void this.history(key).catch(() => undefined);
+              }
+              if (event.event === "turn.notice" && event.code === "retrying") {
+                turn.retrying = true;
+              } else if (event.event !== "turn.notice") {
+                turn.retrying = false;
+              }
+              applyLiveEvent(turn, event);
+              if (event.event === "turn.completed") {
+                terminal = true;
+                turn.terminal = event.status;
+                if (event.status === "completed") turn.machineHandoff = event.turn_metadata?.machine_handoff;
+                this.rememberEndedTurn(key, event.turn_id);
+                const history = this.histories.get(key);
+                this.terminalOutcomes.set(key, {
+                  turnId: event.turn_id,
+                  status: event.status === "cancelled" || event.error?.code === "cancelled" ? "stopped"
+                    : event.status === "failed" ? "error" : "completed_text",
+                });
+                turn.conversation = this.withoutEndedTurn(turn.conversation);
+                if (history) this.histories.set(key, { ...history, conversation: this.withoutEndedTurn(history.conversation) });
+                const indexed = this.index.get(key);
+                if (indexed) this.index.set(key, this.withoutEndedTurn(indexed));
                 this.changed();
-              }).catch(() => undefined);
-            } else if (startsRecovery || (event.event === "turn.notice" && event.code === "image_input_unavailable")) {
-              void this.history(key).catch(() => undefined);
-            }
-            if (event.event === "turn.notice" && event.code === "retrying") {
-              turn.retrying = true;
-            } else if (event.event !== "turn.notice") {
-              turn.retrying = false;
-            }
-            applyLiveEvent(turn, event);
-            if (event.event === "turn.completed") {
-              terminal = true;
-              turn.terminal = event.status;
-              if (event.status === "completed") turn.machineHandoff = event.turn_metadata?.machine_handoff;
-              this.rememberEndedTurn(key, event.turn_id);
-              const history = this.histories.get(key);
-              this.terminalOutcomes.set(key, {
-                turnId: event.turn_id,
-                status: event.status === "cancelled" || event.error?.code === "cancelled" ? "stopped"
-                  : event.status === "failed" ? "error" : "completed_text",
-              });
-              turn.conversation = this.withoutEndedTurn(turn.conversation);
-              if (history) this.histories.set(key, { ...history, conversation: this.withoutEndedTurn(history.conversation) });
-              const indexed = this.index.get(key);
-              if (indexed) this.index.set(key, this.withoutEndedTurn(indexed));
+                if (event.status === "failed" && event.error?.code !== "cancelled") {
+                  reportFailure(undefined, event.error?.code ?? "other", event.turn_id);
+                }
+                if (event.status === "failed" && event.error) {
+                  onTurnFailed?.(key, event.turn_id, event.error.code);
+                }
+                break; // A terminal event owns the outcome, including trailing transport cleanup.
+              }
               this.changed();
-              if (event.status === "failed" && event.error?.code !== "cancelled") {
-                reportFailure(undefined, event.error?.code ?? "other", event.turn_id);
-              }
-              if (event.status === "failed" && event.error) {
-                onTurnFailed?.(key, event.turn_id, event.error.code);
-              }
-              break; // A terminal event owns the outcome, including trailing transport cleanup.
             }
-            this.changed();
+            if (terminal) break;
           }
-          if (terminal) break;
+        } finally {
+          attempt.signal.removeEventListener("abort", cancel);
+          await reader.cancel().catch(() => undefined);
+          reader.releaseLock();
         }
-      } finally {
-        controller.signal.removeEventListener("abort", cancel);
-        await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
-      }
-      if (!terminal) {
-        throw new Error("The connection was interrupted. The assistant may still be working.");
-      }
+        if (!terminal) {
+          throw new Error("The connection was interrupted. The assistant may still be working.");
+        }
+      };
+      await readTurnSubscription(response, {
+        signal: controller.signal,
+        resumeSignal: () => turn.resumeController.signal,
+        position: () => {
+          if (!adopted || generation !== this.generation || this.live.get(key) !== turn ||
+              turn.settled || turn.terminal ||
+              (turn.streamTurnId && turn.streamTurnId !== resumeId)) return undefined;
+          return { conversation: key, cursor: turn.recovery ? null : turn.state.lastCursor };
+        },
+        refresh: () => this.history(key),
+        read,
+        open: (url, signal) => assistantHttp(url, {
+          method: "GET", signal, headers: { Accept: "text/event-stream" }, reportErrors: false,
+        }),
+      });
     } catch (error) {
       if (terminal) return;
       if (responded && adopted && generation === this.generation && !turn.settled) {

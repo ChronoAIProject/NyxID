@@ -3287,7 +3287,8 @@ pub async fn turns(
     let mut start = engine::TurnStart::from(&input);
     start.execution_enrollment = auth.execution_enrolled;
     start.org_access = org_access;
-    if super::login_client_context::require_first_party_human(&auth).is_ok() {
+    let first_party = super::login_client_context::require_first_party_human(&auth).is_ok();
+    if first_party {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
         if parts
             .headers
@@ -3326,6 +3327,14 @@ pub async fn turns(
     )
     .await?;
     let mut response = subscribe_events(receiver);
+    if first_party
+        && let Some(id) = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.turn_id.parse().ok())
+    {
+        response.headers_mut().insert("x-nyxid-turn-id", id);
+    }
     if let Ok(id) = row.id.parse() {
         response.headers_mut().insert("x-nyxid-conversation-id", id);
     }
@@ -3381,6 +3390,17 @@ pub(crate) async fn start_turn_with_voice(
         None,
     ))
     .await
+}
+
+fn can_track_reply(
+    auth: &AuthUser,
+    start: &engine::TurnStart,
+    voice_request_id: Option<&str>,
+) -> bool {
+    start.origin == TurnOrigin::User
+        && !start.guest
+        && voice_request_id.is_none()
+        && super::login_client_context::require_first_party_human(auth).is_ok()
 }
 
 pub(crate) async fn start_turn_with_handoff(
@@ -3468,6 +3488,18 @@ pub(crate) async fn start_turn_with_handoff(
         text.push_str(&prelude);
     }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
+    if can_track_reply(&auth, start, voice_request_id)
+        && let Some(turn) = &row.active_turn
+    {
+        crate::services::assistant_stream_replay::REPLAY.retain_stream(
+            crate::services::assistant_stream_replay::Key {
+                owner: user_id,
+                conversation: row.id.clone(),
+                turn: turn.turn_id.clone(),
+            },
+            sender.subscribe(),
+        );
+    }
     let driver = box_turn_driver(
         state.clone(),
         auth,
@@ -3639,6 +3671,58 @@ pub(super) async fn restart_metadata(
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
     subscribe_events(receiver)
+}
+
+#[derive(Deserialize)]
+pub struct ResumeQuery {
+    after_cursor: u64,
+}
+
+pub async fn resume_events(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((conversation, turn)): Path<(String, String)>,
+    Query(query): Query<ResumeQuery>,
+) -> AppResult<Response> {
+    use crate::services::{
+        assistant_engine_worker, assistant_stream_replay, assistant_turn_restart,
+    };
+    use axum::http::StatusCode;
+    use futures::StreamExt;
+
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled_features(&state.db, &owner).await?;
+    let row = engine::get_public(&state.db, &owner, &conversation).await?;
+    if !row.active_turn.as_ref().is_some_and(|active| {
+        active.turn_id == turn && !active.stop_requested && active.origin == TurnOrigin::User
+    }) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if !assistant_turn_restart::owns_subscriber(&row, &assistant_engine_worker::instance().id) {
+        return Ok(StatusCode::CONFLICT.into_response());
+    }
+    let key = assistant_stream_replay::Key {
+        owner,
+        conversation,
+        turn,
+    };
+    let events = match assistant_stream_replay::REPLAY.subscribe(&key, query.after_cursor) {
+        Ok(events) => events,
+        Err(assistant_stream_replay::SubscribeError::Unavailable) => {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        Err(assistant_stream_replay::SubscribeError::OwnerLimit) => {
+            let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+            response
+                .headers_mut()
+                .insert("retry-after", "5".parse().unwrap());
+            return Ok(response);
+        }
+    };
+    Ok(sse_response(events.map(|frame| {
+        Ok(Event::default().event(&frame.name).data(&frame.data))
+    })))
 }
 
 fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {

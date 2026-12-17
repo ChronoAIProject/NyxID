@@ -26,6 +26,55 @@ test("a turn exposes the conversation header before SSE and refuses a mismatched
   assert.deepEqual(order, [id, "read"]);
 });
 
+test("an idle reader times out without cancelling the turn or repeating its POST", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const id = fixture.conversation.id;
+  const controller = new AbortController();
+  const headers = {
+    "Content-Type": "text/event-stream",
+    "X-NyxID-Conversation-Id": id,
+    "X-NyxID-Turn-Id": "turn",
+  };
+  const calls: string[] = [];
+  let initialAborted = false;
+  const h = hookHarness({
+    "./http": { requestAuthenticatedResponse: async (path: string, options: RequestInit) => {
+      calls.push(`${options.method} ${path}`);
+      if (options.method === "POST") {
+        return new Response(new ReadableStream({
+          start(stream) {
+            options.signal!.addEventListener("abort", () => {
+              initialAborted = true;
+              stream.error(new Error("read timed out"));
+            });
+          },
+        }), { headers });
+      }
+      const end = { event: "turn.completed", turn_id: "turn", status: "completed", cursor: 1, error: null };
+      return new Response(`data: ${JSON.stringify(end)}\n\n`, { headers });
+    } },
+  });
+  const { streamAssistantTurn } = h.load(fileURLToPath(new URL("./assistantApi.ts", import.meta.url))) as unknown as typeof import("./assistantApi");
+  const received: string[] = [];
+  const operation = streamAssistantTurn({ text: "Question" }, (event) => received.push(event.event),
+    controller, undefined, undefined, {
+      position: () => ({ conversation: id, cursor: 0 }),
+      refresh: async () => assert.fail("replay succeeds without a poll"),
+    });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  context.mock.timers.tick(135_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(initialAborted);
+  assert.equal(controller.signal.aborted, false);
+  context.mock.timers.tick(300);
+  await operation;
+  assert.deepEqual(calls, [
+    "POST /assistant/nyxagent/turns",
+    `GET /assistant/nyxagent/conversations/${id}/turns/turn/events?after_cursor=0`,
+  ]);
+  assert.deepEqual(received, ["turn.completed"]);
+});
+
 test("2345 mobile history API sanitizes malformed history and recovers on GET without replay", async () => {
   let payload: unknown = { ...fixture, messages: [{ text: "private content" }] };
   const reads: string[] = [];
