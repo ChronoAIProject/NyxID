@@ -722,10 +722,26 @@ returns 503 immediately; `GET /health` keeps its existing 200 liveness response.
 Both public and internal replica listeners continue serving during the work wait,
 including ordinary requests and new turns that arrive while routing converges.
 There is no drain rejection on these request paths and `/ready` never accesses
-the database. The staging platform's readiness checks and load balancer retain
-this drain-only, empty-body contract. chrono-probe can use the same `/ready` signal;
-MongoDB availability is monitored separately (see
+the database. Readiness also returns 503 during a
+[lease-controlled withdrawal](#mongodb-pool-saturation). The staging platform,
+load balancer and chrono-probe can use the same empty-body signal.
+Monitor MongoDB availability separately (see
 [Health and readiness contract](HEALTH_READINESS.md)).
+
+In server mode, the [local stall detector](#mongodb-pool-saturation)
+also starts this drain when the restart conditions hold. The
+`mongodb_pool_saturation` trigger uses a fixed 180-second budget regardless of
+`SHUTDOWN_DRAIN_TIMEOUT_SECS`, including when that setting is zero. The same
+settlement, exact-fence release and chained audit paths run through the
+fresh client, including registrations that retain the application database
+name. Admitted streams can finish during the first 175 seconds. The drain
+reserves the last five seconds for bounded cleanup. The handover write has
+a two-second limit and releases its checkout before cleanup even when idle
+or a second signal ends the wait early. The exit deadline applies even if
+an admitted request, release or audit never completes. After cleanup or
+at the deadline the process exits with status 1 so the container supervisor
+restarts it. A signal during this drain skips the remaining work wait.
+Liveness stays 200 while serving. One-shot commands never run this check.
 
 The process stops taking new background queue claims, scheduled work and polls.
 Already claimed work finishes, with turn heartbeats, capacity renewal, node
@@ -1319,7 +1335,8 @@ production/staging base URLs, chrono-probe assertions and staged rollout, see
 [Health and readiness contract](HEALTH_READINESS.md). Frontend `/health` retains
 its backend/version proxy; frontend-only probes are `/frontend/health` and
 `/frontend/ready`. The staging deployment platform and chrono-probe use backend
-`/ready` only for drain status. Both backend probes operate independently of MongoDB.
+`/ready` for drain and lease-controlled withdrawal. Neither probe performs
+database I/O. See [MongoDB pool saturation](#mongodb-pool-saturation).
 Production Compose keeps backend `/health` and checks frontend `/frontend/ready`
 over loopback, exempt from its public rate/concurrency limits. Frontend
 orchestrators and load balancers must use `/frontend/health` for liveness and
@@ -2308,20 +2325,84 @@ a deployment setting. A larger pool supplies headroom but cannot repair a lock
 cycle. The current configuration default remains 10.
 
 Change-stream getMore calls use pooled connections while waiting. NyxID has
-assistant live, execution-enrollment and machine-access change-stream consumers.
+assistant live, execution-enrollment, turn recovery and machine-access change-stream consumers.
 The HTTP requests-per-second limit and per-owner turn limits do not bound the
 number of concurrent operations across the process.
 
 NyxID warns when a server pool stays fully occupied for at least one second and
 when a completed or failed checkout took at least one second. The warnings share
-a 30-second rate limit per server pool. They contain the configured maximum and
-elapsed milliseconds, with no command contents or account identifiers. Full
+a 30-second rate limit per server pool. Alongside the maximum and elapsed
+milliseconds, the occupancy warning includes the server address, in-flight
+counts by command name and the ten oldest commands on that server with name,
+database, collection when known and age in milliseconds. Tracking retains one
+entry per socket up to the server pool limit (1,024 when unlimited). A reply,
+check-in or close removes the entry. The warning also reports the count of
+checked-out sockets with no active command and the ten oldest such checkouts
+by driver connection ID and age in milliseconds. A checkout can precede
+dispatch or outlast completion. The monitor never logs command bodies,
+replies, filters, document values or document identifiers. Full
 occupancy is not proof of queued requests or deadlock; correlate it with MongoDB
 transaction/operation and resource telemetry. It is deliberately not reported as
 an exact queue length because the driver's CMAP events cannot track cancellation
 of individual waiters.
 
-Rust MongoDB driver 3.5.2 does not apply a checkout-wait deadline. Its parsed
+After listener binding, one background task pings MongoDB through the shared
+application client every five seconds. Each attempt has two seconds including
+checkout. Any successful shared command resets the failure window, including
+when the probe queues behind normal work. After three consecutive failures
+or timeouts without a success, the task opens an independent one-connection
+client with the application configuration. Setup and ping share two seconds.
+The task reuses that client on subsequent failed ticks and shuts it down on
+shared recovery. Checks run serially. Pool occupancy alone never changes admission.
+
+A successful fresh ping confirms a local stall even when the pool has spare
+capacity. A failed or timed-out fresh ping keeps the replica in rotation and
+logs once per sequence of shared failures. It clears local confirmation and
+resets the restart timer. A successful shared probe also clears the failure
+count. In either case readiness returns to 200 unless the replica is draining.
+The warning at detection includes the pool summaries above, the oldest checkout
+age per server and the connection ages at checkout for the last three failed
+shared probes. Ages are in milliseconds since the driver created each socket.
+An age is unknown if the probe never checked out a socket or creation time is
+unavailable.
+
+Each server summary includes the ages of the latest successful and failed
+shared-client SDAM heartbeats. At detection it also reports whether a
+heartbeat succeeded since the first failed shared probe started. Heartbeats
+use monitoring connections. Continued success narrows the investigation
+to the application path, including lost replies on existing sockets. Missing
+success also warrants checking driver and process progress. Neither signal
+proves a particular cause. The monitor discards heartbeat replies and errors.
+Once per confirmed stall, a local session checkout through
+the shared client has a one-second budget. The detection warning records
+only `session_checkout` as `succeeded`, `failed` or `timed_out`. This
+diagnostic cannot change the verdict or extend the restart timer.
+
+With `DATABASE_STALL_RESTART_ENABLED=false` the detector only records
+diagnostics. By default, the independent client attempts to acquire the
+ten-minute `mongodb:pool_restart` cluster lease within two seconds.
+Contention, errors and timeouts keep the replica in rotation. It warns once
+and retries while the stall persists. Only the lease holder withdraws, even
+when multiple replicas detect a stall at the same time.
+
+While withdrawn, `/ready` returns an empty 503 and the public listener rejects
+new non-probe requests with [server_busy](API.md#get-ready). A public
+configuration read still waiting also returns this error. The gate leaves
+admitted writes, commits and the internal listener alone. `/health` stays 200.
+Otherwise callers wait for checkout under their usual operation deadlines.
+
+After 60 continuous seconds of withdrawal, the detector verifies the exact
+lease by renewal and checks the shared ping and command progress again.
+Recovery cancels restart, restores readiness unless draining and releases
+the exact lease through the independent client. A failed lease check also
+cancels withdrawal. The renewal and final shared ping each have a two-second
+limit. Together with the restart drain they budget at most 184 seconds of
+the renewed 600-second lease. The lease survives exit and expires by server
+time. One error log records elapsed time,
+ping and lease outcomes and pool summaries immediately before the
+[bounded restart drain](#rolling-deploys-and-graceful-drain).
+
+Rust MongoDB driver 3.10.2 does not apply a checkout-wait deadline. Its parsed
 `waitQueueTimeoutMS` is not connected to the checkout implementation, and
 `socketTimeoutMS` is unsupported. Server-selection and connection-establishment
 timeouts do not bound checkout. Do not rely on those settings to limit a saturated

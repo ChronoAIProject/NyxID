@@ -69,6 +69,7 @@ pub(crate) fn build(state: AppState) -> Router {
     // silently exempt those routes.
     let public_backend_url = state.config.base_url.clone();
     let shutdown = state.shutdown.clone();
+    let pools = state.pools.clone();
     let metrics = state
         .config
         .metrics_bind_addr
@@ -90,6 +91,7 @@ pub(crate) fn build(state: AppState) -> Router {
             mw::rate_limit::device_code_rate_limit_middleware,
         ))
         .layer(axum_mw::from_fn(mw::rate_limit::rate_limit_middleware))
+        .layer(axum_mw::from_fn_with_state(pools, admit_request))
         // Derive `TelemetryContext` from the `X-NyxID-Client` headers on
         // every request and stash it in request extensions so handlers
         // can read it when they emit events. Header-only; the
@@ -108,6 +110,18 @@ pub(crate) fn build(state: AppState) -> Router {
         .expect("BASE_URL must be a valid public HTTP(S) URL without credentials")
         .layer(axum_mw::from_fn_with_state(shutdown, mw::shutdown::track))
         .layer(axum_mw::map_request(handlers::proxy::ingress::stamp))
+}
+
+async fn admit_request(
+    axum::extract::State(pools): axum::extract::State<crate::db::Monitor>,
+    request: Request,
+    next: axum_mw::Next,
+) -> Response {
+    use axum::response::IntoResponse;
+    if !matches!(request.uri().path(), "/health" | "/ready") && pools.locally_stalled() {
+        return crate::errors::AppError::ServerBusy.into_response();
+    }
+    next.run(request).await
 }
 
 #[derive(Clone)]

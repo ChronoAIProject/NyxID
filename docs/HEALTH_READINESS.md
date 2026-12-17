@@ -24,7 +24,7 @@ invalid or expired credentials do not change their probe result.
 | Target | GET path | Success assertion | Failure assertion | Caller timeout |
 | --- | --- | --- | --- | --- |
 | Backend liveness | `/health` | 200, JSON `status == "ok"`; existing `version`, `commit`, `encryption` retained | transport/HTTP/body mismatch | 3 s |
-| Backend orchestration | `/ready` | 200, **empty body** | 503, **empty body**, only while draining | 3 s |
+| Backend orchestration | `/ready` | 200, **empty body** | 503, **empty body**, during drain or lease-controlled withdrawal | 3 s |
 | Frontend liveness and routing | `/frontend/health` | 200, JSON exactly `{"status":"ok","component":"frontend"}` | transport/HTTP/body mismatch | 3 s |
 | Frontend static diagnostic / local container health | `/frontend/ready` | 200, JSON exactly `{"status":"ok","component":"frontend"}` | 503, JSON `status == "unavailable"`, `component == "frontend"`, nonempty `failing` | 4 s |
 
@@ -39,14 +39,22 @@ with an empty body. Probe every 10–30 seconds. Keep orchestration on `/ready`.
 
 ## Backend boundaries
 
-`/health` and `/ready` perform no database I/O. `/ready` retains its original
-meaning: this replica is accepting traffic until graceful draining starts.
-It returns an empty body with HTTP 200 normally and HTTP 503 during draining;
-`/health` remains HTTP 200 throughout draining. Both are independent of login
-state and database availability.
+`/health` and `/ready` perform no database I/O. Readiness uses only drain state
+and [lease-controlled withdrawal](DEPLOYMENT.md#mongodb-pool-saturation).
+Liveness stays HTTP 200 during either condition. Login state and database
+reachability alone have no effect on these probes.
 
 MongoDB latency or pool pressure must not evict every replica from the load
-balancer simultaneously. These probes do not certify database reads, writes,
+balancer simultaneously. Background pings through the shared client run every
+five seconds with a two-second budget including checkout. Withdrawal requires
+three consecutive failures without a single successful shared command, a
+successful independent ping and ownership of the cluster restart lease.
+Even if all replicas detect a stall, only the holder leaves rotation.
+A shared success or failed independent check restores admission and resets
+the 60-second timer. Lease errors and timeouts keep the replica in rotation.
+`DATABASE_STALL_RESTART_ENABLED=false` retains diagnostics and leaves
+readiness under drain control alone.
+These probes do not certify database reads, writes,
 transactions or business operations. Monitor MongoDB and business error rates
 and latency separately. JWT/encryption configuration and initial database setup
 already gate listener startup. Optional KMS providers, billing/Lago, email,
@@ -110,7 +118,7 @@ fixture for public-page HTTP and browser tests.
 ## Routes, existing consumers and rollout
 
 Frontend `/health` preserves the backend/version proxy consumed by SPA release
-detection. `/ready` proxies the backend's drain-only route. These are not
+detection. `/ready` proxies the backend's readiness route. These are not
 frontend static-delivery checks. Backend transport failures stay nginx 502/504.
 Use the direct backend base URL for chrono-probe. Probe routes are explicit;
 suffixes such as `/frontend/ready/`, `/frontend/ready.js` and `/ready/` return
@@ -127,7 +135,8 @@ external readiness/load-balancer manifests, so this PR does not change them.
 
 1. Roll out backend first, retaining staging chrono-cd `/ready` routing and
    production `/health` settings. Verify `/ready` stays 200 with an empty body
-   during isolated MongoDB failure and becomes 503 immediately on drain.
+   during a busy pool or failed independent ping and becomes 503 on a
+   confirmed local stall with the restart lease or immediately on drain.
 2. Deploy the matching frontend image with its default supervised entrypoint.
    Route frontend probes to port 8080 with no auth, SPA rewrite, cache or redirect.
    Verify checker crash recovery, static fault/recovery and overload rejection.
@@ -161,7 +170,7 @@ python3 frontend/scripts/test-nginx-readiness.py
 ```
 
 Rust tests cover the production router with anonymous/invalid credentials,
-database-independent health/readiness and the drain-only orchestration contract.
+in-memory health/readiness, pool recovery and the drain contract.
 `NYXID_TEST_DATABASE_URL` selects the test database. Run the full backend suite through the existing `backend-tests.yml` reusable workflow; use
 its Rust toolchain, replica-set setup and `RUST_MIN_STACK=8388608` settings.
 

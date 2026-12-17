@@ -6,6 +6,183 @@ use mongodb::{
 };
 use std::time::Duration;
 
+#[tokio::test]
+async fn idle_drain_drops_pending_handover_before_single_connection_cleanup() {
+    use crate::services::shutdown::{Release, drain::Drain, signals::Signals};
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+    let fixture = crate::test_utils::connect_transaction_test_database("idle_handover").await;
+    let mut options = ClientOptions::parse(std::env::var("NYXID_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    options.max_pool_size = Some(1);
+    let started = std::sync::Arc::new(Notify::new());
+    let notify = started.clone();
+    let nodes = crate::models::node::COLLECTION_NAME;
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(e) = event
+            && e.command.get_str("update") == Ok(nodes)
+        {
+            notify.notify_one();
+        }
+    }));
+    let db = Client::with_options(options)
+        .unwrap()
+        .database(fixture.name());
+    let state = crate::test_utils::test_app_state(db);
+    let identity = &state.replica_identity;
+    let rows = fixture.collection::<Document>(nodes);
+    rows.insert_one(doc! {"_id":"node", "connection_owner":{
+        "generation_id": &identity.generation_id, "instance_name": &identity.instance_name
+    }})
+    .await
+    .unwrap();
+    // Hold a conflicting write on another client until shutdown finishes.
+    let mut lock = fixture.client().start_session().await.unwrap();
+    lock.start_transaction().await.unwrap();
+    rows.update_one(doc! {"_id":"node"}, doc! {"$set":{"locked":true}})
+        .session(&mut lock)
+        .await
+        .unwrap();
+    let claims = fixture.collection::<Document>("shutdown_claims");
+    claims
+        .insert_one(doc! {"_id":"claim", "held":true})
+        .await
+        .unwrap();
+    let _ticket = state.shutdown.register_release(Release {
+        safe_after_stop: true,
+        db: state.db.clone(),
+        collection: "shutdown_claims",
+        filter: doc! {"_id":"claim"},
+        update: doc! {"$set":{"held":false}},
+    });
+    let mut servers = crate::shutdown_servers::Servers::new(
+        state.shutdown.clone(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        axum::Router::new(),
+        axum::Router::new(),
+    );
+    let mut signals = Signals::new().unwrap();
+    let discord = tokio_util::sync::CancellationToken::new();
+    let request = state.shutdown.request();
+    let drain = Drain::begin(&state, crate::db::RESTART_DRAIN, crate::POOL_RESTART).unwrap();
+    let finish = crate::finish_serving(&state, &drain, &mut servers, &mut signals, &discord);
+    let idle = async {
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("handover dispatched");
+        drop(request);
+    };
+    tokio::join!(Box::pin(finish), idle);
+    lock.abort_transaction().await.unwrap();
+    let released = claims.count_documents(doc! {"held":false}).await.unwrap();
+    fixture.drop().await.unwrap();
+    assert_eq!(
+        released, 1,
+        "handover retained the only socket during cleanup"
+    );
+}
+
+#[tokio::test]
+async fn saturated_pool_bounds_public_config_and_live_authority() {
+    use crate::{handlers::health, services::oauth_token_authority_service::load_delegation};
+    use axum::extract::State;
+    use futures::StreamExt;
+    use tokio::time::timeout;
+    use tower::ServiceExt;
+
+    let uri = std::env::var("NYXID_TEST_DATABASE_URL").unwrap();
+    let (client, pools) = crate::db::connect(&uri, 2).await.unwrap();
+    let db = client
+        .client()
+        .database(&format!("slow_pool_{}", uuid::Uuid::new_v4().simple()));
+    let mut state = crate::test_utils::test_app_state(db.clone());
+    state.pools = pools;
+    let app = crate::app_router::build(state.clone());
+    let observer = state.pools.clone();
+    let holder = state.replica_identity.coordination_holder();
+    let get = |path: &'static str| {
+        app.clone().oneshot(
+            http::Request::get(path)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+    };
+    // The detector writes its lease in this database. Keep those events out of both streams.
+    let watched = db.collection::<Document>("watched");
+    let mut watchers = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let mut stream = watched
+            .watch()
+            .max_await_time(Duration::from_secs(60))
+            .await
+            .unwrap();
+        watchers.spawn(async move { stream.next().await });
+    }
+    let ping = || async { db.run_command(doc! {"ping":1}).await };
+    timeout(Duration::from_secs(5), async {
+        while timeout(Duration::from_millis(100), ping()).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both getMore commands should own a connection");
+    let public = health::public_config(State(state.clone()));
+    tokio::pin!(public);
+    let (authority, pending) = tokio::join!(
+        load_delegation(&db, "fixture"),
+        timeout(Duration::from_secs(4), &mut public)
+    );
+    assert!(matches!(
+        authority,
+        Err(crate::errors::AppError::OAuthAuthorityUnavailable)
+    ));
+    assert!(
+        pending.is_err(),
+        "transient pool pressure must not cause a fast refusal"
+    );
+    assert_eq!(get("/ready").await.unwrap().status(), http::StatusCode::OK);
+    let mut config = state.config.clone();
+    config.database_url = uri;
+    let watchdog = observer.restart_when_stuck(&db, &config, holder);
+    tokio::pin!(watchdog);
+    tokio::select! {
+        result = timeout(Duration::from_secs(18), public) => {
+            assert!(matches!(result, Ok(Err(crate::errors::AppError::ServerBusy))));
+        }
+        _ = &mut watchdog => panic!("premature restart"),
+    }
+    let rejection = timeout(Duration::from_secs(1), get("/api/v1/public/config"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejection.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejection.headers()["retry-after"], "1");
+    assert_eq!(get("/health").await.unwrap().status(), http::StatusCode::OK);
+    assert_eq!(
+        get("/ready").await.unwrap().status(),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    watchers.shutdown().await;
+    timeout(Duration::from_secs(5), ping())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::select! {
+        _ = &mut watchdog => panic!("premature restart"),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+    }
+    assert!(!state.pools.locally_stalled());
+    assert_eq!(get("/ready").await.unwrap().status(), http::StatusCode::OK);
+    assert_eq!(
+        get("/api/v1/public/config").await.unwrap().status(),
+        http::StatusCode::OK
+    );
+    db.drop().await.unwrap();
+}
+
 async fn client(pool: u32) -> Client {
     let uri = std::env::var("NYXID_TEST_DATABASE_URL").expect("explicit local test URI");
     let mut options = ClientOptions::parse(uri).await.unwrap();

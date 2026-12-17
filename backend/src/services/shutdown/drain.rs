@@ -403,7 +403,11 @@ where
 
 /// All release futures share one deadline, so N leases cannot multiply exit
 /// latency. Call after listeners are closed and execution has stopped.
-pub async fn release_owned(state: &AppState, deadline: Instant) -> BTreeMap<&'static str, u64> {
+pub async fn release_owned(
+    state: &AppState,
+    deadline: Instant,
+    restart: bool,
+) -> BTreeMap<&'static str, u64> {
     let identity = &state.replica_identity;
     let releases: Vec<(&str, ReleaseFuture<'_>)> = vec![
         (
@@ -416,7 +420,10 @@ pub async fn release_owned(state: &AppState, deadline: Instant) -> BTreeMap<&'st
         ),
         (
             "claimed_work",
-            Box::pin(super::release::registered(&state.shutdown)),
+            Box::pin(super::release::registered_with_client(
+                &state.shutdown,
+                restart.then(|| state.db.client()),
+            )),
         ),
     ];
     futures::stream::iter(releases)
