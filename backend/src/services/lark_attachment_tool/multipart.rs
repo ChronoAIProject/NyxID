@@ -140,6 +140,44 @@ pub(crate) fn encode(
         scalar(value)?;
     }
     filename(&fields[0].1)?;
+    encode_upload(fields, "file", content_type, file)
+}
+
+pub(super) fn encode_approval(
+    args: &Value,
+    label: &str,
+    content_type: &str,
+    file: &[u8],
+) -> AppResult<(bytes::Bytes, String)> {
+    let object = args.as_object().ok_or_else(invalid)?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "attachment_id" | "file_name"))
+    {
+        return Err(invalid());
+    }
+    let name = match object.get("file_name") {
+        Some(value) => value.as_str().ok_or_else(invalid)?,
+        None => label,
+    };
+    // Keep line breaks out of both the text part and the disposition header.
+    // encode_parts quotes embedded double quotes in the latter.
+    let name = name.replace('\r', "%0D").replace('\n', "%0A");
+    filename(&name)?;
+    encode_upload(
+        &[("name".into(), name), ("type".into(), "attachment".into())],
+        "content",
+        content_type,
+        file,
+    )
+}
+
+fn encode_upload(
+    fields: &[(String, String)],
+    file_field: &str,
+    content_type: &str,
+    file: &[u8],
+) -> AppResult<(bytes::Bytes, String)> {
     if content_type.len() > 128
         || content_type.chars().any(char::is_control)
         || content_type.parse::<mime::Mime>().is_err()
@@ -150,7 +188,14 @@ pub(crate) fn encode(
     digest.update(file);
     digest.update(serde_json::to_vec(fields).map_err(|_| invalid())?);
     let boundary = format!("nyxid-{}", &hex::encode(digest.finalize())[..32]);
-    encode_parts(fields, &fields[0].1, "file", content_type, file, &boundary)
+    encode_parts(
+        fields,
+        &fields[0].1,
+        file_field,
+        content_type,
+        file,
+        &boundary,
+    )
 }
 
 pub(crate) fn encode_image(
@@ -223,6 +268,34 @@ fn encode_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lark_approval_upload_escapes_disposition_and_preserves_binary() {
+        let args = json!({"attachment_id":"id","file_name":"票\"a\r\n.pdf"});
+        let encode = |args| encode_approval(args, "default.pdf", "application/pdf", b"\0\xff");
+        let (body, content_type) = encode(&args).unwrap();
+        let boundary = content_type.split_once("boundary=").unwrap().1;
+        let expected = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n票\"a%0D%0A.pdf\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\nattachment\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"票\\\"a%0D%0A.pdf\"\r\nContent-Type: application/pdf\r\n\r\n"
+        );
+        assert_eq!(
+            &body[..],
+            [
+                expected.as_bytes(),
+                b"\0\xff",
+                format!("\r\n--{boundary}--\r\n").as_bytes()
+            ]
+            .concat()
+        );
+        assert_eq!(encode(&args).unwrap(), (body, content_type));
+        for invalid in [
+            json!({"type":"image"}),
+            json!({"content":"x"}),
+            json!({"file_name":"../x"}),
+        ] {
+            assert!(encode(&invalid).is_err());
+        }
+    }
+
     fn args() -> Value {
         json!({"attachment_id":"id","parent_type":"bitable_image","parent_node":"base"})
     }

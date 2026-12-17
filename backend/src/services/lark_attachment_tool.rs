@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const UPLOAD_OPERATION: &str = "bitable_media_upload";
+pub const APPROVAL_UPLOAD: &str = "approval_attachment_upload";
+const APPROVAL_PATH: &str = "/open-apis/approval/v4/files/upload";
 pub const UPLOAD_PATH: &str = "/drive/v1/medias/upload_all";
 pub const COMPOSITE_OPERATION: &str = "bitable_record_create_with_attachments";
 pub const COMPOSITE_PATH: &str =
@@ -36,6 +38,7 @@ pub enum Projection {
     ImagePublication,
     BaseAttachmentRead,
     Stored(AttachmentInput),
+    ApprovalUpload,
     Managed(ManagedOperation),
     Refused,
     Im(super::lark_im_tool::Kind),
@@ -71,8 +74,15 @@ pub(crate) fn refuse_reserved_path(path: &str) -> AppResult<()> {
 pub fn is_attachment_operation(endpoint: &McpToolEndpoint) -> bool {
     matches!(
         endpoint.attachment_input,
-        Some(Projection::Stored(_) | Projection::Managed(_) | Projection::Refused)
+        Some(
+            Projection::Stored(_)
+                | Projection::ApprovalUpload
+                | Projection::Managed(_)
+                | Projection::Refused
+        )
     ) || endpoint.name == UPLOAD_OPERATION
+        || endpoint.name == APPROVAL_UPLOAD
+        || endpoint.path == APPROVAL_PATH
         || endpoint.path == UPLOAD_PATH
         || endpoint.path == format!("/open-apis{UPLOAD_PATH}")
         || endpoint.name == COMPOSITE_OPERATION
@@ -216,6 +226,12 @@ fn project(overlay: Option<&StoredOverlay<'_>>, endpoint: &McpToolEndpoint) -> O
         }
         let mark =
             &overlay.spec["paths"][&expected.path][expected.method.to_ascii_lowercase()][MARK];
+        if expected.name == APPROVAL_UPLOAD
+            && expected.path == APPROVAL_PATH
+            && mark == &json!({"kind":"approval_attachment","version":1})
+        {
+            return Some(Projection::ApprovalUpload);
+        }
         let contract = validate_mark(mark, expected.request_body_schema.as_ref()?)?;
         Some(Projection::Stored(contract))
     })();
@@ -391,7 +407,7 @@ pub(super) async fn require_upload_chat<'a>(
     endpoint: &McpToolEndpoint,
 ) -> AppResult<&'a ChatAuthority> {
     eligibility::require_eligible(db, chat, service, endpoint).await?;
-    if !matches!(endpoint.attachment_input, Some(Projection::Stored(_))) {
+    if !is_upload(endpoint) {
         return Err(Reason::UntrustedContract.error());
     }
     chat.ok_or_else(|| Reason::NotLive.error())
@@ -401,6 +417,7 @@ pub(super) async fn materialize(
     db: &Database,
     keys: &crate::crypto::aes::EncryptionKeys,
     chat: &ChatAuthority,
+    endpoint: &McpToolEndpoint,
     upload: UploadArguments<'_>,
 ) -> AppResult<Materialized> {
     let id = upload.args["attachment_id"].as_str().ok_or_else(|| {
@@ -416,12 +433,22 @@ pub(super) async fn materialize(
         .ok()
         .filter(|n| *n > 0 && *n <= super::attachment_extraction::MAX_BYTES)
         .ok_or_else(|| diagnostics::Reason::AttachmentSize.error(AppError::BadRequest("attachment_write_invalid_attachment_size: Choose a nonempty attachment within upload limits".into())))?;
-    let fields = upload.fields(&attachment.filename(), size)?;
+    let label = attachment.filename();
     let reservation = byte_budget::reserve(size).await?;
     let bytes = uploads::egress_bytes(db, keys, chat, &attachment)
         .await
         .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))?;
-    let (body, content_type) = multipart::encode(&fields, attachment.content_type(), &bytes)?;
+    let (body, content_type) = match endpoint.attachment_input {
+        Some(Projection::ApprovalUpload) => {
+            multipart::encode_approval(upload.args, &label, attachment.content_type(), &bytes)?
+        }
+        Some(Projection::Stored(_)) => multipart::encode(
+            &upload.fields(&label, size)?,
+            attachment.content_type(),
+            &bytes,
+        )?,
+        _ => return Err(refused()),
+    };
     Ok(Materialized {
         body,
         content_type,
@@ -529,7 +556,7 @@ pub(super) async fn validate_contract(
     loaded.attachment_input = stored_projection(Some(&catalog), &loaded);
     if !matches!(
         loaded.attachment_input,
-        Some(Projection::Stored(_) | Projection::Im(_))
+        Some(Projection::Stored(_) | Projection::ApprovalUpload | Projection::Im(_))
     ) {
         return Err(Reason::UntrustedContract.error());
     }
@@ -541,7 +568,18 @@ pub(super) async fn validate_contract(
     Ok(())
 }
 
+pub(super) fn is_upload(endpoint: &McpToolEndpoint) -> bool {
+    matches!(
+        endpoint.attachment_input,
+        Some(Projection::Stored(_) | Projection::ApprovalUpload)
+    )
+}
+
 pub fn input_schema(endpoint: &McpToolEndpoint) -> Value {
+    if matches!(endpoint.attachment_input, Some(Projection::ApprovalUpload)) {
+        return json!({"type":"object","additionalProperties":false,"required":["attachment_id"],
+            "properties":{"attachment_id":{"type":"string","description":"Attachment ID from this live owner conversation."},"file_name":{"type":"string","minLength":1}}});
+    }
     let mut schema = endpoint
         .request_body_schema
         .clone()
@@ -578,7 +616,7 @@ pub(crate) fn validate_field_response(status: u16, text: &str) -> AppResult<()> 
     Ok(())
 }
 
-pub fn validate_response(status: u16, text: &str) -> AppResult<()> {
+pub fn validate_response(endpoint: &McpToolEndpoint, status: u16, text: &str) -> AppResult<()> {
     use diagnostics::{self as diagnostic, Reason as Failure};
     let body: Value = serde_json::from_str(text).map_err(|_| {
         diagnostic::failure(Failure::UploadInvalidResponse, Some(status), None);
@@ -590,24 +628,29 @@ pub fn validate_response(status: u16, text: &str) -> AppResult<()> {
             "Attachment upload returned an invalid response".into(),
         ));
     }
+    let (field, access) = if matches!(endpoint.attachment_input, Some(Projection::ApprovalUpload)) {
+        ("code", "approval")
+    } else {
+        ("file_token", "Base")
+    };
     if !(200..300).contains(&status) || body["code"].as_i64() != Some(0) {
         diagnostic::provider_failure(Failure::UploadProviderError, status, body["code"].as_i64());
         return Err(AppError::BadRequest(format!(
-            "Attachment upload failed (Lark code {}); no usable file_token was returned; verify the connection scopes and Base access",
+            "Attachment upload failed (Lark code {}); no usable {field} was returned; verify the connection scopes and {access} access",
             body["code"]
                 .as_i64()
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "unknown".into())
         )));
     }
-    if body["data"]["file_token"]
+    if body["data"][field]
         .as_str()
-        .is_none_or(str::is_empty)
+        .is_none_or(|value| value.trim().is_empty())
     {
         diagnostic::failure(Failure::UploadInvalidResponse, Some(status), Some(0));
-        return Err(AppError::BadRequest(
-            "Attachment upload failed; no usable file_token was returned".into(),
-        ));
+        return Err(AppError::BadRequest(format!(
+            "Attachment upload failed; no usable {field} was returned"
+        )));
     }
     diagnostic::success(Some(status));
     Ok(())

@@ -3513,10 +3513,7 @@ fn sanitize_tool_segment(value: &str) -> String {
 /// Build a JSON Schema `inputSchema` from endpoint parameters and body schema.
 /// Ported from the TypeScript `buildInputSchema()` in `mcp-proxy/src/tools.ts`.
 pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Value {
-    if matches!(
-        endpoint.attachment_input,
-        Some(super::lark_attachment_tool::Projection::Stored(_))
-    ) {
+    if super::lark_attachment_tool::is_upload(endpoint) {
         return super::lark_attachment_tool::input_schema(endpoint);
     }
     let mut properties = serde_json::Map::new();
@@ -5220,7 +5217,7 @@ pub fn prepare_chat_proxy_tool_call<'a>(
             )?;
         }
         let materialized = Box::pin(super::lark_attachment_tool::materialize(
-            db, keys, chat, upload,
+            db, keys, chat, endpoint, upload,
         ))
         .await?;
         if body_limited {
@@ -6202,11 +6199,10 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
         .await?
         {
             McpToolExecutionOutcome::Response(response) => {
-                if matches!(
-                    endpoint.attachment_input,
-                    Some(super::lark_attachment_tool::Projection::Stored(_))
-                ) && matches!(response.origin, ToolResponseOrigin::Downstream)
+                if super::lark_attachment_tool::is_upload(endpoint)
+                    && matches!(response.origin, ToolResponseOrigin::Downstream)
                     && let Err(error) = super::lark_attachment_tool::validate_response(
+                        endpoint,
                         response.status,
                         &response.text,
                     )
@@ -8744,8 +8740,8 @@ async fn execute_tool_resolved_inner(
             });
         }
         if attachment_binding.is_some()
-            && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_)))
-            && let Err(error) = super::lark_attachment_tool::validate_response(status, &response.text)
+            && super::lark_attachment_tool::is_upload(endpoint)
+            && let Err(error) = super::lark_attachment_tool::validate_response(endpoint,status, &response.text)
         {
             return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
                 status,
