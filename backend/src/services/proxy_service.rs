@@ -4829,6 +4829,42 @@ impl std::fmt::Debug for ForwardRequestError {
     }
 }
 
+// Only log fixed codes. Error messages in the source chain can contain credentials.
+fn transport_cause(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use std::io::ErrorKind;
+
+    let mut source = Some(error);
+    while let Some(cause) = source {
+        if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+            if http.is_incomplete_message() {
+                return "incomplete_message";
+            }
+            if http.is_closed() {
+                return "closed";
+            }
+            if http.is_canceled() {
+                return "canceled";
+            }
+            if http.is_parse() {
+                return "parse";
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionReset => return "connection_reset",
+                ErrorKind::BrokenPipe => return "broken_pipe",
+                ErrorKind::UnexpectedEof => return "unexpected_eof",
+                ErrorKind::ConnectionAborted => return "connection_aborted",
+                ErrorKind::ConnectionRefused => return "connection_refused",
+                ErrorKind::TimedOut => return "timed_out",
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    "other"
+}
+
 impl ForwardRequestError {
     pub(crate) fn into_app_error(self) -> AppError {
         match self {
@@ -4843,6 +4879,7 @@ impl ForwardRequestError {
                     request = error.is_request(),
                     body = error.is_body(),
                     decode = error.is_decode(),
+                    cause = transport_cause(&error),
                     "Downstream proxy transport failed"
                 );
                 AppError::Internal("Proxy request failed".to_string())
@@ -6060,6 +6097,70 @@ mod tests {
         }
         assert!(!format!("{request:?}").contains(secret));
         assert!(!format!("{headers:?}").contains(secret));
+    }
+
+    #[test]
+    fn transport_cause_uses_fixed_codes_for_io_errors() {
+        use std::io::ErrorKind;
+
+        for (kind, code) in [
+            (ErrorKind::ConnectionReset, "connection_reset"),
+            (ErrorKind::BrokenPipe, "broken_pipe"),
+            (ErrorKind::UnexpectedEof, "unexpected_eof"),
+            (ErrorKind::ConnectionAborted, "connection_aborted"),
+            (ErrorKind::ConnectionRefused, "connection_refused"),
+            (ErrorKind::TimedOut, "timed_out"),
+            (ErrorKind::Other, "other"),
+        ] {
+            let error = std::io::Error::new(kind, "private request details");
+            assert_eq!(transport_cause(&error), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_cause_identifies_close_before_headers_on_reused_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut stream = BufReader::new(stream);
+            for request in 1..=2 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if request == 1 {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = make_proxy_target(url.clone())
+            .http_clients(&url.parse().unwrap(), "GET", "/", false)
+            .unwrap()
+            .ordinary()
+            .unwrap();
+        let get = || {
+            client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+        };
+        assert_eq!(get().await.unwrap().status(), 200);
+        let error = get().await.unwrap_err().without_url();
+        peer.await.unwrap();
+        assert!(error.is_request() && !error.is_connect() && !error.is_timeout());
+        assert_eq!(transport_cause(&error), "incomplete_message");
     }
 
     #[tokio::test]

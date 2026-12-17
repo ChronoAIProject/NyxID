@@ -763,7 +763,8 @@ AWS SigV4 response caching is process-local. `CLOUD_RESPONSE_CACHE_TTL_SECS` def
 | `PROXY_STREAM_IDLE_TIMEOUT_SECS` | `60` | Terminate a streamed proxy response if no chunk arrives within N seconds. For public HTTP proxy requests the same budget applies separately to forwarding through receipt of headers (504 on timeout) and to each pending upstream read. |
 | `WS_PASSTHROUGH_MAX_CONNECTIONS` | `200` | Maximum concurrent WebSocket passthrough connections across the cluster. MongoDB capacity slots enforce the global cap. |
 
-Direct HTTP requests reuse pooled connections. Each new HTTP or WebSocket connection resolves
+The ordinary direct HTTP proxy pool expires connections after 30 seconds of inactivity.
+This limit applies only to idle connections. Each new HTTP or WebSocket connection resolves
 and checks every downstream address before dialing. Literal IPs are checked at request selection.
 Ordinary buffered HTTP requests follow up to five redirects on the same scheme, host and port.
 A cross-origin redirect or a redirect for a one-shot upload comes back to the caller with its
