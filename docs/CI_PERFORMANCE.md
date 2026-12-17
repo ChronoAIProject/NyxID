@@ -128,8 +128,8 @@ and the compiler's jobserver-coordinated parallel codegen on 16 GiB Linux
 runners. This is a scheduling limit, not a limit on codegen units or an
 absolute memory bound. A single backend compiler can still exceed RAM during
 type checking and monomorphization. The 40 GiB swap reserve is required.
-Execution runners retain eight shards and `--test-threads num-cpus`; the
-`Verify complete suite` inventory checks and 73% coverage gate still apply.
+Execution runners use the [backend test partitions](#backend-test-partitions)
+with `--test-threads num-cpus`.
 
 The Linux linker remains the pinned Rust toolchain's default. Rust 1.100.1 on
 `x86_64-unknown-linux-gnu` uses the bundled LLD through the system C compiler
@@ -228,6 +228,48 @@ branch entries. Consequently CLI tests, AWS-only and permissions missed in the
 second run, and CLI coverage fell back to main. Those are not warm benchmarks.
 Release Build Cache executed packaging only for Linux arm64; three exact hits
 skipped it. The revised PR conditions require all four builds to execute.
+
+### Backend test partitions
+
+Both archive modes use 19 isolated Ubuntu runners with nextest
+`--partition hash:N/19`. Each has its own MongoDB replica set. New tests
+participate automatically. The ordinary lane also runs billing smoke. The
+report downloads only its lane's shard artifacts into separate directories
+so pooled LLVM filenames cannot overwrite each other. It checks every job,
+compares binary and test names against the complete archive inventory exactly
+once, and stages all coverage profiles for the 73% gate. Baseline reuse
+requires the build identity and an identity from every expected shard.
+
+[Run 50003528868](https://github.com/ChronoAIProject/NyxID/actions/runs/50003528868)
+provides 16,646 ordinary and 16,625 instrumented JUnit durations. The observed
+eight-shard maxima are 25.0 and 21.9 minutes. The following estimates use the
+same durations for every design and assume available runners. They exclude
+archive compilation, queue time and reporting.
+
+| Partition | Slowest ordinary job (min) | Slowest coverage job (min) |
+| --- | ---: | ---: |
+| Hash, 8 | 25.1 | 21.6 |
+| Hash, 14 | 12.9 | 13.9 |
+| Hash, 16 | 15.4 | 13.8 |
+| **Hash, 19** | **11.7** | **11.7** |
+| Hash, 19, tests of at least 60 s first | 11.3 | 10.9 |
+| Duration-balanced, 19 | 9.6 | 10.3 |
+
+To replay, group the diagnostic JUnit cases by nextest's XXH64 of the UTF-8
+test name (seed zero) modulo the shard count. In binary and test name order,
+place each test on the first free slot of four. A `threads-required = "num-cpus"`
+test waits for all slots and occupies all four. Add the median difference
+between actual job time and this eight-shard simulation (67 s ordinary,
+85 s coverage), including setup and archive download. Downloads alone take
+4–30 s and 4–19 s respectively. The duration comparison assigns the largest
+remaining slot-seconds to the lightest shard using the same run's timings,
+an optimistic estimate for a maintained timing file. The priority comparison
+orders long tests by decreasing duration before normal scheduling.
+
+Hashing keeps the split stable across unrelated test additions and avoids a
+timing file or priority list. With 19 shards, modeled ordinary slot work
+divided by four ranges from 330 to 498 s, and coverage from 332 to 486 s.
+Runner contention, retries and changing timings can shift the actual maximum.
 
 ### Cold graph publication evidence
 
@@ -906,7 +948,7 @@ because no archive reader consumes them. Seven remaining graph producers
 (Clippy, three KMS variants, CLI tests, CLI coverage and permissions) retain
 incremental even on misses; their readers enable it only after a restore.
 They keep the original `v1-rust-incremental` dependency prefix. All job names,
-nextest packages, eight shards, inventory verification, coverage counters,
+nextest packages, inventory verification, coverage counters,
 73% threshold, base/head comparison and linked KMS validation are unchanged.
 The policy trades away the three faster archive cases for lower memory and
 no graph transfer cost in the five nearly-cold cases. Linux elapsed improvement

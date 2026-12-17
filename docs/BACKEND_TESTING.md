@@ -214,8 +214,9 @@ and concurrent startup tests retain full initialization.
 
 ## CI depth and infrastructure failures
 
-The ordinary and coverage lanes in `backend-tests.yml` still compile one archive
-and run eight isolated shards, then verify complete identities and coverage.
+The ordinary and coverage lanes in `backend-tests.yml` each compile one archive,
+run [isolated shards](CI_PERFORMANCE.md#backend-test-partitions), then verify
+complete identities and coverage.
 Related Rust changes run schema/constraint/race tests through that ordinary gate;
 representative 50,000-message query-plan coverage remains there as well. `dev`
 pushes and release/main gates retain the complete suite under the existing path

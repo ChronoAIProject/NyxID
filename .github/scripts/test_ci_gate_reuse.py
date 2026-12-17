@@ -375,13 +375,13 @@ class GateReuseTests(unittest.TestCase):
             })
             self.assertNotIn(job_id, analyze_workflow(workflow, workflows).reusable)
 
-    def test_real_nested_eight_shards_and_billing_leaf_stay_exact(self):
+    def test_real_nested_shards_and_billing_leaf_stay_exact(self):
         workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
         analysis = analyze_workflow(workflows[".github/workflows/ci.yml"], workflows)
         for job_id, label in (("backend-test", "Backend Test"),
                               ("coverage-backend", "Coverage (Backend)")):
             names = analysis.reusable[job_id].exact_names
-            for shard in range(1, 9):
+            for shard in range(1, 20):
                 self.assertEqual(names.count(f"{label} / Test shard {shard}"), 1)
         self.assertIn("Backend Test / Billing route coverage smoke",
                       analysis.reusable["backend-test"].exact_names)

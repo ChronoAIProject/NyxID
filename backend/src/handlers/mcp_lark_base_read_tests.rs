@@ -1467,7 +1467,26 @@ async fn record_reader_cancellation_and_timeout_release_budget_without_retaining
         }
     }
     assert_eq!(uploads::byte_budget::available_for_tests(), available);
-    let reply = named_call(&u, &auth, true, OP, selectors()).await;
+    let reply = {
+        // Only advance once the second request is on the wire. The cancelled
+        // request above is still in the mock's request history.
+        let call = named_call(&u, &auth, true, OP, selectors());
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("unexpected completion before record read: {result}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("second record read did not start"),
+            () = async {
+                while requests(&u).await.iter().filter(|r| r.url.path() == RECORD_PATH).count() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        crate::test_utils::with_manual_clock(tokio::time::advance(
+            crate::services::lark_base_attachment_read::DEADLINE,
+        ))
+        .await;
+        call.await
+    };
     assert_error(&reply);
     assert!(text(&reply).contains("TIMEOUT"), "{reply}");
     assert_eq!(uploads::byte_budget::available_for_tests(), available);

@@ -261,8 +261,9 @@ class CacheWarmTests(unittest.TestCase):
 
     def test_archive_build_limits_preserve_full_parallel_test_execution(self):
         run = self.backend['jobs']['run']
-        self.assertEqual(self.backend['env']['SHARD_COUNT'], 8)
-        self.assertEqual(run['strategy']['matrix']['shard'], list(range(1, 9)))
+        count = self.backend['env']['SHARD_COUNT']
+        self.assertEqual(count, 19)
+        self.assertEqual(run['strategy']['matrix']['shard'], list(range(1, count + 1)))
         self.assertNotIn('CARGO_BUILD_JOBS', run.get('env', {}))
         for name in ('Run ordinary tests', 'Run instrumented tests'):
             step = next(s for s in run['steps'] if s.get('name') == name)
@@ -276,6 +277,34 @@ class CacheWarmTests(unittest.TestCase):
                          'python3 .github/scripts/backend_shards.py test-inventory.json results --count "$SHARD_COUNT"')
         coverage = next(s for s in report['steps'] if s.get('name') == 'Enforce coverage gate (head)')
         self.assertIn('--fail-under-lines 73', coverage['run'])
+
+    def test_shard_downloads_keep_separate_profiles_and_require_each_identity(self):
+        steps = self.backend['jobs']['report']['steps']
+        download = next(s['with'] for s in steps if 'pattern' in s.get('with', {}))
+        normalize = next(s for s in steps if s.get('name') == 'Normalize shard evidence directories')
+        identify = next(s for s in steps if s.get('id') == 'coverage-identity')
+        self.assertEqual(download['pattern'], normalize['env']['PREFIX'] + '-shard-*')
+        self.assertEqual(download['path'], 'results')
+        self.assertFalse(download['merge-multiple'])
+        count = self.backend['env']['SHARD_COUNT']
+        shards = range(1, count + 1)
+        for prefix in ('backend-test', 'backend-coverage'):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / 'results'
+                for i in shards:
+                    folder = root / f'{prefix}-shard-{i}'
+                    folder.mkdir(parents=True)
+                    (folder / 'pool.profraw').write_text(str(i))
+                env = dict(os.environ, PREFIX=prefix, SHARD_COUNT=str(count))
+                subprocess.run(['bash', '-ec', normalize['run']], cwd=tmp, env=env, check=True)
+                for i in shards:
+                    self.assertEqual((root / f'shard-{i}' / 'pool.profraw').read_text(), str(i))
+                # A missing identity must be passed explicitly, even if no file matches.
+                args = subprocess.check_output(
+                    ['bash', '-ec', 'python3() { printf "%s\\n" "$@"; }\n' + identify['run']],
+                    cwd=tmp, env=env, text=True).splitlines()
+                self.assertEqual(args[args.index('--require-identities') + 1:args.index('--record')],
+                                 ['build-identity.json'] + [f'results/shard-{i}/identity.json' for i in shards])
 
     def test_reserve_input_controls_sdk_reclamation_and_disk_budget(self):
         self.assertEqual(self.action['inputs']['backend-reserve']['default'], 'false')

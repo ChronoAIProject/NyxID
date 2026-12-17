@@ -5710,7 +5710,12 @@ async fn capacity_refusals_recover_after_old_retry_limit_and_slow_proof_respects
 {
     for code in ["http_capacity", "http_draining", "http_busy"] {
         let (state, calls, server) = setup_script(None, Duration::ZERO, vec![code; 5]).await;
-        let reply = run_turn_to_reply(&state).await;
+        let mut backoffs = state
+            .jobs
+            .capacity
+            .for_turn(TurnOrigin::User)
+            .observe_backoffs();
+        let (reply, ()) = tokio::join!(run_turn_to_reply(&state), backoffs.advance(5));
         assert_eq!(reply.status, "completed");
         assert_eq!(calls.lock().await.len(), 6);
         server.abort();
