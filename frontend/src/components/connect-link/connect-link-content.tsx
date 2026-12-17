@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { cn } from "@/lib/utils";
 import { credentialVerificationMeta } from "@/lib/credential-verification";
 import type { CredentialVerification } from "@/schemas/credential-verification";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -518,7 +519,9 @@ function ConnectLinkSession({
             ) : (
               <>
                 {preview.data.assistant_intent_locked ? (
-                  <p className="text-14 text-muted-foreground">{preview.data.use_platform_key ? translateUi("Use the NyxID platform connection. This link's intent is fixed.") : translateUi("Connect your own personal account. This link's intent is fixed.")}</p>
+                  <p className={cn("text-14 text-muted-foreground", embedded && "pr-8 pb-3 sm:pb-6")}>
+                    {preview.data.use_platform_key ? translateUi("Use the NyxID platform connection. This link's intent is fixed.") : translateUi("Connect your own personal account. This link's intent is fixed.")}
+                  </p>
                 ) : null}
                 {custom ? (
                   <CustomDestination preview={preview.data} />
