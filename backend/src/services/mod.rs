@@ -199,6 +199,7 @@ pub(crate) mod mcp_session_storage;
 pub(crate) mod mcp_session_store;
 pub mod mfa_service;
 pub mod mobile_social_service;
+pub mod model_catalog_authorization;
 pub mod model_credit_eligibility;
 pub mod node_credential_delivery;
 pub mod node_dispatch;

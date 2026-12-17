@@ -1736,29 +1736,47 @@ pub(crate) fn limit_changes(current: &ServiceOptions, selection: &OperationSelec
 /// Defaults and credential injection must not change the authorized verb.
 /// Inspect names with a fixed sentinel, never copy credential material.
 pub fn validate_target(target: &super::proxy_service::ProxyTarget, method: &str) -> AppResult<()> {
+    validate_target_metadata(
+        &target.auth_method,
+        &target.auth_key_name,
+        &target.base_url,
+        target
+            .catalog_default_headers
+            .configured()
+            .iter()
+            .chain(&target.user_service_default_headers)
+            .map(|header| header.name.as_str()),
+        method,
+    )
+}
+
+/// Apply the same injected method-override guard without decoding any header values.
+pub(crate) fn validate_target_metadata<'a>(
+    auth_method: &str,
+    auth_key_name: &'a str,
+    base_url: &str,
+    header_names: impl IntoIterator<Item = &'a str>,
+    method: &str,
+) -> AppResult<()> {
     let mut headers = axum::http::HeaderMap::new();
-    for name in target
-        .catalog_default_headers
-        .configured()
-        .iter()
-        .chain(&target.user_service_default_headers)
-        .map(|header| header.name.as_str())
-        .chain(std::iter::once(target.auth_key_name.as_str()))
+    for name in header_names
+        .into_iter()
+        .chain(std::iter::once(auth_key_name))
     {
         if let Ok(name) = axum::http::HeaderName::from_bytes(name.as_bytes()) {
             headers.insert(name, axum::http::HeaderValue::from_static("DELETE"));
         }
     }
-    let base = url::Url::parse(&target.base_url)
+    let base = url::Url::parse(base_url)
         .map_err(|_| AppError::BadRequest("Invalid service URL".into()))?;
     if mcp_service::http_carries_method_override(method, &headers, base.query(), &[])
-        || (target.auth_method == "query"
+        || (auth_method == "query"
             && mcp_service::http_carries_method_override(
                 method,
                 &axum::http::HeaderMap::new(),
                 Some(&format!(
                     "{}={}",
-                    target.auth_key_name,
+                    auth_key_name,
                     if method == "DELETE" { "GET" } else { "DELETE" }
                 )),
                 &[],
@@ -2201,4 +2219,130 @@ pub struct GuestHttpContext<'a> {
     /// Only relaxes the webhook confirmation floor; never guest or share ACLs.
     /// Callers must reject method overrides before supplying this evidence.
     pub stateless_model: bool,
+}
+
+// Shared by provider/gateway execution and effect-free catalogue observations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_llm_operation_scope(
+    db: &mongodb::Database,
+    auth: &crate::mw::auth::AuthUser,
+    user_service: Option<&str>,
+    catalog: &str,
+    method: &str,
+    path: &str,
+    context: GuestHttpContext<'_>,
+    method_override: bool,
+) -> AppResult<LlmOperationScope> {
+    use crate::services::agent_operation_scope_service as operations;
+    Box::pin(crate::services::org_agent_service::authorize_execution(
+        db,
+        auth,
+        user_service,
+    ))
+    .await?;
+    let (id, catalog_id) = operations::execution_identity(auth, user_service, catalog);
+    let scoped = operations::is_scoped(&auth.assistant_operation_scopes, id, catalog_id);
+    if !scoped {
+        // Guest and webhook limits are turn authority and apply to unscoped
+        // services too; ordinary keys return without database reads.
+        if method_override
+            && auth
+                .assistant_chat
+                .as_deref()
+                .is_some_and(|chat| chat.guest || chat.confirmation_policy.is_some())
+        {
+            return Err(AppError::ApiKeyScopeForbidden(
+                "Guest and webhook calls forbid method overrides".into(),
+            ));
+        }
+        let canonical =
+            crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path).ok();
+        let guest = Box::pin(operations::check_non_mcp_context(
+            db,
+            auth,
+            false,
+            id,
+            catalog_id,
+            method,
+            canonical.as_ref(),
+            context,
+        ))
+        .await?;
+        return Ok(LlmOperationScope {
+            guest,
+            ..Default::default()
+        });
+    }
+    let canonical = crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
+    let forwarding = operations::authorize(
+        &auth.assistant_operation_scopes,
+        id,
+        catalog_id,
+        None,
+        method,
+        &canonical,
+        method_override,
+        context.websocket,
+    )?;
+    let guest = Box::pin(operations::check_non_mcp_context(
+        db,
+        auth,
+        true,
+        id,
+        catalog_id,
+        method,
+        Some(&canonical),
+        context,
+    ))
+    .await?;
+    Ok(LlmOperationScope {
+        forwarding,
+        guest,
+        identity: Some((id.to_owned(), catalog_id.map(str::to_owned))),
+    })
+}
+
+/// The operation scope that applied to an LLM call, kept until dispatch: input
+/// limits check the bytes actually sent (after translation and stream-usage
+/// normalization), and a scoped call never follows a redirect.
+#[derive(Default)]
+pub(crate) struct LlmOperationScope {
+    pub(crate) forwarding: Option<String>,
+    pub(crate) guest: bool,
+    pub(crate) identity: Option<(String, Option<String>)>,
+}
+
+impl LlmOperationScope {
+    pub(crate) fn check_outbound(
+        &self,
+        auth: &crate::mw::auth::AuthUser,
+        method: &str,
+        path: &str,
+        query: Option<&str>,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> AppResult<()> {
+        let Some((id, catalog)) = &self.identity else {
+            return Ok(());
+        };
+        crate::services::agent_operation_scope_service::check_inputs(
+            &auth.assistant_operation_scopes,
+            id,
+            catalog.as_deref(),
+            None,
+            method,
+            &crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?,
+            query,
+            body,
+            content_type,
+        )
+    }
+
+    pub(crate) fn redirects(&self) -> crate::services::proxy_service::Redirects {
+        if self.guest || self.identity.is_some() {
+            crate::services::proxy_service::Redirects::Return
+        } else {
+            crate::services::proxy_service::Redirects::SameOrigin
+        }
+    }
 }

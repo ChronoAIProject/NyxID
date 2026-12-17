@@ -104,6 +104,7 @@ pub mod mcp_transport;
 pub mod mfa;
 pub mod mobile_app_links;
 pub(crate) mod mobile_redirect;
+pub mod model_catalog_authorization;
 pub mod model_credit_eligibility;
 pub mod node_admin;
 pub mod node_agent;

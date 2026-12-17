@@ -125,6 +125,13 @@ pub struct BillingRouteSpec {
 #[cfg(test)]
 pub const BILLING_ROUTE_INVENTORY: &[BillingRouteSpec] = &[
     BillingRouteSpec {
+        handler: "handlers::model_catalog_authorization::observe",
+        route: "/api/v1/llm/catalog-authorization",
+        policy: BillingRoutePolicy::Exempt(
+            "Read-only model catalogue authorization; no downstream request",
+        ),
+    },
+    BillingRouteSpec {
         handler: "handlers::platform_public_model::dispatch",
         route: "/api/v1/public-nyxbot/models/{service_id}/{*path}",
         policy: BillingRoutePolicy::Metered(BillingIngress::Proxy),

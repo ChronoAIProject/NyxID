@@ -6,6 +6,7 @@
         crate::handlers::oracle_pools::transfer_pool,
         crate::handlers::oracle_pools::delete_pool,
         crate::handlers::llm_gateway::pool_aliases,
+        crate::handlers::model_catalog_authorization::observe,
         crate::handlers::service_pools_handler::create_pool,
         crate::handlers::service_pools_handler::list_pools,
         crate::handlers::service_pools_handler::get_pool,

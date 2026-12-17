@@ -1422,8 +1422,8 @@ impl AuthUser {
                             if !allow_api_key_fallback {
                                 return Err(jwt_err);
                             }
-                            match crate::services::key_service::validate_api_key_for_channel(
-                                &state.db, token, exact_channel_reply_path(&parts.method, request_path),
+                            match validate_request_api_key(
+                                &state.db, token, &parts.method, request_path,
                             )
                                 .await
                             {
@@ -1947,8 +1947,8 @@ impl AuthUser {
                     .map_err(|_| AppError::Unauthorized("Invalid API key header".to_string()))?;
 
                 let (_user_id_str, key, credential_id) =
-                    crate::services::key_service::validate_api_key_for_channel(
-                        &state.db, api_key, exact_channel_reply_path(&parts.method, request_path),
+                    validate_request_api_key(
+                        &state.db, api_key, &parts.method, request_path,
                     ).await?;
                 let permission_readback = permission_key_execution_readback(&key, &parts.method, request_path);
                 if !permission_readback {ensure_api_key_purpose_route(&key, request_path)?;}
@@ -2044,6 +2044,32 @@ pub fn relay_scope_from_claims(
         claims.relay_api_key_id.clone(),
         claims.relay_api_key_name.clone(),
     )
+}
+
+async fn validate_request_api_key(
+    db: &mongodb::Database,
+    raw: &str,
+    method: &axum::http::Method,
+    path: &str,
+) -> AppResult<(String, crate::models::api_key::ApiKey, Option<String>)> {
+    if method == axum::http::Method::POST && path == "/api/v1/llm/catalog-authorization" {
+        let primary = db.client().database_with_options(
+            db.name(),
+            mongodb::options::DatabaseOptions::builder()
+                .selection_criteria(mongodb::options::SelectionCriteria::ReadPreference(
+                    mongodb::options::ReadPreference::Primary,
+                ))
+                .build(),
+        );
+        crate::services::key_service::observe_api_key(&primary, raw).await
+    } else {
+        crate::services::key_service::validate_api_key_for_channel(
+            db,
+            raw,
+            exact_channel_reply_path(method, path),
+        )
+        .await
+    }
 }
 
 /// Verify the agent API key a relay token was minted from is still active.

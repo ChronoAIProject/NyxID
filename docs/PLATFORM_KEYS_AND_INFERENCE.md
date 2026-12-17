@@ -94,6 +94,78 @@ Personal connections keep precedence over legacy personal connections and org
 fallback. A platform binding uses the live catalog destination and effective catalog
 auth injection (including `ServiceProviderRequirement` for provider-linked seeds).
 
+### Model catalogue authorization observation
+
+`POST /api/v1/llm/catalog-authorization` accepts only
+`{"version":1,"connection_id":"<UserService UUID>"}`. It evaluates the current
+authenticated credential for the fixed `GET models` operation and never reads
+the upstream catalogue, invokes a model, refreshes/decrypts a provider credential,
+or contacts a payment provider. The request body is bounded to 2 KiB. Unknown
+fields/malformed JSON return 422; unsupported versions or identifiers return 400.
+
+The version-1 response binds `issuer`, `subject`, `credential_kind`,
+`credential_id` (JWT JTI, session ID, or exact API-key/child credential ID),
+nullable `parent_key_id`, `connection_id`, `operation: models:read`, `observed_at`
+and nullable `credential_expires_at`. After connection authorization it also
+includes `service_id`, `service_credential_id`, `service_credential_epoch` and
+`service_credential_expires_at` when known. These are non-secret identifiers;
+no raw caller/downstream credential, request URL or content is returned or logged.
+
+`status: allow|deny|unknown` has a finite `reason`. Allow/deny observations use
+HTTP 200; unknown uses HTTP 503. Reasons are `authorized`, `insufficient_scope`,
+`service_unavailable`, `operation_denied`, `credential_unavailable`,
+`credential_expired`, `approval_required`, `credential_refresh_required`,
+`credential_route_unsupported`, `route_unsupported`, `authority_changed`,
+`authority_unavailable` and `observation_rate_limited`. Authentication failures
+retain the ordinary 401/403 response and never imply allow.
+
+Supported callers are ordinary first-party, OAuth-client, service-delegated and
+API-key credentials that pass the existing LLM scope and resource restrictions.
+Parent and child key authority, OAuth consent, issuer/audience and credential
+lifetime use the same verified extractor as proxy execution. This exact endpoint
+uses the existing effect-free API-key validator, preserving parent and child
+`last_used_at` fields as well as their execution authority. The check reuses
+the proxy's metadata-only connection resolver, service allowlist, catalog operation
+policy, shared service-layer LLM operation-scope validator and read-only
+approval-policy resolver. Operation-scoped callers use the execution guard for
+injected method overrides, including query authentication, base-URL queries and
+default-header names. Non-secret header names come from the admitted connection
+and catalog snapshot; header values are not decoded. Destination selection uses
+the existing metadata-only selector for the fixed operation. Owner, canonical catalog identity and operation policy
+come from the same resolver result; a concurrent connection retarget cannot mix a
+new catalog binding with an older policy. A separate projected read checks catalog
+withdrawal without replacing that binding.
+Explicit Deny remains deny. Cookie sessions retain execution's approval-prompt
+bypass after that Deny check. A required approval for other supported credentials
+is unknown; this check neither creates nor consumes approval records or treats
+an old card as fresh permission.
+
+The supported route is a direct, catalog-linked AI service with `model_list`
+enabled in inference metadata. Node/pool/target/APEX exchange routes, special
+assistant turns, organization-specialist/guest contexts, service-account and relay
+credentials are unknown rather than optimistically allowed. A credential override
+also returns unknown. An expired or unknown-lifetime renewable downstream token
+returns unknown until normal connection recovery succeeds; this query does not
+perform that recovery. Unsupported metadata is distinct from upstream catalogue
+unavailability: with supported metadata and healthy authorization storage, an
+upstream catalogue outage does not prevent allow.
+
+Every query performs fresh primary authority reads. OAuth validation retains its
+linearizable consent/revocation contract; the additional credential lifetime reads
+are primary/linearizable. Connection and grant ACLs reuse the live primary proxy
+reads without cross-request caches. A revocation or grant withdrawal completed
+before a new check is reflected by that check; overlapping changes may invalidate
+the observation immediately. Allow is a point-in-time observation, not a lease,
+cacheable capability, model selection or execution permission. Clients perform a
+new check for each later catalogue response and enforce their own Sandbox lineage,
+ownership, credential expiry and bounded view-only cache policy separately.
+
+All responses carry `Cache-Control: private, no-store`. After normal credential
+authentication, the complete read has a five-second budget and a cluster-wide
+60-per-minute subject budget. Timeouts, malformed stored authority and uncertain
+reads return unknown, never deny or allow. Only ordinary authentication/security
+counters change; credentials, connection/grant state, billing and usage are intact.
+
 ### Node transport hardening
 
 A platform binding cannot accept a user destination, auth override, or node route that would send
