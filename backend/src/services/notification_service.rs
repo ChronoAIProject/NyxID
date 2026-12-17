@@ -1602,6 +1602,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_push_empty_token_is_unready_but_dispatch_keeps_provider_semantics() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let mut config = crate::test_utils::test_app_config();
+        config.fcm_project_id = Some("project".into());
+        config.apns_topic = Some("default.app".into());
+        let (fcm, apns) = push_service::test_push_auth("fixture");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let data = HashMap::new();
+        let mut channel = default_channel("owner");
+        channel.push_enabled = true;
+        push_service::with_mock_push(&server, async {
+            for platform in ["fcm", "apns"] {
+                channel.push_devices = vec![make_device("id", platform, "")];
+                assert!(!approval_delivery_configured(&channel, &config, true, true));
+                let device = &channel.push_devices[0];
+                let alert = send_push_to_device(
+                    &client,
+                    Some(&fcm),
+                    Some(&apns),
+                    &config,
+                    device,
+                    "title",
+                    "body",
+                    &data,
+                )
+                .await;
+                assert!(matches!(alert, Err(AppError::Internal(_))));
+                send_silent_push(&client, Some(&fcm), Some(&apns), &config, device, &data)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests[..2] {
+            assert_eq!(request.url.path(), "/v1/projects/project/messages:send");
+            assert_eq!(
+                request.body_json::<serde_json::Value>().unwrap()["message"]["token"],
+                ""
+            );
+        }
+        for request in &requests[2..] {
+            assert_eq!(request.url.path(), "/3/device/");
+        }
+    }
+
+    #[tokio::test]
     async fn device_push_only_silent_apns_uses_legacy_topic() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
         let server = MockServer::start().await;
