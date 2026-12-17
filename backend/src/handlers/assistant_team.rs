@@ -1415,11 +1415,9 @@ async fn channel_connect_preview(
     ))
 }
 
-/// The owner-facing description of a native team tool call for its action
-/// card: what it does and the identifiers it names, bounded and free of
-/// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
-    let what = match name {
+/// Fixed titles are also safe for the Approvals list, which has no arguments.
+pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
+    match name {
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
         "revoke_subagent" => "Remove access from a specialist",
@@ -1427,9 +1425,10 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
         "update_subagent" => "Change an agent's profile",
         "message_subagent" => "Give a specialist work",
         "set_guest_access" => "Change what guests may do with a specialist's services",
-        "decide_permission" if text_arg(args, "decision") == "allow" => {
+        "decide_permission" if decision == Some("allow") => {
             "Approve a specialist's permission request"
         }
+        "decide_permission" if decision.is_none() => "Review a specialist's permission request",
         "decide_permission" => "Deny a specialist's permission request",
         "create_schedule" => "Create a scheduled automation",
         "update_schedule" => "Change a scheduled automation",
@@ -1462,7 +1461,14 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
             "Create a NyxID settings link"
         }
         _ => "Run a NyxBot action",
-    };
+    }
+}
+
+/// The owner-facing description of a native team tool call for its action
+/// card: what it does and the identifiers it names, bounded and free of
+/// message text, instructions or other model-written prose.
+fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
+    let what = action_title(name, Some(text_arg(args, "decision")));
     let mut details = Vec::new();
     for field in [
         "subagent",

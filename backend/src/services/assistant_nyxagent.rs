@@ -1950,6 +1950,16 @@ pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::R
         ),
         (
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"user_id": 1, "kind": 1, "status": 1, "expires_at": 1, "_id": 1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            doc! {"user_id": 1, "kind": 1, "decided_by": 1, "created_at": -1, "_id": -1},
+            false,
+        ),
+        (
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
             doc! {"kind": 1, "decider": 1, "status": 1, "user_id": 1, "requester_agent_id": 1, "_id": 1},
             false,
         ),

@@ -1,11 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import type { ReactNode } from "react";
 import type { ApprovalRequestItem } from "@/types/approvals";
 import { ApprovalsView } from "./approvals-view";
+import { useAuthStore } from "@/stores/auth-store";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 
 const { mockGet, mockPost } = vi.hoisted(() => ({
   mockGet: vi.fn(),
@@ -15,6 +17,10 @@ const { mockGet, mockPost } = vi.hoisted(() => ({
 vi.mock("@/lib/api-client", () => ({
   ApiError: class MockApiError extends Error {},
   api: { get: mockGet, post: mockPost },
+}));
+
+vi.mock("@/hooks/use-nyxagent-live-status", () => ({
+  useNyxAgentLiveConnected: () => true,
 }));
 
 // The Rules tab links to notification settings; the page is rendered without a router here.
@@ -97,6 +103,7 @@ function createWrapper() {
 }
 
 describe("ApprovalsView", () => {
+  afterEach(() => useAuthStore.setState({ user: null }));
   beforeEach(() => {
     vi.clearAllMocks();
     mockPost.mockResolvedValue({
@@ -104,6 +111,89 @@ describe("ApprovalsView", () => {
       status: "approved",
       decided_at: new Date().toISOString(),
     });
+  });
+
+  function enableChat() {
+    useAuthStore.getState().setUser({
+      id: "owner", email: "owner@example.com", display_name: "Owner", avatar_url: null,
+      email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
+      created_at: "2026-11-06T00:00:00Z",
+      capabilities: { enabled_features: [FEATURE_FLAG.NYXAGENT_ENGINE] },
+    });
+    const id = "bbf73412-4dc0-4d18-b0b2-92719f3428a2";
+    return {
+      id, title: "Create a scheduled automation", agent: "NyxBot", status: "pending",
+      created_at: PENDING.created_at, expires_at: PENDING.expires_at, decided_at: null,
+      review_path: `/assistant?c=nyxa-${"a".repeat(32)}&card=${id}`,
+    };
+  }
+
+  it("refreshes live lists on expiry without polling them while idle", async () => {
+    vi.useFakeTimers();
+    try {
+      const deadline = Date.now() + 60_000;
+      const card = { ...enableChat(), expires_at: new Date(deadline).toISOString() };
+      const loads: string[] = [];
+      mockGet.mockImplementation(async (url: string) => {
+        if (url.startsWith("/assistant/nyxagent/action-cards?")) {
+          const pending = url.endsWith("=pending");
+          loads.push(pending ? "pending" : "history");
+          const expired = Date.now() >= deadline;
+          return {
+            cards: pending === expired ? [] : [{ ...card, status: expired ? "expired" : "pending" }],
+            next_cursor: null,
+          };
+        }
+        if (url.startsWith("/notifications/settings")) return { grant_expiry_days: 7 };
+        return listResponse([]);
+      });
+      render(<ApprovalsView />, { wrapper: createWrapper() });
+      await act(() => vi.advanceTimersByTimeAsync(10));
+      expect(screen.getByRole("heading", { name: card.title })).toBeVisible();
+      await act(() => vi.advanceTimersByTimeAsync(40_000));
+      expect(loads).toEqual(["pending", "history"]);
+      await act(() => vi.advanceTimersByTimeAsync(21_000));
+      expect(loads).toEqual(["pending", "history", "pending", "history"]);
+      expect(screen.getByText("Nothing waiting on you")).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+    await userEvent.setup().click(screen.getByRole("tab", { name: "History" }));
+    expect(screen.getByText("Expired")).toBeVisible();
+  });
+
+  it("opens pending and denied actions in their source chats without offering a second decision", async () => {
+    const card = enableChat();
+    const denied = {
+      ...card, id: "8b93240a-3cc5-48d9-a3c1-b6cd9883eff7", status: "denied",
+      decided_at: new Date().toISOString(), review_path: `/assistant?c=nyxg-${"b".repeat(32)}`,
+    };
+    mockGet.mockImplementation(async (url: string) => {
+      if (url.startsWith("/assistant/nyxagent/action-cards?status=pending")) {
+        return { cards: [card], next_cursor: null };
+      }
+      if (url.startsWith("/assistant/nyxagent/action-cards?status=history")) {
+        return url.includes("cursor=page2") ? { cards: [denied], next_cursor: null } : { cards: [], next_cursor: "page2" };
+      }
+      if (url.startsWith("/approvals/service-configs")) return { configs: [] };
+      if (url.startsWith("/notifications/settings")) return { grant_expiry_days: 7 };
+      return listResponse([]);
+    });
+    const user = userEvent.setup();
+    render(<ApprovalsView />, { wrapper: createWrapper() });
+    expect(await screen.findByRole("tab", { name: "Waiting (1)" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("heading", { name: card.title })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Open in chat" })).toHaveAttribute("href", card.review_path);
+    expect(screen.queryByRole("button", { name: /allow|approve|deny/i })).toBeNull();
+    await user.click(screen.getByRole("tab", { name: "History" }));
+    expect(screen.queryByText("No decisions yet")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Show more chat actions" }));
+    const row = await screen.findByRole("listitem");
+    expect(row).toHaveTextContent(card.title);
+    expect(row).toHaveTextContent("NyxBot");
+    expect(row).toHaveTextContent("Denied");
+    expect(within(row).getByRole("link", { name: "Open in chat" })).toHaveAttribute("href", denied.review_path);
+    expect(mockPost).not.toHaveBeenCalled();
   });
 
   it("lists pending approvals from the real listing with their service", async () => {
@@ -252,9 +342,6 @@ describe("ApprovalsView", () => {
   });
 
   it("stays usable when the listing fails: toast, rendered sections, inline retry", async () => {
-    // "FE do not block any error": a dead backend must not take the view
-    // away. The failure is a toast; the sections render their empty states
-    // and the retry affordance lives inside the working view.
     const user = userEvent.setup();
     const toastSpy = vi.spyOn(toast, "error");
     mockGet.mockImplementation((url: string) =>
@@ -264,7 +351,8 @@ describe("ApprovalsView", () => {
     );
     render(<ApprovalsView />, { wrapper: createWrapper() });
 
-    expect(await screen.findByText("Nothing waiting on you")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(screen.queryByText("Nothing waiting on you")).toBeNull();
     expect(screen.getByText("History")).toBeInTheDocument();
     expect(
       screen.queryByText("Failed to load approvals. Please try again."),

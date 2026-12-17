@@ -105,7 +105,7 @@ pub enum LiveEvent {
         id: String,
         user_id: String,
     },
-    /// An approval request affecting this user was created or changed status.
+    /// An approval request or owner action card was created or changed status.
     /// Metadata-only: carries no request identifier or payload.
     Approvals {
         user_id: String,
@@ -490,6 +490,15 @@ fn pipeline() -> Vec<Document> {
                     {"updateDescription.updatedFields.members":{"$exists":true}},
                     {"updateDescription.updatedFields.agent_id":{"$exists":true}},
                 ]},
+                {"ns.coll": crate::models::assistant_acknowledgement::COLLECTION_NAME,
+                    "fullDocument.kind": "action",
+                    "fullDocument.decider": {"$in": ["user", null]},
+                    "fullDocument.decided_by": {"$in": ["user", null]},
+                    "fullDocument.conversation_id": super::channel_guest_access::exclude_hosted_conversations(),
+                    "$or": [
+                        {"operationType": {"$in": ["insert", "replace"]}},
+                        {"updateDescription.updatedFields.status": {"$exists": true}},
+                    ]},
                 {"ns.coll": crate::models::approval_request::COLLECTION_NAME, "$or": [
                     {"fullDocument.assistant_group.group_id": {"$type":"string"}},
                     {"operationType": {"$in": ["insert", "replace"]}},
@@ -626,6 +635,9 @@ fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
     }
     let full = change.full_document.as_ref()?;
     let user_id = full.get_str("user_id").ok()?.to_owned();
+    if collection == crate::models::assistant_acknowledgement::COLLECTION_NAME {
+        return Some(LiveEvent::Approvals { user_id });
+    }
     let key = change
         .document_key
         .as_ref()?
@@ -1183,6 +1195,36 @@ mod tests {
                 user_id: "owner".into()
             }
         );
+        let cards =
+            db.collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+        cards
+            .insert_many([
+                doc! {"_id":"auto","user_id":"automatic","conversation_id":"nyxa-1","kind":"action",
+                "decider":"user","decided_by":"access_mode","status":"allowed"},
+                doc! {"_id":"card","user_id":"actor","conversation_id":"nyxa-1","kind":"action",
+                "decider":"user","status":"pending"},
+            ])
+            .await
+            .unwrap();
+        cards
+            .update_one(
+                doc! {"_id":"card"},
+                doc! {"$set":{"status":"denied","decided_by":"user"}},
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                event,
+                LiveEvent::Approvals {
+                    user_id: "actor".into()
+                }
+            );
+        }
         runner.abort();
     }
 }

@@ -3098,6 +3098,174 @@ async fn automation_enrichment_warning_keeps_diagnostics_and_omits_message_text(
 }
 
 #[tokio::test]
+async fn action_cards_follow_human_decisions_without_disclosing_other_cards_or_arguments() {
+    use crate::models::assistant_acknowledgement::COLLECTION_NAME as ACKS;
+    use crate::services::assistant_acknowledgement_service as acks;
+    use crate::services::assistant_action_cards::Tab;
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("action_cards").await;
+    let db = &f.state.db;
+    let card = acks::request(
+        db,
+        &f.chat,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("nyxid__create_schedule"),
+            arguments: Some(&json!({"label":"private schedule label"})),
+            summary: "private schedule summary",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+    let page = |status, limit, cursor| {
+        action_cards(
+            State(f.state.clone()),
+            test_auth_user(&f.owner),
+            Query(ActionCardQuery {
+                status,
+                limit,
+                cursor,
+            }),
+        )
+    };
+    let rows = db.collection::<bson::Document>(ACKS);
+    let mut other = rows.find_one(doc! {"_id":&card.id}).await.unwrap().unwrap();
+    other.insert("_id", Uuid::new_v4().to_string());
+    other.insert("user_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    let waiting = page(Tab::Pending, None, None).await.unwrap().0;
+    assert_eq!(waiting.cards.len(), 1);
+    let item = &waiting.cards[0];
+    assert_eq!(item.status, "pending");
+    assert_eq!(item.title, "Create a scheduled automation");
+    assert_eq!(item.agent, "NyxBot");
+    assert_eq!(
+        item.review_path,
+        format!("/assistant?c={}&card={}", f.row.id, card.id)
+    );
+    let payload = serde_json::to_value(item).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 8);
+    assert!(!payload.to_string().contains("private schedule"));
+    assert!(!payload.to_string().contains(&card.api_key_id));
+    acks::decide(db, &f.owner, &f.row.id, &card.id, false)
+        .await
+        .unwrap();
+    assert!(
+        page(Tab::Pending, None, None)
+            .await
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    other.insert("status", "denied");
+    other.insert("decided_by", "user");
+    other.insert("_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    other.insert("user_id", f.owner.clone());
+    other.insert("status", "allowed");
+    other.insert("decided_by", "access_mode");
+    other.insert("_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    let history = page(Tab::History, None, None).await.unwrap().0;
+    assert_eq!(history.cards.len(), 1);
+    assert_eq!(history.cards[0].status, "denied");
+    assert_eq!(history.cards[0].review_path, item.review_path);
+    assert!(history.cards[0].decided_at.is_some());
+
+    // Same creation time, lazy expiry and both sides of a cursor boundary.
+    other.insert("_id", Uuid::new_v4().to_string());
+    other.insert("status", "pending");
+    other.remove("decided_by");
+    other.insert("expires_at", bson::DateTime::from_millis(0));
+    rows.insert_one(&other).await.unwrap();
+    assert!(
+        page(Tab::Pending, None, None)
+            .await
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    let first = page(Tab::History, Some(1), None).await.unwrap().0;
+    assert!(first.next_cursor.is_some());
+    let last = page(Tab::History, Some(1), first.next_cursor)
+        .await
+        .unwrap()
+        .0;
+    assert!(last.next_cursor.is_none());
+    assert_ne!(first.cards[0].id, last.cards[0].id);
+    assert!([first.cards[0].status, last.cards[0].status].contains(&"expired"));
+    assert!(matches!(
+        page(Tab::History, None, Some("bad".into())).await,
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn action_cards_require_current_group_access_and_link_to_the_group() {
+    use crate::models::{assistant_conversation, assistant_group};
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_action_cards::Tab,
+        assistant_group_service as groups,
+    };
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("action_cards_groups")
+        .await;
+    let db = &f.state.db;
+    let group = groups::create(
+        db,
+        &f.owner,
+        "Review",
+        &[f.row.agent_id.clone().unwrap()],
+        "user",
+    )
+    .await
+    .unwrap();
+    acks::request(
+        db,
+        &f.chat,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("nyxid__create_schedule"),
+            arguments: Some(&json!({})),
+            summary: "Group action",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(assistant_conversation::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.row.id}, doc! {"$set":{"group_id":&group.id}})
+        .await
+        .unwrap();
+    let pending = || {
+        action_cards(
+            State(f.state.clone()),
+            test_auth_user(&f.owner),
+            Query(ActionCardQuery {
+                status: Tab::Pending,
+                limit: None,
+                cursor: None,
+            }),
+        )
+    };
+    let page = pending().await.unwrap().0;
+    assert_eq!(page.cards.len(), 1);
+    assert_eq!(
+        page.cards[0].review_path,
+        format!("/assistant?c={}", group.id)
+    );
+    db.collection::<bson::Document>(assistant_group::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&group.id},
+            doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    assert!(pending().await.unwrap().cards.is_empty());
+}
+
+#[tokio::test]
 async fn history_keeps_user_decisions_and_receipts_with_their_message_pages() {
     use crate::models::assistant_acknowledgement::{
         AssistantAcknowledgement, COLLECTION_NAME as ACKS,

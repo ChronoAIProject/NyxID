@@ -4,7 +4,7 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { ExecutionPermissionCard } from "@/components/assistant/blocks/execution-permission-card";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { Bot, RefreshCw, ShieldCheck } from "lucide-react";
+import { Bot, MessageSquare, RefreshCw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
 import { BrandIcon } from "./brand-icon";
@@ -13,10 +13,10 @@ import { StickyTitle } from "@/components/ui/compact-title";
 import { cn } from "@/lib/utils";
 import { AssistantButton } from "./ui/button";
 import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
-import { ASSISTANT_LIST, ASSISTANT_PAGE_WIDTH, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
+import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_PAGE_WIDTH, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
 import { useDecideApproval, useServiceApprovalConfigs } from "@/hooks/use-approvals";
 import { ApprovalRules } from "./approval-rules";
-import { useAssistantApprovals } from "@/hooks/use-assistant-workspace";
+import { useAssistantApprovals, type ApprovalEntry } from "@/hooks/use-assistant-workspace";
 import { ApiError } from "@/lib/api-client";
 import type { AssistantApprovalEntry } from "@/lib/assistant/approvals";
 import type { ApprovalDecision, ApprovalDecisionChannel } from "@/types/assistant";
@@ -88,8 +88,12 @@ function initials(label: string): string {
 }
 
 /** The requester's own label; null when the server sent none. */
-function requesterOf(entry: AssistantApprovalEntry): string | null {
+function requesterOf(entry: ApprovalEntry): string | null {
   return entry.requesterLabel?.trim() || null;
+}
+
+function titleOf(entry: ApprovalEntry) {
+  return "reviewPath" in entry ? translateUi(entry.block.body) : entry.block.body;
 }
 
 const OUTCOME: Record<ApprovalDecision, { label: string; className: string }> = {
@@ -109,8 +113,8 @@ function EmptyState({ history = false }: { readonly history?: boolean }) {
       </p>
       <p className="mt-1 text-15 text-muted-foreground">
         {history
-          ? translateUi("Everything you approve or deny will be listed here.")
-          : translateUi("When an agent wants to do something that needs your OK, it shows up here.")}
+          ? translateUi("Recent service approvals and chat actions you decide on or let expire appear here.")
+          : translateUi("You have no pending service approvals or chat actions to review.")}
       </p>
     </div>
   );
@@ -119,15 +123,17 @@ function EmptyState({ history = false }: { readonly history?: boolean }) {
 function HistorySection({
   entries,
 }: {
-  readonly entries: readonly AssistantApprovalEntry[];
+  readonly entries: readonly ApprovalEntry[];
 }) {
   useUiTranslation();
   const idPrefix = useId();
-  if (!entries.length) return <EmptyState history />;
-  const proposals = entries.filter((entry) => entry.block.execution_proposal && entry.block.decision_destination !== "originating_owner_chat");
-  const legacy = entries.filter((entry) => !entry.block.execution_proposal || entry.block.decision_destination === "originating_owner_chat");
-  const days = new Map<string, AssistantApprovalEntry[]>();
-  for (const entry of legacy) {
+  const proposals: AssistantApprovalEntry[] = [];
+  const days = new Map<string, ApprovalEntry[]>();
+  for (const entry of entries) {
+    if (!("reviewPath" in entry) && entry.block.execution_proposal && entry.block.decision_destination !== "originating_owner_chat") {
+      proposals.push(entry);
+      continue;
+    }
     const day = dayLabel(entry.decidedAt ?? entry.requestedAt);
     days.set(day, [...(days.get(day) ?? []), entry]);
   }
@@ -157,16 +163,20 @@ function HistorySection({
                 const at = timestamp(entry.decidedAt ?? entry.requestedAt);
                 return (
                   <li key={entry.requestId} className="flex items-center gap-3 px-4 py-3">
-                    <BrandIcon slug={`api-${entry.block.service_slug}`} size="sm" />
+                    {"reviewPath" in entry
+                      ? <MessageSquare aria-hidden className="size-5 shrink-0 text-faint" />
+                      : <BrandIcon slug={`api-${entry.block.service_slug}`} size="sm" />}
                     <div className="min-w-0 flex-1">
-                      <p className="line-clamp-2 break-words text-15 text-foreground" title={entry.block.body}>
-                        {entry.block.body}
+                      <p className="line-clamp-2 break-words text-15 text-foreground" title={titleOf(entry)}>
+                        {titleOf(entry)}
                       </p>
                       <p className="break-words type-secondary text-faint">
                         {[
-                          requesterOf(entry) ?? entry.block.agent_key_prefix,
-                          entry.serviceName,
-                          channelLabel(entry.block.decision_channel),
+                          ...("reviewPath" in entry ? [entry.requesterLabel] : [
+                            requesterOf(entry) ?? entry.block.agent_key_prefix,
+                            entry.serviceName,
+                            channelLabel(entry.block.decision_channel),
+                          ]),
                           at === null
                             ? ""
                             : new Date(at).toLocaleTimeString(getFormattingLocale(), {
@@ -176,10 +186,15 @@ function HistorySection({
                         ]
                           .filter(Boolean)
                           .join(" · ")}
-                        {decision === "expired" && entry.block.approval_mode === "per_request" && (
+                        {!("reviewPath" in entry) && decision === "expired" && entry.block.approval_mode === "per_request" && (
                           <span> · {translateUi("Nothing was sent.")}</span>
                         )}
                       </p>
+                      {"reviewPath" in entry && (
+                        <a className="type-secondary-emphasis text-violet-deep underline underline-offset-4" href={entry.reviewPath}>
+                          {translateUi("Open in chat")}
+                        </a>
+                      )}
                     </div>
                     <span className={cn("shrink-0 whitespace-nowrap rounded-full px-2.5 py-[3px] type-secondary-emphasis", outcome?.className ?? "bg-overlay-strong text-muted-foreground")}>
                       {outcome ? translateUi(outcome.label) : translateUi("Pending")}
@@ -204,7 +219,7 @@ function WaitingList({
   selectedId,
   onSelect,
 }: {
-  readonly entries: readonly AssistantApprovalEntry[];
+  readonly entries: readonly ApprovalEntry[];
   readonly selectedId: string;
   readonly onSelect: (requestId: string) => void;
 }) {
@@ -267,8 +282,8 @@ function WaitingList({
               {requester ? initials(requester) : <Bot className="size-3.5" />}
             </span>
             <span className="min-w-0 flex-1">
-              <span className="line-clamp-2 break-words type-body text-foreground" title={entry.block.body}>
-                {entry.block.body}
+              <span className="line-clamp-2 break-words type-body text-foreground" title={titleOf(entry)}>
+                {titleOf(entry)}
               </span>
               {left ? (
                 <span className={cn("mt-[3px] flex items-center gap-1.5 whitespace-nowrap tabular-nums type-secondary-emphasis", urgent ? "text-stop" : "text-ask")}>
@@ -294,7 +309,7 @@ export function ApprovalsView() {
   const [landingTab, setLandingTab] = useState<string | null>(null);
   if (landingTab === null && !approvals.isLoading && !approvals.isError && protections.data) {
     setLandingTab(
-      approvals.pending.length === 0 && protections.data.configs?.length === 0
+      approvals.pending.length === 0 && !approvals.waitingCards.more && protections.data.configs?.length === 0
         ? "rules"
         : "pending",
     );
@@ -306,8 +321,6 @@ export function ApprovalsView() {
     if (!approvals.isError) return;
     toast.error(translateErrorMessage("Could not load approvals"), {
       id: "assistant-approvals-load-failed",
-      description:
-        "The assistant backend did not respond. Deciding from Telegram or mobile still works — retry below.",
     });
   }, [approvals.isError]);
   const decide = useDecideApproval();
@@ -355,17 +368,19 @@ export function ApprovalsView() {
             {translateUi("Workspace · Approvals")}
           </div>
           <h1 className="type-assistant-headline text-foreground">
-            {translateUi("Nothing happens")} <em>{translateUi("until you say so")}</em>.
+            {translateUi("Review")} <em>{translateUi("requests")}</em>
           </h1>
           <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
-            {translateUi("Review actions waiting for your permission. Decisions here, in Telegram or on mobile stay in sync.")}
+            {translateUi("Review service requests here. Open chat actions in their original conversation to allow or deny them.")}
           </p>
         </header>
       </StickyTitle>
       <AssistantTabs value={tab} onValueChange={setTab}>
         <AssistantTabList aria-label={translateUi("Approval status")} className="mb-6">
           <AssistantTab value="pending">
-            {translateUi("Waiting")} <span className="tabular-nums">({pending.length.toLocaleString(getFormattingLocale())})</span>
+            {translateUi("Waiting")} {(!approvals.isError || pending.length > 0) && !approvals.isLoading && (
+              <span className="tabular-nums">({pending.length.toLocaleString(getFormattingLocale())}{approvals.waitingCards.more ? "+" : ""})</span>
+            )}
           </AssistantTab>
           <AssistantTab value="history">{translateUi("History")}</AssistantTab>
           <AssistantTab value="rules">{translateUi("Rules")}</AssistantTab>
@@ -395,7 +410,17 @@ export function ApprovalsView() {
                 <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-5 min-[1180px]:grid-cols-[340px_minmax(0,1fr)]">
                   <WaitingList entries={pending} selectedId={chosen.requestId} onSelect={choose} />
                   <div ref={cardRef} className="-order-1 min-w-0 scroll-mt-5 min-[1180px]:order-none">
-                    <article
+                    {"reviewPath" in chosen ? (
+                      <article key={chosen.requestId} className={cn(ASSISTANT_BOX, "rounded-[22px] p-5")}>
+                        <p className="break-words type-secondary text-faint">
+                          {chosen.requesterLabel} · <time dateTime={chosen.requestedAt}>{new Date(chosen.requestedAt).toLocaleString(getFormattingLocale())}</time>
+                        </p>
+                        <h3 className="mt-4 break-words type-assistant-request-title text-foreground">{titleOf(chosen)}</h3>
+                        <AssistantButton asChild className="mt-5">
+                          <a href={chosen.reviewPath}><MessageSquare aria-hidden />{translateUi("Open in chat")}</a>
+                        </AssistantButton>
+                      </article>
+                    ) : <article
                       key={chosen.requestId}
                       aria-label={translateUi("{{value1}} request", { value1: chosen.serviceName })}
                     >
@@ -407,15 +432,25 @@ export function ApprovalsView() {
                         kind={chosen.kind}
                         onDecide={(approved) => handleDecide(chosen, approved)}
                       />
-                    </article>
+                    </article>}
                   </div>
                 </div>
-              ) : (
+              ) : approvals.isError || approvals.waitingCards.more ? null : (
                 <EmptyState />
+              )}
+              {approvals.waitingCards.more && (
+                <AssistantButton className="mt-4" variant="quiet" disabled={approvals.waitingCards.fetching} onClick={approvals.waitingCards.more}>
+                  {translateUi("Show more chat actions")}
+                </AssistantButton>
               )}
             </AssistantTabPanel>
             <AssistantTabPanel value="history">
-              <HistorySection entries={decided} />
+              {decided.length ? <HistorySection entries={decided} /> : approvals.isError || approvals.historyCards.more ? null : <EmptyState history />}
+              {approvals.historyCards.more && (
+                <AssistantButton className="mt-4" variant="quiet" disabled={approvals.historyCards.fetching} onClick={approvals.historyCards.more}>
+                  {translateUi("Show more chat actions")}
+                </AssistantButton>
+              )}
             </AssistantTabPanel>
           </>
         )}
