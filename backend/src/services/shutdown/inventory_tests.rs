@@ -892,6 +892,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "services/execution_permission_dispatch.rs",
+        "effect_digest",
+        "tokio::task::spawn_blocking",
+        1,
+        "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
         "services/execution_permission_dispatch/machine.rs",
         "delivery",
         "body_stream",

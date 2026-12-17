@@ -719,6 +719,57 @@ fn prepared_headers(headers: &axum::http::HeaderMap) -> AppResult<Vec<(String, S
     Ok(values)
 }
 
+async fn effect_digest(fields: serde_json::Value, body: &[u8]) -> AppResult<String> {
+    if body.len() < super::job_health::requests::LARGE_BODY_BYTES as usize {
+        return Ok(stream_effect_digest(fields, body));
+    }
+
+    // Effect borrows its bytes. Limit the owned copies before queueing, and
+    // keep the slot until the worker exits even if the caller disconnects.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = WORKERS
+        .acquire()
+        .await
+        .expect("digest semaphore is never closed");
+    let body = body.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        stream_effect_digest(fields, &body)
+    })
+    .await
+    .map_err(|_| AppError::Internal("Execution effect digest failed".into()))
+}
+
+// Preserve the canonical effect encoding, including the JSON array of decimal
+// bytes. Only the metadata needs recursive key sorting. Serialize the borrowed
+// slice directly into the hash with a fixed buffer for the small writes.
+fn stream_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
+    use serde::ser::{SerializeMap, Serializer};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    fields["body"] = serde_json::Value::Null;
+    let fields = super::mcp_service::canonical_json(fields);
+    let mut hash = Sha256::new();
+    let mut writer = std::io::BufWriter::new(&mut hash);
+    let mut serializer = serde_json::Serializer::new(&mut writer);
+    let mut map = serializer
+        .serialize_map(None)
+        .expect("hash writes cannot fail");
+    for (name, value) in fields.as_object().expect("effect metadata is an object") {
+        if name == "body" {
+            map.serialize_entry(name, body)
+        } else {
+            map.serialize_entry(name, value)
+        }
+        .expect("effect fields serialize into the hash");
+    }
+    map.end().expect("hash writes cannot fail");
+    writer.flush().expect("hash writes cannot fail");
+    drop(writer);
+    format!("sha256:{}", hex::encode(hash.finalize()))
+}
+
 fn target_digest(target: &proxy_service::ProxyTarget) -> String {
     // Exclude refreshable credential bytes; the credential ID/epoch is bound separately.
     super::mcp_service::canonical_sha256(json!({
@@ -965,11 +1016,16 @@ pub(crate) fn prepare<'a>(
             effect.headers,
             context.generated_correlation.get().map(String::as_str),
         );
-        let digest = super::mcp_service::canonical_sha256(
-            json!({"method":effect.method,"path":effect.path,
-        "query":effect.query,"body":effect.body,"headers":scope_headers,"endpoint":effect.endpoint,
-        "target":target_digest(effect.target),"subject":subject,"binding":binding,"audience":audience}),
-        );
+        let digest = effect_digest(
+            json!({
+                "method": effect.method, "path": effect.path, "query": effect.query,
+                "headers": scope_headers, "endpoint": effect.endpoint,
+                "target": target_digest(effect.target), "subject": subject,
+                "binding": binding, "audience": audience,
+            }),
+            effect.body,
+        )
+        .await?;
         let digest = if let Some(source) = chat
             .and_then(|c| c.execution_task.as_ref())
             .and_then(|t| t.channel_source.as_ref())
