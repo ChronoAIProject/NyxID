@@ -202,6 +202,14 @@ pub struct UserinfoResponse {
     pub groups: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_memberships: Option<Vec<UserinfoMembership>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserinfoMembership {
+    org_id: String,
+    role: &'static str,
 }
 
 // --- Introspection / Revocation types ---
@@ -3489,6 +3497,7 @@ async fn ordinary_userinfo(
             roles,
             groups,
             permissions,
+            org_memberships: None,
         }));
     }
 
@@ -3499,6 +3508,28 @@ async fn ordinary_userinfo(
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
+    let org_memberships = if auth_user.auth_method == AuthMethod::AccessToken
+        && user.user_type.is_person()
+        && scopes.contains(&oauth_client_service::ORG_MEMBERSHIPS_SCOPE)
+        && let Some(client_id) = auth_user.oauth_client_id.as_deref()
+    {
+        crate::services::oauth_token_authority_service::userinfo_org_memberships(
+            &state.db,
+            client_id,
+            &user_id_str,
+        )
+        .await?
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(org_id, role)| UserinfoMembership {
+                    org_id,
+                    role: role.as_str(),
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
     Ok(Json(UserinfoResponse {
         sub: user.id.to_string(),
         email: Some(user.email),
@@ -3508,6 +3539,7 @@ async fn ordinary_userinfo(
         roles,
         groups,
         permissions,
+        org_memberships,
     }))
 }
 
@@ -4845,6 +4877,7 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -4966,6 +4999,281 @@ mod tests {
             .insert_one(test_user(user_id, UserType::Person))
             .await
             .expect("insert user");
+    }
+
+    mod org_memberships {
+        use super::*;
+        use crate::services::oauth_client_service::{AdminUpdateClient, admin_update_client};
+        use serde_json::{Value, json};
+
+        const BASE: &str = "openid roles groups offline_access";
+        const SCOPED: &str = "openid roles groups offline_access org_memberships:read";
+        const CALLBACK: &str = "https://app.example/callback";
+        const VERIFIER: &str = "userinfo-organization-memberships-pkce-verifier-123456789";
+
+        fn redirect_param(response: &Response, name: &str) -> String {
+            assert_eq!(response.status(), StatusCode::FOUND);
+            url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .unwrap()
+                .1
+                .into_owned()
+        }
+
+        async fn approve(
+            state: &AppState,
+            user: &str,
+            client: &str,
+            scope: &str,
+        ) -> AppResult<String> {
+            let mut params = json!({
+                "response_type": "code", "client_id": client, "redirect_uri": CALLBACK,
+                "scope": scope, "prompt": "consent", "code_challenge_method": "S256",
+                "code_challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER)),
+            });
+            let auth = || OptionalAuthUser(Some(crate::test_utils::test_auth_user(user)));
+            let query = serde_json::from_value(params.clone()).unwrap();
+            let review = authorize_inner(state, auth(), &query, true, None).await?;
+            assert_eq!(redirect_param(&review, "scope"), scope);
+            params["consent_request"] = json!(redirect_param(&review, "consent_request"));
+            params["decision"] = json!("allow");
+            let response = authorize_decision(
+                State(state.clone()),
+                auth(),
+                TelemetryContext::default(),
+                Form(serde_json::from_value(params).unwrap()),
+            )
+            .await?;
+            Ok(redirect_param(&response, "code"))
+        }
+
+        async fn exchange(state: &AppState, client: &str, code: &str) -> AppResult<TokenResponse> {
+            let body = serde_json::from_value(json!({
+                "grant_type": "authorization_code", "client_id": client, "code": code,
+                "redirect_uri": CALLBACK, "code_verifier": VERIFIER,
+            }))
+            .unwrap();
+            let Json(tokens) = token_inner(
+                None,
+                state,
+                &TelemetryContext::default(),
+                &HeaderMap::new(),
+                body,
+            )
+            .await?;
+            Ok(tokens)
+        }
+
+        async fn info(state: &AppState, token: &str) -> AppResult<axum::body::Bytes> {
+            let request = Request::builder()
+                .uri("/oauth/userinfo")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = userinfo(State(state.clone()), request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap())
+        }
+
+        async fn memberships(state: &AppState, token: &str) -> Value {
+            let json: Value = serde_json::from_slice(&info(state, token).await.unwrap()).unwrap();
+            json.get("org_memberships").expect("scoped claim").clone()
+        }
+
+        #[tokio::test]
+        async fn userinfo_tracks_client_and_member_authority_on_each_call() {
+            let db =
+                crate::test_utils::connect_transaction_test_database("userinfo_memberships").await;
+            let state = test_app_state(db.clone());
+            let id = || Uuid::new_v4().to_string();
+            let (user, client) = (id(), id());
+            let [a, b, other] = {
+                let mut ids = [id(), id(), id()];
+                ids.sort();
+                ids
+            };
+            insert_person_user(&db, &user).await;
+            insert_public_client(&db, &client, SCOPED).await;
+            let users = db.collection::<User>(USERS);
+            let rows =
+                db.collection::<crate::models::org_membership::OrgMembership>(ORG_MEMBERSHIPS);
+            for (org, role) in [
+                (&b, OrgRole::Admin),
+                (&a, OrgRole::Viewer),
+                (&other, OrgRole::Member),
+            ] {
+                users
+                    .insert_one(test_user(org, UserType::Org))
+                    .await
+                    .unwrap();
+                rows.insert_one(test_membership(org, &user, role, None))
+                    .await
+                    .unwrap();
+            }
+            let code = Box::pin(approve(&state, &user, &client, BASE))
+                .await
+                .unwrap();
+            let ordinary = exchange(&state, &client, &code).await.unwrap();
+            let original = info(&state, &ordinary.access_token).await.unwrap();
+            let raw: Value = serde_json::from_slice(&original).unwrap();
+            assert!(raw["roles"].is_array() && raw["groups"].is_array());
+            assert!(raw.get("org_memberships").is_none());
+
+            let code = Box::pin(approve(&state, &user, &client, SCOPED))
+                .await
+                .unwrap();
+            let tokens = exchange(&state, &client, &code).await.unwrap();
+            let token = &tokens.access_token;
+            for jwt in [token, tokens.id_token.as_ref().unwrap()] {
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(jwt.split('.').nth(1).unwrap())
+                    .unwrap();
+                assert!(
+                    serde_json::from_slice::<Value>(&bytes)
+                        .unwrap()
+                        .get("org_memberships")
+                        .is_none()
+                );
+            }
+            assert_eq!(memberships(&state, token).await, json!([]));
+            db.collection::<OauthClient>(OAUTH_CLIENTS)
+                .update_one(doc! {"_id": &client}, doc! {"$set": {"created_by": &b}})
+                .await
+                .unwrap();
+            let update = |ids| {
+                admin_update_client(
+                    &db,
+                    &client,
+                    AdminUpdateClient {
+                        org_ids: Some(ids),
+                        ..Default::default()
+                    },
+                )
+            };
+            let allow = [a.clone(), b.clone()];
+            update(&allow).await.unwrap();
+            assert_eq!(
+                memberships(&state, token).await,
+                json!([
+                    {"org_id":a, "role":"viewer"}, {"org_id":b, "role":"admin"}
+                ])
+            );
+            assert_eq!(
+                info(&state, &ordinary.access_token).await.unwrap(),
+                original
+            );
+            update(&[]).await.unwrap();
+            assert_eq!(
+                memberships(&state, token).await,
+                json!([{"org_id":b,"role":"admin"}])
+            );
+            update(&allow).await.unwrap();
+            rows.update_one(doc! {"org_user_id":&b}, doc! {"$set":{"role":"member"}})
+                .await
+                .unwrap();
+            assert_eq!(
+                memberships(&state, token).await,
+                json!([
+                    {"org_id":a, "role":"viewer"}, {"org_id":b, "role":"member"}
+                ])
+            );
+            rows.update_one(
+                doc! {"org_user_id":&b},
+                doc! {"$set":{"revoked_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                memberships(&state, token).await,
+                json!([{"org_id":a,"role":"viewer"}])
+            );
+            users
+                .update_one(doc! {"_id":&a}, doc! {"$set":{"is_active":false}})
+                .await
+                .unwrap();
+            assert_eq!(memberships(&state, token).await, json!([]));
+            admin_update_client(
+                &db,
+                &client,
+                AdminUpdateClient {
+                    allowed_scopes: Some(BASE),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(info(&state, token).await.unwrap(), original);
+            consent_service::revoke_consent(&db, &user, &client)
+                .await
+                .unwrap();
+            assert!(matches!(
+                info(&state, token).await,
+                Err(AppError::Unauthorized(_))
+            ));
+            db.drop().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn scope_requires_admin_registration_and_a_human_token() {
+            let db = crate::test_utils::connect_transaction_test_database("userinfo_scope").await;
+            let state = test_app_state(db.clone());
+            let user = Uuid::new_v4().to_string();
+            let client = Uuid::new_v4().to_string();
+            insert_person_user(&db, &user).await;
+            insert_public_client(&db, &client, BASE).await;
+            assert!(matches!(
+                Box::pin(approve(&state, &user, &client, SCOPED)).await,
+                Err(AppError::InvalidScope(_))
+            ));
+            assert!(oauth_client_service::validate_developer_scopes(&[SCOPED.into()]).is_err());
+            assert!(oauth_client_service::resolve_dcr_allowed_scopes(Some(SCOPED)).is_err());
+            assert_eq!(
+                oauth_service::resolve_authorize_scope(None, SCOPED).unwrap(),
+                BASE
+            );
+            for invalid in [vec!["not-a-uuid".into()], vec![user.clone(); 101]] {
+                assert!(matches!(
+                    admin_update_client(
+                        &db,
+                        &client,
+                        AdminUpdateClient {
+                            org_ids: Some(&invalid),
+                            ..Default::default()
+                        }
+                    )
+                    .await,
+                    Err(AppError::ValidationError(_))
+                ));
+            }
+            // Simulate an outstanding code during a registration change.
+            let clients = db.collection::<OauthClient>(OAUTH_CLIENTS);
+            clients
+                .update_one(
+                    doc! {"_id":&client},
+                    doc! {"$set":{"allowed_scopes":SCOPED}},
+                )
+                .await
+                .unwrap();
+            let pending = Box::pin(approve(&state, &user, &client, SCOPED))
+                .await
+                .unwrap();
+            clients
+                .update_one(doc! {"_id":&client}, doc! {"$set":{"allowed_scopes":BASE}})
+                .await
+                .unwrap();
+            assert!(matches!(
+                exchange(&state, &client, &pending).await,
+                Err(AppError::InvalidScope(_))
+            ));
+            let (_, _, sa) = revocation_sa(&state, "userinfo").await;
+            let raw: Value = serde_json::from_slice(&info(&state, &sa).await.unwrap()).unwrap();
+            assert!(raw.get("org_memberships").is_none());
+            db.drop().await.unwrap();
+        }
     }
 
     async fn insert_authorization_code(
@@ -7920,6 +8228,7 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,
@@ -8750,6 +9059,7 @@ mod tests {
             ],
             broker_capability_enabled: false,
             first_party_management: false,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,

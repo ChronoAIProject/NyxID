@@ -17,6 +17,7 @@ use crate::models::refresh_token::COLLECTION_NAME as REFRESH_TOKENS;
 
 /// Standard OIDC scope that requests refresh-token issuance.
 pub const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
+pub const ORG_MEMBERSHIPS_SCOPE: &str = "org_memberships:read";
 
 /// Known scopes supported by NyxID. Used for validation of
 /// `allowed_scopes` on OAuth clients.
@@ -32,6 +33,7 @@ pub const KNOWN_OIDC_SCOPES: &[&str] = &[
     "email",
     "roles",
     "groups",
+    ORG_MEMBERSHIPS_SCOPE,
     OFFLINE_ACCESS_SCOPE,
     "proxy",
     "machine",
@@ -150,6 +152,7 @@ pub fn resolve_dcr_allowed_scopes(
 ) -> AppResult<(String, crate::models::oauth_client::ScopeProvenance)> {
     use crate::models::oauth_client::ScopeProvenance;
     let known = known_dcr_scopes(requested.unwrap_or_default())?;
+    reject_admin_only_scopes(&known)?;
     if known.is_empty() {
         Ok((
             DEFAULT_MCP_ALLOWED_SCOPES.to_string(),
@@ -197,6 +200,27 @@ pub fn validate_allowed_scopes(scopes: &str) -> AppResult<String> {
 /// [`DEFAULT_ALLOWED_SCOPES`].
 pub fn validate_allowed_scopes_list(scopes: &[String]) -> AppResult<String> {
     validate_allowed_scopes(&scopes.join(" "))
+}
+
+pub fn requests_org_memberships(scopes: &str) -> bool {
+    scopes
+        .split_whitespace()
+        .any(|s| s == ORG_MEMBERSHIPS_SCOPE)
+}
+
+fn reject_admin_only_scopes(scopes: &str) -> AppResult<()> {
+    if requests_org_memberships(scopes) {
+        return Err(AppError::Forbidden(format!(
+            "Only a platform administrator can enable {ORG_MEMBERSHIPS_SCOPE}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_developer_scopes(scopes: &[String]) -> AppResult<String> {
+    let scopes = validate_allowed_scopes_list(scopes)?;
+    reject_admin_only_scopes(&scopes)?;
+    Ok(scopes)
 }
 
 /// Trim, validate and deduplicate registered OAuth redirect URIs. Preserve the
@@ -268,6 +292,7 @@ pub async fn seed_default_clients(db: &mongodb::Database) -> AppResult<()> {
         default_service_catalog_slugs: Vec::new(),
         broker_capability_enabled: false,
         first_party_management: false,
+        org_ids: Vec::new(),
         revocation_webhook_url: None,
         revocation_webhook_secret_encrypted: None,
         connection_webhook_url: None,
@@ -515,6 +540,7 @@ pub async fn create_client_with_id(
         default_service_catalog_slugs: default_service_catalog_slugs.to_vec(),
         broker_capability_enabled,
         first_party_management: false,
+        org_ids: Vec::new(),
         revocation_webhook_url: revocation_webhook_url.map(str::to_string),
         revocation_webhook_secret_encrypted,
         connection_webhook_url: None,
@@ -1478,6 +1504,7 @@ pub async fn update_client_for_creator(
 
 #[derive(Default)]
 pub struct AdminUpdateClient<'a> {
+    pub org_ids: Option<&'a [String]>,
     pub management_designation: Option<(bool, SecurityEffectIntent)>,
     pub client_name: Option<&'a str>,
     pub redirect_uris: Option<&'a [String]>,
@@ -1503,6 +1530,25 @@ pub async fn admin_update_client(
 
     if let Some(name) = update.client_name {
         set_doc.insert("client_name", name);
+    }
+
+    if let Some(ids) = update.org_ids {
+        if ids.len() > 100 {
+            return Err(AppError::ValidationError(
+                "At most 100 org_ids are allowed".into(),
+            ));
+        }
+        let mut org_ids = ids
+            .iter()
+            .map(|id| {
+                Uuid::parse_str(id).map(|id| id.to_string()).map_err(|_| {
+                    AppError::ValidationError("org_ids must contain organization UUIDs".into())
+                })
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        org_ids.sort_unstable();
+        org_ids.dedup();
+        set_doc.insert("org_ids", org_ids);
     }
 
     if let Some(uris) = update.redirect_uris {
@@ -2681,6 +2727,7 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled,
                 first_party_management: false,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,
@@ -2754,6 +2801,7 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,
@@ -3286,6 +3334,7 @@ mod tests {
                     default_service_catalog_slugs: Vec::new(),
                     broker_capability_enabled: false,
                     first_party_management: false,
+                    org_ids: Vec::new(),
                     revocation_webhook_url: None,
                     revocation_webhook_secret_encrypted: None,
                     connection_webhook_url: None,
@@ -3546,6 +3595,7 @@ mod tests {
                     default_service_catalog_slugs: Vec::new(),
                     broker_capability_enabled: false,
                     first_party_management: false,
+                    org_ids: Vec::new(),
                     revocation_webhook_url: None,
                     revocation_webhook_secret_encrypted: None,
                     connection_webhook_url: None,

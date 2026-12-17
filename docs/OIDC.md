@@ -102,7 +102,7 @@ Returns the OIDC provider metadata. Example response:
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "subject_types_supported": ["public"],
   "id_token_signing_alg_values_supported": ["RS256"],
-  "scopes_supported": ["openid", "profile", "email", "roles", "groups", "offline_access"],
+  "scopes_supported": ["openid", "profile", "email", "roles", "groups", "offline_access", "machine", "org_memberships:read"],
   "claims_supported": [
     "sub", "iss", "aud", "exp", "iat", "email", "email_verified",
     "name", "picture", "nonce", "at_hash", "roles", "groups",
@@ -191,7 +191,7 @@ GET /oauth/authorize
 | `redirect_uri` | Yes | Must match a registered redirect URI |
 | `code_challenge` | Yes | PKCE S256 challenge |
 | `code_challenge_method` | Yes | Must be `S256` |
-| `scope` | No | Space-separated scopes (default: the client’s registered allowed scopes) |
+| `scope` | No | Space-separated scopes. Ordinary requests default to the registered scopes except [organization memberships](#organization-memberships). |
 | `resource` | No | Repeatable RFC 8707 resource URI; see [Resource Indicators](#resource-indicators) |
 | `state` | Recommended | CSRF protection token |
 | `nonce` | Recommended | Replay protection (included in ID token) |
@@ -404,6 +404,57 @@ corresponding scopes are requested.
 | `email` | User email address | `email`, `email_verified` |
 | `roles` | RBAC roles and permissions | `roles`, `permissions` |
 | `groups` | RBAC group membership | `groups` |
+| `org_memberships:read` | Read your membership roles in organizations authorized for this application | `org_memberships` in UserInfo only |
+
+### Organization memberships
+
+A platform admin enables `org_memberships:read` in the client's `allowed_scopes`.
+Developer self-service and dynamic registration cannot grant it. Request it
+explicitly alongside `openid`. Consent lists `org_memberships:read` and follows
+the [ordinary and incremental consent rules](#oauth-consent-disclosure).
+Incremental requests retain previously granted scopes. Adding the scope to a
+grant does not expand existing tokens.
+
+The client may see its owning organization (`created_by` when it identifies an
+organization) and the organizations in its platform-admin-managed `org_ids`.
+Use [PATCH on the client](API.md#patch-apiv1adminoauth-clientsclient_id) to set
+both fields, including all other scopes the app needs.
+
+```json
+{
+  "allowed_scopes": ["openid", "profile", "email", "org_memberships:read"],
+  "org_ids": ["11111111-1111-4111-8111-111111111111"]
+}
+```
+
+Consent covers this live set, including subsequent additions. A personal or
+ownerless client with no list sees no organizations. For an ordinary human
+OAuth access token with the scope, `GET /oauth/userinfo` returns the person's
+unrevoked memberships in active, authorized organizations, sorted by `org_id`.
+Pending invitations do not count. The only fields are the organization UUID
+and the membership role (`admin`, `member`, or `viewer`).
+
+```json
+{
+  "org_memberships": [
+    {"org_id": "11111111-1111-4111-8111-111111111111", "role": "admin"}
+  ]
+}
+```
+
+An empty match returns `[]`. UserInfo omits the field without the scope or
+when the registration no longer allows it. Only direct human OAuth tokens
+qualify. Memberships never appear in access or ID tokens. The principal's
+`roles` and `groups` remain independent. Membership gives no service access
+and service selections do not authorize additional organizations.
+
+Each call checks live authority, client policy, memberships and organization
+status. The next call reflects downgrades, removals, deactivations and list
+edits. Revoking consent invalidates the token under the [online authority
+rules](security/OAUTH_AUTHORITY_ROLLOUT.md). NyxID cannot end an application's
+local session. For immediate enforcement, recheck UserInfo before each
+protected action and deny access on failure or a missing match. Otherwise
+bound the session or revalidation interval to the acceptable delay.
 
 ---
 
@@ -592,6 +643,35 @@ Use these values to configure any OIDC-compatible library or service:
 
 Most OIDC libraries only need the **Issuer URL** and will auto-discover
 everything else from `/.well-known/openid-configuration`.
+
+### Grafana Generic OAuth
+
+Register a confidential client with the Grafana callback
+`https://grafana.example.com/login/generic_oauth` and the scopes and organization
+above. Set `GF_AUTH_GENERIC_OAUTH_CLIENT_ID` and
+`GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET` through your deployment's secret manager.
+Use the following `grafana.ini` settings for one workspace. Replace the UUID
+in both predicates for each deployment.
+
+```ini
+[auth.generic_oauth]
+enabled = true
+allow_sign_up = true
+auth_url = https://auth.example.com/oauth/authorize
+token_url = https://auth.example.com/oauth/token
+api_url = https://auth.example.com/oauth/userinfo
+auth_style = InParams
+use_pkce = true
+scopes = openid profile email org_memberships:read
+role_attribute_path = org_memberships[?org_id == '11111111-1111-4111-8111-111111111111' && role == 'admin'] && 'Editor' || org_memberships[?org_id == '11111111-1111-4111-8111-111111111111' && (role == 'member' || role == 'viewer')] && 'Viewer'
+role_attribute_strict = true
+skip_org_role_sync = false
+```
+
+The JMESPath expression yields no role for an absent claim, an empty list,
+another organization or an unknown role. Strict mapping denies sign-in in
+those cases. Grafana evaluates this mapping at sign-in. Limit the Grafana
+session lifetime or require a fresh login to apply membership changes.
 
 ### NextAuth.js
 

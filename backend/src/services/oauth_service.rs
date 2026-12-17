@@ -217,12 +217,16 @@ pub fn validate_scopes(requested: &str, allowed: &str) -> AppResult<String> {
 
 /// Resolve the effective authorize scope for an OAuth client.
 ///
-/// If the request omits `scope`, the client's configured `allowed_scopes` are
-/// used as the default so narrowed clients still work without an explicit
-/// override.
+/// Organization membership disclosure requires an explicit request.
 pub fn resolve_authorize_scope(requested: Option<&str>, allowed: &str) -> AppResult<String> {
-    let requested = requested.unwrap_or(allowed);
-    validate_scopes(requested, allowed)
+    match requested {
+        Some(requested) => validate_scopes(requested, allowed),
+        None => Ok(allowed
+            .split_whitespace()
+            .filter(|s| *s != super::oauth_client_service::ORG_MEMBERSHIPS_SCOPE)
+            .collect::<Vec<_>>()
+            .join(" ")),
+    }
 }
 
 /// Only dynamically registered clients may send unknown provider scope hints.
@@ -872,6 +876,7 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
