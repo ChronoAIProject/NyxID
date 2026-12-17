@@ -1925,8 +1925,12 @@ message as the pagination control and virtualized cell measurements change.
 Failed or empty pages release the measured anchor.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
-(two seconds without them). The notification stream reconnects after 45 seconds
-without bytes, including keepalive comments, and reports connecting while closed.
+(two seconds without them). NyxID ends each `GET /assistant/nyxagent/live`
+notification stream cleanly after 280 s, including while an access check is
+pending. On clean EOF after `ready`, the client reconnects after a 250 ms pause
+and authenticates again. Read errors, EOF before `ready` and 45 seconds without
+bytes (including keepalive comments) trigger retry backoff. The browser reports
+connecting while closed.
 
 Each person may have four browser turns running at once (shared with Direct
 model chat) and start 30 per minute. A NyxAgent turn sent while all four run is
