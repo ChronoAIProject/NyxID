@@ -1,9 +1,10 @@
-use super::{ClientOptions, EventHandler, HashMap, Instant, Monitor};
+use super::{ClientOptions, Duration, EventHandler, HashMap, Instant, Monitor, ServerAddress};
+use crate::slow_log::WarningLimiter;
 use mongodb::event::command::{CommandEvent, CommandStartedEvent};
 use std::collections::BTreeMap;
 
 // One outstanding wire request per socket. The request id protects a newer
-// command on the same socket from a late completion. Never log the request id.
+// command on the same socket from a late completion.
 #[derive(Default)]
 pub(super) struct Active(HashMap<u32, Command>);
 
@@ -76,7 +77,33 @@ impl Active {
     }
 }
 
+// Driver duration covers send to reply, excluding the wait reported by CMAP
+// checkout warnings. Keep replies, command documents and errors out of scope.
+fn warn_slow_command(
+    limiter: &WarningLimiter,
+    duration: Duration,
+    command_name: &str,
+    outcome: &str,
+    server: &ServerAddress,
+    request_id: i32,
+) {
+    if duration >= Duration::from_millis(500)
+        && let Some(suppressed) = limiter.admit()
+    {
+        tracing::warn!(
+            command_name,
+            duration_ms = duration.as_millis(),
+            outcome,
+            %server,
+            request_id,
+            suppressed,
+            "MongoDB command was slow"
+        );
+    }
+}
+
 pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
+    static WARNINGS: WarningLimiter = WarningLimiter::new();
     // MongoDB treats zero as unlimited. Still bound diagnostic storage.
     let max = if max == 0 { 1024 } else { max as usize };
     options.command_event_handler = Some(EventHandler::callback(move |event| {
@@ -97,9 +124,27 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
             }
             CommandEvent::Succeeded(e) => {
                 monitor.completed();
+                warn_slow_command(
+                    &WARNINGS,
+                    e.duration,
+                    &e.command_name,
+                    "succeeded",
+                    &e.connection.address,
+                    e.request_id,
+                );
                 (e.connection, e.request_id, None)
             }
-            CommandEvent::Failed(e) => (e.connection, e.request_id, None),
+            CommandEvent::Failed(e) => {
+                warn_slow_command(
+                    &WARNINGS,
+                    e.duration,
+                    &e.command_name,
+                    "failed",
+                    &e.connection.address,
+                    e.request_id,
+                );
+                (e.connection, e.request_id, None)
+            }
             _ => return,
         };
         let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
@@ -120,7 +165,39 @@ mod tests {
     use super::super::Pool;
     use super::*;
     use futures::StreamExt;
-    use std::time::Duration;
+
+    // The driver's success and failure events are non-exhaustive.
+    #[tokio::test(start_paused = true)]
+    async fn slow_command_logs_only_completion_metadata() {
+        let limiter = WarningLimiter::new();
+        let server = ServerAddress::parse("mongo.internal:27018").unwrap();
+        let logs = crate::slow_log::capture_warnings(async {
+            let log = |ms, outcome, id| {
+                warn_slow_command(
+                    &limiter,
+                    Duration::from_millis(ms),
+                    "find",
+                    outcome,
+                    &server,
+                    id,
+                );
+            };
+            log(499, "failed", 1);
+            log(499, "succeeded", 2);
+            log(500, "succeeded", 3);
+            log(700, "failed", 4);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            log(501, "failed", 5);
+        })
+        .await;
+        assert_eq!(
+            logs,
+            concat!(
+                " WARN MongoDB command was slow command_name=\"find\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
+                " WARN MongoDB command was slow command_name=\"find\" duration_ms=501 outcome=\"failed\" server=mongo.internal:27018 request_id=5 suppressed=1\n",
+            )
+        );
+    }
 
     #[tokio::test]
     async fn two_get_more_commands_are_visible_until_completion() {

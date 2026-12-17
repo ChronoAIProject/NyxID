@@ -1,5 +1,8 @@
 //! HTTP diagnostics use the route registered with the router.
-use std::{sync::Mutex, time::Duration};
+use std::{
+    cell::Cell,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     body::Body,
@@ -9,6 +12,8 @@ use axum::{
 };
 use hyper::body::Body as _;
 use tokio::time::Instant;
+
+use crate::slow_log::WarningLimiter;
 
 pub(crate) const MAX_SERVICE_BYTES: usize = 100;
 
@@ -44,16 +49,87 @@ fn cf_ray(headers: &HeaderMap) -> Option<&HeaderValue> {
 
 pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::from_secs(1));
 
+#[derive(Default)]
+struct Phases {
+    per_ip: Cell<Option<Duration>>,
+    global: Cell<Option<Duration>>,
+    flag_read: Cell<Option<Duration>>,
+}
+
+tokio::task_local! {
+    static PHASES: Phases;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    PerIp,
+    Global,
+    FlagRead,
+}
+
+impl Phase {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::PerIp => "per_ip",
+            Self::Global => "global",
+            Self::FlagRead => "flag_read",
+        }
+    }
+}
+
+pub(crate) struct PhaseTimer {
+    phase: Option<Phase>,
+    start: Instant,
+}
+
+impl PhaseTimer {
+    pub(crate) fn start(phase: Phase) -> Self {
+        Self {
+            phase: Some(phase),
+            start: Instant::now(),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> u128 {
+        let elapsed = self.start.elapsed();
+        self.record(elapsed);
+        elapsed.as_millis()
+    }
+
+    fn record(&mut self, elapsed: Duration) {
+        let Some(phase) = self.phase.take() else {
+            return;
+        };
+        let _ = PHASES.try_with(|phases| {
+            let total = match phase {
+                Phase::PerIp => &phases.per_ip,
+                Phase::Global => &phases.global,
+                Phase::FlagRead => &phases.flag_read,
+            };
+            total.set(Some(total.get().unwrap_or_default() + elapsed));
+        });
+    }
+}
+
+impl Drop for PhaseTimer {
+    fn drop(&mut self) {
+        // Include the unfinished phase when the request is cancelled mid-call.
+        if self.phase.is_some() {
+            self.record(self.start.elapsed());
+        }
+    }
+}
+
 pub(super) struct SlowRequestLog {
     threshold: Duration,
-    last_warning: Mutex<Option<Instant>>,
+    limiter: WarningLimiter,
 }
 
 impl SlowRequestLog {
     const fn new(threshold: Duration) -> Self {
         Self {
             threshold,
-            last_warning: Mutex::new(None),
+            limiter: WarningLimiter::new(),
         }
     }
 
@@ -74,38 +150,79 @@ impl SlowRequestLog {
         else {
             return run(request).await;
         };
-        let start = Instant::now();
-        let method = request.method().clone();
-        let ray = cf_ray(request.headers()).cloned();
-        let response = run(request).await;
-        let elapsed = start.elapsed();
-        if elapsed >= self.threshold
-            && response.status() != StatusCode::SWITCHING_PROTOCOLS
-            && response.body().size_hint().exact().is_some()
-            && !super::security_headers::response_is_sse(response.headers())
-            && !response.headers().contains_key(header::CONTENT_DISPOSITION)
-            && self.admit()
+        PHASES
+            .scope(Phases::default(), async move {
+                // The inner future drops its phase timers before this guard, while
+                // the task-local recorder is still in scope.
+                let mut guard = RequestGuard {
+                    log: self,
+                    start: Instant::now(),
+                    wall_start: SystemTime::now(),
+                    method: request.method().clone(),
+                    route,
+                    ray: cf_ray(request.headers()).cloned(),
+                    completed: false,
+                };
+                let response = run(request).await;
+                guard.completed = true;
+                guard.warn(Some(&response));
+                response
+            })
+            .await
+    }
+}
+
+struct RequestGuard<'a> {
+    log: &'a SlowRequestLog,
+    start: Instant,
+    wall_start: SystemTime,
+    method: Method,
+    route: MatchedPath,
+    ray: Option<HeaderValue>,
+    completed: bool,
+}
+
+impl RequestGuard<'_> {
+    fn warn(&self, response: Option<&Response>) {
+        let elapsed = self.start.elapsed();
+        if elapsed < self.log.threshold
+            || response.is_some_and(|response| {
+                response.status() == StatusCode::SWITCHING_PROTOCOLS
+                    || response.body().size_hint().exact().is_none()
+                    || super::security_headers::response_is_sse(response.headers())
+                    || response.headers().contains_key(header::CONTENT_DISPOSITION)
+            })
         {
+            return;
+        }
+        let Some(suppressed) = self.log.limiter.admit() else {
+            return;
+        };
+        // `try_with`: this also runs from `Drop`, where a panic would abort.
+        let _ = PHASES.try_with(|phases| {
             tracing::warn!(
-                %method,
-                route = route.as_str(),
-                status = response.status().as_u16(),
+                method = %self.method,
+                route = self.route.as_str(),
+                status = response.map(|r| r.status().as_u16()),
                 headers_ms = elapsed.as_millis(),
-                cf_ray = ray.as_ref().and_then(|value| value.to_str().ok()),
+                cf_ray = self.ray.as_ref().and_then(|value| value.to_str().ok()),
+                outcome = if response.is_some() { "completed" } else { "cancelled" },
+                start_unix_ms = self.wall_start.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                rate_limit_per_ip_ms = phases.per_ip.get().map(|d| d.as_millis()),
+                rate_limit_global_ms = phases.global.get().map(|d| d.as_millis()),
+                flag_read_ms = phases.flag_read.get().map(|d| d.as_millis()),
+                suppressed,
                 "Request was slow"
             );
-        }
-        response
+        });
     }
+}
 
-    fn admit(&self) -> bool {
-        let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
-            return false;
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.warn(None);
         }
-        *last = Some(now);
-        true
     }
 }
 
@@ -188,7 +305,8 @@ pub fn span<B>(request: &Request<B>) -> tracing::Span {
 
 #[cfg(test)]
 mod tests {
-    use super::{SlowRequestLog, cf_ray, expects_fast_headers};
+    use super::{Phase, PhaseTimer, SlowRequestLog, cf_ray, expects_fast_headers};
+    use crate::slow_log::capture_warnings;
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use axum::{Router, body::Body, http::Request, middleware, routing::get};
     use std::time::Duration;
@@ -286,14 +404,7 @@ mod tests {
             crate::mw::request_metrics::with_request_trace(app, None).layer(middleware::from_fn(
                 |req, next: middleware::Next| LOG.observe(req, |req| next.run(req)),
             ));
-        let captured = tempfile::NamedTempFile::new().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(captured.reopen().unwrap())
-            .finish();
-        async {
+        let logs = capture_warnings(async {
             let upgrade = Request::get("/api/v1/public/config")
                 .header("upgrade", "websocket")
                 .body(Body::empty())
@@ -319,11 +430,15 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             app.oneshot(request).await.unwrap();
-        }
-        .with_subscriber(subscriber)
+        })
         .await;
-        let logs = std::fs::read_to_string(captured.path()).unwrap();
-        assert_eq!(logs.matches("Request was slow").count(), 2, "{logs}");
+        let summaries: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("Request was slow"))
+            .collect();
+        assert_eq!(summaries.len(), 2, "{logs}");
+        assert!(summaries[0].ends_with("suppressed=0"), "{logs}");
+        assert!(summaries[1].ends_with("suppressed=1"), "{logs}");
         assert!(logs.contains(r#"method=GET route="/api/v1/public/config" status=503 headers_ms=20 cf_ray="abc-SIN""#), "{logs}");
         assert!(
             logs.contains(r#"route="/api/v1/auth/login-code/{id}""#),
@@ -331,6 +446,107 @@ mod tests {
         );
         assert_eq!(logs.matches("cf_ray=").count(), 1, "{logs}");
         assert!(!logs.contains("private"), "{logs}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_includes_fast_phases_and_entry_time() {
+        static LOG: SlowRequestLog = SlowRequestLog::new(Duration::from_secs(1));
+        let app = Router::new()
+            .route(
+                "/api/v1/public/config",
+                get(|| async {
+                    for (phase, ms) in [
+                        (Phase::PerIp, 5),
+                        (Phase::PerIp, 7),
+                        (Phase::Global, 0),
+                        (Phase::FlagRead, 24),
+                    ] {
+                        let timer = PhaseTimer::start(phase);
+                        tokio::time::advance(Duration::from_millis(ms)).await;
+                        timer.finish();
+                    }
+                    tokio::time::advance(Duration::from_millis(964)).await;
+                    "ok"
+                }),
+            )
+            .layer(middleware::from_fn(|req, next: middleware::Next| {
+                LOG.observe(req, |req| next.run(req))
+            }));
+        let unix_ms = || {
+            super::SystemTime::now()
+                .duration_since(super::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        };
+        let before = unix_ms();
+        let logs = capture_warnings(async {
+            let request = Request::get("/api/v1/public/config")
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap();
+        })
+        .await;
+        let after = unix_ms();
+        let start: u128 = logs
+            .split_once("start_unix_ms=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((before..=after).contains(&start), "{logs}");
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains(r#"status=200 headers_ms=1000 outcome="completed""#),
+            "{logs}"
+        );
+        assert!(
+            logs.contains(
+                "rate_limit_per_ip_ms=12 rate_limit_global_ms=0 flag_read_ms=24 suppressed=0"
+            ),
+            "{logs}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_warns_only_at_threshold_and_includes_the_pending_phase() {
+        static LOG: SlowRequestLog = SlowRequestLog::new(Duration::from_secs(1));
+        let app = Router::new()
+            .route(
+                "/api/v1/public/config",
+                get(|| async {
+                    let _timer = PhaseTimer::start(Phase::PerIp);
+                    std::future::pending::<StatusCode>().await
+                }),
+            )
+            .layer(middleware::from_fn(|req, next: middleware::Next| {
+                LOG.observe(req, |req| next.run(req))
+            }));
+        let logs = capture_warnings(async {
+            for ms in [999, 1000] {
+                let request = Request::get("/api/v1/public/config")
+                    .body(Body::empty())
+                    .unwrap();
+                let mut response = std::pin::pin!(app.clone().oneshot(request));
+                assert!(futures::poll!(&mut response).is_pending());
+                tokio::time::advance(Duration::from_millis(ms)).await;
+            }
+        })
+        .await;
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains(r#"headers_ms=1000 outcome="cancelled" start_unix_ms="#),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("rate_limit_per_ip_ms=1000 suppressed=0"),
+            "{logs}"
+        );
+        assert!(!logs.contains("status="), "{logs}");
+        assert!(!logs.contains("rate_limit_global_ms="), "{logs}");
+        assert!(!logs.contains("flag_read_ms="), "{logs}");
     }
 
     #[test]

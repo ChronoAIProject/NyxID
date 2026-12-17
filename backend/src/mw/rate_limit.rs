@@ -15,8 +15,10 @@ use std::{collections::HashMap, sync::Mutex, time::Instant};
 use crate::config::{TrustedProxyRange, normalize_ip_address};
 use crate::errors::AppError;
 use crate::models::device_code::{COLLECTION_NAME as DEVICE_CODES, DeviceCode};
+use crate::mw::request_trace::{Phase, PhaseTimer};
 use crate::services::cluster_slot_service::{RenewableSlotGuard, RenewableSlotManager};
 use crate::services::coordination_service::{RateWindowStore, SlotStore, TokenBucketStore};
+use crate::slow_log::WarningLimiter;
 
 const GLOBAL_NAMESPACE: &str = "global";
 
@@ -1428,15 +1430,24 @@ pub fn create_per_pubkey_rate_limiter(
 }
 
 async fn timed_store_call(
-    stage: &'static str,
+    stage: Phase,
     route: &str,
     call: impl Future<Output = Result<bool, AppError>>,
 ) -> Result<bool, AppError> {
-    let start = tokio::time::Instant::now();
+    static WARNINGS: WarningLimiter = WarningLimiter::new();
+    let timer = PhaseTimer::start(stage);
     let result = call.await;
-    let elapsed_ms = start.elapsed().as_millis();
-    if elapsed_ms >= 500 {
-        tracing::warn!(stage, elapsed_ms, route, "Rate limit store call was slow");
+    let elapsed_ms = timer.finish();
+    if elapsed_ms >= 500
+        && let Some(suppressed) = WARNINGS.admit()
+    {
+        tracing::warn!(
+            stage = stage.name(),
+            elapsed_ms,
+            route,
+            suppressed,
+            "Rate limit store call was slow"
+        );
     }
     result
 }
@@ -1456,7 +1467,7 @@ pub async fn enforce_public_ip_rate_limit(
         return Ok(None);
     };
 
-    if !timed_store_call("per_ip", path, limiter.check_shared(client_ip)).await? {
+    if !timed_store_call(Phase::PerIp, path, limiter.check_shared(client_ip)).await? {
         tracing::warn!(path = %path, "Public per-IP rate limit exceeded");
         return Err(AppError::RateLimited);
     }
@@ -1756,13 +1767,13 @@ pub async fn rate_limit_middleware(
     let route = crate::mw::request_trace::route_label(request.extensions());
 
     // Check per-IP rate limit first
-    if !timed_store_call("per_ip", route, per_ip_limiter.check_shared(client_ip)).await? {
+    if !timed_store_call(Phase::PerIp, route, per_ip_limiter.check_shared(client_ip)).await? {
         tracing::warn!(path = %route, "Per-IP rate limit exceeded");
         return Err(AppError::RateLimited);
     }
 
     // Also check global rate limit as a safety net
-    if !timed_store_call("global", route, global_limiter.check_shared()).await? {
+    if !timed_store_call(Phase::Global, route, global_limiter.check_shared()).await? {
         tracing::warn!(path = %route, "Global rate limit exceeded");
         return Err(AppError::RateLimited);
     }
