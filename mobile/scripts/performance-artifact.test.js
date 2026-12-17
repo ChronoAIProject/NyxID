@@ -133,6 +133,7 @@ test("standard release scripts can report AAB and signed IPA size with telemetry
   const { reportReleaseArtifact } = require("./performance-artifact");
   const root = await temp(t);
   const summary = path.join(root, "release.md");
+  const warnings = t.mock.method(console, "warn", () => {});
   const previous = process.env.GITHUB_STEP_SUMMARY;
   process.env.GITHUB_STEP_SUMMARY = summary;
   t.after(() => {
@@ -145,6 +146,14 @@ test("standard release scripts can report AAB and signed IPA size with telemetry
     await fs.writeFile(file, Buffer.alloc(2048));
     await reportReleaseArtifact(file, kind, "12", "1.0.4", "prod", {});
   }
+  assert.equal(
+    warnings.mock.calls.filter(({ arguments: args }) =>
+      /PROD_PERFORMANCE_POSTHOG_HOST and PROD_PERFORMANCE_POSTHOG_TOKEN/.test(
+        args[0],
+      ),
+    ).length,
+    2,
+  );
   const markdown = await fs.readFile(summary, "utf8");
   assert.match(markdown, /Android release AAB \| 0\.00 MiB \| 2048 \| 110 MiB/);
   assert.match(markdown, /iOS signed IPA \| 0\.00 MiB \| 2048 \| 25 MiB/);
@@ -170,5 +179,11 @@ test("an unwritable summary is optional for local releases and required for CI",
     await reportReleaseArtifact(file, kind, "12", "1.0.4", "prod", {});
     await assert.rejects(reportPackageSize(profile, file), { code: "EISDIR" });
   }
-  assert.equal(warn.mock.callCount(), 2);
+  assert.equal(
+    warn.mock.calls.filter(({ arguments: args }) =>
+      /Could not append the package size/.test(args[0]),
+    ).length,
+    2,
+  );
+  assert.equal(warn.mock.callCount(), 4);
 });

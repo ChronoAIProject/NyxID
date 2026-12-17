@@ -204,6 +204,7 @@
   "Password sign-in asks for a code from your authenticator.": "密碼登入時需輸入驗證器中的代碼。",
   "Paste the invitation code an organization admin sent you.": "貼上組織管理員發給你的邀請碼。",
   "Per-service and organization policies still apply.": "每個服務和組織的策略仍然適用。",
+  "Optional. Share startup, chat response, frame and memory metrics from this device with PostHog. No messages or account IDs. Change this anytime in Privacy.": "可選。與 PostHog 分享此裝置的啟動、聊天回應、影格率和記憶體指標，不包含訊息內容或帳號 ID。可隨時在隱私設定中變更。",
   "Performance metrics": "效能指標",
   "Performance sharing is off for this session. This choice could not be saved; retry before closing the app.": "本次使用期間已關閉效能分享，但無法儲存此選項。請在關閉應用程式前重試。",
   "Performance sharing remains off. Your choice could not be saved; try again.": "效能分享保持關閉。無法儲存你的選項，請重試。",

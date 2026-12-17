@@ -85,6 +85,12 @@ a replay on the native app starts at the questions. It then has three parts:
 
 ## When the intro shows
 
+On mobile the first greeting offers the existing device performance switch
+when the build has a valid [performance destination](TELEMETRY.md). Its
+value comes from local storage. It defaults off and only a direct switch
+change saves a choice. Continuing, skipping and replaying the intro leave
+that choice alone. Onboarding answers never contain it.
+
 On web, the optional display-name confirmation after social sign-up previews
 the current account name and the greeting that Skip keeps, even when the
 input starts empty or contains an unsaved edit. The greeting uses the first

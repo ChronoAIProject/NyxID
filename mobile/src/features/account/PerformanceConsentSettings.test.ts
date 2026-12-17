@@ -6,7 +6,11 @@ import type { Language } from "../../i18n/language";
 import { deferred, hookHarness } from "../assistant/assistantHookTestHarness";
 import { elements, type Element } from "./settingsTestHarness";
 
-function setup({ configured = true, language = "en" as Language } = {}) {
+function setup({
+  configured = true,
+  language = "en" as Language,
+  welcome = false,
+} = {}) {
   let epoch: number | null = null;
   let nextEpoch = 1;
   let unsubscribed = 0;
@@ -61,8 +65,10 @@ function setup({ configured = true, language = "en" as Language } = {}) {
   });
   const { PerformanceConsentSettings } = harness.load(
     fileURLToPath(new URL("./PerformanceConsentSettings.tsx", import.meta.url)),
-  ) as { PerformanceConsentSettings: () => Element | null };
-  harness.mount(PerformanceConsentSettings);
+  ) as {
+    PerformanceConsentSettings: (props: { welcome: boolean }) => Element | null;
+  };
+  harness.mount(() => PerformanceConsentSettings({ welcome }));
   const all = () => (harness.value() ? elements(harness.value()!) : []);
   const row = (phrase: string) =>
     all().find((node) => node.props.label === translate(language, phrase))!;
@@ -241,6 +247,30 @@ test("a failed load stays off and offers a separate storage-read retry", async (
 });
 
 for (const language of ["en", "zh-CN", "zh-TW"] as const) {
+  test(`welcome explains optional PostHog sharing and only saves explicit choices in ${language}`, async () => {
+    const env = setup({ language, welcome: true });
+    await env.ready();
+    const { footer, title } = env.harness.value()!.props;
+    assert.equal(title, undefined);
+    assert.match(footer, /PostHog/);
+    if (language !== "en") assert.match(footer, /可[选選]/);
+    assert.equal(env.control().props.value, false);
+    assert.deepEqual(env.saves, []);
+    env.control().props.onValueChange(true);
+    env.saves[0]!.result.resolve();
+    await env.flush();
+    assert.equal(env.control().props.value, true);
+    env.control().props.onValueChange(false);
+    env.saves[1]!.result.resolve();
+    await env.flush();
+    assert.equal(env.control().props.value, false);
+    assert.deepEqual(
+      env.saves.map((save) => save.enabled),
+      [true, false],
+    );
+    env.harness.unmount();
+  });
+
   test(`performance choice and persistence recovery use ${language} copy`, async () => {
     const env = setup({ language });
     await env.ready(10);

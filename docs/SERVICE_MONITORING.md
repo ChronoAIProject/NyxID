@@ -441,7 +441,7 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
-The listener exposes five HTTP metrics for requests admitted to the public and
+The listener exposes eight HTTP metrics for requests admitted to the public and
 API routers. Each observed `{route,service}` pair produces one sample per family.
 A process restart clears all pairs and counters.
 
@@ -452,6 +452,9 @@ A process restart clears all pairs and counters.
 | `nyxid_http_request_body_bytes_total` | Counter | Bytes read through the shared reader, including partial reads. |
 | `nyxid_http_large_request_bodies_total` | Counter | Bodies for which the shared reader has read at least 1 MiB (1,048,576 bytes), counted once when they reach the threshold. |
 | `nyxid_http_requests_total` | Counter | Requests counted at admission, including requests still in flight. |
+| `nyxid_http_responses_total` | Counter | Responses counted once when headers are ready, including empty and streaming responses. |
+| `nyxid_http_server_errors_total` | Counter | Responses with HTTP status 500–599, including upstream errors returned to the caller. |
+| `nyxid_http_response_header_microseconds_total` | Counter | Cumulative time from admission to response headers, in microseconds. |
 
 `route` is the matched template (for example, `/api/v1/proxy/s/{slug}/{*path}`)
 or `<unmatched>`. `service` is the decoded slug or validated service UUID from
@@ -460,6 +463,27 @@ Each process keeps up to 900 exact pairs. Further pairs share
 `service="_other"` for their route, with room for 99 such pairs and one
 final `route="_other",service="_other"` pair. Existing pairs keep their counters.
 This bounds each HTTP family at 1,000 samples per process.
+
+These operational counters stay on the private listener. They require no
+client changes or analytics permission and send no events to PostHog.
+Cancellation or panic before a response leaves the response counters unchanged.
+Body streaming time, later stream errors and network transit are outside
+the response measurements.
+
+For a single deployment, use the same environment filter on each selector.
+The following queries report the five-minute mean time to headers in
+milliseconds and the percentage of responses with 5xx status by route.
+Treat a zero response rate as no data.
+
+```promql
+sum by (route) (rate(nyxid_http_response_header_microseconds_total[5m]))
+  / sum by (route) (rate(nyxid_http_responses_total[5m])) / 1000
+```
+
+```promql
+100 * sum by (route) (rate(nyxid_http_server_errors_total[5m]))
+  / sum by (route) (rate(nyxid_http_responses_total[5m]))
+```
 
 The shared reader accounts for data frames as they arrive, including a frame
 that triggers its byte limit. A request rejected on Content-Length before the
