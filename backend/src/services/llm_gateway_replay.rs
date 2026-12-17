@@ -128,8 +128,8 @@ async fn anthropic_gateway_translates_once_and_preserves_rejection() {
         assert_eq!(
             request.body,
             serde_json::to_vec(&serde_json::json!({
-                "model":"claude-3-opus","system":"rule","max_tokens":4096,
-                "messages":[{"role":"user","content":"probe"}]
+                "model":"claude-3-opus","messages":[{"role":"user","content":"probe"}],
+                "system":"rule","max_tokens":4096
             }))
             .unwrap()
         );
