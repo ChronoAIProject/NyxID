@@ -16,18 +16,52 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({
   useNyxAgentModels: () => ({ownProviders:fake.providers}),
   nyxBotQueryKeys:{models: () => ["models"]},
 }));
-vi.mock("@/hooks/use-keys", () => ({useCreateKey:()=>({mutateAsync:fake.create,reset:vi.fn()})}));
+vi.mock("@/hooks/use-keys", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/hooks/use-keys")>(),
+  useCreateKey: () => ({ mutateAsync: fake.create, reset: vi.fn() }),
+  useKey: () => ({ isLoading: true }),
+}));
 vi.mock("@/hooks/use-connect-links", () => ({useCreateAssistantConnectLink:()=>({mutate:fake.connect})}));
-vi.mock("@/lib/api-client", () => ({api:{put:fake.put}}));
-vi.mock("./assistant-link-modals", () => ({AssistantLinkModal:()=>null}));
-vi.mock("./manage-connection-modal", () => ({ManageConnectionModal:()=>null}));
+vi.mock("@/lib/api-client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/api-client")>(),
+  api: { put: fake.put },
+}));
+vi.mock("@/components/connect-link/connect-link-content", () => ({ ConnectLinkContent: () => null }));
 vi.mock("./onboarding/next-step-connect", () => ({NextStepConnect:()=>null}));
-afterEach(() => {cleanup();vi.clearAllMocks();fake.enabled=true;});
+afterEach(() => {cleanup();vi.resetAllMocks();fake.enabled=true;});
 
-function mount(node: React.ReactNode) {
-  render(<QueryClientProvider client={new QueryClient()}>{node}</QueryClientProvider>);
+function mount(node: React.ReactNode, client = new QueryClient()) {
+  render(<QueryClientProvider client={client}>{node}</QueryClientProvider>);
   return userEvent.setup();
 }
+
+it.each([
+  ["Connect your key", "Connect a service"],
+  ["Manage or remove", "Work"],
+])("layers %s and its backdrop above the provider list and refreshes on close", async (action, title) => {
+  const provider: OwnProvider = {
+    slug: "llm-example", name: "Example AI", protocol: "openai_responses",
+    connections: [{ id: "conn", label: "Work", granted: true, declaration: null, models: [] }],
+  };
+  fake.connect.mockImplementationOnce((_, { onSuccess }) => onSuccess("/connect/nyx_clk_test"));
+  const client = new QueryClient();
+  const refresh = vi.spyOn(client, "invalidateQueries");
+  const onClose = vi.fn();
+  const user = mount(<OwnModels providers={[provider]} open onClose={onClose} />, client);
+  const list = screen.getByRole("dialog", { name: "Use your own key" });
+  await user.click(screen.getByRole("button", { name: action }));
+
+  const panel = await screen.findByRole("dialog", { name: title });
+  const backdrop = panel.previousElementSibling as HTMLElement;
+  expect(backdrop).toHaveAttribute("data-state", "open");
+  expect(Number(backdrop.style.zIndex)).toBeGreaterThan(Number(list.style.zIndex));
+  expect(Number(panel.style.zIndex)).toBeGreaterThan(Number(backdrop.style.zIndex));
+
+  await user.keyboard("{Escape}");
+  expect(onClose).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: "Use your own key" })).toBe(list);
+  expect(refresh).toHaveBeenCalledWith({ queryKey: ["models"] });
+});
 
 it("reserves a Home chip with a key icon and keeps providers in its tooltip", () => {
   mount(<NextStepCards variant="chips" steps={[

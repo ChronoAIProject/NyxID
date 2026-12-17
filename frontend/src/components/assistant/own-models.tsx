@@ -126,7 +126,7 @@ export function OwnModels({providers, open, onClose, onPick}: {
   const close = () => { setEditor(undefined); setManage(undefined); setHref(null); onClose(); };
   return (
     <Dialog open={open} onOpenChange={v => { if (!v) close(); }}>
-      <DialogContent scrollMode="body">
+      <DialogContent scrollMode="body" className="bg-panel">
         <DialogHeader>
           <DialogTitle>{translateUi("Use your own key")}</DialogTitle>
           <DialogDescription>{translateUi("Your provider bills you directly. Connection fees may apply. Auto never uses these keys.")}</DialogDescription>
@@ -163,10 +163,10 @@ export function OwnModels({providers, open, onClose, onPick}: {
           ))}
           {connect.isError && <p role="alert">{translateUi("Could not open setup. Try again.")}</p>}
         </DialogBody>
+        <AssistantLinkModal href={href} onClose={() => {setHref(null);refresh();}} />
+        {manage && <ManageConnectionModal presentation="panel" keyIds={[manage.id]} serviceName={manage.label}
+          onClose={() => {setManage(undefined);refresh();}} />}
       </DialogContent>
-      <AssistantLinkModal href={href} onClose={() => {setHref(null);refresh();}} />
-      {manage && <ManageConnectionModal presentation="panel" keyIds={[manage.id]} serviceName={manage.label}
-        onClose={() => {setManage(undefined);refresh();}} />}
     </Dialog>
   );
 }
