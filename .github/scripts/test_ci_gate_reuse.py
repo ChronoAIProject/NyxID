@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ci_gate_reuse import (
     CI_GATE_PREFIX,
@@ -539,7 +540,7 @@ class GateReuseTests(unittest.TestCase):
         return api, tree, (lambda commit: "parent"), (lambda parent, commit: ancestor)
 
     def _decide(self, api, *, sha="main", tree=None, parent=None, ancestor=None,
-                pr_workflows=WORKFLOWS, repository="o/r"):
+                pr_workflows=WORKFLOWS, repository="o/r", **options):
         tree = tree or (lambda commit: "tree")
         parent = parent or (lambda commit: "parent")
         ancestor = ancestor or (lambda parent_sha, commit: True)
@@ -548,7 +549,108 @@ class GateReuseTests(unittest.TestCase):
             git_blob=lambda commit, path: "workflow-blob", workflow_blob="workflow-blob",
             workflow=WORKFLOW, reusable_workflows=pr_workflows,
             repository=repository, sha=sha, event="push", ref="refs/heads/main",
+            **options,
         )
+
+    def _waiting_run(self, branch="hotfix/fix"):
+        pr = self._pr()
+        pr["head"]["ref"] = branch
+        merge = "a" * 40
+        run = {
+            "id": 7, "run_attempt": 1, "run_number": 5, "head_sha": "head",
+            "head_branch": branch, "event": "pull_request", "status": "in_progress",
+            "conclusion": None, "path": ".github/workflows/ci.yml",
+            "head_repository": {"full_name": "o/r"},
+            "referenced_workflows": [{
+                "path": f"o/r/.github/workflows/backend-tests.yml@{merge}",
+                "ref": "refs/pull/2063/merge", "sha": merge,
+            }],
+        }
+        api, *_ = self._main_api(pr=pr, run=run)
+        calls = []
+
+        def lookup(path):
+            calls.append(path)
+            if path.endswith("/runs/7/attempts/1/jobs?per_page=100"):
+                return {"jobs": decision_jobs()}
+            return api(path)
+
+        return lookup, run, calls
+
+    def test_pending_hotfix_and_release_wait_for_exact_attempt(self):
+        for branch in ("hotfix/fix", "dev", "release/2026-12-17"):
+            api, run, calls = self._waiting_run(branch)
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp, patch(
+                "ci_gate_reuse.time.sleep", side_effect=lambda _: run.update(status="completed", conclusion="success")
+            ) as sleep:
+                summary = Path(tmp, "summary")
+                result = self._decide(api, summary=str(summary))
+                sleep.assert_called_once_with(60)
+                self.assertTrue(result.reuse, result.reason)
+                self.assertIn("backend-test", result.jobs)
+                self.assertEqual(calls.count("repos/o/r/commits/main/pulls"), 2)
+                self.assertTrue(calls[-1].endswith("/runs/7/attempts/1/jobs?per_page=100"))
+                self.assertIn("Started waiting", summary.read_text())
+                self.assertIn("Finished waiting for run 7, reuse eligible jobs (tree_match)", summary.read_text())
+
+    def test_pending_run_failure_cancellation_or_replacement_runs_full_gate(self):
+        for changes, reason in (
+            ({"conclusion": "failure"}, "pr_run_unsuccessful"),
+            ({"conclusion": "cancelled"}, "pr_run_cancelled"),
+            ({"id": 8}, "pending_run_identity_changed"),
+            ({"run_attempt": 2}, "pending_run_identity_changed"),
+            ({"path": "other"}, "workflow_path_mismatch"),
+        ):
+            api, run, calls = self._waiting_run()
+            with self.subTest(changes=changes), patch("ci_gate_reuse.time.sleep",
+                    side_effect=lambda _: run.update({"status": "completed", "conclusion": "success", **changes})):
+                result = self._decide(api)
+                self.assertEqual(result.reason, reason)
+                self.assertFalse(result.jobs)
+                self.assertFalse(any("/jobs?" in path for path in calls))
+
+    def test_pending_run_timeout(self):
+        api, _, _ = self._waiting_run()
+        clock = [0]
+        def advance(seconds):
+            clock[0] += seconds
+        with patch("ci_gate_reuse.time.monotonic", lambda: clock[0]), patch("ci_gate_reuse.time.sleep", advance):
+            result = self._decide(api, wait_seconds=65)
+        self.assertEqual(clock[0], 65)
+        self.assertFalse(result.reuse)
+        self.assertEqual(result.reason, "pr_wait_timeout")
+
+    def test_release_cannot_switch_tested_commit_even_with_identical_tree(self):
+        api, run, _ = self._waiting_run("release/2026-12-17")
+
+        def complete(_):
+            other = "b" * 40
+            run.update(status="completed", conclusion="success")
+            run["referenced_workflows"][0].update(
+                sha=other, path=f"o/r/.github/workflows/backend-tests.yml@{other}")
+
+        with patch("ci_gate_reuse.time.sleep", side_effect=complete):
+            decision = self._decide(api)
+        self.assertEqual(decision.reason, "pending_run_identity_changed")
+        self.assertFalse(decision.jobs)
+
+    def test_missing_run_or_unproven_tree_never_waits(self):
+        api, _, _ = self._waiting_run()
+        def missing(path):
+            return {"workflow_runs": []} if "ci.yml/runs?" in path else api(path)
+        with patch("ci_gate_reuse.time.sleep", side_effect=AssertionError) as sleep:
+            self.assertEqual(self._decide(missing).reason, "successful_pr_run_missing")
+            self.assertEqual(self._decide(api, tree=str).reason, "tree_mismatch")
+            sleep.assert_not_called()
+
+    def test_lookup_error_while_waiting_runs_full_gate(self):
+        api, _, _ = self._waiting_run()
+        with patch("ci_gate_reuse.time.sleep") as sleep:
+            def lookup(path):
+                if sleep.called:
+                    raise OSError()
+                return api(path)
+            self.assertEqual(self._decide(lookup).reason, "lookup_error:OSError")
 
     def test_up_to_date_pr_reuses_without_using_reported_base_sha(self):
         api, tree, parent, ancestor = self._main_api()
@@ -665,7 +767,7 @@ class GateReuseTests(unittest.TestCase):
                 _release_test_tree({"referenced_workflows": entries}, "o/r", 2659, self.fail, self.fail)
         symbolic = dict(entry, path=prefix + "refs/heads/dev")
         self.assertEqual(_release_test_tree({"referenced_workflows": [symbolic]}, "o/r", 2659,
-                                            {commit: "tree"}.__getitem__, self.fail), "tree")
+                                            {commit: "tree"}.__getitem__, self.fail), (commit, "tree"))
 
     def test_release_without_workflow_provenance_runs_full_gate(self):
         pr = self._pr()
