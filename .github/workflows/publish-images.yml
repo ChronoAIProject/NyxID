@@ -42,6 +42,8 @@ jobs:
   gate-reuse:
     name: Decide CI gate reuse
     runs-on: ubuntu-latest
+    # Allow 150 minutes of polling plus checkout, setup and final lookups.
+    timeout-minutes: 165
     permissions:
       actions: read
       contents: read
