@@ -631,7 +631,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-backend-image-inputs
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -831,7 +831,7 @@ jobs:
 
       - name: Upload CLI test results
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-cli
           path: target/nextest/ci/junit.xml
@@ -884,7 +884,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-rust-features-${{ matrix.variant }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -1037,7 +1037,7 @@ jobs:
         run: python3 frontend/scripts/run-core-backend-e2e.py
       - name: Upload core E2E failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-core-e2e
           path: frontend/test-results/core-backend/
@@ -1080,7 +1080,7 @@ jobs:
       - run: pnpm check:native-sync
       - run: pnpm check:toolchain-security
       - run: pnpm check:security-bundles
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mobile-casa-bundle-modules
@@ -1311,7 +1311,7 @@ jobs:
           >> "$GITHUB_STEP_SUMMARY"
       - name: Upload base report
         if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-artifact.outputs.available == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-base-report
           path: coverage-backend.base.json
@@ -1347,7 +1347,7 @@ jobs:
             coverage-backend.json coverage-backend.base.json
       - name: Upload coverage artifact
         if: steps.head-report.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-backend
           path: |
@@ -1433,7 +1433,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-coverage-head
           path: |
@@ -1475,7 +1475,7 @@ jobs:
               && cargo llvm-cov report --package nyxid-cli --json --summary-only \
                  --output-path "$GITHUB_WORKSPACE/coverage-cli.base.json" )
       - name: Upload base report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-base-report
           path: coverage-cli.base.json
@@ -1509,7 +1509,7 @@ jobs:
             coverage-cli.json coverage-cli.base.json
       - name: Upload coverage artifact
         if: steps.head-report.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-cli
           path: |
@@ -1599,7 +1599,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-frontend
           path: |
@@ -1658,7 +1658,7 @@ jobs:
         run: echo "$PR_NUMBER" > pr-number.txt
       - name: Upload coverage comment payload
         if: hashFiles('coverage-artifacts/coverage-backend.json', 'coverage-artifacts/coverage-cli.json', 'coverage-artifacts/coverage-frontend.json') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Deliberately NOT matching `coverage-*` so the pattern download
           # above never picks this payload up on a re-run.
