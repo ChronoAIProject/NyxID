@@ -5057,7 +5057,7 @@ Authorization endpoint. A first-party account session approves the grant for eve
 | `response_type`         | string | Yes      | Must be `code`                           |
 | `client_id`             | string | Yes      | UUID of the registered OAuth client      |
 | `redirect_uri`          | string | Yes      | Must match a registered redirect URI     |
-| `scope`                 | string | No       | Space-separated scopes. Ordinary authorization defaults to the client's configured `allowed_scopes`; incremental authorization preserves the existing grant when omitted and adds only the requested scopes when supplied. Additional scopes include `roles` (RBAC claims) and `groups` (group memberships). |
+| `scope`                 | string | No       | Space-separated scopes. Ordinary authorization defaults to the client's configured `allowed_scopes` except [organization memberships](OIDC.md#organization-memberships). Incremental authorization preserves the existing grant when omitted and adds only the requested scopes when supplied. Additional scopes include `roles` (RBAC claims) and `groups` (group memberships). |
 | `state`                 | string | No       | Opaque value for CSRF protection         |
 | `code_challenge`        | string | Yes      | PKCE code challenge (base64url-encoded SHA-256) |
 | `code_challenge_method` | string | No       | Must be `S256` if provided               |
@@ -5201,6 +5201,9 @@ OpenID Connect UserInfo endpoint. Returns claims about the authenticated user. W
 ```
 
 The `roles`, `groups`, and `permissions` fields are only present when the corresponding scopes (`roles`, `groups`) were requested during authorization.
+
+For `org_memberships:read`, see [organization memberships](OIDC.md#organization-memberships)
+for the UserInfo array, client authorization and session revalidation rules.
 
 **Example:**
 
@@ -6105,7 +6108,7 @@ Returns the OpenID Connect Provider metadata document. Relying parties use this 
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "subject_types_supported": ["public"],
   "id_token_signing_alg_values_supported": ["RS256"],
-  "scopes_supported": ["openid", "profile", "email"],
+  "scopes_supported": ["openid", "profile", "email", "roles", "groups", "offline_access", "machine", "org_memberships:read"],
   "claims_supported": [
     "sub", "iss", "aud", "exp", "iat",
     "email", "email_verified", "name", "picture", "nonce"
@@ -7493,6 +7496,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 | `is_active`                 | boolean  | Activates or deactivates the client                          |
 | `redirect_uris`             | string[] | Replacement redirect URI list                                |
 | `allowed_scopes`            | string[] | Replacement allowed scope list                               |
+| `org_ids`                   | string[] | Up to 100 additional organization UUIDs for [UserInfo](OIDC.md#organization-memberships). Replaces the list, normalizes and deduplicates UUIDs. Omit to preserve, send `[]` to clear. |
 | `client_name`               | string   | Replacement display name                                     |
 
 ```json

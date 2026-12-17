@@ -16,6 +16,7 @@ pub(crate) const OPENID_CONFIGURATION_SCOPES_SUPPORTED: &[&str] = &[
     "groups",
     "offline_access",
     "machine",
+    crate::services::oauth_client_service::ORG_MEMBERSHIPS_SCOPE,
 ];
 pub(crate) const OAUTH_AUTHORIZATION_SERVER_SCOPES_SUPPORTED: &[&str] = &[
     "openid",
@@ -26,6 +27,7 @@ pub(crate) const OAUTH_AUTHORIZATION_SERVER_SCOPES_SUPPORTED: &[&str] = &[
     "offline_access",
     "machine",
     "proxy",
+    crate::services::oauth_client_service::ORG_MEMBERSHIPS_SCOPE,
 ];
 
 /// GET /.well-known/openid-configuration

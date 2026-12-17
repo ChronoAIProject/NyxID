@@ -534,14 +534,19 @@ pub async fn validate_protected_reference_for_route(
     reference: Option<&crate::models::consent::ProtectedConsentRef>,
     route_class: &'static str,
 ) -> AppResult<Option<Consent>> {
-    validate_protected_reference_with_reads(
-        &mut super::oauth_token_authority_service::AuthorityReads::for_route(db, route_class),
-        user_id,
-        client_id,
-        scope,
-        reference,
-    )
-    .await
+    let mut reads =
+        super::oauth_token_authority_service::AuthorityReads::for_route(db, route_class);
+    // Check the live registration before issuing or refreshing scoped authority.
+    // Already-issued tokens keep their ordinary claims when this permission is removed.
+    if super::oauth_client_service::requests_org_memberships(scope) {
+        let client =
+            super::oauth_token_authority_service::active_client(&mut reads, client_id).await?;
+        super::oauth_service::validate_scopes(
+            super::oauth_client_service::ORG_MEMBERSHIPS_SCOPE,
+            &client.allowed_scopes,
+        )?;
+    }
+    validate_protected_reference_with_reads(&mut reads, user_id, client_id, scope, reference).await
 }
 
 pub(super) async fn validate_protected_reference_with_reads(
@@ -1803,6 +1808,7 @@ mod tests {
                 delegation_scopes: String::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,

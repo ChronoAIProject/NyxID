@@ -1889,6 +1889,7 @@ pub struct CreateOAuthClientRequest {
 #[derive(Debug, Deserialize)]
 pub struct UpdateOAuthClientRequest {
     pub first_party_management: Option<bool>,
+    pub org_ids: Option<Vec<String>>,
     pub broker_capability_enabled: Option<bool>,
     pub is_active: Option<bool>,
     pub redirect_uris: Option<Vec<String>>,
@@ -1936,6 +1937,8 @@ impl OAuthClientListQuery {
 #[derive(Serialize)]
 pub struct OAuthClientResponse {
     pub first_party_management: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub org_ids: Vec<String>,
     pub id: String,
     pub client_name: String,
     pub client_type: String,
@@ -2094,6 +2097,7 @@ fn oauth_client_response(
         allowed_scopes: client.allowed_scopes,
         delegation_scopes: client.delegation_scopes,
         first_party_management: client.first_party_management,
+        org_ids: client.org_ids,
         broker_capability_enabled: client.broker_capability_enabled,
         broker_capability_effective,
         broker_capability_source,
@@ -2156,6 +2160,7 @@ fn oauth_scope_label(scope: &'static str) -> &'static str {
         "email" => "Email",
         "roles" => "Roles",
         "groups" => "Groups",
+        oauth_client_service::ORG_MEMBERSHIPS_SCOPE => "Organization membership roles",
         "offline_access" => "Offline access",
         "proxy" => "Proxy",
         "urn:nyxid:scope:broker_binding" => "Broker binding",
@@ -2482,6 +2487,7 @@ pub async fn update_oauth_client(
         &client_id,
         oauth_client_service::AdminUpdateClient {
             management_designation,
+            org_ids: body.org_ids.as_deref(),
             client_name,
             redirect_uris: redirect_uris.as_deref(),
             allowed_scopes: allowed_scopes.as_deref(),
@@ -2513,6 +2519,9 @@ pub async fn update_oauth_client(
 
 fn oauth_client_update_changed_fields(body: &UpdateOAuthClientRequest) -> Vec<&'static str> {
     let mut changed = Vec::new();
+    if body.org_ids.is_some() {
+        changed.push("org_ids");
+    }
     if body.first_party_management.is_some() {
         changed.push("first_party_management");
     }
@@ -3971,6 +3980,7 @@ mod operator_route_tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -4165,6 +4175,7 @@ mod operator_route_tests {
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
                 first_party_management: None,
+                org_ids: None,
                 broker_capability_enabled: Some(true),
                 is_active: Some(false),
                 redirect_uris: Some(vec![
@@ -4232,6 +4243,7 @@ mod operator_route_tests {
                 Path(client_id.to_string()),
                 Json(UpdateOAuthClientRequest {
                     first_party_management: None,
+                    org_ids: None,
                     broker_capability_enabled: Some(true),
                     is_active: None,
                     redirect_uris: None,
@@ -4268,6 +4280,7 @@ mod operator_route_tests {
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
                 first_party_management: None,
+                org_ids: None,
                 broker_capability_enabled: None,
                 is_active: None,
                 redirect_uris: None,
@@ -4285,6 +4298,7 @@ mod operator_route_tests {
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
                 first_party_management: None,
+                org_ids: None,
                 broker_capability_enabled: None,
                 is_active: None,
                 redirect_uris: Some(vec!["javascript:alert(1)".to_string()]),
