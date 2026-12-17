@@ -77,9 +77,9 @@ pub(crate) fn worker_health_router(
     )
 }
 
-/// GET /ready: preserve the drain-only, empty-body orchestration contract.
+/// GET /ready reads only process state, including the local pool signal.
 pub async fn ready(State(state): State<AppState>) -> Response {
-    let status = if state.shutdown.is_draining() {
+    let status = if state.shutdown.is_draining() || state.pools.locally_stalled() {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
@@ -152,7 +152,10 @@ pub struct PublicConfigResponse {
 ///
 /// Returns public configuration needed by the frontend (no auth required).
 pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<PublicConfigResponse>> {
-    let flags = feature_flag_service::public_config_flags(&state.db).await?;
+    let flags = tokio::select! {
+        flags = feature_flag_service::public_config_flags(&state.db) => flags?,
+        () = state.pools.wait_for_local_stall() => return Err(crate::errors::AppError::ServerBusy),
+    };
     let base = state.config.base_url.trim_end_matches('/');
 
     let mut social_providers = Vec::new();
@@ -310,6 +313,11 @@ mod tests {
             assert_probe(state.clone(), "/ready", StatusCode::OK).await,
             serde_json::Value::Null
         );
+        state.pools.simulate_saturation(true);
+        assert_probe(state.clone(), "/ready", StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_probe(state.clone(), "/health", StatusCode::OK).await;
+        state.pools.simulate_saturation(false);
+        assert_probe(state.clone(), "/ready", StatusCode::OK).await;
         state.shutdown.begin_drain();
         // Probe routes keep their contracts even after ordinary work is stopped.
         state.shutdown.stop();

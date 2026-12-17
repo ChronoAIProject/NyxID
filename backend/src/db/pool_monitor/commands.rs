@@ -1,0 +1,248 @@
+use super::{ClientOptions, EventHandler, HashMap, Instant, Monitor};
+use mongodb::event::command::{CommandEvent, CommandStartedEvent};
+use std::collections::BTreeMap;
+
+// One outstanding wire request per socket. The request id protects a newer
+// command on the same socket from a late completion. Never log the request id.
+#[derive(Default)]
+pub(super) struct Active(HashMap<u32, Command>);
+
+struct Command {
+    request: i32,
+    start: Instant,
+    name: String,
+    db: String,
+    collection: Option<String>,
+}
+
+fn collection(event: &CommandStartedEvent) -> Option<String> {
+    // Only read known namespace positions. The first value of an arbitrary
+    // command can be a payload, cursor id or credential.
+    let field = match event.command_name.as_str() {
+        "getMore" => "collection",
+        "find" | "aggregate" | "count" | "distinct" | "insert" | "update" | "delete"
+        | "findAndModify" | "killCursors" | "create" | "drop" | "createIndexes" | "listIndexes"
+        | "dropIndexes" | "collMod" | "collStats" => &event.command_name,
+        _ => return None,
+    };
+    event.command.get_str(field).ok().map(str::to_owned)
+}
+
+impl Active {
+    pub(super) fn contains(&self, socket: u32) -> bool {
+        self.0.contains_key(&socket)
+    }
+
+    fn start(&mut self, socket: u32, command: Command, max: usize) {
+        self.release(socket);
+        if self.0.len() >= max
+            && let Some((&oldest, _)) = self.0.iter().min_by_key(|(_, c)| c.start)
+        {
+            self.release(oldest);
+        }
+        self.0.insert(socket, command);
+    }
+
+    pub(super) fn release(&mut self, socket: u32) {
+        self.0.remove(&socket);
+    }
+
+    fn finish(&mut self, socket: u32, request: i32) {
+        if self.0.get(&socket).is_some_and(|c| c.request == request) {
+            self.release(socket);
+        }
+    }
+
+    pub(super) fn snapshot(&self, now: Instant) -> (BTreeMap<String, usize>, serde_json::Value) {
+        let mut counts = BTreeMap::new();
+        let mut active: Vec<_> = self.0.values().collect();
+        for command in &active {
+            *counts.entry(command.name.clone()).or_default() += 1;
+        }
+        active.sort_unstable_by_key(|c| c.start);
+        let oldest = active
+            .into_iter()
+            .take(10)
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "database": c.db,
+                    "collection": c.collection,
+                    "age_ms": now.saturating_duration_since(c.start).as_millis() as u64,
+                })
+            })
+            .collect();
+        (counts, serde_json::Value::Array(oldest))
+    }
+}
+
+pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
+    // MongoDB treats zero as unlimited. Still bound diagnostic storage.
+    let max = if max == 0 { 1024 } else { max as usize };
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        let (connection, request, command) = match event {
+            CommandEvent::Started(e) => {
+                let collection = collection(&e);
+                (
+                    e.connection,
+                    e.request_id,
+                    Some(Command {
+                        request: e.request_id,
+                        start: Instant::now(),
+                        name: e.command_name,
+                        db: e.db,
+                        collection,
+                    }),
+                )
+            }
+            CommandEvent::Succeeded(e) => {
+                monitor.completed();
+                (e.connection, e.request_id, None)
+            }
+            CommandEvent::Failed(e) => (e.connection, e.request_id, None),
+            _ => return,
+        };
+        let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(command) = command {
+            pools.entry(connection.address).or_default().commands.start(
+                connection.id,
+                command,
+                max,
+            );
+        } else if let Some(pool) = pools.get_mut(&connection.address) {
+            pool.commands.finish(connection.id, request);
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Pool;
+    use super::*;
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn two_get_more_commands_are_visible_until_completion() {
+        let mut options = ClientOptions::parse(std::env::var("NYXID_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        options.max_pool_size = Some(2);
+        let monitor = Monitor::default();
+        let pools = monitor.pools.clone();
+        install(&mut options, monitor, 2);
+        let client = mongodb::Client::with_options(options).unwrap();
+        let db = client.database(&format!("commands_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<mongodb::bson::Document>("rows");
+        db.create_collection("rows").await.unwrap();
+        let mut watchers = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let mut stream = rows
+                .watch()
+                .max_await_time(Duration::from_secs(20))
+                .await
+                .unwrap();
+            watchers.spawn(async move { stream.next().await });
+        }
+        let oldest = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for pool in pools.lock().unwrap().values() {
+                    let (counts, oldest) = pool.commands.snapshot(Instant::now());
+                    if counts.get("getMore") == Some(&2) {
+                        return oldest;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(oldest.as_array().unwrap().len(), 2);
+        for entry in oldest.as_array().unwrap() {
+            assert_eq!(entry["name"], "getMore");
+            assert_eq!(entry["database"], db.name());
+            assert_eq!(entry["collection"], "rows");
+            assert!(entry["age_ms"].is_u64());
+            assert_eq!(entry.as_object().unwrap().len(), 4);
+        }
+        let writer =
+            mongodb::Client::with_uri_str(std::env::var("NYXID_TEST_DATABASE_URL").unwrap())
+                .await
+                .unwrap();
+        writer
+            .database(db.name())
+            .collection::<mongodb::bson::Document>("rows")
+            .insert_one(mongodb::bson::doc! {"marker":"private"})
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = watchers.join_next().await {
+                event.unwrap().unwrap().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        db.drop().await.unwrap();
+        assert!(pools.lock().unwrap().values().all(|pool| {
+            !pool
+                .commands
+                .snapshot(Instant::now())
+                .0
+                .contains_key("getMore")
+        }));
+    }
+
+    #[test]
+    fn checked_out_socket_with_command_is_excluded_until_the_command_finishes() {
+        let mut pool = Pool::default();
+        let now = Instant::now();
+        pool.acquire(1, 2, now);
+        pool.acquire(2, 2, now);
+        pool.commands.start(
+            1,
+            Command {
+                request: 42,
+                start: now,
+                name: "getMore".into(),
+                db: "db".into(),
+                collection: None,
+            },
+            2,
+        );
+        let (count, held) = pool.without_command(now + Duration::from_secs(2));
+        assert_eq!(count, 1);
+        assert_eq!(
+            held,
+            serde_json::json!([{"connection_id":2, "age_ms":2000}])
+        );
+        pool.commands.finish(1, 42);
+        assert_eq!(pool.without_command(now).0, 2);
+    }
+
+    #[test]
+    fn lost_and_late_completions_cannot_grow_or_clear_newer_entries() {
+        let now = Instant::now();
+        let mut active = Active::default();
+        for id in 0..14 {
+            active.start(
+                id,
+                Command {
+                    start: now + Duration::from_millis(u64::from(id)),
+                    request: id as i32,
+                    name: "find".into(),
+                    db: "database".into(),
+                    collection: None,
+                },
+                12,
+            );
+        }
+        active.finish(2, 1);
+        let (counts, oldest) = active.snapshot(now + Duration::from_millis(20));
+        assert_eq!(counts["find"], 12);
+        assert_eq!(oldest.as_array().unwrap().len(), 10);
+        assert_eq!(oldest[0]["age_ms"], 18);
+        active.finish(2, 2);
+        active.release(3);
+        assert_eq!(active.0.len(), 10);
+    }
+}

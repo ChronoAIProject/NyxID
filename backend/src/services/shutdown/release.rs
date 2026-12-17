@@ -64,13 +64,23 @@ pub async fn slots(
         .deleted_count)
 }
 
+#[cfg(test)]
 pub async fn registered(runtime: &super::Runtime) -> AppResult<u64> {
+    registered_with_client(runtime, None).await
+}
+
+pub async fn registered_with_client(
+    runtime: &super::Runtime,
+    fresh: Option<&mongodb::Client>,
+) -> AppResult<u64> {
     let mut releases = futures::stream::iter(runtime.releases())
         .filter(|release| std::future::ready(release.safe_after_stop))
         .map(|release| async move {
-            release
-                .db
-                .collection::<Document>(release.collection)
+            let db = match fresh {
+                Some(client) => client.database(release.db.name()),
+                None => release.db,
+            };
+            db.collection::<Document>(release.collection)
                 .update_one(release.filter, release.update)
                 .await
         })

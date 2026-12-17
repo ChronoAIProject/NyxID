@@ -84,6 +84,7 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
         AppError::NotFound(_) => (404, 1003),
         AppError::RateLimited => (429, 1005),
         AppError::ServiceConcurrencyLimited => (429, 12600),
+        AppError::ServerBusy => (err.status_code().as_u16(), err.error_code()),
         AppError::Internal(_) => (500, 1006),
         AppError::PoolAttemptTransport(
             crate::errors::PoolAttemptTransportKind::ResolutionUnavailable,
@@ -127,7 +128,9 @@ fn proxy_error_telemetry_fields(err: &AppError) -> (u16, u32) {
 fn proxy_error_event(resolved_slug: &str, err: &AppError) -> Option<TelemetryEvent> {
     if matches!(
         err,
-        AppError::WorkspaceDestinationsNotActivated | AppError::LarkTransferUnavailable
+        AppError::WorkspaceDestinationsNotActivated
+            | AppError::LarkTransferUnavailable
+            | AppError::ServerBusy
     ) {
         return None;
     }
@@ -12883,6 +12886,13 @@ mod tests {
             proxy_error_telemetry_fields(&AppError::NodeNotFound("x".into())),
             (404, 8000)
         );
+    }
+
+    #[test]
+    fn server_busy_is_excluded_from_proxy_faults() {
+        let error = crate::errors::AppError::ServerBusy;
+        assert_eq!(super::proxy_error_telemetry_fields(&error), (503, 12601));
+        assert!(super::proxy_error_event("sample", &error).is_none());
     }
 
     #[test]

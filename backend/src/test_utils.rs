@@ -2119,6 +2119,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         csrf_trusted_origins: vec![],
         database_url: "mongodb://ignored-for-test".to_string(),
         database_max_connections: 10,
+        database_stall_restart_enabled: true,
         environment: "test".to_string(),
         jwt_private_key_path: "keys/private.pem".to_string(),
         jwt_public_key_path: "keys/public.pem".to_string(),
@@ -2471,6 +2472,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
     let execution_enrollment =
         crate::services::execution_permission_enrollment::snapshot::Cache::for_database(&db);
     AppState(Arc::new(crate::AppStateInner {
+        pools: Default::default(),
         jobs: Arc::new(crate::services::job_health::Jobs::new(&config)),
         app_management_observations: Arc::default(),
         staging_qr: crate::services::staging_qr::Peer::Disabled,

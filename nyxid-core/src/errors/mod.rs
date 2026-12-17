@@ -265,6 +265,9 @@ pub enum AppError {
     #[error("Service concurrency limit reached; retry after an in-flight request completes")]
     ServiceConcurrencyLimited,
 
+    #[error("The server is busy; retry the request")]
+    ServerBusy,
+
     #[error("Security rollout is not ready; inspect admin security readiness")]
     SecurityReadinessUnavailable,
 
@@ -1037,6 +1040,7 @@ impl AppError {
             Self::VoiceQueueFull => StatusCode::TOO_MANY_REQUESTS,
             Self::ApprovalUnsupported => StatusCode::FORBIDDEN,
             Self::SecurityReadinessUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::VoiceProviderUnavailable | Self::MonitoringUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -1327,6 +1331,7 @@ impl AppError {
             Self::AssistantAttachmentExpired => 12101,
             Self::AttachmentExtractionUnavailable => 12106,
             Self::ServiceConcurrencyLimited => 12600,
+            Self::ServerBusy => 12601,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => 1005,
             Self::Internal(_) | Self::PoolAttemptTransport(_) => 1006,
             Self::DatabaseError(_) => 1007,
@@ -1559,7 +1564,7 @@ impl AppError {
             Self::RefreshRefused { source, .. } => source.oauth_error_code(),
             Self::MfaRequired { .. } => "mfa_required",
             Self::MfaStepUpRequired => "mfa_step_up_required",
-            Self::OAuthAuthorityUnavailable => "temporarily_unavailable",
+            Self::OAuthAuthorityUnavailable | Self::ServerBusy => "temporarily_unavailable",
             Self::UnsupportedGrantType(_) => "unsupported_grant_type",
             Self::PkceVerificationFailed | Self::InvalidRedirectUri => "invalid_grant",
             Self::InvalidDpopProof(_) => "invalid_dpop_proof",
@@ -1583,7 +1588,7 @@ impl AppError {
             Self::BillingRecoveryFailed { source, .. }
             | Self::BillingRecoveryWaiting { source } => source.oauth_status(),
             Self::RefreshRefused { source, .. } => source.oauth_status(),
-            Self::OAuthAuthorityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OAuthAuthorityUnavailable | Self::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unauthorized(_)
             | Self::AuthenticationFailed(_)
             | Self::ServiceAccountNotFound(_)
@@ -1645,6 +1650,7 @@ impl AppError {
             Self::AttachmentExtractionUnavailable => "attachment_extraction_unavailable",
             Self::GrantCascadeConfirmationRequired(_) => "grant_cascade_confirmation_required",
             Self::ServiceConcurrencyLimited => "service_concurrency_limited",
+            Self::ServerBusy => "server_busy",
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => "rate_limited",
             Self::Internal(_) | Self::PoolAttemptTransport(_) => "internal_error",
             Self::DatabaseError(_) => "database_error",
@@ -2049,8 +2055,8 @@ impl IntoResponse for AppError {
         let diagnostic_not_ready = matches!(self, Self::DiagnosticNotReady);
         // Log server errors at error level; client errors at warn level.
         match &self {
-            // Already logged once with bounded structured fields by the startup boundary.
-            AppError::VoiceStartFailed(_) => {}
+            // Startup and pool monitoring log these at their source.
+            AppError::VoiceStartFailed(_) | AppError::ServerBusy => {}
             AppError::Internal(msg) => {
                 tracing::error!(target: "nyxid_server::errors", error = %msg, "Internal server error")
             }
@@ -2064,7 +2070,7 @@ impl IntoResponse for AppError {
         }
         let mut response = (self.status_code(), axum::Json(self.response_body())).into_response();
         if self.error_key() == Self::ServiceConcurrencyLimited.error_key()
-            || matches!(self, Self::OAuthAuthorityUnavailable)
+            || matches!(self, Self::OAuthAuthorityUnavailable | Self::ServerBusy)
         {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
@@ -2237,6 +2243,21 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn server_busy_is_retryable_and_distinct_from_security_readiness() {
+        let error = AppError::ServerBusy;
+        assert_eq!(error.oauth_status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.oauth_error_code(), "temporarily_unavailable");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["error_code"], 12601);
+        assert_eq!(body["error"], "server_busy");
+        assert_eq!(body["message"], "The server is busy; retry the request");
+    }
 
     #[tokio::test]
     async fn oauth_authority_unavailability_is_retryable_in_app_and_oauth_responses() {

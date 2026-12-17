@@ -135,6 +135,7 @@ ci0O2dgc19c2/sLtanU7P2KAzhEo8O0tIc0Dwe/nMqKfue82eGVL3DqM\n\
             frontend_url: "https://app.example.com".to_string(),
             database_url: "mongodb://localhost:27017/nyxid".to_string(),
             database_max_connections: 10,
+            database_stall_restart_enabled: true,
             environment: "test".to_string(),
             jwt_private_key_path: "keys/private.pem".to_string(),
             jwt_public_key_path: "keys/public.pem".to_string(),

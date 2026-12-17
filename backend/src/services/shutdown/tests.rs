@@ -170,6 +170,33 @@ async fn shutdown_stop_joins_cancelled_child_cleanup_and_upgrade_accounting() {
 }
 
 #[tokio::test]
+async fn detector_restart_releases_registered_fence_through_fresh_client() {
+    let db = connect_transaction_test_database("restart_release").await;
+    let runtime = Runtime::default();
+    let old = crate::test_utils::test_app_state_no_db().await;
+    db.collection::<Document>("shutdown_claims")
+        .insert_one(doc! {"_id":"safe","claim":"original","held":true})
+        .await
+        .unwrap();
+    let _ticket = runtime.register_release(Release {
+        safe_after_stop: true,
+        db: old.db.client().database(db.name()),
+        collection: "shutdown_claims",
+        filter: doc! {"_id":"safe","claim":"original"},
+        update: doc! {"$set":{"held":false}},
+    });
+    let released = tokio::time::timeout(
+        Duration::from_secs(2),
+        release::registered_with_client(&runtime, Some(db.client())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(released, 1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_interruption_retains_uncertain_provider_claim_and_releases_safe_fence() {
     let db = connect_transaction_test_database("shutdown_uncertain_claim").await;
     let runtime = Runtime::default();

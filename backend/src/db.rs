@@ -1,4 +1,5 @@
 mod pool_monitor;
+pub(crate) use pool_monitor::{Monitor, RESTART_DRAIN, restart_exit_code};
 mod schema;
 mod session_cursor;
 mod worker_indexes;
@@ -78,25 +79,41 @@ pub type DbHandle = Database;
 ///
 /// Parses the connection string, configures the connection pool, verifies
 /// connectivity and transaction support without writing application data.
-pub async fn create_connection(config: &AppConfig) -> Result<DbHandle, mongodb::error::Error> {
-    create_connection_with_url(&config.database_url, config.database_max_connections).await
+pub async fn create_connection(
+    config: &AppConfig,
+) -> Result<(DbHandle, Monitor), mongodb::error::Error> {
+    connect(&config.database_url, config.database_max_connections).await
 }
 
 pub(crate) async fn create_connection_with_url(
     database_url: &str,
     max_pool_size: u32,
 ) -> Result<DbHandle, mongodb::error::Error> {
+    Ok(connect(database_url, max_pool_size).await?.0)
+}
+
+async fn client_options(
+    database_url: &str,
+    max_pool_size: u32,
+) -> mongodb::error::Result<ClientOptions> {
     let mut client_options = ClientOptions::parse(database_url).await?;
 
     client_options.max_pool_size = Some(max_pool_size);
-    client_options.min_pool_size = Some(2);
+    client_options.min_pool_size = Some(2.min(max_pool_size));
     client_options.connect_timeout = Some(Duration::from_secs(10));
     client_options.server_selection_timeout = Some(Duration::from_secs(10));
     client_options.max_idle_time = Some(Duration::from_secs(600));
+    Ok(client_options)
+}
 
+pub(crate) async fn connect(
+    database_url: &str,
+    max_pool_size: u32,
+) -> mongodb::error::Result<(DbHandle, Monitor)> {
+    let mut client_options = client_options(database_url, max_pool_size).await?;
     #[cfg(test)]
     crate::pool_starvation_tests::configure(&mut client_options);
-    pool_monitor::install(&mut client_options);
+    let monitor = pool_monitor::install(&mut client_options);
     let client = Client::with_options(client_options)?;
 
     // Extract database name from the connection string, default to "nyxid"
@@ -112,7 +129,7 @@ pub(crate) async fn create_connection_with_url(
     tracing::info!("MongoDB connection established");
 
     require_transactions(&db).await?;
-    Ok(db)
+    Ok((db, monitor))
 }
 
 /// Startup writes begin here, after the connection-only shutdown safe point.
