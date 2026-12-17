@@ -7,7 +7,9 @@ use serde::Serialize;
 use crate::AppState;
 use crate::crypto::aes::EncryptionDecryptStats;
 use crate::errors::AppResult;
+use crate::mw::request_trace::{Phase, PhaseTimer};
 use crate::services::feature_flag_service;
+use crate::slow_log::WarningLimiter;
 
 /// GET /api/v1/admin/security-readiness. Observed support and durable activation,
 /// including the optional legacy roster/drain diagnostics.
@@ -152,14 +154,17 @@ pub struct PublicConfigResponse {
 ///
 /// Returns public configuration needed by the frontend (no auth required).
 pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<PublicConfigResponse>> {
-    let start = tokio::time::Instant::now();
+    static WARNINGS: WarningLimiter = WarningLimiter::new();
+    let timer = PhaseTimer::start(Phase::FlagRead);
     let flags = tokio::select! {
         flags = feature_flag_service::public_config_flags(&state.db) => flags,
         () = state.pools.wait_for_local_stall() => Err(crate::errors::AppError::ServerBusy),
     };
-    let elapsed_ms = start.elapsed().as_millis();
-    if elapsed_ms >= 500 {
-        tracing::warn!(elapsed_ms, "Public config flag read was slow");
+    let elapsed_ms = timer.finish();
+    if elapsed_ms >= 500
+        && let Some(suppressed) = WARNINGS.admit()
+    {
+        tracing::warn!(elapsed_ms, suppressed, "Public config flag read was slow");
     }
     let flags = flags?;
     let base = state.config.base_url.trim_end_matches('/');

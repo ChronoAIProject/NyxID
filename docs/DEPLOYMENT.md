@@ -1491,19 +1491,32 @@ Logs are written to stdout in a human-readable format. For JSON-structured logs 
 
 Request bodies of at least 1 MiB read through the shared body reader are logged at `info` under the `nyxid::large_request` target twice: when a declared `Content-Length` is accepted ("Large request body started") and after the body is read ("Large request body read"). Each line carries the byte count, the reader context, the process's resident memory in MiB (`rss_mib`, Linux only) and the request span's method, route and service; proxy requests also record the caller's user and Agent Key IDs. Body content is never logged. A request that is still in flight when a process exits has these lines but no completion log, which identifies requests that may have exhausted memory.
 
-Request phase timing uses three warnings. The `route` field is the matched
-template, so path parameters and query strings stay out of these fields.
+Request phase timing uses four warnings. Each process emits each message at
+most once per second. The next line of the same type reports how many warnings
+the cap dropped since the previous line in `suppressed` (zero on the first).
+The `route` field uses the matched template and excludes path parameters and
+query strings.
 
 - `Rate limit store call was slow` records `stage` (`per_ip` or `global`),
   `elapsed_ms` and `route` for each store call taking at least 500 ms.
 - `Public config flag read was slow` records `elapsed_ms` when the flag read
   for `GET /api/v1/public/config` takes at least 500 ms.
-- `Request was slow` records `method`, `route`, `status` and `headers_ms` when
-  at least one second elapses from router entry to response headers on selected
-  health, public configuration, account, sign-in and discovery routes. It omits
-  streams and upgrades. A single `cf-ray` header matching `[A-Za-z0-9-]{1,32}`
-  adds `cf_ray` for correlation. Each process emits this warning at most once
-  per second.
+- `Request was slow` covers selected health, public configuration, account,
+  sign-in and discovery routes after at least one second. It records `method`,
+  `route`, router entry time `start_unix_ms` and elapsed `headers_ms` until
+  headers (`outcome="completed"`, with `status`) or until the response future
+  drops before headers (`outcome="cancelled"`, without `status`). It excludes
+  upgrades and streaming responses. A single `cf-ray` header matching
+  `[A-Za-z0-9-]{1,32}` adds `cf_ray` for correlation. The summary includes
+  `rate_limit_per_ip_ms`, `rate_limit_global_ms` and `flag_read_ms` for phases
+  that ran, even below 500 ms. Each field totals time spent in that phase,
+  including time up to cancellation.
+- `MongoDB command was slow` records `command_name`, `duration_ms`, `outcome`
+  (`succeeded` or `failed`), `server` (`host:port`) and driver `request_id` for
+  commands taking at least 500 ms on the main client. The driver measures
+  send to reply, excluding [pool checkout](#mongodb-pool-saturation). This
+  warning omits database and collection names, command contents, replies
+  and error details.
 
 ### Audit Log
 

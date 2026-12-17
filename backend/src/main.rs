@@ -25,6 +25,7 @@ mod pool_starvation_tests;
 mod routes;
 mod services;
 mod shutdown_servers;
+mod slow_log;
 mod ssh_cli;
 #[cfg(test)]
 #[cfg(unix)]
