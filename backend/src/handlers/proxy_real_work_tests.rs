@@ -234,6 +234,123 @@ async fn ordinary_key(f: &Fixture, connection_id: &str) -> String {
     ordinary.full_key
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_responses_request_yields_during_execution_admission() {
+    use axum::{body::Body, http::Request, routing::post};
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
+
+    let f = Fixture::new("large_responses").await;
+    let db = &f.state.db;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let upstream = Router::new().route(
+        "/responses",
+        post(move |req: Request<Body>| async move {
+            tx.send(
+                axum::body::to_bytes(req.into_body(), 24 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (mut service, mut connection) = business_service(&f, &f.admin, &url).await;
+    service.slug = "chrono-llm-public".into();
+    connection.slug.clone_from(&service.slug);
+    service.inference = Some(
+        serde_json::from_value(serde_json::json!({
+            "wire_protocol": "openai_responses", "model_list": true
+        }))
+        .unwrap(),
+    );
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .replace_one(doc! {"_id": &service.id}, &service)
+        .await
+        .unwrap();
+    db.collection::<crate::models::user_service::UserService>("user_services")
+        .replace_one(doc! {"_id": &connection.id}, &connection)
+        .await
+        .unwrap();
+    let key = ordinary_key(&f, &connection.id).await;
+    crate::services::feature_flag_admin_service::mutate(
+        db,
+        crate::services::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+        crate::services::feature_flag_admin_service::Mutation::Override {
+            kind: crate::models::feature_flag_override::FlagTargetKind::User,
+            target_id: Some(f.admin.clone()),
+            enabled: Some(true),
+        },
+        &crate::services::audit_service::AuditActor {
+            user_id: f.admin.clone(),
+            api_key_id: None,
+            api_key_name: None,
+            ip_address: None,
+            user_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let images: Vec<_> = (0..4).map(|_| serde_json::json!({
+        "type":"input_image", "image_url":format!("data:image/png;base64,{}", "A".repeat(5 * 1024 * 1024))
+    })).collect();
+    let mut input = vec![serde_json::json!({"type":"message","role":"user","content":images})];
+    for i in 0..256 {
+        input.extend([
+            serde_json::json!({"type":"reasoning","summary":[],"encrypted_content":"YWJj"}),
+            serde_json::json!({"type":"function_call","name":"lookup","call_id":format!("call_{i}"),"arguments":"{}"}),
+            serde_json::json!({"type":"function_call_output","call_id":format!("call_{i}"),"output":"{}"}),
+        ]);
+    }
+    let body = bytes::Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model":"gpt-5.4", "stream":true, "store":false, "input":input
+        }))
+        .unwrap(),
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/proxy/s/chrono-llm-public/responses")
+        .header("x-api-key", key)
+        .header("content-type", "application/json")
+        .header("content-length", body.len())
+        .body(Body::from(body.clone()))
+        .unwrap();
+    let router = super::super::curation_tests::router(&f.state);
+    // Time only synchronous work in each poll, excluding waits for MongoDB and the upstream.
+    let (response, longest) = tokio::spawn(async move {
+        let mut pending = Box::pin(router.oneshot(request));
+        let mut longest = Duration::ZERO;
+        let response = std::future::poll_fn(|cx| {
+            let started = Instant::now();
+            let result = pending.as_mut().poll(cx);
+            longest = longest.max(started.elapsed());
+            result
+        })
+        .await
+        .unwrap();
+        (response, longest)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(rx.recv().await.unwrap() == body);
+    server.abort();
+    db.drop().await.unwrap();
+    assert!(
+        longest < Duration::from_millis(750),
+        "longest poll {longest:?}"
+    );
+}
+
 // Exclude fixture heartbeats and detached work on the same MongoDB client.
 // Stop at the loopback handler, before the proxy can process its response.
 tokio::task_local! { static ADMISSION: (); }

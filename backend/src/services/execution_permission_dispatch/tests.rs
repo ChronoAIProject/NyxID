@@ -17,6 +17,106 @@ use axum::{
 use tower::ServiceExt;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any as any_request};
 
+#[test]
+fn large_effect_digest_uses_blocking_pool() {
+    // A current-thread runtime starts no threads unless work is offloaded.
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = started.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || observed.store(true, std::sync::atomic::Ordering::SeqCst))
+        .build()
+        .unwrap();
+    let body = vec![1; crate::services::job_health::requests::LARGE_BODY_BYTES as usize];
+    runtime
+        .block_on(effect_digest(json!({"path":"responses"}), &body))
+        .unwrap();
+    assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+fn reference_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
+    fields["body"] = json!(body);
+    crate::services::mcp_service::canonical_sha256(fields)
+}
+
+#[tokio::test]
+async fn effect_digest_matches_canonical_byte_array() {
+    use rand::{Rng, RngCore, SeedableRng};
+
+    let fields = json!({
+        "method":"POST", "path":"a\"b", "query":null, "endpoint":null,
+        "target":"example", "subject":{"principal":"key","actor":"owner"},
+        "binding":{"z":2,"a":[null, "body"]}, "audience":{}, "headers":[["one","two"]]
+    });
+    let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+    let threshold = crate::services::job_health::requests::LARGE_BODY_BYTES as usize;
+    let mut bodies = vec![
+        vec![], vec![0], vec![255], (0..=255).collect(),
+        br#"{"model":"gpt-5.4","stream":true,"store":false,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,YWJj"}]},{"type":"reasoning","encrypted_content":"YWJj"},{"type":"function_call_output","call_id":"call_1","output":"{}"}]}"#.to_vec(),
+        br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],"stream":true,"stream_options":{"include_usage":true}}"#.to_vec(),
+    ];
+    for len in [
+        threshold - 1,
+        threshold,
+        threshold + 1,
+        rng.gen_range(2 * threshold..3 * threshold),
+    ] {
+        bodies.push(vec![0; len]);
+        rng.fill_bytes(bodies.last_mut().unwrap());
+    }
+    for _ in 0..32 {
+        let mut body = vec![0; rng.gen_range(0..32768)];
+        rng.fill_bytes(&mut body);
+        bodies.push(body);
+    }
+    for body in bodies {
+        assert_eq!(
+            effect_digest(fields.clone(), &body).await.unwrap(),
+            reference_effect_digest(fields.clone(), &body),
+            "body length {}",
+            body.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn effect_digest_preserves_missing_fields_unicode_and_key_order() {
+    let fields = json!({
+        "query":"q=東京&n=é", "headers":[["x-label","Grüße 🌍"]],
+        "path":"responses", "method":"POST", "endpoint":null
+    });
+    let reordered = json!({
+        "endpoint":null, "method":"POST", "path":"responses",
+        "headers":[["x-label","Grüße 🌍"]], "query":"q=東京&n=é"
+    });
+    // Proxy admission represents a missing request body as an empty slice.
+    for body in [None, Some(&b""[..]), Some(&b"x"[..])] {
+        let body = body.unwrap_or_default();
+        let expected = reference_effect_digest(fields.clone(), body);
+        assert_eq!(effect_digest(fields.clone(), body).await.unwrap(), expected);
+        assert_eq!(
+            effect_digest(reordered.clone(), body).await.unwrap(),
+            expected
+        );
+    }
+    for omitted in [&["query"][..], &["endpoint"], &["query", "endpoint"]] {
+        let mut sparse = fields.clone();
+        for key in omitted {
+            sparse.as_object_mut().unwrap().remove(*key);
+        }
+        assert_eq!(
+            effect_digest(sparse.clone(), b"").await.unwrap(),
+            reference_effect_digest(sparse, b"")
+        );
+    }
+
+    // Fixed legacy vector avoids materializing 20 MiB of individual JSON numbers in CI.
+    let body = vec![b'A'; 20 * 1024 * 1024];
+    assert_eq!(
+        effect_digest(fields, &body).await.unwrap(),
+        "sha256:117eb6ba3cfbc0053f164df32267e9ff144f8b52b165864ba72fb0875c0c9f3b"
+    );
+}
+
 pub(super) struct Fixture {
     heartbeat: Option<tokio::task::JoinHandle<()>>,
     pub(super) state: crate::AppState,
