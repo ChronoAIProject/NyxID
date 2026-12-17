@@ -1,12 +1,112 @@
 //! HTTP diagnostics use the route registered with the router.
-use axum::{extract::OriginalUri, http::Request};
+use std::{sync::Mutex, time::Duration};
+
+use axum::{
+    body::Body,
+    extract::{MatchedPath, OriginalUri},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
+    response::Response,
+};
+use hyper::body::Body as _;
+use tokio::time::Instant;
 
 pub(crate) const MAX_SERVICE_BYTES: usize = 100;
 
 pub(crate) fn route_label(extensions: &axum::http::Extensions) -> &str {
     extensions
-        .get::<axum::extract::MatchedPath>()
-        .map_or("<unmatched>", axum::extract::MatchedPath::as_str)
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str)
+}
+
+fn expects_fast_headers(route: &str) -> bool {
+    // Token exchange and sign-in callbacks can wait on an external provider.
+    matches!(
+        route,
+        "/health" | "/ready" | "/api/v1/users/me" | "/api/v1/feature-flags"
+    ) || route.starts_with("/api/v1/public/")
+        || (route.starts_with("/api/v1/auth/") && !route.ends_with("/callback"))
+        || route.starts_with("/.well-known/")
+        || (route.starts_with("/oauth/") && route != "/oauth/token")
+}
+
+fn cf_ray(headers: &HeaderMap) -> Option<&HeaderValue> {
+    let mut values = headers.get_all("cf-ray").iter();
+    let value = values.next()?;
+    if values.next().is_some() || !(1..=32).contains(&value.len()) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .then_some(value)
+}
+
+pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::from_secs(1));
+
+pub(super) struct SlowRequestLog {
+    threshold: Duration,
+    last_warning: Mutex<Option<Instant>>,
+}
+
+impl SlowRequestLog {
+    const fn new(threshold: Duration) -> Self {
+        Self {
+            threshold,
+            last_warning: Mutex::new(None),
+        }
+    }
+
+    pub(super) async fn observe<F: Future<Output = Response>>(
+        &self,
+        request: Request<Body>,
+        run: impl FnOnce(Request<Body>) -> F,
+    ) -> Response {
+        let Some(route) = request
+            .extensions()
+            .get::<MatchedPath>()
+            .filter(|route| {
+                expects_fast_headers(route.as_str())
+                    && request.method() != Method::CONNECT
+                    && !request.headers().contains_key(header::UPGRADE)
+            })
+            .cloned()
+        else {
+            return run(request).await;
+        };
+        let start = Instant::now();
+        let method = request.method().clone();
+        let ray = cf_ray(request.headers()).cloned();
+        let response = run(request).await;
+        let elapsed = start.elapsed();
+        if elapsed >= self.threshold
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+            && response.body().size_hint().exact().is_some()
+            && !super::security_headers::response_is_sse(response.headers())
+            && !response.headers().contains_key(header::CONTENT_DISPOSITION)
+            && self.admit()
+        {
+            tracing::warn!(
+                %method,
+                route = route.as_str(),
+                status = response.status().as_u16(),
+                headers_ms = elapsed.as_millis(),
+                cf_ray = ray.as_ref().and_then(|value| value.to_str().ok()),
+                "Request was slow"
+            );
+        }
+        response
+    }
+
+    fn admit(&self) -> bool {
+        let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < Duration::from_secs(1)) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 pub(crate) fn service_label<'a, B>(
@@ -88,10 +188,150 @@ pub fn span<B>(request: &Request<B>) -> tracing::Span {
 
 #[cfg(test)]
 mod tests {
-    use axum::{body::Body, http::Request};
+    use super::{SlowRequestLog, cf_ray, expects_fast_headers};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::{Router, body::Body, http::Request, middleware, routing::get};
+    use std::time::Duration;
     use tower::ServiceExt;
     use tower_http::trace::TraceLayer;
     use tracing::instrument::WithSubscriber;
+
+    #[test]
+    fn fast_routes_use_matched_labels_and_respect_boundaries() {
+        for route in [
+            "/health",
+            "/ready",
+            "/api/v1/public/config",
+            "/api/v1/auth/login",
+            "/api/v1/users/me",
+            "/api/v1/feature-flags",
+            "/.well-known/jwks.json",
+            "/oauth/userinfo",
+        ] {
+            assert!(expects_fast_headers(route), "{route}");
+        }
+        for route in [
+            "<unmatched>",
+            "/healthcheck",
+            "/api/v1/users/me/export",
+            "/api/v1/users/me/crash-reports",
+            "/api/v1/auth/social/{provider}/callback",
+            "/oauth/token",
+            "/api/v1/proxy/s/{slug}",
+            "/api/v1/llm/gateway/v1/{*path}",
+            "/api/v1/public-nyxbot/models/{service_id}/{*path}",
+            "/api/v1/assistant/turns",
+            "/api/v1/assistant/live",
+            "/mcp",
+            "/public/mcp",
+            "/api/v1/nodes",
+            "/api/v1/machines",
+        ] {
+            assert!(!expects_fast_headers(route), "{route}");
+        }
+    }
+
+    #[test]
+    fn ray_id_requires_one_short_ascii_token() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(cf_ray(&headers), None);
+        for value in ["a", "0123456789abcdef-SIN", &"x".repeat(32)] {
+            headers.insert("cf-ray", value.parse().unwrap());
+            assert_eq!(cf_ray(&headers).unwrap(), value);
+        }
+        for value in [
+            "",
+            "abc def",
+            "abc_def",
+            "a,b",
+            "a/b",
+            "\u{e1}",
+            &"x".repeat(33),
+        ] {
+            headers.insert("cf-ray", HeaderValue::from_bytes(value.as_bytes()).unwrap());
+            assert_eq!(cf_ray(&headers), None);
+        }
+        headers.insert("cf-ray", "ray".parse().unwrap());
+        headers.append("cf-ray", "other".parse().unwrap());
+        assert_eq!(cf_ray(&headers), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_headers_warn_only_for_fast_routes_once_per_second() {
+        async fn slow() -> StatusCode {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        static LOG: SlowRequestLog = SlowRequestLog::new(Duration::from_millis(10));
+        let app = Router::new()
+            .route("/ready", get(|| async { "ready" }))
+            .route("/mcp", get(slow))
+            .route(
+                "/api/v1/public/sse",
+                get(|| async {
+                    slow().await;
+                    ([("content-type", "text/event-stream")], "data")
+                }),
+            )
+            .route(
+                "/api/v1/public/stream",
+                get(|| async {
+                    slow().await;
+                    Body::from_stream(futures::stream::pending::<Result<String, std::io::Error>>())
+                }),
+            )
+            .route("/api/v1/public/config", get(slow))
+            .route("/api/v1/auth/login-code/{id}", get(slow));
+        let app =
+            crate::mw::request_metrics::with_request_trace(app, None).layer(middleware::from_fn(
+                |req, next: middleware::Next| LOG.observe(req, |req| next.run(req)),
+            ));
+        let captured = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(captured.reopen().unwrap())
+            .finish();
+        async {
+            let upgrade = Request::get("/api/v1/public/config")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(upgrade).await.unwrap();
+            for path in [
+                "/ready",
+                "/mcp",
+                "/api/v1/public/sse",
+                "/api/v1/public/stream",
+                "/api/v1/public/config",
+                "/api/v1/auth/login-code/private",
+            ] {
+                let request = Request::get(path)
+                    .header("cf-ray", "abc-SIN")
+                    .body(Body::empty())
+                    .unwrap();
+                app.clone().oneshot(request).await.unwrap();
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let request = Request::get("/api/v1/auth/login-code/private?token=private")
+                .header("cf-ray", "invalid value")
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap();
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let logs = std::fs::read_to_string(captured.path()).unwrap();
+        assert_eq!(logs.matches("Request was slow").count(), 2, "{logs}");
+        assert!(logs.contains(r#"method=GET route="/api/v1/public/config" status=503 headers_ms=20 cf_ray="abc-SIN""#), "{logs}");
+        assert!(
+            logs.contains(r#"route="/api/v1/auth/login-code/{id}""#),
+            "{logs}"
+        );
+        assert_eq!(logs.matches("cf_ray=").count(), 1, "{logs}");
+        assert!(!logs.contains("private"), "{logs}");
+    }
 
     #[test]
     fn bounded_service_decoding_preserves_trace_labels() {

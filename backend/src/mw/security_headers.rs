@@ -134,7 +134,7 @@ pub fn is_sse_media_type(content_type: &str) -> bool {
 /// and an upstream can produce them. Any SSE value marks the response:
 /// for an anti-buffering safeguard, wrongly disabling buffering is
 /// harmless while wrongly leaving it on silently un-streams the response.
-fn response_is_sse(headers: &header::HeaderMap) -> bool {
+pub(super) fn response_is_sse(headers: &header::HeaderMap) -> bool {
     headers
         .get_all(header::CONTENT_TYPE)
         .iter()

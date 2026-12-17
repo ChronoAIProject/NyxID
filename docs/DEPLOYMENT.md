@@ -1463,6 +1463,20 @@ Logs are written to stdout in a human-readable format. For JSON-structured logs 
 
 Request bodies of at least 1 MiB read through the shared body reader are logged at `info` under the `nyxid::large_request` target twice: when a declared `Content-Length` is accepted ("Large request body started") and after the body is read ("Large request body read"). Each line carries the byte count, the reader context, the process's resident memory in MiB (`rss_mib`, Linux only) and the request span's method, route and service; proxy requests also record the caller's user and Agent Key IDs. Body content is never logged. A request that is still in flight when a process exits has these lines but no completion log, which identifies requests that may have exhausted memory.
 
+Request phase timing uses three warnings. The `route` field is the matched
+template, so path parameters and query strings stay out of these fields.
+
+- `Rate limit store call was slow` records `stage` (`per_ip` or `global`),
+  `elapsed_ms` and `route` for each store call taking at least 500 ms.
+- `Public config flag read was slow` records `elapsed_ms` when the flag read
+  for `GET /api/v1/public/config` takes at least 500 ms.
+- `Request was slow` records `method`, `route`, `status` and `headers_ms` when
+  at least one second elapses from router entry to response headers on selected
+  health, public configuration, account, sign-in and discovery routes. It omits
+  streams and upgrades. A single `cf-ray` header matching `[A-Za-z0-9-]{1,32}`
+  adds `cf_ray` for correlation. Each process emits this warning at most once
+  per second.
+
 ### Audit Log
 
 NyxID maintains an internal audit log in the `audit_log` MongoDB collection. Query it via the admin API:
