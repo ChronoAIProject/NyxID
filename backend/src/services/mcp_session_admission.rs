@@ -301,6 +301,25 @@ impl McpSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::api_key_mutation_service;
+
+    /// A slow host can exhaust the wait budget for the tail of a queue. That
+    /// refusal is the retryable capacity error, so retry it the way an MCP
+    /// client honours `Retry-After`.
+    async fn create_until_admitted(store: &McpSessionStore, owner: &str) -> String {
+        for _ in 0..40 {
+            match store.create(owner).await {
+                Ok(id) => return id.expect("available slot"),
+                Err(error) => match api_key_mutation_service::map_transaction_error(error) {
+                    AppError::ServiceConcurrencyLimited => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    error => panic!("unexpected admission error: {error:?}"),
+                },
+            }
+        }
+        panic!("admission stayed contended");
+    }
 
     #[tokio::test]
     async fn concurrent_session_admission_fills_each_slot_once() {
@@ -314,13 +333,13 @@ mod tests {
             McpSessionStore::with_db(db.clone()),
             McpSessionStore::with_db(db.clone()),
         ];
-        let results =
-            join_all((0..MAX_PER_USER_SESSIONS).map(|i| stores[i % stores.len()].create(&owner)))
-                .await;
-        let ids: HashSet<_> = results
-            .into_iter()
-            .map(|result| result.unwrap().expect("available slot"))
-            .collect();
+        let ids: HashSet<_> = join_all(
+            (0..MAX_PER_USER_SESSIONS)
+                .map(|i| create_until_admitted(&stores[i % stores.len()], &owner)),
+        )
+        .await
+        .into_iter()
+        .collect();
         assert_eq!(ids.len(), MAX_PER_USER_SESSIONS);
         assert_eq!(stores[0].create(&owner).await.unwrap(), None);
 
