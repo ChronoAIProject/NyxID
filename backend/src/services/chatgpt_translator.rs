@@ -168,6 +168,10 @@ impl ChatgptTranslator {
 }
 
 impl LlmTranslator for ChatgptTranslator {
+    fn uses_subscription_transport(&self) -> bool {
+        true
+    }
+
     fn needs_translation(&self) -> bool {
         true
     }

@@ -1560,6 +1560,20 @@ Anthropic API (https://api.anthropic.com/v1/messages)
 
 ### Translation Layer
 
+The gateway prepares the protocol request separately for each entry point.
+The model-routed gateway preserves the original bytes for passthrough models.
+The provider-specific proxy forwards native requests, forcing
+`stream_options.include_usage` for streaming Chat Completions on OpenAI,
+DeepSeek and xAI. An explicit `true` preserves the input bytes. Both entries
+use the subscription transport for nonempty ChatGPT requests.
+
+The original caller input remains available for preflight and approval.
+Execution permissions use the prepared path, body and header policy. A scoped
+provider path rewrite can change which stream options apply on the wire.
+The handler retains authorization, billing, final dispatch checks and stream
+cancellation. The protocol selects the response translator for model-routed
+requests and preserves redirects.
+
 The gateway uses a `LlmTranslator` trait to handle format differences between providers:
 
 | Provider | Translator | Needs Translation | Gateway Base URL Override |
