@@ -26,6 +26,7 @@ import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
   root: (userId: string | undefined) => ["assistant", "nyxagent", userId] as const,
+  actionCards: (userId: string | undefined) => ["assistant", "nyxagent", userId, "action-cards"] as const,
   activity: (userId: string | undefined) =>
     ["assistant", "nyxagent", userId, "agent-activity"] as const,
   /** Prefix of the agent list and every agent detail. */

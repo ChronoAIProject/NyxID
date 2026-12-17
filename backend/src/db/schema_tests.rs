@@ -119,6 +119,19 @@ async fn service_pool_schema_matches_production_indexes_and_excludes_unrelated_d
             "missing dependency {required}"
         );
     }
+    // The action-card sidebar and history each page by timestamp and UUID.
+    let cards = &before["assistant_acknowledgements"];
+    for keys in [
+        doc! {"user_id": 1, "kind": 1, "status": 1, "expires_at": 1, "_id": 1},
+        doc! {"user_id": 1, "kind": 1, "decided_by": 1, "created_at": -1, "_id": -1},
+    ] {
+        assert!(
+            cards
+                .values()
+                .any(|index| index.keys.iter().eq(keys.iter())),
+            "missing owner-scoped action card index {keys}"
+        );
+    }
     for unrelated in [
         "channel_messages",
         "channel_bots",

@@ -1384,7 +1384,7 @@ export function AssistantSidebar({
           <span className="min-w-0 flex-1 truncate">{translateUi("Approvals")}</span>
           {(counts.data?.pendingApprovals ?? 0) > 0 && (
             <span className="grid h-5 min-w-5 place-items-center rounded-full bg-quiet px-1.5 type-assistant-count text-ask dark:bg-line">
-              {counts.data?.pendingApprovals}
+              {counts.data?.pendingApprovals}{counts.data?.morePending ? "+" : ""}
             </span>
           )}
         </Link>

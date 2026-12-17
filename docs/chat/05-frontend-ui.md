@@ -851,6 +851,18 @@ orphan window. Device-code and token entry keep their existing setup behavior.
 
 ## Sidebar and history
 
+The assistant **Approvals** page combines service requests with the person's
+[NyxBot action cards](08-nyxagent-engine.md#acknowledgements). Waiting orders
+loaded requests by expiry. History groups decisions and expirations by local
+day. **Open in chat** leads to the source conversation and card or its group,
+including when a different thread received the notification. The chat retains
+its existing review and decision controls. Both tabs offer more chat cards
+when the server returns a cursor. A trailing plus on the waiting count marks
+a partial list. Failed reads show a retry instead of claiming the queue is empty.
+The sidebar and page share the Waiting query. Both action-card lists refresh
+on mount, approval and group events, live reconnect and the next visible
+deadline. A disconnected live stream enables a 30-second fallback poll.
+
 Verified CMA sessions appear automatically only in their source NyxID chat,
 with a CMA activity indicator beside the existing machine control. Each card
 links to that original conversation/specialist and optionally to CMA's validated
