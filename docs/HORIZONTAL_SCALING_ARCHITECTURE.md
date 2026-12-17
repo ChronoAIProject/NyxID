@@ -131,6 +131,12 @@ The cluster module owns four small algorithms:
   enforces WebSocket passthrough and per-user SSH concurrency. Loss of renewal
   cancels the associated session.
 
+The shared lease runtime keeps polling leased work while a renewal is in flight.
+It measures the last confirmed validity from the monotonic start of acquisition
+or the latest successful renewal request, using the TTL less a safety margin.
+A refusal, error or missed deadline ends ownership. A late reply cannot extend
+the deadline, and loss takes precedence over simultaneous completion.
+
 Billing maintenance holds `billing:reconcile` across the complete periodic pass,
 renews with the shared lease runtime (30-second TTL / 10-second renewal by
 default), and releases the exact token. Contending startup/periodic ticks skip.

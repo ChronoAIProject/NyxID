@@ -576,6 +576,7 @@ async fn reconcile_lease_loss_finishes_one_unit_then_successor_resumes_after_exp
         name: old.id,
         holder: old.holder,
         lease_id: old.lease_id,
+        dispatched_at: tokio::time::Instant::now(),
     };
     // Inject loss of the exact renewal token while retaining an unexpired row.
     // This makes the real Mongo renewal fail, without a global failpoint.
