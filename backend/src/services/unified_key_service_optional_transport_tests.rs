@@ -29,6 +29,10 @@ impl Drop for Fixture {
 }
 
 async fn fixture() -> Fixture {
+    provider_fixture("openai", None).await
+}
+
+async fn provider_fixture(slug: &str, upstream: Option<String>) -> Fixture {
     let db = connect_test_database("optional_transport").await.unwrap();
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = requests.clone();
@@ -53,7 +57,7 @@ async fn fixture() -> Fixture {
         .await
         .unwrap();
     let mut llm_provider = multi_conn_provider("api_key");
-    llm_provider.slug = "openai".into();
+    llm_provider.slug = slug.into();
     let mut provider = multi_conn_provider("oauth2");
     provider.slug = "github".into();
     db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
@@ -61,8 +65,8 @@ async fn fixture() -> Fixture {
         .await
         .unwrap();
     let mut catalog = no_auth_catalog();
-    catalog.slug = "llm-openai".into();
-    catalog.base_url = base_url;
+    catalog.slug = format!("llm-{slug}");
+    catalog.base_url = upstream.unwrap_or(base_url);
     catalog.provider_config_id = Some(llm_provider.id);
     catalog.identity_propagation_mode = "none".into();
     catalog.inject_delegation_token = false;
@@ -250,6 +254,9 @@ async fn mcp_echo(f: &Fixture) -> serde_json::Value {
 async fn llm_echo(f: &Fixture, gateway: bool) -> serde_json::Value {
     llm_echo_as(f, gateway, test_auth_user(&f.owner)).await
 }
+
+#[path = "llm_gateway_replay.rs"]
+mod gateway_replay;
 
 async fn llm_echo_as(
     f: &Fixture,

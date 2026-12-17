@@ -568,6 +568,10 @@ pub trait LlmTranslator: Send + Sync {
 
     fn needs_translation(&self) -> bool;
 
+    fn uses_subscription_transport(&self) -> bool {
+        false
+    }
+
     fn gateway_base_url(&self) -> Option<&str> {
         None
     }
@@ -582,6 +586,8 @@ pub trait LlmTranslator: Send + Sync {
         None
     }
 }
+
+pub(crate) mod gateway_protocol;
 
 /// Get the appropriate translator for a provider slug.
 pub fn get_translator(provider_slug: &str) -> Box<dyn LlmTranslator> {
