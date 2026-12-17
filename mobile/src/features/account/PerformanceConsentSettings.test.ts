@@ -255,7 +255,7 @@ for (const language of ["en", "zh-CN", "zh-TW"] as const) {
     assert.match(footer, /PostHog/);
     if (language !== "en") assert.match(footer, /可[选選]/);
     assert.equal(env.control().props.value, false);
-    assert.deepEqual(env.saves, []);
+    assert.equal(env.saves.length, 0);
     env.control().props.onValueChange(true);
     env.saves[0]!.result.resolve();
     await env.flush();
