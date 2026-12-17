@@ -5,10 +5,10 @@ pub mod meta;
 pub mod meta_managed;
 pub mod openclaw;
 pub mod slack;
+#[cfg(test)]
+mod target_fixture;
 pub mod telegram;
 pub mod telegram_new;
-#[cfg(test)]
-mod test_support;
 mod thread_facts;
 mod thread_support;
 #[cfg(test)]
@@ -116,8 +116,8 @@ pub fn resolve_adapter(
     token_exchange_cache: &Arc<TokenExchangeCache>,
 ) -> AppResult<Box<dyn PlatformAdapter>> {
     #[cfg(test)]
-    if platform == test_support::PLATFORM {
-        return Ok(test_support::target_test_adapter());
+    if platform == target_fixture::PLATFORM {
+        return Ok(target_fixture::target_test_adapter());
     }
     let adapters = registered_adapters(token_exchange_cache);
     let supported = adapters
