@@ -98,6 +98,9 @@ function setup(entryPoint: "first_run" | "home" = "first_run") {
     "../../theme/ThemeContext": { useTheme: () => ({ colors: {} }) },
     "../../theme/designTokens": { fonts: {} },
     "../../components/AgentAvatar": { AgentAvatar: "Avatar" },
+    "../account/PerformanceConsentSettings": {
+      PerformanceConsentSettings: "PerformanceConsentSettings",
+    },
     "../../components/workspace/WorkspaceUI": {
       ActionButton: "Button",
       Label: "Label",
@@ -149,6 +152,24 @@ function setup(entryPoint: "first_run" | "home" = "first_run") {
     },
   };
 }
+
+test("only the first greeting offers device performance sharing", () => {
+  for (const entry of ["first_run", "home"] as const) {
+    const f = setup(entry);
+    const choices = () =>
+      f.all().filter((n) => n.type === "PerformanceConsentSettings");
+    if (entry === "first_run") {
+      assert.deepEqual(
+        choices().map((n) => n.props.welcome),
+        [true],
+      );
+      f.button("Let's get started").props.onPress();
+      f.h.flush();
+    }
+    assert.equal(choices().length, 0);
+    f.h.unmount();
+  }
+});
 
 test("first-run skip awaits durable success, refuses duplicate taps and exposes retry after failure", async () => {
   const f = setup();

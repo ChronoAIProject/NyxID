@@ -35,6 +35,7 @@ import {
 import { useReducedMotion } from "../../lib/accessibility/useReducedMotion";
 import { getAuthEpoch } from "../../lib/auth/authEpoch";
 import { NextStepList } from "./NextStepList";
+import { PerformanceConsentSettings } from "../account/PerformanceConsentSettings";
 
 /** The screens after the greeting; the progress bar counts these. */
 const STEPS = ["interests", "chief", "specialists", "control", "next"] as const;
@@ -525,6 +526,7 @@ function Welcome({
             <Label style={[styles.small, styles.fill]}>{text}</Label>
           </View>
         ))}
+        <PerformanceConsentSettings welcome />
       </View>
       <ActionButton
         label={translateApp("Let's get started")}

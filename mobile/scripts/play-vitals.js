@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { publishRows, storeImportReady } = require("./lib/store-reliability");
 
 const metrics = [
   {
@@ -101,7 +102,6 @@ async function readPlayRows(vitals, packageName) {
 
 async function main() {
   const { google } = require("googleapis");
-  const { publishRows } = require("./lib/store-reliability");
   const options = {
     scopes: ["https://www.googleapis.com/auth/playdeveloperreporting"],
   };
@@ -130,7 +130,7 @@ async function main() {
   console.log("Google Play daily reliability rows available:", rows.length);
 }
 
-if (require.main === module) {
+if (require.main === module && storeImportReady("android")) {
   main().catch((error) => {
     console.error(
       "Google Play vitals import failed:",

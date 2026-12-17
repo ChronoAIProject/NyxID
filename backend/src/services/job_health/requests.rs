@@ -7,6 +7,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 const MAX_SERIES: usize = 1_000;
@@ -118,6 +119,9 @@ struct Counters {
     body_bytes_total: AtomicU64,
     large_bodies_total: AtomicU64,
     requests_total: AtomicU64,
+    responses_total: AtomicU64,
+    server_errors_total: AtomicU64,
+    response_header_microseconds_total: AtomicU64,
 }
 
 type Family = (
@@ -126,7 +130,7 @@ type Family = (
     &'static str,
     fn(&Counters) -> &AtomicU64,
 );
-const FAMILIES: [Family; 5] = [
+const FAMILIES: [Family; 8] = [
     (
         "requests_in_flight",
         "gauge",
@@ -154,6 +158,24 @@ const FAMILIES: [Family; 5] = [
     ("requests_total", "counter", "Requests admitted.", |c| {
         &c.requests_total
     }),
+    (
+        "responses_total",
+        "counter",
+        "Responses with headers ready, including streams.",
+        |c| &c.responses_total,
+    ),
+    (
+        "server_errors_total",
+        "counter",
+        "Responses with HTTP 5xx status.",
+        |c| &c.server_errors_total,
+    ),
+    (
+        "response_header_microseconds_total",
+        "counter",
+        "Cumulative microseconds from admission to response headers.",
+        |c| &c.response_header_microseconds_total,
+    ),
 ];
 
 pub(crate) struct InFlight {
@@ -167,6 +189,16 @@ tokio::task_local! {
 }
 
 impl InFlight {
+    pub(crate) fn response(&self, elapsed: Duration, server_error: bool) {
+        self.counters.responses_total.fetch_add(1, Relaxed);
+        if server_error {
+            self.counters.server_errors_total.fetch_add(1, Relaxed);
+        }
+        self.counters
+            .response_header_microseconds_total
+            .fetch_add(elapsed.as_micros() as u64, Relaxed);
+    }
+
     pub(crate) fn read(&self, bytes: u64, crossed_large_threshold: bool) {
         self.bytes.set(self.bytes.get() + bytes);
         self.counters.body_bytes_in_flight.fetch_add(bytes, Relaxed);

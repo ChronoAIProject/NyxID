@@ -23,6 +23,11 @@ Web and mobile product analytics events use `POST /api/v1/users/me/analytics/eve
 
 Optional mobile performance measurements use a separate device-local setting and a direct PostHog ingest destination configured in the build profile. The build validates the profile's project token and HTTPS origin as a pair. An absent or invalid pair disables collection. Runtime events summarize cold and hot launch milestones, first content layout on supported cold entry routes, chat response time, frame cadence, process-lifetime peak resident memory at the end of sampled chat interactions, and sampled JS long tasks or event-loop delay. With the same device-local grant, a separate app-wide event counts delivered OS low-memory warnings and confirmed memory terminations. Counts are grouped by native source and foreground, background or unknown state. A delayed OS report is attributed only to a matching build and consent period. The client sends aggregate counts without raw exit records or page identifiers. The store reporting jobs can send aggregate daily Android user-perceived crash and ANR rates and iOS crashes per 100 sessions to the configured production project. Each job uses the store’s reporting population and omits days without sufficient data. Build scripts separately report final artifact size using build metadata and the same profile-specific destination. See the [mobile performance handbook](../mobile/docs/RN_PERFORMANCE_HANDBOOK.zh-CN.md) for consent, sampling, metrics, and coverage.
 
+The mobile first-run welcome and Privacy settings use one device-local switch.
+It defaults off. Explicit changes apply independently of the intro answers,
+account analytics, and crash reporting. Skipping and proceeding never grant
+permission. No extra dialog appears on a replay or upgrade.
+
 The app matches stored consent to the exact project token and normalized HTTPS
 origin. Hostname case, equivalent IPv6 spellings, an explicit default port,
 and one trailing slash are equivalent. A non-default port is part of the

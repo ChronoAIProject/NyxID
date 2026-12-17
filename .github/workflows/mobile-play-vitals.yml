@@ -11,8 +11,10 @@ permissions:
 jobs:
   import:
     if: >-
-      !github.event.repository.fork && github.ref_name == github.event.repository.default_branch &&
-      (github.event_name == 'workflow_dispatch' || vars.PLAY_VITALS_ENABLED == 'true')
+      !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || vars.PLAY_VITALS_ENABLED == 'true' ||
+       vars.PLAY_VITALS_ENABLED == '')
+    concurrency: mobile-play-vitals
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -33,12 +35,9 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: Import daily crash and ANR rates
         env:
+          STORE_IMPORT_OPTIONAL: ${{ github.event_name == 'schedule' && vars.PLAY_VITALS_ENABLED == '' }}
           PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
           PROD_ANDROID_PACKAGE: ${{ vars.PROD_ANDROID_PACKAGE }}
           PROD_PERFORMANCE_POSTHOG_HOST: ${{ vars.PROD_PERFORMANCE_POSTHOG_HOST }}
           PROD_PERFORMANCE_POSTHOG_TOKEN: ${{ secrets.PROD_PERFORMANCE_POSTHOG_TOKEN }}
-        run: |
-          : "${PLAY_SERVICE_ACCOUNT_JSON:?Configure the read-only Play reporting service account}"
-          : "${PROD_PERFORMANCE_POSTHOG_HOST:?Configure the production PostHog ingest origin}"
-          : "${PROD_PERFORMANCE_POSTHOG_TOKEN:?Configure the production PostHog project token}"
-          node scripts/play-vitals.js
+        run: node scripts/play-vitals.js

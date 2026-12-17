@@ -93,6 +93,8 @@ async fn open_response_streams_hold_their_bytes_until_eof_or_drop() {
         .unwrap()
         .into_body();
     assert_eq!(sample(&metrics, "requests_in_flight"), 2);
+    assert_eq!(sample(&metrics, "responses_total"), 2);
+    let header_time = sample(&metrics, "response_header_microseconds_total");
     assert!(first.frame().await.unwrap().is_ok());
     assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 9);
     drop(first);
@@ -101,6 +103,11 @@ async fn open_response_streams_hold_their_bytes_until_eof_or_drop() {
     assert!(second.frame().await.unwrap().is_ok());
     assert!(second.frame().await.unwrap().is_ok());
     assert!(second.frame().await.is_none());
+    assert_eq!(sample(&metrics, "responses_total"), 2);
+    assert_eq!(
+        sample(&metrics, "response_header_microseconds_total"),
+        header_time
+    );
     assert_eq!(sample(&metrics, "requests_in_flight"), 0);
     assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
 }
@@ -134,6 +141,8 @@ async fn cancellation_during_upload_releases_visible_partial_bytes() {
     );
     assert_eq!(sample(&metrics, "large_request_bodies_total"), 1);
     drop(call);
+    assert_eq!(sample(&metrics, "responses_total"), 0);
+    assert_eq!(sample(&metrics, "response_header_microseconds_total"), 0);
     assert_eq!(sample(&metrics, "requests_in_flight"), 0);
     assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
     assert_eq!(sample(&metrics, "request_body_bytes_total"), (1 << 20) + 1);
@@ -162,6 +171,8 @@ async fn handler_panic_and_body_limit_error_release_the_guard() {
     );
     let response = limited.oneshot(request("oversized".into())).await.unwrap();
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(sample(&metrics, "responses_total"), 1);
+    assert_eq!(sample(&metrics, "server_errors_total"), 0);
     assert_eq!(sample(&metrics, "requests_in_flight"), 1);
     assert_eq!(sample(&metrics, "request_body_bytes_total"), 13);
     drop(response);
@@ -169,8 +180,27 @@ async fn handler_panic_and_body_limit_error_release_the_guard() {
     assert_eq!(sample(&metrics, "request_body_bytes_in_flight"), 0);
 }
 
+#[tokio::test]
+async fn header_metrics_count_empty_responses_and_only_server_errors() {
+    let metrics = Arc::new(Requests::default());
+    for status in [StatusCode::NO_CONTENT, StatusCode::BAD_GATEWAY] {
+        let app = app(
+            post(move || async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                status
+            }),
+            &metrics,
+        );
+        let response = app.oneshot(request(Body::empty())).await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(sample(&metrics, "responses_total"), 2);
+    assert_eq!(sample(&metrics, "server_errors_total"), 1);
+    assert!(sample(&metrics, "response_header_microseconds_total") >= 2_000);
+}
+
 #[test]
-fn renders_escaped_labels_and_describes_all_five_families() {
+fn renders_escaped_labels_and_describes_all_http_families() {
     let metrics = Requests::default();
     drop(metrics.admit("route\\\"\n", "service\n\"\\"));
     let mut text = String::new();
@@ -181,6 +211,9 @@ fn renders_escaped_labels_and_describes_all_five_families() {
         ("request_body_bytes_total", "counter", 0),
         ("large_request_bodies_total", "counter", 0),
         ("requests_total", "counter", 1),
+        ("responses_total", "counter", 0),
+        ("server_errors_total", "counter", 0),
+        ("response_header_microseconds_total", "counter", 0),
     ] {
         let name = format!("nyxid_http_{name}");
         assert!(text.lines().any(|line| {

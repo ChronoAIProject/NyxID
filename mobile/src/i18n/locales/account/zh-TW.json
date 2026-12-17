@@ -192,6 +192,7 @@
   "Open Studio": "開啟 Studio",
   "Opens {{label}} on the website": "在網站上開啟 {{label}}",
   "Optional usage events are sent only when both your account and this device allow them. Security and billing records have separate retention rules.": "只有在帳戶和此裝置都允許時，才會傳送選用的使用情況事件。安全和帳務記錄有各自的保留規則。",
+  "Optional. Share startup, chat response, frame and memory metrics from this device with PostHog. No messages or account IDs. Change this anytime in Privacy.": "可選。與 PostHog 分享此裝置的啟動、聊天回應、影格率和記憶體指標，不包含訊息內容或帳號 ID。可隨時在隱私設定中變更。",
   "Organization actions are unavailable until refresh succeeds.": "在刷新成功之前，組織操作不可用。",
   "Organization approvals": "組織批准",
   "Organization created. Membership could not reload yet; pull to refresh.": "組織已建立。 暫時無法重新載入成員資訊，請下拉重新整理。",

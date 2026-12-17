@@ -91,6 +91,15 @@ async function reportReleaseArtifact(
   }
 
   // Optional telemetry must never prevent delivery of the local size report.
+  if (
+    environment === "prod" &&
+    !performanceDestination(profile.performanceHost, profile.performanceToken)
+  ) {
+    console.warn(
+      "[mobile performance] Production performance sharing and size uploads are disabled. Check PROD_PERFORMANCE_POSTHOG_HOST and PROD_PERFORMANCE_POSTHOG_TOKEN in the build profile.",
+    );
+    return;
+  }
   try {
     await reportArtifact({
       file,
