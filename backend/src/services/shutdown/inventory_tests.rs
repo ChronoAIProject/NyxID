@@ -822,6 +822,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
     ),
     (
+        "services/assistant_stream_replay.rs",
+        "retain_stream",
+        "tokio::spawn",
+        1,
+        "In-memory replay window fed by the turn's event broadcast; ends when the broadcast closes, on turn.completed or when the byte budget is exhausted. No database I/O, external effect or durable execution ownership.",
+    ),
+    (
         "services/assistant_tool_files.rs",
         "retain_cma_mp4",
         "tokio::task::spawn_blocking",

@@ -3491,7 +3491,7 @@ pub(crate) async fn start_turn_with_handoff(
     if can_track_reply(&auth, start, voice_request_id)
         && let Some(turn) = &row.active_turn
     {
-        crate::services::assistant_stream_replay::REPLAY.track(
+        crate::services::assistant_stream_replay::REPLAY.retain_stream(
             crate::services::assistant_stream_replay::Key {
                 owner: user_id,
                 conversation: row.id.clone(),

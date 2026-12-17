@@ -134,7 +134,11 @@ impl Replay {
         }
     }
 
-    pub(crate) fn track(self: &Arc<Self>, key: Key, mut source: broadcast::Receiver<Value>) {
+    pub(crate) fn retain_stream(
+        self: &Arc<Self>,
+        key: Key,
+        mut source: broadcast::Receiver<Value>,
+    ) {
         let Ok(reservation) = self
             .budget
             .clone()
@@ -251,7 +255,7 @@ mod tests {
         let replay = Arc::new(Replay::new(MAX_REPLICA_BYTES));
         let key = key("owner");
         let (tx, rx) = broadcast::channel(256);
-        replay.track(key.clone(), rx);
+        replay.retain_stream(key.clone(), rx);
         for cursor in 1..=120 {
             tx.send(json!({"event":"block.delta","cursor":cursor}))
                 .unwrap();
@@ -280,8 +284,8 @@ mod tests {
         let replay = Arc::new(Replay::new(MAX_REPLICA_BYTES));
         let (_tx, rx) = broadcast::channel(1);
         let (_other_tx, other_rx) = broadcast::channel(1);
-        replay.track(key("owner"), rx);
-        replay.track(key("other"), other_rx);
+        replay.retain_stream(key("owner"), rx);
+        replay.retain_stream(key("other"), other_rx);
         let mut subscriptions: Vec<_> = (0..MAX_SUBSCRIPTIONS_PER_OWNER)
             .map(|_| replay.subscribe(&key("owner"), 0).unwrap())
             .collect();
@@ -310,9 +314,9 @@ mod tests {
         let (tx, rx) = broadcast::channel(2);
         let (other_tx, other_rx) = broadcast::channel(2);
         let (_overflow_tx, overflow_rx) = broadcast::channel(2);
-        replay.track(key("owner"), rx);
-        replay.track(key("other"), other_rx);
-        replay.track(key("overflow"), overflow_rx);
+        replay.retain_stream(key("owner"), rx);
+        replay.retain_stream(key("other"), other_rx);
+        replay.retain_stream(key("overflow"), overflow_rx);
         assert!(matches!(
             replay.subscribe(&key("overflow"), 0),
             Err(SubscribeError::Unavailable)
