@@ -19,7 +19,9 @@ use crate::services::{
     llm_usage_service, notification_service, operation_descriptor, proxy_service, sse_parser,
 };
 
-use crate::services::llm_gateway_service::credential_class as llm_credential_class;
+use crate::services::llm_gateway_service::{
+    credential_class as llm_credential_class, resolve_provider_slug_with_fallback,
+};
 
 fn resale_usage_from_optional_reported(
     metric: BillingMetric,
@@ -2248,16 +2250,11 @@ fn check_channel_guest_model_request(
 /// Assistant selection is resolved before legacy provider fallback. In
 /// particular an org primary must reach its exact consent gate instead of
 /// silently becoming a personal Codex request.
-type ProviderSelection = (
-    String,
-    Option<Box<crate::models::downstream_service::DownstreamService>>,
-);
-
 async fn resolve_provider_slug_for_caller(
     state: &AppState,
     auth: &AuthUser,
     primary: &str,
-) -> AppResult<ProviderSelection> {
+) -> AppResult<llm_gateway_service::ProviderSelection> {
     let Some(chat) = auth.assistant_chat.as_deref() else {
         return resolve_provider_slug_with_fallback(
             &state.db,
@@ -2275,10 +2272,7 @@ async fn resolve_provider_slug_for_caller(
             "turn_id":&chat.turn_id, "expires_at":{"$gt":bson::DateTime::now()},
         })
         .await?;
-    let mut slugs = vec![primary];
-    if primary == "openai" {
-        slugs.push("openai-codex");
-    }
+    let slugs = llm_gateway_service::provider_candidates(primary);
     let mut primary_available = None;
     for slug in slugs {
         let (service, _) =
@@ -2329,101 +2323,6 @@ async fn resolve_provider_slug_for_caller(
         return Ok((primary.to_owned(), primary_available));
     }
     resolve_provider_slug_with_fallback(&state.db, &chat.user_id, primary).await
-}
-
-/// Try primary slug, then fall back to openai-codex for OpenAI models.
-async fn resolve_provider_slug_with_fallback(
-    db: &mongodb::Database,
-    user_id: &str,
-    primary_slug: &str,
-) -> AppResult<ProviderSelection> {
-    use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
-    use crate::models::user_provider_token::COLLECTION_NAME as USER_PROVIDER_TOKENS;
-    use futures::TryStreamExt;
-
-    // Both candidates share one provider batch and one owner-grant snapshot.
-    let mut candidate_slugs = vec![primary_slug];
-    if primary_slug == "openai" {
-        candidate_slugs.push("openai-codex");
-    }
-    let providers: Vec<ProviderConfig> = db
-        .collection::<ProviderConfig>(PROVIDER_CONFIGS)
-        .find(doc! { "slug": { "$in": candidate_slugs }, "is_active": true })
-        .await?
-        .try_collect()
-        .await?;
-    let primary_provider = providers.iter().find(|p| p.slug == primary_slug);
-    let mut primary_service = None;
-    if let Some(provider) = primary_provider
-        && let Ok(service) =
-            llm_gateway_service::resolve_llm_service_for_provider(db, provider).await
-    {
-        let grants =
-            crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id)
-                .await?;
-        if crate::services::platform_key_service::available_with_grants(
-            &service,
-            Some(provider),
-            user_id,
-            &grants,
-        ) {
-            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
-        }
-        // A new-path BYOK connection may not have a legacy provider token.
-        if crate::services::user_service_service::has_active_catalog_connection(
-            db,
-            user_id,
-            &service.id,
-        )
-        .await?
-        {
-            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
-        }
-        primary_service = Some(Box::new(service));
-    }
-
-    // Only presence matters for routing. Credential resolution reads the
-    // selected provider's token independently at dispatch.
-    #[derive(serde::Deserialize)]
-    struct ConnectedProvider {
-        provider_config_id: String,
-    }
-    let fallback = providers
-        .iter()
-        .find(|p| primary_slug == "openai" && p.slug == "openai-codex");
-    let candidates = [primary_provider, fallback];
-    let ids: Vec<_> = candidates.iter().flatten().map(|p| &p.id).collect();
-    if !ids.is_empty() {
-        let connected: Vec<ConnectedProvider> = db
-            .collection::<ConnectedProvider>(USER_PROVIDER_TOKENS)
-            .find(doc! {
-                "user_id": user_id,
-                "provider_config_id": {"$in":ids},
-                "status": { "$in": ["active", "expired"] },
-            })
-            .projection(doc! {"_id":0,"provider_config_id":1})
-            .await?
-            .try_collect()
-            .await?;
-        for provider in candidates.into_iter().flatten() {
-            if connected
-                .iter()
-                .any(|token| token.provider_config_id == provider.id)
-            {
-                let selected = if provider.slug == primary_slug {
-                    primary_service
-                } else {
-                    None
-                };
-                return Ok((provider.slug.clone(), selected));
-            }
-        }
-    }
-
-    // Neither primary nor fallback available
-    Err(AppError::BadRequest(format!(
-        "Provider '{primary_slug}' not connected. Connect at /providers."
-    )))
 }
 
 /// Extract the bearer token from delegated credentials.
@@ -3527,6 +3426,156 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!channel.contains_key("approval_required"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_gateway_status_and_first_service_follow_catalog_order() {
+        use crate::models::{
+            downstream_service::{self, test_helpers::dummy_service},
+            provider_config, user_service,
+        };
+        use crate::test_utils::{
+            connect_test_database_with_command_handler, test_app_state, test_auth_user,
+            test_user_service,
+        };
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let observer = reads.clone();
+        let db = connect_test_database_with_command_handler(
+            "llm_routes",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event
+                    && event.command_name == "find"
+                {
+                    observer.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let actor = "00000000-0000-4000-8000-000000000001";
+        use crate::models::user::{self, UserType};
+        db.collection::<user::User>(user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(actor, UserType::Person))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let base = state.config.base_url.trim_end_matches('/').to_owned();
+        let app = axum::Router::new().route(
+            "/api/v1/llm/status",
+            axum::routing::get(move || {
+                super::llm_status(axum::extract::State(state), test_auth_user(actor))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/v1/llm/status",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now = bson::DateTime::now();
+        db.collection::<bson::Document>(provider_config::COLLECTION_NAME)
+            .insert_one(bson::doc! {
+                "_id":"p","name":"OpenAI","slug":"openai","provider_type":"api_key",
+                "is_active":true,"created_by":"test","created_at":now,"updated_at":now,
+            })
+            .await
+            .unwrap();
+        let catalog = db.collection::<downstream_service::DownstreamService>(
+            downstream_service::COLLECTION_NAME,
+        );
+        let connections = db.collection::<user_service::UserService>(user_service::COLLECTION_NAME);
+        for order in [["a", "b"], ["b", "a"]] {
+            catalog.delete_many(bson::doc! {}).await.unwrap();
+            for id in order {
+                let mut service = dummy_service();
+                service.id = id.into();
+                service.is_active = true;
+                service.slug = format!("llm-{id}");
+                service.provider_config_id = Some("p".into());
+                catalog.insert_one(service).await.unwrap();
+            }
+            for connected in ["", "a", "b", "ab"] {
+                connections.delete_many(bson::doc! {}).await.unwrap();
+                for id in order.into_iter().filter(|id| connected.contains(*id)) {
+                    connections
+                        .insert_one(test_user_service(id, actor, id, id, Some(id), None))
+                        .await
+                        .unwrap();
+                }
+                reads.lock().unwrap().clear();
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.status(), 200);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["gateway_url"], format!("{base}/api/v1/llm/gateway/v1"));
+                assert_eq!(
+                    body["supported_models"],
+                    serde_json::json!([
+                        "gpt-*",
+                        "o1-*",
+                        "o3-*",
+                        "o4-*",
+                        "chatgpt-*",
+                        "claude-*",
+                        "gemini-*",
+                        "mistral-*",
+                        "codestral-*",
+                        "pixtral-*",
+                        "ministral-*",
+                        "open-mistral-*",
+                        "devstral-*",
+                        "magistral-*",
+                        "command-*",
+                        "embed-*",
+                        "rerank-*",
+                        "deepseek-*",
+                        "grok-*"
+                    ])
+                );
+                assert_eq!(body["providers"].as_array().unwrap().len(), 2);
+                for (row, id) in body["providers"].as_array().unwrap().iter().zip(order) {
+                    assert_eq!(
+                        row["status"],
+                        if connected.contains(id) {
+                            "ready"
+                        } else {
+                            "not_connected"
+                        }
+                    );
+                    assert_eq!(row["proxy_url"], format!("{base}/api/v1/llm/openai/v1"));
+                }
+                let count = |name: &str| {
+                    reads
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|cmd| cmd.get_str("find") == Ok(name))
+                        .count()
+                };
+                assert_eq!(count(provider_config::COLLECTION_NAME), 1);
+                assert_eq!(count(user_service::COLLECTION_NAME), 2);
+                reads.lock().unwrap().clear();
+                let route = super::resolve_provider_slug_with_fallback(&db, actor, "openai").await;
+                assert_eq!(count(provider_config::COLLECTION_NAME), 1);
+                assert_eq!(count(downstream_service::COLLECTION_NAME), 1);
+                assert_eq!(count(user_service::COLLECTION_NAME), 1);
+                if connected.contains(order[0]) {
+                    let (slug, selected) = route.unwrap();
+                    assert_eq!(slug, "openai");
+                    assert_eq!(selected.unwrap().id, order[0]);
+                } else {
+                    assert!(
+                        matches!(route, Err(crate::errors::AppError::BadRequest(message))
+                        if message == "Provider 'openai' not connected. Connect at /providers.")
+                    );
+                }
+            }
+        }
+        server.abort();
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]
