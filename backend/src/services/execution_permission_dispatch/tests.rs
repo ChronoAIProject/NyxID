@@ -78,6 +78,45 @@ async fn effect_digest_matches_canonical_byte_array() {
     }
 }
 
+#[tokio::test]
+async fn effect_digest_preserves_missing_fields_unicode_and_key_order() {
+    let fields = json!({
+        "query":"q=東京&n=é", "headers":[["x-label","Grüße 🌍"]],
+        "path":"responses", "method":"POST", "endpoint":null
+    });
+    let reordered = json!({
+        "endpoint":null, "method":"POST", "path":"responses",
+        "headers":[["x-label","Grüße 🌍"]], "query":"q=東京&n=é"
+    });
+    // Proxy admission represents a missing request body as an empty slice.
+    for body in [None, Some(&b""[..]), Some(&b"x"[..])] {
+        let body = body.unwrap_or_default();
+        let expected = reference_effect_digest(fields.clone(), body);
+        assert_eq!(effect_digest(fields.clone(), body).await.unwrap(), expected);
+        assert_eq!(
+            effect_digest(reordered.clone(), body).await.unwrap(),
+            expected
+        );
+    }
+    for omitted in [&["query"][..], &["endpoint"], &["query", "endpoint"]] {
+        let mut sparse = fields.clone();
+        for key in omitted {
+            sparse.as_object_mut().unwrap().remove(*key);
+        }
+        assert_eq!(
+            effect_digest(sparse.clone(), b"").await.unwrap(),
+            reference_effect_digest(sparse, b"")
+        );
+    }
+
+    // Fixed legacy vector avoids materializing 20 MiB of individual JSON numbers in CI.
+    let body = vec![b'A'; 20 * 1024 * 1024];
+    assert_eq!(
+        effect_digest(fields, &body).await.unwrap(),
+        "sha256:117eb6ba3cfbc0053f164df32267e9ff144f8b52b165864ba72fb0875c0c9f3b"
+    );
+}
+
 pub(super) struct Fixture {
     heartbeat: Option<tokio::task::JoinHandle<()>>,
     pub(super) state: crate::AppState,
