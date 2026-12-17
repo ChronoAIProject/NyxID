@@ -318,33 +318,85 @@ pub(crate) async fn poll_bot(
     // A delayed command must still match the exact, live expiry on the server.
     active_fence.insert("$expr", doc! {"$gt":["$poll_lease_until","$$NOW"]});
     let write_deadline = deadline.min(Instant::now() + FINAL_WRITE_LIMIT);
-    let committed = within_lease(write_deadline, async {
-        collection
-            .update_one(active_fence, doc! { "$set": set })
-            .await
+    let (committed, notice) = within_lease(write_deadline, async {
+        let outcome = if let Some((code, cause)) = failure {
+            let (recommendation, data) =
+                super::channel_credentials::failure_details(&state.db, &bot, code, &cause).await;
+            let result = Box::pin(commit_failure(&state.db, active_fence, set, data)).await;
+            (result, Some(recommendation))
+        } else {
+            let result = collection
+                .update_one(active_fence, doc! { "$set": set })
+                .await;
+            (result.map_err(AppError::from), None)
+        };
+        #[cfg(test)]
+        tests::delay(tests::Fault::DelayedReply).await;
+        outcome
     })
     .await
     .ok_or_else(lost)?;
+    // A matched write already clears the exact lease. Only a miss or error
+    // needs a separate release, and a successor cannot match its fence.
+    if let Ok(update) = &committed
+        && update.matched_count == 1
+    {
+        release.completed();
+        super::job_health::checkpoint(poll_succeeded);
+        if let Some(recommendation) = notice {
+            super::channel_bot_health::notify_failure(&state.db, &bot, &recommendation);
+        }
+        return Ok(());
+    }
     let released = within_lease(write_deadline, async {
+        #[cfg(test)]
+        tests::delay(tests::Fault::DelayedRelease).await;
         collection
             .update_one(fence, doc! { "$set": { "poll_lease_until": null } })
             .await
     })
     .await
     .ok_or_else(lost)?;
-    let committed = committed?;
+    committed?;
     released?;
     release.completed();
-    if committed.modified_count > 0 {
-        super::job_health::checkpoint(poll_succeeded);
-        if let Some((code, cause)) = failure {
-            within_lease(
-                write_deadline,
-                super::channel_credentials::audit_failure(&state.db, &bot, code, &cause),
-            )
-            .await
-            .ok_or_else(lost)?;
-        }
-    }
     Ok(())
 }
+
+// Failed bots leave the sweep. Commit the audit with the status change
+// so a lost commit reply cannot leave a failed bot without an audit.
+async fn commit_failure(
+    db: &mongodb::Database,
+    fence: bson::Document,
+    set: bson::Document,
+    data: serde_json::Value,
+) -> AppResult<mongodb::results::UpdateResult> {
+    use super::{audit_service, transaction_service};
+    let key = audit_service::audit_chain_hmac_key()
+        .ok_or_else(|| AppError::Internal("Audit chain key unavailable".into()))?;
+    let context = (db.clone(), fence, set, data);
+    transaction_service::run_db_only(db, &context, move |session, (db, fence, set, data)| {
+        Box::pin(async move {
+            let update = db
+                .collection::<ChannelBot>(COLLECTION_NAME)
+                .update_one(fence.clone(), doc! { "$set": set.clone() })
+                .session(&mut *session)
+                .await?;
+            if update.matched_count == 1 {
+                audit_service::log_system_event_in_session(
+                    db,
+                    session,
+                    key,
+                    "channel_bot_failed",
+                    data.clone(),
+                )
+                .await?;
+            }
+            Ok(update)
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

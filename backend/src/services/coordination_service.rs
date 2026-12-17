@@ -1433,7 +1433,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expired_acquisition_never_enters_work() {
         let (runtime, token) = lease();
-        advance(runtime.ttl + Duration::from_secs(1)).await;
+        advance(runtime.ttl + Duration::from_secs(1) + Duration::from_micros(500)).await;
         let mut entries = 0;
         let result = runtime
             .run_with_renewal(&token, async { entries += 1 }, || {
@@ -1448,12 +1448,15 @@ mod tests {
     async fn delayed_acquisition_renews_on_the_dispatch_schedule() {
         let (runtime, token) = lease();
         advance(runtime.ttl - Duration::from_secs(1)).await;
+        let mut renewals = 0;
         let result = runtime
             .run_with_renewal(&token, std::future::pending::<()>(), || {
+                renewals += 1;
                 std::future::ready(Ok(false))
             })
             .await;
         assert_eq!(result, None);
+        assert_eq!(renewals, 1);
         assert!(token.dispatched_at.elapsed() < runtime.ttl);
     }
 
