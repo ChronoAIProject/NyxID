@@ -76,13 +76,11 @@ fn inference_defaults_and_legacy_binding_are_additive() {
     assert_eq!(v.binding, "platform");
     assert!(v.status_slug.is_none());
     assert!(serde_json::to_value(v).unwrap().get("realtime").is_none());
-    for slug in [
-        "api-github",
-        "google-ai",
-        "llm-google-ai",
-        "llm-cohere",
-        "llm-openai-codex",
-    ] {
+    let codex = inference_service::default_inference("llm-openai-codex").unwrap();
+    assert_eq!(codex.wire_protocol, InferenceWireProtocol::OpenaiResponses);
+    assert!(codex.accepts_own_keys);
+    assert!(!codex.model_list && !codex.realtime && codex.voice.is_none());
+    for slug in ["api-github", "google-ai", "llm-google-ai", "llm-cohere"] {
         assert!(inference_service::default_inference(slug).is_none());
     }
     assert!(
@@ -1279,6 +1277,190 @@ async fn active_personal_byok_stays_visible_without_duplicate_auto_connection() 
     assert_eq!(listed[0].credential_binding, "user");
     assert!(listed[0].platform_key_available);
     assert!(!listed[0].auto_connected);
+    db.drop().await.unwrap();
+}
+
+fn no_auth_catalog() -> DownstreamService {
+    let mut catalog = platform_service();
+    catalog.slug = "identity-api".into();
+    catalog.service_category = "internal".into();
+    catalog.auth_method = "none".into();
+    catalog.credential_encrypted.clear();
+    catalog
+}
+
+#[test]
+fn no_auth_platform_auto_provision_uses_personal_access_list() {
+    use crate::models::downstream_service::{OfferingKind, PlatformKeyPurpose};
+
+    let grants = OwnerGrants {
+        actor_id: "person".into(),
+        active_owner_ids: ["person".into(), "org".into()].into(),
+        readable_owner_ids: ["person".into(), "org".into()].into(),
+        org_owner_ids: ["org".into()].into(),
+        memberships: vec![],
+    };
+    let permits = |catalog: &DownstreamService, owner| {
+        auto_provisionable_with_grants(catalog, None, owner, &grants)
+    };
+    let mut catalog = no_auth_catalog();
+    assert!(permits(&catalog, "person"));
+    assert!(!permits(&catalog, "org"));
+    assert!(!permits(&catalog, "inactive"));
+    assert!(!has_platform_key(&catalog));
+    catalog.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Restricted;
+    for (allowed, expected) in [("person", true), ("org", true), ("another", false)] {
+        catalog.platform_key.as_mut().unwrap().allowed_owner_ids = vec![allowed.into()];
+        assert_eq!(permits(&catalog, "person"), expected);
+        assert!(!permits(&catalog, "org"));
+    }
+    catalog.platform_key.as_mut().unwrap().allowed_owner_ids = vec!["person".into()];
+    catalog.platform_key.as_mut().unwrap().enabled = false;
+    assert!(!permits(&catalog, "person"));
+    catalog.platform_key = None;
+    assert!(!permits(&catalog, "person")); // Legacy provisioning is independent.
+
+    let mut linked = no_auth_catalog();
+    linked.provider_config_id = Some("provider".into());
+    let mut connection = no_auth_catalog();
+    connection.service_category = "connection".into();
+    let mut tool = no_auth_catalog();
+    tool.offering_kind = OfferingKind::Tool;
+    let mut model = no_auth_catalog();
+    model.platform_key.as_mut().unwrap().purpose = PlatformKeyPurpose::ModelOffering;
+    for excluded in [linked, connection, tool, model] {
+        assert!(!permits(&excluded, "person"));
+    }
+    let mut keyed = platform_service();
+    assert!(permits(&keyed, "person"));
+    keyed.platform_key.as_mut().unwrap().audience = PlatformKeyAudience::Restricted;
+    keyed.platform_key.as_mut().unwrap().allowed_owner_ids = vec!["org".into()];
+    assert!(!permits(&keyed, "person"));
+    assert!(permits(&keyed, "org"));
+}
+
+#[tokio::test]
+async fn no_auth_platform_listings_keep_personal_rows_and_endpoints() {
+    use crate::models::downstream_service::COLLECTION_NAME as CATALOG;
+    use crate::models::user_service::COLLECTION_NAME as CONNECTIONS;
+
+    let db = connect_transaction_test_database("no_auth_listings").await;
+    let person = owner(&db, UserType::Person).await;
+    let member = owner(&db, UserType::Person).await;
+    let viewer = owner(&db, UserType::Person).await;
+    let org = owner(&db, UserType::Org).await;
+    db.collection::<OrgMembership>(MEMBERSHIPS)
+        .insert_many([
+            test_membership(&org, &member, OrgRole::Member, None),
+            test_membership(&org, &viewer, OrgRole::Viewer, None),
+        ])
+        .await
+        .unwrap();
+    let public = no_auth_catalog();
+    let mut restricted = no_auth_catalog();
+    restricted.slug = "restricted-api".into();
+    restricted.visibility = "private".into();
+    let config = restricted.platform_key.as_mut().unwrap();
+    config.audience = PlatformKeyAudience::Restricted;
+    config.allowed_owner_ids = vec![person.clone(), org.clone()];
+    let mut plain = no_auth_catalog();
+    plain.slug = "plain-api".into();
+    plain.platform_key = None;
+    db.collection::<DownstreamService>(CATALOG)
+        .insert_many([&public, &restricted, &plain])
+        .await
+        .unwrap();
+
+    let rows = db.collection::<UserService>(CONNECTIONS);
+    let mut previous = None;
+    for _ in 0..2 {
+        for actor in [&person, &member, &viewer] {
+            unified_key_service::auto_provision_no_auth_services(&db, actor)
+                .await
+                .unwrap();
+        }
+        let mut ids = HashMap::new();
+        for actor in [&person, &member, &viewer] {
+            for service in [&public, &restricted, &plain] {
+                if actor == &viewer && service.id == restricted.id {
+                    continue;
+                }
+                let row = rows
+                    .find_one(doc! { "user_id": actor, "catalog_service_id": &service.id })
+                    .await
+                    .unwrap()
+                    .expect("personal connection");
+                assert_eq!(row.source.as_deref(), Some(AUTO_PROVISION_SOURCE));
+                assert!(row.credential_binding.is_none() && row.api_key_id.is_none());
+                assert_eq!(row.auth_method, "none");
+                assert!(row.auth_key_name.is_empty());
+                ids.insert((actor, &service.id), (row.id, row.endpoint_id));
+            }
+        }
+        assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 8);
+        if let Some(first) = previous.replace(ids.clone()) {
+            assert_eq!(first, ids);
+        }
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_auth_platform_consent_uses_membership_without_provisioning_org() {
+    use crate::models::downstream_service::COLLECTION_NAME as CATALOG;
+    use crate::models::user_service::COLLECTION_NAME as CONNECTIONS;
+
+    let db = connect_transaction_test_database("no_auth_consent").await;
+    let member = owner(&db, UserType::Person).await;
+    let org = owner(&db, UserType::Org).await;
+    db.collection::<OrgMembership>(MEMBERSHIPS)
+        .insert_one(test_membership(&org, &member, OrgRole::Member, None))
+        .await
+        .unwrap();
+    let mut catalog = no_auth_catalog();
+    let config = catalog.platform_key.as_mut().unwrap();
+    config.audience = PlatformKeyAudience::Restricted;
+    config.allowed_owner_ids = vec![org];
+    let mut keyed = platform_service();
+    keyed.platform_key = catalog.platform_key.clone();
+    db.collection::<DownstreamService>(CATALOG)
+        .insert_many([&catalog, &keyed])
+        .await
+        .unwrap();
+
+    unified_key_service::auto_provision_personal_services(&db, &member)
+        .await
+        .unwrap();
+    let rows = db.collection::<UserService>(CONNECTIONS);
+    let row = rows
+        .find_one(doc! { "user_id": &member, "catalog_service_id": &catalog.id })
+        .await
+        .unwrap()
+        .expect("personal connection through org grant");
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+
+    db.collection::<OrgMembership>(MEMBERSHIPS)
+        .update_one(
+            doc! {},
+            doc! { "$set": { "revoked_at": bson::DateTime::now() } },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        proxy_service::verify_auto_provision_eligibility(&db, &row, &member).await,
+        Err(AppError::NotFound(_))
+    ));
+    unified_key_service::auto_provision_no_auth_services(&db, &member)
+        .await
+        .unwrap();
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 0);
+    assert_eq!(
+        db.collection::<bson::Document>(crate::models::user_endpoint::COLLECTION_NAME)
+            .count_documents(doc! { "_id": &row.endpoint_id })
+            .await
+            .unwrap(),
+        0
+    );
     db.drop().await.unwrap();
 }
 

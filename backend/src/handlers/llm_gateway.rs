@@ -3807,6 +3807,22 @@ mod tests {
     }
 
     #[test]
+    fn differential_replay_stream_usage() {
+        let body = bytes::Bytes::from_static(br#"{"model":"gpt-4o-mini","stream":true}"#);
+        let record = || {
+            let rewritten =
+                force_stream_usage_bytes_for_provider("openai", "chat/completions", body.clone());
+            let output: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+            assert_eq!(output["stream_options"]["include_usage"], true);
+            serde_json::json!({
+                "input": {"provider":"openai","path":"chat/completions","body":body.as_ref()},
+                "prepared_body": rewritten.as_ref()
+            })
+        };
+        crate::differential_replay::compare("stream", record(), record());
+    }
+
+    #[test]
     fn force_stream_usage_bytes_only_for_supported_provider() {
         let body = bytes::Bytes::from_static(br#"{"model":"gpt-4o-mini","stream":true}"#);
         let forced =

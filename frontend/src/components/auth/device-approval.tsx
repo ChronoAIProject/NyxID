@@ -30,7 +30,7 @@ import {
 } from "./login-request-preview";
 import { LoginPermissionPicker } from "./login-permission-picker";
 import { LoginKeyDraft } from "./login-key-draft";
-import { LoginAccessRows } from "./login-access-rows";
+import { ExtraAccessCounts, LoginAccessRows } from "./login-access-rows";
 import { AgentKeyPermissions } from "./agent-key-permissions";
 import { LoginGrantReview } from "./login-grant-review";
 import { useAuthStore } from "@/stores/auth-store";
@@ -464,7 +464,11 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
                 <NyxidIcon className="size-9" />
               </div>
               <div className="space-y-1.5">
-                <h1 className="text-22 font-semibold tracking-tight">{translateUi("Approve ")}{flow === "device" ? translateUi("device") : translateUi("Agent Key")}{translateUi(" login")}</h1>
+                <h1 className="text-22 font-semibold">
+                  {flow === "device"
+                    ? translateUi("Approve device login")
+                    : translateUi("Approve Agent Key login")}
+                </h1>
                 {!terminal && (
                   <p className="text-12 leading-relaxed text-muted-foreground">
                     {step === 1
@@ -569,7 +573,7 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
                             }
                           >
                             <span className="sr-only">{translateUi("Step ")}{index + 1}: </span>
-                            {label}
+                            {translateUi(label)}
                             <span
                               className={`mt-1 block text-10 font-normal ${complete ? "text-success" : latest ? "text-primary-text" : "text-muted-foreground"}`}
                             >
@@ -590,7 +594,11 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
               </nav>
               {hints.errors.length > 0 && (
                 <div role="alert">
-                  <ErrorBanner message={hints.errors.join(" ")} />
+                  <ErrorBanner message={hints.errors.map((issue) =>
+                    typeof issue === "string"
+                      ? translateUi(issue)
+                      : translateUi(issue.message, { parameter: issue.parameter }),
+                  ).join(" ")} />
                 </div>
               )}
               {error && (
@@ -608,7 +616,9 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
                     <span className="font-mono">
                       {formatAuthDeviceUserCodeInput(code)}
                     </span>{" "}
-                    · {remaining}s
+                    · {remaining === null
+                      ? translateUi("Checking expiry…")
+                      : translateUi("{{count}}s", { count: remaining })}
                   </span>
                   <Button
                     size="sm"
@@ -749,14 +759,14 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
                         </span>
                         <span className="space-y-1">
                           <strong className="block text-13 font-semibold">
-                            {title}
+                            {translateUi(title)}
                           </strong>
                           <span className="block text-12 leading-relaxed text-muted-foreground">
-                            {description}
+                            {translateUi(description)}
                           </span>
                         </span>
                         <span className="mt-auto border-t border-border/50 pt-2 text-11 text-muted-foreground">
-                          {detail}
+                          {translateUi(detail)}
                         </span>
                       </span>
                     </label>
@@ -863,15 +873,16 @@ function ApprovalRequest({ flow, query }: { flow: LoginFlow; query: string }) {
                                       >
                                         {comparison.exact
                                           ? translateUi("Exact match")
-                                          : translateUi("Matched + {{count}} extras", { count: comparison.extras.length })}
+                                          : translateUi("Matched")}
                                       </span>
                                     </span>
+                                    <ExtraAccessCounts entries={comparison.extras} />
                                     <span className="block break-words pl-6 text-11 text-muted-foreground">
                                       {key.owner_name} ·{" "}
                                       {effectivePermissions(key.scopes)} ·{" "}
                                       {key.allow_all_services
                                         ? translateUi("All services")
-                                        : `${key.allowed_services.length} ${key.allowed_services.length === 1 ? "service" : "services"}`}
+                                        : translateUi("{{count}} service", { count: key.allowed_services.length })}
                                     </span>
                                   </button>
                                 ))}

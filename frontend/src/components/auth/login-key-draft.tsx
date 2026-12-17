@@ -2,7 +2,7 @@ import { getFormattingLocale } from "@/lib/formatting-locale";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Form, useAppForm } from "@/components/ui/form";
 import { Button } from "@/components/ui/button";
 import { LoginActions } from "./login-actions";
@@ -80,6 +80,19 @@ export function LoginKeyDraft({
   const context = { original: initialRequested, filters: requested, inventory, actor };
   const review = reviewDraft(data, context);
   const { grant: summary, comparison } = review;
+  const connectionHintId = useId();
+  const options = permissionOptions(inventory);
+  const missingServices = review.missing.flatMap((choice) =>
+    choice.kind === "connection"
+      ? [options.find((option) => option.group === choice.group)?.service ?? choice.group]
+      : [],
+  );
+  const connectionHint = missingServices.length
+    ? t("Choose connections for {{count}} services: {{services}}.", {
+        count: missingServices.length,
+        services: new Intl.ListFormat(getFormattingLocale(), { type: "conjunction" }).format(missingServices),
+      })
+    : null;
   const canApprove = comparison.matches && createApiKeySchema.safeParse(data).success;
   function reduceAccess() {
     const reduced = removeOptionalExtras(form.getValues(), context);
@@ -122,7 +135,7 @@ export function LoginKeyDraft({
               <>
                 <h4 className="text-12 font-semibold">{t("Requested access filters")}</h4>
                 <LoginPermissionPicker
-                  options={permissionOptions(inventory)}
+                  options={options}
                   value={requested}
                   initial={initialRequested}
                   disabled={disabled}
@@ -201,7 +214,7 @@ export function LoginKeyDraft({
                       {["generic", "codex", "claude-code", "openclaw"].map(
                         (p) => (
                           <SelectItem key={p} value={p}>
-                            {p}
+                            {p === "generic" ? t("Generic") : p}
                           </SelectItem>
                         ),
                       )}
@@ -288,12 +301,16 @@ export function LoginKeyDraft({
             }
             actions={
               <div className="space-y-3">
-                {!comparison.matches && (
+                <p id={connectionHintId} role="status" className={connectionHint ? "break-words type-secondary text-warning" : "sr-only"}>
+                  {connectionHint}
+                </p>
+                {!comparison.matches && !connectionHint && (
                   <p role="alert" className="text-12 text-warning">{t("Complete the highlighted access selections, or edit the filters in Customize.")}</p>
                 )}
                 <LoginActions onDeny={onDeny} disabled={disabled}>
                   <Button
                     type="submit"
+                    aria-describedby={connectionHint ? connectionHintId : undefined}
                     disabled={disabled || !canApprove}
                     isLoading={disabled}
                     className="border-success bg-success text-white hover:border-success hover:bg-success/90"
@@ -333,6 +350,9 @@ export function LoginKeyDraft({
                   form.setValue("scopes", [scope]);
                 }}
               />
+            )}
+            {connectionHint && (
+              <p className="break-words type-body text-warning">{connectionHint}</p>
             )}
             <LoginAccessRows
               apiKey={summary}

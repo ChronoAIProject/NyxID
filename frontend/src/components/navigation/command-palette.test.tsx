@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { act, render, screen, within, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
@@ -7,6 +7,8 @@ import { ALL_ITEMS, CommandPalette } from "./command-palette";
 import type { User } from "@/types/api";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { useThemeStore } from "@/stores/theme-store";
+import { appI18n } from "@/i18n";
+import { translateUi } from "@/i18n/use-ui-translation";
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }));
 
@@ -76,6 +78,31 @@ it("removes Usage search access when the backend capability is revoked", async (
 });
 
 describe("CommandPalette", () => {
+  it("finds every page by its displayed name and keeps English search across languages", async () => {
+    useAuthStore.setState({ user: { id: "admin", role: "admin", is_admin: true } as User });
+    render(<Palette />);
+    const input = screen.getByRole("combobox");
+    try {
+      for (const [language, organizations] of [
+        ["en", "Organizations"], ["zh-CN", "组织"], ["zh-TW", "組織"],
+      ] as const) {
+        await act(async () => { await appI18n.changeLanguage(language); });
+        for (const value of [organizations, "org"]) {
+          fireEvent.change(input, { target: { value } });
+          expect(screen.getByRole("option", { name: organizations })).toBeVisible();
+        }
+        for (const item of ALL_ITEMS) {
+          if (item.group === "action") continue;
+          const name = translateUi(item.label);
+          fireEvent.change(input, { target: { value: name } });
+          expect(screen.getByRole("option", { name })).toBeVisible();
+        }
+      }
+    } finally {
+      await act(async () => { await appI18n.changeLanguage("en"); });
+    }
+  });
+
   it("opens with themed input and result surfaces, focus, and the existing scrim and key hint", () => {
     const { container } = render(<Palette />);
     const input = screen.getByRole("combobox");

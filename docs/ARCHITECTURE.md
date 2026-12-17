@@ -1524,7 +1524,7 @@ At startup, `provider_service::seed_default_llm_services()` idempotently creates
 | Provider Slug | Service Slug | Base URL | Auth Method |
 |---------------|-------------|----------|-------------|
 | `openai` | `llm-openai` | `https://api.openai.com/v1` | Bearer |
-| `openai-codex` | `llm-openai-codex` | `https://api.openai.com/v1` | Bearer |
+| `openai-codex` | `llm-openai-codex` | `https://chatgpt.com/backend-api/codex` | Device OAuth bearer |
 | `anthropic` | `llm-anthropic` | `https://api.anthropic.com/v1` | Header (`x-api-key`) |
 | `google-ai` | `llm-google-ai` | `https://generativelanguage.googleapis.com/v1beta` | Header (`x-goog-api-key`) |
 | `mistral` | `llm-mistral` | `https://api.mistral.ai/v1` | Bearer |
@@ -1564,9 +1564,18 @@ The gateway uses a `LlmTranslator` trait to handle format differences between pr
 
 | Provider | Translator | Needs Translation | Gateway Base URL Override |
 |----------|-----------|-------------------|--------------------------|
-| OpenAI, OpenAI Codex, Mistral, Cohere | `PassthroughTranslator` | No | No |
+| OpenAI, Mistral, Cohere | `PassthroughTranslator` | No | No |
+| ChatGPT subscription | `ChatgptTranslator` | Yes | Yes (`/backend-api/codex`) |
 | Anthropic | `AnthropicTranslator` | Yes | No |
 | Google AI | `GoogleAiTranslator` | No | Yes (`/v1beta/openai`) |
+
+**ChatGPT subscription** sends Responses requests to `/responses` with
+`instructions`, `store: false`, `stream: true` and an SSE accept header.
+The server derives `ChatGPT-Account-Id` from the access token's
+`https://api.openai.com/auth` claim when present. This routing hint grants
+no authority. Personal turns use the selected connection's bearer and the
+ordinary proxy refresh lease. When the token endpoint omits `expires_in`,
+the access token's `exp` supplies the refresh deadline.
 
 **Anthropic translation** converts between OpenAI and Anthropic formats:
 - Request: extracts `system` messages, maps `stop` to `stop_sequences`, changes path `chat/completions` to `messages`, adds `anthropic-version` header

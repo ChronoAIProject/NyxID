@@ -1105,6 +1105,71 @@ pub(super) fn limit(value: Option<i64>) -> AppResult<i64> {
     }
     Ok(value)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionCardQuery {
+    status: crate::services::assistant_action_cards::Tab,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ActionCardResponse {
+    id: String,
+    title: &'static str,
+    agent: String,
+    status: &'static str,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    decided_at: Option<DateTime<Utc>>,
+    review_path: String,
+}
+
+#[derive(Serialize)]
+pub struct ActionCardPage {
+    cards: Vec<ActionCardResponse>,
+    next_cursor: Option<String>,
+}
+
+pub async fn action_cards(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ActionCardQuery>,
+) -> AppResult<Json<ActionCardPage>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let user = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &user).await?;
+    let (rows, next_cursor) = crate::services::assistant_action_cards::list(
+        &state.db,
+        &user,
+        query.status,
+        limit(query.limit)?,
+        query.cursor.as_deref(),
+    )
+    .await?;
+    let cards = rows
+        .into_iter()
+        .map(|row| {
+            let name = row
+                .tool_name
+                .as_deref()
+                .and_then(|tool| tool.strip_prefix("nyxid__"))
+                .unwrap_or_default();
+            ActionCardResponse {
+                id: row.id,
+                title: super::assistant_team::action_title(name, None),
+                agent: row.agent,
+                status: row.status,
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+                decided_at: row.decided_at,
+                review_path: row.review_path,
+            }
+        })
+        .collect();
+    Ok(Json(ActionCardPage { cards, next_cursor }))
+}
+
 #[derive(Serialize)]
 pub struct IndexResponse {
     conversations: Vec<ConversationResponse>,

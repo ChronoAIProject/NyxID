@@ -13,6 +13,7 @@ import {
   effectiveLoginConnections,
   permissionOptions,
   requestedGroups,
+  type AccessEntry,
   type LoginInventory,
   type PermissionComparison,
 } from "@/lib/login-permissions";
@@ -27,6 +28,23 @@ import {
 
 /** Above this many service rows, only rows that still need a choice open. */
 export const AUTO_EXPAND_ROW_LIMIT = 5;
+
+export function ExtraAccessCounts({ entries }: { entries: AccessEntry[] }) {
+  const { t } = useUiTranslation();
+  const known = entries.filter((entry) => !entry.notice).length;
+  const unknown = entries.filter((entry) => entry.notice === "unreported").length;
+  const unavailable = entries.length - known - unknown;
+  if (!entries.length) return null;
+  return (
+    <span className="flex flex-wrap gap-x-3 text-warning">
+      {known > 0 && <span>{t("{{count}} extra permissions", { count: known })}</span>}
+      {unknown > 0 && (
+        <span>{t("{{count}} connections with unreported provider access", { count: unknown })}</span>
+      )}
+      {unavailable > 0 && <span>{t("{{count}} unavailable connections", { count: unavailable })}</span>}
+    </span>
+  );
+}
 
 export function LoginAccessRows({
   apiKey,
@@ -140,7 +158,7 @@ export function LoginAccessRows({
         className={`sticky top-0 z-10 -mx-1 flex flex-wrap items-center justify-between gap-x-2 border-b border-border/60 bg-card px-1 text-11 ${consent ? "py-1" : "gap-y-2 py-2"}`}
       >
         <p className="font-medium">{t("Allow this device to access")}</p>
-        <span className="flex items-center gap-2">
+        <span className="flex flex-wrap items-center gap-2">
           <span
             className={
               comparison.extras.length ? "text-warning" : "text-muted-foreground"
@@ -151,7 +169,7 @@ export function LoginAccessRows({
               : comparison.matches
               ? comparison.exact
                 ? t("Exact match")
-                : t("Matched + {{count}} extra permissions", { count: comparison.extras.length })
+                : t("Matched")
               : t("Selection needed")}
           </span>
           {rows.length > 1 && (
@@ -171,6 +189,11 @@ export function LoginAccessRows({
             </Button>
           )}
         </span>
+        {comparison.extras.length > 0 && (
+          <div className="w-full">
+            <ExtraAccessCounts entries={comparison.extras} />
+          </div>
+        )}
       </div>
       <div className="divide-y divide-border rounded-xl border border-border">
       {rows.map((row) => {
@@ -191,7 +214,7 @@ export function LoginAccessRows({
           >
             <summary
               ref={group === "nyxid" ? scopeSummaryRef : undefined}
-              className="flex cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden"
+              className="flex cursor-pointer list-none items-center gap-3 px-3 py-2 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden"
             >
               <PermissionIcon group={group} />
               <span className="min-w-0 flex-1">
@@ -223,8 +246,13 @@ export function LoginAccessRows({
                         })
                       : missing
                         ? t("{{count}} requested permissions", { count: requestedEntries.length || 1 })
-                        : t("{{value}} permissions", { value: matched.length + extras.length })}
+                        : null}
                 </span>
+                {extras.length > 0 && (
+                  <span className="block type-secondary">
+                    <ExtraAccessCounts entries={extras} />
+                  </span>
+                )}
               </span>
               <span
                 className={`shrink-0 text-10 ${missing || nyxidMissing || extras.length ? "text-warning" : "text-muted-foreground"}`}
@@ -235,9 +263,7 @@ export function LoginAccessRows({
                     : consent ? t("Choose connection") : t("Choose account")
                   : nyxidMissing
                     ? t("Choose permissions")
-                    : extras.length
-                      ? t(matched.length ? "Matched + {{count}} extra permissions" : "+ {{count}} extra permissions", { count: extras.length })
-                      : t("{{length}} selected", { length: matched.length })}
+                    : matched.length ? t("Matched") : null}
               </span>
               <ChevronDown
                 aria-hidden="true"
@@ -274,7 +300,9 @@ export function LoginAccessRows({
               ) : (
                 <>
                   <AccessEntries label={t("Included permissions")} entries={matched} />
-                  <AccessEntries label={t("Extra access included")} entries={extras} />
+                  <AccessEntries label={t("Extra access included")} entries={extras.filter((e) => !e.notice)} />
+                  <AccessEntries label={t("Access not reported")} entries={extras.filter((e) => e.notice === "unreported")} />
+                  <AccessEntries label={t("Unavailable")} entries={extras.filter((e) => e.notice === "unavailable")} />
                 </>
               )}
               {selection && group !== "nyxid" && accounts.length > 0 && (

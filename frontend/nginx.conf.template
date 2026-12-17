@@ -300,7 +300,7 @@ server {
         expires 1y;
         add_header Cache-Control "public, immutable";
         include @@RIVE_WORKER_HEADERS@@;
-        try_files $uri =404;
+        try_files $uri @missing_static_asset;
     }
 
     # Cache hashed static assets for 1 year
@@ -308,7 +308,16 @@ server {
         expires 1y;
         add_header Cache-Control "public, immutable";
         include @@STATIC_HEADERS@@;
-        try_files $uri =404;
+        try_files $uri @missing_static_asset;
+    }
+
+    # During a rolling deploy a page from a new replica can ask an old replica
+    # for an asset it does not have. That 404 must not be stored by the CDN or
+    # the browser, or the asset stays broken after the rollout finishes.
+    location @missing_static_asset {
+        add_header Cache-Control "no-store" always;
+        include @@STATIC_HEADERS@@;
+        return 404;
     }
 
     # Generated canonical pages, reading mirrors and explicit application routes.

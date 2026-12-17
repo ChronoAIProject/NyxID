@@ -3,10 +3,13 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { appI18n } from "@/i18n";
+import { assistantGroupSchema } from "@/schemas/assistant-nyxagent";
 import { useAssistantWireLogStore } from "@/stores/assistant-wire-log-store";
 import { useAssistantLayoutStore } from "@/stores/assistant-layout-store";
 import { useThemeStore } from "@/stores/theme-store";
 import { AssistantShell } from "./assistant-shell";
+import { AssistantSidebar } from "./assistant-sidebar";
 import { ThreadHeader } from "./nyxbot-agent-panels";
 import { AssistantWireLogAction } from "./assistant-wire-log-panel";
 import { MockScenariosAction } from "./mock-scenarios-action";
@@ -40,6 +43,8 @@ vi.mock("@/hooks/use-assistant-viewport", () => ({ useAssistantViewport: () => u
 vi.mock("@/hooks/use-scroll-fades", () => ({ useScrollFades: () => {} }));
 vi.mock("@/hooks/use-theme", () => ({ useApplyTheme: () => {}, useResolvedTheme: () => "dark" }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => true }));
+vi.mock("@/hooks/use-account-panel", () => ({ useAccountPanel: () => ({ current: {} }) }));
+vi.mock("@/hooks/use-assistant-workspace", () => ({ useAssistantWorkspaceCounts: () => ({}) }));
 vi.mock("./cma-agent-panel", () => ({ CmaAgentPanel: ({ agentId, responseId }: { agentId: string; responseId?: string }) =>
   <button data-agent-id={agentId} data-response-id={responseId}>View execution</button>,
 }));
@@ -49,7 +54,8 @@ vi.mock("./assistant-search", () => ({ AssistantSearchButton: () => <button aria
 vi.mock("./notifications-bell", () => ({ NotificationsBell: () => <button aria-label="Notifications" /> }));
 vi.mock("@tanstack/react-router", () => ({
   useRouter: () => ({ subscribe: () => () => {} }),
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to, "aria-label": label }: { children: ReactNode; to: string; "aria-label"?: string }) =>
+    <a href={to} aria-label={label}>{children}</a>,
 }));
 
 beforeEach(() => {
@@ -58,6 +64,53 @@ beforeEach(() => {
 });
 
 afterEach(() => useAuthStore.setState(initialAuth, true));
+
+it.each([
+  ["zh-CN", "个人团队", "Home 的团队", "隐藏侧边栏", "显示侧边栏", "插件"],
+  ["zh-TW", "個人團隊", "Home 的團隊", "隱藏側邊欄", "顯示側邊欄", "外掛程式"],
+])("localizes crew headings and sidebar controls in %s", async (language, personal, organization, hide, show, plugins) => {
+  viewport.desktop = true;
+  await appI18n.changeLanguage(language);
+  const crew = assistantGroupSchema.parse({
+    id: "nyxg-1", name: "Launch crew", created_at: "2026-12-01T00:00:00Z",
+    lead_agent_id: "agent", members: [
+      { id: "agent", kind: "specialist", name: "Search", destroyed: false, working: false },
+    ],
+  });
+  const sidebar = (
+    <AssistantSidebar
+      conversations={[]} activeConversationId={undefined} activeView="learn"
+      onNewChat={vi.fn()} onSelect={vi.fn()} onDelete={vi.fn()}
+      groups={{
+        groups: [crew, { ...crew, id: "nyxg-2", name: "News", owner: { type: "org", id: "org", name: "Home" } }],
+        onSelectGroup: vi.fn(), onNewGroup: vi.fn(),
+      }}
+    />
+  );
+  const view = render(
+    <TooltipProvider>
+      <AssistantShell title="Learn" sidebar={sidebar}><p>Learn</p></AssistantShell>
+    </TooltipProvider>,
+  );
+  try {
+    expect.soft(screen.queryByText(personal)).toBeVisible();
+    expect.soft(screen.queryByText(organization)).toBeVisible();
+    const collapse = screen.getByRole("button", { name: hide });
+    const region = screen.getByRole("region", { name: personal });
+    expect(within(region).getByRole("button", { name: /Launch crew.*Search/ })).toBeVisible();
+    expect(within(screen.getByRole("region", { name: organization })).getByText("News")).toBeVisible();
+    fireEvent.focus(collapse);
+    expect(await screen.findByRole("tooltip", { name: hide })).toBeInTheDocument();
+    fireEvent.click(collapse);
+    expect(screen.getByRole("link", { name: plugins })).toBeVisible();
+    const expand = screen.getByRole("button", { name: show });
+    fireEvent.focus(expand);
+    expect(await screen.findByRole("tooltip", { name: show })).toBeInTheDocument();
+  } finally {
+    view.unmount();
+    await appI18n.changeLanguage("en");
+  }
+});
 
 it.each(["sidebar", "mobile", "drawer"])("keeps the %s header actions in one non-wrapping cluster at narrow widths", (variant) => {
   viewport.desktop = variant === "sidebar";

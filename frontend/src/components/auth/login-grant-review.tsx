@@ -98,7 +98,7 @@ export function LoginGrantReview({
             </Badge>
           </div>
           <p className="break-words text-11 text-muted-foreground">
-            {apiKey.owner_name} ·{" "}
+            {kind === "new" && apiKey.owner_type === "personal" ? t("Personal") : apiKey.owner_name} ·{" "}
             {expiry
               ? t("Expires {{value}}", { value: new Date(expiry).toLocaleDateString(getFormattingLocale()) })
               : t("No expiry")}

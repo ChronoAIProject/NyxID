@@ -880,7 +880,7 @@ Dual-layer rate limiting protects against abuse:
 
 | Setting                  | Default | Environment Variable        |
 |--------------------------|---------|------------------------------|
-| Per-IP limit             | 30/sec  | `RATE_LIMIT_BURST`           |
+| Per-IP limit             | [Burst capacity](ENV.md#rate-limiting) | `RATE_LIMIT_PER_IP_PER_SECOND` |
 | Global sustained rate    | 10/sec  | `RATE_LIMIT_PER_SECOND`      |
 | Global burst capacity    | 30      | `RATE_LIMIT_BURST`           |
 

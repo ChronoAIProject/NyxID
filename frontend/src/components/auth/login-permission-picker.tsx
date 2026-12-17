@@ -126,7 +126,7 @@ export function LoginPermissionPicker({
           label: v.split("::")[1] ?? v,
           field,
           value: v,
-          description: "Requested filter",
+          description: t("Requested filter"),
         },
     ),
   );
@@ -147,7 +147,8 @@ export function LoginPermissionPicker({
             className="font-semibold"
           >{t("Permission filters")}</h3>
           <span role="status" className="text-11">
-            {total}{t(" selected")}</span>
+            {t("{{count}} permission filters", { count: total })}
+          </span>
         </div>
         <p className="text-11 text-muted-foreground">
           {connections
@@ -246,7 +247,7 @@ export function LoginPermissionPicker({
                 ? t("Permissions and connected accounts")
                 : t("Available permissions")}
             </span>
-            <span>{total}{t(" selected")}</span>
+            <span>{t("{{count}} permission filters", { count: total })}</span>
           </div>
           <div
             className="min-h-0 max-h-72 overflow-y-auto overscroll-contain"
@@ -348,7 +349,7 @@ export function LoginPermissionPicker({
                       title={pill
                         .map((p) => `${p.service}: ${p.value}`)
                         .join(", ")}
-                      aria-label={t("Remove {{service}}: {{value}}", { service: items[0]!.service, value: all ? `All ${items.length} permissions` : pill[0]!.label })}
+                      aria-label={t("Remove {{service}}: {{value}}", { service: items[0]!.service, value: all ? t("All {{length}} permissions", { length: items.length }) : pill[0]!.label })}
                       className="flex max-w-full items-center gap-2 rounded-md border border-border bg-overlay px-2 py-1 text-11 hover:bg-overlay-strong focus-visible:outline-2 focus-visible:outline-primary"
                       onClick={(e) => remove(pill, e.currentTarget)}
                     >

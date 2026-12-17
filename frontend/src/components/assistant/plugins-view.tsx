@@ -5,6 +5,7 @@ import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
 import { ChevronRight, Plus, RefreshCw, SlidersHorizontal, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "@tanstack/react-router";
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PLUGIN_ICON_TILE, PluginSidePanel } from "./plugin-side-panel";
 import { AssistantButton } from "./ui/button";
@@ -20,6 +21,9 @@ import { deriveConnectorItems, type ConnectorCardItem } from "@/lib/assistant/pl
 import { EmptyNote, PageEnd, PluginSearch, Section } from "./plugin-grid";
 
 const SkillsTab = lazy(() => import("./plugin-skills-tab"));
+const CustomEndpointEditor = lazy(async () => ({
+  default: (await import("./own-models")).CustomEndpointEditor,
+}));
 const ManageConnectionModal = lazy(async () => ({
   default: (await import("./manage-connection-modal")).ManageConnectionModal,
 }));
@@ -379,7 +383,7 @@ function ConnectorsTab() {
               </AssistantButton>
             </li>
           )}
-          {deriveConnectorItems([], models.data ?? []).models.map((item) => (
+          {deriveConnectorItems([], models.data?.filter(entry => entry.inference?.accepts_own_keys !== false) ?? []).models.map((item) => (
             <li key={item.id}>
               <ModelProviderRow
                 item={item}
@@ -389,22 +393,37 @@ function ConnectorsTab() {
             </li>
           ))}
           <li>
-            <Link
-              to="/keys"
-              search={{ tab: "services", action: "add-service" }}
-              aria-label={translateUi("Custom OpenAI-compatible endpoint")}
-              aria-describedby={customDescriptionId}
-              className={PROVIDER_ROW}
-            >
-              <span className={SMALL_ICON_TILE}>
-                <ServiceIcon slug="custom" size="xs" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-15 text-foreground">{translateUi("Custom OpenAI-compatible endpoint")}</span>
-                <span id={customDescriptionId} className="block type-secondary text-faint">{translateUi("Any service that works like OpenAI. You'll need its web address and a key.")}</span>
-              </span>
-              <ChevronRight aria-hidden className="text-faint" />
-            </Link>
+            <Dialog>
+              <DialogTrigger asChild>
+                <button
+                  type="button"
+                  disabled={createConnect.isPending}
+                  aria-label={translateUi("Custom OpenAI-compatible endpoint")}
+                  aria-describedby={customDescriptionId}
+                  className={PROVIDER_ROW}
+                >
+                  <span className={SMALL_ICON_TILE}>
+                    <ServiceIcon slug="custom" size="xs" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-15 text-foreground">{translateUi("Custom OpenAI-compatible endpoint")}</span>
+                    <span id={customDescriptionId} className="block type-secondary text-faint">{translateUi("Any service that works like OpenAI. You'll need its web address and a key.")}</span>
+                  </span>
+                  <ChevronRight aria-hidden className="text-faint" />
+                </button>
+              </DialogTrigger>
+              <DialogContent scrollMode="body">
+                <DialogHeader>
+                  <DialogTitle>{translateUi("Custom endpoint")}</DialogTitle>
+                  <DialogDescription>{translateUi("Your provider bills you directly. Connection fees may apply. Auto never uses these keys.")}</DialogDescription>
+                </DialogHeader>
+                <DialogBody>
+                  <Suspense fallback={<Skeleton className="h-12 rounded-xl" />}>
+                    <CustomEndpointEditor onSaved={() => setModelPicker(false)} />
+                  </Suspense>
+                </DialogBody>
+              </DialogContent>
+            </Dialog>
           </li>
         </ul>
       </PluginSidePanel>

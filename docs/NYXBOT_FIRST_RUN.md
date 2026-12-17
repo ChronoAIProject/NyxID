@@ -85,6 +85,19 @@ a replay on the native app starts at the questions. It then has three parts:
 
 ## When the intro shows
 
+On web, the optional display-name confirmation after social sign-up previews
+the current account name and the greeting that Skip keeps, even when the
+input starts empty or contains an unsaved edit. The greeting uses the first
+word of the trimmed display name, or **Welcome to NyxBot** for a missing or
+blank name. Saving a new name requires a nonblank value.
+
+The confirmation page and welcome screen offer the same
+[browser language choice](MULTILINGUAL.md#choosing-a-language) as Profile.
+Switching updates the current screen and later steps without submitting the
+form or advancing the intro. On opening, keyboard focus moves to the first
+control in the modal. Tab and Shift+Tab stay inside it. Dismissing the
+intro returns focus to Home.
+
 `show_intro` is true only when both of these hold:
 
 - the user has no onboarding row;
@@ -127,6 +140,12 @@ list. No new interest, memory entry or stored completion mark is required.
 Recommendations come from a fixed catalog in
 `services/assistant_onboarding_service.rs`. Each entry has a base priority.
 It gains 40 points for each matching topic and 20 for a matching work style.
+
+**Turn sample notes into a to-do list** is a repeatable prompt with the
+meeting notes included. It needs no connected service. Its base priority and
+matches for Writing and Team chat keep it in the first two results, so both
+First steps and Suggested for you include it even with the model-key card.
+Like **See what NyxBot can do**, it has no completion signal.
 
 An entry is left out once it is done. Done means one of:
 

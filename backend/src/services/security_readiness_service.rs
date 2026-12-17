@@ -654,7 +654,14 @@ async fn rows(db: &Database) -> AppResult<Vec<SecurityReplica>> {
     Ok(rows)
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_REPORT_RUNTIME: Runtime; }
+
 pub async fn report(db: &Database, capability: &str) -> AppResult<Readiness> {
+    #[cfg(test)]
+    if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
+        return report_for(db, &local, capability).await;
+    }
     report_for(db, runtime()?, capability).await
 }
 

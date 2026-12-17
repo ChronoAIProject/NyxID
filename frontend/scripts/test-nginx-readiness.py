@@ -417,5 +417,22 @@ HTTPServer(('127.0.0.1', 18081), Handler).serve_forever()
             self.assertEqual(upload(path, 2 * 1024 * 1024)[0], 201)
 
 
+    def test_11_missing_static_assets_are_never_cached(self):
+        # A page served by a new replica can request a new asset from an old
+        # replica mid-rollout. That 404 must not be cacheable anywhere.
+        status, headers, _ = self.request("/assets/app.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_all("Cache-Control"), ["max-age=31536000", "public, immutable"])
+        for path in ["/assets/index-0a1b2c3d.js", "/assets/index-0a1b2c3d.css",
+                     "/assets/rive-motion.worker-0a1b2c3d.js", "/assets/font-0a1b2c3d.woff2"]:
+            with self.subTest(path=path):
+                status, headers, body = self.request(path)
+                self.assertEqual(status, 404)
+                self.assertEqual(headers.get_all("Cache-Control"), ["no-store"])
+                self.assertIsNone(headers.get("Expires"))
+                self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertNotIn(b"static fixture", body)
+        self.healthy()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

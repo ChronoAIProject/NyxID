@@ -7,6 +7,7 @@ pub mod openclaw;
 pub mod slack;
 pub mod telegram;
 pub mod telegram_new;
+pub(crate) mod text;
 mod thread_facts;
 mod thread_support;
 #[cfg(test)]

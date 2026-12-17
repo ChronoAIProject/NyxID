@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
 import { useCreateKey } from "@/hooks/use-keys";
-import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { nyxBotQueryKeys, useCustomModelProvider } from "@/hooks/use-nyxbot-agents";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api-client";
 import type { OwnDeclaration, OwnProvider } from "@/schemas/platform-models";
@@ -18,6 +18,22 @@ import { ManageConnectionModal } from "./manage-connection-modal";
 
 type Connection = OwnProvider["connections"][number];
 type Editor = { provider: OwnProvider; connection?: Connection };
+
+function useRefreshModels() {
+  const userId = useAuthStore(state => state.user?.id);
+  const client = useQueryClient();
+  return () => void client.invalidateQueries({queryKey: nyxBotQueryKeys.models(userId)});
+}
+
+export function CustomEndpointEditor({ onSaved }: { readonly onSaved: () => void }) {
+  useUiTranslation();
+  const { data: provider, isLoading, isError } = useCustomModelProvider();
+  const refresh = useRefreshModels();
+  if (isLoading) return <p role="status">{translateUi("Loading…")}</p>;
+  if (isError) return <p role="alert">{translateUi("Could not open setup. Try again.")}</p>;
+  if (!provider) return <p role="alert">{translateUi("Custom model endpoints are unavailable for this account.")}</p>;
+  return <ModelForm editor={{ provider }} done={() => { refresh(); onSaved(); }} />;
+}
 
 function ModelForm({ editor, done }: { readonly editor: Editor; readonly done: () => void }) {
   const { provider, connection } = editor;
@@ -69,7 +85,7 @@ function ModelForm({ editor, done }: { readonly editor: Editor; readonly done: (
   const noKey = form.watch("noKey");
   return (
     <form className="grid gap-3 type-body" onSubmit={e => { e.stopPropagation(); void submit(e); }}>
-      {!saved && <Label>{translateUi("Base URL")}<Input type="url" required placeholder="https://example.com/v1" {...form.register("url")} /></Label>}
+      {!saved && <Label>{translateUi("Base URL")}<Input autoFocus type="url" required placeholder="https://example.com/v1" {...form.register("url")} /></Label>}
       {!provider.protocol && <Label>{translateUi("Model protocol")}
         <select className="block w-full rounded-lg border border-line bg-box p-2" {...form.register("protocol")}>
           <option value="openai_completions">{translateUi("OpenAI Chat Completions")}</option>
@@ -102,9 +118,7 @@ export function OwnModels({providers, open, onClose, onPick}: {
   readonly onPick?: (id: string) => void;
 }) {
   useUiTranslation();
-  const userId = useAuthStore(state => state.user?.id);
-  const client = useQueryClient();
-  const refresh = () => void client.invalidateQueries({queryKey: nyxBotQueryKeys.models(userId)});
+  const refresh = useRefreshModels();
   const connect = useCreateAssistantConnectLink();
   const [href,setHref] = useState<string | null>(null);
   const [editor,setEditor] = useState<Editor>();

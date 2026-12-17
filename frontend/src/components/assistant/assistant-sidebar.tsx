@@ -990,7 +990,7 @@ function AgentsLoadState({ model, compact = false }: {
     );
   }
   if (model.agents.length) return null;
-  const label = model.loading ? "Loading agents..." : "No agents to show.";
+  const label = model.loading ? translateUi("Loading agents...") : translateUi("No agents to show.");
   return compact ? (
     <span role="status" aria-label={label} className={RAIL_BUTTON}>
       {model.loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
@@ -1077,7 +1077,12 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   return (
     <div className="flex flex-col">
       {[...sections.entries()].map(([owner, groups]) => {
-        const label = `${owner === "personal" ? "Personal" : (groups[0]?.owner?.name ?? "Organization")} crews`;
+        const organization = groups[0]?.owner?.name;
+        const label = owner === "personal"
+          ? translateUi("Personal crews")
+          : organization
+            ? translateUi("{{organization}} crews", { organization })
+            : translateUi("Organization crews");
         return (
           <section key={owner} aria-label={label}>
             <OwnerLabel>{label}</OwnerLabel>
@@ -1379,7 +1384,7 @@ export function AssistantSidebar({
           <span className="min-w-0 flex-1 truncate">{translateUi("Approvals")}</span>
           {(counts.data?.pendingApprovals ?? 0) > 0 && (
             <span className="grid h-5 min-w-5 place-items-center rounded-full bg-quiet px-1.5 type-assistant-count text-ask dark:bg-line">
-              {counts.data?.pendingApprovals}
+              {counts.data?.pendingApprovals}{counts.data?.morePending ? "+" : ""}
             </span>
           )}
         </Link>
@@ -1586,7 +1591,7 @@ function SidebarRail({
     learnDestination,
     { view: "automations", to: "/assistant/automations", get label() { return translateUi("Automations"); }, icon: AutomationsGlyph },
     { view: "machines", to: "/assistant/machines", get label() { return translateUi("Machines"); }, icon: MachinesGlyph },
-    { view: "plugins", to: "/assistant/plugins", label: "Plugins", icon: PluginsGlyph },
+    { view: "plugins", to: "/assistant/plugins", label: translateUi("Plugins"), icon: PluginsGlyph },
   ] as const;
   const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");
   return (

@@ -113,3 +113,7 @@ updates:
     labels:
       - dependencies
       - ci
+    ignore:
+      # Installed CLIs and machine updaters up to 0.80.0 verify only the Rekor
+      # envelope encoding of these pinned versions; see release.yml.
+      - dependency-name: actions/attest-build-provenance

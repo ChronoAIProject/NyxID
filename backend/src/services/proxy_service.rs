@@ -4301,15 +4301,19 @@ async fn maybe_refresh_provider_backed_api_key(
         };
     }
 
-    if api_key.credential_type == "oauth2"
+    let oauth_provider = if api_key.credential_type == "oauth2"
         && let Some(id) = &api_key.provider_config_id
-        && let Some(provider) = db
-            .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+    {
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .find_one(doc! {"_id":id})
             .await?
+    } else {
+        None
+    };
+    if let Some(provider) = &oauth_provider
         && let Some(profile) = &provider.apex_profile
     {
-        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, &api_key)
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), provider, &api_key)
             .await?;
         if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
             return Ok(api_key);
@@ -4329,10 +4333,24 @@ async fn maybe_refresh_provider_backed_api_key(
         }
         return Ok(api_key);
     }
+    // Existing device grants may lack expires_at when the issuer only
+    // returned exp inside the access token. Keep the stored revision intact.
+    let expires_at = if api_key.expires_at.is_none()
+        && api_key.connection_id.is_some()
+        && api_key.refresh_token_encrypted.is_some()
+        && oauth_provider
+            .as_ref()
+            .is_some_and(|p| p.slug == "openai-codex")
+    {
+        resolve_user_api_key_credential(&api_key, encryption_keys)
+            .await?
+            .and_then(|token| super::chatgpt_translator::access_expiry(&token))
+    } else {
+        api_key.expires_at
+    };
     let needs_refresh = api_key.credential_type == "oauth2"
         && (api_key.access_token_encrypted.is_none()
-            || api_key
-                .expires_at
+            || expires_at
                 .is_some_and(|exp| exp <= chrono::Utc::now() + chrono::Duration::minutes(5)));
 
     if !needs_refresh {

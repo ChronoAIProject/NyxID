@@ -31,6 +31,7 @@ export function nyxAgentLiveRefresh(
   seen: Map<string, string>,
 ): NyxAgentLiveRefresh {
   const groupList = [...nyxBotGroupKeys.all(userId), "list"];
+  const actionCards = nyxBotQueryKeys.actionCards(userId);
   switch (event.type) {
     case "conversation": {
       const signature = `${event.turn_id ?? ""}:${String(event.messages)}`;
@@ -55,7 +56,7 @@ export function nyxAgentLiveRefresh(
     case "group":
       return {
         now: [nyxBotGroupKeys.messages(userId, event.id)],
-        lists: [groupList],
+        lists: [groupList, actionCards],
         activity: true,
       };
     case "channel_thread":
@@ -79,6 +80,7 @@ export function nyxAgentLiveRefresh(
         now: [
           ["approvals", "requests"],
           ["approvals", "grants"],
+          actionCards,
           nyxBotQueryKeys.histories(userId),
         ],
         lists: [],

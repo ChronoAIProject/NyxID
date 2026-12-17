@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { appI18n } from "@/i18n";
+import { LANGUAGE_STORAGE_KEY } from "@/i18n/language";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { RegisterPage } from "./register";
@@ -114,6 +116,23 @@ it.each([
     expect(transport).not.toHaveBeenCalled();
   },
 );
+
+it("previews the nameless greeting and switches language without changing the draft", async () => {
+  const navigate = open("confirm_name=empty", { ...profile, display_name: "   " });
+  const input = screen.getByLabelText("Display name");
+  await userEvent.type(input, "Draft");
+  expect(screen.getByText(/optional.*Welcome to NyxBot/)).toBeVisible();
+  try {
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Language" }), "zh-CN");
+    expect(await screen.findByText(/欢迎使用 NyxBot/)).toBeVisible();
+    expect(input).toHaveValue("Draft");
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("zh-CN");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
+});
 
 it("keeps the draft after a failed save and lets the person retry", async () => {
   const navigate = open("confirm_name=empty", {

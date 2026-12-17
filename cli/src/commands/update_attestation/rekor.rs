@@ -78,13 +78,24 @@ fn bind_dsse(body: &Value, bundle: &ParsedBundle) -> Result<()> {
     );
     let spec = &body["spec"];
     check_hash(&spec["payloadHash"], &bundle.payload)?;
-    // GitHub's producer serializes the DSSE envelope using the field order
-    // below, including an empty keyid. Accept only this explicit producer
-    // encoding rather than pretending arbitrary original JSON is recoverable.
-    check_hash(
-        &spec["envelopeHash"],
-        &serde_json::to_vec(&bundle.envelope)?,
-    )?;
+    // GitHub's producers serialize the DSSE envelope in one of two fixed
+    // encodings: attest-build-provenance v1 writes the field order below with
+    // an empty keyid, and v4 omits the empty keyid. Accept only these explicit
+    // producer encodings, rebuilt from the verified fields, rather than
+    // pretending arbitrary original JSON is recoverable.
+    let envelope = &bundle.envelope;
+    let with_keyid = serde_json::to_vec(envelope)?;
+    let without_keyid = serde_json::to_vec(&serde_json::json!({
+        "payload": envelope.payload,
+        "payloadType": envelope.payload_type,
+        "signatures": [{ "sig": envelope.signatures[0].sig }],
+    }))?;
+    let encodings: &[&[u8]] = if envelope.signatures[0].keyid.is_empty() {
+        &[&with_keyid, &without_keyid]
+    } else {
+        &[&with_keyid]
+    };
+    check_hash_any(&spec["envelopeHash"], encodings)?;
     let signatures = spec["signatures"]
         .as_array()
         .context("Missing logged signatures")?;
@@ -113,9 +124,16 @@ fn bind_dsse(body: &Value, bundle: &ParsedBundle) -> Result<()> {
 }
 
 fn check_hash(hash: &Value, bytes: &[u8]) -> Result<()> {
+    check_hash_any(hash, &[bytes])
+}
+
+fn check_hash_any(hash: &Value, candidates: &[&[u8]]) -> Result<()> {
+    let logged = hash["value"].as_str();
     anyhow::ensure!(
         hash["algorithm"] == "sha256"
-            && hash["value"].as_str() == Some(hex::encode(Sha256::digest(bytes)).as_str()),
+            && candidates
+                .iter()
+                .any(|bytes| logged == Some(hex::encode(Sha256::digest(bytes)).as_str())),
         "Rekor DSSE hash mismatch"
     );
     Ok(())

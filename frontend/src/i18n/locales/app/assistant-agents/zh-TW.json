@@ -433,8 +433,7 @@
   "Message recipients": "訊息接收者",
   "Message the group — @mention an agent": "傳送訊息給群組——@提及某個代理程式",
   "Message {{name}}. Type @ to ask one agent": "向 {{name}} 傳送訊息。輸入 @ 向指定代理提問",
-  "Messages go to the first agent": "訊息將傳送給第一位代理程式",
-  "Messages go to {{agent}}": "訊息將傳送給 {{agent}}",
+  "Messages go to {{recipients}}. Selected recipients stay active until changed. @mention someone to change them.": "訊息將傳送給 {{recipients}}。所選接收者會保持有效，直到變更。@提及某人即可變更。",
   "Model usage billed to you": "模型用量由你付費",
   "More agents": "更多代理程式",
   "More appearance options": "更多外觀選項",
@@ -912,6 +911,5 @@
   "{{value1}} search results": "{{value1}} 的搜尋結果",
   "{{value1}} selected operations": "已選擇 {{value1}} 個操作",
   "{{value1}} was destroyed{{value2}}. Deleting removes it and all of its threads for good.": "{{value1}} 已被銷毀{{value2}}。刪除會將它及其所有對話永久移除。",
-  "{{value1}}; selected recipients stay active until changed. @mention someone to change them.": "{{value1}}；所選接收者會保持有效，直到變更。@提及某人即可變更。",
   "{{value1}}{{value2}} — agent details": "{{value1}}{{value2}} — 代理程式詳細資料"
 }

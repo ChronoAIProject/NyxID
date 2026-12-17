@@ -3156,6 +3156,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::machine_desktop::contexts),
         )
         .route("/nyxagent/live", get(handlers::assistant_nyxagent::live))
+        .route(
+            "/nyxagent/action-cards",
+            get(handlers::assistant_nyxagent::action_cards),
+        )
         .route("/nyxagent/cma-sessions", get(handlers::cma_sessions::list))
         .route(
             "/nyxagent/conversations",
@@ -3816,6 +3820,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/onboarding/setups/{id}/pause",
             post(handlers::platform_setups::pause),
+        )
+        .route(
+            "/onboarding/setups/{id}/resume",
+            post(handlers::platform_setups::resume),
         )
         .route(
             "/machines/{node_id}/activity",

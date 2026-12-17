@@ -50,6 +50,8 @@ enforces the applicable limit. An external ingress must also allow at least
 2 MiB. A custom media setting above the nginx envelope needs a matching ingress
 configuration.
 
+The in-process text protocol selects the counting unit, per-part budget, formatting and renderer version. Saved assistant plans use their recorded version. An absent version or version 1 selects legacy rendering. An unsupported version fails with a plan conflict before sending.
+
 NyxID preflights a maximum of **64 parts**. The request-byte limit is not a
 promise that every body can fit within that part count. Exceeding the count
 fails before the first platform send. No excerpt or app link substitutes for

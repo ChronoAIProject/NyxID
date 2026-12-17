@@ -515,19 +515,27 @@ function memberNames(members: readonly AssistantGroupMember[]): string {
  */
 function GroupHeader({
   group,
+  recipients,
   onOpenAgent,
   onOpenSettings,
   onOpenTasks,
 }: {
   readonly group?: AssistantGroup;
+  readonly recipients: readonly AssistantGroupMember[];
   readonly onOpenAgent: (agentId: string) => void;
   readonly onOpenSettings: () => void;
   readonly onOpenTasks?: () => void;
 }) {
   useUiTranslation();
-  const lead = group?.members.find(
-    (member) => member.id === group.lead_agent_id,
-  );
+  const hint = !group
+    ? translateUi("Loading members…")
+    : group.collaboration
+      ? translateUi("Everyone in the group sees your messages. Select agents for a reply, or remove all recipients to chat with people only.")
+      : recipients.length
+        ? translateUi("Messages go to {{recipients}}. Selected recipients stay active until changed. @mention someone to change them.", {
+            recipients: memberNames(recipients),
+          })
+        : null;
   const working = group?.working_agent_ids.length ?? 0;
   const compact = useContext(ChatHeaderCompactContext);
   const faces = (
@@ -616,11 +624,7 @@ function GroupHeader({
             </HeaderItem>
           ) : null}
         </HeaderBar>
-        {compact ? null : (
-          <p className="type-secondary text-faint">
-            {group?.collaboration ? translateUi("Everyone in the group sees your messages. Select agents for a reply, or remove all recipients to chat with people only.") : group ? translateUi("{{value1}}; selected recipients stay active until changed. @mention someone to change them.", { value1: lead ? translateUi("Messages go to {{agent}}", { agent: agentTitle(lead) }) : translateUi("Messages go to the first agent") }) : translateUi("Loading members…")}
-          </p>
-        )}
+        {!compact && hint ? <p className="type-secondary text-faint">{hint}</p> : null}
       </div>
     </ThreadPanels>
   );
@@ -894,6 +898,9 @@ export function NyxAgentGroupPage({
     draftPeople.hasPeople ? [] : (group?.default_recipient_ids ?? []),
     group?.members ?? [],
   );
+  const recipientMembers = recipients.ids.flatMap(
+    (id) => group?.members.find((member) => member.id === id) ?? [],
+  );
   // Shown only when it matters: a refused send, or a collaboration group
   // whose message will reach people but no agent.
   const recipientHint = recipients.ids.length
@@ -976,6 +983,7 @@ export function NyxAgentGroupPage({
         {group || !transcript.error ? (
           <GroupHeader
             group={group}
+            recipients={recipientMembers}
             onOpenAgent={setDetailsAgentId}
             onOpenSettings={() => setSettingsOpen(true)}
             onOpenTasks={group && !mock && !group.collaboration && group.owner?.type !== "org" ? () => setTasksOpen(true) : undefined}

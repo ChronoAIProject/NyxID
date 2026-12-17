@@ -128,9 +128,7 @@ impl ChatgptTranslator {
         let mut enriched = body.as_object().cloned().unwrap_or_default();
 
         // Ensure store=false so responses don't pollute ChatGPT history
-        enriched
-            .entry("store".to_string())
-            .or_insert(serde_json::Value::Bool(false));
+        enriched.insert("store".into(), serde_json::Value::Bool(false));
 
         // Strip token limit params not supported by the Codex backend
         enriched.remove("max_tokens");
@@ -891,6 +889,47 @@ fn content_is_empty(value: &serde_json::Value) -> bool {
 const CODEX_VERSION: &str = "0.101.0";
 const CHATGPT_RESPONSES_API_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
+pub(crate) fn subscription_endpoint(url: &str) -> bool {
+    #[cfg(test)]
+    if url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "http"
+            && u.host_str() == Some("127.0.0.1")
+            && u.path() == "/backend-api/codex"
+    }) {
+        return true;
+    }
+    url.trim_end_matches('/') == "https://chatgpt.com/backend-api/codex"
+}
+
+// Unverified provider claims are routing and refresh hints only.
+fn access_claims(token: &str) -> Option<serde_json::Value> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut segments = token.split('.');
+    segments.next()?;
+    let payload = segments.next()?;
+    segments.next()?;
+    if segments.next().is_some() || payload.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok()?);
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn account_id(token: &str) -> Option<String> {
+    let claims = access_claims(token)?;
+    let account = claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str()?;
+    (!account.is_empty()
+        && account.len() <= 256
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| account.to_owned())
+}
+
+pub(crate) fn access_expiry(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(access_claims(token)?["exp"].as_i64()?, 0)
+}
+
 /// Build a User-Agent string matching the codex-rs format:
 /// `codex_cli_rs/{version} ({os_type} {os_version}; {arch})`
 pub(crate) fn codex_user_agent() -> String {
@@ -961,8 +1000,11 @@ fn build_chatgpt_request(
     request_text: String,
     bearer_token: &str,
 ) -> AppResult<reqwest::Request> {
-    client
-        .post(api_url)
+    let mut builder = client.post(api_url);
+    if let Some(account) = account_id(bearer_token) {
+        builder = builder.header("chatgpt-account-id", account);
+    }
+    builder
         .header("Authorization", format!("Bearer {bearer_token}"))
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
@@ -1159,19 +1201,9 @@ pub(crate) async fn send_to_chatgpt_with_api_url(
                             usage_accumulator.observe(usage, mode);
                         }
 
-                        tracing::debug!(
-                            event_type = %event.event_type.as_deref().unwrap_or(""),
-                            "ChatGPT SSE recv: {}",
-                            truncate_for_log(&event.data, 500),
-                        );
-
                         if let Some(ref translated) =
                             translator.translate_stream_event(&event, &mut state)
                         {
-                            tracing::debug!(
-                                "ChatGPT SSE emit: {}",
-                                truncate_for_log(translated, 500),
-                            );
                             response_len += translated.len() as i64;
                             if tx
                                 .send(Ok(bytes::Bytes::from(translated.clone())))
@@ -1242,11 +1274,6 @@ pub(crate) async fn send_to_chatgpt_with_api_url(
                         }
 
                         let event_type = event.event_type.as_deref().unwrap_or("");
-                        tracing::debug!(
-                            event_type = %event_type,
-                            "ChatGPT SSE passthrough: {}",
-                            truncate_for_log(&event.data, 500),
-                        );
 
                         let sse = format!("event: {event_type}\ndata: {}\n\n", event.data,);
                         response_len += sse.len() as i64;
@@ -1344,12 +1371,6 @@ pub(crate) async fn send_to_chatgpt_with_api_url(
             while let Some(event) = extract_next_sse_event(&mut sse_buf) {
                 let etype = event.event_type.as_deref().unwrap_or("");
 
-                tracing::debug!(
-                    event_type = %etype,
-                    "ChatGPT SSE recv (non-stream): {}",
-                    truncate_for_log(&event.data, 500),
-                );
-
                 if etype == "response.completed" || etype == "response.incomplete" {
                     if let Ok(data) = serde_json::from_str::<serde_json::Value>(&event.data) {
                         final_response = data.get("response").cloned();
@@ -1370,20 +1391,8 @@ pub(crate) async fn send_to_chatgpt_with_api_url(
 
         let output_json = if translate_response {
             let translator = ChatgptTranslator;
-            let translated = translator.translate_response(resp_json)?;
-            tracing::debug!(
-                "ChatGPT response (translated): {}",
-                truncate_for_log(
-                    &serde_json::to_string(&translated).unwrap_or_default(),
-                    2000,
-                ),
-            );
-            translated
+            translator.translate_response(resp_json)?
         } else {
-            tracing::debug!(
-                "ChatGPT response (passthrough): {}",
-                truncate_for_log(&serde_json::to_string(&resp_json).unwrap_or_default(), 2000,),
-            );
             resp_json
         };
 
@@ -1410,20 +1419,6 @@ pub(crate) async fn send_to_chatgpt_with_api_url(
 /// Convenience wrapper around the shared SSE parser.
 fn extract_next_sse_event(buf: &mut String) -> Option<SseEvent> {
     sse_parser::parse_next_event(buf)
-}
-
-/// Truncate a string for logging, appending "..." if cut.
-fn truncate_for_log(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        // Find a valid UTF-8 boundary
-        let mut end = max;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        &s[..end]
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2082,6 +2077,40 @@ mod tests {
         let result = translator.translate_request("responses", &body).unwrap();
 
         assert_eq!(result.body["input"], "What is 2+2?");
+    }
+
+    #[test]
+    fn chatgpt_subscription_headers_and_body() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let account = uuid::Uuid::new_v4().to_string();
+        let payload =
+            serde_json::json!({"https://api.openai.com/auth":{"chatgpt_account_id":account}});
+        let token = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(payload.to_string()));
+        let client = reqwest::Client::new();
+        let request =
+            build_chatgpt_request(&client, CHATGPT_RESPONSES_API_URL, "{}".into(), &token).unwrap();
+        assert_eq!(
+            request.headers().get("chatgpt-account-id").unwrap(),
+            account.as_str()
+        );
+        let request =
+            build_chatgpt_request(&client, CHATGPT_RESPONSES_API_URL, "{}".into(), "opaque")
+                .unwrap();
+        assert!(!request.headers().contains_key("chatgpt-account-id"));
+        let translated = ChatgptTranslator
+            .translate_request(
+                "responses",
+                &serde_json::json!({
+                    "input":[], "store":true, "stream":false, "max_output_tokens":128
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            translated.body,
+            serde_json::json!({
+                "input":[], "store":false, "stream":true, "instructions":""
+            })
+        );
     }
 
     #[test]

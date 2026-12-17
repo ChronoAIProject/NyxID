@@ -703,7 +703,9 @@ impl ResponseAdapter {
         }
         let body: Value = serde_json::from_slice(&self.json)
             .map_err(|_| invalid("Invalid native AI response"))?;
-        if body.get("error").is_some() {
+        if body.get("error").is_some_and(|error| {
+            self.protocol != InferenceWireProtocol::OpenaiResponses || !error.is_null()
+        }) {
             return Err(invalid("Native AI response failed"));
         }
         let translated = match self.protocol {

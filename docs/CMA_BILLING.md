@@ -149,9 +149,10 @@ expects the next revision at part `0` or the next part of the same revision
 with matching source ID and digest. The first usage event may repeat the
 opening's revision and part when the source ID and digest match. A boundary
 gap gives the event reason `source_gap`, keeps validation `pending` and stalls
-the stream's validated position. Validation can retry when source continuity
-is restored. A lower revision, or a different source ID or `source_digest`
-within the same revision, gives the event reason `invalid_evidence`. Validation
+the stream's validated position. Validation keeps retrying, but the event
+stays pending until the stored source evidence is repaired. A lower revision,
+or a different source ID or `source_digest` within the same revision, gives the
+event reason `invalid_evidence`. Validation
 marks the event `rejected` and stops automatic validation retries for that
 stream head. The check misses interior gaps within an event's `source_refs`.
 
@@ -162,11 +163,10 @@ by one. The event keeps the same set of `source_refs` and the original
 `source_digest`. Validation can accept a different `source_refs` set, such as
 a subset, if each submitted reference is proven by earlier validated
 non-correction evidence with the same `source_digest` and the other validation
-checks pass. Settlement detects the mismatch with the original application's
-source references, holds the correction with `PayloadConflict` and
-applies no adjustment, neither a debit nor a refund. A new completeness
-statement revision covers the correction and links to the previous statement
-through `previous_statement_digest`.
+checks pass. Settlement holds a correction whose source references differ from
+the original application's references with reason `lineage_invalid` and
+applies no adjustment. A new completeness statement revision covers the
+correction and links to the previous statement through `previous_statement_digest`.
 
 Every new epoch must list all streams for the account and service whose usage
 should be billed. Usage under an epoch that omits its stream stays held.
@@ -196,6 +196,20 @@ These rows preserve lineage evidence and are excluded from financial application
 counts. Corrections inherit the original shadow history and policy epoch. Later
 eligible facts continue through the worker. Schema 1 and measured evidence
 retain their existing shadow behavior.
+
+Each settlement call selects the oldest due validated event, breaking ties by
+receipt ID, and attempts one unfinished fact. It starts at the stored rotation
+hint and follows the event's `fact_id` order, wrapping once and skipping facts
+with a complete matching application triple. Each fact proves its own minute.
+A missing minute or a held debit can leave its siblings eligible, including a
+refund in the same correction. Success requeues the event immediately while
+facts remain. A failure requeues it immediately if fleet readiness still holds
+and an unfinished fact follows it in stored order. If readiness is lost after
+selection, the worker keeps the hint and backs off for five seconds. Failure at
+the highest unfinished index or before selection also backs off for five seconds.
+The event finishes only after every fact
+is complete. Its final status is applied if any fact was priced and shadow
+otherwise.
 
 The worker computes the signed net change `D` in cumulative base plus tax
 across all newly applied metric revisions of the fact. Replayed revisions
@@ -231,9 +245,9 @@ See [billing environment settings](ENV.md#billing-meter-and-lago-sink).
 
 ### Investigating held settlement
 
-A worker with hold-reason support stores the current fact's internal
+A worker with hold-reason support stores the latest failed attempt's internal
 `hold_reason` on each validated held event. It replaces the reason on a failed
-retry and clears it when the fact cursor advances or the event finishes. Writers
+attempt, retains it through nonterminal success, and clears it at completion. Writers
 without hold-reason support leave the field untouched. During a mixed rollout
 or after a rollback, a held row can show the previous fact's reason until a
 writer with support retries the event. If a writer without support finishes the
@@ -241,8 +255,10 @@ event, the terminal row can retain its last reason permanently. The
 validated/held query below excludes terminal rows.
 
 Each process logs the first hold and then at most one warning per reason every
-five minutes. Logs include the reason, fact index and any canonical stream and
-event IDs. Each reconciliation worker warns on the first application sweep
+five minutes. Logs include the reason and any canonical stream and event IDs.
+The worker includes the selected fact index when selection succeeded. A failure
+before selection, such as unavailable fleet readiness, has no index.
+Each reconciliation worker warns on the first application sweep
 failure and again if its text changes or five minutes elapse. The warning limit
 persists across successful application passes.
 Failed maintenance passes always warn. Public receipts expose financial status.
@@ -259,10 +275,11 @@ db.sandbox_usage_events_v1.aggregate([
 ])
 ```
 
-Use the same status filter and the selected reason to project only `stream_id`,
-`event_id`, `next_application_fact`, `hold_reason` and `next_attempt_at` for
-internal investigation. Match the receipt and inspect the epoch at the fact's
-original start or the pinned epoch for a correction.
+Use the same status filter and the selected reason to project `stream_id`,
+`event_id`, `hold_reason` and `next_attempt_at` for internal investigation.
+`next_application_fact` is a rotation hint. The warning log identifies the
+failed fact index when an attempt selected a fact. Match the receipt and inspect
+the epoch at the fact's original start or the pinned epoch for a correction.
 
 | Reason | What to check |
 | --- | --- |
@@ -270,7 +287,7 @@ original start or the pinned epoch for a correction.
 | `stream_missing` | Escalate an omitted historical stream to Billing and Finance. |
 | `namespace_mismatch` | Verify the selected epoch's producer namespace against the validated stream. |
 | `evidence_unproven` | Verify the stream fence's sequence and digest, and the completeness evidence. |
-| `lineage_invalid` | Verify the predecessor heads and applications, their epoch, and the original price and provider references. |
+| `lineage_invalid` | Check for partial or conflicting application rows for the current fact revision or a correction whose source references differ from the original application's. Verify predecessor heads and applications, their epoch, and the original price and provider references. |
 | `fleet_unready` | Restore strict fleet readiness and activation. |
 | `provider_unproven` | Check provider availability, the wallet and subscription binding, provider prices, and tax proof. |
 | `debit_ineligible` | Check rollout, entitlement, wallet standing, and available credits. |
@@ -676,9 +693,10 @@ after writing these units does not make rollback to old readers safe.
 Before enabling raw Sandbox debit, include all serving API processes, delivery
 and reconciliation workers, and provider balance writers sharing the database
 in the declared, drained fleet. Each process advertises
-`billing:sandbox-raw-finance-v1`. Raw financial work requires fresh
-observations matching the complete declared roster and durable capability
-activation. The first raw financial transaction writes the permanent
+`billing:sandbox-raw-finance-v2`. Keep debit disabled through drain and until
+fresh observations match the complete v2 roster and the capability is durably
+activated. Cursor rotation, shadow settlement, delivery and balance publication
+for marked wallets require this fleet evidence. The first raw financial transaction writes the permanent
 `sandbox_raw_financial_protocol_v1` floor. Refunds and net-zero facts with
 delivery components also establish the floor. Shadow-only applications stay
 below the financial floor.
@@ -686,13 +704,14 @@ below the financial floor.
 Raw activation requires verified enforcement by the reviewed release controller.
 The controller must run the primary, majority-read
 `scripts/mongodb/check-sandbox-usage-rollback.js` preflight before replacing
-any image with a candidate that lacks the raw financial capability. This
+any image with a candidate that lacks v2, including a v1 candidate. This
 includes automatic rollback and manual recovery. The controller uses reviewed
 candidate-build capability evidence and serializes this decision with raw
 financial activation. The preflight refuses on the durable floor, defensive
 raw financial data indicators, or unknown state. The refusal persists after
-either raw switch is turned off and after the delivery queue drains.
-No historical usage is backcharged.
+either raw switch is turned off and after the delivery queue drains. Keep debit
+disabled throughout a clean downgrade. Resume partially settled events under
+v2 with their existing evidence and floor. No historical usage is backcharged.
 
 The CMA lifecycle adapter is a separate required change: persist generation and
 owner intent, consume these receipts, fence provider `shutdownTime` to coverage,

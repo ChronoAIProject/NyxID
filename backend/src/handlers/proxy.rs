@@ -4422,6 +4422,9 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<crate::services::assistant_platform_model::own::Dispatch>()
         .cloned();
+    let personal_chatgpt = personal_model
+        .as_ref()
+        .is_some_and(|p| p.bound.is_chatgpt());
     let exact_transfer = request
         .extensions()
         .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
@@ -5412,6 +5415,7 @@ async fn execute_resolved_proxy_inner<'a>(
         let mut permission_method = method_str.as_str();
         let mut permission_headers = all_headers.clone();
         if target.service.slug == "llm-openai-codex"
+            && !personal_chatgpt
             && !is_pool_attempt
             && target.target_id.is_none()
             && is_codex_transport_path(path)
@@ -6093,6 +6097,22 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     }
     target.require_credential_materialized()?;
+
+    if personal_chatgpt {
+        // Use the exact connection and its refreshed bearer. The legacy
+        // gateway transport uses delegated provider credentials instead.
+        if target.auth_method != "bearer"
+            || target.credential.is_empty()
+            || !chatgpt_translator::subscription_endpoint(&target.base_url)
+        {
+            return Err(AppError::AssistantModelUnavailable);
+        }
+        extra_outbound_headers.push(("originator".into(), "codex_cli_rs".into()));
+        extra_outbound_headers.push(("user-agent".into(), chatgpt_translator::codex_user_agent()));
+        if let Some(account) = chatgpt_translator::account_id(&target.credential) {
+            extra_outbound_headers.push(("chatgpt-account-id".into(), account));
+        }
+    }
 
     // Ornn's server-marked lookup supplies a membership capability. Node
     // WebSocket handshakes do not take a caller credential.
@@ -7974,6 +7994,7 @@ async fn execute_resolved_proxy_inner<'a>(
             let is_codex = target.service.slug == "llm-openai-codex";
 
             if is_codex
+                && !personal_chatgpt
                 && !is_pool_attempt
                 && target.target_id.is_none()
                 && is_codex_transport_path(path)

@@ -729,6 +729,15 @@ impl PlatformAdapter for WhatsAppAdapter {
         }
     }
 
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        crate::services::channel_delivery_service::valid_message_id(event)
+            .then_some(("whatsapp-inbound", event))
+    }
+
     fn platform_id(&self) -> &str {
         "whatsapp"
     }

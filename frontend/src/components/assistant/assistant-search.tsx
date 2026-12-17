@@ -175,7 +175,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
     .slice(0, typing ? RECENT_LIMIT : RECENT_PREVIEW)
     .map((chat) => ({
       id: `chat:${chat.id}`,
-      label: chat.title || "New conversation",
+      label: chat.title || translateUi("New conversation"),
       icon: MessageCircle,
       hint: chat.agent ? agentNames.get(chat.agent.id) : undefined,
       keywords: chat.agent ? [agentNames.get(chat.agent.id) ?? ""] : [],
@@ -187,7 +187,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           id: `agent:${agent.id}`,
           label: agentTitle(agent),
           icon: Bot,
-          hint: agent.kind === "nyxbot" ? "NyxBot" : "Specialist",
+          hint: agent.kind === "nyxbot" ? "NyxBot" : translateUi("Specialist"),
           keywords: [agent.name, "agent"],
           run: () => go("/assistant", agent.can_use === false ? { agent: agent.id, details: "overview" } : { agent: agent.id }),
         })),
@@ -195,23 +195,23 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
           id: `group:${group.id}`,
           label: group.name,
           icon: Users,
-          hint: "Group",
+          hint: translateUi("Group"),
           keywords: ["group", "crew"],
           run: () => go("/assistant", { g: group.id }),
         })),
       ]
     : [];
   const pages: Entry[] = [
-    { id: "page:home", label: "Home", icon: House, run: () => go("/assistant") },
+    { id: "page:home", label: translateUi("Home"), icon: House, run: () => go("/assistant") },
     { id: "page:learn", label: translateUi("Learn"), icon: BookOpen, keywords: ["templates"], run: () => go("/assistant/learn") },
-    { id: "page:plugins", label: "Plugins", icon: LayoutGrid, run: () => go("/assistant/plugins") },
-    { id: "page:approvals", label: "Approvals", icon: ShieldCheck, run: () => go("/assistant/approvals") },
-    { id: "page:automations", label: "Automations", icon: CalendarClock, keywords: ["schedule", "webhook", "trigger"], run: () => go("/assistant/automations") },
-    { id: "page:machines", label: "Machines", icon: Monitor, keywords: ["node", "computer"], run: () => go("/assistant/machines") },
+    { id: "page:plugins", label: translateUi("Plugins"), icon: LayoutGrid, run: () => go("/assistant/plugins") },
+    { id: "page:approvals", label: translateUi("Approvals"), icon: ShieldCheck, run: () => go("/assistant/approvals") },
+    { id: "page:automations", label: translateUi("Automations"), icon: CalendarClock, keywords: ["schedule", "webhook", "trigger"], run: () => go("/assistant/automations") },
+    { id: "page:machines", label: translateUi("Machines"), icon: Monitor, keywords: ["node", "computer"], run: () => go("/assistant/machines") },
     ...(cmaEnabled && searchingForSandboxes
       ? [{ id: "page:sandboxes", label: sandboxLabel, icon: Box, keywords: ["sandboxes"], run: () => go("/assistant/sandboxes") }]
       : []),
-    { id: "page:logins", label: "Saved logins", icon: KeyRound, keywords: ["password", "machine"], run: () => go("/assistant/machines", { tab: "logins" }) },
+    { id: "page:logins", label: translateUi("Saved logins"), icon: KeyRound, keywords: ["password", "machine"], run: () => go("/assistant/machines", { tab: "logins" }) },
   ];
   const settings: Entry[] = [
     { id: "settings", label: translateUi("Account Settings"), icon: Settings, run: () => panel("settings") },
@@ -220,7 +220,7 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       keywords: accountSettingsSearchTerms(section), run: () => panel("settings", { panelTab: section }),
     })),
     ...(nyxagentEnabled
-      ? [{ id: "nyxbot", label: "NyxBot settings", icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") },
+      ? [{ id: "nyxbot", label: translateUi("NyxBot settings"), icon: Settings2, keywords: ["access mode", "channels", "bots"], run: () => panel("nyxbot") },
           ...NYXBOT_SETTINGS_SECTIONS
             .filter(section => (section !== "channels/adapters" || adaptersEnabled) && (section !== "notifications" || notificationsEnabled) && (section !== "tasks/organizations" || orgAgentsEnabled))
             .map(section => ({
@@ -236,13 +236,13 @@ function SearchCommand({ onDone }: { readonly onDone: () => void }) {
       id: `billing:${section}`, label: translateUi(BILLING_SECTION_TITLES[section]), hint: translateUi("Billing & Usage"), icon: section.startsWith("usage") ? ChartNoAxesCombined : WalletCards,
       keywords: billingSearchTerms(section), run: () => panel("billing", { panelTab: section.startsWith("usage") ? "usage" : "billing", panelSection: section.includes("/") ? section : undefined }),
     })) : []),
-    { id: "notifications", label: "Notification settings", icon: Bell, keywords: ["approvals", "push", "telegram"], run: () => panel("settings", { panelTab: "notifications" }) },
-    { id: "studio", label: "Open Studio", icon: SlidersHorizontal, keywords: ["dashboard"], run: () => go("/dashboard") },
+    { id: "notifications", label: translateUi("Notification settings"), icon: Bell, keywords: ["approvals", "push", "telegram"], run: () => panel("settings", { panelTab: "notifications" }) },
+    { id: "studio", label: translateUi("Open Studio"), icon: SlidersHorizontal, keywords: ["dashboard"], run: () => go("/dashboard") },
   ];
   const appearance: Entry[] = [
-    { id: "theme:light", label: "Theme: Light", icon: Sun, keywords: ["appearance", "mode"], run: () => theme("light") },
-    { id: "theme:dark", label: "Theme: Dark", icon: Moon, keywords: ["appearance", "mode"], run: () => theme("dark") },
-    { id: "theme:system", label: "Theme: System", icon: SunMoon, keywords: ["appearance", "mode", "auto"], run: () => theme("system") },
+    { id: "theme:light", label: translateUi("Theme: Light"), icon: Sun, keywords: ["appearance", "mode"], run: () => theme("light") },
+    { id: "theme:dark", label: translateUi("Theme: Dark"), icon: Moon, keywords: ["appearance", "mode"], run: () => theme("dark") },
+    { id: "theme:system", label: translateUi("Theme: System"), icon: SunMoon, keywords: ["appearance", "mode", "auto"], run: () => theme("system") },
   ];
 
   return (

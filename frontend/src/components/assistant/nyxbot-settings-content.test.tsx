@@ -24,6 +24,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
@@ -750,7 +751,9 @@ it("saves dirty General and Automation forms in order through one bar with indep
   );
 });
 
-it("keeps failed General changes dirty while Automation preferences succeed", async () => {
+it("names the failed section and retries only that draft when automation preferences succeed", async () => {
+  const success = vi.spyOn(toast, "success");
+  const error = vi.spyOn(toast, "error");
   settings.timezone = "UTC";
   const user = renderPage("tasks");
   const live = await screen.findByRole("spinbutton", {
@@ -765,6 +768,8 @@ it("keeps failed General changes dirty while Automation preferences succeed", as
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   await waitFor(() => expect(writes).toHaveLength(2));
+  expect(success).toHaveBeenCalledWith("Saved automation preferences");
+  expect(error).toHaveBeenCalledWith("Could not save Tasks & specialists");
   await go("tasks");
   expect(await screen.findByRole("alert")).toHaveTextContent("NyxBot is temporarily unavailable");
   await go("automations");
@@ -776,6 +781,11 @@ it("keeps failed General changes dirty while Automation preferences succeed", as
   saveError = false;
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
+  expect(writes.map((write) => write.body)).toEqual([
+    { max_live_subagents: 12 },
+    { trigger_runs_per_hour: 4 },
+    { max_live_subagents: 12 },
+  ]);
   await waitFor(() =>
     expect(
       screen.queryByRole("region", { name: "Unsaved changes" }),

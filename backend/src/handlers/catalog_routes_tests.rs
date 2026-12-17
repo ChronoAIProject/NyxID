@@ -281,6 +281,50 @@ async fn catalog_cursor_walk_matches_legacy_shape_and_live_grants() {
 }
 
 #[tokio::test]
+async fn chatgpt_subscription_models_only_respects_catalog_edits() {
+    let Some(f) = Fixture::new("chatgpt_subscription_models_only").await else {
+        return;
+    };
+    let auth = headers(&f.key(KeySpec::default()).await.full_key, false);
+    let mut service = browse_service("llm-openai-codex", "ChatGPT subscription");
+    service.service_category = "internal".into();
+    let db = &f.state.db;
+    let rows = db.collection::<DownstreamService>(CATALOG);
+    rows.insert_one(&service).await.unwrap();
+    crate::services::inference_service::backfill(db)
+        .await
+        .unwrap();
+    let (status, page) = get(&f, "/api/v1/catalog?models_only=true", &auth).await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = &page["entries"][0];
+    assert_eq!(entry["slug"], service.slug);
+    assert_eq!(entry["inference"]["binding"], "user");
+    assert_eq!(entry["inference"]["wire_protocol"], "openai_responses");
+    assert_eq!(entry["inference"]["accepts_own_keys"], true);
+    assert_ne!(entry["inference"]["model_list"], true);
+
+    for inference in [
+        None,
+        crate::services::inference_service::default_inference("llm-xai"),
+    ] {
+        service.inference_admin_modified = true;
+        service.inference = inference;
+        rows.replace_one(doc! {"_id":&service.id}, &service)
+            .await
+            .unwrap();
+        crate::services::inference_service::backfill(db)
+            .await
+            .unwrap();
+        let stored = rows
+            .find_one(doc! {"_id":&service.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.inference, service.inference);
+    }
+}
+
+#[tokio::test]
 async fn catalog_search_literal_fields_and_picker_filters() {
     let Some(f) = Fixture::new("catalog_search_literal").await else {
         return;
