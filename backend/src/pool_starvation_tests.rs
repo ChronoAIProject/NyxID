@@ -7,6 +7,85 @@ use mongodb::{
 use std::time::Duration;
 
 #[tokio::test]
+async fn idle_drain_drops_pending_handover_before_single_connection_cleanup() {
+    use crate::services::shutdown::{Release, drain::Drain, signals::Signals};
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use tokio::{net::TcpListener, sync::Notify, time::timeout};
+
+    let fixture = crate::test_utils::connect_transaction_test_database("idle_handover").await;
+    let mut options = ClientOptions::parse(std::env::var("NYXID_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    options.max_pool_size = Some(1);
+    let started = std::sync::Arc::new(Notify::new());
+    let notify = started.clone();
+    let nodes = crate::models::node::COLLECTION_NAME;
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(e) = event
+            && e.command.get_str("update") == Ok(nodes)
+        {
+            notify.notify_one();
+        }
+    }));
+    let db = Client::with_options(options)
+        .unwrap()
+        .database(fixture.name());
+    let state = crate::test_utils::test_app_state(db);
+    let identity = &state.replica_identity;
+    let rows = fixture.collection::<Document>(nodes);
+    rows.insert_one(doc! {"_id":"node", "connection_owner":{
+        "generation_id": &identity.generation_id, "instance_name": &identity.instance_name
+    }})
+    .await
+    .unwrap();
+    // Hold a conflicting write on another client until shutdown finishes.
+    let mut lock = fixture.client().start_session().await.unwrap();
+    lock.start_transaction().await.unwrap();
+    rows.update_one(doc! {"_id":"node"}, doc! {"$set":{"locked":true}})
+        .session(&mut lock)
+        .await
+        .unwrap();
+    let claims = fixture.collection::<Document>("shutdown_claims");
+    claims
+        .insert_one(doc! {"_id":"claim", "held":true})
+        .await
+        .unwrap();
+    let _ticket = state.shutdown.register_release(Release {
+        safe_after_stop: true,
+        db: state.db.clone(),
+        collection: "shutdown_claims",
+        filter: doc! {"_id":"claim"},
+        update: doc! {"$set":{"held":false}},
+    });
+    let mut servers = crate::shutdown_servers::Servers::new(
+        state.shutdown.clone(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        axum::Router::new(),
+        axum::Router::new(),
+    );
+    let mut signals = Signals::new().unwrap();
+    let discord = tokio_util::sync::CancellationToken::new();
+    let request = state.shutdown.request();
+    let drain = Drain::begin(&state, crate::db::RESTART_DRAIN, crate::POOL_RESTART).unwrap();
+    let finish = crate::finish_serving(&state, &drain, &mut servers, &mut signals, &discord);
+    let idle = async {
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("handover dispatched");
+        drop(request);
+    };
+    tokio::join!(Box::pin(finish), idle);
+    lock.abort_transaction().await.unwrap();
+    let released = claims.count_documents(doc! {"held":false}).await.unwrap();
+    fixture.drop().await.unwrap();
+    assert_eq!(
+        released, 1,
+        "handover retained the only socket during cleanup"
+    );
+}
+
+#[tokio::test]
 async fn saturated_pool_bounds_public_config_and_live_authority() {
     use crate::{handlers::health, services::oauth_token_authority_service::load_delegation};
     use axum::extract::State;
@@ -31,9 +110,11 @@ async fn saturated_pool_bounds_public_config_and_live_authority() {
                 .unwrap(),
         )
     };
+    // The detector writes its lease in this database. Keep those events out of both streams.
+    let watched = db.collection::<Document>("watched");
     let mut watchers = tokio::task::JoinSet::new();
     for _ in 0..2 {
-        let mut stream = db
+        let mut stream = watched
             .watch()
             .max_await_time(Duration::from_secs(60))
             .await

@@ -2273,61 +2273,13 @@ async fn server_run(cli: Cli) {
         && let Some(drain) =
             services::shutdown::drain::Drain::begin(&shutdown_state, budget, signal)
     {
-        use services::shutdown::drain::End;
-        // Keep the configured timeout a hard exit budget. Short budgets reserve
-        // ten percent; ordinary budgets reserve at most five seconds.
-        let reserve = drain.cleanup_reserve();
-        let work_deadline = drain.work_deadline();
-        // A peer with a failed connect can distinguish a graceful handover of
-        // a legacy socket from a crash with an unstealable live lease.
-        let identity = shutdown_state.replica_identity.clone();
-        let db = shutdown_state.db.clone();
-        let handover = async move {
-            let _ = db.collection::<mongodb::bson::Document>(models::node::COLLECTION_NAME)
-                .update_many(mongodb::bson::doc! { "connection_owner.generation_id": &identity.generation_id, "connection_owner.instance_name": &identity.instance_name },
-                    mongodb::bson::doc! { "$set": { "connection_owner.handover_pending": true } }).await;
-        };
-        let announce = async {
-            if signal == POOL_RESTART {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handover).await;
-            } else {
-                handover.await;
-            }
-        };
-        let finish = async {
-            tokio::pin!(announce);
-            let mut announced = false;
-            let end = loop {
-                let end = tokio::select! {
-                    () = &mut announce, if !announced => { announced = true; continue; }
-                    () = servers.failed() => End::ListenerFailure,
-                    end = drain.wait(&shutdown_state, work_deadline, signals.next()) => end,
-                };
-                if end != End::Idle {
-                    break end;
-                }
-                let idle = tokio::select! {
-                    biased;
-                    signal = signals.next() => break drain.second_signal(signal),
-                    () = tokio::time::sleep_until(work_deadline) => break End::Deadline,
-                    idle = servers.finish_idle() => idle,
-                };
-                if idle {
-                    break End::Idle;
-                }
-                servers.resume();
-            };
-            servers.quiesce();
-            let cleanup_deadline = drain.deadline.min(tokio::time::Instant::now() + reserve);
-            finish_shutdown(
-                &shutdown_state,
-                &drain,
-                end,
-                &discord_shutdown,
-                cleanup_deadline,
-            )
-            .await;
-        };
+        let finish = finish_serving(
+            &shutdown_state,
+            &drain,
+            &mut servers,
+            &mut signals,
+            &discord_shutdown,
+        );
         let cleanup = async {
             tokio::select! {
                 biased;
@@ -2384,6 +2336,71 @@ pub(crate) async fn settle_shutdown_turns(
 }
 
 const POOL_RESTART: &str = "mongodb_pool_saturation";
+
+async fn finish_serving(
+    shutdown_state: &AppState,
+    drain: &services::shutdown::drain::Drain,
+    servers: &mut shutdown_servers::Servers,
+    signals: &mut services::shutdown::signals::Signals,
+    discord_shutdown: &tokio_util::sync::CancellationToken,
+) {
+    use services::shutdown::drain::End;
+    // Keep the configured timeout a hard exit budget. Short budgets reserve
+    // ten percent; ordinary budgets reserve at most five seconds.
+    let reserve = drain.cleanup_reserve();
+    let work_deadline = drain.work_deadline();
+    // A peer with a failed connect can distinguish a graceful handover of
+    // a legacy socket from a crash with an unstealable live lease.
+    let identity = shutdown_state.replica_identity.clone();
+    let db = shutdown_state.db.clone();
+    let handover = async move {
+        let _ = db.collection::<mongodb::bson::Document>(models::node::COLLECTION_NAME)
+                .update_many(mongodb::bson::doc! { "connection_owner.generation_id": &identity.generation_id, "connection_owner.instance_name": &identity.instance_name },
+                    mongodb::bson::doc! { "$set": { "connection_owner.handover_pending": true } }).await;
+    };
+    let announce = async {
+        if drain.signal == POOL_RESTART {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handover).await;
+        } else {
+            handover.await;
+        }
+    };
+    // Drop a pending handover before cleanup needs the same pool's only socket.
+    let end = {
+        tokio::pin!(announce);
+        let mut announced = false;
+        loop {
+            let end = tokio::select! {
+                () = &mut announce, if !announced => { announced = true; continue; }
+                () = servers.failed() => End::ListenerFailure,
+                end = drain.wait(shutdown_state, work_deadline, signals.next()) => end,
+            };
+            if end != End::Idle {
+                break end;
+            }
+            let idle = tokio::select! {
+                biased;
+                signal = signals.next() => break drain.second_signal(signal),
+                () = tokio::time::sleep_until(work_deadline) => break End::Deadline,
+                idle = servers.finish_idle() => idle,
+            };
+            if idle {
+                break End::Idle;
+            }
+            servers.resume();
+        }
+    };
+    servers.quiesce();
+    let cleanup_deadline = drain.deadline.min(tokio::time::Instant::now() + reserve);
+    finish_shutdown(
+        shutdown_state,
+        drain,
+        end,
+        discord_shutdown,
+        cleanup_deadline,
+    )
+    .await;
+}
 
 async fn finish_shutdown(
     state: &AppState,

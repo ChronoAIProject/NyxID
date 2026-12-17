@@ -11,8 +11,10 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 const RESTART_AFTER: Duration = Duration::from_secs(60);
-pub(crate) const RESTART_DRAIN: Duration = Duration::from_secs(30);
+pub(crate) const RESTART_DRAIN: Duration = Duration::from_secs(180);
 const LEASE_TTL: Duration = Duration::from_secs(600);
+// Allow for the renewal response and final shared ping before draining.
+const _: () = assert!(2 * PROBE_BUDGET.as_secs() + RESTART_DRAIN.as_secs() < LEASE_TTL.as_secs());
 const LEASE: &str = "mongodb:pool_restart";
 
 tokio::task_local! {
@@ -512,7 +514,11 @@ mod tests {
         })
         .await;
         assert_eq!(exit, 1);
-        assert_eq!(drain.started.elapsed(), Duration::from_secs(30));
+        assert_eq!(drain.started.elapsed(), Duration::from_secs(180));
+        assert_eq!(
+            drain.work_deadline() - drain.started,
+            Duration::from_secs(175)
+        );
     }
 
     #[tokio::test]
