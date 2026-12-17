@@ -16,7 +16,7 @@ permissions:
 
 env:
   # The execution matrix below must contain exactly SHARD_COUNT shards.
-  SHARD_COUNT: 8
+  SHARD_COUNT: 19
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -Dwarnings
   # The eight-commit replay favors non-incremental archives on 16 GiB runners.
@@ -182,7 +182,7 @@ jobs:
       fail-fast: false
       matrix:
         # Must agree with SHARD_COUNT; partitioning and verification share it.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
@@ -293,43 +293,18 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-1
-          path: results/shard-1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-2
-          path: results/shard-2
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-3
-          path: results/shard-3
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-4
-          path: results/shard-4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-5
-          path: results/shard-5
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-6
-          path: results/shard-6
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-7
-          path: results/shard-7
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
-        with:
-          name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-8
-          path: results/shard-8
+          pattern: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-*
+          path: results
+          merge-multiple: false
+      - name: Normalize shard evidence directories
+        env:
+          PREFIX: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}
+        run: |
+          mkdir -p results
+          shopt -s nullglob
+          for dir in results/"$PREFIX"-shard-*; do
+            mv -- "$dir" "results/${dir#results/"$PREFIX"-}"
+          done
       - name: Summarize available shard evidence
         if: always()
         run: >-
@@ -398,14 +373,13 @@ jobs:
       - name: Identify coverage measurement inputs
         if: inputs.coverage
         id: coverage-identity
-        run: >-
-          python3 .github/scripts/coverage_identity.py --require-identities
-          build-identity.json results/shard-1/identity.json
-          results/shard-2/identity.json results/shard-3/identity.json
-          results/shard-4/identity.json results/shard-5/identity.json
-          results/shard-6/identity.json results/shard-7/identity.json
-          results/shard-8/identity.json
-          --record coverage-backend.identity.json
+        run: |
+          identities=(build-identity.json)
+          for ((i = 1; i <= SHARD_COUNT; i++)); do
+            identities+=("results/shard-$i/identity.json")
+          done
+          python3 .github/scripts/coverage_identity.py --require-identities \
+            "${identities[@]}" --record coverage-backend.identity.json
       - name: Prepare reusable base report
         if: inputs.coverage && github.event_name != 'pull_request'
         run: cp coverage-backend.raw.json coverage-backend.base.json

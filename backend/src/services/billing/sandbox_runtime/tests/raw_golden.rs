@@ -104,7 +104,7 @@ struct Observations {
     refresh_calls: u64,
 }
 
-async fn run_case(f: &Fixture, case: Case) {
+async fn run_case(f: &Fixture, mounted: &Router<crate::AppState>, case: Case) {
     let clock = case.clock_ms.parse().unwrap();
     let page_size = match case.initial_state["cursor_pattern"]["page_count_under_test"].as_u64() {
         Some(8) => 64,
@@ -120,13 +120,13 @@ async fn run_case(f: &Fixture, case: Case) {
             Cell::new(clock),
             OWNER_MAPPING.scope(
                 RefCell::new(None),
-                CURSOR_PAGE_SIZE.scope(page_size, run_mounted(f, case)),
+                CURSOR_PAGE_SIZE.scope(page_size, run_mounted(f, mounted, case)),
             ),
         )
         .await;
 }
 
-async fn run_mounted(f: &Fixture, case: Case) {
+async fn run_mounted(f: &Fixture, mounted: &Router<crate::AppState>, case: Case) {
     let mapping = case.auth.owner_mapping.map(Mapping::owner);
     state::set_mapping(f, mapping).await;
     let mut fixture = Configurable::new(f).await;
@@ -176,8 +176,7 @@ async fn run_mounted(f: &Fixture, case: Case) {
         authority: &case.auth.credential,
     };
     let expired = fixture.sign(f, &actor, &scopes, -3600).await;
-    let (_, mounted) = crate::routes::build_router();
-    let router = mounted.with_state(fixture.state.clone());
+    let router = mounted.clone().with_state(fixture.state.clone());
     let mut observations = Observations::default();
     state::prepare_cursor(
         f,
@@ -255,6 +254,8 @@ async fn golden_c0_c3_execute_against_mounted_router() {
     use futures::FutureExt;
 
     let f = fixture("sandbox_golden_http").await;
+    // The route table is fixed. Bind each scenario's own configured state.
+    let (_, mounted) = crate::routes::build_router();
     let inventory: Inventory = serde_json::from_slice(&file("CASES.json")).unwrap();
     let mut failure_ids = Vec::new();
     let mut scenario_count = 0;
@@ -267,7 +268,7 @@ async fn golden_c0_c3_execute_against_mounted_router() {
         scenario_count += 1;
         step_count += case.steps.len();
         let id = case.id.clone();
-        if std::panic::AssertUnwindSafe(run_case(&f, case))
+        if std::panic::AssertUnwindSafe(run_case(&f, &mounted, case))
             .catch_unwind()
             .await
             .is_err()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::nyxbot_gateway_service::TEST_REPLY_TIMEOUT;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -266,45 +267,49 @@ fn faults() -> Vec<(&'static str, ResponseKind, &'static str, Option<i32>)> {
 
 #[tokio::test]
 async fn gateway_reask_transport_matrix_confirms_one_identical_platform_message() {
-    Box::pin(async {
-        for (name, fault, failure, http_status) in faults() {
-            let f = prepared(&format!("reask_confirm_{name}")).await;
-            let server = gateway(&f, vec![fault, CONFIRMED]).await;
-            late_delivery::process(&f.state, &f.event.id).await;
-            let wait = wait_row(&f).await;
-            assert_eq!(wait.get_i32("version"), Ok(2));
-            assert_eq!(wait.get_bool("pending"), Ok(true));
-            let observation = wait.get_document("observation").unwrap();
-            assert_eq!(observation.get_str("failure"), Ok(failure));
-            assert_eq!(observation.get_i32("status").ok(), http_status);
-            assert!(outcomes(&f).await.is_empty());
-            assert_eq!(provider(&f).await, "started");
-            let advice = health(&f).await;
-            assert_eq!(advice.action, "gateway");
-            assert!(advice.text.contains("still trying"));
-            assert!(!advice.text.contains("accepted"));
-            due(&f).await;
-            let (a, b) = tokio::join!(
-                late_delivery::sweep(&f.state),
-                late_delivery::sweep(&f.state)
-            );
-            a.unwrap();
-            b.unwrap();
-            assert_eq!(status(&f).await, "sent");
-            assert_eq!(provider(&f).await, "confirmed");
-            server.assert_one_message(2);
-            let audits = outcomes(&f).await;
-            assert_eq!(audits.len(), 1);
-            assert!(!audits[0].to_string().contains("Useful answer"));
-            assert!(!audits[0].to_string().contains("cmaeg1.rt"));
-        }
-    })
-    .await;
+    TEST_REPLY_TIMEOUT
+        .scope(
+            Duration::from_secs(1),
+            Box::pin(async {
+                for (name, fault, failure, http_status) in faults() {
+                    let f = prepared(&format!("reask_confirm_{name}")).await;
+                    let server = gateway(&f, vec![fault, CONFIRMED]).await;
+                    late_delivery::process(&f.state, &f.event.id).await;
+                    let wait = wait_row(&f).await;
+                    assert_eq!(wait.get_i32("version"), Ok(2));
+                    assert_eq!(wait.get_bool("pending"), Ok(true));
+                    let observation = wait.get_document("observation").unwrap();
+                    assert_eq!(observation.get_str("failure"), Ok(failure));
+                    assert_eq!(observation.get_i32("status").ok(), http_status);
+                    assert!(outcomes(&f).await.is_empty());
+                    assert_eq!(provider(&f).await, "started");
+                    let advice = health(&f).await;
+                    assert_eq!(advice.action, "gateway");
+                    assert!(advice.text.contains("still trying"));
+                    assert!(!advice.text.contains("accepted"));
+                    due(&f).await;
+                    let (a, b) = tokio::join!(
+                        late_delivery::sweep(&f.state),
+                        late_delivery::sweep(&f.state)
+                    );
+                    a.unwrap();
+                    b.unwrap();
+                    assert_eq!(status(&f).await, "sent");
+                    assert_eq!(provider(&f).await, "confirmed");
+                    server.assert_one_message(2);
+                    let audits = outcomes(&f).await;
+                    assert_eq!(audits.len(), 1);
+                    assert!(!audits[0].to_string().contains("Useful answer"));
+                    assert!(!audits[0].to_string().contains("cmaeg1.rt"));
+                }
+            }),
+        )
+        .await;
 }
 
 #[tokio::test]
 async fn gateway_reask_transport_matrix_expires_with_truthful_health_and_lookup() {
-    Box::pin(async {
+    TEST_REPLY_TIMEOUT.scope(Duration::from_secs(1), Box::pin(async {
         for (name, fault, failure, _) in faults() {
             let f = prepared(&format!("reask_expire_{name}")).await;
             let server = gateway(&f, vec![fault]).await;
@@ -332,7 +337,7 @@ async fn gateway_reask_transport_matrix_expires_with_truthful_health_and_lookup(
             assert!(metadata.contains(failure));
             assert_eq!(audits[0].get_document("event_data").unwrap().get_bool("gateway_admitted"), Ok(false));
         }
-    }).await;
+    })).await;
 }
 
 #[tokio::test]
