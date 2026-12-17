@@ -74,6 +74,7 @@ jobs:
           labels: |
             org.opencontainers.image.title=nyxid-${{ matrix.component }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
           build-args: |
             NYXID_GIT_HASH=${{ steps.image.outputs.hash }}
@@ -86,6 +87,28 @@ jobs:
             type=registry,ref=${{ steps.image.outputs.repo }}:buildcache-linux-amd64
           cache-to: type=registry,ref=${{ steps.image.outputs.repo }}:buildcache-dev-linux-amd64,mode=max,ignore-error=true
           provenance: false
+
+      # Bind the digest to this push attempt without trusting a mutable tag.
+      - name: Record backend digest
+        if: matrix.component == 'backend' && github.event_name == 'push'
+        id: record
+        continue-on-error: true
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          echo "$DIGEST" > "$RUNNER_TEMP/backend.digest"
+          echo "hash=${DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
+
+      - name: Save backend digest for main
+        if: steps.record.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dev-backend-${{ github.run_attempt }}-${{ steps.record.outputs.hash }}
+          path: ${{ runner.temp }}/backend.digest
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Promote the current dev tip
         env:

@@ -1,4 +1,4 @@
-"""Deploy SHA-tagged backend and frontend images through the NyxID proxy."""
+"""Deploy backend and frontend images through the NyxID proxy."""
 
 import argparse
 from dataclasses import dataclass
@@ -387,11 +387,18 @@ class Rollout:
         try:
             if not re.fullmatch(r"[0-9a-f]{40}", sha):
                 raise DeployError(f"expected the full {self.target.branch} commit SHA")
+            digests = {}
+            if self.target.name == "production":
+                digests = {role: os.getenv(role.upper() + "_DEPLOY_DIGEST", "")
+                           for role in ("backend", "frontend")}
+                if len(set(digests.values())) != 2 or not all(
+                        re.fullmatch(DIGEST, value) for value in digests.values()):
+                    raise DeployError("expected two distinct attested amd64 image digests")
             current, observed = self.check_pair(sha)
             self.stage = "authenticate"
             self.login(client_id, secret)
-            digests = {}
-            if os.getenv("NYXID_PIN_CHECK_IMAGES") == "true" and not any(current.values()):
+            if (self.target.name == "staging" and os.getenv("NYXID_PIN_CHECK_IMAGES") == "true"
+                    and not any(current.values())):
                 digests = published_digests(self.target.branch, sha)
                 if not digests:
                     print("::notice::Image digests unavailable. This rollout cannot become a rollback baseline.")

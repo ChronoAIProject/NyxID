@@ -5,10 +5,10 @@ name: Publish Images
 #   - every push to `main`             -> tags: main, main-<sha>, edge
 #   - every pushed tag matching v*.*.* -> tags: <version>, <major>.<minor>, <major>, latest
 #
-# Components: backend, frontend, node-agent, nyxid-node-machine.
+# Components: backend, frontend, node-agent, nyxid-node-machine, nyxid-machine-updater.
 # mcp-proxy is intentionally excluded (source not yet in repo).
 #
-# Build strategy: native runner matrix (no QEMU). The `build` job fans out
+# Build strategy: native runner matrices (no QEMU). The two build jobs fan out
 # across (component x platform), with linux/arm64 jobs running on
 # ubuntu-24.04-arm for native speed. Each build pushes by digest only; the
 # `merge` job then creates the multi-arch manifest list with the real tags.
@@ -143,6 +143,75 @@ jobs:
   # Each image is pushed by digest only. Backend buildcache-* references may
   # update during builds; release tags wait for both the builds and the CI gate.
   # ---------------------------------------------------------------------------
+  # Each leg sets only its own output after signing and verification.
+  build-amd64:
+    needs: frontend-identity
+    name: Build ${{ matrix.component }} (${{ matrix.platform }})
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      backend: ${{ steps.verified.outputs.backend }}
+      frontend: ${{ steps.verified.outputs.frontend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64]
+        component: [backend, frontend]
+        include:
+          - component: backend
+            file: backend/Dockerfile
+            cargo_build_args: CARGO_BUILD_JOBS=4
+          - component: frontend
+            file: frontend/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ matrix.component == 'backend' && 2 || 1 }}
+
+      - name: Verify packaged PDF renderer on native architecture
+        if: matrix.component == 'backend'
+        timeout-minutes: 10
+        run: python3 scripts/check-pdf-renderer.py --platform '${{ matrix.platform }}'
+
+      - name: Prepare backend image memory reserve
+        if: matrix.component == 'backend'
+        timeout-minutes: 5
+        run: bash .github/scripts/prepare-backend-runner.sh
+
+      - name: Build and push by digest
+        id: published
+        uses: ./.github/scripts/build-platform
+        with:
+          component: ${{ matrix.component }}
+          platform: ${{ matrix.platform }}
+          file: ${{ matrix.file }}
+          build-args: |
+            CRASH_ARTIFACT_ID=${{ needs.frontend-identity.outputs.artifact_id }}
+            ${{ matrix.cargo_build_args }}
+          crash-artifacts-sentry: ${{ matrix.component == 'frontend' && matrix.platform == 'linux/amd64' && secrets.CRASH_ARTIFACTS_SENTRY || '' }}
+
+      - name: Attest published image digest
+        id: attest
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-name: ${{ steps.published.outputs.image }}
+          subject-digest: ${{ steps.published.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify attested amd64 manifest
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT: ${{ matrix.component }}
+          DIGEST: ${{ steps.published.outputs.digest }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: python3 .github/scripts/production_images.py
+
   build:
     needs: frontend-identity
     name: Build ${{ matrix.component }} (${{ matrix.platform }})
@@ -152,6 +221,11 @@ jobs:
       matrix:
         component: [backend, frontend, node-agent, nyxid-node-machine, nyxid-machine-updater]
         platform: [linux/amd64, linux/arm64]
+        exclude:
+          - component: backend
+            platform: linux/amd64
+          - component: frontend
+            platform: linux/amd64
         include:
           - platform: linux/amd64
             runner: ubuntu-24.04
@@ -160,7 +234,6 @@ jobs:
             runner: ubuntu-24.04-arm
             platform_pair: linux-arm64
           - component: backend
-            context: .
             file: backend/Dockerfile
             # The dependency layer defaults to two jobs; the final server
             # compile uses four native vCPUs on both release runners.
@@ -169,16 +242,12 @@ jobs:
             # Repo-root context (not frontend/): the frontend image needs the
             # docs source at docs/site, read by the vite docs-sync publish-gate
             # at build time, which lives outside frontend/. See frontend/Dockerfile.
-            context: .
             file: frontend/Dockerfile
           - component: node-agent
-            context: .
             file: cli/Dockerfile.node
           - component: nyxid-node-machine
-            context: .
             file: cli/Dockerfile.machine
           - component: nyxid-machine-updater
-            context: .
             file: cli/Dockerfile.machine-updater
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,72 +262,16 @@ jobs:
         timeout-minutes: 5
         run: bash .github/scripts/prepare-backend-runner.sh
 
-      - name: Compute lowercase image repo
-        id: repo
-        run: |
-          owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "image=ghcr.io/${owner}/nyxid/${{ matrix.component }}" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure Ubuntu archive DNS
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/ensure-ubuntu-archive-dns.sh"
-
-      - name: Use anonymous Docker Hub pulls
-        run: docker logout || true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Labels only -- release tags are applied by merge on the manifest list.
-      - name: Extract metadata (labels)
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
-        with:
-          images: ${{ steps.repo.outputs.image }}
-          labels: |
-            org.opencontainers.image.title=nyxid-${{ matrix.component }}
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.licenses=Apache-2.0
-
-      - name: Compute short git hash
-        id: git
-        run: echo "hash=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-
       - name: Build and push by digest
-        id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        env:
-          CRASH_ARTIFACTS_SENTRY: ${{ matrix.component == 'frontend' && matrix.platform == 'linux/amd64' && secrets.CRASH_ARTIFACTS_SENTRY || '' }}
+        id: published
+        uses: ./.github/scripts/build-platform
         with:
-          context: ${{ matrix.context }}
+          component: ${{ matrix.component }}
+          platform: ${{ matrix.platform }}
           file: ${{ matrix.file }}
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          secret-envs: ${{ matrix.component == 'frontend' && matrix.platform == 'linux/amd64' && secrets.CRASH_ARTIFACTS_SENTRY != '' && 'crash_artifacts_sentry=CRASH_ARTIFACTS_SENTRY' || '' }}
-          # Build-args: git hash for backend/node-agent surface tagging
-          # (stamped on /health). Telemetry config is fetched at runtime
-          # from the backend's /api/v1/public/config endpoint, so no
-          # build-args for telemetry are needed here.
           build-args: |
-            NYXID_GIT_HASH=${{ steps.git.outputs.hash }}
             CRASH_ARTIFACT_ID=${{ needs.frontend-identity.outputs.artifact_id }}
             ${{ matrix.cargo_build_args }}
-          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          # Image layer caches exceed the shared 10 GB Actions cache budget and
-          # evicted the Rust release caches, so every component now writes a
-          # per-platform registry cache (backend did first). Only this trusted
-          # publish workflow writes it. Imports use the registry exclusively so
-          # retired Actions cache indexes cannot reference pruned blobs.
-          cache-from: |
-            type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ matrix.platform_pair }}
-          cache-to: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ matrix.platform_pair }},mode=max,ignore-error=true
-          provenance: false
 
       # The production target does not reach the updater's test dependency
       # stage. Export both compiler branches so PR E2E can reuse them too.
@@ -271,14 +284,14 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: build-inputs
           outputs: type=cacheonly
-          cache-from: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ matrix.platform_pair }}
-          cache-to: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ matrix.platform_pair }},mode=max,ignore-error=true
+          cache-from: type=registry,ref=${{ steps.published.outputs.image }}:buildcache-${{ matrix.platform_pair }}
+          cache-to: type=registry,ref=${{ steps.published.outputs.image }}:buildcache-${{ matrix.platform_pair }},mode=max,ignore-error=true
 
       - name: Verify machine browser and desktop
         if: matrix.component == 'nyxid-node-machine'
         timeout-minutes: 10
         env:
-          MACHINE_IMAGE: ${{ steps.repo.outputs.image }}@${{ steps.build.outputs.digest }}
+          MACHINE_IMAGE: ${{ steps.published.outputs.image }}@${{ steps.published.outputs.digest }}
         run: |
           docker build --build-arg MACHINE_IMAGE="$MACHINE_IMAGE" \
             -f cli/tests/Dockerfile.machine -t nyxid-machine-e2e:ci .
@@ -294,7 +307,7 @@ jobs:
         if: matrix.component == 'nyxid-machine-updater'
         timeout-minutes: 10
         env:
-          UPDATER_PRODUCTION_IMAGE: ${{ steps.repo.outputs.image }}@${{ steps.build.outputs.digest }}
+          UPDATER_PRODUCTION_IMAGE: ${{ steps.published.outputs.image }}@${{ steps.published.outputs.digest }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           npm ci --ignore-scripts --prefix frontend
@@ -306,14 +319,14 @@ jobs:
       # omits the keyid. Move to v4 only once those updaters are retired.
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
-          subject-name: ${{ steps.repo.outputs.image }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: ${{ steps.published.outputs.image }}
+          subject-digest: ${{ steps.published.outputs.digest }}
           push-to-registry: true
 
       - name: Export digest
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
+          digest="${{ steps.published.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
@@ -331,7 +344,7 @@ jobs:
   merge:
     name: Merge ${{ matrix.component }} manifest
     runs-on: ubuntu-latest
-    needs: [ci-gate, build]
+    needs: [ci-gate, build-amd64, build]
     strategy:
       fail-fast: false
       matrix:
@@ -347,7 +360,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: /tmp/digests
-          pattern: digests-${{ matrix.component }}-*
+          pattern: digests-${{ matrix.component }}-${{ (matrix.component == 'backend' || matrix.component == 'frontend') && 'linux-arm64' || '*' }}
           merge-multiple: true
 
       - name: Use anonymous Docker Hub pulls
@@ -381,7 +394,18 @@ jobs:
 
       - name: Create manifest list and push
         working-directory: /tmp/digests
+        env:
+          AMD64: ${{ needs.build-amd64.outputs[matrix.component] }}
         run: |
+          if [[ "${{ matrix.component }}" == backend || "${{ matrix.component }}" == frontend ]]; then
+            [[ "$AMD64" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+            touch "${AMD64#sha256:}"
+          fi
+          digests=(*)
+          [[ ${#digests[@]} == 2 ]] || exit 1
+          for digest in "${digests[@]}"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          done
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ steps.repo.outputs.image }}@sha256:%s ' *)
@@ -408,12 +432,13 @@ jobs:
             ${{ steps.repo.outputs.image }}:${{ steps.meta.outputs.version }}
 
   deploy-production:
-    needs: merge
+    needs: [ci-gate, build-amd64]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
+      attestations: read
       statuses: write
     environment:
       name: production
@@ -434,7 +459,8 @@ jobs:
         id: rollout
         env:
           NYXID_DEPLOY_LARK_URL: ${{ secrets.NYXID_DEPLOY_LARK_URL }}
-          NYXID_PIN_CHECK_IMAGES: ${{ secrets.NYXID_CHECK_ACCOUNT != '' && secrets.NYXID_CHECK_ALERT_URL != '' }}
+          BACKEND_DEPLOY_DIGEST: ${{ needs.build-amd64.outputs.backend }}
+          FRONTEND_DEPLOY_DIGEST: ${{ needs.build-amd64.outputs.frontend }}
           NYXID_DEPLOY_TARGET: ${{ secrets.NYXID_DEPLOY_TARGET }}
           NYXID_PRODUCTION_DEPLOY_CLIENT_ID: ${{ secrets.NYXID_PRODUCTION_DEPLOY_CLIENT_ID }}
           NYXID_PRODUCTION_DEPLOY_CLIENT_SECRET: ${{ secrets.NYXID_PRODUCTION_DEPLOY_CLIENT_SECRET }}

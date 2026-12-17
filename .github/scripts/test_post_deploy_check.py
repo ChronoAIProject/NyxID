@@ -1049,6 +1049,65 @@ class AcceptanceAndManifestTests(unittest.TestCase):
 
 
 class EvidenceTests(unittest.TestCase):
+    def production_images(self, *, run_change=None, deploy_change=None, extra_jobs=(), receipts=None):
+        target = load_target("production", json.dumps(fake_config("a")))
+        run = {"head_sha": PREVIOUS, "head_branch": "main", "conclusion": "failure", "event": "push",
+               "id": 42, "run_attempt": 3, "path": ".github/workflows/publish-images.yml", **(run_change or {})}
+        deploy = {"name": "deploy-production", "head_sha": PREVIOUS, "run_id": 42, "run_attempt": 3,
+                  "status": "completed", "conclusion": "success", **(deploy_change or {})}
+        jobs = [deploy, *extra_jobs]
+        if receipts is None:
+            receipts = [self.passed, self.accepted]
+        responses = {
+            f"actions/workflows/publish-images.yml/runs?branch=main&head_sha={PREVIOUS}&per_page=1":
+                {"workflow_runs": [run]},
+            "actions/runs/42/attempts/3/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+            "actions/runs/42/artifacts?per_page=100": {"total_count": len(receipts), "artifacts": receipts},
+        }
+        return check.prior_images(target, PREVIOUS, responses.__getitem__)
+
+    passed = {"name": "nyxbot-production-passed-3-" + "a" * 64 + "-" + "b" * 64, "expired": False}
+    accepted = {"name": "release-acceptance-production-pass-3", "expired": False}
+
+    def test_production_rollback_is_independent_of_publication_failures(self):
+        for failed in ("Build backend (linux/arm64)", "Merge frontend manifest"):
+            with self.subTest(failed=failed), patch.object(check, "verify_image") as verify:
+                self.assertEqual(self.production_images(extra_jobs=[{"name": failed, "conclusion": "failure"}]),
+                                 DIGESTS)
+                self.assertEqual([call.args for call in verify.call_args_list],
+                                 [(role, digest, PREVIOUS, 42, 3) for role, digest in DIGESTS.items()])
+
+    def test_production_requires_unique_successful_deploy_and_passing_checks_on_latest_attempt(self):
+        with patch.object(check, "verify_image") as verify:
+            for change in ({"conclusion": "failure"}, {"conclusion": "skipped"}, {"name": "other"},
+                           {"run_attempt": 2}, {"run_id": 40}, {"head_sha": SHA}, {"status": "in_progress"}):
+                with self.subTest(change=change):
+                    self.assertIsNone(self.production_images(deploy_change=change))
+            self.assertIsNone(self.production_images(extra_jobs=[{"name": "deploy-production"}]))
+            for change in ({"event": "pull_request"}, {"head_sha": SHA}, {"head_branch": "dev"},
+                           {"path": "other.yml"}):
+                self.assertIsNone(self.production_images(run_change=change))
+            for receipts in ([], [self.accepted], [self.passed], [self.passed, self.passed, self.accepted],
+                             [dict(self.passed, expired=True), self.accepted],
+                             [dict(self.passed, name=self.passed["name"].replace("-3-", "-2-")), self.accepted],
+                             [self.passed, dict(self.accepted, name="release-acceptance-production-blocked-3")]):
+                with self.subTest(receipts=receipts):
+                    self.assertIsNone(self.production_images(receipts=receipts))
+            verify.assert_not_called()
+
+    def test_green_publish_cannot_substitute_for_provenance(self):
+        with patch.object(check, "verify_image", side_effect=[None, ValueError("wrong run")]):
+            with self.assertRaisesRegex(ValueError, "wrong run"):
+                self.production_images(run_change={"conclusion": "success"})
+
+    def test_incomplete_job_list_cannot_prove_a_unique_deployment(self):
+        run = {"id": 42, "run_attempt": 3, "head_sha": PREVIOUS}
+        read = Mock(return_value={"total_count": 2, "jobs": [{
+            "name": "deploy-production", "head_sha": PREVIOUS, "run_id": 42, "run_attempt": 3,
+            "status": "completed", "conclusion": "success",
+        }]})
+        self.assertFalse(check.successful_production_deploy(run, read))
+
     def test_matching_successful_publish_run_and_nonexpired_attempt_artifact(self):
         target = load_target("staging", json.dumps(fake_config("a")))
         run = {"head_sha": PREVIOUS, "head_branch": "dev", "conclusion": "success", "event": "push",
@@ -1261,6 +1320,7 @@ class WorkflowContractTests(unittest.TestCase):
                 job = workflow["jobs"][job_name]
                 self.assertEqual(job["permissions"], {
                     "contents": "read", "actions": "read", "statuses": "write",
+                    **({"attestations": "read"} if env == "production" else {}),
                 })
                 checkout = job["steps"][0]
                 self.assertEqual(checkout["with"]["sparse-checkout"], ".github/scripts")
