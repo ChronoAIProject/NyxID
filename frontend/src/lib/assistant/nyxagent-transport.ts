@@ -82,6 +82,7 @@ interface LiveTurn {
   /** Bound by this send's turn ID or a checkpoint matching its streamed block. */
   streamTurnId?: string;
   resumeController: AbortController;
+  stopRequested?: boolean;
   streamBlockId?: string;
   state: DirectTurnState;
   conversation: NyxAgentConversation;
@@ -932,12 +933,22 @@ export class NyxAgentTransport {
     this.identity();
     const live = this.live.get(id);
     await assistantJson(`${path(id)}/stop`, { method: "POST" });
-    live?.resumeController.abort();
+    if (live) {
+      live.stopRequested = true;
+      live.resumeController.abort();
+    }
     // The server settles/persists before we remove the live state. No resend.
   }
 
   cancelResume(id: string) {
     this.live.get(id)?.resumeController.abort();
+  }
+
+  allowResume(id: string) {
+    const live = this.live.get(id);
+    if (live?.resumeController.signal.aborted && !live.stopRequested) {
+      live.resumeController = new AbortController();
+    }
   }
 
   /**
@@ -1600,7 +1611,7 @@ export class NyxAgentTransport {
       };
       await readTurnSubscription(response, {
         signal: controller.signal,
-        resumeSignal: turn.resumeController.signal,
+        resumeSignal: () => turn.resumeController.signal,
         position: () => {
           if (!adopted || generation !== this.generation || this.live.get(key) !== turn ||
               turn.settled || turn.terminal ||

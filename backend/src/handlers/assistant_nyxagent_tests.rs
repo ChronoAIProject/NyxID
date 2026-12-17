@@ -33,6 +33,30 @@ use std::sync::{
 const OWNER: &str = "12345678-1234-4123-8123-123456789012";
 
 #[test]
+fn reply_replay_tracks_first_party_human_text_turns_only() {
+    use crate::mw::auth::AuthMethod;
+
+    let mut auth = test_auth_user(OWNER);
+    let mut start = engine::TurnStart::from(&engine::parse_turn(br#"{"text":"hello"}"#).unwrap());
+    auth.auth_method = AuthMethod::Session;
+    assert!(can_track_reply(&auth, &start, None));
+    auth.auth_method = AuthMethod::AccessToken;
+    assert!(can_track_reply(&auth, &start, None));
+    auth.oauth_client_id = Some("oauth-client".into());
+    assert!(!can_track_reply(&auth, &start, None));
+    auth.oauth_client_id = None;
+    auth.auth_method = AuthMethod::ApiKey;
+    assert!(!can_track_reply(&auth, &start, None));
+    auth.auth_method = AuthMethod::Session;
+    assert!(!can_track_reply(&auth, &start, Some("voice-request")));
+    start.guest = true;
+    assert!(!can_track_reply(&auth, &start, None));
+    start.guest = false;
+    start.origin = TurnOrigin::Event;
+    assert!(!can_track_reply(&auth, &start, None));
+}
+
+#[test]
 fn voice_history_dto_preserves_interrupted_boundary_and_omits_false() {
     for interrupted in [false, true] {
         let message: AssistantMessage = mongodb::bson::from_document(doc! {

@@ -3287,7 +3287,8 @@ pub async fn turns(
     let mut start = engine::TurnStart::from(&input);
     start.execution_enrollment = auth.execution_enrolled;
     start.org_access = org_access;
-    if super::login_client_context::require_first_party_human(&auth).is_ok() {
+    let first_party = super::login_client_context::require_first_party_human(&auth).is_ok();
+    if first_party {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
         if parts
             .headers
@@ -3326,10 +3327,11 @@ pub async fn turns(
     )
     .await?;
     let mut response = subscribe_events(receiver);
-    if let Some(id) = row
-        .active_turn
-        .as_ref()
-        .and_then(|turn| turn.turn_id.parse().ok())
+    if first_party
+        && let Some(id) = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.turn_id.parse().ok())
     {
         response.headers_mut().insert("x-nyxid-turn-id", id);
     }
@@ -3388,6 +3390,17 @@ pub(crate) async fn start_turn_with_voice(
         None,
     ))
     .await
+}
+
+fn can_track_reply(
+    auth: &AuthUser,
+    start: &engine::TurnStart,
+    voice_request_id: Option<&str>,
+) -> bool {
+    start.origin == TurnOrigin::User
+        && !start.guest
+        && voice_request_id.is_none()
+        && super::login_client_context::require_first_party_human(auth).is_ok()
 }
 
 pub(crate) async fn start_turn_with_handoff(
@@ -3475,12 +3488,10 @@ pub(crate) async fn start_turn_with_handoff(
         text.push_str(&prelude);
     }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
-    if start.origin == TurnOrigin::User
-        && !start.guest
-        && voice_request_id.is_none()
+    if can_track_reply(&auth, start, voice_request_id)
         && let Some(turn) = &row.active_turn
     {
-        crate::services::assistant_stream_replay::track(
+        crate::services::assistant_stream_replay::REPLAY.track(
             crate::services::assistant_stream_replay::Key {
                 owner: user_id,
                 conversation: row.id.clone(),
@@ -3696,8 +3707,18 @@ pub async fn resume_events(
         conversation,
         turn,
     };
-    let Some(events) = assistant_stream_replay::subscribe(&key, query.after_cursor) else {
-        return Ok(StatusCode::CONFLICT.into_response());
+    let events = match assistant_stream_replay::REPLAY.subscribe(&key, query.after_cursor) {
+        Ok(events) => events,
+        Err(assistant_stream_replay::SubscribeError::Unavailable) => {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        Err(assistant_stream_replay::SubscribeError::OwnerLimit) => {
+            let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+            response
+                .headers_mut()
+                .insert("retry-after", "5".parse().unwrap());
+            return Ok(response);
+        }
     };
     Ok(sse_response(events.map(|frame| {
         Ok(Event::default().event(&frame.name).data(&frame.data))

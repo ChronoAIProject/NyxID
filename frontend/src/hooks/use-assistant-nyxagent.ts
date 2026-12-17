@@ -248,6 +248,7 @@ export function useNyxAgentAssistantChat({
 
   useEffect(() => {
     if (enabled && selectedConversationId) {
+      nyxAgentTransport.allowResume(selectedConversationId);
       return () => nyxAgentTransport.cancelResume(selectedConversationId);
     }
   }, [enabled, selectedConversationId]);

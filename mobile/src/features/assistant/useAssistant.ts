@@ -124,7 +124,7 @@ export function useAssistant(
   const cancelStream = useRef<((outcome?: "cancelled" | "error") => void) | undefined>(undefined);
   const streamHistory = useRef<((page: AssistantHistory) => void) | undefined>(undefined);
   const sendLock = useRef(false);
-  const sendOperation = useRef<object | undefined>(undefined);
+  const sendOperation = useRef<{ stopAccepted?: boolean } | undefined>(undefined);
   const decisionLock = useRef(false);
   const approvalKeys = useRef(new Map<string, string>());
   const authEpoch = getAuthEpoch();
@@ -548,12 +548,14 @@ export function useAssistant(
         attachmentIds: uploads?.attachmentIds,
       });
       const localEpoch = epoch.current;
-      const operation = {};
+      const operation: NonNullable<typeof sendOperation.current> = {};
       const controller = new AbortController();
       const cancel = (outcome: "cancelled" | "error" = "cancelled") => {
         sample?.finish(outcome);
         controller.abort();
       };
+      cancelHistory();
+      setLoading(false);
       cancelStream.current = cancel;
       sendOperation.current = operation;
       sendLock.current = true;
@@ -594,6 +596,9 @@ export function useAssistant(
         }
         const saved = !turn && savedLiveReply(page.messages, reply);
         if (saved) {
+          // The accepted Stop leaves this reader in charge of its terminal
+          // event, even when the saved reply becomes visible first.
+          if (operation.stopAccepted) return;
           settled = true;
           sample?.finish(saved.status === "completed" ? "completed" : saved.error_code === "cancelled" ? "cancelled" : "error");
           controller.abort();
@@ -638,6 +643,8 @@ export function useAssistant(
           (responseId, turnId) => {
             if (controller.signal.aborted || epoch.current !== localEpoch ||
                 accountEpoch.current !== getAuthEpoch()) return;
+            cancelHistory();
+            setLoading(false);
             admitted = true;
             sample?.admitted();
             if (turnId) reply = { ...reply, turnId };
@@ -733,7 +740,7 @@ export function useAssistant(
       }
       return !keepDraft;
     },
-    [agentId, agent, restricted, recoveryRequired, refreshHistory, refreshIndex],
+    [agentId, agent, restricted, recoveryRequired, cancelHistory, refreshHistory, refreshIndex],
   );
 
   useEffect(() => {
@@ -959,11 +966,11 @@ export function useAssistant(
     const id = selected.current;
     if (!id || mutating) return;
     continuations.current.delete(id);
-    const cancel = cancelStream.current;
+    const operation = sendOperation.current;
     setMutating(true);
     try {
       await assistantApi.stop(id);
-      if (cancel && cancelStream.current === cancel) cancel();
+      if (operation && sendOperation.current === operation) operation.stopAccepted = true;
       if (mounted.current && selected.current === id)
         await refreshHistory(id, undefined, true);
     } catch (cause) {

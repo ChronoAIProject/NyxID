@@ -680,6 +680,80 @@ async function openStream(context: test.TestContext) {
   return { ...x, sending, delta, subscription, signal, posts: () => posts, text: () => liveReplyText(x.h.flush().live!) };
 }
 
+test("an accepted Stop keeps the reader open for the cancelled completion", async (context) => {
+  let emit!: Parameters<typeof streamAssistantTurn>[1];
+  let signal!: AbortSignal;
+  const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
+    emit = onEvent;
+    signal = controller.signal;
+    admitted?.(CHAT, "live-turn");
+    await x.terminal.promise;
+  } });
+  context.after(() => x.h.unmount());
+  x.request(0).pending.resolve(savedHistory());
+  await x.h.settle();
+  const sending = x.h.value().send("Question");
+  emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
+  const stopping = x.h.flush().stop();
+  await x.h.settle();
+  const saved = savedHistory();
+  saved.messages.push({
+    ...saved.messages.at(-1)!, id: "cancelled-reply", role: "assistant", turn_id: "live-turn",
+    status: "failed", error_code: "cancelled", text: "",
+  });
+  x.request(1).pending.resolve(saved);
+  await stopping;
+  assert.equal(signal.aborted, false);
+  emit({ event: "turn.completed", turn_id: "live-turn", status: "cancelled", error: null, cursor: 2 });
+  assert.equal(x.h.flush().live?.terminal, "cancelled");
+  x.terminal.resolve();
+  await x.h.settle();
+  x.request(2).pending.resolve(saved);
+  assert.equal(await sending, true);
+  assert.equal(x.h.flush().recoveryRequired, false);
+  assert.equal(x.h.value().interruption, undefined);
+  assert.deepEqual(x.mutations, ["stop"]);
+});
+
+test("history requested before admission cannot replace the newly accepted turn", async (context) => {
+  const admission = deferred<void>();
+  let emit!: Parameters<typeof streamAssistantTurn>[1];
+  let signal!: AbortSignal;
+  const x = setup({ stream: async (_request, onEvent, controller, admitted) => {
+    emit = onEvent;
+    signal = controller.signal;
+    await admission.promise;
+    admitted?.(CHAT, "live-turn");
+    await x.terminal.promise;
+  } });
+  context.after(() => x.h.unmount());
+  x.request(0).pending.resolve(savedHistory());
+  await x.h.settle();
+  const beforeSend = x.invalidate();
+  const first = x.request(1);
+  const sending = x.h.value().send("Question");
+  const duringSend = x.invalidate();
+  const second = x.request(2);
+  admission.resolve();
+  await x.h.settle();
+  assert.equal(first.signal.aborted, true);
+  assert.equal(second.signal.aborted, true);
+  const stale = checkpoint(12, "Previous reply");
+  stale.conversation.active_turn!.turn_id = "previous-turn";
+  first.pending.resolve(stale);
+  second.pending.resolve(stale);
+  await Promise.all([beforeSend, duringSend]);
+  assert.equal(signal.aborted, false);
+  emit({ event: "turn.status", conversation_id: CHAT, turn_id: "live-turn", status: "running", cursor: 1 });
+  assert.equal(x.h.flush().live?.turnId, "live-turn");
+  assert.equal(x.h.value().sending, true);
+  emit({ event: "turn.completed", turn_id: "live-turn", status: "completed", error: null, cursor: 2 });
+  x.terminal.resolve();
+  await x.h.settle();
+  x.request(3).pending.resolve(savedHistory());
+  assert.equal(await sending, true);
+});
+
 test("an offline gap waits for a matching checkpoint before the next live delta", async (context) => {
   const x = await openStream(context);
   const reader = new AbortController();

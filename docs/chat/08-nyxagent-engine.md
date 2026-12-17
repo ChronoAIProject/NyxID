@@ -1870,16 +1870,21 @@ fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
-The response also identifies a resumable stream in `X-NyxID-Turn-Id`.
+The response identifies a first-party human turn in `X-NyxID-Turn-Id`.
 After an interrupted subscription Web and mobile retry the GET serially with
 bounded backoff. Each GET rechecks feature access, conversation ownership,
 the exact running turn and its worker. It never enters turn admission.
-The worker retains up to 512 published events or 512 KiB per active stream.
+The worker tracks first-party human text turns and retains up to 512
+published events or 512 KiB per active stream, with a 32 MiB replay budget
+per replica. A replica admits at most eight open resume subscriptions per
+owner and returns 429 with `Retry-After: 5` above that limit.
 A reader that falls behind refreshes history and uses a matching saved
 reply and cursor together. A gap left by a still-open stream must be repaired
 before using that stream's cursor on a new connection. A missing local
-window (including a different replica) returns 409. A stopped or settled
-turn returns 204. Clients keep
+window (including a different replica or exhausted replay budget) returns
+409. A stopped or settled turn returns 204. Mobile leaves an existing reader
+open after Stop so it can receive the cancelled completion. Web can resume
+the original reader's turn after returning to its conversation. Clients keep
 history polling and live invalidations available through recovery and on
 older servers. Denial, cancellation and settlement end subscription retries.
 

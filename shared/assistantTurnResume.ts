@@ -9,7 +9,7 @@ type ResumePosition = { conversation: string; cursor: number | null };
 type ReplySubscription = {
   signal: AbortSignal;
   initialController?: AbortController;
-  resumeSignal?: AbortSignal;
+  resumeSignal?: () => AbortSignal;
   waitForConnection?: (signal: AbortSignal) => Promise<void>;
   position: () => ResumePosition | undefined;
   read: (body: ReadableStream<Uint8Array>, attempt: AbortController) => Promise<void>;
@@ -37,7 +37,7 @@ function permanentFailure(error: unknown): boolean {
 }
 
 export async function readTurnSubscription(initial: ReplyResponse, options: ReplySubscription) {
-  const { signal, resumeSignal = signal, position, read, refresh, open } = options;
+  const { signal, resumeSignal = () => signal, position, read, refresh, open } = options;
   const turn = initial.headers.get("X-NyxID-Turn-Id");
   if (!initial.body) throw new Error("Missing reply stream");
   const first = options.initialController ?? new AbortController();
@@ -49,17 +49,19 @@ export async function readTurnSubscription(initial: ReplyResponse, options: Repl
     await read(initial.body, first);
     return;
   } catch (error) {
-    if (!turn || resumeSignal.aborted || signal.aborted || !position() || permanentFailure(error)) throw error;
+    if (!turn || resumeSignal().aborted || signal.aborted || !position() || permanentFailure(error)) throw error;
     interruption = error;
   } finally {
     signal.removeEventListener("abort", stopFirst);
   }
   for (const delay of [300, 900, 2400, 5000]) {
-    if (!position() || signal.aborted || resumeSignal.aborted) break;
-    await options.waitForConnection?.(resumeSignal);
-    await backoff(resumeSignal, delay);
+    const attemptSignal = resumeSignal();
+    if (!position() || signal.aborted || attemptSignal.aborted) break;
+    await options.waitForConnection?.(attemptSignal);
+    await backoff(attemptSignal, delay);
     const point = position();
-    if (signal.aborted || resumeSignal.aborted || !point) break;
+    if (signal.aborted || !point) break;
+    if (attemptSignal.aborted) continue;
 
     let settled = false;
     // An existing gap needs a matching checkpoint before reconnect can own
@@ -69,12 +71,13 @@ export async function readTurnSubscription(initial: ReplyResponse, options: Repl
       const request = new AbortController();
       const cancel = () => request.abort();
       signal.addEventListener("abort", cancel, { once: true });
-      resumeSignal.addEventListener("abort", cancel, { once: true });
+      attemptSignal.addEventListener("abort", cancel, { once: true });
       const timeout = setTimeout(cancel, 15000);
       try {
         const response = await open(url, request.signal);
         clearTimeout(timeout);
-        if (signal.aborted || resumeSignal.aborted || !position()) break;
+        if (signal.aborted || !position()) break;
+        if (attemptSignal.aborted) continue;
         if (permanentFailure(response)) break;
         settled = response.status === 204;
         if (!request.signal.aborted && response.status === 200 && response.body &&
@@ -83,15 +86,17 @@ export async function readTurnSubscription(initial: ReplyResponse, options: Repl
           return;
         }
       } catch (failure) {
-        if (signal.aborted || resumeSignal.aborted || permanentFailure(failure)) throw failure;
+        if (signal.aborted || permanentFailure(failure)) throw failure;
+        if (attemptSignal.aborted) continue;
       } finally {
         clearTimeout(timeout);
         signal.removeEventListener("abort", cancel);
-        resumeSignal.removeEventListener("abort", cancel);
+        attemptSignal.removeEventListener("abort", cancel);
         request.abort();
       }
     }
-    if (signal.aborted || resumeSignal.aborted || !position()) break;
+    if (signal.aborted || !position()) break;
+    if (attemptSignal.aborted) continue;
     try {
       await refresh();
     } catch (failure) {
