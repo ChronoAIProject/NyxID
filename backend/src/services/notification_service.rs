@@ -44,17 +44,7 @@ pub fn approval_delivery_configured(
         && nonempty(config.telegram_bot_token.as_deref()))
         || (channel.push_enabled
             && channel.push_devices.iter().any(|device| {
-                !device.token.trim().is_empty()
-                    && match device.platform.as_str() {
-                        "fcm" => fcm_initialized && nonempty(config.fcm_project_id.as_deref()),
-                        "apns" => {
-                            apns_initialized
-                                && nonempty(
-                                    device.app_id.as_deref().or(config.apns_topic.as_deref()),
-                                )
-                        }
-                        _ => false,
-                    }
+                DevicePush::select(device, config).configured(fcm_initialized, apns_initialized)
             }))
 }
 
@@ -1177,6 +1167,156 @@ fn html_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+enum DevicePush<'a> {
+    Fcm {
+        project_id: Option<&'a str>,
+        token: &'a str,
+    },
+    Apns {
+        topic: Option<&'a str>,
+        token: &'a str,
+        sandbox: bool,
+    },
+    Unknown(&'a str),
+}
+
+impl<'a> DevicePush<'a> {
+    fn select(device: &'a DeviceToken, config: &'a AppConfig) -> Self {
+        let token = device.token.as_str();
+        match device.platform.as_str() {
+            "fcm" => Self::Fcm {
+                project_id: config.fcm_project_id.as_deref(),
+                token,
+            },
+            "apns" => Self::Apns {
+                topic: device.app_id.as_deref().or(config.apns_topic.as_deref()),
+                token,
+                sandbox: config.apns_sandbox,
+            },
+            other => Self::Unknown(other),
+        }
+    }
+
+    fn configured(self, fcm_initialized: bool, apns_initialized: bool) -> bool {
+        let (initialized, target, token) = match self {
+            Self::Fcm { project_id, token } => (fcm_initialized, project_id, token),
+            Self::Apns { topic, token, .. } => (apns_initialized, topic, token),
+            Self::Unknown(_) => return false,
+        };
+        initialized && !token.trim().is_empty() && target.is_some_and(|s| !s.trim().is_empty())
+    }
+
+    async fn alert(
+        self,
+        http_client: &Client,
+        fcm_auth: Option<&FcmAuth>,
+        apns_auth: Option<&ApnsAuth>,
+        title: &str,
+        body: &str,
+        data: &HashMap<String, String>,
+    ) -> AppResult<PushResult> {
+        match self {
+            Self::Fcm { project_id, token } => {
+                let fcm = fcm_auth
+                    .ok_or_else(|| AppError::Internal("FCM auth not configured".to_string()))?;
+                let project_id = project_id.ok_or_else(|| {
+                    AppError::Internal("FCM project ID not configured".to_string())
+                })?;
+
+                match push_service::send_fcm_notification(
+                    http_client,
+                    fcm,
+                    project_id,
+                    token,
+                    title,
+                    body,
+                    data,
+                )
+                .await?
+                {
+                    FcmSendResult::Success { .. } => Ok(PushResult::Success),
+                    FcmSendResult::TokenInvalid => Ok(PushResult::TokenInvalid),
+                    FcmSendResult::Failed { reason, .. } => Err(AppError::Internal(reason)),
+                }
+            }
+            Self::Apns {
+                topic,
+                token,
+                sandbox,
+            } => {
+                let apns = apns_auth
+                    .ok_or_else(|| AppError::Internal("APNs auth not configured".to_string()))?;
+                let topic = topic
+                    .ok_or_else(|| AppError::Internal("APNs topic not configured".to_string()))?;
+
+                match push_service::send_apns_notification(
+                    http_client,
+                    apns,
+                    token,
+                    topic,
+                    sandbox,
+                    title,
+                    body,
+                    data,
+                )
+                .await?
+                {
+                    ApnsSendResult::Success => Ok(PushResult::Success),
+                    ApnsSendResult::TokenInvalid => Ok(PushResult::TokenInvalid),
+                    ApnsSendResult::Failed { reason, .. } => Err(AppError::Internal(reason)),
+                }
+            }
+            Self::Unknown(other) => {
+                tracing::warn!(platform = %other, "Unknown push platform, skipping");
+                Err(AppError::Internal(format!(
+                    "Unknown push platform: {other}"
+                )))
+            }
+        }
+    }
+
+    // Silent pushes are best effort and keep the legacy iOS topic fallback.
+    async fn silent(
+        self,
+        http_client: &Client,
+        fcm_auth: Option<&FcmAuth>,
+        apns_auth: Option<&ApnsAuth>,
+        data: &HashMap<String, String>,
+    ) -> AppResult<()> {
+        match self {
+            Self::Fcm { project_id, token } => {
+                if let (Some(fcm), Some(project_id)) = (fcm_auth, project_id) {
+                    let _ =
+                        push_service::send_fcm_silent(http_client, fcm, project_id, token, data)
+                            .await;
+                }
+            }
+            Self::Apns {
+                topic,
+                token,
+                sandbox,
+            } => {
+                if let Some(apns) = apns_auth {
+                    let topic = topic.unwrap_or("fun.chrono-ai.nyxid");
+
+                    let _ = push_service::send_apns_silent(
+                        http_client,
+                        apns,
+                        token,
+                        topic,
+                        sandbox,
+                        data,
+                    )
+                    .await;
+                }
+            }
+            Self::Unknown(_) => {}
+        }
+
+        Ok(())
+    }
+}
+
 /// Send a push notification to a single device via the appropriate platform.
 #[allow(clippy::too_many_arguments)]
 async fn send_push_to_device(
@@ -1189,64 +1329,9 @@ async fn send_push_to_device(
     body: &str,
     data: &HashMap<String, String>,
 ) -> AppResult<PushResult> {
-    match device.platform.as_str() {
-        "fcm" => {
-            let fcm = fcm_auth
-                .ok_or_else(|| AppError::Internal("FCM auth not configured".to_string()))?;
-            let project_id = config
-                .fcm_project_id
-                .as_deref()
-                .ok_or_else(|| AppError::Internal("FCM project ID not configured".to_string()))?;
-
-            match push_service::send_fcm_notification(
-                http_client,
-                fcm,
-                project_id,
-                &device.token,
-                title,
-                body,
-                data,
-            )
-            .await?
-            {
-                FcmSendResult::Success { .. } => Ok(PushResult::Success),
-                FcmSendResult::TokenInvalid => Ok(PushResult::TokenInvalid),
-                FcmSendResult::Failed { reason, .. } => Err(AppError::Internal(reason)),
-            }
-        }
-        "apns" => {
-            let apns = apns_auth
-                .ok_or_else(|| AppError::Internal("APNs auth not configured".to_string()))?;
-            let topic = device
-                .app_id
-                .as_deref()
-                .or(config.apns_topic.as_deref())
-                .ok_or_else(|| AppError::Internal("APNs topic not configured".to_string()))?;
-
-            match push_service::send_apns_notification(
-                http_client,
-                apns,
-                &device.token,
-                topic,
-                config.apns_sandbox,
-                title,
-                body,
-                data,
-            )
-            .await?
-            {
-                ApnsSendResult::Success => Ok(PushResult::Success),
-                ApnsSendResult::TokenInvalid => Ok(PushResult::TokenInvalid),
-                ApnsSendResult::Failed { reason, .. } => Err(AppError::Internal(reason)),
-            }
-        }
-        other => {
-            tracing::warn!(platform = %other, "Unknown push platform, skipping");
-            Err(AppError::Internal(format!(
-                "Unknown push platform: {other}"
-            )))
-        }
-    }
+    DevicePush::select(device, config)
+        .alert(http_client, fcm_auth, apns_auth, title, body, data)
+        .await
 }
 
 /// Send a silent push notification to a single device (for UI refresh).
@@ -1258,42 +1343,9 @@ async fn send_silent_push(
     device: &DeviceToken,
     data: &HashMap<String, String>,
 ) -> AppResult<()> {
-    match device.platform.as_str() {
-        "fcm" => {
-            if let (Some(fcm), Some(project_id)) = (fcm_auth, config.fcm_project_id.as_deref()) {
-                let _ = push_service::send_fcm_silent(
-                    http_client,
-                    fcm,
-                    project_id,
-                    &device.token,
-                    data,
-                )
-                .await;
-            }
-        }
-        "apns" => {
-            if let Some(apns) = apns_auth {
-                let topic = device
-                    .app_id
-                    .as_deref()
-                    .or(config.apns_topic.as_deref())
-                    .unwrap_or("fun.chrono-ai.nyxid");
-
-                let _ = push_service::send_apns_silent(
-                    http_client,
-                    apns,
-                    &device.token,
-                    topic,
-                    config.apns_sandbox,
-                    data,
-                )
-                .await;
-            }
-        }
-        _ => {}
-    }
-
-    Ok(())
+    DevicePush::select(device, config)
+        .silent(http_client, fcm_auth, apns_auth, data)
+        .await
 }
 
 /// Update `last_used_at` timestamp for devices that successfully received a push.
@@ -1516,6 +1568,264 @@ mod tests {
     use super::*;
     use crate::test_utils::connect_test_database;
     use chrono::TimeZone;
+
+    #[test]
+    fn device_push_readiness_respects_channel_and_client_settings() {
+        let mut config = crate::test_utils::test_app_config();
+        config.fcm_project_id = Some("project".into());
+        config.apns_topic = None;
+        let mut channel = default_channel("owner");
+        channel.push_enabled = true;
+        for (platform, token, topic, fcm, apns, ready) in [
+            ("fcm", "t", None, true, false, true),
+            ("fcm", " ", None, true, true, false),
+            ("fcm", "t", None, false, true, false),
+            ("apns", "t", None, true, true, false),
+            ("apns", "t", Some("app"), false, true, true),
+            ("apns", "t", Some("app"), true, false, false),
+            ("other", "t", None, true, true, false),
+        ] {
+            let mut device = make_device("id", platform, token);
+            device.app_id = topic.map(str::to_owned);
+            channel.push_devices = vec![device];
+            assert_eq!(
+                approval_delivery_configured(&channel, &config, fcm, apns),
+                ready
+            );
+        }
+        channel.telegram_enabled = true;
+        channel.telegram_chat_id = Some(42);
+        config.telegram_bot_token = Some("fixture".into());
+        assert!(approval_delivery_configured(
+            &channel, &config, false, false
+        ));
+    }
+
+    #[tokio::test]
+    async fn device_push_empty_token_is_unready_but_dispatch_keeps_provider_semantics() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let mut config = crate::test_utils::test_app_config();
+        config.fcm_project_id = Some("project".into());
+        config.apns_topic = Some("default.app".into());
+        let (fcm, apns) = push_service::test_push_auth("fixture");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let data = HashMap::new();
+        let mut channel = default_channel("owner");
+        channel.push_enabled = true;
+        push_service::with_mock_push(&server, async {
+            for platform in ["fcm", "apns"] {
+                channel.push_devices = vec![make_device("id", platform, "")];
+                assert!(!approval_delivery_configured(&channel, &config, true, true));
+                let device = &channel.push_devices[0];
+                let alert = send_push_to_device(
+                    &client,
+                    Some(&fcm),
+                    Some(&apns),
+                    &config,
+                    device,
+                    "title",
+                    "body",
+                    &data,
+                )
+                .await;
+                assert!(matches!(alert, Err(AppError::Internal(_))));
+                send_silent_push(&client, Some(&fcm), Some(&apns), &config, device, &data)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests[..2] {
+            assert_eq!(request.url.path(), "/v1/projects/project/messages:send");
+            assert_eq!(
+                request.body_json::<serde_json::Value>().unwrap()["message"]["token"],
+                ""
+            );
+        }
+        for request in &requests[2..] {
+            assert_eq!(request.url.path(), "/3/device/");
+        }
+    }
+
+    #[tokio::test]
+    async fn device_push_only_silent_apns_uses_legacy_topic() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = crate::test_utils::test_app_config();
+        config.apns_topic = None;
+        config.fcm_project_id = None;
+        let (fcm, apns) = push_service::test_push_auth("fixture");
+        let client = Client::new();
+        let data = HashMap::new();
+        push_service::with_mock_push(&server, async {
+            for platform in ["fcm", "apns", "other"] {
+                let d = make_device("id", platform, "token");
+                assert!(
+                    send_push_to_device(
+                        &client,
+                        Some(&fcm),
+                        Some(&apns),
+                        &config,
+                        &d,
+                        "test",
+                        "body",
+                        &data
+                    )
+                    .await
+                    .is_err()
+                );
+                send_silent_push(&client, Some(&fcm), Some(&apns), &config, &d, &data)
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers["apns-topic"], "fun.chrono-ai.nyxid");
+        assert_eq!(requests[0].headers["apns-push-type"], "background");
+    }
+
+    #[tokio::test]
+    async fn device_push_delivery_keeps_partial_success_and_silent_semantics() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|r: &wiremock::Request| match r.url.path() {
+                "/3/device/stale" => ResponseTemplate::new(410),
+                "/3/device/retry" => ResponseTemplate::new(503),
+                "/3/device/live" => ResponseTemplate::new(200),
+                "/v1/projects/project/messages:send" => {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"name":"ok"}))
+                }
+                _ => panic!("unexpected destination"),
+            })
+            .mount(&server)
+            .await;
+        let db = connect_test_database("device_push").await.unwrap();
+        let mut config = crate::test_utils::test_app_config();
+        config.fcm_project_id = Some("project".into());
+        config.apns_topic = Some("default.app".into());
+        let (fcm, apns) = push_service::test_push_auth("fixture");
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut channel = default_channel("owner");
+        channel.push_enabled = true;
+        channel.push_devices = vec![
+            make_device("1", "fcm", "android"),
+            make_device("2", "apns", "live"),
+            make_device("3", "apns", "stale"),
+            make_device("4", "apns", "retry"),
+            make_device("5", "unknown", "other"),
+            make_device("6", "fcm", "android"),
+        ];
+        channel.push_devices[1].app_id = Some("device.app".into());
+        db.collection::<NotificationChannel>(COLLECTION_NAME)
+            .insert_one(&channel)
+            .await
+            .unwrap();
+        let data = HashMap::from([("kind".to_owned(), "decision".to_owned())]);
+        push_service::with_mock_push(&server, async {
+            send_silent_push_to_user(
+                &db,
+                &config,
+                &client,
+                Some(&fcm),
+                Some(&apns),
+                "owner",
+                &data,
+            )
+            .await
+            .unwrap();
+            let sent = send_device_notification(
+                &db,
+                &config,
+                &client,
+                Some(&fcm),
+                Some(&apns),
+                "owner",
+                DeviceNotificationTemplate::BindSuccess,
+                &context(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent.channels, ["fcm", "apns"]);
+        })
+        .await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 8);
+        for (i, req) in requests.iter().enumerate() {
+            let silent = i < 4;
+            let body: serde_json::Value = req.body_json().unwrap();
+            assert_eq!(req.headers["authorization"], "Bearer fixture");
+            if req.url.path().starts_with("/v1/") {
+                assert_eq!(body["message"]["token"], "android");
+                assert_eq!(body["message"]["notification"].is_null(), silent);
+                if silent {
+                    assert_eq!(body["message"]["data"]["kind"], "decision");
+                }
+            } else {
+                assert_eq!(
+                    req.headers["apns-topic"],
+                    if req.url.path().ends_with("/live") {
+                        "device.app"
+                    } else {
+                        "default.app"
+                    }
+                );
+                assert_eq!(
+                    req.headers["apns-push-type"],
+                    if silent { "background" } else { "alert" }
+                );
+                assert_eq!(
+                    req.headers["apns-priority"],
+                    if silent { "5" } else { "10" }
+                );
+                if silent {
+                    assert_eq!(body["aps"]["content-available"], 1);
+                } else {
+                    assert!(body["aps"]["alert"]["title"].is_string());
+                }
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let current = get_or_create_channel(&db, "owner").await.unwrap();
+                if current.push_devices.len() == 5
+                    && current
+                        .push_devices
+                        .iter()
+                        .filter(|d| d.last_used_at.is_some())
+                        .count()
+                        == 2
+                {
+                    for d in current.push_devices {
+                        assert_ne!(d.device_id, "3");
+                        assert_eq!(
+                            d.last_used_at.is_some(),
+                            matches!(d.device_id.as_str(), "1" | "2")
+                        );
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        db.drop().await.unwrap();
+    }
 
     fn make_device(device_id: &str, platform: &str, token: &str) -> DeviceToken {
         DeviceToken {
