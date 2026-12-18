@@ -820,6 +820,26 @@ requires checking for restored rows during the cutover. Reauthor the reader's
 operation selection only if its row was deleted and recreated with a new durable
 endpoint identity. This reader has no dedicated rollout flag.
 
+## Lark and Feishu bot approvals
+
+The SYSTEM bot catalogs publish `approval_definition_get`,
+`approval_instances_list` (millisecond bounds and page tokens),
+`approval_instance_get`, `contact_users_batch_get_id` (a read-only POST)
+and `contact_user_get`. Use `user_id_type=user_id` for contacts, creation
+and withdrawal. `approval_instance_create` takes a JSON string for `form`
+and requires a caller-supplied `uuid`. Reuse it on retries of the same
+confirmed submission. `approval_instance_cancel` changes an existing instance.
+The selected tenant app needs the corresponding approval and directory access.
+
+`approval_attachment_upload` follows the [live attachment eligibility
+rules](#attachment-eligibility-and-legacy-publication-2327). Supply an
+`attachment_id` and optional `file_name` after confirmation. The server
+sends the original bytes and MIME type as `content`, with `name` and fixed
+`type=attachment`, to `/open-apis/approval/v4/files/upload`. A successful
+upload returns the provider's `data.code` for the form. It creates no instance.
+The skill handles duplicate checks, confirmation and retry identity. Incomplete
+pagination or failed reads cannot establish that a submission is unique.
+
 ## Managed Lark Base writes
 
 `bitable_fields_list` is an ordinary read-only GET with `page_size` and

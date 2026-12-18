@@ -555,6 +555,164 @@ async fn cleanup(u: BaseFixture) {
 }
 
 #[tokio::test]
+async fn lark_approval_bot_http_dispatch() {
+    let u = setup_catalog("approval_bot_http", "api-feishu-bot").await;
+    let spec = catalog_spec_registry::spec_for_slug(&u.catalog.slug).unwrap();
+    for input in catalog_spec_sync::destination_endpoint_inputs(&u.catalog, &spec).unwrap() {
+        if input.name.starts_with("approval_") || input.name.starts_with("contact_") {
+            let row = service_endpoint_service::endpoint_from_input(
+                &u.catalog.id,
+                input,
+                PublicationState::Published,
+            );
+            u.f.state
+                .db
+                .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+                .insert_one(row)
+                .await
+                .unwrap();
+        }
+    }
+    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &u.f.state.db,
+        &u.f.state.encryption_keys,
+        &u.f.owner,
+        &u.f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = crate::routes::build_router_with_state(u.f.state.clone())
+        .1
+        .with_state(u.f.state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let rpc = |method: &str, params: Value| {
+        let req = client
+            .post(&url)
+            .header("x-api-key", key.raw_key.as_str())
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}));
+        async move {
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let list = rpc("tools/list", json!({})).await;
+    let service = loaded(&u, &authenticate(&u.f).await).await;
+    let endpoint = |name: &str| service.endpoints.iter().find(|ep| ep.name == name).unwrap();
+    let effects = |name: &str| {
+        let ep = endpoint(name);
+        mcp_service::operation_effects(
+            &reqwest::Method::POST,
+            service.durable_endpoint_metadata[&ep.endpoint_id],
+        )
+    };
+    assert!(effects("contact_users_batch_get_id").reads);
+    assert!(!effects("approval_instance_create").reads);
+    assert!(!effects("approval_instance_cancel").uses);
+    let upload = endpoint(attachment::APPROVAL_UPLOAD);
+    assert!(
+        attachment::validate_response(upload, 200, r#"{"code":0,"data":{"file_token":"wrong"}}"#)
+            .is_err()
+    );
+    assert!(
+        attachment::validate_response(upload, 200, r#"{"code":1,"data":{"code":"wrong"}}"#)
+            .is_err()
+    );
+    for op in [
+        "approval_definition_get",
+        "approval_instances_list",
+        "approval_instance_get",
+        "approval_instance_create",
+        "approval_instance_cancel",
+        "contact_users_batch_get_id",
+        "contact_user_get",
+        attachment::APPROVAL_UPLOAD,
+    ] {
+        assert!(
+            list.to_string()
+                .contains(&format!("api-feishu-bot-3__{op}")),
+            "{list}"
+        );
+    }
+    let call = |op: &str, args: Value| {
+        rpc(
+            "tools/call",
+            json!({"name":format!("api-feishu-bot-3__{op}"),"arguments":args}),
+        )
+    };
+    let bytes = pdf();
+    let id = bind_named_upload(&u.f, "invoice.pdf", &bytes).await;
+    let args = json!({"attachment_id":id});
+    let upload_path = "/open-apis/approval/v4/files/upload";
+    Mock::given(method("POST"))
+        .and(path(upload_path))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":0,"data":{"code":"file-test"}})),
+        )
+        .expect(1)
+        .mount(&u.server)
+        .await;
+    let response = call(attachment::APPROVAL_UPLOAD, args.clone()).await;
+    assert!(text(&response).contains("file-test"), "{response}");
+    let create_path = "/open-apis/approval/v4/instances";
+    Mock::given(method("POST"))
+        .and(path(create_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"code":0,"data":{"instance_code":"test-instance"}})),
+        )
+        .expect(2)
+        .mount(&u.server)
+        .await;
+    let uuid = Uuid::new_v4().to_string();
+    let form = json!([{"id":"test","type":"attachmentV2","value":["file-test"]}]).to_string();
+    for _ in 0..2 {
+        let result = call("approval_instance_create", json!({"user_id_type":"user_id","approval_code":"test","user_id":"test-user","uuid":uuid,"form":form})).await;
+        assert!(text(&result).contains("test-instance"), "{result}");
+    }
+    writes(&u.f, false).await;
+    let result = call(attachment::APPROVAL_UPLOAD, args).await;
+    assert!(
+        result["result"]["isError"] == true || result.get("error").is_some(),
+        "{result}"
+    );
+    let sent = requests(&u).await;
+    let upload = sent.iter().find(|r| r.url.path() == upload_path).unwrap();
+    assert!(
+        upload
+            .body
+            .windows(bytes.len())
+            .any(|w| w == bytes.as_slice())
+    );
+    assert!(String::from_utf8_lossy(&upload.body).contains("Content-Type: application/pdf"));
+    for request in sent.iter().filter(|r| r.url.path() == create_path) {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["uuid"], uuid);
+        assert_eq!(body["form"], form);
+        assert_eq!(request.url.query(), Some("user_id_type=user_id"));
+    }
+    u.server.verify().await;
+    server.abort();
+    cleanup(u).await;
+}
+
+#[tokio::test]
 async fn lark_base_write_direct_and_meta_upload_all_then_create_with_query_token_and_file_token_cells()
  {
     let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
