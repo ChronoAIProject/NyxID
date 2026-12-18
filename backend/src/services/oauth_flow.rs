@@ -303,6 +303,8 @@ fn provider_token_refresh_revision_filter(token: &UserProviderToken) -> bson::Do
     filter
 }
 
+pub(crate) mod refresh;
+
 /// Refresh an OAuth2 access token using the stored refresh token.
 ///
 /// Uses a dedicated no-redirect HTTP client (SEC-H2) and truncates error
@@ -360,30 +362,9 @@ pub async fn refresh_oauth_token(
         )
         .await?;
 
-    let method =
-        super::oauth_client_auth::ClientAuthMethod::parse(&provider.token_endpoint_auth_method)?;
-    if provider.apex_profile.is_some() {
-        return Err(super::apex_oauth_service::reconnect());
-    }
-    let mut params = zeroize::Zeroizing::new(vec![
-        ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), refresh_token.to_string()),
-    ]);
-    method.append(&provider, &resolved, &mut params)?;
-    // Legacy refresh preserves its historic form default.
-    apply_token_resource(&provider, &mut params);
-    let request = encode_oauth_request(
-        expect_json_response(token_exchange_client().post(token_url)),
-        &provider,
-        provider.token_request_encoding.as_deref().unwrap_or("form"),
-        &params,
-    )?;
-    let request = method.apply(
-        &provider,
-        &resolved,
-        request,
-        super::oauth_client_auth::AuthPurpose::Token,
-    )?;
+    use refresh::{Refresh, Reply};
+    let entry = Refresh::ProviderToken;
+    let request = entry.request(&provider, &resolved, token_url, &refresh_token)?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
         db,
@@ -393,18 +374,7 @@ pub async fn refresh_oauth_token(
         &provider.id,
     )
     .await?;
-    let response = request
-        .send()
-        .await
-        .map_err(|_| AppError::Internal("Token refresh request failed".into()))?;
-
-    let status = response.status();
-    let response_body = Zeroizing::new(
-        response
-            .text()
-            .await
-            .map_err(|_| AppError::Internal("Token refresh response could not be read".into()))?,
-    );
+    let (status, response_body) = refresh::send(request).await?;
     super::personal_erasure_service::issuance::observe_body(
         db,
         encryption_keys,
@@ -416,43 +386,41 @@ pub async fn refresh_oauth_token(
     )
     .await?;
 
-    if !status.is_success() {
-        let now = Utc::now();
-        let body = response_body.as_str();
-
-        let diagnostic = super::provider_diagnostics::refresh_failure(status, body);
-
-        let update = db
-            .collection::<UserProviderToken>(COLLECTION_NAME)
-            .update_one(
-                provider_token_refresh_revision_filter(token),
-                doc! { "$set": {
-                    "status": "refresh_failed",
-                    "error_message": diagnostic,
-                    "updated_at": bson::DateTime::from_chrono(now),
-                }},
-            )
-            .await?;
-
-        if update.modified_count == 0 {
-            tracing::info!(
-                token_id = %token.id,
-                "OAuth refresh failure discarded because the provider-token revision changed"
-            );
-            return Err(AppError::Conflict(
-                "OAuth credential changed while it was being refreshed".to_string(),
-            ));
+    let tokens = match entry.interpret(status, &response_body)? {
+        Reply::Tokens(tokens) => tokens,
+        Reply::Transient => {
+            return Err(AppError::Internal(format!(
+                "Token refresh failed with status {status}"
+            )));
         }
+        Reply::Rejected { diagnostic, error } => {
+            let now = Utc::now();
+            let update = db
+                .collection::<UserProviderToken>(COLLECTION_NAME)
+                .update_one(
+                    provider_token_refresh_revision_filter(token),
+                    doc! { "$set": {
+                        "status": "refresh_failed",
+                        "error_message": diagnostic,
+                        "updated_at": bson::DateTime::from_chrono(now),
+                    }},
+                )
+                .await?;
 
-        return Err(AppError::Internal(format!(
-            "Token refresh failed with status {status}"
-        )));
-    }
+            if update.modified_count == 0 {
+                tracing::info!(
+                    token_id = %token.id,
+                    "OAuth refresh failure discarded because the provider-token revision changed"
+                );
+                return Err(AppError::Conflict(
+                    "OAuth credential changed while it was being refreshed".to_string(),
+                ));
+            }
 
-    let token_data: crate::crypto::secret_json::SecretJson =
-        serde_json::from_str(&response_body)
-            .map_err(|_| AppError::Internal("Invalid token refresh response".into()))?;
-    let token_data = &token_data.0;
+            return Err(error);
+        }
+    };
+    let token_data = tokens.payload();
 
     super::personal_erasure_service::issuance::received(
         db,
@@ -467,9 +435,7 @@ pub async fn refresh_oauth_token(
         },
     )
     .await?;
-    let new_access_token = token_data["access_token"].as_str().ok_or_else(|| {
-        AppError::Internal("Missing access_token in refresh response".to_string())
-    })?;
+    let new_access_token = tokens.access()?;
 
     let new_refresh_token = token_data["refresh_token"].as_str();
     let expires_in = token_expires_in(&provider, token_data);
