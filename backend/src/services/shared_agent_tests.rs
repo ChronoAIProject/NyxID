@@ -2153,6 +2153,261 @@ async fn shared_agent_consent_once_race_always_revoke_and_full_access() {
 }
 
 #[tokio::test]
+async fn shared_agent_explains_unavailable_grants_without_changing_selection() {
+    use super::assistant_nyxagent as engine;
+    use crate::{handlers::assistant_sharing, test_utils::test_auth_user};
+    use axum::extract::{Path, State};
+
+    let f = Fixture::new("shared_unavailable_grants").await;
+    let db = &f.state.db;
+    let agent = publish(&f, false).await;
+    let http = f.service(&f.admin, "calendar").await;
+    let org = f.service(&f.org, "team-drive").await;
+    let node = f.service(&f.admin, "personal-drive").await;
+    let withheld = f.service(&f.admin, "withheld").await;
+    let hidden = f.service(&f.org, "hidden").await;
+    let foreign = f.service(&f.member, "private").await;
+    let services = db.collection::<Document>("user_services");
+    services
+        .update_many(
+            doc! {"_id":{"$in":[&org, &node, &hidden, &foreign]}},
+            doc! {"$set":{"node_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>("org_memberships")
+        .update_one(
+            doc! {"org_user_id":&f.org,"member_user_id":&f.admin},
+            doc! {"$set":{"scope_source":"override","allowed_service_ids":[&org]}},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"grants.service_ids":[&http,&org,&node,&hidden,&foreign]}},
+        )
+        .await
+        .unwrap();
+    sharing::update(
+        db,
+        &f.admin,
+        &agent.id,
+        sharing::SharingUpdate {
+            enabled: true,
+            expected_version: 1,
+            audience: sharing::audience(db, &f.admin, &agent.id).await.unwrap(),
+            shared_access: BTreeMap::from([(http.clone(), GuestAccess::Read)]),
+        },
+        true,
+    )
+    .await
+    .unwrap();
+
+    let dialog = |actor: &str| {
+        assistant_sharing::get(
+            State(f.state.clone()),
+            test_auth_user(actor),
+            Path(agent.id.clone()),
+        )
+    };
+    let owner = dialog(&f.admin).await.unwrap().0;
+    assert_eq!(owner["services"], json!([{"id":http,"name":"calendar"}]));
+    let unavailable = owner["unavailable"].as_array().unwrap();
+    assert_eq!(unavailable.len(), 2);
+    assert!(
+        unavailable
+            .contains(&json!({"id":org,"name":"team-drive","reason":"organization_connection"}))
+    );
+    assert!(
+        unavailable.contains(&json!({"id":node,"name":"personal-drive","reason":"node_routed"}))
+    );
+    let recipient = dialog(&f.outsider).await.unwrap().0;
+    assert!(recipient.get("unavailable").is_none() && recipient.get("services").is_none());
+
+    db.collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$push":{"grants.service_ids":&withheld}},
+        )
+        .await
+        .unwrap();
+    let thread = team::home_thread_for(db, &f.state.encryption_keys, &f.outsider, &agent)
+        .await
+        .unwrap();
+    let request = |reference: &str| engine::TurnRequest {
+        conversation_id: Some(thread.id.clone()),
+        text: format!("/service {reference} read"),
+        agent_id: None,
+        model: None,
+        access_mode: None,
+        acknowledgement_id: None,
+        retry_of: None,
+        attachment_ids: vec![],
+    };
+    for (reference, reason, why) in [
+        (
+            org.as_str(),
+            "not_shared_with_you",
+            "organization connections",
+        ),
+        (
+            "team-drive",
+            "not_shared_with_you",
+            "organization connections",
+        ),
+        (
+            node.as_str(),
+            "not_shared_with_you",
+            "routed through a node",
+        ),
+        (hidden.as_str(), "connection_unavailable", ""),
+        (foreign.as_str(), "connection_unavailable", ""),
+        (withheld.as_str(), "connection_unavailable", ""),
+        ("missing", "connection_unavailable", ""),
+    ] {
+        let error = engine::begin_turn(
+            db,
+            &f.outsider,
+            &request(reference),
+            &f.state.encryption_keys,
+        )
+        .await
+        .unwrap_err()
+        .response_body();
+        assert_eq!(error.error, "validation_error");
+        assert_eq!(error.details.unwrap()["reason"], reason);
+        if !why.is_empty() {
+            assert!(
+                error.message.contains(why) && error.message.contains("No other account was used")
+            );
+            assert!(
+                !error.message.contains("team-drive")
+                    && !error.message.contains(&org)
+                    && !error.message.contains(&f.org)
+            );
+        }
+        assert!(
+            engine::get(db, &f.outsider, &thread.id)
+                .await
+                .unwrap()
+                .active_turn
+                .is_none()
+        );
+    }
+    let active = engine::begin_turn(db, &f.outsider, &request(&http), &f.state.encryption_keys)
+        .await
+        .unwrap();
+    let key = f.key(&active).await;
+    let auth = crate::mw::auth::api_key_auth_user(db, &key, None, None, None)
+        .await
+        .unwrap();
+    assert!(auth.allowed_service_ids.contains(&http));
+    access::authorize_execution(db, &auth, Some(&http))
+        .await
+        .unwrap();
+    for blocked in [&org, &node] {
+        assert!(!auth.allowed_service_ids.contains(blocked));
+        assert!(
+            access::authorize_execution(db, &auth, Some(blocked))
+                .await
+                .is_err()
+        );
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_agent_dialog_distinguishes_unavailable_and_deleted_connections() {
+    use axum::extract::{Path, State};
+    let f = Fixture::new("shared_grant_reasons").await;
+    let db = &f.state.db;
+    let agent = publish(&f, false).await;
+    let mut grants = Vec::new();
+    let mut expected = Vec::new();
+    for (slug, fields, reason) in [
+        ("disabled", doc! {"is_active":false}, "disabled"),
+        ("ssh", doc! {"service_type":"ssh"}, "not_http"),
+        (
+            "forward",
+            doc! {"forward_access_token":true},
+            "identity_forwarding",
+        ),
+        (
+            "delegate",
+            doc! {"inject_delegation_token":true},
+            "identity_forwarding",
+        ),
+        (
+            "identity",
+            doc! {"identity_propagation_mode":"headers"},
+            "identity_forwarding",
+        ),
+        (
+            "internal",
+            doc! {"catalog_service_id":"internal"},
+            "internal_catalog",
+        ),
+        (
+            "inactive",
+            doc! {"catalog_service_id":"inactive"},
+            "inactive_catalog",
+        ),
+        (
+            "missing",
+            doc! {"catalog_service_id":"missing"},
+            "inactive_catalog",
+        ),
+        (
+            "deleted",
+            doc! {"is_active":false,"deleted_at":bson::DateTime::now()},
+            "",
+        ),
+        (
+            "orphan",
+            doc! {"is_active":false,"endpoint_id":"missing"},
+            "",
+        ),
+    ] {
+        let id = f.service(&f.admin, slug).await;
+        db.collection::<Document>("user_services")
+            .update_one(doc! {"_id":&id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        if !reason.is_empty() {
+            expected.push(json!({"id":id,"name":slug,"reason":reason}));
+        }
+        grants.push(id);
+    }
+    db.collection::<Document>("downstream_services")
+        .insert_many([
+            doc! {"_id":"internal","service_category":"internal","is_active":true},
+            doc! {"_id":"inactive","is_active":false},
+        ])
+        .await
+        .unwrap();
+    db.collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"grants.service_ids":grants}},
+        )
+        .await
+        .unwrap();
+    let owner = crate::handlers::assistant_sharing::get(
+        State(f.state.clone()),
+        crate::test_utils::test_auth_user(&f.admin),
+        Path(agent.id),
+    )
+    .await
+    .unwrap()
+    .0;
+    expected.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    assert_eq!(owner["unavailable"], json!(expected));
+    assert_eq!(owner["services"], json!([]));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn shared_agent_http_policy_and_final_egress_revoke_owner_connection() {
     use super::{assistant_service_execution as execution, proxy_service};
     let f = Fixture::new("shared_agent_http_egress").await;

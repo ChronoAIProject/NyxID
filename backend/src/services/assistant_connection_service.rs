@@ -188,40 +188,13 @@ struct LegacyConnectionMetadata {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Metadata only, bounded before facts and label hydration. The actor's
-/// live membership scopes govern visibility; a specialist is additionally
-/// restricted to its existing grants. No credential material is loaded.
-pub async fn existing_connections(
+pub(crate) async fn retain_existing_connections(
     db: &Database,
-    actor: &str,
-    catalog: &DownstreamService,
-    selected: Option<&[String]>,
-) -> AppResult<ExistingConnections> {
-    use super::user_service_service::{self, CredentialSource, ServiceSelection};
+    rows: &mut Vec<UserService>,
+) -> AppResult<()> {
     use futures::TryStreamExt;
-    use std::collections::{HashMap, HashSet};
-    const LIMIT: usize = 10;
-    let memberships = super::org_service::list_memberships_for_member(db, actor, false).await?;
-    let candidates = user_service_service::list_user_services_with_sources_selected_in_group(
-        db,
-        actor,
-        false,
-        true,
-        &memberships,
-        ServiceSelection {
-            ids: selected,
-            catalog_service_id: Some(&catalog.id),
-        },
-    )
-    .await?;
-    let mut rows: Vec<UserService> = candidates
-        .into_iter()
-        .filter(|entry| {
-            !matches!(&entry.source, CredentialSource::Org { allowed: false, .. })
-                && entry.service.deleted_at.is_none()
-        })
-        .map(|entry| entry.service)
-        .collect();
+    use std::collections::HashSet;
+
     // Older deletes left inactive rows without deleted_at after removing the
     // endpoint. Retain disabled rows only while their owner-bound endpoint exists.
     let disabled_endpoints: Vec<_> = rows
@@ -245,6 +218,44 @@ pub async fn existing_connections(
             row.is_active || retained.contains(&(row.endpoint_id.as_str(), row.user_id.as_str()))
         });
     }
+    Ok(())
+}
+
+/// Metadata only, bounded before facts and label hydration. The actor's
+/// live membership scopes govern visibility; a specialist is additionally
+/// restricted to its existing grants. No credential material is loaded.
+pub async fn existing_connections(
+    db: &Database,
+    actor: &str,
+    catalog: &DownstreamService,
+    selected: Option<&[String]>,
+) -> AppResult<ExistingConnections> {
+    use super::user_service_service::{self, CredentialSource, ServiceSelection};
+    use futures::TryStreamExt;
+    use std::collections::HashMap;
+    const LIMIT: usize = 10;
+    let memberships = super::org_service::list_memberships_for_member(db, actor, false).await?;
+    let candidates = user_service_service::list_user_services_with_sources_selected_in_group(
+        db,
+        actor,
+        false,
+        true,
+        &memberships,
+        ServiceSelection {
+            ids: selected,
+            catalog_service_id: Some(&catalog.id),
+        },
+    )
+    .await?;
+    let mut rows: Vec<UserService> = candidates
+        .into_iter()
+        .filter(|entry| {
+            !matches!(&entry.source, CredentialSource::Org { allowed: false, .. })
+                && entry.service.deleted_at.is_none()
+        })
+        .map(|entry| entry.service)
+        .collect();
+    retain_existing_connections(db, &mut rows).await?;
     // Specialist grants name UserService IDs, so legacy rows cannot be in scope.
     let legacy = if selected.is_none() {
         db.collection::<LegacyConnectionMetadata>(

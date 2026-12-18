@@ -39,6 +39,11 @@ export const sharingSchema = sharingFormSchema.extend({
   revision: z.number(),
   owner_id: z.string(),
   services: z.array(z.object({ id: z.string(), name: z.string() })).default([]),
+  unavailable: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    reason: z.enum(["organization_connection", "node_routed", "disabled", "identity_forwarding", "not_http", "internal_catalog", "inactive_catalog"]),
+  })).default([]),
   audience: z.array(shareAudienceViewSchema).default([]),
   shared_access: z.record(z.string(), z.enum(["read", "use", "all"])).default({}),
 });
