@@ -413,6 +413,20 @@ pub(super) async fn require_upload_chat<'a>(
     chat.ok_or_else(|| Reason::NotLive.error())
 }
 
+async fn resolve_upload(
+    db: &Database,
+    chat: &ChatAuthority,
+    endpoint: &McpToolEndpoint,
+    id: &str,
+) -> AppResult<uploads::EgressAttachment> {
+    match endpoint.attachment_input {
+        Some(Projection::Stored(_)) => uploads::for_base_egress(db, chat, id).await,
+        Some(Projection::ApprovalUpload) => uploads::for_egress(db, chat, id).await,
+        _ => return Err(refused()),
+    }
+    .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))
+}
+
 pub(super) async fn materialize(
     db: &Database,
     keys: &crate::crypto::aes::EncryptionKeys,
@@ -426,18 +440,33 @@ pub(super) async fn materialize(
                 .into(),
         )
     })?;
-    let attachment = uploads::for_egress(db, chat, id)
-        .await
-        .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))?;
+    let attachment = resolve_upload(db, chat, endpoint, id).await?;
+    if matches!(&attachment, uploads::EgressAttachment::Tool(..))
+        && attachment.content_type() == "application/pdf"
+        && upload.args["parent_type"] != "bitable_file"
+    {
+        return Err(
+            diagnostics::Reason::InvalidArguments.error(AppError::BadRequest(
+                "Use parent_type bitable_file for a PDF attachment".into(),
+            )),
+        );
+    }
     let size = usize::try_from(attachment.size())
         .ok()
         .filter(|n| *n > 0 && *n <= super::attachment_extraction::MAX_BYTES)
         .ok_or_else(|| diagnostics::Reason::AttachmentSize.error(AppError::BadRequest("attachment_write_invalid_attachment_size: Choose a nonempty attachment within upload limits".into())))?;
     let label = attachment.filename();
     let reservation = byte_budget::reserve(size).await?;
-    let bytes = uploads::egress_bytes(db, keys, chat, &attachment)
-        .await
-        .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))?;
+    let bytes = match endpoint.attachment_input {
+        Some(Projection::Stored(_)) => {
+            uploads::base_egress_bytes(db, keys, chat, &attachment).await
+        }
+        Some(Projection::ApprovalUpload) => {
+            uploads::egress_bytes(db, keys, chat, &attachment).await
+        }
+        _ => return Err(refused()),
+    }
+    .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))?;
     let (body, content_type) = match endpoint.attachment_input {
         Some(Projection::ApprovalUpload) => {
             multipart::encode_approval(upload.args, &label, attachment.content_type(), &bytes)?
@@ -482,9 +511,7 @@ pub async fn validate_binding(
         uploads::for_file_egress(db, &binding.chat, &binding.attachment_id).await?;
     } else {
         eligibility::require_eligible(db, Some(&binding.chat), service, endpoint).await?;
-        uploads::for_egress(db, &binding.chat, &binding.attachment_id)
-            .await
-            .map_err(|e| diagnostics::Reason::AttachmentUnreadable.error(e))?;
+        resolve_upload(db, &binding.chat, endpoint, &binding.attachment_id).await?;
     }
     Ok(())
 }

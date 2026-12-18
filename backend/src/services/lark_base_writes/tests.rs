@@ -6,7 +6,7 @@ use crate::{
 use chrono::Duration;
 use mongodb::bson;
 
-fn make_proposal(hashes: &[&str]) -> (LarkBaseWrite, Vec<String>) {
+fn make_proposal(hashes: &[&str]) -> (LarkBaseWrite, ledger::Reservations) {
     let now = Utc::now();
     let hashes: Vec<String> = hashes.iter().map(|hash| (*hash).into()).collect();
     (
@@ -35,13 +35,20 @@ fn make_proposal(hashes: &[&str]) -> (LarkBaseWrite, Vec<String>) {
             deadline_at: now + Duration::seconds(180),
             expires_at: None,
         },
-        hashes
-            .iter()
-            .map(|hash| stable_key("owner", "app", "table", std::slice::from_ref(hash)))
-            .collect(),
+        ledger::Reservations {
+            images_only: true,
+            keys: hashes
+                .iter()
+                .map(|hash| stable_key("owner", "app", "table", std::slice::from_ref(hash)))
+                .collect(),
+        },
     )
 }
-async fn active(db: &Database, row: &LarkBaseWrite, photos: &[String]) -> LarkBaseWrite {
+async fn active(
+    db: &Database,
+    row: &LarkBaseWrite,
+    photos: &ledger::Reservations,
+) -> LarkBaseWrite {
     match ledger::claim(db, row, photos).await.unwrap() {
         ledger::Claim::Active(row) => *row,
         _ => panic!("expected active"),
@@ -410,7 +417,7 @@ async fn lark_base_write_photo_holder_deadlines_commit_uncertainty_before_refusa
     );
     let photo = db
         .collection::<LarkBaseWritePhoto>(PHOTOS)
-        .find_one(doc! {"photo_key":&photos[0]})
+        .find_one(doc! {"photo_key":&photos.keys[0]})
         .await
         .unwrap()
         .unwrap();
@@ -470,7 +477,7 @@ async fn lark_base_write_failure_release_corrected_retry_and_stale_cleanup_are_a
     );
     let photo = db
         .collection::<LarkBaseWritePhoto>(PHOTOS)
-        .find_one(doc! {"photo_key":&photos[0]})
+        .find_one(doc! {"photo_key":&photos.keys[0]})
         .await
         .unwrap()
         .unwrap();
@@ -731,7 +738,7 @@ async fn lark_base_write_failure_release_races_corrected_retry_and_overlapping_b
                 .count_documents(doc! {"write_id":&winner.id,"attempt":&winner.attempt})
                 .await
                 .unwrap(),
-            keys.len() as u64
+            keys.keys.len() as u64
         );
         ledger::barrier(&db, &winner, &keys, "body").await.unwrap();
         assert!(effect_gate(&db, &old, WriteState::Uploading).await.is_err());

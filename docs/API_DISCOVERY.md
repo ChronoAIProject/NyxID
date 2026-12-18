@@ -385,7 +385,10 @@ on matching stored SYSTEM catalog operations for `api-lark`, `api-lark-bot`,
 `api-feishu` and `api-feishu-bot`. Custom services, edited contracts and mounted
 specifications, including a mounted copy of the hosted overlay, cannot grant
 this capability. User uploads retain their live conversation/key/retention checks;
-tool images retain their producing-live-turn fence. Consent binds the exact
+tool images and [eligible tool PDFs](chat/10-uploads.md#binary-tool-files) require
+their producing live turn. For a tool PDF the caller must supply
+`parent_type: "bitable_file"`. NyxID refuses a mismatched parent type before
+approval. Consent binds the exact
 canonical multipart bytes and boundary content type. When admission to this live-chat
 operation requires a body limit, NyxID checks the caller's JSON arguments before
 attachment lookup. Uploads authorized without a body limit retain the original
@@ -837,6 +840,8 @@ rules](#attachment-eligibility-and-legacy-publication-2327). Supply an
 sends the original bytes and MIME type as `content`, with `name` and fixed
 `type=attachment`, to `/open-apis/approval/v4/files/upload`. A successful
 upload returns the provider's `data.code` for the form. It creates no instance.
+The tool PDF allowance for [Base writes](#managed-lark-base-writes) does not
+apply to approval uploads.
 The skill handles duplicate checks, confirmation and retry identity. Incomplete
 pagination or failed reads cannot establish that a submission is unique.
 
@@ -886,10 +891,13 @@ checking both logical and wire destination policies. Instance/remote specs and
 the generic proxy cannot obtain it. Connection suffixes such as
 `api-lark-bot-3` do not select routing rules.
 Tenant token exchange uses the same connection credential and cached-token
-injection as an ordinary tool call. A PDF bound to an earlier owner message in
-the same conversation remains eligible during a later live turn and uploads as
-`bitable_file`; images upload as `bitable_image`. Original bytes, size and SHA
-are checked, and source-message completeness is still enforced.
+injection as an ordinary tool call. Both Base operations accept
+[tool images and PDFs](chat/10-uploads.md#binary-tool-files) during the
+producing live owner turn, under the same approval rules. A PDF uploaded by
+the owner in an earlier message remains eligible during a later live turn in
+that conversation. The composite sends PDFs as `bitable_file` and images as
+`bitable_image`. It checks original bytes, size, SHA and source-message
+completeness.
 
 Both attachment tools record one `mcp_tool_call` result for success or failure.
 Activity `failure.reason` and result audit `reason_code` use closed codes;
@@ -928,25 +936,27 @@ these metadata-only reasons. An HTTP 200 alone does not establish API success.
 Generic proxy response semantics remain unchanged.
 
 The attachment map and each array must be nonempty, with at most ten distinct
-attachment IDs and 50 MiB total (20 MiB per file). Every declared photo from a
+attachment IDs and 50 MiB total (20 MiB per file). Every declared attachment from a
 channel message must exist and be included. Repeated content is refused even
 when it has different upload IDs. A closed Receipt-Bot operation scope can
 require the four value fields and photo field; see
 [operation scopes](AGENT_OPERATION_SCOPES.md). Unscoped callers and external
 Base writers retain their own responsibility for complete receipt values.
 
-A stable content identity and transactional per-photo reservations protect the
+A stable content identity and transactional per-attachment reservations protect the
 same owner/Base/table for 400 days. An identical successful call returns
 `{record_id, already_created: true}`, even if the connection principal or
 published contracts have since changed; this replay reads the stored result
 without sending another provider request. Changed fields or attachment
 assignments require updating the existing record. Overlapping batches cannot
-create a second row containing a reserved photo.
+create a second row containing a reserved attachment.
 
-An active upload or dispatch reports “A Base write for this photo is in
-progress; try again shortly”. An expired dispatch becomes `uncertain` before
+For image-only sets an active upload or dispatch reports “A Base write for this
+photo is in progress; try again shortly”. Sets containing a PDF or another
+non-image use “attachment” in completeness, duplicate and reservation errors.
+An expired dispatch becomes `uncertain` before
 the refusal is returned. An unknown outcome reports “Base write outcome
-unknown; check the Base; NyxID will not create it again” and retains its photo
+unknown; check the Base; NyxID will not create it again” and retains its attachment
 reservations. Transport loss, timeouts and ambiguous provider responses do not
 permit an automatic record-create retry after the persisted dispatch barrier.
 
@@ -963,7 +973,8 @@ connection principal and contract versions. The whole active operation has a
 Upgrade every replica and drain pre-release workers before enabling either
 `assistant:channel-media` or `assistant:attachment-writes`. Both flags default
 off. Media on/writes off enables inbound photos; media off/writes on permits
-browser attachments; both on enables the full flow. Upgrade all replicas before
+browser uploads and eligible tool attachments. Both flags together enable the
+full flow. Upgrade all replicas before
 saving scopes using `JsonShape::Number`; old readers fail closed on that shape.
 
 For rollback, disable both flags first. Keep the new binaries running: accepted

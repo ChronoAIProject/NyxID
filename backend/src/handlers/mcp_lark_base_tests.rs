@@ -657,6 +657,14 @@ async fn lark_approval_bot_http_dispatch() {
         )
     };
     let bytes = pdf();
+    let tool_pdf = media_tests::retain_file(&u, "application/pdf", &bytes).await;
+    let refused = call(
+        attachment::APPROVAL_UPLOAD,
+        json!({"attachment_id":tool_pdf}),
+    )
+    .await;
+    assert_error(&refused);
+    assert!(requests(&u).await.is_empty());
     let id = bind_named_upload(&u.f, "invoice.pdf", &bytes).await;
     let args = json!({"attachment_id":id});
     let upload_path = "/open-apis/approval/v4/files/upload";
@@ -1665,6 +1673,8 @@ async fn lark_base_write_same_photo_distinct_conversations_refuses_stalled_dispa
         assistant_acknowledgement_service as acks, assistant_authority_tests::new_orchestrator,
     };
     let u = setup("base_two_chats").await;
+    let png = media_tests::raster(image::ImageFormat::Png);
+    let first_id = bind_named_upload(&u.f, "receipt.png", &png).await;
     let exchange = PausedTokenExchange::start(false).await;
     use_paused_tenant_exchange(&u, &exchange).await;
     let auth = authenticate(&u.f).await;
@@ -1682,12 +1692,12 @@ async fn lark_base_write_same_photo_distinct_conversations_refuses_stalled_dispa
         chat,
         auth: u.f.auth.clone(),
     };
-    let id = bind_upload(&f, b"receipt-a bytes").await;
-    assert_ne!(id, u.attachment_id);
+    let id = bind_named_upload(&f, "receipt.png", &png).await;
+    assert_ne!(id, first_id);
     let auth2 = authenticate(&f).await;
     let params =
         json!({"name":"receipts__bitable_record_create_with_attachments","arguments":args(&id)});
-    let (first, second) = tokio::join!(call(&u, &auth, false, args(&u.attachment_id)), async {
+    let (first, second) = tokio::join!(call(&u, &auth, false, args(&first_id)), async {
         tokio::time::timeout(
             std::time::Duration::from_secs(20),
             exchange.reached.notified(),
