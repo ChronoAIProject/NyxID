@@ -327,10 +327,376 @@ pub(crate) async fn connect_direct(
     .map_err(|_| "route_create_failed")
 }
 
+pub(crate) async fn stage_transfer(
+    state: &AppState,
+    session: &mut mongodb::ClientSession,
+    old: &NyxbotChannel,
+    owner: &str,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    org_binding: Option<crate::models::org_channel::Binding>,
+) -> AppResult<()> {
+    let db = &state.db;
+    let releases =
+        releases::retire_in_session(state, old, ReleaseReason::Disconnect, session).await?;
+    releases::retire_keys_in_session(db, old, session).await?;
+    super::channel_thread_follow_service::suspend_in_session(
+        db,
+        &old.user_id,
+        &old.id,
+        "disconnected",
+        session,
+    )
+    .await?;
+    db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
+        .delete_many(doc! {"source.channel_id":&old.id})
+        .session(&mut *session)
+        .await?;
+    db.collection::<bson::Document>(crate::models::execution_permission_channel::COLLECTION_NAME)
+        .delete_many(doc! {"task.channel_source.channel_id":&old.id})
+        .session(&mut *session)
+        .await?;
+    let now = Utc::now();
+    if db.collection::<bson::Document>(CHANNELS).update_one(doc!{"_id":&old.id,"status":"active","agent_id":&old.agent_id},
+        doc!{"$set":{"status":"disconnected","updated_at":bson::DateTime::from_chrono(now)},"$inc":{"execution_policy_revision":1_i64,"notification_epoch":1_i64},
+        "$unset":{"agent_key_ciphertext":"",channel_key::VERSION_PATH:"","pending_agent_api_key_id":"","pending_route_api_key_id":"","gateway_setup_release_id":"","link_code_hash":"","link_code_expires_at":""}}).session(&mut *session).await?.matched_count!=1 {
+        return Err(AppError::Conflict("Channel assignment changed".into()))
+    }
+    let bot_owner_id = agent.user_id.clone();
+    let bot = db
+        .collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+        .find_one(doc! {"_id":&old.channel_bot_id,"user_id":&bot_owner_id,"is_active":true})
+        .session(&mut *session)
+        .await?
+        .ok_or_else(|| AppError::Conflict("Bot owner changed".into()))?;
+    if org_binding.as_ref().map(|b| b.org_id.as_str())
+        != (owner != agent.user_id).then_some(agent.user_id.as_str())
+    {
+        return Err(AppError::Conflict(
+            "Channel assignment authority changed".into(),
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let label = bot.label.clone();
+    let platform = bot.platform.clone();
+    let gateway = old.transport == "gateway";
+    let row = NyxbotChannel {
+        notification_epoch: 0,
+        execution_policy_revision: 0,
+        org_specialist: org_binding.clone(),
+        gateway_source: None,
+        gateway_native_phase: None,
+        gateway_native_activation: None,
+        gateway_native_activation_detail: None,
+        gateway_native_activation_operation: None,
+        gateway_native_delivery: None,
+        gateway_intake: None,
+        gateway_discord_connection: None,
+        gateway_discord_attempt: None,
+        gateway_bot_mentions: Default::default(),
+        gateway_threads: Default::default(),
+        follow_capacity_revision: 0,
+        follow_binding_generation: 0,
+        id: id.clone(),
+        user_id: owner.into(),
+        channel_bot_id: bot.id.clone(),
+        bot_owner_id: (bot_owner_id != owner).then(|| bot_owner_id.clone()),
+        platform: platform.clone(),
+        bot_label: label.clone(),
+        bot_username: Some(bot.platform_bot_username.clone()).filter(|name| !name.is_empty()),
+        transport: if gateway { "gateway" } else { "direct" }.into(),
+        status: "failed".into(),
+        last_error: Some("transfer_relink_pending".into()),
+        route_api_key_id: String::new(),
+        route_id: None,
+        agent_api_key_id: None,
+        secret_context_versions: Default::default(),
+        agent_key_ciphertext: None,
+        gateway_channel_id: None,
+        gateway_record_id: None,
+        gateway_setup_release_id: None,
+        continuity_from_channel_id: None,
+        continuity_to_channel_id: None,
+        continuity_restored_at: None,
+        gateway_version: None,
+        gateway_no_progress: false,
+        binding_id: None,
+        gateway_groups: None,
+        gateway_groups_retry_at: None,
+        gateway_bot_id: None,
+        gateway_attempted_at: None,
+        relay_attempted_at: None,
+        gateway_fallback_at: None,
+        pending_agent_api_key_id: None,
+        pending_route_api_key_id: None,
+        owner_sender_ids: Vec::new(),
+        link_code_hash: None,
+        link_code_expires_at: None,
+        source_conversation_id: None,
+        agent_id: Some(agent.id.clone()),
+        private_chats: org_binding.as_ref().map(|binding| {
+            if binding.guests.enabled {
+                "everyone"
+            } else {
+                "owner"
+            }
+            .to_owned()
+        }),
+        private_chat_posts: None,
+        listen_only: None,
+        delivery_status: None,
+        delivery_error: None,
+        delivery_failed_at: None,
+        delivery_seen_at: None,
+        delivery_checked_at: None,
+        delivery_notified_at: None,
+        org_restore_next_attempt_at: None,
+        org_restore_attempts: 0,
+        org_restore_rule_version: 0,
+        org_restore_last_reason: None,
+        org_restore_claim_id: None,
+        org_restore_lease_until: None,
+        org_restored_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let mut record = bson::to_document(&row)
+        .map_err(|_| AppError::Internal("Channel encoding failed".into()))?;
+    record.insert("bot_ownership_version", bot.ownership_version);
+    record.insert("transfer_releases", releases);
+    record.insert("transfer_retry_at", bson::DateTime::now());
+    db.collection::<bson::Document>(CHANNELS)
+        .insert_one(record)
+        .session(session)
+        .await?;
+    Ok(())
+}
+
+const RELINK_PENDING: &str = "transfer_relink_pending";
+
+async fn try_relink(
+    state: &AppState,
+    raw: bson::Document,
+    claim: &str,
+    effects: &dyn ConnectionTransport,
+) -> Result<(), &'static str> {
+    let generation = raw
+        .get_i64("bot_ownership_version")
+        .map_err(|_| "invalid_generation")?;
+    let ids = raw
+        .get_array("transfer_releases")
+        .map_err(|_| "invalid_release_proof")?
+        .iter()
+        .map(|id| {
+            id.as_str()
+                .map(str::to_owned)
+                .ok_or("invalid_release_proof")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let staged: NyxbotChannel = bson::from_document(raw).map_err(|_| "invalid_assignment")?;
+    let agent_id = staged.agent_id.as_deref().ok_or("invalid_assignment")?;
+    let agent = state
+        .db
+        .collection::<crate::models::assistant_agent::AssistantAgent>(
+            crate::models::assistant_agent::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":agent_id,"destroyed_at":null,"kind":"specialist"})
+        .await
+        .map_err(|_| "storage_unavailable")?
+        .ok_or("agent_unavailable")?;
+    if state.db.collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
+        .find_one(doc!{"_id":&staged.channel_bot_id,"user_id":&agent.user_id,"is_active":true,"ownership_version":generation})
+        .await.map_err(|_|"storage_unavailable")?.is_none() {
+        return Err("ownership_changed");
+    }
+    if !ids.is_empty() && !releases::try_inline(state, &ids).await {
+        return Err("release_pending");
+    }
+    if super::channel_adapters::meta::is_meta(&staged.platform) {
+        return Err("provider_reconnect_required");
+    }
+    let request = ConnectionRequest {
+        owner: &staged.user_id,
+        bot_id: &staged.channel_bot_id,
+        agent: &agent,
+        source_conversation_id: None,
+        allow_existing: false,
+        restoration: false,
+        restoration_claim_id: None,
+        repair_channel: None,
+    };
+    Box::pin(connect_inner(
+        state,
+        request,
+        effects,
+        Some((&staged.id, generation, claim)),
+    ))
+    .await
+    .map(|_| ())
+    .map_err(|error| match error {
+        AppError::Conflict(_) => "assignment_conflict",
+        AppError::Forbidden(_) => "access_unavailable",
+        AppError::SecurityReadinessUnavailable => "readiness_unavailable",
+        AppError::DatabaseError(_) => "storage_unavailable",
+        _ => "setup_failed",
+    })
+}
+
+async fn relink_one(
+    state: &AppState,
+    id: &str,
+    background: bool,
+    effects: &dyn ConnectionTransport,
+) -> AppResult<()> {
+    let rows = state.db.collection::<bson::Document>(CHANNELS);
+    let claim = Uuid::new_v4().to_string();
+    let now = bson::DateTime::now();
+    let mut filter = doc! {"_id":id,"status":"failed","last_error":RELINK_PENDING,
+    "$or":[{"transfer_claim_until":null},{"transfer_claim_until":{"$lte":now}}]};
+    if background {
+        filter.insert("transfer_retry_at", doc! {"$lte":now});
+    }
+    let Some(row) = rows
+        .find_one_and_update(
+            filter,
+            doc! {"$set":{"transfer_claim":&claim,
+            "transfer_claim_until":bson::DateTime::from_millis(now.timestamp_millis()+120_000)},
+            "$inc":{"transfer_attempts":1_i64}},
+        )
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+    else {
+        return Ok(());
+    };
+    let attempts = row.get_i64("transfer_attempts").unwrap_or(8);
+    if let Err(code) = Box::pin(try_relink(state, row, &claim, effects)).await {
+        let mut set = doc! {"transfer_failure":code};
+        let mut unset = doc! {"transfer_claim":"","transfer_claim_until":""};
+        if attempts >= 8
+            || matches!(
+                code,
+                "provider_reconnect_required"
+                    | "ownership_changed"
+                    | "invalid_assignment"
+                    | "invalid_generation"
+                    | "invalid_release_proof"
+                    | "agent_unavailable"
+            )
+        {
+            unset.insert("transfer_retry_at", "");
+        } else {
+            let delay = 30_000_i64 << (attempts - 1).clamp(0, 5);
+            set.insert(
+                "transfer_retry_at",
+                bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + delay),
+            );
+        }
+        rows.update_one(
+            doc! {"_id":id,"status":"failed","last_error":RELINK_PENDING,"transfer_claim":&claim},
+            doc! {"$set":set,"$unset":unset},
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn relink_rows(
+    state: &AppState,
+    filter: bson::Document,
+    background: bool,
+    effects: &dyn ConnectionTransport,
+) -> AppResult<()> {
+    let mut rows = state
+        .db
+        .collection::<bson::Document>(CHANNELS)
+        .find(filter)
+        .projection(doc! {"_id":1})
+        .sort(doc! {"transfer_retry_at":1,"_id":1})
+        .limit(if background { 4 } else { 0 })
+        .await?;
+    while rows.advance().await? {
+        let row = rows.deserialize_current()?;
+        let Ok(id) = row.get_str("_id") else { continue };
+        let _admission = if background {
+            let Some(work) = state.shutdown.background() else {
+                break;
+            };
+            Some(work)
+        } else {
+            None
+        };
+        if Box::pin(relink_one(state, id, background, effects))
+            .await
+            .is_err()
+        {
+            tracing::warn!("Specialist channel retry deferred");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn retry_transfers(
+    state: &AppState,
+    effects: &dyn ConnectionTransport,
+) -> AppResult<()> {
+    relink_rows(
+        state,
+        doc! {"status":"failed","last_error":RELINK_PENDING,
+        "transfer_retry_at":{"$lte":bson::DateTime::now()}},
+        true,
+        effects,
+    )
+    .await
+}
+
+pub(crate) async fn resume_transfer(
+    state: &AppState,
+    agent_id: &str,
+    owner: &str,
+    effects: &dyn ConnectionTransport,
+) -> AppResult<bool> {
+    relink_rows(
+        state,
+        doc! {"agent_id":agent_id,"user_id":owner,"status":"failed","last_error":RELINK_PENDING},
+        false,
+        effects,
+    )
+    .await?;
+    // A concurrent request may have adopted the staged row. Only persistent
+    // unfinished assignments count, regardless of which request won the claim.
+    let rows = state.db.collection::<bson::Document>(CHANNELS);
+    for attempt in 0..=20 {
+        let Some(row) = rows
+            .find_one(
+                doc! {"agent_id":agent_id,"user_id":owner,"status":{"$in":["failed","pending"]}},
+            )
+            .projection(doc! {"transfer_claim":1,"status":1})
+            .await?
+        else {
+            return Ok(false);
+        };
+        if attempt == 20
+            || (row.get_str("status") == Ok("failed") && !row.contains_key("transfer_claim"))
+        {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(true)
+}
+
 pub(crate) async fn connect(
     state: &AppState,
     request: ConnectionRequest<'_>,
     effects: &dyn ConnectionTransport,
+) -> AppResult<(NyxbotChannel, LinkInstructions)> {
+    connect_inner(state, request, effects, None).await
+}
+
+async fn connect_inner(
+    state: &AppState,
+    request: ConnectionRequest<'_>,
+    effects: &dyn ConnectionTransport,
+    transfer: Option<(&str, i64, &str)>,
 ) -> AppResult<(NyxbotChannel, LinkInstructions)> {
     let ConnectionRequest {
         owner,
@@ -624,7 +990,7 @@ pub(crate) async fn connect(
         gateway_fallback_at: (may_fall_back && !gateway).then_some(now),
         pending_agent_api_key_id: None,
         pending_route_api_key_id: None,
-        owner_sender_ids: if org_binding.is_some() {
+        owner_sender_ids: if transfer.is_some() || org_binding.is_some() {
             Vec::new()
         } else {
             known_owner_senders(state, owner, &platform, &bot.id).await
@@ -661,6 +1027,11 @@ pub(crate) async fn connect(
     };
     let db = state.db.clone();
     let inserted = row.clone();
+    // An admin can link an organization bot to their personal specialist.
+    let agent_owner = agent.user_id.clone();
+    let personal_specialist = !agent.is_nyxbot() && agent.user_id == owner;
+    let transfer =
+        transfer.map(|(id, generation, claim)| (id.to_owned(), generation, claim.to_owned()));
     #[cfg(test)]
     if let Ok(gate) = CONNECT_INSERT_GATE.try_with(std::sync::Arc::clone)
         && gate.bot_id == inserted.channel_bot_id
@@ -673,6 +1044,10 @@ pub(crate) async fn connect(
         .start_transaction()
         .and_run2(async move |session| {
             let result: AppResult<()> = async {
+                let agent_id=inserted.agent_id.as_deref().ok_or_else(||AppError::Conflict("Missing agent".into()))?;
+                if personal_specialist && db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                    .update_one(doc!{"_id":agent_id,"user_id":&agent_owner,"destroyed_at":null},doc!{"$inc":{"channel_link_revision":1_i64}})
+                    .session(&mut *session).await?.matched_count!=1{return Err(AppError::Conflict("Agent changed during connection".into()))}
                 crate::services::platform_bot_authority::fence_personal_routes(
                     &db,
                     &inserted.channel_bot_id,
@@ -704,6 +1079,12 @@ pub(crate) async fn connect(
                     .session(&mut *session)
                     .await?
                     .ok_or_else(|| AppError::Forbidden("Bot authority changed".into()))?;
+                if let Some((id,generation,claim))=&transfer
+                    && (live.ownership_version!=*generation || db.collection::<bson::Document>(CHANNELS).update_one(
+                        doc!{"_id":id,"agent_id":agent_id,"user_id":&inserted.user_id,"bot_ownership_version":generation,"status":"failed","last_error":RELINK_PENDING,"transfer_claim":claim,"transfer_claim_until":{"$gt":bson::DateTime::now()}},
+                        doc!{"$set":{"status":"disconnected"},"$unset":{"transfer_releases":"","transfer_claim":"","transfer_claim_until":"","transfer_retry_at":"","transfer_failure":"","transfer_attempts":""}}).session(&mut *session).await?.matched_count!=1) {
+                    return Err(AppError::Conflict("Transfer assignment changed".into()))
+                }
                 document.insert("bot_ownership_version", live.ownership_version);
                 db.collection::<bson::Document>(CHANNELS)
                     .insert_one(document)
@@ -717,10 +1098,11 @@ pub(crate) async fn connect(
                         &inserted.user_id,
                     )
                     .await?;
-                    crate::services::org_channel_service::management::restore_in_session(
-                        &db, session, &inserted,
-                    )
-                    .await?;
+                    if transfer.is_none(){
+                        crate::services::org_channel_service::management::restore_in_session(
+                            &db,session,&inserted,
+                        ).await?;
+                    }
                 }
                 Ok(())
             }

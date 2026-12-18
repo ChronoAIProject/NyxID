@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { SpecialistReview } from "./specialist-transfer";
 import { useAcceptTransfer, useIncomingTransfers } from "@/hooks/use-ownership-transfers";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { ErrorBanner } from "@/components/shared/error-banner";
@@ -5,10 +7,14 @@ import { Button } from "@/components/ui/button";
 
 export function IncomingOwnershipTransfers() {
   useUiTranslation();
+  const [choices, setChoices] = useState<Record<string, Record<string, string>>>({});
   const incoming = useIncomingTransfers();
   const acceptTransfer = useAcceptTransfer();
   return (
     <>
+      {acceptTransfer.data?.channels_paused && (
+        <p role="alert" className="text-14">{translateUi("Transfer accepted. One or more bots are paused. Check Channel bots to reconnect them.")}</p>
+      )}
       {incoming.error && <ErrorBanner message={incoming.error.message} onRetry={incoming.refetch} />}
       {incoming.data && incoming.data.length > 0 && (
         <section className="space-y-3">
@@ -17,17 +23,19 @@ export function IncomingOwnershipTransfers() {
             <div key={transfer.invitation_id} className="space-y-2 rounded-lg border p-3">
               <h3 className="type-row-title">{transfer.resource_name}</h3>
               <p className="text-13 text-muted-foreground">
-                {transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : translateUi("Channel bot")} · {transfer.resource_id}
+                {transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
               </p>
               <p className="break-words">{translateUi("From {{sender}} to {{recipient}}", {
                 sender: transfer.previous_owner_user_id, recipient: transfer.new_owner_user_id,
               })}</p>
+              {(transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
+                <p className="break-words font-medium">
+                  <bdi>{transfer.sender_display_name}</bdi>{" "}
+                  <bdi>{transfer.sender_email}</bdi>
+                </p>
+              )}
               {transfer.resource_kind === "connection" && (
                 <>
-                  <p className="break-words font-medium">
-                    <bdi>{transfer.sender_display_name}</bdi>{" "}
-                    <bdi>{transfer.sender_email}</bdi>
-                  </p>
                   <p>{translateUi("Accepting creates a connection with this exact slug and the sender’s app credential. Access grants stay with the sender.")}</p>
                   <p role="note" className="border-l-2 border-destructive pl-3 text-13">
                     {translateUi("The sender can still see and use this credential at the provider and may see your prompts or messages. Only accept from someone you trust. Rotate the credential at the provider after accepting, before using it.")}
@@ -35,7 +43,18 @@ export function IncomingOwnershipTransfers() {
                 </>
               )}
               {transfer.routes_to_retire > 0 && <p>{translateUi("Routes to retire: {{count}}", { count: transfer.routes_to_retire })}</p>}
-              <Button disabled={acceptTransfer.isPending} onClick={() => acceptTransfer.mutate(transfer.invitation_id)}>{translateUi("Accept transfer")}</Button>
+              {transfer.specialist && (
+                <SpecialistReview manifest={transfer.specialist} disabled={acceptTransfer.isPending}
+                  mappings={choices[transfer.invitation_id] ?? {}}
+                  onChange={(mappings) => setChoices((current) => ({ ...current, [transfer.invitation_id]: mappings }))} />
+              )}
+              {transfer.blockers?.map((reason, index) => (
+                <p key={index} role="alert" className="text-13 text-destructive">{translateUi(reason)}</p>
+              ))}
+              <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
+                (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
+                transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id,
+              )}>{translateUi("Accept transfer")}</Button>
             </div>
           ))}
         </section>

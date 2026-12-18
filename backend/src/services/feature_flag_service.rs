@@ -272,6 +272,13 @@ const SHARED_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const SPECIALIST_TRANSFER: &str = "assistant:specialist-transfer";
+const SPECIALIST_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: SPECIALIST_TRANSFER,
+    description: "Allow personal owners to transfer specialists after recipient acceptance.",
+    default_enabled: false,
+};
+
 const ORG_SPECIALIST_CHANNELS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: "nyxbot:org-specialist-channels",
     description: "Organization specialist channels with member identity and org-paid guests; requires recorded capability support from every live executing replica.",
@@ -640,6 +647,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -730,6 +738,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -3953,6 +3962,7 @@ mod tests {
                 "assistant:notifications",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
+                "assistant:specialist-transfer",
                 "nyxbot:org-specialist-channels",
                 "assistant:shared-agents",
                 "assistant:voice",

@@ -433,6 +433,7 @@ async fn agent_can_propose_a_transfer_and_recipient_acceptance_records_the_key()
         axum::extract::State(state),
         test_utils::test_auth_user(&f.admin),
         axum::extract::Path(offer.invitation_id),
+        None,
     ))
     .await
     .unwrap();
@@ -443,6 +444,1143 @@ async fn agent_can_propose_a_transfer_and_recipient_acceptance_records_the_key()
             .await
             .unwrap();
     assert!(audit.is_some());
+}
+
+mod specialists {
+    use super::*;
+    use crate::handlers::admin_ownership as api;
+    use crate::models::assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS};
+    use crate::models::nyxbot_channel::COLLECTION_NAME as CHANNELS;
+    use crate::models::ownership_transfer::{PENDING_COLLECTION_NAME, PendingTransfer};
+    use crate::services::{assistant_team_service as team, feature_flag_service as flags};
+    use axum::{
+        Json,
+        extract::{Path, State},
+    };
+
+    async fn enable(f: &Fixture, key: &str) {
+        flags::set_platform_override(&f.db, key, &flags::FlagTarget::Global, true, &f.admin)
+            .await
+            .unwrap();
+    }
+
+    async fn agent(f: &Fixture) -> AssistantAgent {
+        let state = test_utils::test_app_state(f.db.clone());
+        let (agent, _) = Box::pin(team::create_specialist(
+            &f.db,
+            &state.encryption_keys,
+            &f.owner,
+            team::CreateRequest {
+                machines: None,
+                logins: None,
+                name: "research".into(),
+                description: "Research assistant".into(),
+                display_name: None,
+                persona: None,
+                voice_instructions: None,
+                targets: Default::default(),
+                account_read: false,
+                specialty: None,
+                created_by: "user",
+            },
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        f.db.collection::<Document>(AGENTS).update_one(doc!{"_id":&agent.id},doc!{"$set":{
+            "grants.account_read":true,
+            "memory":[{"id":Uuid::new_v4().to_string(),"text":"Offering note","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}]
+        }}).await.unwrap();
+        agent
+    }
+
+    async fn review(
+        f: &Fixture,
+        id: &str,
+        dest: &str,
+        memory: bool,
+    ) -> crate::errors::AppResult<TransferPreview> {
+        Box::pin(preview_with_platform(
+            &f.db,
+            None,
+            &f.owner,
+            None,
+            true,
+            ResourceKind::Specialist,
+            id,
+            dest,
+            10,
+            crate::services::ownership_transfer_access::OwnershipPlatformAccess::Absent,
+            &specialist::Options {
+                memory: Some(memory),
+                ..Default::default()
+            },
+        ))
+        .await
+    }
+
+    async fn propose(f: &Fixture, preview: &TransferPreview, memory: bool) -> PendingTransfer {
+        let request_id = Uuid::new_v4().to_string();
+        let mut auth = test_utils::test_auth_user(&f.owner);
+        auth.ip_address = Some("192.0.2.1".into());
+        auth.user_agent = Some("giver-client".into());
+        let _ = Box::pin(api::transfer(
+            State(test_utils::test_app_state(f.db.clone())),
+            auth,
+            Path((ResourceKind::Specialist, preview.resource_id.clone())),
+            Json(api::TransferRequest {
+                new_owner_user_id: preview.new_owner_user_id.clone(),
+                include_memory: Some(memory),
+                expected_version: preview.version.clone(),
+                request_id: request_id.clone(),
+            }),
+        ))
+        .await
+        .unwrap();
+        f.db.collection::<PendingTransfer>(PENDING_COLLECTION_NAME)
+            .find_one(doc! {"_id":request_id})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn accept(
+        f: &Fixture,
+        row: &PendingTransfer,
+        actor: &str,
+        mapping: Option<(&str, &str)>,
+    ) -> crate::errors::AppResult<Json<api::TransferResponse>> {
+        let mut state = test_utils::test_app_state(f.db.clone());
+        state.encryption_keys = std::sync::Arc::new(fixtures::staged_keys());
+        let mut auth = test_utils::test_auth_user(actor);
+        auth.ip_address = Some("192.0.2.2".into());
+        auth.user_agent = Some("recipient-client".into());
+        Box::pin(api::accept(
+            State(state),
+            auth,
+            Path(row.invitation_id.clone()),
+            Some(Json(api::AcceptRequest {
+                grant_mappings: mapping
+                    .into_iter()
+                    .map(|(a, b)| (a.into(), b.into()))
+                    .collect(),
+            })),
+        ))
+        .await
+    }
+
+    async fn inbox(f: &Fixture) -> Vec<serde_json::Value> {
+        let Json(rows) = Box::pin(api::incoming(
+            State(test_utils::test_app_state(f.db.clone())),
+            test_utils::test_auth_user(&f.admin),
+        ))
+        .await
+        .unwrap();
+        rows.iter()
+            .map(|row| serde_json::to_value(row).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn external_channel_blocks_and_retirement_releases_other_chat_overrides() {
+        use crate::models::nyxbot_channel::THREADS_COLLECTION_NAME as THREADS;
+        let f = fixture("transfer_external_bot").await;
+        ready(&f).await;
+        members(&f).await;
+        let a = agent(&f).await;
+        let bot = insert_bot(&f).await;
+        f.db.collection::<Document>(BOTS)
+            .update_one(doc! {"_id":&bot.id}, doc! {"$set":{"platform":"slack"}})
+            .await
+            .unwrap();
+        let state = test_utils::test_app_state(f.db.clone());
+        let (link, _) = Box::pin(crate::handlers::nyxbot::connect(
+            &state, &f.owner, None, &bot.id, &a,
+        ))
+        .await
+        .unwrap();
+        f.db.collection::<Document>(BOTS)
+            .update_one(
+                doc! {"_id":&bot.id},
+                doc! {"$set":{"user_id":&f.destination}},
+            )
+            .await
+            .unwrap();
+        let channels = f.db.collection::<Document>(CHANNELS);
+        channels
+            .update_one(
+                doc! {"_id":&link.id},
+                doc! {"$set":{"bot_owner_id":&f.destination}},
+            )
+            .await
+            .unwrap();
+        let preview = review(&f, &a.id, &f.admin, true).await.unwrap();
+        assert!(
+            preview
+                .blockers
+                .iter()
+                .any(|reason| reason.contains("Unlink"))
+        );
+        channels
+            .update_one(
+                doc! {"_id":&link.id},
+                doc! {"$set":{"status":"disconnected"}},
+            )
+            .await
+            .unwrap();
+        let threads = f.db.collection::<Document>(THREADS);
+        let id = Uuid::new_v4().to_string();
+        threads.insert_one(doc!{"_id":&id,"channel_id":Uuid::new_v4().to_string(),"user_id":&f.owner,
+            "partition":"group","agent_id":&a.id,"conversation_id":"overridden","created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}).await.unwrap();
+        let offer = propose(&f, &review(&f, &a.id, &f.admin, true).await.unwrap(), true).await;
+        let _ = accept(&f, &offer, &f.admin, None).await.unwrap();
+        let thread = threads.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        assert!(!thread.contains_key("agent_id"));
+        assert_eq!(thread.get("conversation_id"), Some(&bson::Bson::Null));
+    }
+
+    #[tokio::test]
+    async fn recipient_inventory_is_private_and_late_mapping_does_not_stale_consent() {
+        let f = fixture("transfer_destination_changes").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let source = Uuid::new_v4().to_string();
+        let target = Uuid::new_v4().to_string();
+        let services = f.db.collection::<UserService>(USER_SERVICES);
+        let agents = f.db.collection::<Document>(AGENTS);
+        services
+            .insert_one(test_utils::test_user_service(
+                &source, &f.owner, "mail", "one", None, None,
+            ))
+            .await
+            .unwrap();
+        agents
+            .update_one(
+                doc! {"_id":&a.id},
+                doc! {"$set":{"grants.service_ids":[&source]}},
+            )
+            .await
+            .unwrap();
+        let before = review(&f, &a.id, &f.admin, true).await.unwrap();
+        let offer = propose(&f, &before, true).await;
+        let manifest = serde_json::to_value(&before.specialist).unwrap();
+        assert_eq!(manifest["grants"][0]["outcome"], "recipient");
+        assert!(manifest.get("model_fallback").is_none());
+        services
+            .insert_one(test_utils::test_user_service(
+                &target, &f.admin, "mail", "two", None, None,
+            ))
+            .await
+            .unwrap();
+        services
+            .update_one(
+                doc! {"_id":&target},
+                doc! {"$set":{"updated_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        agents.update_one(doc!{"_id":&a.id},doc!{"$set":{"guest_model_notices.default":bson::DateTime::now(),"updated_at":bson::DateTime::now()}}).await.unwrap();
+        let after = review(&f, &a.id, &f.admin, true).await.unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(serde_json::to_value(after.specialist).unwrap(), manifest);
+        let rows = inbox(&f).await;
+        assert_eq!(rows[0]["sender_email"], format!("{}@example.com", f.owner));
+        assert_eq!(rows[0]["sender_display_name"], "Test User");
+        assert_eq!(
+            rows[0]["specialist"]["grants"][0]["targets"][0]["id"],
+            target
+        );
+        let _ = accept(&f, &offer, &f.admin, Some((&source, &target)))
+            .await
+            .unwrap();
+        assert_eq!(
+            team::live_specialist(&f.db, &f.admin, &a.name)
+                .await
+                .unwrap()
+                .grants
+                .service_ids,
+            vec![target]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_or_unavailable_specialist_preserves_other_incoming_offers() {
+        let f = fixture("transfer_inbox_isolation").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let offer = propose(&f, &review(&f, &a.id, &f.admin, true).await.unwrap(), true).await;
+        let mut other = offer.clone();
+        other.request_id = Uuid::new_v4().to_string();
+        other.invitation_id = Uuid::new_v4().to_string();
+        other.resource_kind = "service".into();
+        other.resource_id = f.service.id.clone();
+        other.include_memory = None;
+        f.db.collection::<PendingTransfer>(PENDING_COLLECTION_NAME)
+            .insert_one(other)
+            .await
+            .unwrap();
+        f.db.collection::<Document>(AGENTS)
+            .update_one(
+                doc! {"_id":&a.id},
+                doc! {"$set":{"persona":"a later private edit"}},
+            )
+            .await
+            .unwrap();
+        for unavailable in [false, true] {
+            if unavailable {
+                use crate::services::security_readiness_service as readiness;
+                let replica = readiness::overlapping_test_replica(&f.db).await;
+                readiness::remove_test_replica_capability(
+                    &f.db,
+                    &replica,
+                    flags::SPECIALIST_TRANSFER,
+                )
+                .await;
+                let Json(probe) = Box::pin(api::authorization(
+                    State(test_utils::test_app_state(f.db.clone())),
+                    test_utils::test_auth_user(&f.owner),
+                    Path((ResourceKind::Specialist, a.id.clone())),
+                ))
+                .await
+                .unwrap();
+                assert!(!probe.can_transfer && probe.resource.is_none());
+                assert!(matches!(
+                    specialist::gate(&f.db, &f.owner).await,
+                    Err(AppError::SecurityReadinessUnavailable)
+                ));
+            }
+            let rows = inbox(&f).await;
+            assert_eq!(rows.len(), 2);
+            let blocked = rows
+                .iter()
+                .find(|r| r["resource_kind"] == "specialist")
+                .unwrap();
+            assert!(blocked.get("specialist").is_none());
+            assert!(!blocked["blockers"].as_array().unwrap().is_empty());
+            if unavailable {
+                assert!(
+                    blocked["blockers"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("temporarily unavailable")
+                );
+            }
+            assert!(
+                rows.iter()
+                    .any(|r| r["resource_kind"] == "service"
+                        && r["blockers"] == serde_json::json!([]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn destination_capacity_is_private_and_serialized() {
+        use crate::models::assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS};
+        let f = fixture("transfer_serial_capacity").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let mut b = a.clone();
+        b.id = Uuid::new_v4().to_string();
+        b.name = "second".into();
+        b.home_conversation_id = None;
+        f.db.collection::<AssistantAgent>(AGENTS)
+            .insert_one(&b)
+            .await
+            .unwrap();
+        let mut settings = AssistantSettings::defaults(&f.admin);
+        settings.max_live_subagents = 1;
+        f.db.collection::<AssistantSettings>(SETTINGS)
+            .insert_one(settings)
+            .await
+            .unwrap();
+        let first = propose(&f, &review(&f, &a.id, &f.admin, true).await.unwrap(), true).await;
+        let second = propose(&f, &review(&f, &b.id, &f.admin, true).await.unwrap(), true).await;
+        let (one, two) = tokio::join!(
+            Box::pin(accept(&f, &first, &f.admin, None)),
+            Box::pin(accept(&f, &second, &f.admin, None))
+        );
+        assert_ne!(one.is_ok(), two.is_ok());
+        let remaining = if one.is_ok() { &b } else { &a };
+        assert!(
+            review(&f, &remaining.id, &f.admin, true)
+                .await
+                .unwrap()
+                .blockers
+                .is_empty()
+        );
+        assert!(
+            !inbox(&f).await[0]["blockers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    async fn ready(f: &Fixture) {
+        crate::services::security_readiness_service::ready_test_replica(&f.db).await;
+        enable(f, flags::SPECIALIST_TRANSFER).await;
+    }
+
+    #[tokio::test]
+    async fn owner_only_live_personal_specialist_and_private_pin_blocker() {
+        let f = fixture("specialist_transfer_gate").await;
+        let a = agent(&f).await;
+        assert!(review(&f, &a.id, &f.admin, true).await.is_err());
+        let probe = || {
+            api::authorization(
+                State(test_utils::test_app_state(f.db.clone())),
+                test_utils::test_auth_user(&f.owner),
+                Path((ResourceKind::Specialist, a.id.clone())),
+            )
+        };
+        let Json(disabled) = Box::pin(probe()).await.unwrap();
+        assert!(!disabled.can_transfer && disabled.resource.is_none());
+        ready(&f).await;
+        assert!(Box::pin(probe()).await.unwrap().0.can_transfer);
+        for (actor, key, human) in [
+            (f.admin.as_str(), None, true),
+            (&f.owner, Some("key"), true),
+            (&f.owner, None, false),
+        ] {
+            assert!(
+                Box::pin(preview_with_agent(
+                    &f.db,
+                    actor,
+                    key,
+                    human,
+                    ResourceKind::Specialist,
+                    &a.id,
+                    &f.admin,
+                    10
+                ))
+                .await
+                .is_err()
+            );
+        }
+        let agents = f.db.collection::<Document>(AGENTS);
+        let filter = doc! {"_id":&a.id};
+        agents.update_one(filter.clone(),doc!{"$set":{"skills":[{"source":"ornn","skill_id":Uuid::new_v4().to_string(),"name":"private","version":"1","sha256":"a".repeat(64)}]}}).await.unwrap();
+        let sender = review(&f, &a.id, &f.admin, true).await.unwrap();
+        assert!(sender.blockers.is_empty());
+        assert!(
+            serde_json::to_value(&sender.specialist).unwrap()["skills"][0]
+                .get("visible")
+                .is_none()
+        );
+        let offer = propose(&f, &sender, true).await;
+        let rows = inbox(&f).await;
+        assert!(!rows[0]["blockers"].as_array().unwrap().is_empty());
+        assert!(accept(&f, &offer, &f.admin, None).await.is_err());
+        for set in [
+            doc! {"kind":"nyxbot"},
+            doc! {"kind":"specialist","destroyed_at":bson::DateTime::now()},
+            doc! {"destroyed_at":null,"user_id":&f.destination},
+        ] {
+            agents
+                .update_one(filter.clone(), doc! {"$set":set})
+                .await
+                .unwrap();
+            assert!(review(&f, &a.id, &f.admin, true).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn person_accepts_once_and_retains_readable_source_history() {
+        let f = fixture("specialist_transfer_person").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let preview = review(&f, &a.id, &f.admin, true).await.unwrap();
+        assert_ne!(
+            preview.version,
+            review(&f, &a.id, &f.admin, false).await.unwrap().version
+        );
+        let row = propose(&f, &preview, true).await;
+        assert!(accept(&f, &row, &f.owner, None).await.is_err());
+        let (one, two) = tokio::join!(
+            Box::pin(accept(&f, &row, &f.admin, None)),
+            Box::pin(accept(&f, &row, &f.admin, None))
+        );
+        assert!(one.is_ok() || two.is_ok());
+        let _ = accept(&f, &row, &f.admin, None).await.unwrap();
+        assert_eq!(
+            f.db.collection::<Document>(TRANSFERS)
+                .count_documents(doc! {"resource_id":&a.id})
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(team::live_specialist(&f.db, &f.owner, &a.id).await.is_err());
+        assert!(!team::threads(&f.db, &a, 10).await.unwrap().is_empty());
+        let new = team::live_specialist(&f.db, &f.admin, &a.name)
+            .await
+            .unwrap();
+        assert_ne!(a.id, new.id);
+        assert_eq!(new.memory.len(), 1);
+        f.db.collection::<Document>(PENDING_COLLECTION_NAME)
+            .delete_one(doc! {"_id":&row.request_id})
+            .await
+            .unwrap();
+        flags::set_platform_override(
+            &f.db,
+            flags::SPECIALIST_TRANSFER,
+            &flags::FlagTarget::Global,
+            false,
+            &f.admin,
+        )
+        .await
+        .unwrap();
+        let Json(replayed) = accept(&f, &row, &f.admin, None).await.unwrap();
+        assert_eq!(replayed.transfer_id, row.request_id);
+        assert!(accept(&f, &row, &f.owner, None).await.is_err());
+        assert!(
+            accept(&f, &row, &f.admin, Some(("unexpected", "mapping")))
+                .await
+                .is_err()
+        );
+        assert!(!new.grants.account_read);
+        assert!(new.home_conversation_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_manifest_conflicts_without_retiring_source() {
+        let f = fixture("specialist_transfer_stale").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let row = propose(&f, &review(&f, &a.id, &f.admin, true).await.unwrap(), true).await;
+        f.db.collection::<Document>(AGENTS)
+            .update_one(doc! {"_id":&a.id}, doc! {"$set":{"description":"Changed"}})
+            .await
+            .unwrap();
+        assert!(matches!(
+            accept(&f, &row, &f.admin, None).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(team::live_specialist(&f.db, &f.owner, &a.id).await.is_ok());
+    }
+
+    async fn members(f: &Fixture) {
+        for (person, role) in [(&f.admin, OrgRole::Admin), (&f.owner, OrgRole::Member)] {
+            f.db.collection::<crate::models::org_membership::OrgMembership>(
+                crate::models::org_membership::COLLECTION_NAME,
+            )
+            .insert_one(test_utils::test_membership(
+                &f.destination,
+                person,
+                role,
+                None,
+            ))
+            .await
+            .unwrap();
+        }
+        enable(f, "assistant:org-agents").await;
+    }
+
+    #[tokio::test]
+    async fn admin_can_accept_after_pin_publication_and_cancels_before_retirement() {
+        use crate::services::ownership_transfer_access::OwnershipPlatformAccess;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        static CANCELS: AtomicUsize = AtomicUsize::new(0);
+        let f = fixture("transfer_org_pin_review").await;
+        ready(&f).await;
+        members(&f).await;
+        let a = agent(&f).await;
+        f.db.collection::<Document>(AGENTS).update_one(doc!{"_id":&a.id},doc!{"$set":{
+            "skills":[{"source":"ornn","skill_id":Uuid::new_v4().to_string(),"name":"research","version":"1","sha256":"a".repeat(64)}]
+        }}).await.unwrap();
+        let preview = review(&f, &a.id, &f.destination, true).await.unwrap();
+        assert!(preview.blockers.is_empty());
+        let offer = propose(&f, &preview, true).await;
+        assert!(
+            !inbox(&f).await[0]["blockers"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let options = specialist::Options {
+            state: Some(std::sync::Arc::new(test_utils::test_app_state(
+                f.db.clone(),
+            ))),
+            pin_check: Some(|_, candidate, reader| {
+                Box::pin(async move {
+                    assert_ne!(candidate.user_id, reader);
+                    assert_eq!(
+                        candidate.org_maintainer_user_ids.as_deref(),
+                        Some([reader.to_owned()].as_slice())
+                    );
+                    READS.fetch_add(1, Ordering::SeqCst);
+                    vec![specialist::Pin {
+                        name: candidate.skills[0].name.clone(),
+                        version: candidate.skills[0].version.clone(),
+                        visible: Some(true),
+                    }]
+                })
+            }),
+            cancel: Some(|state, owner, id| {
+                Box::pin(async move {
+                    assert!(team::live_specialist(&state.db, owner, id).await.is_ok());
+                    CANCELS.fetch_add(1, Ordering::SeqCst);
+                })
+            }),
+            ..Default::default()
+        };
+        let visible = Box::pin(specialist::recipient_review(
+            &f.db, &offer, &f.admin, &options, 10,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(visible.version, preview.version);
+        assert!(visible.blockers.is_empty());
+        let run = || {
+            Box::pin(transfer_with_platform(
+                &f.db,
+                None,
+                TransferCommand {
+                    actor: &f.owner,
+                    api_key_id: None,
+                    first_party_human: true,
+                    kind: ResourceKind::Specialist,
+                    resource_id: &a.id,
+                    destination: &f.destination,
+                    request_id: &offer.request_id,
+                    expected_version: &offer.preview_version,
+                    capacity: 10,
+                },
+                OwnershipPlatformAccess::Absent,
+                TransferDecision::Accept {
+                    invitation_id: offer.invitation_id.clone(),
+                    recipient: crate::services::audit_service::AuditActor::from_auth_user(
+                        &test_utils::test_auth_user(&f.admin),
+                    ),
+                    enforce_admin_mfa: false,
+                },
+                options.clone(),
+            ))
+        };
+        let held = specialist::acquire_leases(&f.db, ResourceKind::Specialist, &a.id, &f.owner)
+            .await
+            .unwrap();
+        assert!(matches!(run().await, Err(AppError::Conflict(_))));
+        assert_eq!(CANCELS.load(Ordering::SeqCst), 0);
+        for token in held {
+            crate::services::coordination_service::LeaseStore::release(&f.db, &token)
+                .await
+                .unwrap();
+        }
+        let outcome = run().await.unwrap();
+        assert!(matches!(outcome, TransferOutcome::Completed(_)));
+        assert_eq!(READS.load(Ordering::SeqCst), 3);
+        assert_eq!(CANCELS.load(Ordering::SeqCst), 1);
+        assert!(team::live_specialist(&f.db, &f.owner, &a.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_maps_owned_services_keeps_restrictions_and_excludes_memory() {
+        let f = fixture("specialist_transfer_org").await;
+        ready(&f).await;
+        members(&f).await;
+        let a = agent(&f).await;
+        let [source, target, keep, drop] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+        let services = f.db.collection::<UserService>(USER_SERVICES);
+        for (id, owner, slug) in [
+            (&source, &f.owner, "mail"),
+            (&target, &f.destination, "mail"),
+            (&keep, &f.destination, "work"),
+            (&drop, &f.owner, "other"),
+        ] {
+            services
+                .insert_one(test_utils::test_user_service(
+                    id,
+                    owner,
+                    slug,
+                    &Uuid::new_v4().to_string(),
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        let mut set = doc! {"grants.service_ids":[&source,&keep,&drop]};
+        set.insert(format!("guest_access.{source}"), "read");
+        for field in ["operation_scopes", "guest_operation_scopes"] {
+            set.insert(
+                format!("{field}.{source}"),
+                doc! {"revision":9_i64,"operations":[]},
+            );
+        }
+        f.db.collection::<Document>(AGENTS)
+            .update_one(doc! {"_id":&a.id}, doc! {"$set":set})
+            .await
+            .unwrap();
+        let row = propose(
+            &f,
+            &review(&f, &a.id, &f.destination, false).await.unwrap(),
+            false,
+        )
+        .await;
+        assert!(accept(&f, &row, &f.owner, None).await.is_err());
+        assert!(
+            accept(&f, &row, &f.admin, Some((&source, &keep)))
+                .await
+                .is_err()
+        );
+        let _ = accept(&f, &row, &f.admin, Some((&source, &target)))
+            .await
+            .unwrap();
+        let new = team::live_specialist(&f.db, &f.destination, &a.name)
+            .await
+            .unwrap();
+        assert!(new.memory.is_empty());
+        assert_eq!(new.grants.service_ids, vec![target.clone(), keep]);
+        assert_eq!(new.guest_access[&target].as_str(), "read");
+        assert_eq!(new.operation_scopes[&target].revision, 0);
+        assert!(new.guest_operation_scopes[&target].operations.is_empty());
+        assert_eq!(new.org_user_ids, Some(vec![f.admin.clone()]));
+        let audits =
+            f.db.collection::<Document>(crate::models::audit_log::COLLECTION_NAME);
+        for (owner, human, ip, client) in [
+            (&f.owner, &f.owner, "192.0.2.1", "giver-client"),
+            (&f.destination, &f.admin, "192.0.2.2", "recipient-client"),
+        ] {
+            assert_eq!(audits.count_documents(doc!{
+                "event_type":"admin_ownership_transferred", "event_data.owner_user_id":owner,
+                "event_data.accepted_by":&f.admin, "user_id":human, "ip_address":ip, "user_agent":client
+            }).await.unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_scope_replaces_excluded_keep_with_map_or_drop() {
+        let f = fixture("transfer_scoped_keep").await;
+        ready(&f).await;
+        members(&f).await;
+        let a = agent(&f).await;
+        let [excluded, alternative, unrelated] =
+            std::array::from_fn(|_| Uuid::new_v4().to_string());
+        for (id, slug) in [
+            (&excluded, "mail"),
+            (&alternative, "mail"),
+            (&unrelated, "other"),
+        ] {
+            f.db.collection::<UserService>(USER_SERVICES)
+                .insert_one(test_utils::test_user_service(
+                    id,
+                    &f.destination,
+                    slug,
+                    &Uuid::new_v4().to_string(),
+                    None,
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+        f.db.collection::<Document>(AGENTS)
+            .update_one(
+                doc! {"_id":&a.id},
+                doc! {"$set":{"grants.service_ids":[&excluded,&unrelated]}},
+            )
+            .await
+            .unwrap();
+        f.db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+            .update_one(
+                doc! {"member_user_id":&f.admin},
+                doc! {"$set":{"allowed_service_ids":[&alternative],"scope_source":"override"}},
+            )
+            .await
+            .unwrap();
+        let row = propose(
+            &f,
+            &review(&f, &a.id, &f.destination, true).await.unwrap(),
+            true,
+        )
+        .await;
+        let offers = inbox(&f).await;
+        let grants = &offers[0]["specialist"]["grants"];
+        assert_eq!(grants[0]["outcome"], "map");
+        assert_eq!(grants[1]["outcome"], "drop");
+        let _ = accept(&f, &row, &f.admin, Some((&excluded, &alternative)))
+            .await
+            .unwrap();
+        assert_eq!(
+            team::live_specialist(&f.db, &f.destination, &a.name)
+                .await
+                .unwrap()
+                .grants
+                .service_ids,
+            vec![alternative]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_admins_have_one_winner_and_one_conflict() {
+        let f = fixture("transfer_admin_race").await;
+        ready(&f).await;
+        members(&f).await;
+        let other = Uuid::new_v4().to_string();
+        f.db.collection::<User>(USERS)
+            .insert_one(test_utils::test_user(&other, UserType::Person))
+            .await
+            .unwrap();
+        f.db.collection::<crate::models::org_membership::OrgMembership>(
+            crate::models::org_membership::COLLECTION_NAME,
+        )
+        .insert_one(test_utils::test_membership(
+            &f.destination,
+            &other,
+            OrgRole::Admin,
+            None,
+        ))
+        .await
+        .unwrap();
+        let a = agent(&f).await;
+        let offer = propose(
+            &f,
+            &review(&f, &a.id, &f.destination, true).await.unwrap(),
+            true,
+        )
+        .await;
+        let (one, two) = tokio::join!(
+            Box::pin(accept(&f, &offer, &f.admin, None)),
+            Box::pin(accept(&f, &offer, &other, None))
+        );
+        assert!(matches!(
+            (one, two),
+            (Ok(_), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_relink_fences_a_retired_personal_specialist() {
+        let f = fixture("transfer_relink_revision").await;
+        ready(&f).await;
+        let first = agent(&f).await;
+        let mut second = first.clone();
+        second.id = Uuid::new_v4().to_string();
+        second.name = "next".into();
+        second.home_conversation_id = None;
+        let agents = f.db.collection::<AssistantAgent>(AGENTS);
+        agents.insert_one(&second).await.unwrap();
+        let bot = insert_bot(&f).await;
+        f.db.collection::<Document>(BOTS)
+            .update_one(doc! {"_id":&bot.id}, doc! {"$set":{"platform":"slack"}})
+            .await
+            .unwrap();
+        let state = test_utils::test_app_state(f.db.clone());
+        let (link, _) = Box::pin(crate::handlers::nyxbot::connect(
+            &state, &f.owner, None, &bot.id, &first,
+        ))
+        .await
+        .unwrap();
+        Box::pin(crate::services::nyxbot_channel_setup_service::link(
+            &state, &f.owner, &link.id, &second,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            agents
+                .find_one(doc! {"_id":&second.id})
+                .await
+                .unwrap()
+                .unwrap()
+                .channel_link_revision,
+            1
+        );
+        let offer = propose(
+            &f,
+            &review(&f, &first.id, &f.admin, true).await.unwrap(),
+            true,
+        )
+        .await;
+        let _ = accept(&f, &offer, &f.admin, None).await.unwrap();
+        assert!(
+            Box::pin(crate::services::nyxbot_channel_setup_service::link(
+                &state, &f.owner, &link.id, &first
+            ))
+            .await
+            .is_err()
+        );
+    }
+
+    async fn move_bot(organization: bool, stale_gateway: bool) {
+        let f = fixture("specialist_transfer_bot").await;
+        ready(&f).await;
+        if organization {
+            members(&f).await;
+        }
+        let a = agent(&f).await;
+        let bot = insert_bot(&f).await;
+        // Telegram always needs CMA. Exercise the direct relay without external IO.
+        f.db.collection::<Document>(BOTS)
+            .update_one(doc! {"_id":&bot.id}, doc! {"$set":{"platform":"slack"}})
+            .await
+            .unwrap();
+        let mut state = test_utils::test_app_state(f.db.clone());
+        state.encryption_keys = std::sync::Arc::new(fixtures::staged_keys());
+        let (link, _) = Box::pin(crate::handlers::nyxbot::connect(
+            &state, &f.owner, None, &bot.id, &a,
+        ))
+        .await
+        .unwrap();
+        let destination = if organization {
+            &f.destination
+        } else {
+            &f.admin
+        };
+        if organization {
+            let preview = review(&f, &a.id, destination, true).await.unwrap();
+            assert!(preview.blockers.is_empty());
+            let offer = propose(&f, &preview, true).await;
+            assert!(
+                !inbox(&f).await[0]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(accept(&f, &offer, &f.admin, None).await.is_err());
+            enable(&f, crate::services::org_channel_service::FLAG).await;
+            flags::set_platform_override(
+                &f.db,
+                crate::services::org_channel_service::FLAG,
+                &flags::FlagTarget::User(f.owner.clone()),
+                false,
+                &f.admin,
+            )
+            .await
+            .unwrap();
+            let rows = inbox(&f).await;
+            assert_eq!(rows[0]["blockers"], serde_json::json!([]));
+            assert_eq!(rows[0]["invitation_id"], offer.invitation_id);
+        }
+        if stale_gateway {
+            f.db.collection::<Document>(CHANNELS)
+                .update_one(doc! {"_id":&link.id}, doc! {"$set":{"transport":"gateway"}})
+                .await
+                .unwrap();
+        }
+        let preview = review(&f, &a.id, destination, true).await.unwrap();
+        assert!(preview.routes_to_retire > 0);
+        let row = propose(&f, &preview, true).await;
+        if stale_gateway {
+            let mut session = f.db.client().start_session().await.unwrap();
+            session.start_transaction().await.unwrap();
+            let mut transferred = a.clone();
+            transferred.id = Uuid::new_v4().to_string();
+            transferred.user_id = destination.clone();
+            f.db.collection::<AssistantAgent>(AGENTS)
+                .insert_one(&transferred)
+                .session(&mut session)
+                .await
+                .unwrap();
+            f.db.collection::<Document>(BOTS)
+                .update_one(
+                    doc! {"_id":&bot.id},
+                    doc! {"$set":{"user_id":destination,"ownership_version":1_i64}},
+                )
+                .session(&mut session)
+                .await
+                .unwrap();
+            let mut gateway = link.clone();
+            gateway.transport = "gateway".into();
+            Box::pin(
+                crate::services::nyxbot_channel_connection_service::stage_transfer(
+                    &state,
+                    &mut session,
+                    &gateway,
+                    destination,
+                    &transferred,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            session.commit_transaction().await.unwrap();
+            f.db.collection::<Document>(BOTS)
+                .update_one(
+                    doc! {"_id":&bot.id},
+                    doc! {"$inc":{"ownership_version":2_i64}},
+                )
+                .await
+                .unwrap();
+            let staged = f.db.collection::<Document>(CHANNELS);
+            let mut broken = staged
+                .find_one(doc! {"agent_id":&transferred.id})
+                .await
+                .unwrap()
+                .unwrap();
+            broken.insert("_id", "broken-proof");
+            broken.remove("transfer_releases");
+            broken.insert("transfer_retry_at", bson::DateTime::from_millis(0));
+            staged.insert_one(&broken).await.unwrap();
+            Box::pin(
+                crate::services::nyxbot_channel_connection_service::retry_transfers(
+                    &state,
+                    &crate::handlers::nyxbot::GatewayConnection,
+                ),
+            )
+            .await
+            .unwrap();
+            for code in ["invalid_release_proof", "ownership_changed"] {
+                assert_eq!(
+                    staged
+                        .count_documents(doc! {"agent_id":&transferred.id,"transfer_failure":code,
+                        "transfer_retry_at":{"$exists":false},"transfer_claim":{"$exists":false}})
+                        .await
+                        .unwrap(),
+                    1
+                );
+            }
+            staged
+                .delete_one(doc! {"_id":"broken-proof"})
+                .await
+                .unwrap();
+            let paused = Box::pin(
+                crate::services::nyxbot_channel_connection_service::resume_transfer(
+                    &state,
+                    &transferred.id,
+                    destination,
+                    &crate::handlers::nyxbot::GatewayConnection,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(paused);
+            assert_eq!(f.db.collection::<Document>(CHANNELS).count_documents(doc!{"agent_id":&transferred.id,"status":"failed","last_error":"transfer_relink_pending","transport":"gateway"}).await.unwrap(),1);
+            return;
+        }
+        let live =
+            f.db.collection::<ChannelBot>(BOTS)
+                .find_one(doc! {"_id":&bot.id})
+                .await
+                .unwrap()
+                .unwrap();
+        crate::services::channel_bot_service::record_inbound_success(
+            &f.db,
+            &live,
+            crate::services::channel_inbound_service::InboundSource::Webhook,
+        )
+        .await;
+        crate::services::channel_bot_service::record_outbound_outcome(&f.db, &bot.id, None).await;
+        assert_eq!(f.db.collection::<Document>(BOTS).count_documents(doc!{"_id":&bot.id,
+            "diagnostics.last_inbound_at":{"$type":"date"},"diagnostics.last_outbound_at":{"$type":"date"}}).await.unwrap(),1);
+        assert_eq!(
+            review(&f, &a.id, destination, true).await.unwrap().version,
+            row.preview_version
+        );
+        if organization {
+            let Json(accepted) = accept(&f, &row, &f.admin, None).await.unwrap();
+            assert!(!accepted.channels_paused);
+        } else {
+            // Simulate response loss immediately after commit and before inline setup.
+            let options = specialist::Options {
+                state: Some(std::sync::Arc::new(state.clone())),
+                cancel: Some(|_, _, _| Box::pin(async {})),
+                ..Default::default()
+            };
+            let outcome = Box::pin(transfer_with_platform(
+                &f.db,
+                Some(&state.encryption_keys),
+                TransferCommand {
+                    actor: &f.owner,
+                    api_key_id: None,
+                    first_party_human: true,
+                    kind: ResourceKind::Specialist,
+                    resource_id: &a.id,
+                    destination,
+                    request_id: &row.request_id,
+                    expected_version: &row.preview_version,
+                    capacity: 10,
+                },
+                crate::services::ownership_transfer_access::OwnershipPlatformAccess::Absent,
+                TransferDecision::Accept {
+                    invitation_id: row.invitation_id.clone(),
+                    recipient: crate::services::audit_service::AuditActor::from_auth_user(
+                        &test_utils::test_auth_user(&f.admin),
+                    ),
+                    enforce_admin_mfa: false,
+                },
+                options,
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(outcome, TransferOutcome::Completed(_)));
+            let links = f.db.collection::<Document>(CHANNELS);
+            assert_eq!(
+                links
+                    .count_documents(
+                        doc! {"last_error":"transfer_relink_pending","status":"failed"}
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            f.db.collection::<Document>(PENDING_COLLECTION_NAME)
+                .delete_one(doc! {"_id":&row.request_id})
+                .await
+                .unwrap();
+            flags::set_platform_override(
+                &f.db,
+                flags::SPECIALIST_TRANSFER,
+                &flags::FlagTarget::Global,
+                false,
+                &f.admin,
+            )
+            .await
+            .unwrap();
+            let (worker, one, two) = tokio::join!(
+                Box::pin(
+                    crate::services::nyxbot_channel_connection_service::retry_transfers(
+                        &state,
+                        &crate::handlers::nyxbot::GatewayConnection
+                    )
+                ),
+                Box::pin(accept(&f, &row, &f.admin, None)),
+                Box::pin(accept(&f, &row, &f.admin, None))
+            );
+            worker.unwrap();
+            for result in [one, two] {
+                assert!(!result.unwrap().0.channels_paused);
+            }
+            assert_eq!(
+                links
+                    .count_documents(doc! {"channel_bot_id":&bot.id,"status":"active"})
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        let new = team::live_specialist(&f.db, destination, &a.name)
+            .await
+            .unwrap();
+        let current =
+            f.db.collection::<Document>(CHANNELS)
+                .find_one(doc! {"channel_bot_id":&bot.id,"agent_id":&new.id,"status":"active"})
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(current.get_i64("bot_ownership_version"), Ok(1));
+        assert_eq!(current.get_document("org_specialist").is_ok(), organization);
+        assert!(current.get_array("owner_sender_ids").unwrap().is_empty());
+        assert!(
+            f.db.collection::<Document>(CONVERSATIONS)
+                .find_one(doc! {"_id":&link.route_id,"retired_by_transfer":true})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn moves_personal_bot() {
+        Box::pin(move_bot(false, false)).await;
+    }
+    #[tokio::test]
+    async fn gateway_relink_stays_paused_after_round_trip() {
+        Box::pin(move_bot(false, true)).await;
+    }
+    #[tokio::test]
+    async fn moves_org_bot_with_channel_gate() {
+        Box::pin(move_bot(true, false)).await;
+    }
 }
 
 struct Fixture {
@@ -667,6 +1805,7 @@ async fn x_channel_onboarding_transfer_moves_one_live_credential_and_rotates_cal
         test_utils::test_auth_user(&f.admin),
         axum::extract::Path((ResourceKind::ChannelBot, bot.id.clone())),
         axum::Json(crate::handlers::admin_ownership::PreviewRequest {
+            include_memory: None,
             new_owner_user_id: f.destination.clone(),
         }),
     )
@@ -2011,6 +3150,7 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
         test_utils::test_auth_user(&f.admin),
         Path((ResourceKind::ChannelBot, bot.id.clone())),
         Json(handlers::PreviewRequest {
+            include_memory: None,
             new_owner_user_id: f.destination.clone(),
         }),
     )
@@ -2036,6 +3176,7 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
         test_utils::test_auth_user(&f.admin),
         Path((ResourceKind::ChannelBot, bot.id.clone())),
         Json(handlers::TransferRequest {
+            include_memory: None,
             new_owner_user_id: f.destination.clone(),
             request_id: Uuid::new_v4().to_string(),
             expected_version: p.version,
@@ -2076,7 +3217,8 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
         handlers::accept(
             State(state.clone()),
             test_utils::test_auth_user(&f.admin),
-            Path(id.clone())
+            Path(id.clone()),
+            None,
         )
         .await
         .is_err()
@@ -2085,6 +3227,7 @@ async fn admin_handlers_preview_without_writes_and_never_serialize_credentials()
         State(state.clone()),
         test_utils::test_auth_user(&f.owner),
         Path(id),
+        None,
     )
     .await
     .unwrap();
@@ -2130,6 +3273,7 @@ async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
         sender(),
         path(),
         Json(handlers::PreviewRequest {
+            include_memory: None,
             new_owner_user_id: f.admin.clone(),
         }),
     ))
@@ -2143,6 +3287,7 @@ async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
             sender(),
             path(),
             Json(handlers::TransferRequest {
+                include_memory: None,
                 new_owner_user_id: f.admin.clone(),
                 request_id: request_id.clone(),
                 expected_version: preview.version.clone(),
@@ -2161,7 +3306,8 @@ async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
             Box::pin(handlers::accept(
                 State(state.clone()),
                 sender(),
-                Path(invitation.clone())
+                Path(invitation.clone()),
+                None,
             ))
             .await
             .is_err()
@@ -2178,7 +3324,8 @@ async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
                 Box::pin(handlers::accept(
                     State(state.clone()),
                     recipient(),
-                    Path(invitation)
+                    Path(invitation),
+                    None,
                 ))
                 .await
                 .is_err()
@@ -2195,6 +3342,7 @@ async fn personal_transfer_expires_and_only_the_named_person_can_accept() {
                 State(state.clone()),
                 recipient(),
                 Path(invitation),
+                None,
             ))
             .await
             .unwrap();
@@ -3367,6 +4515,7 @@ async fn enforce_admin_mfa_gates_cross_owner_access_and_preserves_own_transfers(
     };
     let destination = || {
         Json(PreviewRequest {
+            include_memory: None,
             new_owner_user_id: f.destination.clone(),
         })
     };
@@ -3395,6 +4544,7 @@ async fn enforce_admin_mfa_gates_cross_owner_access_and_preserves_own_transfers(
     ));
     let request = |version| {
         Json(TransferRequest {
+            include_memory: None,
             new_owner_user_id: f.destination.clone(),
             request_id: Uuid::new_v4().to_string(),
             expected_version: version,

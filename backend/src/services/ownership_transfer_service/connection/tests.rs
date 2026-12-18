@@ -132,6 +132,7 @@ impl Fixture {
             Path((ResourceKind::Connection, self.svc.id.clone())),
             Json(api::PreviewRequest {
                 new_owner_user_id: self.destination.clone(),
+                include_memory: None,
             }),
         ))
         .await?
@@ -144,6 +145,7 @@ impl Fixture {
             Path((ResourceKind::Connection, self.svc.id.clone())),
             Json(api::TransferRequest {
                 new_owner_user_id: self.destination.clone(),
+                include_memory: None,
                 request_id: request.into(),
                 expected_version: version.into(),
             }),
@@ -194,6 +196,7 @@ impl Fixture {
                 State(self.state.clone()),
                 auth,
                 Path(invitation.into()),
+                None,
             )),
         )
         .await?;
@@ -482,7 +485,8 @@ async fn org_membership_and_concurrent_acceptance() {
         Box::pin(api::accept(
             State(f.state.clone()),
             auth,
-            Path(invitation.clone())
+            Path(invitation.clone()),
+            None,
         ))
         .await
         .is_err()

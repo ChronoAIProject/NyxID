@@ -1,4 +1,4 @@
-export type OwnershipResourceKind = "service" | "channel_bot" | "connection";
+export type OwnershipResourceKind = "service" | "channel_bot" | "connection" | "specialist";
 
 export interface ConnectionDependent {
   readonly id: string;
@@ -20,6 +20,39 @@ export interface ConnectionManifest {
   readonly api_keys: readonly ConnectionDependent[];
 }
 
+export interface SpecialistManifest {
+  readonly name: string;
+  readonly display_name?: string | null;
+  readonly description: string;
+  readonly specialty?: string | null;
+  readonly persona?: string | null;
+  readonly voice_instructions?: string | null;
+  readonly avatar?: { template: string; choices: Record<string, string> } | null;
+  readonly organization: boolean;
+  readonly model: string;
+  readonly model_fallback?: boolean;
+  readonly include_memory: boolean;
+  readonly memory_count: number;
+  readonly skills: readonly { name: string; version: string; visible?: boolean }[];
+  readonly grants: readonly {
+    id: string;
+    name: string;
+    outcome: "keep" | "map" | "drop" | "recipient";
+    guest_level?: string | null;
+    operations?: number | null;
+    guest_operations?: number | null;
+    targets: readonly { id: string; slug: string }[];
+  }[];
+  readonly bots: readonly {
+    id: string;
+    label: string;
+    platform: string;
+    routes_to_retire: number;
+    blockers: readonly string[];
+    moves_oauth_credential: boolean;
+  }[];
+}
+
 export interface OwnershipResource {
   readonly id: string;
   readonly name: string;
@@ -32,6 +65,7 @@ export interface OwnershipResource {
 
 export interface OwnershipTransferPreview {
   readonly connection?: ConnectionManifest;
+  readonly specialist?: SpecialistManifest;
   readonly resource_kind: OwnershipResourceKind;
   readonly resource_id: string;
   readonly name: string;
@@ -47,12 +81,14 @@ export interface OwnershipTransferPreview {
 }
 
 export interface OwnershipTransferRequest {
+  readonly include_memory?: boolean;
   readonly new_owner_user_id: string;
   readonly request_id: string;
   readonly expected_version: string;
 }
 
 export interface OwnershipTransferResult {
+  readonly channels_paused?: boolean;
   readonly pending?: boolean;
   readonly transfer_id: string;
   readonly resource_kind: OwnershipResourceKind;
@@ -77,6 +113,8 @@ export interface OwnershipDestination {
 export interface IncomingOwnershipTransfer {
   readonly sender_display_name?: string;
   readonly sender_email?: string;
+  readonly blockers?: readonly string[];
+  readonly specialist?: SpecialistManifest;
   readonly invitation_id: string;
   readonly resource_name: string;
   readonly resource_id: string;

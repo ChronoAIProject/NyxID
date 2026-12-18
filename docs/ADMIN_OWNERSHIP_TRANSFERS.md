@@ -1,6 +1,7 @@
 # Ownership transfers
 
 Owners can transfer their own non-Tool custom catalog services, supported channel bots and [eligible personal connections](#connections).
+Personal owners can also offer [specialists](#specialists) from Agent details.
 Tool definitions require a live platform Admin using a first-party human session,
 even when the caller created or owns the Tool. Tools Managers and Agent Keys
 cannot transfer Tools. This rule applies to capability checks, preview, commit,
@@ -56,7 +57,7 @@ resource is inactive or deleted. Tool receipts retain their human/live-Admin gat
 if a live resource has changed kind, the replay also checks its current kind. The UI
 retains this UUID after an uncertain network or server failure.
 
-The preview version includes the complete stored resource, the destination, and
+Standalone bot and catalog previews bind the complete stored resource, the destination, and
 the number of routes to retire. For X OAuth transfers it also binds the backing
 credential and its dependency state. A routine bot update, such as webhook
 activation, reconnection, credential refresh, or route creation, can therefore
@@ -79,10 +80,16 @@ The asset routes accept human sessions and eligible Agent Keys:
 
 A proposal returns 202 with `pending: true`. `GET /api/v1/ownership/incoming` lists live proposals for the recipient, and `POST /api/v1/ownership/incoming/{invitation_id}/accept` performs the transfer. The server-generated invitation ID binds the action to this particular proposal. Upgrade or drain all replicas serving transfer writes before enforcing recipient acceptance on the original route and its admin alias. Older readers do not treat proposals as completed transfer receipts.
 
-`kind` is `service`, `channel_bot` or `connection`. The existing `/admin/ownership` inventory
+`kind` is `service`, `channel_bot`, `connection` or `specialist`. The existing `/admin/ownership` inventory
 and preview/transfer aliases remain for compatibility; the admin inventory is
 still platform-admin-only. Delegated tokens and service accounts cannot commit
 transfers. All routes retain the same dependency blockers and atomic commit.
+
+For connections and specialists, the authorization probe ignores platform
+access and returns HTTP 200 with `can_transfer: false` when the owner's flag
+is disabled or fleet readiness is lost. The recipient's incoming card shows
+the sender's display name and email. Verify who supplied the credentials or
+specialist instructions and memory before accepting.
 
 ## Connections
 
@@ -100,7 +107,6 @@ Preview, proposal and first acceptance still require both gates.
 A personal recipient is selected by exact account ID. The picker and preview
 show only that ID. Neither preview nor proposal checks the recipient's
 namespace. Only the verified recipient sees a slug conflict during acceptance.
-The recipient's incoming card shows the sender's display name and email.
 The sender may retain access to the credential, provider logs and messages.
 Accept only from a trusted sender and rotate the credential at the provider
 after accepting, before using it. Pending invitations expire after 24 hours.
@@ -157,6 +163,80 @@ The same accepting person can retry the invitation while it remains available
 and they retain recipient authority. This receipt read is independent of the
 sender's current status, feature flag and fleet readiness. A retry does not
 repeat the move or audit.
+
+## Specialists
+
+Only the live personal owner of a live specialist can offer it, using a
+first-party human session. No key or administrative override qualifies. The
+destination is another active person or an active organization the giver
+belongs to. A person accepts for themselves and a live organization Admin
+accepts for the organization. The [rollout gate](SECURITY_ROLLOUT_READINESS.md#specialist-transfers)
+applies throughout review and acceptance.
+
+Preview and proposal take an optional `include_memory` boolean (default true).
+Consent binds the destination ID and type, the giver's organization membership
+when applicable, the memory choice and source contents, profile, skill pins,
+grant identities and restrictions, channel links, bots and route versions.
+Routine execution timestamps, guest model notices and destination inventory
+do not version the offer. Linked bot versions include identity, ownership generation,
+configuration, credentials and route dependencies. Inbound and outbound diagnostics,
+verification observations, polling state and update timestamps do not affect consent.
+A live poll still blocks the move until it finishes. The giver sees only source facts. Transferable
+connection rows say `recipient` until recipient review. The sender receives no
+target lists, skill visibility, model fallback, name or capacity checks.
+
+The recipient reviews the offered profile and instructions as untrusted
+content. Each inbox read and acceptance checks the actual accepting person,
+including the Admin for an organization, against the destination's current
+permissions, skills, model and channel flags. Each unavailable or changed
+offer stays in the inbox with a blocker. A changed source requires a new
+offer and hides the unreviewed contents. A destination change such as
+connecting a service or publishing a pin allows another review of the same
+invitation. External pin checks run before the write transaction and apply
+only to the verified offer. The 24-hour expiry and giver rollout gate apply to new
+acceptances. A completed specialist invitation remains replayable by its original
+accepting human with the same mapping digest even after invitation deletion or
+flag disablement. Organization replay requires current Admin access.
+
+Acceptance takes `grant_mappings`, an object from offered connection ID to
+destination connection ID. Omitted mappings drop access. Unknown, reused or
+incompatible choices fail. The transaction rechecks the offered version,
+matches selected active connection ownership, catalog, slug, endpoint and
+binding, recomputes keep, map or drop after filtering by Admin access, and checks name and capacity after writing the destination user.
+This serializes publication with ordinary creation and other acceptances.
+
+The new specialist gets a fresh ID, exact name, display name, description,
+specialty, persona, voice instructions, avatar and channel notice preference.
+Model selection is checked for the new owner and falls back to the default
+when unavailable. Exact skill pins and dependencies require destination
+visibility. Unverifiable pins block acceptance until published or removed.
+Only the count of embedded memory notes appears in review. Exclusion leaves
+the destination memory empty. Private notes, shares, consents, approvals,
+requests, machines, logins, keys and conversation history stay behind.
+
+Keep an exact eligible destination connection or authorized platform grant.
+Map to an active destination connection for the same catalog service or the
+same custom slug. Keep operation restrictions, guest levels and guest operation
+restrictions only on retained grants. Reset policy revisions and exclude
+account read. Existing execution ACLs and billing apply under the destination.
+No wallet, ledger or historical usage moves.
+
+Every linked bot must move under the [bot rules](#channel-bots) or be unlinked
+first. A missing bot, a bot owned by someone else (including an organization),
+an incomplete assignment or an unsupported transfer blocks the offer.
+Sender verification, private routes and chat history stay behind. See
+[channel bindings](chat/09-nyxbot-orchestrator.md#organization-specialists-on-channel-bots).
+
+Acceptance acquires the specialist and required credential leases and rechecks
+source and consent before requesting upstream turn cancellation
+before key revocation. Cancellation is best effort and can take effect even
+if a later write fails. The transaction destroys the source, clears its chat
+overrides and stops follows on other bots, retires old channel keys and routes,
+and stages the new assignments. Source threads remain readable until purged.
+The receipt pairs the source and new IDs under the transfer ID. Chained
+metadata-only events attribute each side to its human actor with that request's
+IP and user agent. The destination owner ID identifies the organization when
+an Admin accepts.
 
 ## Catalog services
 

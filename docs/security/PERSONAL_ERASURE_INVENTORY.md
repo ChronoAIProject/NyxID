@@ -436,6 +436,15 @@ alongside the job's progress.
 
 ## Ownership and lifecycle rules
 
+Specialist proposals keep the memory inclusion bit under the existing pending
+ownership selectors and 24-hour expiry. The shared receipt retains the opaque
+source and destination specialist IDs, replay invitation ID, mapping digest and choice with the transfer ID. Erasure
+uses the existing ownership lifecycle. Agent data and channel links follow
+their respective owners. Retired source threads stay with their original owner.
+The agent's `channel_link_revision` follows the agent's erasure selector.
+A paused destination link retains its ownership generation and gateway release
+proofs, claim, retry schedule, count and fixed failure code under the channel selector.
+
 Cleanup uses explicit owner and child-join predicates with bounded domain
 adapters. The table describes their ownership and retention rules. The
 model-reference appendix is discovery input, not a complete collection registry

@@ -547,7 +547,7 @@ async fn startup_worker_returns_before_unavailable_database_is_polled() {
     // On this single-thread runtime a synchronous database wait in spawn_worker
     // would block the caller. Only the returned task may start that work.
     let start = Instant::now();
-    let task = releases::spawn_worker(state);
+    let task = releases::spawn_worker(state, &crate::handlers::nyxbot::GatewayConnection);
     assert!(start.elapsed() < Duration::from_millis(50));
     assert!(!task.is_finished());
     task.abort();
@@ -558,7 +558,7 @@ async fn startup_worker_returns_before_unavailable_database_is_polled() {
 async fn startup_first_tick_repairs_callbacks_without_waiting_for_sweep_interval() {
     let (state, _) = fixture().await;
     let row = route(&state, "gateway", "active", false).await;
-    let task = releases::spawn_worker(state.clone());
+    let task = releases::spawn_worker(state.clone(), &crate::handlers::nyxbot::GatewayConnection);
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if callback(&state, &row).await == format!("{CURRENT}/callbacks/{REMOTE}") {

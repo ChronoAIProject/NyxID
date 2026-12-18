@@ -33,6 +33,7 @@ pub enum ResourceKind {
     Connection,
     Service,
     ChannelBot,
+    Specialist,
 }
 
 impl ResourceKind {
@@ -41,6 +42,7 @@ impl ResourceKind {
             Self::Connection => "connection",
             Self::Service => "service",
             Self::ChannelBot => "channel_bot",
+            Self::Specialist => "specialist",
         }
     }
 
@@ -49,6 +51,14 @@ impl ResourceKind {
             Self::Connection => USER_SERVICES,
             Self::Service => SERVICES,
             Self::ChannelBot => BOTS,
+            Self::Specialist => crate::models::assistant_agent::COLLECTION_NAME,
+        }
+    }
+
+    pub(super) fn live_filter(self, id: &str) -> Document {
+        match self {
+            Self::Specialist => doc! {"_id":id,"kind":"specialist","destroyed_at":null},
+            _ => doc! {"_id":id,"is_active":true},
         }
     }
 }
@@ -87,6 +97,7 @@ pub async fn require_current_bot(db: &Database, bot: &ChannelBot) -> AppResult<(
 #[derive(Clone, Debug)]
 pub struct TransferPreview {
     pub connection: Option<connection::Manifest>,
+    pub specialist: Option<specialist::Manifest>,
     pub kind: ResourceKind,
     pub tool_transfer: bool,
     pub resource_id: String,
@@ -377,6 +388,7 @@ fn valid_id(value: &str) -> AppResult<()> {
         .map_err(|_| AppError::ValidationError("IDs must be UUIDs".into()))
 }
 
+pub(crate) mod specialist;
 #[allow(clippy::too_many_arguments)]
 async fn inspect(
     db: &Database,
@@ -385,8 +397,9 @@ async fn inspect(
     kind: ResourceKind,
     resource_id: &str,
     destination: &str,
-    capacity: u32,
-    owned_refresh_lease: Option<&crate::services::coordination_service::LeaseToken>,
+    capacity: Option<u32>,
+    options: &specialist::Options,
+    leases: &[crate::services::coordination_service::LeaseToken],
 ) -> AppResult<TransferPreview> {
     valid_id(resource_id)?;
     valid_id(destination)?;
@@ -400,7 +413,7 @@ async fn inspect(
         })?;
     let raw = db
         .collection::<Document>(kind.collection())
-        .find_one(doc! { "_id": resource_id, "is_active": true })
+        .find_one(kind.live_filter(resource_id))
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::NotFound("Active resource not found".into()))?;
@@ -411,6 +424,7 @@ async fn inspect(
     let mut oauth_connection_id = None;
     let mut oauth_credential_updated_at = None;
     let mut moves_oauth_credential = false;
+    let mut specialist = None;
     let mut connection = None;
     let (owner, name) = match kind {
         ResourceKind::Connection => {
@@ -420,7 +434,7 @@ async fn inspect(
                 keys,
                 &raw,
                 &destination_user,
-                owned_refresh_lease,
+                leases.first(),
                 &mut blockers,
                 &mut version_material,
             ))
@@ -433,6 +447,23 @@ async fn inspect(
                     .to_owned(),
                 name,
             )
+        }
+        ResourceKind::Specialist => {
+            let plan = Box::pin(specialist::review(
+                db,
+                session,
+                &raw,
+                &destination_user,
+                options,
+                leases,
+                &mut version_material,
+                &mut blockers,
+            ))
+            .await?;
+            routes_to_retire = plan.bots.iter().map(|b| b.routes_to_retire).sum();
+            let identity = (plan.owner.clone(), plan.name.clone());
+            specialist = Some(plan);
+            identity
         }
         ResourceKind::Service => {
             let service: DownstreamService = bson::from_document(raw.clone())
@@ -466,7 +497,12 @@ async fn inspect(
                     &bot,
                     &mut blockers,
                     &mut version_material,
-                    owned_refresh_lease,
+                    leases.iter().find(|lease| {
+                        bot.connection_id.as_deref().is_some_and(|id| {
+                            lease.name
+                                == super::user_token_service::user_api_key_refresh_lease_name(id)
+                        })
+                    }),
                 )
                 .await?;
             } else {
@@ -490,12 +526,13 @@ async fn inspect(
             if bot.poll_lease_until.is_some_and(|until| until > Utc::now()) {
                 blockers.push("A channel poll is running. Retry after it completes".into());
             }
-            if db
-                .collection::<Document>(BOTS)
-                .count_documents(doc! { "user_id": destination, "is_active": true })
-                .session(&mut *session)
-                .await?
-                >= u64::from(capacity)
+            if let Some(capacity) = capacity
+                && db
+                    .collection::<Document>(BOTS)
+                    .count_documents(doc! { "user_id": destination, "is_active": true })
+                    .session(&mut *session)
+                    .await?
+                    >= u64::from(capacity)
             {
                 blockers.push("The destination has reached its channel bot limit".into());
             }
@@ -531,8 +568,19 @@ async fn inspect(
         .unwrap_or_else(|| owner.clone());
     let mut hash = Sha256::new();
     hash.update(b"nyxid-ownership-transfer-v1\0");
+    let source_version;
+    let versioned = if kind == ResourceKind::Specialist {
+        source_version = specialist::source_version(&raw);
+        &source_version
+    } else if kind == ResourceKind::ChannelBot && capacity.is_none() {
+        // Only nested specialist reviews delegate capacity to the parent.
+        source_version = specialist::linked_bot_version(&raw);
+        &source_version
+    } else {
+        &raw
+    };
     hash.update(
-        bson::to_vec(&raw)
+        bson::to_vec(versioned)
             .map_err(|e| AppError::Internal(format!("Cannot version resource: {e}")))?,
     );
     hash.update(destination.as_bytes());
@@ -550,6 +598,7 @@ async fn inspect(
     };
     Ok(TransferPreview {
         connection,
+        specialist,
         tool_transfer: kind == ResourceKind::Service
             && raw.get_str("offering_kind").ok() == Some("tool"),
         kind,
@@ -627,6 +676,7 @@ pub async fn preview_with_agent(
         destination,
         capacity,
         access::OwnershipPlatformAccess::Granted,
+        &specialist::Options::default(),
     )
     .await
 }
@@ -643,6 +693,7 @@ pub(crate) async fn preview_with_platform(
     destination: &str,
     capacity: u32,
     platform_access: access::OwnershipPlatformAccess,
+    options: &specialist::Options,
 ) -> AppResult<TransferPreview> {
     if kind == ResourceKind::ChannelBot {
         super::platform_bot_authority::refuse_platform_bot(db, resource_id).await?;
@@ -670,8 +721,9 @@ pub(crate) async fn preview_with_platform(
         kind,
         resource_id,
         destination,
-        capacity,
-        None,
+        Some(capacity),
+        options,
+        &[],
     )
     .await;
     session.abort_transaction().await?;
@@ -724,6 +776,7 @@ pub async fn transfer_with_keys(
         command,
         access::OwnershipPlatformAccess::Granted,
         TransferDecision::ExerciseCommit,
+        specialist::Options::default(),
     )
     .await?
     {
@@ -738,6 +791,7 @@ pub(crate) async fn transfer_with_platform(
     command: TransferCommand<'_>,
     platform_access: access::OwnershipPlatformAccess,
     decision: TransferDecision,
+    options: specialist::Options,
 ) -> AppResult<TransferOutcome> {
     let TransferCommand {
         actor,
@@ -779,6 +833,8 @@ pub(crate) async fn transfer_with_platform(
         }
         _ => None,
     };
+    let accept_digest = options.accept_digest(kind, &decision)?;
+    let memory = (kind == ResourceKind::Specialist).then_some(options.include_memory());
     let receipt_matches = {
         let accepting_person = accepting_person.clone();
         let actor = actor.clone();
@@ -786,8 +842,13 @@ pub(crate) async fn transfer_with_platform(
         let resource_id = resource_id.clone();
         let destination = destination.clone();
         let expected_version = expected_version.clone();
+        let digest = accept_digest.clone();
         move |receipt: &OwnershipTransfer| {
-            receipt.actor_user_id == actor
+            receipt.include_memory == memory
+                && digest
+                    .as_ref()
+                    .is_none_or(|d| receipt.mapping_digest.as_ref() == Some(d))
+                && receipt.actor_user_id == actor
                 && accepting_person
                     .as_ref()
                     .is_none_or(|person| receipt.accepted_by.as_ref() == Some(person))
@@ -909,34 +970,64 @@ pub(crate) async fn transfer_with_platform(
     if kind == ResourceKind::ChannelBot {
         super::durable_wake_tests::after("channel_transfer_after_secret_snapshot").await;
     }
+
+    let prepared = if kind == ResourceKind::Specialist && committing {
+        Some(std::sync::Arc::new(
+            Box::pin(specialist::prepare_acceptance(
+                &db,
+                &options,
+                &decision,
+                &request_id,
+                capacity,
+                &expected_version,
+            ))
+            .await?,
+        ))
+    } else {
+        None
+    };
     let refresh_key_id = if committing && kind == ResourceKind::Connection {
         connection::refresh_key(&db, &resource_id, &actor).await?
-    } else if committing && kind == ResourceKind::ChannelBot {
-        db.collection::<Document>(BOTS)
-            .find_one(doc! { "_id": &resource_id, "platform": "x", "is_active": true })
-            .projection(doc! { "connection_id": 1 })
-            .await?
-            .and_then(|bot| bot.get_str("connection_id").ok().map(str::to_owned))
     } else {
         None
     };
-    let refresh_runtime = crate::services::coordination_service::cluster_lease_runtime();
-    let refresh_lease = if let Some(key_id) = refresh_key_id.as_deref() {
-        let name = crate::services::user_token_service::user_api_key_refresh_lease_name(key_id);
-        Some(refresh_runtime.acquire(&db, &name).await?.ok_or_else(|| {
-            AppError::Conflict("The credential is refreshing. Retry the transfer shortly".into())
-        })?)
+    let leases = if let Some(key_id) = refresh_key_id.as_deref() {
+        let name = super::user_token_service::user_api_key_refresh_lease_name(key_id);
+        vec![
+            super::coordination_service::cluster_lease_runtime()
+                .acquire(&db, &name)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Conflict(
+                        "The credential is refreshing. Retry the transfer shortly".into(),
+                    )
+                })?,
+        ]
+    } else if committing {
+        specialist::acquire_leases(&db, kind, &resource_id, &actor).await?
     } else {
-        None
+        Vec::new()
     };
-    let fresh_oauth_handle = Uuid::new_v4().to_string();
     let transaction_db = db.clone();
-    let operation = {
+    let operation = async {
+        if let Some(plan) = prepared.as_deref() {
+            Box::pin(specialist::cancel_after_leasing(
+                &db,
+                &options,
+                &decision,
+                &request_id,
+                &destination,
+                &expected_version,
+                plan,
+                &leases,
+            ))
+            .await?;
+        }
         let db = db.clone();
         let request_id = request_id.clone();
         let receipt_matches = receipt_matches.clone();
         let accepting_person = accepting_person.clone();
-        let refresh_lease = refresh_lease.clone();
+        let leases = leases.clone();
         crate::services::service_history::transaction::run_send(
             &transaction_db,
             &keys,
@@ -947,15 +1038,19 @@ pub(crate) async fn transfer_with_platform(
                 let request_id = request_id.clone();
                 let receipt_matches = receipt_matches.clone();
                 let accepting_person = accepting_person.clone();
-                let refresh_lease = refresh_lease.clone();
+                let refresh_key_id=refresh_key_id.clone();
+                let leases = leases.clone();
+                let options = options.clone();
+                let prepared = prepared.clone();
+                let accept_digest = accept_digest.clone();
                 let actor = actor.clone();
                 let api_key_id = api_key_id.clone();
                 let resource_id = resource_id.clone();
                 let destination = destination.clone();
                 let expected_version = expected_version.clone();
-                let refresh_key_id = refresh_key_id.clone();
+
                 let credential_rebind = credential_rebind.clone();
-                let fresh_oauth_handle = fresh_oauth_handle.clone();
+
                 Box::pin(async move {
                     let result: AppResult<TransferOutcome> = async {
             if let Some(receipt) = db
@@ -981,8 +1076,9 @@ pub(crate) async fn transfer_with_platform(
                 kind,
                 &resource_id,
                 &destination,
-                capacity,
-                refresh_lease.as_ref(),
+                Some(capacity),
+                &options,
+                &leases,
             )
             .await?;
             if reviewed.version != expected_version {
@@ -990,12 +1086,8 @@ pub(crate) async fn transfer_with_platform(
                     "The resource changed. Review a fresh transfer preview".into(),
                 ));
             }
-            if committing && reviewed.moves_oauth_credential
-                && reviewed.oauth_credential_id.as_deref() != refresh_key_id.as_deref()
-            {
-                return Err(AppError::Conflict(
-                    "The X OAuth credential changed. Review a fresh transfer preview".into(),
-                ));
+            if committing {
+                specialist::require_leases(&reviewed, &leases)?;
             }
             if !reviewed.blockers.is_empty() {
                 return Err(AppError::Conflict(reviewed.blockers.join(". ")));
@@ -1015,11 +1107,7 @@ pub(crate) async fn transfer_with_platform(
                 #[cfg(test)]
                 TransferDecision::ExerciseCommit => None,
             };
-            // The fence bumps the bot's route revision, so it must follow the
-            // version check that hashes the bot document.
-            if kind == ResourceKind::ChannelBot {
-                super::platform_bot_authority::fence_personal_routes(&db, &resource_id, &owner, transaction).await?;
-            }
+
             let owner = db
                 .collection::<Document>(USERS)
                 .update_one(
@@ -1041,169 +1129,30 @@ pub(crate) async fn transfer_with_platform(
                 bson::DateTime::now().timestamp_millis().max(latest_timestamp),
             );
 
-            if let Some(key_id) = reviewed.oauth_credential_id.as_deref() {
-                let old_connection_id = reviewed.oauth_connection_id.as_deref().ok_or_else(|| {
-                    AppError::Conflict(
-                        "The X OAuth credential changed. Review a fresh transfer preview".into(),
-                    )
-                })?;
-                let raw_key = db.collection::<Document>(USER_API_KEYS)
-                    .find_one(doc! {"_id":key_id,"user_id":&reviewed.previous_owner_user_id})
-                    .session(&mut **transaction).await?
-                    .ok_or_else(||AppError::Conflict("The X OAuth credential changed".into()))?;
-                let key: UserApiKey = bson::from_document(raw_key.clone())
-                    .map_err(|_|AppError::Internal("Invalid X OAuth credential storage".into()))?;
-                let mut key_set = if let Some(keys) = keys {
-                    super::credential_record_service::rebind_key_owner(keys, &key, &destination).await?
-                } else if key.secret_context_versions.is_empty() && !matches!(key.credential_type.as_str(), "oauth2" | "device_code") {
-                    Document::new()
-                } else {
-                    return Err(AppError::Conflict("Credential encryption is required for this transfer".into()));
-                };
-                key_set.extend(doc! {"user_id":&destination,"connection_id":&fresh_oauth_handle,
-                    "source_id":&fresh_oauth_handle,"updated_at":now});
-                let mut key_filter = super::credential_record_service::exact_source_filter(USER_API_KEYS, &raw_key)?;
-                key_filter.extend(doc! {"_id":key_id,"user_id":&reviewed.previous_owner_user_id,
-                    "source":"channel_onboarding","source_id":old_connection_id,
-                    "connection_id":old_connection_id,"status":"active"});
-                let key_update = crate::services::service_history::collection::<UserApiKey>(
-                    &db,
-                    USER_API_KEYS,
-                )
-                .update_one(
-                    key_filter,
-                    doc! { "$set": key_set },
-                );
-                let key_update = key_update.session(&mut *transaction)
-                .await?;
-                if key_update.matched_count != 1 {
-                    return Err(AppError::Conflict(
-                        "The X OAuth credential changed. Review a fresh transfer preview".into(),
-                    ));
-                }
-            }
+            let (retired_routes, destination_agent_id,destination_resource) = if kind == ResourceKind::Connection {
+                let id=Box::pin(connection::commit(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?;
+                (0,None,Some(id))
+            } else if let Some(plan) = prepared.as_deref() {
+                let current = reviewed.specialist.as_ref().ok_or_else(|| AppError::Conflict("Specialist changed".into()))?;
+                let id = Box::pin(specialist::commit(&db,transaction,plan,current,&options,&decision,&destination,keys,now,capacity)).await?;
+                (reviewed.routes_to_retire, Some(id),None)
+            } else {
+                (move_asset(&db,transaction,&reviewed,keys,credential_rebind,now).await?, None,None)
+            };
 
-            let mut retired_routes = 0;
-            let destination_resource = if kind == ResourceKind::Connection {
-                Some(Box::pin(connection::commit(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?)
-            } else {
-            let owner_field = match kind {
-                ResourceKind::Connection => unreachable!(),
-                ResourceKind::Service => "owner_user_id",
-                ResourceKind::ChannelBot => {
-                    db.collection::<Document>(SETTINGS)
-                        .update_one(
-                            doc! { "_id": PLATFORM_SETTINGS_ID },
-                            doc! { "$inc": { "channel_bot_registration_revision": 1_i64 } },
-                        )
-                        .upsert(true)
-                        .session(&mut **transaction)
-                        .await?;
-                    retired_routes = db
-                        .collection::<Document>(CONVERSATIONS)
-                        .update_many(
-                            doc! { "channel_bot_id": &resource_id, "retired_by_transfer": { "$ne": true } },
-                            doc! { "$set": { "is_active": false, "default_agent": false,
-                                "allow_agent_initiated": false, "retired_by_transfer": true, "updated_at": now } },
-                        )
-                        .session(&mut **transaction)
-                        .await?
-                        .modified_count;
-                    if retired_routes != reviewed.routes_to_retire {
-                        return Err(AppError::Conflict(
-                            "Channel routes changed. Review a fresh transfer preview".into(),
-                        ));
-                    }
-                    "user_id"
-                }
-            };
-            let credential_rebind = if kind == ResourceKind::ChannelBot {
-                let source = db.collection::<Document>(BOTS)
-                    .find_one(doc! {"_id":&resource_id, "user_id":&reviewed.previous_owner_user_id, "is_active":true})
-                    .session(&mut **transaction).await?
-                    .ok_or_else(|| AppError::Conflict("Transfer source changed".into()))?;
-                let bot = super::channel_bot_record::decode(&source)?;
-                let set = super::channel_credential_continuity::transfer(&bot, &destination, keys).await?;
-                Some((source, set))
-            } else {
-                credential_rebind
-            };
-            let mut set = doc! { "updated_at": now };
-            set.insert(owner_field, &destination);
-            if let Some((_, rebound)) = &credential_rebind {
-                set.extend(rebound.clone());
-            }
-            let mut update = doc! { "$set": set };
-            let mut retire_guest_data = false;
-            if kind == ResourceKind::ChannelBot {
-                let mut increments=doc! {"ownership_version":1_i64};
-                let moving_bot = credential_rebind.as_ref().map(|(row, _)| row)
-                    .ok_or_else(|| AppError::Conflict("Transfer source changed".into()))?;
-                let current = super::channel_bot_record::decode(moving_bot)?;
-                retire_guest_data = moving_bot.get_bool("channel_guest_data_present") == Ok(true);
-                if current.guest_access_v1_revision > 0 || retire_guest_data {
-                    current.guest_access_v1_revision.checked_add(1)
-                        .ok_or_else(|| AppError::Conflict("Bot guest access revision exhausted".into()))?;
-                    increments.insert("guest_access_v1_revision", 1_i64);
-                }
-                if retire_guest_data {
-                    let cutoff = current.ownership_version.checked_add(1)
-                        .ok_or_else(|| AppError::Conflict("Bot ownership revision exhausted".into()))?;
-                    update.get_document_mut("$set").map_err(|_| AppError::Internal("Invalid channel transfer".into()))?
-                        .insert("channel_guest_purge_before_ownership", cutoff);
-                    update.insert("$unset", doc! { "guest_skill_selection": "" });
-                }
-                if super::channel_adapters::meta::is_meta(&current.platform) {
-                    increments.insert("meta_binding.generation",1_i64);
-                    update.get_document_mut("$set").map_err(|_|AppError::Internal("Invalid channel transfer".into()))?.extend(doc! {
-                        "meta_binding.subscription":"reconnect_required","meta_binding.grant_reconnect_required":true,
-                        "meta_binding.exclusive_routing_verified":false,
-                        "webhook_registered":false,"status":"failed","error":"Reauthorize this inbox for its new owner before delivery can resume"
-                    });
-                }
-                update.insert("$inc",increments);
-            }
-            let mut resource_filter = doc! { "_id": &resource_id, "is_active": true };
-            match kind {
-                ResourceKind::Connection => unreachable!(),
-                ResourceKind::Service => {
-                    resource_filter.insert(
-                        "$and",
-                        vec![catalog_owner_filter(&reviewed.previous_owner_user_id)],
-                    );
-                }
-                ResourceKind::ChannelBot => {
-                    resource_filter.insert("user_id", &reviewed.previous_owner_user_id);
-                }
-            }
-            if let Some((source, _)) = &credential_rebind {
-                let mut exact = super::record_storage::exact_document_predicate(source);
-                resource_filter.insert("$expr", exact.remove("$expr").ok_or_else(||
-                    AppError::Internal("Credential transfer source is invalid".into()))?);
-            }
-            let resource_update = db
-                .collection::<Document>(kind.collection())
-                .update_one(resource_filter, update)
-                .session(&mut **transaction)
-                .await?;
-            if resource_update.matched_count != 1 {
-                return Err(AppError::Conflict(
-                    "The resource owner changed. Review a fresh transfer preview".into(),
-                ));
-            }
-            if retire_guest_data {
-                super::channel_guest_access::setup::retire_for_transfer_in_session(
-                    &db, transaction, &resource_id,
-                ).await?;
-            }
-            None
-            };
             let accepted_by = match &decision {
                 TransferDecision::Accept { recipient, .. } => Some(recipient.user_id.clone()),
                 _ => None,
             };
             let receipt = OwnershipTransfer {
+                invitation_id: match &decision {
+                    TransferDecision::Accept {invitation_id,..} if kind==ResourceKind::Specialist => Some(invitation_id.clone()),
+                    _ => None,
+                },
                 accepted_by,
+                destination_agent_id,
+                include_memory: memory,
+                mapping_digest: accept_digest,
                 tool_transfer: reviewed.tool_transfer,
                 id: request_id.clone(),
                 actor_user_id: actor.clone(),
@@ -1223,6 +1172,10 @@ pub(crate) async fn transfer_with_platform(
             if let Some(id) = destination_resource {
                 let TransferDecision::Accept { recipient, .. } = &decision else { return Err(connection::changed()) };
                 connection::audit(&db, transaction, &receipt, &id, acceptance_audit.as_ref().ok_or_else(connection::changed)?, recipient).await?;
+            } else if let Some(plan) = prepared.as_deref() {
+                let sender=acceptance_audit.as_ref().ok_or_else(||AppError::Internal("Missing transfer consent".into()))?;
+                let TransferDecision::Accept {recipient,..}=&decision else {return Err(AppError::Conflict("Missing acceptance".into()))};
+                specialist::audit(&db,transaction,&receipt,plan,&options,sender,recipient).await?;
             } else if let Some(actor) = acceptance_audit {
                 crate::services::audit_service::log_actor_event_in_transaction(
                     &db, transaction, &actor, "admin_ownership_transferred",
@@ -1238,23 +1191,15 @@ pub(crate) async fn transfer_with_platform(
                     transaction_result(result)
                 })
             },
-        )
+        ).await.map_err(map_transaction_error)
     };
-    let result = if let Some(lease) = refresh_lease.as_ref() {
-        refresh_runtime
-            .run_while_renewed(&db, lease, operation)
-            .await
-    } else {
-        Some(operation.await)
-    };
-    if let Some(lease) = refresh_lease.as_ref()
-        && let Err(error) =
-            crate::services::coordination_service::LeaseStore::release(&db, lease).await
-    {
-        tracing::warn!(lease_name = %lease.name, error = %error, "Failed to release ownership transfer OAuth lease");
+    let mut operation = std::pin::pin!(operation);
+    let result = specialist::renew(&db, &leases, operation.as_mut()).await;
+    for lease in &leases {
+        let _ = super::coordination_service::LeaseStore::release(&db, lease).await;
     }
     match result {
-        Some(result) => result.map_err(map_transaction_error),
+        Some(result) => result,
         None => {
             let receipt = db
                 .collection::<OwnershipTransfer>(TRANSFERS)
@@ -1293,6 +1238,207 @@ pub struct OwnerIdentity {
     pub email: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn move_asset(
+    db: &Database,
+    transaction: &mut super::service_history::transaction::Transaction,
+    reviewed: &TransferPreview,
+    keys: Option<&crate::crypto::aes::EncryptionKeys>,
+    credential_rebind: Option<(Document, Document)>,
+    now: bson::DateTime,
+) -> AppResult<u64> {
+    let kind = reviewed.kind;
+    let destination = &reviewed.new_owner_user_id;
+    let resource_id = &reviewed.resource_id;
+    let fresh_oauth_handle = Uuid::new_v4().to_string();
+    if kind == ResourceKind::ChannelBot {
+        super::platform_bot_authority::fence_personal_routes(
+            db,
+            resource_id,
+            &reviewed.previous_owner_user_id,
+            transaction,
+        )
+        .await?;
+    }
+    if let Some(key_id) = reviewed.oauth_credential_id.as_deref() {
+        let old_connection_id = reviewed.oauth_connection_id.as_deref().ok_or_else(|| {
+            AppError::Conflict(
+                "The X OAuth credential changed. Review a fresh transfer preview".into(),
+            )
+        })?;
+        let raw_key = db
+            .collection::<Document>(USER_API_KEYS)
+            .find_one(doc! {"_id":key_id,"user_id":&reviewed.previous_owner_user_id})
+            .session(&mut **transaction)
+            .await?
+            .ok_or_else(|| AppError::Conflict("The X OAuth credential changed".into()))?;
+        let key: UserApiKey = bson::from_document(raw_key.clone())
+            .map_err(|_| AppError::Internal("Invalid X OAuth credential storage".into()))?;
+        let mut key_set = if let Some(keys) = keys {
+            super::credential_record_service::rebind_key_owner(keys, &key, destination).await?
+        } else if key.secret_context_versions.is_empty()
+            && !matches!(key.credential_type.as_str(), "oauth2" | "device_code")
+        {
+            Document::new()
+        } else {
+            return Err(AppError::Conflict(
+                "Credential encryption is required for this transfer".into(),
+            ));
+        };
+        key_set.extend(
+            doc! {"user_id":destination,"connection_id":&fresh_oauth_handle,
+            "source_id":&fresh_oauth_handle,"updated_at":now},
+        );
+        let mut key_filter =
+            super::credential_record_service::exact_source_filter(USER_API_KEYS, &raw_key)?;
+        key_filter.extend(
+            doc! {"_id":key_id,"user_id":&reviewed.previous_owner_user_id,
+            "source":"channel_onboarding","source_id":old_connection_id,
+            "connection_id":old_connection_id,"status":"active"},
+        );
+        let key_update =
+            crate::services::service_history::collection::<UserApiKey>(db, USER_API_KEYS)
+                .update_one(key_filter, doc! { "$set": key_set });
+        let key_update = key_update.session(&mut *transaction).await?;
+        if key_update.matched_count != 1 {
+            return Err(AppError::Conflict(
+                "The X OAuth credential changed. Review a fresh transfer preview".into(),
+            ));
+        }
+    }
+
+    let mut retired_routes = 0;
+    let owner_field = match kind {
+        ResourceKind::Specialist | ResourceKind::Connection => {
+            unreachable!("specialists and connections use fresh identities")
+        }
+        ResourceKind::Service => "owner_user_id",
+        ResourceKind::ChannelBot => {
+            db.collection::<Document>(SETTINGS)
+                .update_one(
+                    doc! { "_id": PLATFORM_SETTINGS_ID },
+                    doc! { "$inc": { "channel_bot_registration_revision": 1_i64 } },
+                )
+                .upsert(true)
+                .session(&mut **transaction)
+                .await?;
+            retired_routes = db
+                        .collection::<Document>(CONVERSATIONS)
+                        .update_many(
+                            doc! { "channel_bot_id": resource_id, "retired_by_transfer": { "$ne": true } },
+                            doc! { "$set": { "is_active": false, "default_agent": false,
+                                "allow_agent_initiated": false, "retired_by_transfer": true, "updated_at": now } },
+                        )
+                        .session(&mut **transaction)
+                        .await?
+                        .modified_count;
+            if retired_routes != reviewed.routes_to_retire {
+                return Err(AppError::Conflict(
+                    "Channel routes changed. Review a fresh transfer preview".into(),
+                ));
+            }
+            "user_id"
+        }
+    };
+    let credential_rebind = if kind == ResourceKind::ChannelBot {
+        let source = db.collection::<Document>(BOTS)
+                    .find_one(doc! {"_id":resource_id, "user_id":&reviewed.previous_owner_user_id, "is_active":true})
+                    .session(&mut **transaction).await?
+                    .ok_or_else(|| AppError::Conflict("Transfer source changed".into()))?;
+        let bot = super::channel_bot_record::decode(&source)?;
+        let set = super::channel_credential_continuity::transfer(&bot, destination, keys).await?;
+        Some((source, set))
+    } else {
+        credential_rebind
+    };
+    let mut set = doc! { "updated_at": now };
+    set.insert(owner_field, destination);
+    if let Some((_, rebound)) = &credential_rebind {
+        set.extend(rebound.clone());
+    }
+    let mut update = doc! { "$set": set };
+    let mut retire_guest_data = false;
+    if kind == ResourceKind::ChannelBot {
+        let mut increments = doc! {"ownership_version":1_i64};
+        let moving_bot = credential_rebind
+            .as_ref()
+            .map(|(row, _)| row)
+            .ok_or_else(|| AppError::Conflict("Transfer source changed".into()))?;
+        let current = super::channel_bot_record::decode(moving_bot)?;
+        retire_guest_data = moving_bot.get_bool("channel_guest_data_present") == Ok(true);
+        if current.guest_access_v1_revision > 0 || retire_guest_data {
+            current
+                .guest_access_v1_revision
+                .checked_add(1)
+                .ok_or_else(|| AppError::Conflict("Bot guest access revision exhausted".into()))?;
+            increments.insert("guest_access_v1_revision", 1_i64);
+        }
+        if retire_guest_data {
+            let cutoff = current
+                .ownership_version
+                .checked_add(1)
+                .ok_or_else(|| AppError::Conflict("Bot ownership revision exhausted".into()))?;
+            update
+                .get_document_mut("$set")
+                .map_err(|_| AppError::Internal("Invalid channel transfer".into()))?
+                .insert("channel_guest_purge_before_ownership", cutoff);
+            update.insert("$unset", doc! { "guest_skill_selection": "" });
+        }
+        if super::channel_adapters::meta::is_meta(&current.platform) {
+            increments.insert("meta_binding.generation", 1_i64);
+            update.get_document_mut("$set").map_err(|_|AppError::Internal("Invalid channel transfer".into()))?.extend(doc! {
+                        "meta_binding.subscription":"reconnect_required","meta_binding.grant_reconnect_required":true,
+                        "meta_binding.exclusive_routing_verified":false,
+                        "webhook_registered":false,"status":"failed","error":"Reauthorize this inbox for its new owner before delivery can resume"
+                    });
+        }
+        update.insert("$inc", increments);
+    }
+    let mut resource_filter = doc! { "_id": resource_id, "is_active": true };
+    match kind {
+        ResourceKind::Specialist | ResourceKind::Connection => {
+            unreachable!("specialists and connections use fresh identities")
+        }
+        ResourceKind::Service => {
+            resource_filter.insert(
+                "$and",
+                vec![catalog_owner_filter(&reviewed.previous_owner_user_id)],
+            );
+        }
+        ResourceKind::ChannelBot => {
+            resource_filter.insert("user_id", &reviewed.previous_owner_user_id);
+        }
+    }
+    if let Some((source, _)) = &credential_rebind {
+        let mut exact = super::record_storage::exact_document_predicate(source);
+        resource_filter.insert(
+            "$expr",
+            exact.remove("$expr").ok_or_else(|| {
+                AppError::Internal("Credential transfer source is invalid".into())
+            })?,
+        );
+    }
+    let resource_update = db
+        .collection::<Document>(kind.collection())
+        .update_one(resource_filter, update)
+        .session(&mut **transaction)
+        .await?;
+    if resource_update.matched_count != 1 {
+        return Err(AppError::Conflict(
+            "The resource owner changed. Review a fresh transfer preview".into(),
+        ));
+    }
+    if retire_guest_data {
+        super::channel_guest_access::setup::retire_for_transfer_in_session(
+            db,
+            transaction,
+            resource_id,
+        )
+        .await?;
+    }
+    Ok(retired_routes)
+}
+
 pub async fn owner_identities(
     db: &Database,
     owner_ids: &[&str],
@@ -1326,9 +1472,9 @@ pub async fn list_resources(
     search: Option<&str>,
     offset: u64,
 ) -> AppResult<Vec<Document>> {
-    if kind == ResourceKind::Connection {
+    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) {
         return Err(AppError::Forbidden(
-            "Personal connections have no admin inventory".into(),
+            "Personal transfers have no admin inventory".into(),
         ));
     }
     let mut filter = doc! { "is_active": true };
@@ -1338,7 +1484,7 @@ pub async fn list_resources(
             ResourceKind::Service => {
                 filter.insert("$and", vec![catalog_owner_filter(owner)]);
             }
-            ResourceKind::ChannelBot | ResourceKind::Connection => {
+            ResourceKind::ChannelBot | ResourceKind::Connection | ResourceKind::Specialist => {
                 filter.insert("user_id", owner);
             }
         }

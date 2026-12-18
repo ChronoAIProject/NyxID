@@ -44,12 +44,14 @@ pub struct ResourceListResponse {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewRequest {
+    pub include_memory: Option<bool>,
     pub new_owner_user_id: String,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransferRequest {
+    pub include_memory: Option<bool>,
     pub new_owner_user_id: String,
     pub request_id: String,
     pub expected_version: String,
@@ -59,6 +61,7 @@ pub struct TransferRequest {
 pub struct PreviewResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<transfers::connection::Manifest>,
+    specialist: Option<transfers::specialist::Manifest>,
     pub resource_kind: ResourceKind,
     pub resource_id: String,
     pub name: String,
@@ -82,6 +85,7 @@ pub struct TransferResponse {
     pub previous_owner_user_id: String,
     pub new_owner_user_id: String,
     pub retired_routes: u64,
+    pub channels_paused: bool,
 }
 
 #[utoipa::path(get, path = "/api/v1/admin/ownership/{kind}",
@@ -155,6 +159,7 @@ pub async fn preview(
 ) -> AppResult<Json<PreviewResponse>> {
     auth.ensure_write_scope()?;
     let platform_access = ownership_platform_access(&state, &auth, kind).await?;
+    let options = specialist_options(&state, kind, body.include_memory)?;
     let preview = transfers::preview_with_platform(
         &state.db,
         Some(&state.encryption_keys),
@@ -166,6 +171,7 @@ pub async fn preview(
         &body.new_owner_user_id,
         state.config.channel_relay_max_bots_per_user,
         platform_access,
+        &options,
     )
     .await?;
     let effects = match kind {
@@ -173,6 +179,7 @@ pub async fn preview(
             "The connection, endpoint and app credential move with their exact slug and labels.".into(),
             "Existing grants and history stay with the sender. Provider-side copies remain valid.".into(),
         ],
+        ResourceKind::Specialist=>Vec::new(),
         ResourceKind::Service => vec![
             "Catalog ownership changes; shared service configuration remains managed by NyxID admins.".into(),
             "Existing connections, credentials, visibility, platform-key grants and pricing are preserved.".into(),
@@ -193,6 +200,7 @@ pub async fn preview(
     };
     Ok(Json(PreviewResponse {
         connection: preview.connection,
+        specialist: preview.specialist,
         resource_kind: preview.kind,
         resource_id: preview.resource_id,
         name: preview.name,
@@ -241,6 +249,7 @@ pub async fn transfer(
             audit_actor: audit_service::AuditActor::from_auth_user(&auth),
             session_id: auth.session_id.map(|id| id.to_string()),
         },
+        specialist_options(&state, kind, body.include_memory)?,
     )
     .await?;
     match receipt {
@@ -254,6 +263,7 @@ pub async fn transfer(
                 previous_owner_user_id: p.previous_owner_user_id,
                 new_owner_user_id: p.new_owner_user_id,
                 retired_routes: 0,
+                channels_paused: false,
             }),
         )),
         transfers::TransferOutcome::Completed(receipt) => {
@@ -284,6 +294,7 @@ fn completed_response(
         previous_owner_user_id: receipt.previous_owner_user_id,
         new_owner_user_id: receipt.new_owner_user_id,
         retired_routes: receipt.retired_routes,
+        channels_paused: false,
     }
 }
 
@@ -293,6 +304,9 @@ pub struct IncomingTransfer {
     sender_display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sender_email: Option<String>,
+    blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    specialist: Option<transfers::specialist::Manifest>,
     invitation_id: String,
     resource_name: String,
     resource_id: String,
@@ -315,7 +329,7 @@ pub async fn incoming(
     rows.retain(|row| row.resource_kind != "connection" || auth.session_id.is_some());
     let sender_ids: Vec<_> = rows
         .iter()
-        .filter(|row| row.resource_kind == "connection")
+        .filter(|row| matches!(row.resource_kind.as_str(), "connection" | "specialist"))
         .map(|row| row.previous_owner_user_id.as_str())
         .collect();
     let senders = if sender_ids.is_empty() {
@@ -323,27 +337,89 @@ pub async fn incoming(
     } else {
         transfers::owner_identities(&state.db, &sender_ids).await?
     };
-    Ok(Json(
-        rows.into_iter()
-            .map(|row| {
-                let sender = senders
-                    .get(&row.previous_owner_user_id)
-                    .filter(|_| row.resource_kind == "connection");
-                IncomingTransfer {
-                    sender_display_name: sender.and_then(|s| s.name.clone()),
-                    sender_email: sender.and_then(|s| s.email.clone()),
-                    invitation_id: row.invitation_id,
-                    resource_name: row.resource_name,
-                    resource_id: row.resource_id,
-                    resource_kind: row.resource_kind,
-                    previous_owner_user_id: row.previous_owner_user_id,
-                    new_owner_user_id: row.new_owner_user_id,
-                    routes_to_retire: row.routes_to_retire,
-                    expires_at: row.expires_at.to_rfc3339(),
+    let mut incoming = Vec::new();
+    for row in rows {
+        let mut blockers = Vec::new();
+        let mut specialist = None;
+        if row.resource_kind == "specialist" {
+            let options = specialist_options(&state, ResourceKind::Specialist, row.include_memory)?;
+            match Box::pin(transfers::specialist::recipient_review(
+                &state.db,
+                &row,
+                &auth.user_id.to_string(),
+                &options,
+                state.config.channel_relay_max_bots_per_user,
+            ))
+            .await
+            {
+                Ok(preview) => {
+                    blockers = preview.blockers;
+                    specialist = preview.specialist;
                 }
-            })
-            .collect(),
-    ))
+                Err(AppError::Conflict(_) | AppError::NotFound(_)) => {
+                    blockers.push("The offer changed. Ask the sender for a new transfer.".into())
+                }
+                Err(AppError::Forbidden(_)) => {
+                    blockers.push("Specialist transfer access is unavailable.".into())
+                }
+                Err(_) => {
+                    blockers.push("Specialist review is temporarily unavailable. Try again.".into())
+                }
+            }
+        }
+        let sender = senders
+            .get(&row.previous_owner_user_id)
+            .filter(|_| matches!(row.resource_kind.as_str(), "connection" | "specialist"));
+        incoming.push(IncomingTransfer {
+            sender_display_name: sender.and_then(|s| s.name.clone()),
+            sender_email: sender.and_then(|s| s.email.clone()),
+            blockers,
+            invitation_id: row.invitation_id,
+            resource_name: row.resource_name,
+            resource_id: row.resource_id,
+            resource_kind: row.resource_kind,
+            previous_owner_user_id: row.previous_owner_user_id,
+            new_owner_user_id: row.new_owner_user_id,
+            routes_to_retire: row.routes_to_retire,
+            expires_at: row.expires_at.to_rfc3339(),
+            specialist,
+        });
+    }
+    Ok(Json(incoming))
+}
+
+fn specialist_options(
+    state: &AppState,
+    kind: ResourceKind,
+    memory: Option<bool>,
+) -> AppResult<transfers::specialist::Options> {
+    if memory.is_some() && kind != ResourceKind::Specialist {
+        return Err(AppError::ValidationError(
+            "Memory is only available for specialists".into(),
+        ));
+    }
+    Ok(transfers::specialist::Options {
+        state: (kind == ResourceKind::Specialist).then(|| std::sync::Arc::new(state.clone())),
+        memory,
+        pin_check: Some(super::agent_skills::transfer_pins),
+        cancel: Some(|state, owner, id| {
+            Box::pin(
+                super::assistant_nyxagent::survivor::cancel_before_revocation(
+                    state,
+                    owner,
+                    mongodb::bson::doc! {"agent_id":id},
+                ),
+            )
+        }),
+        ..Default::default()
+    })
+}
+
+#[derive(Default, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptRequest {
+    #[serde(default)]
+    pub grant_mappings: std::collections::BTreeMap<String, String>,
 }
 
 #[utoipa::path(post, path = "/api/v1/ownership/incoming/{id}/accept",
@@ -355,9 +431,16 @@ pub async fn accept(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
+    body: Option<Json<AcceptRequest>>,
 ) -> AppResult<Json<TransferResponse>> {
     crate::mw::auth::require_first_party_human(&auth)?;
     let recipient = auth.user_id.to_string();
+    let mappings = body.map(|Json(req)| req.grant_mappings).unwrap_or_default();
+    if let Some(receipt) =
+        transfers::specialist::replay(&state.db, &id, &recipient, &mappings).await?
+    {
+        return Box::pin(accepted_response(&state, &recipient, receipt)).await;
+    }
     let row = transfers::consent::for_recipient(&state.db, &id, &recipient).await?;
     if row.resource_kind == "connection"
         && (auth.session_id.is_none() || row.actor_session_id.is_none())
@@ -375,8 +458,15 @@ pub async fn accept(
         "connection" => ResourceKind::Connection,
         "service" => ResourceKind::Service,
         "channel_bot" => ResourceKind::ChannelBot,
+        "specialist" => ResourceKind::Specialist,
         _ => return Err(AppError::Internal("Invalid transfer resource kind".into())),
     };
+    let mut options = specialist_options(&state, kind, row.include_memory)?;
+
+    options.mappings = mappings.clone();
+    if kind == ResourceKind::Specialist {
+        transfers::specialist::gate(&state.db, &row.actor_user_id).await?;
+    }
     let outcome = Box::pin(transfers::transfer_with_platform(
         &state.db,
         Some(&state.encryption_keys),
@@ -393,19 +483,60 @@ pub async fn accept(
         },
         platform,
         transfers::TransferDecision::Accept {
-            invitation_id: id,
+            invitation_id: id.clone(),
             recipient: audit_service::AuditActor::from_auth_user(&auth),
             enforce_admin_mfa: state.config.admin_mfa_enforcement
                 == crate::config::AdminMfaEnforcement::Enforce,
         },
+        options,
     ))
-    .await?;
-    match outcome {
-        transfers::TransferOutcome::Completed(receipt) => Ok(Json(completed_response(receipt))),
-        transfers::TransferOutcome::Pending(_) => Err(AppError::Internal(
-            "Transfer acceptance did not commit".into(),
-        )),
-    }
+    .await;
+    let receipt = match outcome {
+        Ok(transfers::TransferOutcome::Completed(receipt)) => receipt,
+        Ok(transfers::TransferOutcome::Pending(_)) => {
+            return Err(AppError::Internal(
+                "Transfer acceptance did not commit".into(),
+            ));
+        }
+        Err(error) if kind == ResourceKind::Specialist => {
+            // A competing request may already have retired the source.
+            transfers::specialist::replay(&state.db, &id, &recipient, &mappings)
+                .await?
+                .ok_or(error)?
+        }
+        Err(error) => return Err(error),
+    };
+    Box::pin(accepted_response(&state, &recipient, receipt)).await
+}
+
+async fn accepted_response(
+    state: &AppState,
+    recipient: &str,
+    receipt: crate::models::ownership_transfer::OwnershipTransfer,
+) -> AppResult<Json<TransferResponse>> {
+    let paused = if let Some(agent) = &receipt.destination_agent_id {
+        match Box::pin(
+            crate::services::nyxbot_channel_connection_service::resume_transfer(
+                state,
+                agent,
+                recipient,
+                &super::nyxbot::GatewayConnection,
+            ),
+        )
+        .await
+        {
+            Ok(paused) => paused,
+            Err(_) => {
+                tracing::warn!("Specialist channel setup requires repair");
+                true
+            }
+        }
+    } else {
+        false
+    };
+    let mut response = completed_response(receipt);
+    response.channels_paused = paused;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -456,7 +587,11 @@ pub async fn authorization(
         }),
         Ok(_) => None,
         Err(AppError::NotFound(_)) => None,
-        Err(AppError::SecurityReadinessUnavailable) if kind == ResourceKind::Connection => None,
+        Err(AppError::SecurityReadinessUnavailable)
+            if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) =>
+        {
+            None
+        }
         Err(error)
             if !matches!(
                 platform_access,
@@ -554,7 +689,9 @@ async fn ownership_platform_access(
     kind: ResourceKind,
 ) -> AppResult<access::OwnershipPlatformAccess> {
     // Agent Keys only exercise asset authority, even with a verified owner.
-    if kind == ResourceKind::Connection || auth.api_key_id.is_some() {
+    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist)
+        || auth.api_key_id.is_some()
+    {
         return Ok(access::OwnershipPlatformAccess::Absent);
     }
     if state.config.admin_mfa_enforcement == crate::config::AdminMfaEnforcement::Off {

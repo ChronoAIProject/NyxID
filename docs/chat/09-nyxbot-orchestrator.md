@@ -2401,6 +2401,29 @@ Channel bots settings, REST connect/link routes, or their personal NyxBot's
 `connect_channel_bot` / `link_channel_bot` tools. Personal setup links still
 create personal bots. There is no org NyxBot, cross-org link, or personal fallback.
 
+[Specialist transfers](../ADMIN_OWNERSHIP_TRANSFERS.md#specialists) create a fresh
+same-owner assignment under the new bot generation. Organization assignments
+require the channel flag for the organization and fleet readiness. The accepting
+Admin links the bot. New binding defaults apply, including the Meta exception.
+Sender proofs, private routes, follow state and transcripts stay behind.
+A personal specialist connection or relink, including Meta, advances `channel_link_revision`
+in the link transaction so an ordinary connection cannot race retirement.
+Gateway retirement uses the durable release queue. Incomplete setup stays
+paused for repair under the destination owner. Acceptance reports
+`channels_paused` and shows the accepting person a Channel bots repair notice,
+including when the last offer leaves the inbox. Receipt replay retries
+`transfer_relink_pending` with the recorded ownership generation.
+
+The gateway release worker also checks up to four due staged assignments per
+replica per 30-second tick. A two-minute claim on each link protects setup and
+the adoption transaction checks that exact claim and bot generation. Failure
+stores a fixed code only. Other links continue independently. Transient failures
+retry after 30 seconds with doubling delays capped at 16 minutes, up to eight
+attempts including inline setup. Invalid proofs, lost authority over the bot,
+a missing agent and Meta provider reconnection require intervention. Receipt
+replay can retry a staged assignment after the automatic limit. After adoption,
+ordinary channel setup and repair govern the new row.
+
 Each Admin/Member with `can_proxy()` requests a verification code in their own
 first-party NyxID session, sends it privately to the bot, and confirms the
 observed chat account back in that session. Another member/admin cannot confirm

@@ -152,6 +152,8 @@ import {
   type AssistantGuestAccess,
   type AssistantAgentProfile,
 } from "@/schemas/assistant-nyxagent";
+import { OwnershipTransferDialog } from "@/components/shared/ownership-transfer-dialog";
+import { useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
 import { useAuthStore } from "@/stores/auth-store";
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -613,6 +615,9 @@ function AgentDetailsContent({
                           }
                         />
                         {!agent.share_role ? <ApprovalSummary agent={agent} /> : null}
+                        {!readOnly && agent.kind === "specialist" && !agent.share_role && agent.owner_kind !== "org" && (
+                          <SpecialistTransferAction key={agent.id} id={agent.id} name={agentTitle(agent)} />
+                        )}
                       </GroupedList>
                       {agent.share_role ? (
                         <SharedAgentProfile agent={agent} />
@@ -769,6 +774,23 @@ function AgentDetailsContent({
 
 /** The access-mode select's value for "follow the workspace mode". */
 const INHERIT = "inherit";
+
+function SpecialistTransferAction({ id, name }: { readonly id: string; readonly name: string }) {
+  const actor = useAuthStore((state) => state.user?.id);
+  const authorization = useOwnershipTransferAuthorization("specialist", id, actor);
+  const [open, setOpen] = useState(false);
+  if (!actor || !authorization.data?.can_transfer) return null;
+  return (
+    <>
+      <GroupedRow asChild>
+        <button type="button" onClick={() => setOpen(true)}>{translateUi("Transfer")}</button>
+      </GroupedRow>
+      {open && <OwnershipTransferDialog kind="specialist"
+        resource={{ id, name, owner_user_id: actor, slug: null, platform: null }}
+        onClose={() => setOpen(false)} />}
+    </>
+  );
+}
 
 function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   useUiTranslation();

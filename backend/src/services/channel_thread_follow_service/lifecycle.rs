@@ -343,6 +343,33 @@ pub(crate) async fn relink_in_session(
         super::super::org_channel_service::lifecycle::retire_in_session(db, session, channel, None)
             .await?;
     }
+    if current.org_specialist.is_none() {
+        // Both direct Meta mutations and ordinary relinks pass through here.
+        let agents =
+            db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+        let target = doc! {"_id":agent,"user_id":owner,"destroyed_at":null};
+        let mut specialist = target.clone();
+        specialist.insert("kind", "specialist");
+        if agents
+            .update_one(specialist, doc! {"$inc":{"channel_link_revision":1_i64}})
+            .session(&mut *session)
+            .await?
+            .matched_count
+            == 0
+        {
+            let mut nyxbot = target;
+            nyxbot.insert("kind", "nyxbot");
+            if agents
+                .find_one(nyxbot)
+                .projection(doc! {"_id":1})
+                .session(&mut *session)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Conflict("Agent changed during relink".into()));
+            }
+        }
+    }
     db.collection::<NyxbotChannel>(CHANNELS).update_one(doc! {"_id":channel,"user_id":owner},
                 doc! {"$set":{"agent_id":agent,"updated_at":bson::DateTime::now()},"$inc":{"follow_capacity_revision":1,"follow_binding_generation":1,"execution_policy_revision":1_i64}})
                 .session(&mut *session).await?;
@@ -523,25 +550,46 @@ pub async fn carry_over_in_session(
     })
 }
 
+pub(crate) async fn release_agent_in_session(
+    db: &Database,
+    owner: &str,
+    agent: &str,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    let rows = db.collection::<NyxbotThread>(THREADS);
+    let parents: Vec<NyxbotThread> = rows
+        .find(doc! {"user_id":owner,"agent_id":agent,"record_scope":{"$ne":SCOPE}})
+        .session(&mut *session)
+        .await?
+        .stream(&mut *session)
+        .try_collect()
+        .await?;
+    let channels: Vec<&str> = parents.iter().map(|p| p.channel_id.as_str()).collect();
+    db.collection::<NyxbotChannel>(CHANNELS)
+        .update_many(
+            doc! {"_id":{"$in":channels},"user_id":owner},
+            doc! {"$inc":{"follow_capacity_revision":1}},
+        )
+        .session(&mut *session)
+        .await?;
+    rows.update_many(doc! {"_id":{"$in":parents.iter().map(|p|p.id.as_str()).collect::<Vec<_>>()},"user_id":owner},
+                doc! {"$unset":{"agent_id":""},"$set":{"conversation_id":bson::Bson::Null},"$inc":{"binding_generation":1}}).session(&mut *session).await?;
+    rows.update_many(doc! {"user_id":owner,"record_scope":SCOPE,"bound_agent_id":agent},doc! {"$set":{
+                "follow_state":"stopped","follow_stop_reason":"agent_destroyed","follow_stopped_at":bson::DateTime::now()},"$inc":{"follow_revision":1}}).session(&mut *session).await?;
+    Ok(())
+}
+
 pub async fn release_agent(db: &Database, owner: &str, agent: &str) -> AppResult<()> {
     let db = db.clone();
     let owner = owner.to_owned();
     let agent = agent.to_owned();
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run2(async move |session| {
-        let work:AppResult<()>=Box::pin(async {
-            let rows=db.collection::<NyxbotThread>(THREADS);
-            let parents:Vec<NyxbotThread>=rows.find(doc! {"user_id":&owner,"agent_id":&agent,"record_scope":{"$ne":SCOPE}})
-                .session(&mut *session).await?.stream(&mut *session).try_collect().await?;
-            let channels:Vec<&str>=parents.iter().map(|p|p.channel_id.as_str()).collect();
-            db.collection::<NyxbotChannel>(CHANNELS).update_many(doc! {"_id":{"$in":channels},"user_id":&owner},doc! {"$inc":{"follow_capacity_revision":1}})
-                .session(&mut *session).await?;
-            rows.update_many(doc! {"_id":{"$in":parents.iter().map(|p|p.id.as_str()).collect::<Vec<_>>()},"user_id":&owner},
-                doc! {"$unset":{"agent_id":""},"$set":{"conversation_id":bson::Bson::Null},"$inc":{"binding_generation":1}}).session(&mut *session).await?;
-            rows.update_many(doc! {"user_id":&owner,"record_scope":SCOPE,"bound_agent_id":&agent},doc! {"$set":{
-                "follow_state":"stopped","follow_stop_reason":"agent_destroyed","follow_stopped_at":bson::DateTime::now()},"$inc":{"follow_revision":1}}).session(&mut *session).await?;
-            Ok(())
-        }).await;
-        transactions::transaction_result(work)
-    }).await.map_err(transactions::map_transaction_error)
+    session
+        .start_transaction()
+        .and_run2(async move |session| {
+            let work = release_agent_in_session(&db, &owner, &agent, session).await;
+            transactions::transaction_result(work)
+        })
+        .await
+        .map_err(transactions::map_transaction_error)
 }

@@ -513,7 +513,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "Local cleanup deletes assistant_agents including guest_handoff settings and health owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent.",
+        why: "Local cleanup deletes assistant_agents including guest_handoff settings and health owned by the person and prunes the person's access-list entries from surviving specialists. Only the owner can export the agent. The channel_link_revision counter is internal and erased with the agent.",
     },
     Entry {
         collection: "assistant_analytics_settings",
@@ -2230,7 +2230,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::Domain(ErasureDomain::ChannelBots),
         export: Export::Section("channels"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "nyxbot_channels is cleaned by the channel_bots lifecycle, which applies the domain-specific external-effect and ownership fences.",
+        why: "nyxbot_channels includes internal transfer generation proofs, retry claims, schedules, counts and failure codes excluded from export and is cleaned by the channel_bots lifecycle, which applies the domain-specific external-effect and ownership fences.",
     },
     Entry {
         collection: "nyxbot_event_bindings",
@@ -2482,7 +2482,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
-        why: "ownership_transfers stores shared ownership-transfer history; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
+        why: "ownership_transfers stores shared ownership-transfer history including the specialist replay invitation ID, mapping digest, specialist ID provenance and the memory choice outside export; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
     },
     Entry {
         collection: "pending_ownership_transfers",
@@ -2494,7 +2494,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "pending_ownership_transfers stores 24-hour proposals. Erasure deletes proposals involving the departing account. The completed receipt preserves attribution.",
+        why: "pending_ownership_transfers stores 24-hour proposals including the specialist memory choice outside export. Erasure deletes proposals involving the departing account. The completed receipt preserves attribution.",
     },
     Entry {
         collection: "permission_key_policies",
