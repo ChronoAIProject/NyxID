@@ -181,7 +181,7 @@ beforeEach(() => {
     }
     if (endpoint === "/assistant/nyxagent/models") {
       return new Response(JSON.stringify([
-        { id: "nyxagent/chat", label: "chat", available: true },
+        { id: "nyxagent/chat", label: "chat", available: true, default_reasoning_effort: "medium", supported_reasoning_efforts: ["medium", "max"] },
         { id: "nyxagent/research", label: "research", available: true },
         { id: "nyxagent/retired", label: "retired", available: false },
       ]));
@@ -692,6 +692,19 @@ it("names an organization maintainer as the approver for an organization viewer"
   expect(authority).toHaveTextContent(
     "Only a maintainer of Team (an Admin or Member) can approve or grant its access",
   );
+});
+
+it("saves just the agent reasoning choice for new threads", async () => {
+  agent = agentRow({ model: "nyxagent/chat" });
+  const { user } = renderSheet();
+  const profile = await screen.findByLabelText("Profile", { selector: "form" });
+  await user.click(await within(profile).findByRole("combobox", { name: "Reasoning" }));
+  await user.click(await screen.findByRole("option", { name: "Max" }));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(writes).toContainEqual({
+    method: "PATCH", endpoint: "/assistant/nyxagent/agents/agent-researcher", body: { reasoning_effort: "max" },
+  }));
 });
 
 it("selects the agent's model from the live list and its own access mode", async () => {

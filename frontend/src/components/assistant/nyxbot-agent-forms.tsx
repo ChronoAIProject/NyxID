@@ -56,6 +56,8 @@ import {
   useNyxBotAgents, useNyxBotOrgLimits, useUpdateNyxBotAgent,
 } from "@/hooks/use-nyxbot-agents";
 import { ModelSelect, modelOptions } from "./nyxbot-access-controls";
+import { reasoningOptions } from "./reasoning-options";
+import { ReasoningSelect } from "./reasoning-select";
 import { OwnModels } from "./own-models";
 import { useAuthStore } from "@/stores/auth-store";
 import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
@@ -580,9 +582,11 @@ export function NewAgentDialog({
   const ownKeys = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
   const [ownOpen, setOwnOpen] = useState(false);
   const [picked, setPicked] = useState<string>();
+  const [effort, setEffort] = useState<string | null>();
   const [unfinished, setUnfinished] = useState<{
     agent: Awaited<ReturnType<typeof create.mutateAsync>>;
     model: string;
+    effort?: string | null;
   }>();
   const pending = create.isPending || update.isPending || changeHome.isPending;
   const actorId = useAuthStore((state) => state.user?.id);
@@ -614,15 +618,23 @@ export function NewAgentDialog({
   const agents = useNyxBotAgents(true, { refetchOnMount: "always" });
   const models = useNyxAgentModels(ownKeys && !org);
   const providers = ownKeys && !org ? models.ownProviders : undefined;
-  const inherited = nyxBotOf(agents.data?.agents)?.model;
+  const parent = nyxBotOf(agents.data?.agents);
+  const inherited = parent?.model;
   const model = picked ?? inherited ?? models.data?.find((row) => row.id === "auto")?.id ?? "nyxagent/chat";
   const connection = providers?.flatMap((provider) => provider.connections)
     .find((row) => row.models.some((choice) => choice.id === model));
   const personal = model.startsWith("nyxid/own-");
   const selected = modelOptions(models.data, model).find((row) => row.id === model);
+  const reasoning = reasoningOptions(selected, effort === undefined ? parent?.reasoning_effort : effort);
+  function pickModel(next: string) {
+    setPicked(next);
+    if (effort && !models.data?.find(row => row.id === next)?.supported_reasoning_efforts?.includes(effort)) {
+      setEffort(undefined);
+    }
+  }
   const requiredGrant = providers && selected?.available && model.startsWith("nyxid/") && (!personal || connection)
     ? { id: connection?.id ?? model, label: connection?.label ?? selected.label } : undefined;
-  const unavailable = Boolean((picked && !providers) || (providers && (
+  const unavailable = Boolean(((picked || effort !== undefined) && !providers) || (providers && (
     agents.isPending || (personal && !connection) || !selected?.available
   )));
   const orgLimits = useNyxBotOrgLimits(orgAgentsEnabled);
@@ -641,6 +653,7 @@ export function NewAgentDialog({
 
   function setOwner(next: string | undefined) {
     setPicked(undefined);
+    setEffort(undefined);
     setOwnOpen(false);
     // Grants belong to an owner, so a new owner starts with none.
     form.setValue("org", next);
@@ -665,11 +678,13 @@ export function NewAgentDialog({
         display_name: display === values.name ? "" : display,
       });
       // Creation snapshots the parent preference into both the agent and its home.
-      const selection = unfinished?.model ?? (providers ? picked : undefined);
+      const selection = unfinished?.model ?? (providers && (picked || effort !== undefined) ? model : undefined);
       if (selection) {
-        setUnfinished({ agent: result, model: selection });
-        await update.mutateAsync({ id: result.id, model: selection });
-        await changeHome.mutateAsync({ conversationId: result.home_conversation_id, model: selection });
+        const chosen = unfinished ? unfinished.effort : effort;
+        setUnfinished({ agent: result, model: selection, effort: chosen });
+        await update.mutateAsync({ id: result.id, model: selection,
+          ...(chosen !== undefined && { reasoning_effort: chosen }) });
+        await changeHome.mutateAsync({ conversationId: result.home_conversation_id, model: selection, reasoningEffort: chosen });
       }
       created.current = true;
       flushSync(() => form.reset(values));
@@ -720,11 +735,12 @@ export function NewAgentDialog({
         <Form {...form}>
           <form noValidate onSubmit={(event) => void form.handleSubmit(submit)(event)}>
             <GroupedDecisionDraft
-              dirty={!unfinished && (form.formState.isDirty || picked !== undefined)}
+              dirty={!unfinished && (form.formState.isDirty || picked !== undefined || effort !== undefined)}
               pending={pending}
               discard={() => {
                 form.reset();
                 setPicked(undefined);
+                setEffort(undefined);
                 setError(undefined);
                 setHandleEdited(false);
               }}
@@ -811,8 +827,12 @@ export function NewAgentDialog({
                       <KeyRound aria-hidden className="size-4" />{translateUi("Connect your key")}
                     </AssistantButton>
                   </div>
-                  <ModelSelect value={model} label={translateUi("Model")} onChange={setPicked} disabled={pending} className="w-full" />
-                  <OwnModels providers={providers} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={setPicked} />
+                  <ModelSelect value={model} label={translateUi("Model")} onChange={pickModel} disabled={pending} className="w-full" />
+                  <OwnModels providers={providers} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={pickModel} />
+                  {reasoning && <>
+                    <span className="type-assistant-row-title text-foreground">{translateUi("Reasoning")}</span>
+                    <ReasoningSelect reasoning={reasoning} disabled={pending} onChange={setEffort} />
+                  </>}
                   {unavailable ? <p role="alert" className="text-13 text-stop">{translateUi("Model unavailable")}</p>
                     : requiredGrant && <p className="text-13 text-faint">
                       {translateUi("This agent gets access to {{name}} for its model.", { name: requiredGrant.label })}

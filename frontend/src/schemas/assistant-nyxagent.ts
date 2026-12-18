@@ -138,6 +138,7 @@ export const nyxAgentConversationSchema = z.object({
   platform_thread: platformThreadSchema.nullish(),
   title_source: historyEnum(["provisional", "generated", "user"]).optional(),
   model: z.string(),
+  reasoning_effort: z.string().nullish(),
   model_unavailable: z.boolean().optional(),
   created_at: z.string(),
   last_message_at: z.string(),
@@ -315,6 +316,8 @@ export type NyxAgentActionConfirmation = z.infer<typeof nyxAgentActionConfirmati
 
 /** One NyxAgent model offered for selection. */
 export const nyxAgentModelSchema = z.object({
+  default_reasoning_effort: z.string().nullish().catch(undefined),
+  supported_reasoning_efforts: z.array(z.string()).nullish().catch(undefined),
   policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
@@ -715,6 +718,7 @@ export const assistantAgentSchema = z.object({
   voice_instructions: z.string().nullable().optional(),
   description: z.string().default(""),
   model: z.string().optional(),
+  reasoning_effort: z.string().nullish(),
   model_unavailable: z.boolean().optional(),
   access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
   channel_checking_notice: z.boolean().optional(),
@@ -875,6 +879,7 @@ export function assistantAgentProfileSchema(kind: AssistantAgentKind) {
         persona: agentPersona,
         voice_instructions: agentVoiceInstructions.optional(),
         model: z.string().optional(),
+        reasoning_effort: z.string().nullish(),
         access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
         channel_checking_notice: z.boolean().optional(),
       })
@@ -885,6 +890,7 @@ export function assistantAgentProfileSchema(kind: AssistantAgentKind) {
         persona: agentPersona,
         voice_instructions: agentVoiceInstructions.optional(),
         model: z.string().optional(),
+        reasoning_effort: z.string().nullish(),
         access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
         channel_checking_notice: z.boolean().optional(),
       });
@@ -897,6 +903,7 @@ export type AssistantAgentUpdate = {
   persona?: string;
   voice_instructions?: string;
   model?: string;
+  reasoning_effort?: string | null;
   access_mode_override?: NyxAgentAccessMode | null;
   channel_checking_notice?: boolean;
   /** An object sets the avatar; null clears it back to the derived default. */
@@ -909,6 +916,7 @@ export type AssistantAgentProfile = {
   persona: string;
   voice_instructions?: string;
   model?: string;
+  reasoning_effort?: string | null;
   access_mode_override?: "autopilot" | "nyxmode" | "ask_every_time" | null;
   channel_checking_notice?: boolean;
 };

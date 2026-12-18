@@ -3027,6 +3027,13 @@ async fn dispatch_agent_settings(
                 &agent.id,
                 offering,
                 team::AgentPatch {
+                    reasoning: Box::pin(super::assistant_nyxagent::reasoning_patch(
+                        state,
+                        &owner_auth(&chat.user_id)?,
+                        args["model"].as_str(),
+                        None,
+                    ))
+                    .await,
                     name: args["name"].as_str(),
                     description: args["description"].as_str(),
                     style: team::AgentStyle {
@@ -4748,6 +4755,8 @@ impl From<AvatarRequest> for crate::models::assistant_avatar::Avatar {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAgentRequest {
+    #[serde(default, deserialize_with = "present")]
+    reasoning_effort: Option<Option<String>>,
     /// An object sets the avatar, `null` clears it, omitted leaves it.
     #[serde(default, deserialize_with = "present")]
     avatar: Option<Option<AvatarRequest>>,
@@ -4773,7 +4782,7 @@ pub struct UpdateAgentRequest {
 }
 
 /// Distinguish an absent field (`None`) from an explicit `null` (`Some(None)`).
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -4792,6 +4801,7 @@ pub async fn update_agent(
     let features = engine::require_enabled_features(&state.db, &owner).await?;
     if body.name.is_some()
         || body.model.is_some()
+        || body.reasoning_effort.is_some()
         || body.access_mode_override.is_some()
         || body.channel_checking_notice.is_some()
     {
@@ -4803,11 +4813,19 @@ pub async fn update_agent(
     let avatar = body
         .avatar
         .map(|value| value.map(crate::models::assistant_avatar::Avatar::from));
+    let reasoning = super::assistant_nyxagent::reasoning_patch(
+        &state,
+        &auth,
+        body.model.as_deref(),
+        body.reasoning_effort,
+    )
+    .await;
     let agent = team::patch_agent(
         &state.db,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
         &id,
         team::AgentPatch {
+            reasoning,
             name: body.name.as_deref(),
             description: body.description.as_deref(),
             style: team::AgentStyle {
@@ -4827,6 +4845,7 @@ pub async fn update_agent(
     Ok(Json(json!({"id": agent.id, "name": agent.name,
         "description": agent.description, "display_name": agent.display_name,
         "persona": agent.persona, "avatar": crate::services::assistant_avatar_service::view(agent.avatar.as_ref()), "voice_instructions": agent.voice_instructions, "model": crate::services::assistant_model_policy::preference(&agent.model, agent.model_choice.as_deref(), features.iter().any(|k| k == crate::services::assistant_model_policy::FLAG), false),
+        "reasoning_effort": agent.reasoning_effort,
         "access_mode_override": agent.access_mode_override,
         "channel_checking_notice": agent.channel_checking_notice})))
 }

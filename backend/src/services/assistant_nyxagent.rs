@@ -3070,6 +3070,10 @@ async fn begin_owner_turn_with_handoff(
             artifact_head: None,
             collaboration: None,
             model_choice: start.model.clone().or_else(|| agent.model_choice.clone()),
+            reasoning_effort: agent
+                .reasoning_effort
+                .clone()
+                .filter(|_| start.model.as_ref().is_none_or(|m| *m == agent.model)),
             owner_model_route: None,
             invocation_controlled: false,
             credential_invocation_id: None,
@@ -5496,12 +5500,25 @@ pub async fn clear_binding(
 /// stale-heartbeat sweep) keeps its model, and so does a destroyed agent's
 /// read-only thread. A real change resets the live context so the next turn
 /// starts on the new model; selecting the current model changes nothing.
+#[cfg(test)]
 pub async fn change_model(
     db: &Database,
     user_id: &str,
     id: &str,
     model: &str,
 ) -> AppResult<(String, AssistantConversation)> {
+    change_model_settings(db, user_id, id, model, Default::default())
+        .await
+        .map(|(model, _, row)| (model, row))
+}
+
+pub(crate) async fn change_model_settings(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+    model: &str,
+    reasoning: super::assistant_nyxagent_model_cache::ReasoningPatch,
+) -> AppResult<(String, Option<String>, AssistantConversation)> {
     if !valid_model(model) && !super::assistant_model_policy::automatic(model) {
         return Err(AppError::AssistantModelUnavailable);
     }
@@ -5534,11 +5551,20 @@ pub async fn change_model(
         super::assistant_model_policy::channel_work(&current),
     )
     .to_owned();
-    if previous == model && (!enabled || current.model_choice.is_some()) {
-        return Ok((previous, current));
+    let effort = reasoning.selection(
+        model,
+        previous != model,
+        current.reasoning_effort.as_deref(),
+    )?;
+    let same_model = previous == model && (!enabled || current.model_choice.is_some());
+    if same_model && effort == current.reasoning_effort.as_deref() {
+        return Ok((previous, current.reasoning_effort.clone(), current));
     }
-    let mut set = doc! {"model_choice":enabled.then_some(model),"policy_notice_at":null,"policy_notice_turn":null,"policy_reason":null};
-    if !super::assistant_model_policy::automatic(model) && model != current.model {
+    let mut set = doc! {"reasoning_effort":effort};
+    if !same_model {
+        set.extend(doc! {"model_choice":enabled.then_some(model),"policy_notice_at":null,"policy_notice_turn":null,"policy_reason":null});
+    }
+    if !same_model && !super::assistant_model_policy::automatic(model) && model != current.model {
         set.extend(
             doc! {"model":model,"owner_model_route":null,"nyxagent_session_id":null,
             "nyxagent_instruction_binding":null,"nyxagent_last_response_id":null,
@@ -5546,9 +5572,9 @@ pub async fn change_model(
         );
     }
     let updated=db.collection::<AssistantConversation>(CONVERSATIONS).find_one_and_update(
-        doc!{"_id":id,"user_id":user_id,"active_turn":null,"model":&current.model,"model_choice":current.model_choice.as_deref()},
+        doc!{"_id":id,"user_id":user_id,"active_turn":null,"model":&current.model,"model_choice":current.model_choice.as_deref(),"reasoning_effort":current.reasoning_effort.as_deref()},
         doc!{"$set":set}).return_document(ReturnDocument::After).await?.ok_or(AppError::AssistantTurnActive)?;
-    Ok((previous, updated))
+    Ok((previous, current.reasoning_effort, updated))
 }
 
 /// Audit a model selection: who chose which model for which thread or agent.

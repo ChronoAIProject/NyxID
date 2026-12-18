@@ -2692,6 +2692,26 @@ Thinking with the advanced Model and Reasoning rows and enables the agent-detail
 staff-selected internal users. It gates presentation, not API authorization;
 Thinking uses the same model mutation and validation as direct selection.
 
+### Reasoning effort
+
+NyxAgent profiles with a complete capability list expose `default_reasoning_effort`
+and `supported_reasoning_efforts` on the models route. Auto, platform models
+and personal keys advertise no efforts. Both model PATCH operations accept
+`reasoning_effort` under the same human, ownership, policy and active-turn
+checks as model selection. Omission preserves a compatible choice, null follows
+the profile default, and an explicit string requires a live, available profile
+listing that exact value. A model change clears an incompatible choice. An
+effort change preserves upstream context and records a metadata-only
+`assistant_reasoning_changed` audit. New threads inherit the agent setting
+for its profile. Existing threads keep their own setting.
+
+For each turn the runtime checks the admitted profile against discovery before
+adding `reasoning: {"effort": "..."}` to response requests. Defaults, unknown
+capabilities and unsupported choices omit the field entirely. Continuations
+use the turn's selection and recovery replays the sealed body. A specific
+upstream effort refusal clears the matching thread choice and settles as
+`model_unavailable`. Native NyxAgent channel callbacks use the channel default.
+
 - Validation: a platform `nyxid/...` model is validated by the platform-model
   entitlement checks in
   [Assistant Chat bridge](../PLATFORM_MODELS.md#assistant-chat-bridge-pr-5).

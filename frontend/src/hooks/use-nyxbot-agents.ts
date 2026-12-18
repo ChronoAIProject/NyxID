@@ -568,8 +568,9 @@ export function useChangeNyxAgentModel() {
   const userId = useAuthStore((state) => state.user?.id);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ conversationId, model }: { conversationId: string; model: string }) =>
-      nyxBotApi.changeModel(conversationId, model),
+    mutationFn: ({ conversationId, model, reasoningEffort }: { conversationId: string; model: string; reasoningEffort?: string | null }) =>
+      reasoningEffort === undefined ? nyxBotApi.changeModel(conversationId, model)
+        : nyxBotApi.changeModel(conversationId, model, reasoningEffort),
     onSettled: async (_data, _error, { conversationId }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.history(userId, conversationId) }),

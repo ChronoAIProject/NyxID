@@ -375,6 +375,7 @@ pub struct ConversationResponse {
     title: String,
     title_source: crate::models::assistant_conversation::TitleSource,
     model: String,
+    reasoning_effort: Option<String>,
     model_unavailable: bool,
     /// Always `full`: the Ask/Full choice was retired. Kept for older clients.
     access_mode: crate::models::assistant_conversation::AccessMode,
@@ -527,6 +528,7 @@ impl ConversationResponse {
             title: row.title,
             title_source: row.title_source,
             model,
+            reasoning_effort: row.reasoning_effort,
             model_unavailable: false,
             access_mode: crate::models::assistant_conversation::AccessMode::Full,
             created_at: row.created_at,
@@ -2255,6 +2257,26 @@ pub struct RenameRequest {
 #[serde(deny_unknown_fields)]
 pub struct ModelRequest {
     model: String,
+    #[serde(default, deserialize_with = "super::assistant_team::present")]
+    reasoning_effort: Option<Option<String>>,
+}
+
+pub(super) async fn reasoning_patch(
+    state: &AppState,
+    auth: &AuthUser,
+    model: Option<&str>,
+    effort: Option<Option<String>>,
+) -> crate::services::assistant_nyxagent_model_cache::ReasoningPatch {
+    let models = if model.is_some_and(engine::valid_legacy_model)
+        || (model.is_none() && matches!(effort, Some(Some(_))))
+    {
+        live_model_info(state, auth, Some(SERVER_TURN_POLICY), None)
+            .await
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    crate::services::assistant_nyxagent_model_cache::ReasoningPatch { models, effort }
 }
 
 pub async fn change_model(
@@ -2271,7 +2293,19 @@ pub async fn change_model(
     });
     engine::require_public_conversation(&id)?;
     require_available_model(&state, &auth, &body.model).await?;
-    let (before, row) = engine::change_model(&state.db, &owner, &id, &body.model).await?;
+    let reasoning = reasoning_patch(&state, &auth, Some(&body.model), body.reasoning_effort).await;
+    let (before, old_effort, row) =
+        engine::change_model_settings(&state.db, &owner, &id, &body.model, reasoning).await?;
+    if row.reasoning_effort != old_effort {
+        let _ = crate::services::audit_service::log_actor_event(
+            state.db.clone(),
+            &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+            "assistant_reasoning_changed",
+            Some(json!({"scope":"conversation","conversation_id":row.id,
+            "agent_id":row.agent_id,"old":old_effort,"new":row.reasoning_effort})),
+        )
+        .await;
+    }
     engine::audit_model_change(
         &state.db,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
@@ -2529,6 +2563,8 @@ pub async fn delete(
 
 #[derive(Clone, Serialize)]
 pub struct ModelResponse {
+    #[serde(flatten)]
+    reasoning: Option<crate::services::assistant_nyxagent_model_cache::Reasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_order: Option<usize>,
     id: String,
@@ -2554,6 +2590,7 @@ impl From<ModelInfo> for ModelResponse {
             inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
+            reasoning: row.reasoning,
         }
     }
 }
@@ -2566,6 +2603,7 @@ impl From<ModelResponse> for ModelInfo {
             inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
+            reasoning: row.reasoning,
         }
     }
 }
@@ -2768,6 +2806,7 @@ pub async fn models(
     };
     let mut models = live_models(&state, &auth, policy).await.unwrap_or_else(|| {
         vec![ModelResponse {
+            reasoning: None,
             policy_order: None,
             id: engine::DEFAULT_MODEL.into(),
             label: "Default model".into(),
@@ -2788,6 +2827,7 @@ pub async fn models(
         models.insert(
             0,
             ModelResponse {
+                reasoning: None,
                 policy_order: None,
                 id: policies::AUTO.into(),
                 label: "Auto".into(),

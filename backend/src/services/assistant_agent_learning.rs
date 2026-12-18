@@ -1690,6 +1690,7 @@ pub(crate) mod tests {
             created_by: "learning-test-owner".into(),
             model: "test".into(),
             model_choice: None,
+            reasoning_effort: None,
             owner_model_route: None,
             guest_model_notices: Default::default(),
             guest_approval_refusals: Default::default(),

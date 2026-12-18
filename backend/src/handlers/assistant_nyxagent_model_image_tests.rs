@@ -291,6 +291,7 @@ async fn text_only_tool_images_continue_with_a_notice_and_no_image_url() {
                 id: engine::DEFAULT_MODEL.into(),
                 label: "Text model".into(),
                 inference_credential: None,
+                reasoning: None,
                 available: true,
                 description: None,
                 input_modalities: Some(vec!["text".into()]),

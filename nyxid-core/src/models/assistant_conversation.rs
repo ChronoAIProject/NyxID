@@ -1095,6 +1095,8 @@ pub struct AssistantConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_notice_turn: Option<String>,
