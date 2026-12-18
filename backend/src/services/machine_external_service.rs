@@ -1203,20 +1203,29 @@ async fn renew_job_with_source(
     let lease_id = lease_id.to_owned();
     let node_tx = node.clone();
     let authority=db.client().start_session().await?.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session|{
-        let result:AppResult<Box<ExternalAuthority>>=async {
+        let result:AppResult<Option<Box<ExternalAuthority>>>=async {
             let a=grants::admit_in_session(&db,&source,&job.node_id,Some((&grant,revision)),session).await?;
             // A still-live execution can accept a new authentication deadline
             // only from its exact original source child (OAuth same client and
             // protected consent). Shared sibling reads do not reach this path.
             let changed=db.collection::<Document>(machine_job::COLLECTION_NAME).update_one(doc!{"_id":&job.id,"state":"running","binding.lease_id":&lease_id,"binding.authentication_expires_at":{"$gt":bson::DateTime::now()},"expires_at":{"$gt":bson::DateTime::now()}},doc!{"$max":{"binding.authentication_expires_at":bson::DateTime::from_chrono(a.authentication_expires_at)}}).session(&mut *session).await?;
-            if changed.matched_count!=1{return Err(refused());}
+            if changed.matched_count!=1{
+                // The job can finish after the caller read it, for example
+                // while this transaction retried a write conflict. A finished
+                // job needs no renewal; its output read is admitted below.
+                let terminal=db.collection::<Document>(machine_job::COLLECTION_NAME).count_documents(doc!{"_id":&job.id,"binding.lease_id":&lease_id,"state":{"$ne":"running"}}).session(&mut *session).await?;
+                return if terminal==1 {Ok(None)} else {Err(refused())};
+            }
             let job=db.collection::<MachineJob>(machine_job::COLLECTION_NAME).find_one(doc!{"_id":&job.id}).session(&mut *session).await?.ok_or_else(refused)?;
             let (_,authority)=live_job_in_session(&db,&source,&job,&node_tx,session).await?;
             db.collection::<Document>(access::LEASES).update_one(doc!{"_id":&lease_id,"external_authority.expires_at_ms":{"$gt":Utc::now().timestamp_millis()}},doc!{"$set":{"external_authority":encode(&authority)?}}).session(&mut *session).await?;
             db.collection::<Document>(machine_job::COLLECTION_NAME).update_one(doc!{"_id":&job.id,"state":"running"},doc!{"$set":{"external_authority":encode(&authority)?}}).session(session).await?;
-            Ok(authority)
+            Ok(Some(authority))
         }.await;transactions::transaction_result(result)
     }).await.map_err(transactions::map_transaction_error)?;
+    let Some(authority) = authority else {
+        return Ok(());
+    };
     let result = send(
         state,
         &node,
