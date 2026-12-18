@@ -1,7 +1,206 @@
 //! Provider boundary; only server-generated normalized commands cross it.
 use super::{grok::Handle, openai};
+use super::{
+    runtime::{StartInput, Started, start_with_provider},
+    transcript::Segment,
+};
 use crate::errors::{AppError, AppResult};
+use crate::{
+    AppState,
+    errors::voice_start::Stage,
+    models::{
+        assistant_voice::VoicePreferences, assistant_voice_session::VoiceSession,
+        downstream_service::VoiceProtocol,
+    },
+};
 use serde_json::{Value, json};
+
+pub(super) fn local_relay(protocol: Option<VoiceProtocol>) -> bool {
+    protocol == Some(VoiceProtocol::XaiRealtime)
+}
+
+pub(super) fn unstarted(call: &VoiceSession) -> bool {
+    local_relay(call.protocol) && call.reserved_until == 0 && call.control_socket_id.is_none()
+}
+
+fn validate_offer(relay: bool, sdp: &str) -> AppResult<()> {
+    if relay {
+        if !sdp.is_empty() {
+            return Err(Stage::Transport.error(AppError::ValidationError(
+                "Grok voice does not accept SDP".into(),
+            )));
+        }
+        return Ok(());
+    }
+    if !sdp.starts_with("v=0")
+        || !sdp.lines().any(|line| line.starts_with("m=audio "))
+        || sdp.lines().any(|line| line.starts_with("m=video "))
+        || sdp.len() > 64 * 1024
+    {
+        return Err(Stage::Transport.error(AppError::ValidationError(
+            "Invalid voice offer or voice selection".into(),
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare(
+    state: &AppState,
+    user: &str,
+    conversation: &str,
+    client_request_id: &str,
+    mut preferences: VoicePreferences,
+    sdp: &str,
+    execution_enrolled: bool,
+    client_key: Option<super::client_key::ClientKey>,
+    resolved: super::credentials::Resolved,
+) -> AppResult<Started> {
+    let relay = local_relay(Some(resolved.protocol));
+    validate_offer(relay, sdp)?;
+    if relay {
+        return super::grok_runtime::prepare(
+            state,
+            user,
+            conversation,
+            client_request_id,
+            preferences,
+            resolved.identity,
+            execution_enrolled,
+            client_key,
+        )
+        .await
+        .map_err(|e| Stage::Thread.error(e));
+    }
+    let concurrency = crate::services::service_concurrency_service::acquire_policy(
+        &state.db,
+        resolved.concurrency_policy.as_ref(),
+        user,
+    )
+    .await?;
+    preferences.voice = Some(resolved.voice);
+    let provider = openai::OpenAi::new(resolved.key)
+        .map_err(|e| Stage::Transport.error(e))?
+        .with_delegation_model(resolved.delegation_model);
+    Box::pin(start_with_provider(
+        state,
+        StartInput {
+            execution_enrolled,
+            responses_billing: Some(resolved.token_billing),
+            user,
+            conversation,
+            client_request_id,
+            preferences,
+            sdp,
+            client_key,
+        },
+        resolved.identity,
+        resolved.billing,
+        provider,
+        concurrency,
+    ))
+    .await
+}
+
+pub(super) struct Usage {
+    pub seconds: i64,
+    pub fields: mongodb::bson::Document,
+}
+impl Usage {
+    pub(super) fn reported(event: &Value, previous: i64) -> AppResult<Self> {
+        let raw = event["_nyx_usage_seconds"]
+            .as_str()
+            .ok_or(AppError::VoiceProviderUnavailable)?;
+        let observed = openai::completed_seconds(raw)?.min(1800).max(previous);
+        Ok(Self {
+            seconds: observed,
+            fields: mongodb::bson::doc! {"observed_seconds":observed,"provider_seconds":raw},
+        })
+    }
+    fn measured(milliseconds: i64, previous: i64) -> Self {
+        let milliseconds = milliseconds.max(previous).min(1_800_000);
+        let observed = milliseconds / 1000;
+        Self {
+            seconds: observed,
+            fields: mongodb::bson::doc! {"measured_ms":milliseconds,"observed_seconds":observed,"usage_source":"server_clock"},
+        }
+    }
+}
+
+pub(super) enum Input {
+    Rejected,
+    Accepted,
+    CheckEcho,
+}
+pub(super) enum Close {
+    Measured(bool, Usage),
+    Confirmed,
+    Drain,
+}
+
+impl Transport {
+    pub(super) async fn input(&mut self, segment: &Segment) -> AppResult<Input> {
+        let Self::Grok(relay) = self else {
+            return Ok(Input::CheckEcho);
+        };
+        if !relay.accept_input(segment).await? {
+            return Ok(Input::Rejected);
+        }
+        self.send(json!({"type":"nyx.input.accepted","id":segment.id}))
+            .await?;
+        Ok(Input::Accepted)
+    }
+
+    pub(super) fn pending(&mut self) -> Vec<Value> {
+        match self {
+            Self::Grok(relay) => relay.take_pending(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn sample(&self, previous: i64) -> Option<Usage> {
+        match self {
+            Self::Grok(relay) => Some(Usage::measured(relay.measured_ms(), previous)),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn begin_close(&mut self, call: &VoiceSession) -> AppResult<Close> {
+        if let Self::Grok(relay) = self {
+            let confirmed = relay.close().await.is_ok();
+            return Ok(Close::Measured(
+                confirmed,
+                Usage::measured(relay.measured_ms(), call.measured_ms),
+            ));
+        }
+        if call.final_usage_confirmed {
+            return Ok(Close::Confirmed);
+        }
+        self.send(json!({"type":"session.close"})).await?;
+        Ok(Close::Drain)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offer_and_usage_contracts() {
+    let sdp = "v=0\r\nm=audio 9 RTP/AVP 0";
+    assert!(validate_offer(false, sdp).is_ok());
+    assert!(validate_offer(false, "").is_err());
+    assert!(validate_offer(false, &format!("{sdp}\r\nm=video 9")).is_err());
+    assert!(validate_offer(true, sdp).is_err());
+    assert!(validate_offer(true, "").is_ok());
+    let event = json!({"_nyx_usage_seconds":"12.75"});
+    let first = Usage::reported(&event, 0).unwrap();
+    assert_eq!(first.seconds, 12);
+    assert_eq!(
+        Usage::reported(&event, first.seconds).unwrap().fields,
+        first.fields
+    );
+    assert_eq!(Usage::reported(&event, 13).unwrap().seconds, 13);
+    assert_eq!(Usage::measured(12999, 13000).seconds, 13);
+    assert_eq!(Usage::measured(1800001, 0).seconds, 1800);
+}
 
 pub enum Transport {
     Openai(Box<openai::Socket>),

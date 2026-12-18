@@ -4,7 +4,7 @@ use super::{
     control::{HANGUP_INSTRUCTIONS, Hangup},
     openai, session,
     transcript::{self, Segment, Speaker, Transcripts},
-    transport::Transport,
+    transport::{self, Close, Input, Transport, Usage},
 };
 use crate::errors::voice_start::Stage;
 use crate::{
@@ -65,10 +65,7 @@ pub(super) async fn deliver_start(
             if let Some(call) = call {
                 match session::end_undelivered_start(&state.db, &call).await {
                     Ok(Some(call))
-                        if call.protocol
-                            == Some(crate::models::downstream_service::VoiceProtocol::XaiRealtime)
-                            && call.reserved_until == 0
-                            && call.control_socket_id.is_none() =>
+                        if transport::unstarted(&call) =>
                     {
                         // An unstarted relay has no provider or billing windows.
                         if let Ok(call) = session::write(
@@ -113,7 +110,7 @@ pub async fn start_for_client_key(
     user: &str,
     conversation: &str,
     client_request_id: &str,
-    mut preferences: VoicePreferences,
+    preferences: VoicePreferences,
     sdp: &str,
     execution_enrolled: bool,
     client_key: Option<super::client_key::ClientKey>,
@@ -134,61 +131,17 @@ pub async fn start_for_client_key(
         elapsed_ms = started_at.elapsed().as_millis() as u64,
         "Voice credentials resolved"
     );
-    if resolved.protocol == crate::models::downstream_service::VoiceProtocol::XaiRealtime {
-        if !sdp.is_empty() {
-            return Err(Stage::Transport.error(AppError::ValidationError(
-                "Grok voice does not accept SDP".into(),
-            )));
-        }
-        return super::grok_runtime::prepare(
-            state,
-            user,
-            conversation,
-            client_request_id,
-            preferences,
-            resolved.identity,
-            execution_enrolled,
-            client_key,
-        )
-        .await
-        .map_err(|e| Stage::Thread.error(e));
-    }
-    if !sdp.starts_with("v=0")
-        || !sdp.lines().any(|line| line.starts_with("m=audio "))
-        || sdp.lines().any(|line| line.starts_with("m=video "))
-        || sdp.len() > 64 * 1024
-    {
-        return Err(Stage::Transport.error(AppError::ValidationError(
-            "Invalid voice offer or voice selection".into(),
-        )));
-    }
-    let concurrency = crate::services::service_concurrency_service::acquire_policy(
-        &state.db,
-        resolved.concurrency_policy.as_ref(),
-        user,
-    )
-    .await?;
-    preferences.voice = Some(resolved.voice);
-    let provider = openai::OpenAi::new(resolved.key)
-        .map_err(|e| Stage::Transport.error(e))?
-        .with_delegation_model(resolved.delegation_model);
-    Box::pin(start_with_provider(
+    transport::prepare(
         state,
-        StartInput {
-            execution_enrolled,
-            responses_billing: Some(resolved.token_billing),
-            user,
-            conversation,
-            client_request_id,
-            preferences,
-            sdp,
-            client_key,
-        },
-        resolved.identity,
-        resolved.billing,
-        provider,
-        concurrency,
-    ))
+        user,
+        conversation,
+        client_request_id,
+        preferences,
+        sdp,
+        execution_enrolled,
+        client_key,
+        resolved,
+    )
     .await
 }
 
@@ -720,14 +673,12 @@ pub(super) async fn run(
         tracing::warn!("Voice tool cleanup timed out; ordinary orphan recovery remains active");
     }
     let tokens_settled = !confirmed || super::responses::settle(&state, &mut call).await.is_ok();
-    if let Transport::Grok(grok) = &mut socket {
-        for event in grok.take_pending() {
-            if event["type"] == "nyx.transcript"
-                && let Ok(segments) = coordinator.transcripts.ingest(&event, elapsed(&call))
-            {
-                for segment in segments {
-                    coordinator.checkpoints.insert(segment.id.clone(), segment);
-                }
+    for event in socket.pending() {
+        if event["type"] == "nyx.transcript"
+            && let Ok(segments) = coordinator.transcripts.ingest(&event, elapsed(&call))
+        {
+            for segment in segments {
+                coordinator.checkpoints.insert(segment.id.clone(), segment);
             }
         }
     }
@@ -832,7 +783,7 @@ async fn active(
                 c.hangup_playback_lag.observe_session(call);
                 if call.end_requested {return Ok(requested_end_reason(call))};
                 if Utc::now()>=call.deadline {return Ok("time_limit")};
-                if let Transport::Grok(grok) = socket { measured_usage(state, call, grok.measured_ms()).await?; }
+                if let Some(sample)=socket.sample(call.measured_ms){record_usage(state,call,sample).await?;}
                 if Utc::now()-last_authority>=Duration::seconds(5) {
                     if let Err(error) = Box::pin(super::client_key::revalidate(&state.db,call)).await {
                         if crate::services::voice::client_key::permanent_authority_failure(&error) {
@@ -923,35 +874,13 @@ async fn active(
 }
 
 async fn usage(state: &AppState, call: &mut VoiceSession, event: &Value) -> AppResult<()> {
-    let raw = event["_nyx_usage_seconds"]
-        .as_str()
-        .ok_or(AppError::VoiceProviderUnavailable)?;
-    let observed = openai::completed_seconds(raw)?
-        .min(1800)
-        .max(call.observed_seconds);
-    *call = session::write(
-        &state.db,
-        call,
-        doc! {"observed_seconds":observed,"provider_seconds":raw},
-    )
-    .await?;
-    checkpoint_windows(state, call, observed).await
+    let sample = Usage::reported(event, call.observed_seconds)?;
+    record_usage(state, call, sample).await
 }
 
-async fn measured_usage(
-    state: &AppState,
-    call: &mut VoiceSession,
-    milliseconds: i64,
-) -> AppResult<()> {
-    let milliseconds = milliseconds.max(call.measured_ms).min(1_800_000);
-    let observed = milliseconds / 1000;
-    *call = session::write(
-        &state.db,
-        call,
-        doc! {"measured_ms":milliseconds,"observed_seconds":observed,"usage_source":"server_clock"},
-    )
-    .await?;
-    checkpoint_windows(state, call, observed).await
+async fn record_usage(state: &AppState, call: &mut VoiceSession, sample: Usage) -> AppResult<()> {
+    *call = session::write(&state.db, call, sample.fields).await?;
+    checkpoint_windows(state, call, sample.seconds).await
 }
 async fn checkpoint_windows(state: &AppState, call: &VoiceSession, observed: i64) -> AppResult<()> {
     let windows: Vec<crate::models::assistant_voice::VoiceWindow> = state
@@ -1004,15 +933,14 @@ async fn drain_close(
     call: &mut VoiceSession,
     socket: &mut Transport,
 ) -> AppResult<bool> {
-    if let Transport::Grok(grok) = socket {
-        let closed = grok.close().await.is_ok();
-        measured_usage(state, call, grok.measured_ms()).await?;
-        return Ok(closed);
+    match socket.begin_close(call).await? {
+        Close::Measured(confirmed, sample) => {
+            record_usage(state, call, sample).await?;
+            return Ok(confirmed);
+        }
+        Close::Confirmed => return Ok(true),
+        Close::Drain => {}
     }
-    if call.final_usage_confirmed {
-        return Ok(true);
-    }
-    socket.send(json!({"type":"session.close"})).await?;
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         Box::pin(async {
@@ -1121,15 +1049,13 @@ async fn segment_ready(
     if call.client_key.is_none()
         && let Some(hangup) = Hangup::from_speech(&segment, tokio::time::Instant::now())
     {
-        if let Transport::Grok(grok) = socket {
-            if !grok.accept_input(&segment).await? {
+        match socket.input(&segment).await? {
+            Input::Rejected => return Ok(()),
+            Input::Accepted => {
+                c.hangup = Some(hangup);
                 return Ok(());
             }
-            socket
-                .send(json!({"type":"nyx.input.accepted","id":segment.id}))
-                .await?;
-            c.hangup = Some(hangup);
-            return Ok(());
+            Input::CheckEcho => {}
         }
         if !super::control::possible_echo(
             &segment,
@@ -1238,15 +1164,8 @@ async fn segment_ready(
         if call.responses.model().is_some() {
             return Ok(());
         }
-        if let Transport::Grok(grok) = socket
-            && !grok.accept_input(&segment).await?
-        {
+        if matches!(socket.input(&segment).await?, Input::Rejected) {
             return Ok(());
-        }
-        if socket.is_grok() {
-            socket
-                .send(json!({"type":"nyx.input.accepted","id":segment.id}))
-                .await?;
         }
         c.sealed.push_back(segment);
         while c.sealed.len() > 32 {
@@ -1732,7 +1651,7 @@ pub async fn recover(state: &AppState) -> AppResult<()> {
             continue;
         }
 
-        if call.protocol == Some(crate::models::downstream_service::VoiceProtocol::XaiRealtime) {
+        if transport::local_relay(call.protocol) {
             // Grok's relay socket is process-local and cannot be resumed.
             settle_windows(state, &call, false).await?;
             call = session::write(&state.db, &call, doc! {"billing_finalized":true}).await?;
