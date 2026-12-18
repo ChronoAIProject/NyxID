@@ -294,6 +294,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         created_by: "user".into(),
         model,
         model_choice: None,
+        reasoning_effort: None,
         owner_model_route: None,
         guest_model_notices: Default::default(),
         guest_approval_refusals: Default::default(),
@@ -1027,6 +1028,7 @@ async fn create_thread_with_kind(
             )
             .to_owned()
         }),
+        reasoning_effort: agent.reasoning_effort.clone(),
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,
@@ -1760,6 +1762,10 @@ async fn create_specialist_inner(
                 .to_owned()
             }
         }),
+        reasoning_effort: nyxbot
+            .as_ref()
+            .filter(|a| a.model == model)
+            .and_then(|a| a.reasoning_effort.clone()),
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
@@ -1795,6 +1801,9 @@ async fn create_specialist_inner(
     // its first thread or a credential. The initial task uses that thread.
     if let Some(model) = selected_model {
         let policy = validate_agent_model(db, actor, &agent, model).await?;
+        if agent.model != model {
+            agent.reasoning_effort = None;
+        }
         agent.model = model_policy::legacy_default(model).to_owned();
         agent.model_choice = policy.then(|| model.to_owned());
     }
@@ -1954,6 +1963,7 @@ pub async fn update_agent(
         id,
         AgentPatch {
             name,
+            reasoning: Default::default(),
             description,
             style,
             policy: AgentPolicy::default(),
@@ -1964,6 +1974,7 @@ pub async fn update_agent(
 }
 
 pub struct AgentPatch<'a> {
+    pub(crate) reasoning: super::assistant_nyxagent_model_cache::ReasoningPatch,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
     pub style: AgentStyle<'a>,
@@ -1989,13 +2000,15 @@ pub(crate) async fn patch_subagent(
 ) -> AppResult<AssistantAgent> {
     let owner = audit_actor.user_id.as_str();
     let AgentPatch {
+        reasoning,
         name,
         description,
         style,
         policy,
         checking_notice,
     } = patch;
-    let policy_change = policy.model.is_some() || policy.access_mode_override.is_some();
+    let model_edit = policy.model.is_some() || reasoning.effort.is_some();
+    let policy_change = model_edit || policy.access_mode_override.is_some();
     let current = agent(db, owner, id).await?;
     let manager = match super::org_agent_service::require_maintain(db, owner, &current).await {
         Ok(()) => None,
@@ -2123,6 +2136,32 @@ pub(crate) async fn patch_subagent(
             super::assistant_model_policy::legacy_default(model),
         );
     }
+    let mut filter = doc! {"_id":id,"user_id":owner,"destroyed_at":null};
+    if model_edit {
+        if policy.model.is_none() {
+            model_policy_enabled = model_policy::active(db, actor).await?;
+        }
+        let previous = model_policy::preference(
+            &current.model,
+            current.model_choice.as_deref(),
+            model_policy_enabled,
+            false,
+        );
+        let model = policy.model.unwrap_or(previous);
+        if policy.model.is_none() && matches!(reasoning.effort, Some(Some(_))) {
+            validate_agent_model(db, actor, &current, model).await?;
+        }
+        let effort = reasoning.selection(
+            model,
+            model != previous,
+            current.reasoning_effort.as_deref(),
+        )?;
+        set.insert("reasoning_effort", effort);
+        filter.extend(
+            doc! {"model":&current.model, "model_choice":current.model_choice.as_deref(),
+            "reasoning_effort":current.reasoning_effort.as_deref()},
+        );
+    }
     match policy.access_mode_override {
         Some(Some(mode)) => {
             set.insert(
@@ -2177,12 +2216,10 @@ pub(crate) async fn patch_subagent(
     }
     let shared_manager = manager.is_some();
     let updated = if let Some(mut session) = grant_session {
+        filter.insert("kind", "specialist");
         let updated = db
             .collection::<AssistantAgent>(AGENTS)
-            .find_one_and_update(
-                doc! {"_id": id, "user_id": owner, "kind": "specialist", "destroyed_at": null},
-                update,
-            )
+            .find_one_and_update(filter, update)
             .return_document(ReturnDocument::After)
             .session(&mut session)
             .await?
@@ -2216,15 +2253,9 @@ pub(crate) async fn patch_subagent(
         super::shared_agent_service::audit(db, actor, &updated, change_kind).await;
         updated
     } else {
-        super::org_agent_service::update_maintained(
-            db,
-            actor,
-            &current,
-            doc! {"_id":id,"user_id":owner,"destroyed_at":null},
-            update,
-        )
-        .await?
-        .ok_or_else(not_found)?
+        super::org_agent_service::update_maintained(db, actor, &current, filter, update)
+            .await?
+            .ok_or_else(not_found)?
     };
     if !shared_manager {
         // A cosmetic avatar change is not an owner setup action: it must not
@@ -2279,6 +2310,7 @@ pub async fn set_agent_policy(
         id,
         AgentPatch {
             name: None,
+            reasoning: Default::default(),
             description: None,
             style: AgentStyle::default(),
             policy,
@@ -2307,6 +2339,18 @@ async fn audit_agent_policy(
         model_policy_enabled,
         false,
     );
+    if current.reasoning_effort != updated.reasoning_effort {
+        let _ = audit_service::log_actor_event(
+            db.clone(),
+            actor,
+            "assistant_reasoning_changed",
+            Some(
+                serde_json::json!({"scope":"agent","agent_id":updated.id,"owner_id":updated.user_id,
+                "old":current.reasoning_effort,"new":updated.reasoning_effort}),
+            ),
+        )
+        .await;
+    }
     if before != after {
         let _ = audit_service::log_actor_event(
             db.clone(),
@@ -3293,6 +3337,7 @@ pub struct AgentSummary {
     pub created_by: String,
     /// NyxAgent model for new threads.
     pub model: String,
+    pub reasoning_effort: Option<String>,
     pub model_unavailable: bool,
     /// The agent's own access mode; absent follows the owner's workspace mode.
     pub access_mode_override: Option<crate::models::assistant_settings::AccessMode>,
@@ -4007,6 +4052,7 @@ pub(crate) async fn summaries_for_agents(
             specialty: agent.specialty.clone(),
             created_by: agent.created_by.clone(),
             model: public_model.clone(),
+            reasoning_effort: agent.reasoning_effort.clone(),
             model_unavailable: agent.model.starts_with("nyxid/") && public_model.is_empty(),
             access_mode_override: agent.access_mode_override,
             channel_checking_notice: agent.channel_checking_notice,

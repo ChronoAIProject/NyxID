@@ -198,6 +198,22 @@ it("shows the inherited specialist model and sends an explicit change from it", 
   await waitFor(() => expect(onSend).toHaveBeenCalledWith("Answer quickly", undefined, "nyxagent/chat"));
 });
 
+it("applies reasoning before admitting the first text turn", async () => {
+  const user = userEvent.setup({ skipHover: true });
+  const change = vi.spyOn(nyxBotApi, "changeModel").mockResolvedValue({} as never);
+  client.setQueryData(nyxBotQueryKeys.models("owner"), [
+    { id: "nyxagent/chat", label: "Default model", available: true, default_reasoning_effort: "medium", supported_reasoning_efforts: ["medium", "low"] },
+  ]);
+  emptyChat("owner");
+  await user.click(await screen.findByRole("button", { name: /Model and permissions/ }));
+  await user.click(await screen.findByRole("menuitem", { name: /Reasoning Medium/ }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Low" }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hello" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onSend).toHaveBeenCalledWith("Hello", { conversationId: id, attachmentIds: [] }, undefined));
+  expect(change).toHaveBeenCalledWith(id, "nyxagent/chat", "low");
+});
+
 it("applies the selected model to an upload draft before sending and blocks duplicate submission", async () => {
   let complete!: () => void;
   const gate = new Promise<void>((resolve) => {

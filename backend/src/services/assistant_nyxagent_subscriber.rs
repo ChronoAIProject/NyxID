@@ -1570,7 +1570,14 @@ async fn recover_window(
                 .map_err(|_| TurnError::internal("first_byte_timeout", "first_byte"))?
                 .map_err(|_| TurnError::internal("invalid_stream", "upstream_response"))?;
                 let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let code = upstream_error_code(status, &value);
+                let code = Box::pin(response_refusal_code(
+                    state,
+                    row,
+                    input.body["reasoning"]["effort"].as_str(),
+                    status,
+                    &value,
+                ))
+                .await;
                 if let Some(expiry) = source_expiry {
                     if first_channel_refusal && status == 503 && code == "capacity_exceeded" {
                         let started = active

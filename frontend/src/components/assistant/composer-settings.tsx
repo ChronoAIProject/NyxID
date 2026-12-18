@@ -33,6 +33,7 @@ import {
 } from "@/lib/assistant/nyxbot-labels";
 import type { NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 import { modelOptions } from "./nyxbot-access-controls";
+import { reasoningOptions } from "./reasoning-options";
 
 const MODES: readonly NyxAgentAccessMode[] = [
   "autopilot",
@@ -45,6 +46,8 @@ export function ComposerSettings({
   conversationId,
   agentId,
   model,
+  reasoningEffort,
+  onDraftEffortChange,
   onDraftModelChange,
   ownPicker,
   agentOverride,
@@ -55,6 +58,8 @@ export function ComposerSettings({
   readonly conversationId?: string;
   readonly agentId?: string;
   readonly model: string;
+  readonly reasoningEffort?: string | null;
+  readonly onDraftEffortChange?: (value: string | null) => void;
   readonly onDraftModelChange: (model: string) => void;
   readonly ownPicker?: readonly [boolean, (open: boolean) => void];
   readonly agentOverride?: NyxAgentAccessMode | null;
@@ -85,6 +90,7 @@ export function ComposerSettings({
   const pickerModel = modelPolicy && thinking ? "auto" : model;
   const options = modelOptions(models.data, pickerModel);
   const selected = options.find((row) => row.id === model);
+  const reasoning = reasoningOptions(selected, reasoningEffort);
   const name = model.startsWith("nyxid/own-") && !models.data?.some(m=>m.id===model) ? translateUi("Check your model key") : model ? modelDisplayName(selected ?? { id: model, label: model }) : "Model unavailable";
   const mode = agentOverride ?? settings.data?.access_mode;
   const accessLabel = mode ? ACCESS_MODE_LABEL[mode] : "Permissions";
@@ -96,14 +102,15 @@ export function ComposerSettings({
   const permissionsLocked =
     active || Boolean(agentOverride) || changePermissions.isPending || !settings.data;
 
-  function selectModel(next: string) {
-    if (next === model) return;
+  function selectModel(next: string, effort?: string | null) {
+    if (next === model && (effort === undefined || effort === reasoningEffort)) return;
     if (!conversationId) {
-      onDraftModelChange(next);
+      if (effort === undefined) onDraftModelChange(next);
+      else onDraftEffortChange?.(effort);
       return;
     }
     void changeModel
-      .mutateAsync({ conversationId, model: next })
+      .mutateAsync({ conversationId, model: next, reasoningEffort: effort })
       .catch((error: unknown) => {
         toast.error(
           translateErrorMessage(error instanceof Error
@@ -178,16 +185,26 @@ export function ComposerSettings({
         {!advancedControls && <DropdownMenuSeparator className="my-0.5" />}
         {advancedControls && (
           <>
-            <DropdownMenuItem
-              disabled
-              className="min-h-8 px-2"
-              title={translateUi("NyxAgent does not expose configurable reasoning effort yet.")}
-            >
-              <span className="flex-1">{translateUi("Reasoning")}</span>
-              <span className="text-muted-foreground">{translateUi("Unavailable")}</span>
-              <ChevronRight aria-hidden />
-            </DropdownMenuItem>
-            <DropdownMenuSeparator className="my-0.5" />
+            {reasoning && <>
+              {reasoning.readOnly ? (
+                <DropdownMenuItem disabled className="min-h-8 px-2">
+                  <span className="flex-1">{translateUi("Reasoning")}</span>
+                  <span className="min-w-0 truncate text-muted-foreground">{reasoning.summary}</span>
+                </DropdownMenuItem>
+              ) : (
+                <SettingsSection label={translateUi("Reasoning")} value={reasoning.summary}>
+                  {reasoning.options.map(({ value, label }) => (
+                    <DropdownMenuItem key={value ?? ""} role="menuitemradio"
+                      aria-checked={reasoning.choice === value} disabled={modelLocked}
+                      onSelect={() => selectModel(model, value)} className="min-h-8 px-2">
+                      <span className="min-w-0 flex-1 break-words">{label}</span>
+                      {reasoning.choice === value && <Check aria-hidden className="shrink-0" />}
+                    </DropdownMenuItem>
+                  ))}
+                </SettingsSection>
+              )}
+              <DropdownMenuSeparator className="my-0.5" />
+            </>}
             <SettingsSection label={translateUi("Model")} value={name}>
               {options.map((row) => (
                 <DropdownMenuItem

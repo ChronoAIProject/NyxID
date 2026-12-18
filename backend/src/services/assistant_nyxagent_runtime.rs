@@ -2048,6 +2048,59 @@ pub(crate) fn upstream_error_code(status: u16, envelope: &Value) -> &str {
     ""
 }
 
+/// NyxAgent uses the generic invalid_request envelope for a policy change.
+/// Never persist or reflect its message (which includes the upstream list).
+async fn response_refusal_code<'a>(
+    state: &AppState,
+    row: &AssistantConversation,
+    effort: Option<&str>,
+    status: u16,
+    envelope: &'a Value,
+) -> &'a str {
+    let code = upstream_error_code(status, envelope);
+    if status != 400
+        || code != "invalid_request"
+        || !envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.starts_with("Unsupported reasoning.effort for this profile.")
+            })
+    {
+        return code;
+    }
+    let Some(effort) = effort else { return code };
+    super::assistant_nyxagent_model_cache::MODELS
+        .lock()
+        .await
+        .remove(&format!("{}:{}", state.db.name(), row.user_id));
+    if let Ok(filter) =
+        engine::WorkerFence::matching(row, doc! {"reasoning_effort":effort, "model":&row.model})
+        && let Ok(result) = state
+            .db
+            .collection::<AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .update_one(filter, doc! {"$unset":{"reasoning_effort":""}})
+            .await
+        && result.modified_count == 1
+    {
+        super::audit_service::log_async(
+            state.db.clone(),
+            Some(row.user_id.clone()),
+            "assistant_reasoning_changed".into(),
+            Some(
+                json!({"scope":"conversation","conversation_id":row.id,"agent_id":row.agent_id,
+                    "old":effort,"new":null,"reason":"upstream_rejected"}),
+            ),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    "model_unavailable"
+}
+
 fn post_refusal(status: u16, code: &str, request_id: Option<String>) -> TurnError {
     let category = if engine::admission_refusal(status, code) {
         "capacity_exceeded"
@@ -3067,6 +3120,41 @@ async fn execute_turn_inner(
         );
     }
 
+    // Resolve once for this turn, before any continuation or refusal retries.
+    // Sealed requests already contain their selection on recovery.
+    let effort = if let Some(choice) = row
+        .reasoning_effort
+        .as_deref()
+        .filter(|_| engine::valid_legacy_model(&row.model))
+    {
+        use super::assistant_nyxagent_model_cache as profiles;
+        let destination = turn
+            .restart_admission
+            .as_deref()
+            .and_then(|a| a.reattach.as_ref())
+            .map(|d| contract::NyxAgentDestination(d.destination_hash.clone()));
+        let models = Box::pin(profiles::load(
+            &state.db,
+            &row.user_id,
+            request(
+                state,
+                egress,
+                authority,
+                credential,
+                "GET",
+                "v1/models?include_capabilities=true",
+                None,
+                None,
+                destination,
+                policy,
+            ),
+        ))
+        .await
+        .unwrap_or_default();
+        profiles::supported(&models, &row.model, choice)
+    } else {
+        None
+    };
     let mut continuations =
         crate::services::assistant_continuation::Continuations::new(if row.guest_model_setup {
             0
@@ -3260,6 +3348,9 @@ async fn execute_turn_inner(
                 continuations.count == 0 || binding.is_none(),
             );
             let mut body = engine::upstream_body(&row.model, &input, binding.as_deref(), &prompt);
+            if let Some(effort) = effort {
+                body["reasoning"] = json!({"effort":effort});
+            }
             if let Some(fact) = &handoff_fact {
                 body["instructions"] = json!(format!("{prompt}\n\n{fact}"));
             }
@@ -3596,7 +3687,7 @@ async fn execute_turn_inner(
             .map_err(|_| TurnError::internal("first_byte_timeout", "first_byte"))?
             .map_err(|_| TurnError::internal("invalid_stream", "upstream_response"))?;
             let envelope: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let code = upstream_error_code(status, &envelope);
+            let code = Box::pin(response_refusal_code(state, row, effort, status, &envelope)).await;
             attempt.upstream_code = TurnError::new(code).upstream_code;
             let exact_capacity = status == 503 && code == "capacity_exceeded";
             if code == "image_input_unsupported" {

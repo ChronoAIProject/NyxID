@@ -625,7 +625,7 @@ turn runs or its target profile is unavailable.
 
 The `assistant:model-controls` feature flag defaults off. Enable it through the
 existing platform-admin user or cohort overrides for internal users. Flagged
-users see **Reasoning**, **Model**, and **Permissions**, without the Thinking
+users see **Model**, **Permissions**, and **Reasoning** when advertised, without the Thinking
 toggle, and their trigger shows the current model name. The agent-details model selector uses the same flag. This is a UI
 rollout flag; it does not change the model-selection API's authorization.
 
@@ -770,9 +770,11 @@ uploads keep Send disabled. Clearing the draft restores Voice. An active turn
 keeps Stop available, and an active voice call retains its in-composer call controls.
 The menu is bounded by the viewport and scrolls long model lists.
 
-For flagged users, the Reasoning row is visible but marked **Unavailable** and
-is not selectable: the checked-in NyxAgent turn contract has no
-supported effort field. Do not infer supported effort levels from model names.
+The advanced composer and agent profile use the selected model's
+[reasoning capabilities](08-nyxagent-engine.md#reasoning-effort). A single
+effort is read-only. With multiple efforts the picker marks the default,
+checks the saved choice and offers a return to the model default. Unknown
+effort names appear verbatim. The composer locks the choice during a turn.
 
 ### Input rules
 

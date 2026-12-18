@@ -165,6 +165,14 @@ fn channel_bot_notice_preserves_unicode_display_and_prefers_username() {
 fn upstream_body_is_exact_closed_contract_and_never_injects_history_as_input() {
     let body = upstream_body(DEFAULT_MODEL, "new question", Some("conv_id"), "recap");
     assert_eq!(
+        serde_json::to_vec(&body).unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "model": DEFAULT_MODEL, "input": "new question", "stream": true, "store": true,
+            "instructions": "recap", "conversation": "conv_id",
+        }))
+        .unwrap()
+    );
+    assert_eq!(
         body,
         json!({
             "input": "new question",
@@ -1734,6 +1742,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         artifact_head: None,
         collaboration: None,
         model_choice: None,
+        reasoning_effort: None,
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,

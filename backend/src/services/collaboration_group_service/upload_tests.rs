@@ -401,6 +401,7 @@ async fn collaboration_guest_worker_obeys_image_modality_capability_and_expiry()
                         id: row.model.clone(),
                         label: "Text-only model".into(),
                         inference_credential: None,
+                        reasoning: None,
                         available: true,
                         description: None,
                         input_modalities: Some(vec!["text".into()]),

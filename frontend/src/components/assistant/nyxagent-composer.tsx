@@ -20,6 +20,7 @@ import { useNyxAgentModels } from "@/hooks/use-nyxbot-agents";
 import { modelCannotViewImages } from "@/lib/assistant/nyxbot-labels";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
 import { ComposerSettings } from "./composer-settings";
+import { createUploadDraft } from "@/lib/assistant/uploads";
 import { ComposerConnectionChip, ComposerConnectionPicker } from "./composer-connection-picker";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { composerConnectionUnavailableReason, formatComposerConnectionReason } from "@/lib/assistant/composer-connection";
@@ -32,6 +33,7 @@ type Props = Omit<UploadProps, "onSend"> & {
   readonly emptyChat?: boolean;
   readonly conversation?: NyxAgentConversation;
   readonly agentModel?: string;
+  readonly agentReasoningEffort?: string | null;
   readonly creditAgent?: string;
   readonly agentId?: string;
   readonly agentOverride?: NyxAgentAccessMode | null;
@@ -68,13 +70,20 @@ function ModelHint({ person, onOpen }: { person: string; onOpen: () => void }) {
 }
 
 /** Key by person + thread: pending guidance must never move with navigation. */
-export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentId, creditAgent, agentOverride, onVoiceSettings, ...props }: Props) {
+export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentReasoningEffort, agentId, creditAgent, agentOverride, onVoiceSettings, ...props }: Props) {
   useUiTranslation();
   const ownPicker = useState(false);
   const [draftModel, setDraftModel] = useState<string>();
+  const [draftEffort, setDraftEffort] = useState<string | null>();
+  const reasoningEffort = conversation ? conversation.reasoning_effort
+    : draftEffort === undefined ? agentReasoningEffort : draftEffort;
   const models = useNyxAgentModels(true, { conversationId: conversation?.id, agentId });
   const policy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
   const selectedModel = conversation?.model ?? draftModel ?? agentModel ?? (policy ? "auto" : "nyxagent/chat");
+  function applyDraftModel(id: string) {
+    return draftEffort === undefined ? nyxBotApi.changeModel(id, selectedModel)
+      : nyxBotApi.changeModel(id, selectedModel, draftEffort);
+  }
   const threadCredit = useContext(CreditContext);
   const draft = useCreditNotice(creditAgent, undefined, selectedModel, props.active);
   const cannotViewImages = modelCannotViewImages(models.data?.find((model) => model.id === selectedModel));
@@ -232,7 +241,14 @@ export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentId,
       conversationId={conversation?.id}
       agentId={agentId}
       model={selectedModel}
-      onDraftModelChange={setDraftModel}
+      reasoningEffort={reasoningEffort}
+      onDraftEffortChange={setDraftEffort}
+      onDraftModelChange={next => {
+        setDraftModel(next);
+        if (reasoningEffort && !models.data?.find(row => row.id === next)?.supported_reasoning_efforts?.includes(reasoningEffort)) {
+          setDraftEffort(null);
+        }
+      }}
       agentOverride={agentOverride}
       active={props.active || props.sending || submitting}
       disabled={props.disabled}
@@ -241,7 +257,9 @@ export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentId,
     attachmentMenuItems={<DropdownMenuItem disabled={connectionLocked} onSelect={() => openConnectionPicker("attachment")}>
       <Link2 aria-hidden className="size-4" />{translateUi("Use a connection")}</DropdownMenuItem>}
     onVoice={props.onVoice && !connectionId ? async (id, preparation) => {
-      if (!conversation && draftModel) await nyxBotApi.changeModel(id, draftModel);
+      if (!conversation && (draftModel || draftEffort !== undefined)) {
+        await applyDraftModel(id);
+      }
       await props.onVoice!(id, preparation);
     } : undefined}
     allowActiveInput={canSteer}
@@ -283,13 +301,16 @@ export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentId,
       if (!props.active) {
         checkConnection();
         setNotice(undefined);
-        // Uploads already created a persisted draft; apply its selection before admission.
-        if (!conversation && uploads?.conversationId && draftModel) {
+        // Reuse the upload draft so the first turn sees the same atomic PATCH.
+        if (!conversation && ((uploads?.conversationId && draftModel) || draftEffort !== undefined)) {
           if (busy.current) throw new Error("Wait for the current request.");
           busy.current = true;
           setSubmitting(true);
           try {
-            await nyxBotApi.changeModel(uploads.conversationId, draftModel);
+            const id = uploads?.conversationId ?? await createUploadDraft(agentId);
+            checkConnection();
+            await applyDraftModel(id);
+            uploads ??= { conversationId: id, attachmentIds: [] };
           } catch (error) {
             toast.error(translateErrorMessage(error instanceof Error ? error.message : "Could not change the model."));
             throw error;

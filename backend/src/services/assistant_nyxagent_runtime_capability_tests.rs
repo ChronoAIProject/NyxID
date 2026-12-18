@@ -375,6 +375,7 @@ async fn image_planning_reuses_owner_model_metadata_on_transports_without_discov
                 id: engine::DEFAULT_MODEL.into(),
                 label: "Text model".into(),
                 inference_credential: None,
+                reasoning: None,
                 available: true,
                 description: None,
                 input_modalities: Some(vec!["text".into()]),

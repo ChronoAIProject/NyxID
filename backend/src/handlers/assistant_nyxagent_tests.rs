@@ -380,6 +380,10 @@ async fn setup_options_with_tool_gate(
                     }
                     sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
+                    if failure == Some("effort_rejected") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"invalid_request",
+                            "message":"Unsupported reasoning.effort for this profile. Choose one of: low."}}))).into_response();
+                    }
                     if matches!(failure, Some("handoff_completed" | "handoff_cancelled")) {
                         let row = engine::list(&image_state.db, OWNER, 1, None, None).await.unwrap().remove(0);
                         engine::machine_handoff(&image_state.db, &row, "Lab", true).await.unwrap();
@@ -5382,6 +5386,60 @@ async fn http_turns_inherit_specialist_model_and_preserve_explicit_and_existing_
     server.abort();
 }
 
+async fn cache_reasoning_profile(state: &AppState, model: &str) {
+    let row = ModelInfo::parse(&json!({"id":model, "default_reasoning_effort":"low",
+        "supported_reasoning_efforts":["low","high"]}))
+    .unwrap();
+    MODELS.lock().await.insert(
+        format!("{}:{OWNER}", state.db.name()),
+        (std::time::Instant::now(), Some(vec![row])),
+    );
+}
+
+#[tokio::test]
+async fn reasoning_rejection_clears_only_the_thread_and_surfaces_model_unavailable() {
+    let (state, calls, server) = setup_script(None, Duration::ZERO, vec!["effort_rejected"]).await;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&state.db, OWNER)
+        .await
+        .unwrap();
+    cache_reasoning_profile(&state, engine::DEFAULT_MODEL).await;
+    let Json(saved) = crate::handlers::assistant_team::update_agent(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Path(agent.id.clone()),
+        Json(serde_json::from_value(json!({"reasoning_effort":"high"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["reasoning_effort"], "high");
+    let reply = run_turn_to_reply(&state).await;
+    assert_eq!(reply.error_code.as_deref(), Some("model_unavailable"));
+    let row = settled(&state).await;
+    assert!(row.reasoning_effort.is_none());
+    assert_eq!(
+        crate::services::assistant_team_service::agent(&state.db, OWNER, &agent.id)
+            .await
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    let _ = drain(
+        turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            conversation_turn(&row.id, "retry"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let calls = calls.lock().await;
+    assert_eq!(calls[0].body["reasoning"], json!({"effort":"high"}));
+    assert!(calls[1].body.get("reasoning").is_none());
+    server.abort();
+}
+
 /// The model selector validates against NyxAgent's live list, refuses busy
 /// threads, resets the context on a real change and audits who changed it.
 #[tokio::test]
@@ -5404,7 +5462,7 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-            {"id": "nyxagent/chat"}, {"id": "nyxagent/research"},
+            {"id": "nyxagent/chat", "default_reasoning_effort":"low","supported_reasoning_efforts":["low","high"]}, {"id": "nyxagent/research"},
             {"id": "nyxagent/retired", "available": false},
         ]})))
         .mount(&upstream)
@@ -5433,6 +5491,7 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
             Path(row.id.clone()),
             Json(ModelRequest {
                 model: model.into(),
+                reasoning_effort: None,
             }),
         )
     };
@@ -5458,7 +5517,40 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
         );
         assert_eq!(error.error_code(), 12103);
     }
+    let choose = |user: &str, effort: Option<&str>| {
+        change_model(
+            State(state.clone()),
+            test_auth_user(user),
+            Path(row.id.clone()),
+            Json(ModelRequest {
+                model: engine::DEFAULT_MODEL.into(),
+                reasoning_effort: Some(effort.map(str::to_owned)),
+            }),
+        )
+    };
+    assert!(matches!(
+        choose(OWNER, Some("unsupported")).await,
+        Err(AppError::AssistantModelUnavailable)
+    ));
+    assert!(
+        choose(&Uuid::new_v4().to_string(), Some("high"))
+            .await
+            .is_err()
+    );
+    let Json(selected) = choose(OWNER, Some("high")).await.unwrap();
+    assert_eq!(selected.reasoning_effort.as_deref(), Some("high"));
+    assert!(selected.context_reset_reason.is_none());
+    assert!(
+        choose(OWNER, None)
+            .await
+            .unwrap()
+            .0
+            .reasoning_effort
+            .is_none()
+    );
+    let _ = choose(OWNER, Some("high")).await.unwrap();
     let Json(updated) = change("nyxagent/research").await.unwrap();
+    assert!(updated.reasoning_effort.is_none());
     assert_eq!(updated.model, "nyxagent/research");
     let stored = engine::get(&state.db, OWNER, &row.id).await.unwrap();
     assert_eq!(stored.model, "nyxagent/research");
@@ -5470,6 +5562,14 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
     let logs = state
         .db
         .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    assert_eq!(
+        logs.count_documents(
+            doc! {"event_type":"assistant_reasoning_changed","event_data.conversation_id":&row.id}
+        )
+        .await
+        .unwrap(),
+        4
+    );
     let audit = logs
         .find_one(doc! {"event_type": "assistant_model_changed"})
         .await
@@ -5501,6 +5601,37 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
             .any(|row| row.id == "nyxagent/retired" && !row.available)
     );
     server.abort();
+}
+
+#[test]
+fn model_response_keeps_only_complete_reasoning_capabilities() {
+    let mut profile = json!({"id":"nyxagent/chat", "default_reasoning_effort":"high",
+        "supported_reasoning_efforts":["low","high","future"]});
+    let render = |profile: &Value| serde_json::to_value(model_response(profile).unwrap()).unwrap();
+    let row = render(&profile);
+    assert_eq!(row["default_reasoning_effort"], "high");
+    assert_eq!(
+        row["supported_reasoning_efforts"],
+        json!(["low", "high", "future"])
+    );
+    for invalid in [
+        json!([]),
+        json!(["low"]),
+        json!(["high", null]),
+        json!(["high", "high"]),
+    ] {
+        profile["supported_reasoning_efforts"] = invalid;
+        assert!(
+            render(&profile)
+                .get("supported_reasoning_efforts")
+                .is_none()
+        );
+    }
+    assert!(
+        render(&json!({"id":"nyxagent/chat"}))
+            .get("default_reasoning_effort")
+            .is_none()
+    );
 }
 
 #[test]
