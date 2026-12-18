@@ -212,18 +212,15 @@ impl SmsAdapter {
     pub async fn send(
         &self,
         http: &reqwest::Client,
-        b: &crate::models::channel_adapter::Binding,
+        request: PreparedSms<'_>,
         key: &str,
-        to: &str,
-        text: &str,
-        callback: &str,
     ) -> Result<SmsAccepted, SmsFailure> {
-        if b.profile != self.0 {
+        if request.binding.profile != self.0 {
             return Err(SmsFailure::Rejected(
                 AppError::ChannelPlatformSendUnsupported,
             ));
         }
-        send_sms(http, b, key, to, text, callback).await
+        request.dispatch(http, key, None).await
     }
 }
 impl RelayAdapter {
@@ -327,16 +324,119 @@ pub fn sms_payload(
     }
 }
 
-pub async fn send_sms(
-    http: &reqwest::Client,
-    binding: &crate::models::channel_adapter::Binding,
-    key: &str,
-    to: &str,
-    text: &str,
-    callback: &str,
-) -> Result<SmsAccepted, SmsFailure> {
-    send_sms_at(http, binding, key, to, text, callback, None).await
+/// The two authority checks borrow these exact bytes. Only dispatch receives the live key.
+pub struct PreparedSms<'a> {
+    binding: &'a crate::models::channel_adapter::Binding,
+    path: String,
+    payload: Vec<u8>,
 }
+
+impl<'a> PreparedSms<'a> {
+    pub(super) fn new(
+        b: &'a crate::models::channel_adapter::Binding,
+        to: &str,
+        text: &str,
+        callback: &str,
+    ) -> AppResult<Self> {
+        let payload = sms_payload(b, to, text, callback)?;
+        let path = if b.profile == Profile::TelnyxSms {
+            "/v2/messages".into()
+        } else {
+            format!("/2010-04-01/Accounts/{}/Messages.json", b.account_id)
+        };
+        Ok(Self {
+            binding: b,
+            path,
+            payload,
+        })
+    }
+    pub(super) fn authorization(&self) -> (&str, &[u8]) {
+        (&self.path, &self.payload)
+    }
+    pub(super) async fn dispatch(
+        self,
+        http: &reqwest::Client,
+        key: &str,
+        test_origin: Option<&str>,
+    ) -> Result<SmsAccepted, SmsFailure> {
+        let Self {
+            binding: b,
+            path,
+            payload,
+        } = self;
+        let origin = if test_origin.is_some() {
+            origin(b.profile, test_origin)
+        } else {
+            binding_origin(b)
+        }
+        .map_err(SmsFailure::Rejected)?;
+        let request = if b.profile == Profile::TelnyxSms {
+            http.post(provider_url(b.profile, &origin, &path).map_err(SmsFailure::Rejected)?)
+                .bearer_auth(key)
+                .header("content-type", "application/json")
+                .body(payload)
+        } else {
+            let (sid, secret) =
+                protocol::twilio_key(key, &b.account_id).map_err(SmsFailure::Rejected)?;
+            // twilio_key requires the same canonical AC + 32 lowercase hex digits as the binding.
+            http.post(provider_url(b.profile, &origin, &path).map_err(SmsFailure::Rejected)?)
+                .basic_auth(sid.to_string(), Some(secret))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(payload)
+        };
+        let response = request
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|_| SmsFailure::Uncertain)?;
+        let status = response.status();
+        let bytes = bounded_response(response)
+            .await
+            .map_err(|_| SmsFailure::Uncertain)?;
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| SmsFailure::Uncertain)?;
+        if !status.is_success() {
+            // Only a complete documented rejection envelope proves no acceptance.
+            let rejection = status.is_client_error()
+                && status.as_u16() != 408
+                && if b.profile == Profile::TwilioSms {
+                    value.get("code").is_some_and(Value::is_number) && value.get("sid").is_none()
+                } else {
+                    value.get("errors").is_some_and(Value::is_array)
+                        && value.pointer("/data/id").is_none()
+                };
+            return Err(if rejection {
+                SmsFailure::Rejected(AppError::ChannelPlatformError(
+                    "SMS provider rejected the request".into(),
+                ))
+            } else {
+                SmsFailure::Uncertain
+            });
+        }
+        let (id, parts) = if b.profile == Profile::TelnyxSms {
+            (
+                value.pointer("/data/id").and_then(Value::as_str),
+                value.pointer("/data/parts").and_then(Value::as_i64),
+            )
+        } else {
+            (
+                value.get("sid").and_then(Value::as_str),
+                value
+                    .get("num_segments")
+                    .and_then(Value::as_str)
+                    .and_then(|n| n.parse().ok()),
+            )
+        };
+        Ok(SmsAccepted {
+            id: id
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .ok_or(SmsFailure::Uncertain)?
+                .into(),
+            parts: parts.filter(|n| (1..=16).contains(n)),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn send_sms_at(
     http: &reqwest::Client,
     b: &crate::models::channel_adapter::Binding,
@@ -346,76 +446,10 @@ pub(crate) async fn send_sms_at(
     callback: &str,
     test_origin: Option<&str>,
 ) -> Result<SmsAccepted, SmsFailure> {
-    let payload = sms_payload(b, to, text, callback).map_err(SmsFailure::Rejected)?;
-    let origin = if test_origin.is_some() {
-        origin(b.profile, test_origin)
-    } else {
-        binding_origin(b)
-    }
-    .map_err(SmsFailure::Rejected)?;
-    let request = if b.profile == Profile::TelnyxSms {
-        http.post(provider_url(b.profile, &origin, "/v2/messages").map_err(SmsFailure::Rejected)?)
-            .bearer_auth(key)
-            .header("content-type", "application/json")
-            .body(payload)
-    } else {
-        let (sid, secret) =
-            protocol::twilio_key(key, &b.account_id).map_err(SmsFailure::Rejected)?;
-        let path = format!("/2010-04-01/Accounts/{sid}/Messages.json");
-        http.post(provider_url(b.profile, &origin, &path).map_err(SmsFailure::Rejected)?)
-            .basic_auth(sid.to_string(), Some(secret))
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(payload)
-    };
-    let response = request
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
+    PreparedSms::new(b, to, text, callback)
+        .map_err(SmsFailure::Rejected)?
+        .dispatch(http, key, test_origin)
         .await
-        .map_err(|_| SmsFailure::Uncertain)?;
-    let status = response.status();
-    let bytes = bounded_response(response)
-        .await
-        .map_err(|_| SmsFailure::Uncertain)?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| SmsFailure::Uncertain)?;
-    if !status.is_success() {
-        // Only a complete documented rejection envelope proves no acceptance.
-        let rejection = status.is_client_error()
-            && status.as_u16() != 408
-            && if b.profile == Profile::TwilioSms {
-                value.get("code").is_some_and(Value::is_number) && value.get("sid").is_none()
-            } else {
-                value.get("errors").is_some_and(Value::is_array)
-                    && value.pointer("/data/id").is_none()
-            };
-        return Err(if rejection {
-            SmsFailure::Rejected(AppError::ChannelPlatformError(
-                "SMS provider rejected the request".into(),
-            ))
-        } else {
-            SmsFailure::Uncertain
-        });
-    }
-    let (id, parts) = if b.profile == Profile::TelnyxSms {
-        (
-            value.pointer("/data/id").and_then(Value::as_str),
-            value.pointer("/data/parts").and_then(Value::as_i64),
-        )
-    } else {
-        (
-            value.get("sid").and_then(Value::as_str),
-            value
-                .get("num_segments")
-                .and_then(Value::as_str)
-                .and_then(|n| n.parse().ok()),
-        )
-    };
-    Ok(SmsAccepted {
-        id: id
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or(SmsFailure::Uncertain)?
-            .into(),
-        parts: parts.filter(|n| (1..=16).contains(n)),
-    })
 }
 
 pub(crate) fn origin(p: Profile, fixture: Option<&str>) -> AppResult<String> {
