@@ -202,6 +202,9 @@ pub struct ProviderConfig {
     /// Generate an outbound nonce for each hosted OAuth2 authorization-code attempt.
     #[serde(default)]
     pub authorization_nonce_required: bool,
+    /// Opt-in hosted token-body scope; configured after provider compatibility verification.
+    #[serde(default)]
+    pub token_scope_required: bool,
 
     // --- Device code flow fields ---
     /// For device_code flow: the URL to request a device code (RFC 8628 step 1)
@@ -356,6 +359,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: true,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "admin".to_string(),
             revocation_seed_version: 1,
@@ -413,6 +417,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "admin".to_string(),
             revocation_seed_version: 0,

@@ -227,6 +227,7 @@ pub mod oauth_resource_service;
 pub mod oauth_revocation;
 pub mod oauth_service;
 pub(crate) mod oauth_state_record_service;
+pub mod oauth_token_scope;
 pub mod openapi_parser;
 pub mod openclaw_channel_service;
 pub mod operation_descriptor;

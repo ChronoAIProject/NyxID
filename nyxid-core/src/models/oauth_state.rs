@@ -40,6 +40,9 @@ pub struct OAuthState {
     pub launch_proof_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_callback: Option<PendingOAuthCallback>,
+    /// Exact scope selected for an opted-in token exchange; never reconstructed at callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_token_scope: Option<String>,
     pub code_verifier: Option<String>,
     /// Outbound provider authorization parameter; independent of popup correlation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +128,7 @@ mod tests {
             history_context: None,
             launch_proof_hash: None,
             pending_callback: None,
+            selected_token_scope: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),
@@ -170,6 +174,7 @@ mod tests {
             history_context: None,
             launch_proof_hash: None,
             pending_callback: None,
+            selected_token_scope: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),
@@ -208,6 +213,7 @@ mod tests {
             history_context: None,
             launch_proof_hash: None,
             pending_callback: None,
+            selected_token_scope: None,
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),
             provider_config_id: uuid::Uuid::new_v4().to_string(),

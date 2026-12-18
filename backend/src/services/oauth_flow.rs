@@ -369,6 +369,11 @@ pub async fn refresh_oauth_token(
         ("grant_type".to_string(), "refresh_token".to_string()),
         ("refresh_token".to_string(), refresh_token.to_string()),
     ]);
+    let selected_scope =
+        super::oauth_token_scope::refresh_scope(&provider, token.token_scopes.as_deref())?;
+    if let Some(scope) = selected_scope {
+        params.push(("scope".into(), scope.into()));
+    }
     method.append(&provider, &resolved, &mut params)?;
     // Legacy refresh preserves its historic form default.
     apply_token_resource(&provider, &mut params);
@@ -467,6 +472,7 @@ pub async fn refresh_oauth_token(
         },
     )
     .await?;
+    super::oauth_token_scope::validate_refreshed(&provider, selected_scope, token_data)?;
     let new_access_token = token_data["access_token"].as_str().ok_or_else(|| {
         AppError::Internal("Missing access_token in refresh response".to_string())
     })?;
@@ -671,6 +677,7 @@ mod tests {
             device_code_format: "rfc8628".to_string(),
             client_id_param_name: None,
             authorization_nonce_required: false,
+            token_scope_required: false,
             requires_gateway_url: false,
             created_by: "test".to_string(),
             revocation_seed_version: 0,
