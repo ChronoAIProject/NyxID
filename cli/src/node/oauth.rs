@@ -458,6 +458,31 @@ pub async fn refresh_token(
     client_id_param_name: Option<&str>,
     request_options: &OAuthRequestOptions,
 ) -> Result<TokenResponse> {
+    let req = refresh_request(
+        token_url,
+        client_id,
+        client_secret,
+        refresh_tok,
+        auth_method,
+        client_id_param_name,
+        request_options,
+    )?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| Error::Config(format!("Token refresh failed: {e}")))?;
+    refresh_response(resp).await
+}
+
+fn refresh_request(
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_tok: &str,
+    auth_method: &str,
+    client_id_param_name: Option<&str>,
+    request_options: &OAuthRequestOptions,
+) -> Result<reqwest::RequestBuilder> {
     let endpoint = ProviderEndpoint::new(token_url)?;
     let client_id_param_name = client_id_param_name.unwrap_or("client_id");
 
@@ -487,12 +512,10 @@ pub async fn refresh_token(
             req = request_options.encode(req, &form)?;
         }
     }
+    Ok(req)
+}
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| Error::Config(format!("Token refresh failed: {e}")))?;
-
+async fn refresh_response(resp: reqwest::Response) -> Result<TokenResponse> {
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -1295,6 +1318,40 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("Catalog returned 404"));
+    }
+
+    #[tokio::test]
+    async fn node_refresh_accepts_only_top_level_success() {
+        for (status, body, success) in [
+            (429, r#"{"error":"slow_down"}"#, false),
+            (503, "{}", false),
+            (400, r#"{"error":"invalid_grant"}"#, false),
+            (200, r#"{"access_token":"top"}"#, true),
+            (200, r#"{"code":0,"data":{"access_token":"nested"}}"#, false),
+            (200, "{}", false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(body_string(
+                    "grant_type=refresh_token&refresh_token=fixture&client_id=client",
+                ))
+                .respond_with(ResponseTemplate::new(status).set_body_raw(body, "application/json"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = refresh_token(
+                &format!("{}/token", server.uri()),
+                "client",
+                None,
+                "fixture",
+                "client_secret_post",
+                None,
+                &Default::default(),
+            )
+            .await;
+            assert_eq!(result.is_ok(), success);
+        }
     }
 
     #[tokio::test]
