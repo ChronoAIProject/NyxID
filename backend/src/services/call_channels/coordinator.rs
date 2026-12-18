@@ -709,13 +709,9 @@ async fn sms_turn(
     let reserved_parts = profiles::sms_parts(b.profile, &text)?;
     let send_id = uuid::Uuid::new_v4().to_string();
     let callback = format!("{}/sms-receipts/{send_id}", webhook_url(&state, &b));
-    let payload = profiles::sms_payload(&b, &s.from, &text, &callback)?;
-    let path = if b.profile == Profile::TelnyxSms {
-        "/v2/messages".into()
-    } else {
-        format!("/2010-04-01/Accounts/{}/Messages.json", b.account_id)
-    };
-    binding::authorize(&state, &b, &r, "POST", &path, Some(&payload)).await?;
+    let request = profiles::PreparedSms::new(&b, &s.from, &text, &callback)?;
+    let (path, payload) = request.authorization();
+    binding::authorize(&state, &b, &r, "POST", path, Some(payload)).await?;
     let mut meters = Vec::new();
     for part in 0..reserved_parts {
         match billing::reserve(&state, &b, &r, &format!("adapter-sms-out:{}:{part}", s.id)).await {
@@ -796,7 +792,7 @@ async fn sms_turn(
     }
     // Billing admission can wait; revalidate the full turn/connection/policy
     // after reservations and immediately before the irreversible provider POST.
-    let dispatch = sms_dispatch_authority(&state, &b, &s, &r.identity, &path, &payload).await;
+    let dispatch = sms_dispatch_authority(&state, &b, &s, &r.identity, path, payload).await;
     let live = match dispatch {
         Ok(live) => live,
         Err(error) => {
@@ -818,11 +814,8 @@ async fn sms_turn(
     match a
         .send(
             crate::services::proxy_service::no_redirect_http_client(),
-            &b,
+            request,
             &live.key,
-            &s.from,
-            &text,
-            &callback,
         )
         .await
     {
