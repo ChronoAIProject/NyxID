@@ -425,6 +425,22 @@ file/document IDs or tokens, not multi-segment path parameters.
 
 The spec is fetched through a hardened path with DNS pinning, 5MB response size limit, redirect policy, and 60-second caching. Specs may be JSON or YAML: JSON is parsed first and behaves as before; any other body is read as a single YAML 1.2 document (`yes`/`no` stay strings, integer response codes become string keys, anchors, aliases and `<<` merge keys expand) and must be a mapping with an `openapi`, `swagger`, or `asyncapi` field, so text or HTML pages are never taken for a spec. Expanded YAML is bounded separately from the response size (1,000,000 nodes, 10 MiB of text, 64 levels of nesting), which rejects alias bombs. At most four YAML documents are parsed at once per server; a request that waits more than 10 seconds for a slot is answered with 429, while JSON specs never wait. Failures report `Spec was not valid JSON or YAML: <reason>`. The manual `POST /services/{id}/discover-endpoints` route uses the same parser.
 
+For MCP, instance-mounted specs normally use a separate 60-second cache entry
+per owner. A URL under `/public/s/{slug}/` on the configured `BASE_URL`
+origin or a [configured API alias](DOMAIN_MIGRATION.md) serves anonymous content.
+Each server process shares up to 128 such entries across owners, keyed by the
+full fetch URL including its query. Concurrent loads of the same URL share a
+refresh. Each fetch uses the same hardened HTTP path and counts against the
+public proxy's per-IP and daily limits.
+
+MCP refreshes a public entry on the first request after ten minutes. On
+HTTP 429, a server error, a transport failure or an unusable response body,
+MCP logs a warning and serves the last usable copy for up to 24 hours from
+its successful load. It waits up to ten minutes before retrying, without
+extending that deadline. Other unsuccessful HTTP statuses invalidate the
+copy, including 404 when a public rule is disabled. Without a usable copy,
+the usual [mounted-spec fallback](#hosted-catalog-overlay-specs) applies.
+
 ### Connector image publication
 
 The compiled LinkedIn connector exposes `publish_image_attachment` to live,
