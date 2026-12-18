@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::url_validation::is_private_or_internal_ip;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::DownstreamService;
+
+mod public_specs;
+use public_specs::PublicSpecCache;
 
 const OPENAPI_PROBE_PATHS: &[&str] = &[
     "/openapi.json",
@@ -44,6 +47,12 @@ const MAX_CONCURRENT_YAML_PARSES: usize = 4;
 const YAML_PARSE_QUEUE_WAIT: Duration = Duration::from_secs(10);
 
 static SPEC_CACHE: LazyLock<DashMap<String, CachedSpecEntry>> = LazyLock::new(DashMap::new);
+static PUBLIC_SPEC_CACHE: OnceLock<PublicSpecCache> = OnceLock::new();
+
+pub(crate) fn configure_public_spec_cache(config: &crate::config::AppConfig) {
+    PUBLIC_SPEC_CACHE.get_or_init(|| PublicSpecCache::new(config));
+}
+
 static YAML_PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_YAML_PARSES)));
 #[derive(Clone)]
@@ -162,18 +171,20 @@ pub fn is_auto_discovered_asyncapi_spec_url(base_url: &str, spec_url: &str) -> b
 /// pinning, response-size limit, redirect policy, 60s cache). Returns the
 /// cached Arc, always as a JSON value.
 pub async fn fetch_spec_json(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_json_spec_internal(url, None).await?.value)
+    fetch_json_spec(url).await
 }
 
 /// Like [`fetch_spec_json`] but partitions the cache by `scope` (e.g. the
 /// owning `user_id`). Use this for user-supplied spec URLs so two users
 /// pointing at the same private URL don't share a cached payload.
 pub async fn fetch_spec_json_scoped(url: &str, scope: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_spec_with_size_scoped(url, scope).await?.value)
+    Ok(fetch_json_spec_internal(url, Some(scope), None)
+        .await?
+        .value)
 }
 
-pub(crate) async fn fetch_spec_with_size_scoped(url: &str, scope: &str) -> AppResult<FetchedSpec> {
-    fetch_json_spec_internal(url, Some(scope)).await
+pub(crate) async fn fetch_mcp_spec(url: &str, owner_id: &str) -> AppResult<FetchedSpec> {
+    fetch_json_spec_internal(url, Some(owner_id), PUBLIC_SPEC_CACHE.get()).await
 }
 
 pub async fn fetch_downstream_openapi_spec(
@@ -860,7 +871,7 @@ fn is_probe_url(base_url: &str, spec_url: &str, candidate_paths: &[&str]) -> boo
 }
 
 async fn fetch_json_spec(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_json_spec_internal(url, None).await?.value)
+    Ok(fetch_json_spec_internal(url, None, None).await?.value)
 }
 
 /// Build the DashMap cache key. Unscoped callers share the global URL-keyed
@@ -873,7 +884,11 @@ fn build_cache_key(url: &str, scope: Option<&str>) -> String {
     }
 }
 
-async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<FetchedSpec> {
+async fn fetch_json_spec_internal(
+    url: &str,
+    scope: Option<&str>,
+    public_cache: Option<&PublicSpecCache>,
+) -> AppResult<FetchedSpec> {
     if let Some(spec) = hosted_catalog_spec_for_url(url)? {
         let cache_key = build_cache_key(url, scope);
         if let Some(cached) = get_cached_spec(&cache_key) {
@@ -885,6 +900,19 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
     }
 
     let (url, client) = validate_spec_fetch_target(url)?;
+    fetch_remote_spec(url, client, scope, public_cache).await
+}
+
+async fn fetch_remote_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    scope: Option<&str>,
+    public_cache: Option<&PublicSpecCache>,
+) -> AppResult<FetchedSpec> {
+    if let Some(cache) = public_cache.filter(|cache| cache.matches(&url)) {
+        return cache.fetch(url, client).await;
+    }
+
     let cache_key = build_cache_key(url.as_ref(), scope);
     if let Some(spec) = get_cached_spec(&cache_key) {
         return Ok(spec);
@@ -893,7 +921,18 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
     // Pre-compute the redacted URL once -- validated targets strip userinfo
     // but query strings may still carry signed-URL secrets.
     let log_url = crate::services::url_validation::url_host_for_logs(url.as_ref());
-    let response = client
+    let response = request_spec(url, client, &log_url).await?;
+    let spec = read_spec_response(response, &log_url).await?;
+    cache_spec(&cache_key, spec.clone());
+    Ok(spec)
+}
+
+async fn request_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    log_url: &str,
+) -> AppResult<reqwest::Response> {
+    client
         .get(url)
         .timeout(SPEC_FETCH_TIMEOUT)
         .send()
@@ -904,8 +943,10 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
             }
             tracing::warn!(url = %log_url, "Failed to fetch downstream API spec");
             AppError::BadRequest("Failed to fetch spec".into())
-        })?;
+        })
+}
 
+async fn read_spec_response(response: reqwest::Response, log_url: &str) -> AppResult<FetchedSpec> {
     if !response.status().is_success() {
         return Err(AppError::BadRequest(format!(
             "Spec returned HTTP {}",
@@ -913,14 +954,12 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
         )));
     }
 
-    let body = read_spec_body(response, &log_url).await?;
+    let body = read_spec_body(response, log_url).await?;
     let byte_len = body.len();
-    let spec = FetchedSpec {
+    Ok(FetchedSpec {
         value: Arc::new(parse_spec_body(body).await?),
         byte_len,
-    };
-    cache_spec(&cache_key, spec.clone());
-    Ok(spec)
+    })
 }
 
 /// Read a spec response body, refusing it once it exceeds the size limit.

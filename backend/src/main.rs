@@ -674,6 +674,7 @@ async fn server_run(cli: Cli) {
 
     // Load configuration
     let mut config = AppConfig::from_env();
+    services::api_docs_service::configure_public_spec_cache(&config);
     services::proxy_destination::validate_configuration()
         .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();

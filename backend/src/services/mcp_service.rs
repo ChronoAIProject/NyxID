@@ -1845,7 +1845,7 @@ async fn load_user_tools_with_grants(
             }
         } else if let Some(spec_url) = user_spec_url {
             // Custom endpoint with a user-supplied OpenAPI spec: fetch + parse
-            // through the hardened cache (scoped by owner) and surface each
+            // through the hardened cache and surface each
             // operation as a tool.
             user_spec_endpoints(spec_url, &r.effective_owner_id, &us.id, endpoint_label).await
         } else {
@@ -2167,14 +2167,14 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
     }
 }
 
-/// Fetch the user-supplied OpenAPI spec through the hardened cache (scoped
-/// by the owning user id), parse it, and convert to MCP tool endpoints.
+/// Fetch a mounted spec, sharing only NyxID's anonymous proxy responses
+/// across owners, then convert its operations to MCP tool endpoints.
 async fn fetch_and_parse_user_spec(
     spec_url: &str,
     owner_id: &str,
     user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let fetched = api_docs_service::fetch_spec_with_size_scoped(spec_url, owner_id).await?;
+    let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id).await?;
     let spec = fetched.value;
     let started = std::time::Instant::now();
     let (mut parsed, budget_exhausted) =
