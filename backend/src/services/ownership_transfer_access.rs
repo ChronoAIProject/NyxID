@@ -54,7 +54,7 @@ async fn resource_document(
     id: &str,
 ) -> AppResult<Document> {
     db.collection::<Document>(kind.collection())
-        .find_one(doc! { "_id": id, "is_active": true })
+        .find_one(kind.live_filter(id))
         .projection(doc! { "user_id": 1, "owner_user_id": 1, "created_by": 1, "name": 1, "label": 1, "slug": 1, "platform": 1, "offering_kind": 1 })
         .session(session).await?
         .ok_or_else(|| AppError::NotFound("Active resource not found".into()))
@@ -62,7 +62,9 @@ async fn resource_document(
 
 fn owner_from_document(resource: &Document, kind: ResourceKind) -> AppResult<String> {
     let owner = match kind {
-        ResourceKind::ChannelBot | ResourceKind::Connection => resource.get_str("user_id"),
+        ResourceKind::ChannelBot | ResourceKind::Connection | ResourceKind::Specialist => {
+            resource.get_str("user_id")
+        }
         ResourceKind::Service => resource
             .get_str("owner_user_id")
             .or_else(|_| resource.get_str("created_by")),
@@ -253,7 +255,7 @@ pub(crate) async fn authorize_resource(
     platform_access: OwnershipPlatformAccess,
 ) -> AppResult<bool> {
     let resource = resource_document(db, session, kind, id).await?;
-    if kind == ResourceKind::Connection {
+    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) {
         if !first_party_human
             || api_key_id.is_some()
             || actor != owner
@@ -261,7 +263,11 @@ pub(crate) async fn authorize_resource(
         {
             return Err(forbidden());
         }
-        super::ownership_transfer_service::connection::require_enabled(db, actor).await?;
+        if kind == ResourceKind::Connection {
+            super::ownership_transfer_service::connection::require_enabled(db, actor).await?;
+        } else {
+            super::ownership_transfer_service::specialist::gate(db, actor).await?;
+        }
         return authorize(
             db,
             session,
@@ -364,7 +370,9 @@ pub async fn destination_candidates_for_kind(
                 known.push(member.member_user_id);
             }
         }
-        if kind != ResourceKind::Connection || user_type == "person" {
+        if !matches!(kind, ResourceKind::Connection | ResourceKind::Specialist)
+            || user_type == "person"
+        {
             known.push(search.into());
         }
         filter.insert("_id", doc! {"$in":known});
@@ -480,6 +488,13 @@ pub(crate) async fn authorize_replay(
         )
         .await
         .map(|_| ());
+    }
+    if receipt.resource_kind == "specialist"
+        && (!first_party_human
+            || receipt.actor_api_key_id.is_some()
+            || receipt.actor_user_id != receipt.previous_owner_user_id)
+    {
+        return Err(forbidden());
     }
     let live_tool = receipt.resource_kind == "service"
         && db

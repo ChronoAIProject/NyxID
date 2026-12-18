@@ -341,6 +341,13 @@ subsection counts, truncation names and serialized byte size; it never records
 export content.
 
 
+[Specialist transfers](ADMIN_OWNERSHIP_TRANSFERS.md#specialists) preserve the
+assistant and channels allowlists. Each person exports only their own rows.
+The pending memory choice, shared receipt identifiers, link generation,
+`channel_link_revision`, receipt invitation ID, mapping digest, gateway release proofs,
+retry claim, schedule, count and failure code are internal lifecycle
+metadata excluded from the export.
+
 ## Orphan cleanup operations
 
 The operator orphan sweep starts a persisted leased job and returns HTTP 202; poll by job ID for its report. It scans bounded keyset pages and checks liveness in batches. Run a dry run, apply its digest, and repeat the dry run until it reports no candidates; children of parents removed during an apply appear on the next pass. See `API.md` for the start/poll contract and transactional mutation fences.

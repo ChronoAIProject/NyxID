@@ -15,6 +15,15 @@ pub struct OwnershipTransfer {
     pub tool_transfer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_digest: Option<String>,
+    /// Specialist acceptance lookup after the pending invitation expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_id: Option<String>,
     pub resource_kind: String,
     pub resource_id: String,
     pub previous_owner_user_id: String,
@@ -32,6 +41,8 @@ pub struct PendingTransfer {
     #[serde(rename = "_id")]
     pub request_id: String,
     pub invitation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_memory: Option<bool>,
     pub actor_user_id: String,
     pub actor_api_key_id: Option<String>,
     pub actor_session_id: Option<String>,

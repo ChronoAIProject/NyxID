@@ -2349,6 +2349,28 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
+    db.collection::<Document>(crate::models::ownership_transfer::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"invitation_id":1})
+                .options(IndexOptions::builder().sparse(true).unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::nyxbot_channel::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"transfer_retry_at":1,"_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"status":"failed","last_error":"transfer_relink_pending"},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     let transfers =
         db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
     for field in [

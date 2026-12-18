@@ -17,9 +17,9 @@ export function useOwnershipTransferPreview(
   id: string,
 ) {
   return useMutation({
-    mutationFn: (newOwnerId: string) =>
+    mutationFn: (newOwnerId: string | { new_owner_user_id: string; include_memory: boolean }) =>
       api.post<OwnershipTransferPreview>(`/ownership/${kind}/${id}/preview`, {
-        new_owner_user_id: newOwnerId,
+        ...(typeof newOwnerId === "string" ? { new_owner_user_id: newOwnerId } : newOwnerId),
       }),
   });
 }
@@ -100,8 +100,10 @@ export function useOwnershipDestinations(
 }
 
 export function useIncomingTransfers() {
+  const actorId = useAuthStore((state) => state.user?.id);
   return useQuery({
-    queryKey: ["ownership", "incoming"],
+    queryKey: ["ownership", "incoming", actorId],
+    gcTime: 0,
     queryFn: () => api.get<IncomingOwnershipTransfer[]>("/ownership/incoming"),
   });
 }
@@ -109,9 +111,11 @@ export function useIncomingTransfers() {
 export function useAcceptTransfer() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(id)}/accept`, {}),
+    mutationFn: (input: string | { id: string; grant_mappings: Record<string, string> }) =>
+      api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(typeof input === "string" ? input : input.id)}/accept`,
+        typeof input === "string" ? {} : { grant_mappings: input.grant_mappings }),
     onSuccess: async () => {
-      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys"].map(
+      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys", "assistant", "nyxbot"].map(
         (key) => client.invalidateQueries({ queryKey: [key] }),
       ));
     },

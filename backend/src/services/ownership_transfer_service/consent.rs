@@ -79,6 +79,7 @@ pub(super) async fn propose(
         resource_kind: preview.kind.name().into(),
         resource_id: preview.resource_id.clone(),
         resource_name: preview.name.clone(),
+        include_memory: preview.specialist.as_ref().map(|s| s.include_memory),
         previous_owner_user_id: preview.previous_owner_user_id.clone(),
         new_owner_user_id: preview.new_owner_user_id.clone(),
         preview_version: preview.version.clone(),

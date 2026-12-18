@@ -755,7 +755,7 @@ async fn connect_inner(
     .await
 }
 
-struct GatewayConnection;
+pub(crate) struct GatewayConnection;
 #[async_trait::async_trait]
 impl crate::services::nyxbot_channel_connection_service::ConnectionTransport for GatewayConnection {
     async fn connect_gateway(

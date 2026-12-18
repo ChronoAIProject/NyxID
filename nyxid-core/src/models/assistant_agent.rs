@@ -117,6 +117,9 @@ pub struct AssistantAgent {
     pub org_use_revision: i64,
     #[serde(default)]
     pub org_maintain_revision: i64,
+    /// Serializes a new personal specialist link with retirement.
+    #[serde(default)]
+    pub channel_link_revision: i64,
     /// Display name. Specialists use a short unique slug-like name.
     pub name: String,
     /// A specialist's role and scope (bounded, shown to the owner).

@@ -35,6 +35,7 @@ impl Registry {
         let now = chrono::Utc::now();
         AssistantAgent {
             org_maintainer_user_ids: None,
+            channel_link_revision: 0,
             org_user_ids: None,
             org_access_revision: 0,
             org_use_revision: 0,

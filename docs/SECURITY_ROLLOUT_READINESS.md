@@ -596,6 +596,14 @@ and HTTP serving. The observation-floor limitations above still apply to invisib
 pre-protocol builds. No lease checkpoint, manual activation or provider total can
 certify missing history. Delivery, admission and money are unaffected.
 
+## Specialist transfers
+
+`assistant:specialist-transfer` defaults off. Deploy readers and writers, verify
+`serving_ready` for that capability and enable the flag for the giving person.
+Authorization, preview, proposal and acceptance require support. Disable before
+rollback. Outstanding proposals expire normally. Keep enforcing readers for
+organization lists and bot generations and keep gateway cleanup running.
+
 ## Organization specialist access lists
 
 Deploy the enforcing readers and workers before the authoring release. Keep

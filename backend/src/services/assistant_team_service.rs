@@ -265,6 +265,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
     let now = Utc::now();
     AssistantAgent {
         org_maintainer_user_ids: None,
+        channel_link_revision: 0,
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -1706,6 +1707,7 @@ async fn create_specialist_inner(
     let now = Utc::now();
     let mut agent = AssistantAgent {
         org_maintainer_user_ids: None,
+        channel_link_revision: 0,
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -2275,7 +2277,7 @@ pub(crate) async fn patch_subagent(
     Ok(updated)
 }
 
-async fn validate_agent_model(
+pub(crate) async fn validate_agent_model(
     db: &Database,
     actor: &str,
     agent: &AssistantAgent,
@@ -2867,6 +2869,126 @@ async fn audit_grants(
 /// Destroy a specialist: request Stop on live turns, revoke every thread key
 /// and ciphertext, expire its cards and drop its queues. Its threads stay,
 /// read-only. The caller disconnects channels linked to it.
+pub(crate) async fn retire_specialist_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    current: &AssistantAgent,
+) -> AppResult<(
+    AssistantAgent,
+    Vec<crate::models::api_key_credential::ApiKeyCredential>,
+)> {
+    let agent_id = &current.id;
+    let now = Utc::now();
+    let mut agent = db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one_and_update(
+            doc! {"_id": agent_id, "user_id": &current.user_id, "kind": "specialist",
+            "destroyed_at": bson::Bson::Null},
+            doc! {"$set": {"destroyed_at": bson::DateTime::from_chrono(now),
+            "updated_at": bson::DateTime::from_chrono(now)}},
+        )
+        .return_document(ReturnDocument::After)
+        .session(&mut *session)
+        .await?
+        .ok_or_else(not_found)?;
+    db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS)
+        .update_many(
+            doc! {"agent_id":&agent.id,"enabled":true},
+            doc! {"$set":{"enabled":false},"$inc":{"revision":1}},
+        )
+        .session(&mut *session)
+        .await?;
+    super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session).await?;
+    for collection in [
+        crate::models::assistant_notification::COLLECTION_NAME,
+        crate::models::guest_approval_refusal::COLLECTION_NAME,
+    ] {
+        db.collection::<bson::Document>(collection)
+            .delete_many(doc! {"source.agent_id": &agent.id})
+            .session(&mut *session)
+            .await?;
+    }
+    Box::pin(super::machine_access_service::destroyed_in_session(
+        db, &mut agent, session,
+    ))
+    .await?;
+    let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
+    let mut cursor = conversations
+        .find(doc! {"agent_id": &agent.id})
+        .session(&mut *session)
+        .await?;
+    let rows: Vec<AssistantConversation> = cursor.stream(&mut *session).try_collect().await?;
+    let mut children = Vec::new();
+    for row in &rows {
+        db.collection::<bson::Document>(crate::models::channel_adapter::SESSIONS)
+            .update_many(
+                doc! {"conversation_id":&row.id,"state":{"$ne":"closed"}},
+                doc! {"$inc":{"generation":1},"$set":{"lease_expires_at":bson::DateTime::now()}},
+            )
+            .session(&mut *session)
+            .await?;
+        for key in
+            thread_key_ids(db, &row.user_id, std::slice::from_ref(row), &mut *session).await?
+        {
+            match key_service::delete_api_key_in_session(
+                db,
+                &row.user_id,
+                &key,
+                None,
+                Some(&mut *session),
+            )
+            .await
+            {
+                Ok(revoked) => children.extend(revoked),
+                Err(AppError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for row in rows {
+        let mut set = doc! {
+            "pending_events": [],
+            "nyxagent_session_id": bson::Bson::Null,
+            "nyxagent_instruction_binding": bson::Bson::Null,
+            "nyxagent_last_response_id": bson::Bson::Null,
+        };
+        if live_turn(&row, now).is_some() {
+            set.insert("active_turn.stop_requested", true);
+        }
+        conversations
+            .update_one(
+                doc! {"_id": &row.id, "user_id": &row.user_id},
+                doc! {"$set": set},
+            )
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(crate::models::assistant_agent_credential::COLLECTION_NAME)
+            .delete_many(doc! {"user_id": &row.user_id, "conversation_id": &row.id})
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
+            .delete_many(doc! {"user_id":&row.user_id,"conversation_id":&row.id})
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(ACKS)
+            .update_many(
+                doc! {"user_id": &row.user_id, "conversation_id": &row.id,
+                "status": {"$in": ["pending", "allowed"]}},
+                doc! {"$set": {"status": "expired"}},
+            )
+            .session(&mut *session)
+            .await?;
+        super::assistant_notification_service::resolve_cards_in_session(
+            db,
+            session,
+            super::assistant_notification_service::CardScope::Conversation(&row.id),
+            "superseded",
+        )
+        .await?;
+    }
+    Ok((agent, children))
+}
+
 pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<AssistantAgent> {
     let mut session = db.client().start_session().await?;
     let db_owned = db.clone();
@@ -2879,106 +3001,8 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
             let owner = owner_owned.as_str();
             let operation: AppResult<_> = async {
                 let current = maintained_agent(db, owner, &agent_id).await?;
-                super::org_agent_service::fence_maintenance(db,session,owner,&current).await?;
-                let now = Utc::now();
-                let mut agent = db
-                    .collection::<AssistantAgent>(AGENTS)
-                    .find_one_and_update(
-                        doc! {"_id": &agent_id, "user_id": &current.user_id, "kind": "specialist",
-                        "destroyed_at": bson::Bson::Null},
-                        doc! {"$set": {"destroyed_at": bson::DateTime::from_chrono(now),
-                        "updated_at": bson::DateTime::from_chrono(now)}},
-                    )
-                    .return_document(ReturnDocument::After)
-                    .session(&mut *session)
-                    .await?
-                    .ok_or_else(not_found)?;
-                db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS).update_many(doc!{"agent_id":&agent.id,"enabled":true},doc!{"$set":{"enabled":false},"$inc":{"revision":1}}).session(&mut *session).await?;
-                super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session)
-                    .await?;
-                for collection in [crate::models::assistant_notification::COLLECTION_NAME, crate::models::guest_approval_refusal::COLLECTION_NAME] {
-                db.collection::<bson::Document>(collection)
-                    .delete_many(doc! {"source.agent_id": &agent.id})
-                    .session(&mut *session)
-                    .await?;
-                }
-                Box::pin(super::machine_access_service::destroyed_in_session(
-                    db, &mut agent, session,
-                ))
-                .await?;
-                let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
-                let mut cursor = conversations
-                    .find(doc! {"agent_id": &agent.id})
-                    .session(&mut *session)
-                    .await?;
-                let rows: Vec<AssistantConversation> =
-                    cursor.stream(&mut *session).try_collect().await?;
-                let mut children = Vec::new();
-                for row in &rows {
-                    db.collection::<bson::Document>(crate::models::channel_adapter::SESSIONS).update_many(doc!{"conversation_id":&row.id,"state":{"$ne":"closed"}},doc!{"$inc":{"generation":1},"$set":{"lease_expires_at":bson::DateTime::now()}}).session(&mut *session).await?;
-                    for key in
-                        thread_key_ids(db, &row.user_id, std::slice::from_ref(row), &mut *session)
-                            .await?
-                    {
-                        match key_service::delete_api_key_in_session(
-                            db,
-                            &row.user_id,
-                            &key,
-                            None,
-                            Some(&mut *session),
-                        )
-                        .await
-                        {
-                            Ok(revoked) => children.extend(revoked),
-                            Err(AppError::NotFound(_)) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                for row in rows {
-                    let mut set = doc! {
-                        "pending_events": [],
-                        "nyxagent_session_id": bson::Bson::Null,
-                        "nyxagent_instruction_binding": bson::Bson::Null,
-                        "nyxagent_last_response_id": bson::Bson::Null,
-                    };
-                    if live_turn(&row, now).is_some() {
-                        set.insert("active_turn.stop_requested", true);
-                    }
-                    conversations
-                        .update_one(
-                            doc! {"_id": &row.id, "user_id": &row.user_id},
-                            doc! {"$set": set},
-                        )
-                        .session(&mut *session)
-                        .await?;
-                    db.collection::<bson::Document>(
-                        crate::models::assistant_agent_credential::COLLECTION_NAME,
-                    )
-                    .delete_many(doc! {"user_id": &row.user_id, "conversation_id": &row.id})
-                    .session(&mut *session)
-                    .await?;
-                    db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
-                        .delete_many(doc! {"user_id":&row.user_id,"conversation_id":&row.id})
-                        .session(&mut *session)
-                        .await?;
-                    db.collection::<bson::Document>(ACKS)
-                        .update_many(
-                            doc! {"user_id": &row.user_id, "conversation_id": &row.id,
-                            "status": {"$in": ["pending", "allowed"]}},
-                            doc! {"$set": {"status": "expired"}},
-                        )
-                        .session(&mut *session)
-                        .await?;
-                    super::assistant_notification_service::resolve_cards_in_session(
-                        db,
-                        session,
-                        super::assistant_notification_service::CardScope::Conversation(&row.id),
-                        "superseded",
-                    )
-                    .await?;
-                }
-                Ok((agent, children))
+                super::org_agent_service::fence_maintenance(db, session, owner, &current).await?;
+                Box::pin(retire_specialist_in_session(db, session, &current)).await
             }
             .await;
             transactions::transaction_result(operation)

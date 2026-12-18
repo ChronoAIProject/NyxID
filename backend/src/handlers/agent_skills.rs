@@ -266,6 +266,24 @@ pub(crate) struct OwnerReader {
     person: String,
 }
 
+pub(crate) fn transfer_pins<'a>(
+    state: &'a AppState,
+    agent: &'a crate::models::assistant_agent::AssistantAgent,
+    person: &'a str,
+) -> futures::future::BoxFuture<'a, Vec<crate::services::ownership_transfer_service::specialist::Pin>>
+{
+    Box::pin(async move {
+        let owner = OwnerReader::new(state, person);
+        let reader = owner.reader();
+        let scoped = AgentOwnerReader {
+            bound_downloads: false,
+            reader: &reader,
+            agent,
+        };
+        crate::services::ownership_transfer_service::specialist::pins(agent, Some(&scoped)).await
+    })
+}
+
 impl OwnerReader {
     pub(crate) fn new(state: &AppState, person: &str) -> Self {
         Self {

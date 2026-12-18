@@ -10,6 +10,11 @@ and membership state. An active Admin or Member with proxy rights is eligible
 for a specialist’s maintainer list, user list or both. A Viewer can inspect
 profile metadata. Service scopes still constrain resource grants and execution.
 
+An active member can [transfer a personal specialist](ADMIN_OWNERSHIP_TRANSFERS.md#specialists)
+to the organization. The accepting Admin initially holds the explicit user and
+maintainer seats. No additional seat goes to the giver. Organization billing,
+member enforcement, limits and memory visibility apply.
+
 ### Specialist limits
 
 Organization-owned specialists use `max_live_subagents` on the organization's

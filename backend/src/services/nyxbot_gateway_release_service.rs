@@ -2532,7 +2532,10 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_worker(
+    state: AppState,
+    transport: &'static dyn super::nyxbot_channel_connection_service::ConnectionTransport,
+) -> tokio::task::JoinHandle<()> {
     state.shutdown.clone().spawn_worker(async move {
         let mut host_move = super::nyxbot_gateway_host_move::Reconciler::default();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -2548,6 +2551,14 @@ pub(crate) fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
             }
             if sweep(&state).await.is_err() {
                 tracing::debug!("Gateway release maintenance deferred");
+            }
+            if Box::pin(super::nyxbot_channel_connection_service::retry_transfers(
+                &state, transport,
+            ))
+            .await
+            .is_err()
+            {
+                tracing::warn!("Specialist channel maintenance deferred");
             }
         }
     })
