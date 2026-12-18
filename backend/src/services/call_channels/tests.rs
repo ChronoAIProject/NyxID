@@ -4070,19 +4070,18 @@ async fn sms_final_dispatch_uses_refreshed_material_without_replacing_credential
         .lock()
         .unwrap()
         .insert(f.b.account_id.clone(), origin);
-    let path = format!("/2010-04-01/Accounts/{}/Messages.json", f.b.account_id);
-    let payload =
-        profiles::sms_payload(&f.b, &s.from, "FAQ answer", "https://example.com/receipt").unwrap();
-    let live = coordinator::sms_dispatch_authority(
-        &f.state,
-        &f.b,
-        &s,
-        &admitted.identity,
-        &path,
-        &payload,
-    )
-    .await
-    .unwrap();
+    let callback = "https://example.com/receipt";
+    let request = profiles::PreparedSms::new(&f.b, &s.from, "FAQ answer", callback).unwrap();
+    let (path, payload) = request.authorization();
+    assert_eq!(
+        path,
+        format!("/2010-04-01/Accounts/{}/Messages.json", f.b.account_id)
+    );
+    assert_eq!(protocol::form(payload).unwrap()["Body"], "FAQ answer");
+    let live =
+        coordinator::sms_dispatch_authority(&f.state, &f.b, &s, &admitted.identity, path, payload)
+            .await
+            .unwrap();
     assert_eq!(live.identity, admitted.identity);
     assert_ne!(&*live.key, &*admitted.key);
     let channel_adapters::RegisteredInterface::Nyxbot(profiles::Adapter::Messaging(adapter)) = channel_adapters::registered_interfaces(&f.state.token_exchange_cache)
@@ -4090,11 +4089,8 @@ async fn sms_final_dispatch_uses_refreshed_material_without_replacing_credential
     adapter
         .send(
             crate::services::proxy_service::no_redirect_http_client(),
-            &f.b,
+            request,
             &live.key,
-            &s.from,
-            "FAQ answer",
-            "https://example.com/receipt",
         )
         .await
         .unwrap();
