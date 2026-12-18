@@ -158,6 +158,7 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::ownership_transfer_service::connection::FLAG,
     super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,

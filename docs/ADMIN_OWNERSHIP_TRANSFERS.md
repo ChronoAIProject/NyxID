@@ -1,6 +1,6 @@
 # Ownership transfers
 
-Owners can transfer their own non-Tool custom catalog services and supported channel bots.
+Owners can transfer their own non-Tool custom catalog services, supported channel bots and [eligible personal connections](#connections).
 Tool definitions require a live platform Admin using a first-party human session,
 even when the caller created or owns the Tool. Tools Managers and Agent Keys
 cannot transfer Tools. This rule applies to capability checks, preview, commit,
@@ -21,9 +21,9 @@ platform authority.
 
 Every transfer requires acceptance, including transfers requested by a platform administrator, an Agent Key or a person who administers both sides. A person accepts for their own account. An active organization administrator accepts for the organization. The recipient uses a first-party human session.
 
-For services, this feature transfers the definitions managed under Admin →
-Services. It does not transfer users' connected `UserService` / `UserEndpoint` /
-`UserApiKey` bundles, nodes, agent identities, or external provider accounts.
+The service kind transfers definitions managed under Admin → Services.
+The connection kind transfers one reviewed personal bundle. Nodes, agent
+identities and external provider accounts stay with their owners.
 For eligible X bots, the bot's dedicated OAuth credential moves with the bot as
 described below.
 
@@ -36,7 +36,8 @@ described below.
    or catalog definition, independently of connected-service access.
 2. Select **Person** or **Organization** as the destination type, then choose
    the destination account in the searchable owner dropdown. Search, results,
-   and pagination are part of the same picker. Inactive accounts and the current
+   and pagination are part of the same picker. Personal connection destinations
+   use the [connection privacy rules](#connections). Inactive accounts and the current
    owner cannot be selected. Owners see themselves, their organizations, and
    members of the owning organization. An exact account ID can find
    another destination without exposing the full platform directory. Platform
@@ -78,10 +79,84 @@ The asset routes accept human sessions and eligible Agent Keys:
 
 A proposal returns 202 with `pending: true`. `GET /api/v1/ownership/incoming` lists live proposals for the recipient, and `POST /api/v1/ownership/incoming/{invitation_id}/accept` performs the transfer. The server-generated invitation ID binds the action to this particular proposal. Upgrade or drain all replicas serving transfer writes before enforcing recipient acceptance on the original route and its admin alias. Older readers do not treat proposals as completed transfer receipts.
 
-`kind` is `service` or `channel_bot`. The existing `/admin/ownership` inventory
+`kind` is `service`, `channel_bot` or `connection`. The existing `/admin/ownership` inventory
 and preview/transfer aliases remain for compatibility; the admin inventory is
 still platform-admin-only. Delegated tokens and service accounts cannot commit
 transfers. All routes retain the same dependency blockers and atomic commit.
+
+## Connections
+
+The **Advanced** tab offers connection transfer to the active personal owner
+in a first-party session. Admin status confers no additional access. The
+destination is another active person or an active organization the sender
+belongs to. A person accepts for themselves or an active admin accepts for
+their organization. The sender's session and organization membership must
+remain valid at acceptance. The [readiness gate](SECURITY_ROLLOUT_READINESS.md#feature-configuration-and-execution)
+and default-off `connections:ownership-transfer` flag apply to the sender.
+The authorization probe ignores platform roles and returns HTTP 200 with
+`can_transfer: false` when the flag is off or serving readiness is unavailable.
+Preview, proposal and first acceptance still require both gates.
+
+A personal recipient is selected by exact account ID. The picker and preview
+show only that ID. Neither preview nor proposal checks the recipient's
+namespace. Only the verified recipient sees a slug conflict during acceptance.
+The recipient's incoming card shows the sender's display name and email.
+The sender may retain access to the credential, provider logs and messages.
+Accept only from a trusted sender and rotate the credential at the provider
+after accepting, before using it. Pending invitations expire after 24 hours.
+
+Only a direct, user-created, dedicated credential on an active public system
+catalog route qualifies. The catalog, live API-key provider, endpoint and
+effective authentication must agree. The following list is exhaustive.
+
+| Credential | Catalog evidence and additional checks |
+| --- | --- |
+| Application API key | `llm-openai` with a service-account key. Ordinary user or project keys have insufficient ownership evidence. |
+| Telegram bot | Dedicated `api-telegram-bot` with path authentication and a positive numeric bot ID. |
+| Discord bot | Dedicated `api-discord-bot` with `bot_bearer` injection into Authorization and a three-part token whose first segment decodes to a canonical positive numeric ID. These local checks cannot establish whether Discord issued the token to a bot or a person. |
+| App ID and secret | `api-lark-bot` or `api-feishu-bot` with the tenant token exchange and exactly the two app fields. |
+
+Unknown provenance, custom destinations, provider tokens, authorization or
+refresh state, OAuth clients, platform bindings, node routes, pools and shared
+backing rows block transfer. Reconnect platform keys and personal OAuth
+accounts independently. Remove custom headers, frame injections, identity
+forwarding and delegation before review. The preview gives examples of affected source
+agent grants and model routes of every kind, agent bindings, triggers,
+restricted API keys, shared-agent consents, service-account key-read grants
+and execution permissions by opaque ID. Expiry dates are informational.
+The version binds identities and decision or revocation state, so time passing
+alone does not invalidate review. The list is illustrative. Key policies,
+durable operation grants, external machine grants, OAuth consents and refresh
+tokens, and service approval configurations can also reference the old ID.
+All these references stay on the source. Fresh IDs prevent them from granting
+access to the destination. Broad access rules at the destination can already
+allow use of the new connection by slug.
+
+Preview and proposal check the sender's active channel bots only. After
+recipient authorization, acceptance checks active bots across owners and
+returns a generic conflict on a matching platform identity. This includes
+both Telegram registration modes, Discord bot IDs and Lark or Feishu app IDs.
+
+Acceptance rechecks the version and dependencies and checks the exact slug in one
+transaction. The destination's live or disabled connections, pool slugs
+and executable inherited organization connections reserve their names.
+An inactive row without a deletion marker reserves a name only while its
+endpoint still exists under that owner. The unique slug index covers active rows.
+A conflict blocks the move. The destination receives fresh
+service, endpoint and credential UUIDs, unchanged slug and labels, a
+context-bound credential and a new history. Source deletion leaves a
+[tombstone](AI_SERVICES_ARCHITECTURE.md#delete-leaves-a-tombstone).
+Already dispatched work may finish. Provider-side copies remain valid until
+rotated. Chained events identify the proposing and accepting people separately
+and carry the transfer and resource identifiers and both owners. The proposer
+event includes the original IP address, user agent and keyed session fingerprint.
+The recipient event includes the accepting request's IP address and user agent.
+System attribution on the source journal keeps the accepting person's identity
+out of the sender's archived history.
+The same accepting person can retry the invitation while it remains available
+and they retain recipient authority. This receipt read is independent of the
+sender's current status, feature flag and fleet readiness. A retry does not
+repeat the move or audit.
 
 ## Catalog services
 

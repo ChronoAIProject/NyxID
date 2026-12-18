@@ -2917,6 +2917,20 @@ function KeyDetailView({ keyId }: { readonly keyId: string }) {
                   certTtlMinutes={keyInfo.ssh_certificate_ttl_minutes}
                 />
               )}
+            {identity && keyInfo.credential_source?.type !== "org" &&
+              keyInfo.is_active && !isSsh && !keyInfo.node_id &&
+              keyInfo.credential_type === "api_key" && keyInfo.catalog_service_id && (
+                <OwnershipTransferCard
+                  kind="connection"
+                  resource={{
+                    id: keyInfo.id,
+                    name: keyInfo.label,
+                    slug: keyInfo.slug,
+                    owner_user_id: identity,
+                    platform: null,
+                  }}
+                />
+              )}
             {catalogTransferResource && (
               <OwnershipTransferCard kind="service" resource={catalogTransferResource} />
             )}

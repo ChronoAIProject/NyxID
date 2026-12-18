@@ -369,6 +369,12 @@ const ASSISTANT_LIVE_TURN_GATE_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const CONNECTION_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::ownership_transfer_service::connection::FLAG,
+    description: "Allow personal owners to transfer eligible app connections with recipient consent.",
+    default_enabled: false,
+};
+
 const SAVED_LOGIN_CREATIONS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::saved_login_service::receipt_create::FLAG,
     description: "Enable receipt-backed saved-login creation after the fleet supports receipt cleanup.",
@@ -625,6 +631,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
     SAVED_LOGIN_CREATIONS_FLAG,
+    CONNECTION_TRANSFER_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
@@ -714,6 +721,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
     SAVED_LOGIN_CREATIONS_FLAG,
+    CONNECTION_TRANSFER_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
@@ -3936,6 +3944,7 @@ mod tests {
                 "assistant:owner-invocations",
                 "assistant:machine-capabilities",
                 "assistant:saved-login-creations",
+                "connections:ownership-transfer",
                 "assistant:machine-contexts",
                 "assistant:org-instruction-v1",
                 "permissions:execution-v1",

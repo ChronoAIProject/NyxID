@@ -56,6 +56,10 @@ the referenced execution contracts.
 
 ## Names and reconnection
 
+[Individual connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections)
+covers the eligible bundle and lists affected references. Mapping those
+references and hosted reconnection belong to the multi-resource offer.
+
 Reserve the exact slug in the destination namespace, including effective
 resolution and any pending reconnect. Keep both key and endpoint labels.
 A conflict blocks acceptance. The giver may exclude that connection and

@@ -234,6 +234,12 @@ revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+`connections:ownership-transfer` is a default-off personal flag and a
+same-name capability. Flag enablement and [connection transfer](ADMIN_OWNERSHIP_TRANSFERS.md#connections)
+require serving readiness. Enable contextual record writes before use.
+Disable proposals and drain pending requests before rolling back to readers
+without the connection kind.
+
 `triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
 
 ### Saved-login create receipts

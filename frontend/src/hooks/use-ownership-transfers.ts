@@ -111,7 +111,7 @@ export function useAcceptTransfer() {
   return useMutation({
     mutationFn: (id: string) => api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(id)}/accept`, {}),
     onSuccess: async () => {
-      await Promise.all(["ownership", "catalog", "channel-bots", "services"].map(
+      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys"].map(
         (key) => client.invalidateQueries({ queryKey: [key] }),
       ));
     },

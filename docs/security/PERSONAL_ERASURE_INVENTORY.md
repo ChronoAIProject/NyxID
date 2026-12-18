@@ -467,6 +467,11 @@ for collection names and model locations.
 
 Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
 
+After [connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections),
+the sender owns the tombstone. The recipient owns all three fresh rows.
+Erasing either person preserves the other owner's resources and the opaque
+receipt. The accepting person's attribution follows service history redaction.
+
 Personal group tasks are owned by `user_id`. Group deletion removes the tasks
 and pending scheduler work in the group deletion transaction. Local-inventory
 revision 6 includes `assistant_group_tasks`; the group list index starts with

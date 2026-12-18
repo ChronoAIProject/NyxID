@@ -1,6 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
+import { ConnectionTransferManifest } from "./connection-transfer-manifest";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import { useAppForm } from "@/components/ui/form";
@@ -128,7 +129,7 @@ export function OwnershipTransferDialog({
           <DialogDescription>{translateUi("Move ")}{resource.name}{translateUi(" to a specific person or organization.")}</DialogDescription>
         </DialogHeader>
         {review ? (
-          <div className="space-y-4 text-14">
+          <div className="max-h-[60dvh] space-y-4 overflow-y-auto text-14">
             <dl className="space-y-2 rounded-md border p-3">
               <dt className="text-muted-foreground">{translateUi("Current owner")}</dt>
               <dd className="break-all">
@@ -146,7 +147,7 @@ export function OwnershipTransferDialog({
                   : translateUi("person")}
               </dt>
               <dd>
-                {review.preview.destination_name}
+                {review.preview.destination_name !== review.preview.new_owner_user_id && review.preview.destination_name}
                 <span className="block break-all text-13 text-muted-foreground">
                   {review.preview.new_owner_user_id}
                 </span>
@@ -154,9 +155,12 @@ export function OwnershipTransferDialog({
             </dl>
             <ul className="list-disc space-y-2 pl-5">
               {review.preview.effects.map((effect) => (
-                <li key={effect}>{effect}</li>
+                <li key={effect}>{translateUi(effect)}</li>
               ))}
             </ul>
+            {review.preview.connection && (
+              <ConnectionTransferManifest manifest={review.preview.connection} />
+            )}
             {kind === "channel_bot" && (
               <p>
                 {review.preview.routes_to_retire}{translateUi(" routes will be permanently retired.")}</p>
@@ -169,7 +173,7 @@ export function OwnershipTransferDialog({
                 <p className="font-medium">{translateUi("This resource cannot be transferred")}</p>
                 <ul className="mt-2 list-disc space-y-2 pl-5">
                   {review.preview.blockers.map((blocker) => (
-                    <li key={blocker}>{blocker}</li>
+                    <li key={blocker}>{translateUi(blocker)}</li>
                   ))}
                 </ul>
               </div>

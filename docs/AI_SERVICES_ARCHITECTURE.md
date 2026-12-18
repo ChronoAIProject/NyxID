@@ -472,6 +472,13 @@ the credential and endpoint. The tombstone is invisible everywhere, including
 the management listing, because `list_keys` drops any row whose endpoint is
 missing.
 
+[Personal connection transfer](ADMIN_OWNERSHIP_TRANSFERS.md#connections)
+uses the same tombstone and removes both dedicated backing rows. Acceptance
+creates a new destination bundle through the [history writer](SERVICE_HISTORY.md#capture-and-ordering).
+The accepting person starts its history. NyxID records the source deletion
+as a system operation. The original UUID, change journal
+and execution references remain scoped to the sender.
+
 ### Two listings, deliberately different
 
 | Function | Includes disabled? | Used by |
