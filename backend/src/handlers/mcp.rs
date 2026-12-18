@@ -145,12 +145,9 @@ pub async fn get_mcp_config(
     .await?;
 
     for service in &mut catalog.services {
-        service.endpoints.retain(|endpoint| {
-            !crate::services::lark_attachment_tool::is_attachment_operation(endpoint)
-                && !crate::services::lark_base_attachment_read::candidate(endpoint)
-                && !crate::services::image_publication::candidate(endpoint)
-                && !crate::services::lark_im_tool::image_candidate(endpoint)
-        });
+        service
+            .endpoints
+            .retain(mcp_service::available_without_chat);
     }
     crate::services::agent_operation_scope_service::filter_catalog(
         &auth_user.assistant_operation_scopes,

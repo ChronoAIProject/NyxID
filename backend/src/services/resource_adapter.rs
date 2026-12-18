@@ -40,15 +40,41 @@ impl std::fmt::Debug for ResourceRead {
 fn uuid(input: &str) -> Option<String> {
     uuid::Uuid::parse_str(input).ok().map(|id| id.to_string())
 }
+struct NotionRead {
+    prefix: &'static str,
+    suffix: &'static str,
+    key: &'static str,
+}
+
+impl NotionRead {
+    fn published(template: &str) -> Option<Self> {
+        let (prefix, suffix, key) = match template {
+            "/v1/pages/{page_id}" => ("v1/pages/", "", "page_id"),
+            "/v1/blocks/{block_id}/children" => ("v1/blocks/", "/children", "block_id"),
+            _ => return None,
+        };
+        Some(Self {
+            prefix,
+            suffix,
+            key,
+        })
+    }
+    fn trusted(catalog: Option<&str>, base: &str, method: &str, template: &str) -> Option<Self> {
+        if method != "GET" || catalog != Some("api-notion") || !trusted_notion_base(base) {
+            return None;
+        }
+        Self::published(template)
+    }
+}
 
 /// Only the two published read operations are replayable. Arguments are reconstructed
 /// from the validated execution, never copied wholesale from a tool request.
 pub fn read_arguments(template: &str, path: &str, query: Option<&str>) -> Option<Value> {
-    let (prefix, suffix, key) = match template {
-        "/v1/pages/{page_id}" => ("v1/pages/", "", "page_id"),
-        "/v1/blocks/{block_id}/children" => ("v1/blocks/", "/children", "block_id"),
-        _ => return None,
-    };
+    let NotionRead {
+        prefix,
+        suffix,
+        key,
+    } = NotionRead::published(template)?;
     // MCP's request builder removes the leading slash; canonical forwarding
     // can restore it. Accept either form, without collapsing malformed slashes.
     let path = path.strip_prefix('/').unwrap_or(path);
@@ -92,16 +118,15 @@ pub fn source(
         || target.service.forward_access_token
         || target.service.inject_delegation_token
         || service.is_generic_proxy
-        || endpoint.method != "GET"
-        || !matches!(
-            endpoint.path.as_str(),
-            "/v1/pages/{page_id}" | "/v1/blocks/{block_id}/children"
-        )
-        || catalog_slug != Some("api-notion")
-        || !trusted_notion_base(&target.base_url)
     {
         return None;
     }
+    NotionRead::trusted(
+        catalog_slug,
+        &target.base_url,
+        &endpoint.method,
+        &endpoint.path,
+    )?;
     let generation = mcp::producer_operation_generation(service, endpoint)?;
     // A changed account, credential, destination or header configuration requires a
     // new source read. Automatic OAuth refresh can conservatively invalidate a handle.
@@ -352,6 +377,12 @@ mod tests {
     #[test]
     fn only_canonical_source_and_allowlisted_reads() {
         assert!(trusted_notion_base("https://api.notion.com"));
+        let base = "https://api.notion.com";
+        let path = "/v1/pages/{page_id}";
+        assert!(NotionRead::trusted(Some("api-notion"), base, "GET", path).is_some());
+        assert!(NotionRead::trusted(Some("custom"), base, "GET", path).is_none());
+        assert!(NotionRead::trusted(Some("api-notion"), base, "POST", path).is_none());
+        assert!(NotionRead::trusted(Some("api-notion"), base, "GET", "/v1/search").is_none());
         for base in [
             "https://api.notion.com.evil.test",
             "https://api.notion.com/v1",
