@@ -33,8 +33,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           }
         ],
@@ -62,8 +61,7 @@
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           },
           {
@@ -71,8 +69,7 @@
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           },
           {
@@ -80,8 +77,7 @@
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           },
           {
@@ -89,18 +85,16 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 100
-            }
+              "type": "integer"
+            },
+            "description": "Number of instances per page (1 to 100)."
           },
           {
             "name": "page_token",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           }
         ],
@@ -148,25 +142,21 @@
                 ],
                 "properties": {
                   "approval_code": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "user_id": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "department_id": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "form": {
                     "type": "string",
-                    "minLength": 1,
                     "description": "JSON string of form controls including uploaded attachment codes."
                   },
                   "uuid": {
                     "type": "string",
-                    "minLength": 1
+                    "description": "Nonempty idempotency key for this confirmed submission."
                   },
                   "node_approver_user_id_list": {
                     "type": "array",
@@ -179,14 +169,12 @@
                       ],
                       "properties": {
                         "key": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         },
                         "value": {
                           "type": "array",
                           "items": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         }
                       }
@@ -221,8 +209,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           }
         ],
@@ -270,11 +257,10 @@
                 "properties": {
                   "emails": {
                     "type": "array",
-                    "minItems": 1,
                     "items": {
-                      "type": "string",
-                      "minLength": 1
-                    }
+                      "type": "string"
+                    },
+                    "description": "One or more email addresses."
                   }
                 }
               }
@@ -305,8 +291,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           },
           {
@@ -367,16 +352,13 @@
                 ],
                 "properties": {
                   "approval_code": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "instance_code": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "user_id": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 }
               }
@@ -419,8 +401,7 @@
                 ],
                 "properties": {
                   "name": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   },
                   "type": {
                     "type": "string",
@@ -430,7 +411,7 @@
                   },
                   "content": {
                     "type": "string",
-                    "format": "binary"
+                    "description": "Materialized by NyxID from attachment_id in a live owner chat."
                   }
                 }
               }

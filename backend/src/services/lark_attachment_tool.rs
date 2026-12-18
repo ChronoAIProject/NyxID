@@ -578,7 +578,7 @@ pub(super) fn is_upload(endpoint: &McpToolEndpoint) -> bool {
 pub fn input_schema(endpoint: &McpToolEndpoint) -> Value {
     if matches!(endpoint.attachment_input, Some(Projection::ApprovalUpload)) {
         return json!({"type":"object","additionalProperties":false,"required":["attachment_id"],
-            "properties":{"attachment_id":{"type":"string","description":"Attachment ID from this live owner conversation."},"file_name":{"type":"string","minLength":1}}});
+            "properties":{"attachment_id":{"type":"string","description":"Attachment ID from this live owner conversation."},"file_name":{"type":"string","description":"Optional nonempty filename. Defaults to the attachment name."}}});
     }
     let mut schema = endpoint
         .request_body_schema
