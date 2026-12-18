@@ -1447,13 +1447,14 @@ in a live, non-guest owner chat with the default-off, per-person
 `attachment_id` from the chat, derives its size, and uploads canonical
 multipart bytes to the selected Base. A successful response returns a
 `file_token`; it does not create a record. User uploads retain conversation,
-key, and retention checks, and tool images retain their producing-turn fence.
+key, and retention checks. Both Base operations accept tool images and
+[eligible tool PDFs](10-uploads.md#binary-tool-files) only in the producing turn.
 Ordinary Agent Keys, external OAuth plugin connections, exact/durable/async execution,
 and mounted copies of the OpenAPI document cannot use this capability.
 
 The managed `bitable_record_create_with_attachments` accepts closed
 `{fields, attachments}` JSON, validates the schema and
-complete source photo set, reserves the content digests, uploads, then creates
+complete source attachment set, reserves the content digests, uploads, then creates
 one record. One composite action card, when confirmation is required, binds
 the canonical JSON and all dependency contracts. Child requests run under the
 managed guard, without separate child grants or cards. Before each field page,
@@ -1476,11 +1477,13 @@ succeeded photo reports `Photo already belongs to record <record_id>; use
 bitable_record_update to change its fields`.
 
 An incomplete inbound photo set refuses with `N of M photos from that message
-could not be read; ask the owner to resend`. Attachment destinations must be
+could not be read; ask the owner to resend`. For sets containing non-images,
+[Base write errors](../API_DISCOVERY.md#managed-lark-base-writes) use “attachment”
+or “attachments”. Attachment destinations must be
 attachment fields, number values must be finite JSON numbers, and selects must
 use existing options; receipt-specific bounds come from operation scopes.
 Managed permission errors identify the outbound service slug and connection
-label. Terminal metadata protects identical photos for 400 days within the same
+label. Terminal metadata protects identical attachments for 400 days within the same
 owner, Base, and table. See the [Lark Base guide](../site/cli/guides/connect-a-service.md#lark-base)
 for permissions, flag combinations, and the Receipt-Bot recipe, and
 [API discovery](../API_DISCOVERY.md) for trusted projection and discovery

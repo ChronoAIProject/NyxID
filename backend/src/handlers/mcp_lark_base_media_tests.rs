@@ -4,7 +4,7 @@ use super::*;
 #[path = "mcp_lark_base_filename_tests.rs"]
 mod original_names;
 
-fn raster(format: image::ImageFormat) -> Vec<u8> {
+pub(super) fn raster(format: image::ImageFormat) -> Vec<u8> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(2, 2)
         .write_to(&mut bytes, format)
@@ -52,6 +52,206 @@ fn assert_upload(request: &wiremock::Request, bytes: &[u8], name: &str, kind: &s
         &request.body[payload + bytes.len()..],
         format!("\r\n--{boundary}--\r\n").as_bytes()
     );
+}
+
+pub(super) async fn retain_file(u: &BaseFixture, mime: &str, bytes: &[u8]) -> String {
+    let _reservation = uploads::byte_budget::reserve(bytes.len()).await.unwrap();
+    let result = crate::services::assistant_tool_files::retain(
+        &u.f.state.db,
+        &u.f.state.encryption_keys,
+        &u.f.chat,
+        "invoice.pdf",
+        mime,
+        bytes,
+    )
+    .await
+    .unwrap();
+    let meta: Value = serde_json::from_str(result.lines().next().unwrap()).unwrap();
+    meta["attachment_id"].as_str().unwrap().to_owned()
+}
+
+fn upload_args(id: &str) -> Value {
+    json!({"attachment_id":id, "parent_type":"bitable_file", "parent_node":"base"})
+}
+
+#[tokio::test]
+async fn lark_base_tool_pdf_one_approval_per_operation_preserves_wire_bytes_on_all_catalogs() {
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_settings_service as settings,
+    };
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let bytes = pdf();
+    for slug in ["api-lark", "api-feishu", "api-lark-bot", "api-feishu-bot"] {
+        for operation in [attachment::COMPOSITE_OPERATION, UPLOAD_OPERATION] {
+            let u = setup_catalog("base_tool_pdf", slug).await;
+            settings::update(
+                &u.f.state.db,
+                &u.f.owner,
+                settings::Update {
+                    access_mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let auth = authenticate(&u.f).await;
+            let id = retain_file(&u, "application/pdf", &bytes).await;
+            let standalone = operation == UPLOAD_OPERATION;
+            let mut input = if standalone {
+                upload_args(&id)
+            } else {
+                args(&id)
+            };
+            let response = named_call(&u, &auth, false, operation, input.clone()).await;
+            assert_error(&response);
+            let card = payload(&response);
+            assert_eq!(card["error"], "acknowledgement_required", "{response}");
+            assert!(requests(&u).await.is_empty());
+            let decision = card["acknowledgement_id"].as_str().unwrap();
+            acks::decide(&u.f.state.db, &u.f.owner, &u.f.row.id, decision, true)
+                .await
+                .unwrap();
+            input["acknowledgement_id"] = json!(decision);
+            let result = named_call(&u, &auth, true, operation, input).await;
+            assert_eq!(result["result"]["isError"], false, "{result}");
+            assert_eq!(
+                acks::history(&u.f.state.db, &u.f.owner, &u.f.row.id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let sent = requests(&u).await;
+            let mut uploads = sent
+                .iter()
+                .filter(|r| r.url.path().ends_with("/upload_all"));
+            assert_upload(
+                uploads.next().unwrap(),
+                &bytes,
+                "invoice.pdf",
+                "application/pdf",
+            );
+            assert!(uploads.next().is_none());
+            let mut creates = sent.iter().filter(|r| r.url.path().ends_with("/records"));
+            if standalone {
+                assert_eq!(payload(&result)["data"]["file_token"], "file_receipt");
+            } else {
+                assert_eq!(
+                    payload(&result),
+                    json!({"record_id":"rec_receipt","already_created":false})
+                );
+                let body: Value = serde_json::from_slice(&creates.next().unwrap().body).unwrap();
+                assert_eq!(
+                    body["fields"]["Receipt"],
+                    json!([{"file_token":"file_receipt"}])
+                );
+            }
+            assert!(creates.next().is_none());
+            cleanup(u).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn lark_base_tool_pdf_requires_type_signature_file_parent_and_live_owner_access() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = setup("base_tool_pdf_refusal").await;
+    let mut auth = authenticate(&u.f).await;
+    let bytes = pdf();
+    let valid = retain_file(&u, "application/pdf", &bytes).await;
+    assert!(
+        uploads::for_egress(&u.f.state.db, &u.f.chat, &valid)
+            .await
+            .is_err()
+    );
+    let mut wrong_parent = upload_args(&valid);
+    wrong_parent["parent_type"] = json!("bitable_image");
+    assert_error(&named_call(&u, &auth, false, UPLOAD_OPERATION, wrong_parent).await);
+    let owner = auth.chat.clone();
+    for id in [
+        retain_file(&u, "application/pdf", b"prefix%PDF-1.7").await,
+        retain_file(&u, "application/zip", &bytes).await,
+        retain_file(&u, "text/plain", b"text").await,
+    ] {
+        assert_error(&call(&u, &auth, false, args(&id)).await);
+        assert_error(&named_call(&u, &auth, true, UPLOAD_OPERATION, upload_args(&id)).await);
+    }
+    for case in ["guest", "non_chat", "flag_off"] {
+        auth.chat = owner.clone();
+        match case {
+            "guest" => auth.chat.as_mut().unwrap().guest = true,
+            "non_chat" => auth.chat = None,
+            _ => writes(&u.f, false).await,
+        }
+        assert_error(&call(&u, &auth, false, args(&valid)).await);
+        assert_error(&named_call(&u, &auth, false, UPLOAD_OPERATION, upload_args(&valid)).await);
+    }
+    assert!(requests(&u).await.is_empty());
+    assert!(
+        crate::services::assistant_acknowledgement_service::history(
+            &u.f.state.db,
+            &u.f.owner,
+            &u.f.row.id
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    cleanup(u).await;
+}
+
+#[tokio::test]
+async fn lark_base_tool_pdf_mixed_set_checks_completeness_and_replays_without_resending() {
+    let _budget_guard = uploads::byte_budget::test_guard().await;
+    let u = setup("base_tool_pdf_mixed").await;
+    let auth = authenticate(&u.f).await;
+    let bytes = pdf();
+    let file = retain_file(&u, "application/pdf", &bytes).await;
+    let png = raster(image::ImageFormat::Png);
+    let image = bind_named_upload(&u.f, "receipt.png", &png).await;
+    let rows =
+        u.f.state
+            .db
+            .collection::<bson::Document>(crate::models::assistant_upload::COLLECTION_NAME);
+    rows.update_one(doc! {"_id":&image}, doc! {"$set":{"source":{
+        "event_key":"event","declared":2i64,"index":0i64,"embedded":false,"turn_id":u.f.chat.turn_id.as_deref()
+    }}}).await.unwrap();
+    let mut mixed = args(&file);
+    mixed["attachments"]["Receipt"] = json!([image, file]);
+    for (input, noun) in [(args(&image), "photos"), (mixed.clone(), "attachments")] {
+        let error = call(&u, &auth, false, input).await;
+        assert_error(&error);
+        assert!(
+            text(&error).contains(&format!(
+                "1 of 2 {noun} from that message could not be read"
+            )),
+            "{error}"
+        );
+    }
+    assert!(requests(&u).await.is_empty());
+    rows.update_one(doc! {"_id":&image}, doc! {"$set":{"source.declared":1i64}})
+        .await
+        .unwrap();
+    let first = call(&u, &auth, false, mixed.clone()).await;
+    assert_eq!(payload(&first)["already_created"], false, "{first}");
+    let sent = requests(&u).await;
+    assert_eq!(sent.len(), 4);
+    let (pdf_index, image_index) = if file < image { (1, 2) } else { (2, 1) };
+    assert_upload(&sent[pdf_index], &bytes, "invoice.pdf", "application/pdf");
+    assert_upload(&sent[image_index], &png, "receipt.png", "image/png");
+    let replay = call(&u, &auth, true, mixed).await;
+    assert_eq!(
+        payload(&replay),
+        json!({"record_id":"rec_receipt","already_created":true})
+    );
+    let conflict = call(&u, &auth, false, args(&file)).await;
+    assert_error(&conflict);
+    assert!(
+        text(&conflict).contains("Attachment already belongs to record rec_receipt"),
+        "{conflict}"
+    );
+    assert_eq!(requests(&u).await.len(), sent.len());
+    cleanup(u).await;
 }
 
 #[tokio::test]

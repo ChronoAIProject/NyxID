@@ -1864,12 +1864,28 @@ impl EgressAttachment {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolFiles {
+    Images,
+    ImagesAndPdfs,
+    Any,
+}
+
 pub async fn for_egress(
     db: &Database,
     chat: &ChatAuthority,
     id: &str,
 ) -> AppResult<EgressAttachment> {
-    for_egress_inner(db, chat, id, false).await
+    for_egress_inner(db, chat, id, ToolFiles::Images).await
+}
+
+/// Base accepts tool PDFs only after base_egress_bytes verifies the payload.
+pub(super) async fn for_base_egress(
+    db: &Database,
+    chat: &ChatAuthority,
+    id: &str,
+) -> AppResult<EgressAttachment> {
+    for_egress_inner(db, chat, id, ToolFiles::ImagesAndPdfs).await
 }
 
 /// Generic raw uploads and document reads explicitly opt into non-image tools.
@@ -1878,14 +1894,14 @@ pub(crate) async fn for_file_egress(
     chat: &ChatAuthority,
     id: &str,
 ) -> AppResult<EgressAttachment> {
-    for_egress_inner(db, chat, id, true).await
+    for_egress_inner(db, chat, id, ToolFiles::Any).await
 }
 
 async fn for_egress_inner(
     db: &Database,
     chat: &ChatAuthority,
     id: &str,
-    files: bool,
+    files: ToolFiles,
 ) -> AppResult<EgressAttachment> {
     if chat.guest || Uuid::parse_str(id).is_err() {
         return Err(missing());
@@ -1912,7 +1928,9 @@ async fn for_egress_inner(
             if row.content_type.starts_with("image/") {
                 return Ok(EgressAttachment::Tool(Box::new(row), "tool-image".into()));
             }
-            if !files {
+            if files == ToolFiles::Images
+                || (files == ToolFiles::ImagesAndPdfs && row.content_type != "application/pdf")
+            {
                 return Err(missing());
             }
             let thread = if let Some(access) = chat.org_agent_access.as_deref() {
@@ -1963,7 +1981,16 @@ pub async fn egress_bytes(
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
 ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
-    egress_bytes_inner(db, keys, chat, attachment, false).await
+    egress_bytes_inner(db, keys, chat, attachment, ToolFiles::Images).await
+}
+
+pub(super) async fn base_egress_bytes(
+    db: &Database,
+    keys: &EncryptionKeys,
+    chat: &ChatAuthority,
+    attachment: &EgressAttachment,
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
+    egress_bytes_inner(db, keys, chat, attachment, ToolFiles::ImagesAndPdfs).await
 }
 
 pub(crate) async fn file_egress_bytes(
@@ -1972,7 +1999,7 @@ pub(crate) async fn file_egress_bytes(
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
 ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
-    egress_bytes_inner(db, keys, chat, attachment, true).await
+    egress_bytes_inner(db, keys, chat, attachment, ToolFiles::Any).await
 }
 
 async fn egress_bytes_inner(
@@ -1980,7 +2007,7 @@ async fn egress_bytes_inner(
     keys: &EncryptionKeys,
     chat: &ChatAuthority,
     attachment: &EgressAttachment,
-    files: bool,
+    files: ToolFiles,
 ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
     let current = for_egress_inner(db, chat, attachment.id(), files).await?;
     if current.size() != attachment.size()
@@ -1995,7 +2022,14 @@ async fn egress_bytes_inner(
         EgressAttachment::User(row) => payload(db, keys, &row).await?.1,
         EgressAttachment::Pdf(row) => pdf_vision::bytes(db, keys, chat, &row.id).await?.1,
         EgressAttachment::Tool(row, _) => {
-            super::assistant_tool_files::payload(db, keys, &row).await?
+            let bytes = super::assistant_tool_files::payload(db, keys, &row).await?;
+            if files == ToolFiles::ImagesAndPdfs
+                && row.content_type == "application/pdf"
+                && !attachment_extraction::is_pdf(&bytes)
+            {
+                return Err(missing());
+            }
+            bytes
         }
     };
     if bytes.len() as i64 != attachment.size() {
