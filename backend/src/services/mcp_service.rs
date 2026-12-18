@@ -1826,7 +1826,7 @@ async fn load_user_tools_with_grants(
                     match try_user_spec_endpoints(spec_url, &r.effective_owner_id, &us.id).await {
                         Some(instance_endpoints) => (instance_endpoints, false, false),
                         None if !template_rows.endpoints.is_empty() => {
-                            tracing::warn!(
+                            tracing::debug!(
                                 user_service_id = %us.id,
                                 spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
                                 "User-mounted spec unusable; falling back to catalog template endpoints"
@@ -2132,6 +2132,7 @@ fn mark_catalog_operations(published: &mut ParsedMcpEndpoints, catalog_slug: &st
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ParsedMcpEndpoints {
     pub(crate) endpoints: Vec<McpToolEndpoint>,
     pub(crate) durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
@@ -2162,18 +2163,17 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
     }
 }
 
-/// Fetch a mounted spec, sharing only NyxID's anonymous proxy responses
-/// across owners, then convert its operations to MCP tool endpoints.
-async fn fetch_and_parse_user_spec(
+/// Only document-derived data belongs here. The loader applies live template
+/// rows and service-specific bindings to a private copy.
+fn parse_user_spec(
+    fetched: &api_docs_service::FetchedSpec,
     spec_url: &str,
-    owner_id: &str,
     user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id).await?;
-    let spec = fetched.value;
+    let spec = &fetched.value;
     let started = std::time::Instant::now();
     let (mut parsed, budget_exhausted) =
-        openapi_parser::parse_openapi_spec_for_url_with_stats(&spec, spec_url)?;
+        openapi_parser::parse_openapi_spec_for_url_with_stats(spec, spec_url)?;
     let duration = started.elapsed();
     if budget_exhausted || duration >= std::time::Duration::from_millis(100) {
         tracing::info!(
@@ -2314,35 +2314,51 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
-    match fetch_and_parse_user_spec(spec_url, owner_id, user_service_id).await {
-        Ok(mut parsed) if !parsed.endpoints.is_empty() => {
-            // A hosted catalog overlay is served from NyxID's own copy, never
-            // fetched: it is as much a catalog contract as a stored row.
-            if hosted_catalog_spec_url(spec_url) {
-                for metadata in parsed.durable_metadata.values_mut() {
-                    metadata.catalog_contract = true;
-                }
-            }
-            Some(parsed)
-        }
-        Ok(_) => {
+    let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id)
+        .await
+        .inspect_err(|error| {
             tracing::debug!(
-                user_service_id = %user_service_id,
+                user_service_id,
                 spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                "Parsed user OpenAPI spec contained no operations"
+                code = error.error_code(),
+                "Failed to fetch user OpenAPI spec"
             );
-            None
-        }
-        Err(error) => {
-            tracing::warn!(
-                user_service_id = %user_service_id,
-                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                %error,
-                "Failed to parse user OpenAPI spec"
-            );
-            None
-        }
-    }
+        })
+        .ok()?;
+    fetched
+        .mcp_endpoints
+        .get_or_init(
+            || match parse_user_spec(&fetched, spec_url, user_service_id) {
+                Ok(mut parsed) if !parsed.endpoints.is_empty() => {
+                    // A hosted catalog overlay is served from NyxID's own copy, never
+                    // fetched: it is as much a catalog contract as a stored row.
+                    if hosted_catalog_spec_url(spec_url) {
+                        for metadata in parsed.durable_metadata.values_mut() {
+                            metadata.catalog_contract = true;
+                        }
+                    }
+                    Some(parsed)
+                }
+                Ok(_) => {
+                    tracing::debug!(
+                        user_service_id = %user_service_id,
+                        spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
+                        "Parsed user OpenAPI spec contained no operations"
+                    );
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        user_service_id = %user_service_id,
+                        spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
+                        code = error.error_code(),
+                        "Failed to parse user OpenAPI spec"
+                    );
+                    None
+                }
+            },
+        )
+        .clone()
 }
 
 /// Whether a spec URL is one of NyxID's hosted catalog overlays, which the
@@ -5983,11 +5999,10 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
         .await?
         {
             McpToolExecutionOutcome::Response(response) => {
-                if matches!(
-                    endpoint.attachment_input,
-                    Some(super::lark_attachment_tool::Projection::Stored(_))
-                ) && matches!(response.origin, ToolResponseOrigin::Downstream)
+                if super::lark_attachment_tool::is_upload(endpoint)
+                    && matches!(response.origin, ToolResponseOrigin::Downstream)
                     && let Err(error) = super::lark_attachment_tool::validate_response(
+                        endpoint,
                         response.status,
                         &response.text,
                     )
@@ -8497,8 +8512,8 @@ async fn execute_tool_resolved_inner(
             });
         }
         if attachment_binding.is_some()
-            && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_)))
-            && let Err(error) = super::lark_attachment_tool::validate_response(status, &response.text)
+            && super::lark_attachment_tool::is_upload(endpoint)
+            && let Err(error) = super::lark_attachment_tool::validate_response(endpoint,status, &response.text)
         {
             return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
                 status,
@@ -12330,6 +12345,10 @@ mod tests {
         let endpoint = &parsed.endpoints[0];
         assert_eq!(endpoint.name, "save_entry");
         assert!(endpoint.request_body_schema.as_ref().unwrap()["$ref"].is_string());
+        let cached = api_docs_service::fetch_mcp_spec(url, "owner")
+            .await
+            .unwrap();
+        assert!(cached.mcp_endpoints.get().is_some());
     }
 
     /// A service that mounts NyxID's hosted overlay by URL gets it from the

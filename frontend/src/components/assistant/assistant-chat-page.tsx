@@ -1724,6 +1724,7 @@ function NyxAgentThreadPage() {
             }
             conversation={chat.conversation}
             agentModel={selectedAgent?.model}
+            agentReasoningEffort={selectedAgent?.reasoning_effort}
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
             key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}

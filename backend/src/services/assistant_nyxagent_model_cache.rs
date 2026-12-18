@@ -15,6 +15,68 @@ pub(crate) struct ModelInfo {
     pub inference_credential: Option<InferenceCredential>,
     pub description: Option<String>,
     pub input_modalities: Option<Vec<String>>,
+    pub reasoning: Option<Reasoning>,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Reasoning {
+    pub default_reasoning_effort: String,
+    pub supported_reasoning_efforts: Vec<String>,
+}
+
+impl Reasoning {
+    fn parse(row: &serde_json::Value) -> Option<Self> {
+        let parsed = <Self as serde::Deserialize>::deserialize(row).ok()?;
+        let efforts = &parsed.supported_reasoning_efforts;
+        let mut seen = std::collections::HashSet::new();
+        (efforts.contains(&parsed.default_reasoning_effort)
+            && efforts.iter().all(|value| {
+                !value.trim().is_empty()
+                    && !value.chars().any(char::is_control)
+                    && seen.insert(value)
+            }))
+        .then_some(parsed)
+    }
+}
+
+pub(crate) fn supported<'a>(models: &[ModelInfo], model: &str, effort: &'a str) -> Option<&'a str> {
+    if !super::assistant_nyxagent::valid_legacy_model(model) {
+        return None;
+    }
+    models
+        .iter()
+        .find(|row| row.id == model && row.available)?
+        .reasoning
+        .as_ref()?
+        .supported_reasoning_efforts
+        .iter()
+        .any(|value| value == effort)
+        .then_some(effort)
+}
+
+#[derive(Default)]
+pub(crate) struct ReasoningPatch {
+    pub models: Vec<ModelInfo>,
+    pub effort: Option<Option<String>>,
+}
+
+impl ReasoningPatch {
+    /// PATCH omission preserves an existing setting unless the profile changes.
+    pub fn selection<'a>(
+        &'a self,
+        model: &str,
+        changed: bool,
+        current: Option<&'a str>,
+    ) -> crate::errors::AppResult<Option<&'a str>> {
+        match &self.effort {
+            Some(Some(effort)) => supported(&self.models, model, effort)
+                .map(Some)
+                .ok_or(crate::errors::AppError::AssistantModelUnavailable),
+            Some(None) => Ok(None),
+            None if changed => Ok(current.and_then(|value| supported(&self.models, model, value))),
+            None => Ok(current),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,6 +194,7 @@ impl ModelInfo {
             },
             description: row["description"].as_str().map(str::to_owned),
             input_modalities: input_modalities(row),
+            reasoning: Reasoning::parse(row),
         })
     }
 }
@@ -156,4 +219,29 @@ fn input_modalities(row: &serde_json::Value) -> Option<Vec<String>> {
                 .map(str::to_owned)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_requires_live_support_and_excludes_platform_models() {
+        let profile = ModelInfo::parse(&json!({"id":"nyxagent/chat","default_reasoning_effort":"low","supported_reasoning_efforts":["low"]})).unwrap();
+        let mut patch = ReasoningPatch {
+            models: vec![profile],
+            effort: Some(Some("low".into())),
+        };
+        assert_eq!(
+            patch.selection("nyxagent/chat", false, None).unwrap(),
+            Some("low")
+        );
+        for platform in ["nyxid/public", "nyxid/own-key"] {
+            patch.models[0].id = platform.into();
+            assert!(patch.selection(platform, true, None).is_err());
+        }
+        patch.models.clear();
+        assert!(patch.selection("nyxagent/chat", false, None).is_err());
+    }
 }

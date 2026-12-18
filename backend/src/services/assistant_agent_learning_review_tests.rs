@@ -920,6 +920,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         created_by: "user".into(),
         model: "default".into(),
         model_choice: None,
+        reasoning_effort: None,
         owner_model_route: None,
         guest_model_notices: Default::default(),
         guest_approval_refusals: Default::default(),

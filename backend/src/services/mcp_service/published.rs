@@ -49,10 +49,7 @@ pub(super) fn schema(
     endpoint: &McpToolEndpoint,
     generic: impl FnOnce(&McpToolEndpoint) -> serde_json::Value,
 ) -> serde_json::Value {
-    if matches!(
-        endpoint.attachment_input,
-        Some(crate::services::lark_attachment_tool::Projection::Stored(_))
-    ) {
+    if crate::services::lark_attachment_tool::is_upload(endpoint) {
         return crate::services::lark_attachment_tool::input_schema(endpoint);
     }
     let mut schema = generic(endpoint);
@@ -261,7 +258,7 @@ pub fn prepare_chat_proxy_tool_call<'a>(
             )?;
         }
         let materialized = Box::pin(crate::services::lark_attachment_tool::materialize(
-            db, keys, chat, upload,
+            db, keys, chat, endpoint, upload,
         ))
         .await?;
         if body_limited {

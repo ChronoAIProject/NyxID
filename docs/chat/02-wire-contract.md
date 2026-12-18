@@ -49,7 +49,9 @@ Aevatar. Existing conversation IDs retain their engine. Actor turns use
 The normative [NyxAgent contract](08-nyxagent-engine.md) defines
 `GET /nyxagent/conversations`, `GET/PATCH/DELETE /nyxagent/conversations/{id}`,
 `POST /nyxagent/conversations/{id}/stop`, `POST /nyxagent/turns`, and
-`GET /nyxagent/models`. Its turn stream reuses Direct events plus `turn.notice`;
+`GET /nyxagent/models`. The [model and reasoning controls](08-nyxagent-engine.md#nyxbot-model-selection)
+use `PATCH /nyxagent/conversations/{id}/model` and `PATCH /nyxagent/agents/{id}`.
+Its turn stream reuses Direct events plus `turn.notice`;
 its server-owned transcript and cancellation semantics differ from Direct.
 The Aevatar sections below remain scoped to actor and legacy IDs.
 
