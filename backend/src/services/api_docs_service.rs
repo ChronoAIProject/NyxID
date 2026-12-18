@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::DownstreamService;
 
+mod mounted;
 mod public_specs;
 use public_specs::PublicSpecCache;
 
@@ -59,6 +60,9 @@ static YAML_PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub(crate) struct FetchedSpec {
     pub value: Arc<serde_json::Value>,
     pub byte_len: usize,
+    // Clones of this document share the parse, never request-specific bindings.
+    pub(super) mcp_endpoints:
+        Arc<std::sync::OnceLock<Option<super::mcp_service::ParsedMcpEndpoints>>>,
 }
 
 impl FetchedSpec {
@@ -66,7 +70,11 @@ impl FetchedSpec {
         let byte_len = serde_json::to_vec(&*value)
             .expect("JSON value serializes")
             .len();
-        Self { value, byte_len }
+        Self {
+            value,
+            byte_len,
+            mcp_endpoints: Default::default(),
+        }
     }
 }
 
@@ -918,12 +926,25 @@ async fn fetch_remote_spec(
         return Ok(spec);
     }
 
+    // Only the MCP caller supplies a public cache. Its own origins have
+    // already returned above, with their independent refresh/stale policy.
+    if public_cache.is_some() && scope.is_some() {
+        return mounted::fetch(url, client, &cache_key).await;
+    }
+    load_remote_spec(url, client, &cache_key).await
+}
+
+async fn load_remote_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    cache_key: &str,
+) -> AppResult<FetchedSpec> {
     // Pre-compute the redacted URL once -- validated targets strip userinfo
     // but query strings may still carry signed-URL secrets.
     let log_url = crate::services::url_validation::url_host_for_logs(url.as_ref());
     let response = request_spec(url, client, &log_url).await?;
     let spec = read_spec_response(response, &log_url).await?;
-    cache_spec(&cache_key, spec.clone());
+    cache_spec(cache_key, spec.clone());
     Ok(spec)
 }
 
@@ -959,6 +980,7 @@ async fn read_spec_response(response: reqwest::Response, log_url: &str) -> AppRe
     Ok(FetchedSpec {
         value: Arc::new(parse_spec_body(body).await?),
         byte_len,
+        mcp_endpoints: Default::default(),
     })
 }
 
@@ -1298,6 +1320,7 @@ impl SpecCacheTestGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         SPEC_CACHE.clear();
+        mounted::clear();
         Self { _lock: lock }
     }
 }
@@ -1306,6 +1329,7 @@ impl SpecCacheTestGuard {
 impl Drop for SpecCacheTestGuard {
     fn drop(&mut self) {
         SPEC_CACHE.clear();
+        mounted::clear();
     }
 }
 
