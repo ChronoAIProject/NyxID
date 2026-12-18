@@ -70,6 +70,35 @@ async function reviewTransfer() {
   return user;
 }
 
+it("shows connection labels, dependent IDs and blockers before consent", async () => {
+  mock.preview.mockResolvedValueOnce({
+    ...preview,
+    resource_kind: "connection",
+    connection: {
+      slug: "my-app", endpoint_label: "Orders", key_label: "Production",
+      credential_class: "bot_token", specialists: [{ id: "specialist-id", expires_at: null }],
+      model_routes: [{ id: "model-id", expires_at: null }],
+      agent_consents: [{ id: "consent-id", expires_at: "2030-06-01T00:00:00Z" }],
+      key_read_grants: [{ id: "read-id", expires_at: null }],
+      execution_permissions: [{ id: "permission-id", expires_at: null }],
+      agent_bindings: [{ id: "binding-id", expires_at: null }],
+      triggers: [{ id: "trigger-id", expires_at: null }],
+      api_keys: [{ id: "key-id", expires_at: null }],
+    },
+    blockers: ["A channel bot uses this credential"],
+    effects: [],
+  });
+  render(<OwnershipTransferDialog kind="connection" resource={resource} onClose={mock.close} />);
+  await reviewTransfer();
+  for (const text of ["my-app", "Orders", "Production", "Bot token", "specialist-id", "binding-id", "trigger-id", "key-id", "model-id", "consent-id", "read-id", "permission-id"]) {
+    expect(screen.getByText(text)).toBeInTheDocument();
+  }
+  expect(screen.getByText(/Other permissions tied to the original connection/)).toBeVisible();
+  expect(screen.getByText(/^Expires /)).toHaveAttribute("datetime", "2030-06-01T00:00:00Z");
+  expect(screen.getByRole("alert")).toHaveTextContent("A channel bot uses this credential");
+  expect(screen.getByRole("button", { name: "Confirm transfer" })).toBeDisabled();
+});
+
 it("previews before writing and submits the reviewed destination and version", async () => {
   render(
     <OwnershipTransferDialog

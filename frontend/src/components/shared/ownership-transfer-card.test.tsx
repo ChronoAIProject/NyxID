@@ -36,6 +36,14 @@ beforeEach(() => {
   mock.user = { id: "admin", is_admin: true, role: "admin" };
 });
 
+it("offers the personal connection separately from its catalog definition", async () => {
+  render(<OwnershipTransferCard kind="connection" resource={resource} />);
+  expect(screen.getByText("Transfer connection")).toBeVisible();
+  expect(screen.getByText(/app credential moves/)).toBeVisible();
+  await userEvent.setup().click(screen.getByRole("button", { name: "Transfer connection" }));
+  expect(mock.dialog).toHaveBeenCalledWith(expect.objectContaining({ kind: "connection", resource }));
+});
+
 it.each(["operator", "user"])(
   "hides the transfer card from %s accounts",
   (role) => {

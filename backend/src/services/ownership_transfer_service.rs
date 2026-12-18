@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub(crate) mod connection;
+
 use super::api_key_mutation_service::{map_transaction_error, transaction_result};
 use super::ownership_transfer_access as access;
 use crate::errors::{AppError, AppResult};
@@ -28,6 +30,7 @@ use crate::models::{
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
+    Connection,
     Service,
     ChannelBot,
 }
@@ -35,6 +38,7 @@ pub enum ResourceKind {
 impl ResourceKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Connection => "connection",
             Self::Service => "service",
             Self::ChannelBot => "channel_bot",
         }
@@ -42,6 +46,7 @@ impl ResourceKind {
 
     pub fn collection(self) -> &'static str {
         match self {
+            Self::Connection => USER_SERVICES,
             Self::Service => SERVICES,
             Self::ChannelBot => BOTS,
         }
@@ -81,6 +86,7 @@ pub async fn require_current_bot(db: &Database, bot: &ChannelBot) -> AppResult<(
 
 #[derive(Clone, Debug)]
 pub struct TransferPreview {
+    pub connection: Option<connection::Manifest>,
     pub kind: ResourceKind,
     pub tool_transfer: bool,
     pub resource_id: String,
@@ -371,9 +377,11 @@ fn valid_id(value: &str) -> AppResult<()> {
         .map_err(|_| AppError::ValidationError("IDs must be UUIDs".into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn inspect(
     db: &Database,
     session: &mut ClientSession,
+    keys: Option<&crate::crypto::aes::EncryptionKeys>,
     kind: ResourceKind,
     resource_id: &str,
     destination: &str,
@@ -403,7 +411,29 @@ async fn inspect(
     let mut oauth_connection_id = None;
     let mut oauth_credential_updated_at = None;
     let mut moves_oauth_credential = false;
+    let mut connection = None;
     let (owner, name) = match kind {
+        ResourceKind::Connection => {
+            let manifest = Box::pin(connection::inspect(
+                db,
+                session,
+                keys,
+                &raw,
+                &destination_user,
+                owned_refresh_lease,
+                &mut blockers,
+                &mut version_material,
+            ))
+            .await?;
+            let name = manifest.slug.clone();
+            connection = Some(manifest);
+            (
+                raw.get_str("user_id")
+                    .map_err(|_| connection::changed())?
+                    .to_owned(),
+                name,
+            )
+        }
         ResourceKind::Service => {
             let service: DownstreamService = bson::from_document(raw.clone())
                 .map_err(|e| AppError::Internal(format!("Invalid resource record: {e}")))?;
@@ -519,6 +549,7 @@ async fn inspect(
         "person"
     };
     Ok(TransferPreview {
+        connection,
         tool_transfer: kind == ResourceKind::Service
             && raw.get_str("offering_kind").ok() == Some("tool"),
         kind,
@@ -527,9 +558,15 @@ async fn inspect(
         previous_owner_user_id: owner,
         previous_owner_name,
         new_owner_user_id: destination.into(),
-        destination_name: destination_user
-            .display_name
-            .unwrap_or(destination_user.email),
+        destination_name: if kind == ResourceKind::Connection
+            && destination_user.user_type == UserType::Person
+        {
+            destination.into()
+        } else {
+            destination_user
+                .display_name
+                .unwrap_or(destination_user.email)
+        },
         destination_type,
         version: hex::encode(hash.finalize()),
         routes_to_retire,
@@ -581,6 +618,7 @@ pub async fn preview_with_agent(
 ) -> AppResult<TransferPreview> {
     preview_with_platform(
         db,
+        None,
         actor,
         api_key_id,
         first_party_human,
@@ -596,6 +634,7 @@ pub async fn preview_with_agent(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn preview_with_platform(
     db: &Database,
+    keys: Option<&crate::crypto::aes::EncryptionKeys>,
     actor: &str,
     api_key_id: Option<&str>,
     first_party_human: bool,
@@ -627,6 +666,7 @@ pub(crate) async fn preview_with_platform(
     let result = inspect(
         db,
         &mut session,
+        keys,
         kind,
         resource_id,
         destination,
@@ -648,7 +688,7 @@ pub(crate) enum TransferDecision {
     },
     Accept {
         invitation_id: String,
-        recipient: String,
+        recipient: crate::services::audit_service::AuditActor,
         enforce_admin_mfa: bool,
     },
     #[cfg(test)]
@@ -733,7 +773,14 @@ pub(crate) async fn transfer_with_platform(
     let destination = destination.to_owned();
     let request_id = request_id.to_owned();
     let expected_version = expected_version.to_owned();
+    let accepting_person = match &decision {
+        TransferDecision::Accept { recipient, .. } if kind == ResourceKind::Connection => {
+            Some(recipient.user_id.clone())
+        }
+        _ => None,
+    };
     let receipt_matches = {
+        let accepting_person = accepting_person.clone();
         let actor = actor.clone();
         let api_key_id = api_key_id.clone();
         let resource_id = resource_id.clone();
@@ -741,6 +788,9 @@ pub(crate) async fn transfer_with_platform(
         let expected_version = expected_version.clone();
         move |receipt: &OwnershipTransfer| {
             receipt.actor_user_id == actor
+                && accepting_person
+                    .as_ref()
+                    .is_none_or(|person| receipt.accepted_by.as_ref() == Some(person))
                 && receipt.actor_api_key_id == api_key_id
                 && receipt.resource_kind == kind.name()
                 && receipt.resource_id == resource_id
@@ -760,6 +810,7 @@ pub(crate) async fn transfer_with_platform(
                 &db,
                 &mut session,
                 &receipt,
+                accepting_person.as_deref(),
                 first_party_human,
                 platform_access,
             )
@@ -858,7 +909,9 @@ pub(crate) async fn transfer_with_platform(
     if kind == ResourceKind::ChannelBot {
         super::durable_wake_tests::after("channel_transfer_after_secret_snapshot").await;
     }
-    let refresh_key_id = if committing && kind == ResourceKind::ChannelBot {
+    let refresh_key_id = if committing && kind == ResourceKind::Connection {
+        connection::refresh_key(&db, &resource_id, &actor).await?
+    } else if committing && kind == ResourceKind::ChannelBot {
         db.collection::<Document>(BOTS)
             .find_one(doc! { "_id": &resource_id, "platform": "x", "is_active": true })
             .projection(doc! { "connection_id": 1 })
@@ -871,9 +924,7 @@ pub(crate) async fn transfer_with_platform(
     let refresh_lease = if let Some(key_id) = refresh_key_id.as_deref() {
         let name = crate::services::user_token_service::user_api_key_refresh_lease_name(key_id);
         Some(refresh_runtime.acquire(&db, &name).await?.ok_or_else(|| {
-            AppError::Conflict(
-                "The X OAuth credential is refreshing. Retry the transfer shortly".into(),
-            )
+            AppError::Conflict("The credential is refreshing. Retry the transfer shortly".into())
         })?)
     } else {
         None
@@ -884,6 +935,7 @@ pub(crate) async fn transfer_with_platform(
         let db = db.clone();
         let request_id = request_id.clone();
         let receipt_matches = receipt_matches.clone();
+        let accepting_person = accepting_person.clone();
         let refresh_lease = refresh_lease.clone();
         crate::services::service_history::transaction::run_send(
             &transaction_db,
@@ -894,6 +946,7 @@ pub(crate) async fn transfer_with_platform(
                 let db = db.clone();
                 let request_id = request_id.clone();
                 let receipt_matches = receipt_matches.clone();
+                let accepting_person = accepting_person.clone();
                 let refresh_lease = refresh_lease.clone();
                 let actor = actor.clone();
                 let api_key_id = api_key_id.clone();
@@ -916,7 +969,7 @@ pub(crate) async fn transfer_with_platform(
                         "Transfer request ID was already used for another operation".into(),
                     ));
                 }
-                access::authorize_replay(&db, transaction, &receipt, first_party_human, platform_access).await?;
+                access::authorize_replay(&db, transaction, &receipt, accepting_person.as_deref(), first_party_human, platform_access).await?;
                 return Ok(TransferOutcome::Completed(receipt));
             }
             let owner = access::resource_owner(&db, transaction, kind, &resource_id).await?;
@@ -924,6 +977,7 @@ pub(crate) async fn transfer_with_platform(
             let reviewed = inspect(
                 &db,
                 transaction,
+                keys,
                 kind,
                 &resource_id,
                 &destination,
@@ -948,12 +1002,15 @@ pub(crate) async fn transfer_with_platform(
             }
             let acceptance_audit = match &decision {
                 TransferDecision::Propose { session_id, audit_actor } => {
+                    if kind == ResourceKind::Connection {
+                        connection::fence_sender(&db, transaction, &reviewed, session_id.as_deref()).await?;
+                    }
                     let pending = consent::propose(&db, transaction, &reviewed, &request_id, audit_actor,
                         first_party_human, platform_authority, session_id.as_deref()).await?;
                     return Ok(TransferOutcome::Pending(pending));
                 }
                 TransferDecision::Accept {invitation_id, recipient, enforce_admin_mfa} => {
-                    Some(consent::claim(&db, transaction, &request_id, invitation_id, recipient, &destination, *enforce_admin_mfa).await?)
+                    Some(consent::claim(&db, transaction, &request_id, invitation_id, &recipient.user_id, &destination, *enforce_admin_mfa).await?)
                 }
                 #[cfg(test)]
                 TransferDecision::ExerciseCommit => None,
@@ -1027,7 +1084,11 @@ pub(crate) async fn transfer_with_platform(
             }
 
             let mut retired_routes = 0;
+            let destination_resource = if kind == ResourceKind::Connection {
+                Some(Box::pin(connection::commit(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?)
+            } else {
             let owner_field = match kind {
+                ResourceKind::Connection => unreachable!(),
                 ResourceKind::Service => "owner_user_id",
                 ResourceKind::ChannelBot => {
                     db.collection::<Document>(SETTINGS)
@@ -1104,6 +1165,7 @@ pub(crate) async fn transfer_with_platform(
             }
             let mut resource_filter = doc! { "_id": &resource_id, "is_active": true };
             match kind {
+                ResourceKind::Connection => unreachable!(),
                 ResourceKind::Service => {
                     resource_filter.insert(
                         "$and",
@@ -1134,8 +1196,10 @@ pub(crate) async fn transfer_with_platform(
                     &db, transaction, &resource_id,
                 ).await?;
             }
+            None
+            };
             let accepted_by = match &decision {
-                TransferDecision::Accept { recipient, .. } => Some(recipient.clone()),
+                TransferDecision::Accept { recipient, .. } => Some(recipient.user_id.clone()),
                 _ => None,
             };
             let receipt = OwnershipTransfer {
@@ -1156,7 +1220,10 @@ pub(crate) async fn transfer_with_platform(
                 .insert_one(&receipt)
                 .session(&mut **transaction)
                 .await?;
-            if let Some(actor) = acceptance_audit {
+            if let Some(id) = destination_resource {
+                let TransferDecision::Accept { recipient, .. } = &decision else { return Err(connection::changed()) };
+                connection::audit(&db, transaction, &receipt, &id, acceptance_audit.as_ref().ok_or_else(connection::changed)?, recipient).await?;
+            } else if let Some(actor) = acceptance_audit {
                 crate::services::audit_service::log_actor_event_in_transaction(
                     &db, transaction, &actor, "admin_ownership_transferred",
                     serde_json::json!({"transfer_id":receipt.id, "resource_kind":receipt.resource_kind,
@@ -1201,6 +1268,7 @@ pub(crate) async fn transfer_with_platform(
                         &db,
                         &mut session,
                         &receipt,
+                        accepting_person.as_deref(),
                         first_party_human,
                         platform_access,
                     )
@@ -1258,6 +1326,11 @@ pub async fn list_resources(
     search: Option<&str>,
     offset: u64,
 ) -> AppResult<Vec<Document>> {
+    if kind == ResourceKind::Connection {
+        return Err(AppError::Forbidden(
+            "Personal connections have no admin inventory".into(),
+        ));
+    }
     let mut filter = doc! { "is_active": true };
     if let Some(owner) = owner {
         valid_id(owner)?;
@@ -1265,7 +1338,7 @@ pub async fn list_resources(
             ResourceKind::Service => {
                 filter.insert("$and", vec![catalog_owner_filter(owner)]);
             }
-            ResourceKind::ChannelBot => {
+            ResourceKind::ChannelBot | ResourceKind::Connection => {
                 filter.insert("user_id", owner);
             }
         }

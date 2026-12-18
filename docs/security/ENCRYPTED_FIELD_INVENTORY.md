@@ -220,6 +220,10 @@ The dedicated connector store owns `oauth_states.pending_callback.encrypted_code
 - Fields bound to an owner must authenticate and re-encrypt for the new owner
   in the same fenced transfer transaction. Oracle pool transfer must preserve the
   established pool-bound outer envelope contract.
+- [Connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections) authenticates
+  the source `user_api_keys.credential_encrypted` and writes v3 under the fresh
+  key UUID, destination owner and same field. Other secret fields and custom
+  headers block transfer. No ciphertext enters a proposal, receipt or audit.
 - Oracle profile and snapshot adapters authenticate and rewrap only the outer
   server envelope, preserving their established pool/profile/generation/revision
   or pool/snapshot/version AAD. Inner browser payloads remain recipient-sealed.

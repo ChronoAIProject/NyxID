@@ -78,6 +78,11 @@ MIME type, byte size, creation and expiry timestamps).
 
 ### Export ownership
 
+[Transferred connections](ADMIN_OWNERSHIP_TRANSFERS.md#connections) use the
+ordinary services allowlist under each row's current owner. The sender can
+export their tombstone, the recipient their new bundle. Pending offers,
+retained transfer receipts and encrypted credentials stay outside the export.
+
 Export selectors are explicit per collection and independent of deletion selectors.
 An invite-code record includes only the requesting person's usage elements; it
 never includes other redeemers, their emails or the administrator's note.

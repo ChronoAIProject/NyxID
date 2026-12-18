@@ -1,4 +1,24 @@
-export type OwnershipResourceKind = "service" | "channel_bot";
+export type OwnershipResourceKind = "service" | "channel_bot" | "connection";
+
+export interface ConnectionDependent {
+  readonly id: string;
+  readonly expires_at: string | null;
+}
+
+export interface ConnectionManifest {
+  readonly slug: string;
+  readonly credential_class: "bot_token" | "app_api_key" | "app_id_secret" | null;
+  readonly endpoint_label: string | null;
+  readonly key_label: string | null;
+  readonly specialists: readonly ConnectionDependent[];
+  readonly model_routes: readonly ConnectionDependent[];
+  readonly agent_consents: readonly ConnectionDependent[];
+  readonly key_read_grants: readonly ConnectionDependent[];
+  readonly execution_permissions: readonly ConnectionDependent[];
+  readonly agent_bindings: readonly ConnectionDependent[];
+  readonly triggers: readonly ConnectionDependent[];
+  readonly api_keys: readonly ConnectionDependent[];
+}
 
 export interface OwnershipResource {
   readonly id: string;
@@ -11,6 +31,7 @@ export interface OwnershipResource {
 }
 
 export interface OwnershipTransferPreview {
+  readonly connection?: ConnectionManifest;
   readonly resource_kind: OwnershipResourceKind;
   readonly resource_id: string;
   readonly name: string;
@@ -54,6 +75,8 @@ export interface OwnershipDestination {
 }
 
 export interface IncomingOwnershipTransfer {
+  readonly sender_display_name?: string;
+  readonly sender_email?: string;
   readonly invitation_id: string;
   readonly resource_name: string;
   readonly resource_id: string;

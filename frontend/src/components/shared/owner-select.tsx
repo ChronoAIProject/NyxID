@@ -79,7 +79,7 @@ export function OwnerSelect({
           {value ? (
             <span className="min-w-0">
               <span className="block truncate">
-                {value.display_name || value.email}
+                {value.display_name || value.email || value.id}
               </span>
               {value.display_name && (
                 <span className="block truncate text-13 text-muted-foreground">
@@ -111,7 +111,9 @@ export function OwnerSelect({
               onValueChange={setSearch}
               aria-label={translateUi("Search owners")}
               placeholder={
-                ownerType === "person"
+                ownerType === "person" && kind === "connection"
+                  ? translateUi("Enter the recipient’s account ID…")
+                  : ownerType === "person"
                   ? translateUi("Search people or enter an account ID…")
                   : translateUi("Search organizations or enter ID…")
               }
@@ -141,7 +143,7 @@ export function OwnerSelect({
               >
                 <span className="min-w-0 flex-1">
                   <span className="block truncate">
-                    {owner.display_name || owner.email}
+                    {owner.display_name || owner.email || owner.id}
                     {!owner.is_active
                       ? translateUi(" (inactive)")
                       : owner.id === currentOwnerId

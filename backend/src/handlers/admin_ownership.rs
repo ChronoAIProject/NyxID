@@ -57,6 +57,8 @@ pub struct TransferRequest {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PreviewResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<transfers::connection::Manifest>,
     pub resource_kind: ResourceKind,
     pub resource_id: String,
     pub name: String,
@@ -152,12 +154,13 @@ pub async fn preview(
     Json(body): Json<PreviewRequest>,
 ) -> AppResult<Json<PreviewResponse>> {
     auth.ensure_write_scope()?;
-    let platform_access = ownership_platform_access(&state, &auth).await?;
+    let platform_access = ownership_platform_access(&state, &auth, kind).await?;
     let preview = transfers::preview_with_platform(
         &state.db,
+        Some(&state.encryption_keys),
         &auth.user_id.to_string(),
         auth.api_key_id.as_deref(),
-        super::login_client_context::require_first_party_human(&auth).is_ok(),
+        first_party(&auth, kind),
         kind,
         &id,
         &body.new_owner_user_id,
@@ -166,6 +169,10 @@ pub async fn preview(
     )
     .await?;
     let effects = match kind {
+        ResourceKind::Connection => vec![
+            "The connection, endpoint and app credential move with their exact slug and labels.".into(),
+            "Existing grants and history stay with the sender. Provider-side copies remain valid.".into(),
+        ],
         ResourceKind::Service => vec![
             "Catalog ownership changes; shared service configuration remains managed by NyxID admins.".into(),
             "Existing connections, credentials, visibility, platform-key grants and pricing are preserved.".into(),
@@ -185,6 +192,7 @@ pub async fn preview(
         }
     };
     Ok(Json(PreviewResponse {
+        connection: preview.connection,
         resource_kind: preview.kind,
         resource_id: preview.resource_id,
         name: preview.name,
@@ -212,7 +220,7 @@ pub async fn transfer(
     Json(body): Json<TransferRequest>,
 ) -> AppResult<(axum::http::StatusCode, Json<TransferResponse>)> {
     auth.ensure_write_scope()?;
-    let platform_access = ownership_platform_access(&state, &auth).await?;
+    let platform_access = ownership_platform_access(&state, &auth, kind).await?;
     let actor = auth.user_id.to_string();
     let receipt = transfers::transfer_with_platform(
         &state.db,
@@ -220,8 +228,7 @@ pub async fn transfer(
         TransferCommand {
             actor: &actor,
             api_key_id: auth.api_key_id.as_deref(),
-            first_party_human: super::login_client_context::require_first_party_human(&auth)
-                .is_ok(),
+            first_party_human: first_party(&auth, kind),
             kind,
             resource_id: &id,
             destination: &body.new_owner_user_id,
@@ -282,6 +289,10 @@ fn completed_response(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct IncomingTransfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_email: Option<String>,
     invitation_id: String,
     resource_name: String,
     resource_id: String,
@@ -300,18 +311,36 @@ pub async fn incoming(
     auth: AuthUser,
 ) -> AppResult<Json<Vec<IncomingTransfer>>> {
     crate::mw::auth::require_first_party_human(&auth)?;
-    let rows = transfers::consent::incoming(&state.db, &auth.user_id.to_string()).await?;
+    let mut rows = transfers::consent::incoming(&state.db, &auth.user_id.to_string()).await?;
+    rows.retain(|row| row.resource_kind != "connection" || auth.session_id.is_some());
+    let sender_ids: Vec<_> = rows
+        .iter()
+        .filter(|row| row.resource_kind == "connection")
+        .map(|row| row.previous_owner_user_id.as_str())
+        .collect();
+    let senders = if sender_ids.is_empty() {
+        Default::default()
+    } else {
+        transfers::owner_identities(&state.db, &sender_ids).await?
+    };
     Ok(Json(
         rows.into_iter()
-            .map(|row| IncomingTransfer {
-                invitation_id: row.invitation_id,
-                resource_name: row.resource_name,
-                resource_id: row.resource_id,
-                resource_kind: row.resource_kind,
-                previous_owner_user_id: row.previous_owner_user_id,
-                new_owner_user_id: row.new_owner_user_id,
-                routes_to_retire: row.routes_to_retire,
-                expires_at: row.expires_at.to_rfc3339(),
+            .map(|row| {
+                let sender = senders
+                    .get(&row.previous_owner_user_id)
+                    .filter(|_| row.resource_kind == "connection");
+                IncomingTransfer {
+                    sender_display_name: sender.and_then(|s| s.name.clone()),
+                    sender_email: sender.and_then(|s| s.email.clone()),
+                    invitation_id: row.invitation_id,
+                    resource_name: row.resource_name,
+                    resource_id: row.resource_id,
+                    resource_kind: row.resource_kind,
+                    previous_owner_user_id: row.previous_owner_user_id,
+                    new_owner_user_id: row.new_owner_user_id,
+                    routes_to_retire: row.routes_to_retire,
+                    expires_at: row.expires_at.to_rfc3339(),
+                }
             })
             .collect(),
     ))
@@ -330,12 +359,20 @@ pub async fn accept(
     crate::mw::auth::require_first_party_human(&auth)?;
     let recipient = auth.user_id.to_string();
     let row = transfers::consent::for_recipient(&state.db, &id, &recipient).await?;
+    if row.resource_kind == "connection"
+        && (auth.session_id.is_none() || row.actor_session_id.is_none())
+    {
+        return Err(AppError::Forbidden(
+            "A first-party session is required".into(),
+        ));
+    }
     let platform = if row.platform_authority {
         access::OwnershipPlatformAccess::Granted
     } else {
         access::OwnershipPlatformAccess::Absent
     };
     let kind = match row.resource_kind.as_str() {
+        "connection" => ResourceKind::Connection,
         "service" => ResourceKind::Service,
         "channel_bot" => ResourceKind::ChannelBot,
         _ => return Err(AppError::Internal("Invalid transfer resource kind".into())),
@@ -357,7 +394,7 @@ pub async fn accept(
         platform,
         transfers::TransferDecision::Accept {
             invitation_id: id,
-            recipient,
+            recipient: audit_service::AuditActor::from_auth_user(&auth),
             enforce_admin_mfa: state.config.admin_mfa_enforcement
                 == crate::config::AdminMfaEnforcement::Enforce,
         },
@@ -391,12 +428,12 @@ pub async fn authorization(
             resource: None,
         }));
     }
-    let platform_access = ownership_platform_access(&state, &auth).await?;
+    let platform_access = ownership_platform_access(&state, &auth, kind).await?;
     let result = access::require_resource_access_with_platform(
         &state.db,
         &auth.user_id.to_string(),
         auth.api_key_id.as_deref(),
-        super::login_client_context::require_first_party_human(&auth).is_ok(),
+        first_party(&auth, kind),
         kind,
         &id,
         platform_access,
@@ -408,6 +445,7 @@ pub async fn authorization(
             name: row
                 .get_str("name")
                 .or_else(|_| row.get_str("label"))
+                .or_else(|_| row.get_str("slug"))
                 .unwrap_or_default()
                 .into(),
             owner_user_id: owner,
@@ -418,6 +456,7 @@ pub async fn authorization(
         }),
         Ok(_) => None,
         Err(AppError::NotFound(_)) => None,
+        Err(AppError::SecurityReadinessUnavailable) if kind == ResourceKind::Connection => None,
         Err(error)
             if !matches!(
                 platform_access,
@@ -469,19 +508,20 @@ pub async fn destinations(
     Query(query): Query<DestinationQuery>,
 ) -> AppResult<Json<DestinationList>> {
     auth.ensure_write_scope()?;
-    let platform_access = ownership_platform_access(&state, &auth).await?;
+    let platform_access = ownership_platform_access(&state, &auth, kind).await?;
     let actor = auth.user_id.to_string();
     let (owner, admin, _) = access::require_resource_access_with_platform(
         &state.db,
         &actor,
         auth.api_key_id.as_deref(),
-        super::login_client_context::require_first_party_human(&auth).is_ok(),
+        first_party(&auth, kind),
         kind,
         &id,
         platform_access,
     )
     .await?;
-    let (rows, total) = access::destination_candidates(
+    let (rows, total) = access::destination_candidates_for_kind(
+        kind,
         &state.db,
         &actor,
         &owner,
@@ -503,12 +543,18 @@ pub async fn destinations(
     Ok(Json(DestinationList { users, total }))
 }
 
+fn first_party(auth: &AuthUser, kind: ResourceKind) -> bool {
+    super::login_client_context::require_first_party_human(auth).is_ok()
+        && (kind != ResourceKind::Connection || auth.session_id.is_some())
+}
+
 async fn ownership_platform_access(
     state: &AppState,
     auth: &AuthUser,
+    kind: ResourceKind,
 ) -> AppResult<access::OwnershipPlatformAccess> {
     // Agent Keys only exercise asset authority, even with a verified owner.
-    if auth.api_key_id.is_some() {
+    if kind == ResourceKind::Connection || auth.api_key_id.is_some() {
         return Ok(access::OwnershipPlatformAccess::Absent);
     }
     if state.config.admin_mfa_enforcement == crate::config::AdminMfaEnforcement::Off {
