@@ -84,6 +84,18 @@ export function ShareAgentDialog({
   );
 }
 
+function unavailableReason(reason: Sharing["unavailable"][number]["reason"]): string {
+  switch (reason) {
+    case "organization_connection": return translateUi("Shared agents can’t use organization connections.");
+    case "node_routed": return translateUi("Runs through a node.");
+    case "disabled": return translateUi("This connection is disabled.");
+    case "identity_forwarding": return translateUi("Forwards your identity to the service.");
+    case "not_http": return translateUi("Shared agents require an HTTP connection.");
+    case "internal_catalog": return translateUi("This service is for internal use only.");
+    case "inactive_catalog": return translateUi("This service is unavailable in the catalog.");
+  }
+}
+
 function SharingEditor({
   id,
   policy,
@@ -289,10 +301,21 @@ function SharingEditor({
                 </Select>
               </GroupedRow>
             ))
-          ) : (
+          ) : policy.unavailable.length ? null : (
             <GroupedRow title={translateUi("No eligible services granted.")} />
           )}
         </GroupedList>
+        {policy.unavailable.length > 0 && (
+          <GroupedList title={translateUi("Unavailable for sharing")}>
+            {policy.unavailable.map((service) => (
+              <GroupedRow
+                key={service.id}
+                title={<span className="text-muted-foreground">{service.name}</span>}
+                description={unavailableReason(service.reason)}
+              />
+            ))}
+          </GroupedList>
+        )}
         <GroupedFormActions
           changes={() => [...describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "enabled", label: translateUi("Sharing enabled") }, { key: "audience", label: translateUi("People and organizations"), list: (value) => Array.isArray(value) ? value.map((person: SharingForm["audience"][number]) => `${audienceLabel(person)} · ${translateUi(person.role === "manager" ? "Manager" : "User")}`) : [] }]), ...recordChanges(form.formState.defaultValues?.shared_access, form.getValues("shared_access"), (key) => `${translateUi("Service access")} · ${policy.services.find((service) => service.id === key)?.name ?? key}`, labelValue({ read: translateUi("Read"), use: translateUi("Use"), all: translateUi("All granted actions") }, translateUi("Withheld")))]}
           disabled={!form.formState.isValid}

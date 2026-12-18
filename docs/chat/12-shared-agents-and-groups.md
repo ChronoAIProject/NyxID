@@ -443,6 +443,14 @@ credential refresh, retries and outages cannot swap between these accounts;
 another pool member needs the same fresh explicit admission. Unknown or
 withheld owner resources are not disclosed through search or fallback hints.
 
+If a shared turn's `/service` choice has no eligible match, an exact connection
+UUID or unambiguous slug for an owner-visible grant listed as unavailable in
+the [share dialog](#9-frontend-experience) returns `not_shared_with_you` at
+admission. The message explains the restriction and confirms that no other
+account was used. It includes no account, organization, node or connection
+identifiers. Missing, inaccessible and merely withheld connections retain
+`connection_unavailable`. These diagnostics never supply selection candidates.
+
 Require a live bound turn unconditionally for ordinary shared-key requests, independent of
 the older `assistant:live-turn-gate` rollout. Only server-owned, leased async watches
 and human-started private voice sessions can authenticate an idle key, against
@@ -617,8 +625,15 @@ visibility never substitutes for enforcement.
   eligible. The owner sees effective roles,
   access sources, remove actions and an explicit enabled state. Manager and user
   descriptions say what they can edit. A “Services for shared users” section
-  lists only the agent's grants, initially Withheld, with #1996's level and
-  operation picker. Pinned skills are shown as part of the shared agent behavior
+  lists eligible grants, initially Withheld, with #1996's level and
+  operation picker. The owner-only sharing response also lists other visible
+  grants in `unavailable` as `{id, name, reason}`. The dialog shows these as
+  muted, read-only rows and treats an absent list as empty. An
+  `organization_connection` takes precedence over `node_routed` for a grant
+  with both restrictions. Other reasons are `disabled`, `not_http`,
+  `identity_forwarding`, `internal_catalog` and `inactive_catalog` (including
+  a missing catalog entry). Deleted connections and grants outside the
+  owner's live visibility are omitted. Pinned skills are shown as part of the shared agent behavior
   and are not replaced by owner-private notes. Channel guest access is visibly
   separate. The dialog states that private chats stay private and recipients pay
   NyxID usage.

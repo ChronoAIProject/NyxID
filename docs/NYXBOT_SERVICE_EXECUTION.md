@@ -39,7 +39,9 @@ Details → Connections** and applies across the owner's agents.
 An invalid command or unavailable selection fails turn admission with the existing
 `validation_error` / 1008 response and an additive `details.reason`:
 `invalid_selector`, `connection_unavailable`, `connection_disabled`,
-`connection_access_denied`, or `ambiguous_selection`. Guidance names the repair
+`connection_access_denied`, `ambiguous_selection`, or
+[`not_shared_with_you` for an ineligible shared-agent grant](chat/12-shared-agents-and-groups.md#selection-is-stable-across-transports).
+Guidance names the restriction or repair
 (enable/reconnect the connection, restore access, or choose an exact connection)
 instead of silently ignoring a command and repeating the selection prompt.
 Missing and inaccessible IDs are indistinguishable unless the owner can already

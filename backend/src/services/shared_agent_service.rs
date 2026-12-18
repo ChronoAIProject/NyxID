@@ -25,6 +25,9 @@ use crate::{
     },
 };
 
+mod grants;
+pub(crate) use grants::dialog_grants;
+
 pub const FLAG: &str = super::feature_flag_service::SHARED_AGENTS_FLAG_KEY;
 const MAX_SHARES: usize = 500;
 
