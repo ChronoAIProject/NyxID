@@ -92,6 +92,24 @@ async fn public_mount_coalesces_owners_and_keeps_queries_distinct() {
 }
 
 #[tokio::test]
+async fn public_mount_failure_never_hides_another_owners_refresh() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let cache = cache_for(&server.uri());
+    let url = format!("{}{PATH}", server.uri());
+    respond(&server, ResponseTemplate::new(503)).await;
+    assert!(load(&cache, &url, "a").await.is_err());
+    respond(&server, spec(2)).await;
+    let refreshed = load(&cache, &url, "b").await.unwrap();
+    let recovered = load(&cache, &url, "a").await.unwrap();
+    assert!(Arc::ptr_eq(
+        &refreshed.mcp_endpoints,
+        &recovered.mcp_endpoints
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn third_party_and_private_mounts_stay_owner_scoped() {
     let _guard = SpecCacheTestGuard::acquire();
     let server = MockServer::start().await;
