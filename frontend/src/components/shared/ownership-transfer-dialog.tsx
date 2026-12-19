@@ -1,3 +1,4 @@
+import { AutomationReview } from "./automation-transfer";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
@@ -62,7 +63,7 @@ export function OwnershipTransferDialog({
     defaultValues: { new_owner_user_id: "" },
   });
   const [includeMemory, setIncludeMemory] = useState(true);
-  const [ownerType, setOwnerType] = useState<"person" | "org">("org");
+  const [ownerType, setOwnerType] = useState<"person" | "org">(kind === "automation" ? "person" : "org");
   const [selectedOwner, setSelectedOwner] = useState<SelectedOwner | null>(
     null,
   );
@@ -131,7 +132,7 @@ export function OwnershipTransferDialog({
           <DialogTitle>
             {review ? translateUi("Review ownership transfer") : translateUi("Transfer ownership")}
           </DialogTitle>
-          <DialogDescription>{translateUi("Move ")}{resource.name}{translateUi(" to a specific person or organization.")}</DialogDescription>
+          <DialogDescription>{translateUi("Move ")}{resource.name}{kind === "automation" ? translateUi(" to another person.") : translateUi(" to a specific person or organization.")}</DialogDescription>
         </DialogHeader>
         {review ? (
           <div className="max-h-[60dvh] space-y-4 overflow-y-auto text-14">
@@ -158,6 +159,7 @@ export function OwnershipTransferDialog({
                 </span>
               </dd>
             </dl>
+            {review.preview.automation && <AutomationReview manifest={review.preview.automation} />}
             {review.preview.specialist && <SpecialistReview manifest={review.preview.specialist} />}
             <ul className="list-disc space-y-2 pl-5">
               {review.preview.effects.map((effect) => (
@@ -195,7 +197,7 @@ export function OwnershipTransferDialog({
               <Label htmlFor="destination-type">{translateUi("Destination type")}</Label>
               <Select
                 value={ownerType}
-                disabled={pending}
+                disabled={pending || kind === "automation"}
                 onValueChange={(value) => {
                   setOwnerType(value as "person" | "org");
                   form.setValue("new_owner_user_id", "");

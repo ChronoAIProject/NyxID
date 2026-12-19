@@ -79,8 +79,28 @@ pub enum DeliverTo {
     Notification,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationPolicyReset {
+    ThreadPolicy,
+    ConfirmationPolicy,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferSetup {
+    #[serde(default)]
+    pub reset_policies: Vec<AutomationPolicyReset>,
+    pub was_active: bool,
+    pub choose_delivery: bool,
+    pub rotate_webhook: bool,
+    pub connection_slug: Option<String>,
+    pub connection_missing: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScheduleState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_setup: Option<TransferSetup>,
     #[serde(default)]
     pub terminal_failure_code: Option<String>,
     #[serde(default)]

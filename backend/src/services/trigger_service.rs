@@ -108,7 +108,7 @@ pub enum WebhookAdmission {
     Duplicate,
 }
 
-fn new_secret(prefix: &str) -> Zeroizing<String> {
+pub(super) fn new_secret(prefix: &str) -> Zeroizing<String> {
     let random = Zeroizing::new(generate_random_token());
     let mut secret = Zeroizing::new(String::with_capacity(prefix.len() + random.len()));
     secret.push_str(prefix);
@@ -129,6 +129,30 @@ impl Drop for TriggerEventEnvelope {
     fn drop(&mut self) {
         crate::crypto::secret_json::clear_json_strings(&mut self.payload);
     }
+}
+
+pub(super) async fn reserve_schedule(
+    db: &Database,
+    owner: &str,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    db.collection::<bson::Document>(schedules::OWNER_LIMITS)
+        .update_one(doc! {"_id": owner}, doc! {"$inc":{"version":1}})
+        .upsert(true)
+        .session(&mut *session)
+        .await?;
+    if db
+        .collection::<Trigger>(TRIGGERS)
+        .count_documents(doc! {"user_id":owner,"source":"schedule"})
+        .session(session)
+        .await?
+        >= 100
+    {
+        return Err(AppError::ValidationError(
+            "An owner can have at most 100 schedules".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn create(
@@ -289,26 +313,7 @@ pub async fn create(
                     }
                 }
                 if saved.source == TriggerSource::Schedule {
-                    db_copy
-                        .collection::<bson::Document>(schedules::OWNER_LIMITS)
-                        .update_one(
-                            doc! { "_id": &saved.user_id },
-                            doc! { "$inc": {"version":1} },
-                        )
-                        .upsert(true)
-                        .session(&mut *session)
-                        .await?;
-                    if db_copy
-                        .collection::<Trigger>(TRIGGERS)
-                        .count_documents(doc! { "user_id": &saved.user_id, "source": "schedule" })
-                        .session(&mut *session)
-                        .await?
-                        >= 100
-                    {
-                        return Err(AppError::ValidationError(
-                            "An owner can have at most 100 schedules".into(),
-                        ));
-                    }
+                    reserve_schedule(&db_copy, &saved.user_id, session).await?;
                 }
                 db_copy
                     .collection::<Trigger>(TRIGGERS)
@@ -466,6 +471,7 @@ pub async fn update(
     if let Some(label) = input.label {
         next.label = validate_label(&label)?;
     }
+    let reviewed_delivery = input.delivery.is_some();
     if let Some(status) = input.status {
         next.status = status;
         next.schedule_state.pause_reason = None;
@@ -529,6 +535,31 @@ pub async fn update(
             schedules::compute::next(spec, Utc::now())?
         };
     }
+    if let Some(setup) = &mut next.schedule_state.transfer_setup {
+        let TriggerDelivery::Assistant { agent_id, .. } = &next.delivery else {
+            return Err(AppError::ValidationError(
+                "Transferred automations require assistant delivery.".into(),
+            ));
+        };
+        next.schedule_state.pause_reason = Some("ownership_transferred".into());
+        if reviewed_delivery {
+            setup.choose_delivery = false;
+        }
+        if next.status == TriggerStatus::Active {
+            if setup.choose_delivery || setup.rotate_webhook || agent_id.is_empty() {
+                return Err(AppError::Conflict(
+                    "Finish automation setup before turning it on.".into(),
+                ));
+            }
+            if let Some(spec) = &next.schedule {
+                let settings = super::assistant_settings_service::get(db, &next.user_id).await?;
+                schedules::compute::validate(spec, settings.schedule_minimum_minutes)?;
+            }
+            next.assistant_target_owner =
+                validate_associations(db, &next.user_id, None, &next.delivery).await?;
+            next.schedule_state.pause_reason = None;
+        }
+    }
     let schedule_changed = next.schedule != current.schedule || input.status.is_some();
     let target_changed = match (&next.delivery, &current.delivery) {
         (
@@ -581,6 +612,23 @@ pub async fn update(
                     "schedule_state.terminal_failure_count": 0,
                 };
                 let mut saved = saved.clone();
+                if let Some(setup)=&saved.schedule_state.transfer_setup {
+                    let TriggerDelivery::Assistant{agent_id,..}=&saved.delivery else {return Err(AppError::TriggerDeliveryUnsupported)};
+                    if !agent_id.is_empty() && db_copy.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                        .find_one(doc!{"_id":agent_id,"user_id":&saved.user_id,"destroyed_at":null,"kind":{"$in":["specialist","nyxbot"]}})
+                        .session(&mut *session).await?.is_none() {
+                        return Err(AppError::Conflict("Choose one of your own agents.".into()));
+                    }
+                    if saved.status==TriggerStatus::Active {
+                        let connection=super::ownership_transfer_service::automation::connection_target(&db_copy,session,&saved.user_id,setup.connection_slug.as_deref()).await?;
+                        if setup.connection_slug.is_some() && connection.is_none() {
+                            return Err(AppError::Conflict("Reconnect the service before turning on this automation.".into()));
+                        }
+                        set.insert("user_service_id",connection);
+                        saved.schedule_state.transfer_setup=None;
+                    }
+                    set.insert("schedule_state.transfer_setup",bson::to_bson(&saved.schedule_state.transfer_setup).map_err(serialization_error)?);
+                }
                 if schedule_changed {
                     let live = db_copy
                         .collection::<Trigger>(TRIGGERS)
@@ -697,6 +745,9 @@ pub async fn rotate_secret(
         "schedule_state.terminal_failure_count": 0,
         "updated_at": bson::DateTime::from_chrono(Utc::now().max(current.updated_at + chrono::Duration::milliseconds(1))),
     };
+    if current.schedule_state.transfer_setup.is_some() {
+        set_doc.insert("schedule_state.transfer_setup.rotate_webhook", false);
+    }
     let update = match current.verification {
         TriggerVerification::HmacSha256 { .. } => {
             let encrypted = super::trigger_record_service::encrypt_secret(

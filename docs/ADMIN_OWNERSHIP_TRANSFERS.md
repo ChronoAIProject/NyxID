@@ -1,7 +1,8 @@
 # Ownership transfers
 
 Owners can transfer their own non-Tool custom catalog services, supported channel bots and [eligible personal connections](#connections).
-Personal owners can also offer [specialists](#specialists) from Agent details.
+Personal owners can also offer [specialists](#specialists) from Agent details
+and [automations](#automations) from Automations.
 Tool definitions require a live platform Admin using a first-party human session,
 even when the caller created or owns the Tool. Tools Managers and Agent Keys
 cannot transfer Tools. This rule applies to capability checks, preview, commit,
@@ -80,12 +81,12 @@ The asset routes accept human sessions and eligible Agent Keys:
 
 A proposal returns 202 with `pending: true`. `GET /api/v1/ownership/incoming` lists live proposals for the recipient, and `POST /api/v1/ownership/incoming/{invitation_id}/accept` performs the transfer. The server-generated invitation ID binds the action to this particular proposal. Upgrade or drain all replicas serving transfer writes before enforcing recipient acceptance on the original route and its admin alias. Older readers do not treat proposals as completed transfer receipts.
 
-`kind` is `service`, `channel_bot`, `connection` or `specialist`. The existing `/admin/ownership` inventory
+`kind` is `service`, `channel_bot`, `connection`, `specialist` or `automation`. The existing `/admin/ownership` inventory
 and preview/transfer aliases remain for compatibility; the admin inventory is
 still platform-admin-only. Delegated tokens and service accounts cannot commit
 transfers. All routes retain the same dependency blockers and atomic commit.
 
-For connections and specialists, the authorization probe ignores platform
+For connections, specialists and automations, the authorization probe ignores platform
 access and returns HTTP 200 with `can_transfer: false` when the owner's flag
 is disabled or fleet readiness is lost. The recipient's incoming card shows
 the sender's display name and email. Verify who supplied the credentials or
@@ -237,6 +238,68 @@ The receipt pairs the source and new IDs under the transfer ID. Chained
 metadata-only events attribute each side to its human actor with that request's
 IP and user agent. The destination owner ID identifies the organization when
 an Admin accepts.
+
+## Automations
+
+A personal owner offers one schedule or webhook with assistant delivery from
+**Automations**. Both people use live first-party sessions. The sender selects
+another active person by exact account ID. Administrators have no override.
+Preview blocks organizations because they lack an execution principal, funding
+lane and delivery policy. Recreate Developer triggers without assistant
+delivery under the new owner. The [rollout gate](SECURITY_ROLLOUT_READINESS.md#automation-transfers)
+applies to the sender throughout review and first acceptance.
+
+The 24-hour offer binds the source ID and owner, label, enabled state,
+source, schedule and bounds, overlap, assistant target, delivery including
+instruction and policies, verification mode and settings, connection ID and
+slug, and destination. Completed work, run counters, thread pointers, due
+times and failure diagnostics do not invalidate review. The delivery agent ID
+binds the target. Filling in its derived owner on first use keeps consent valid.
+Acceptance carries
+the latest committed progress. A change to enabled state requires new consent
+even for an automatic pause. Review
+shows the sender's instruction as untrusted text and the automation settings.
+A changed source hides the instruction and requires a new offer. Only the
+recipient sees destination matches. Acceptance checks them again. The new
+automation arrives paused for [review](NYXBOT_SCHEDULES.md#transferred-automations).
+
+- NyxBot maps to the recipient's NyxBot. A specialist requires a completed
+  specialist receipt from this sender to this person and a live personal
+  agent matching the destination ID. Otherwise the recipient must pick an
+  agent. An empty agent ID indicates an unresolved target.
+- Resolve `user_service_id` by exact slug against active personal connections
+  including platform access checks. Clear unmatched IDs and prompt for
+  reconnection. A missing source slug leaves the optional association empty
+  and prompts the recipient to review the instruction for required services.
+  Free text never selects a mapping.
+- Preserve schedule thread and confirmation policies and thread or notification delivery. Resolve Home
+  under the recipient and create fresh dedicated and per-run threads. Reset
+  chat delivery to thread and require a delivery choice. Setup watches,
+  conversation IDs, push endpoints and channel references never move.
+- Webhooks keep dedicated and per-run threads. Home resets to a dedicated
+  thread and `destructive` confirmation resets to `changes`. Review,
+  receipt and paused setup list each changed policy in `reset_policies`.
+  The recipient can opt back in through the normal editor warnings.
+- Webhooks receive a new ID and fresh verification material. Review and receipt
+  indicate external sender reconfiguration. Rotate to obtain usable setup
+  details. Receipts and audits omit instructions, bodies, URLs and secrets.
+
+Preview and acceptance return 409 with a retry hint for unfinished runs,
+pending deliveries, non-schedule work or a claimed schedule. Acceptance
+claims consent, fences both owners against erasure, checks authority and
+capacity, deletes the old trigger and future job, creates a fresh disabled
+trigger and records the ID pair, receipt and both actors' chained audits
+in one transaction. Admission writes the active source and schedule claims
+write the exact job. Stale workers lose those fences. The original accepting
+person can replay the invitation receipt. Only that person's response includes
+`destination_automation_id`. Sender replay by request UUID omits the new
+ingress ID. Disabling the flag blocks pending acceptance until re-enabled
+within the offer lifetime. Completed receipt reads remain available.
+
+No leases, continuations, notices, retries, history or images move. The
+recipient sees no source runs. Original records follow sender retention.
+Usage and holds remain with their original principal. Future execution uses
+the recipient's budgets, turn pool and billing.
 
 ## Catalog services
 

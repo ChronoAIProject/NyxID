@@ -1,4 +1,26 @@
-export type OwnershipResourceKind = "service" | "channel_bot" | "connection" | "specialist";
+export type OwnershipResourceKind = "service" | "channel_bot" | "connection" | "specialist" | "automation";
+
+export type AutomationPolicyReset = "thread_policy" | "confirmation_policy";
+
+export interface AutomationManifest {
+  readonly reset_policies: readonly AutomationPolicyReset[];
+  readonly webhook: boolean;
+  readonly was_active: boolean;
+  readonly instruction: string;
+  readonly schedule: import("@/schemas/automations").ScheduleSpec | null;
+  readonly verification: { mode: string; location?: string; header_name?: string };
+  readonly confirmation_policy: string;
+  readonly thread_policy: string | null;
+  readonly overlap: string;
+  readonly occurrences: number;
+  readonly chat_cleared: boolean;
+  readonly notification: boolean;
+  readonly nyxbot: boolean;
+  readonly connection: boolean;
+  readonly connection_slug: string | null;
+  readonly choose_agent: boolean | null;
+  readonly reconnect: boolean | null;
+}
 
 export interface ConnectionDependent {
   readonly id: string;
@@ -65,6 +87,7 @@ export interface OwnershipResource {
 
 export interface OwnershipTransferPreview {
   readonly connection?: ConnectionManifest;
+  readonly automation?: AutomationManifest;
   readonly specialist?: SpecialistManifest;
   readonly resource_kind: OwnershipResourceKind;
   readonly resource_id: string;
@@ -88,6 +111,9 @@ export interface OwnershipTransferRequest {
 }
 
 export interface OwnershipTransferResult {
+  readonly destination_automation_id?: string;
+  readonly reconfigure_webhook?: boolean;
+  readonly reset_policies?: readonly AutomationPolicyReset[];
   readonly channels_paused?: boolean;
   readonly pending?: boolean;
   readonly transfer_id: string;
@@ -114,6 +140,7 @@ export interface IncomingOwnershipTransfer {
   readonly sender_display_name?: string;
   readonly sender_email?: string;
   readonly blockers?: readonly string[];
+  readonly automation?: AutomationManifest;
   readonly specialist?: SpecialistManifest;
   readonly invitation_id: string;
   readonly resource_name: string;

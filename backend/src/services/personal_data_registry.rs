@@ -2482,7 +2482,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
-        why: "ownership_transfers stores shared ownership-transfer history including the specialist replay invitation ID, mapping digest, specialist ID provenance and the memory choice outside export; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
+        why: "ownership_transfers stores shared ownership-transfer history including specialist and automation replay invitation IDs, destination automation ID, policy resets and webhook reconfiguration indicator, mapping digest, specialist ID provenance and the memory choice outside export; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
     },
     Entry {
         collection: "pending_ownership_transfers",
@@ -3460,7 +3460,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "triggers stores the person-owned triggers record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "triggers stores the personal trigger including transfer setup (prior status, policy resets, delivery and rotation requirements, connection slug and availability) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "usage_allowance_periods",

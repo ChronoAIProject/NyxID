@@ -670,6 +670,24 @@ watch in the trigger-insert transaction, so concurrent submissions cannot reuse
 it. No instruction or label enters the URL. The Triggers developer page remains
 available for inbound secrets and replay.
 
+### Transferred automations
+
+[Ownership transfer](ADMIN_OWNERSHIP_TRANSFERS.md#automations) preserves
+label, source, verification mode, instruction, overlap,
+schedule including timezone and bounds, occurrence count and next due cursor.
+The new automation is disabled with `pause_reason=ownership_transferred`.
+The `transfer_setup` response records whether it was on and outstanding
+setup. Schedules keep their policies. Webhooks keep per-run and dedicated
+threads. Home resets to a dedicated thread and destructive-only confirmation
+resets to approval for every changing action. Each reset appears in
+`reset_policies` until activation. The recipient can choose another setting
+through the editor and its warnings. The paused automation has no scheduled job. Only a human owner can edit or enable it
+during review. Choose a live personal agent if missing, save a destination
+for cleared chat delivery, reconnect missing services and rotate webhook
+verification before enabling. Resume rechecks the owner's settings and
+computes future work from the schedule and retained count without catch-up.
+The transfer note clears on successful activation.
+
 ## Performance measurements
 
 Repeat with Rust 1.98.1 and the `nyxidrs` replica-set MongoDB at port 27019:

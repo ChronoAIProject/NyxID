@@ -62,9 +62,10 @@ async fn resource_document(
 
 fn owner_from_document(resource: &Document, kind: ResourceKind) -> AppResult<String> {
     let owner = match kind {
-        ResourceKind::ChannelBot | ResourceKind::Connection | ResourceKind::Specialist => {
-            resource.get_str("user_id")
-        }
+        ResourceKind::ChannelBot
+        | ResourceKind::Connection
+        | ResourceKind::Specialist
+        | ResourceKind::Automation => resource.get_str("user_id"),
         ResourceKind::Service => resource
             .get_str("owner_user_id")
             .or_else(|_| resource.get_str("created_by")),
@@ -255,7 +256,10 @@ pub(crate) async fn authorize_resource(
     platform_access: OwnershipPlatformAccess,
 ) -> AppResult<bool> {
     let resource = resource_document(db, session, kind, id).await?;
-    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) {
+    if matches!(
+        kind,
+        ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+    ) {
         if !first_party_human
             || api_key_id.is_some()
             || actor != owner
@@ -263,7 +267,9 @@ pub(crate) async fn authorize_resource(
         {
             return Err(forbidden());
         }
-        if kind == ResourceKind::Connection {
+        if kind == ResourceKind::Automation {
+            super::ownership_transfer_service::automation::gate(db, actor).await?;
+        } else if kind == ResourceKind::Connection {
             super::ownership_transfer_service::connection::require_enabled(db, actor).await?;
         } else {
             super::ownership_transfer_service::specialist::gate(db, actor).await?;
@@ -345,7 +351,8 @@ pub async fn destination_candidates_for_kind(
     }
     let search = search.trim();
     let mut filter = doc! { "user_type": user_type, "is_active": true };
-    if kind == ResourceKind::Connection && user_type == "person" {
+    if matches!(kind, ResourceKind::Connection | ResourceKind::Automation) && user_type == "person"
+    {
         if search == owner || uuid::Uuid::parse_str(search).is_err() || offset > 0 {
             return Ok((vec![], 0));
         }
@@ -370,8 +377,10 @@ pub async fn destination_candidates_for_kind(
                 known.push(member.member_user_id);
             }
         }
-        if !matches!(kind, ResourceKind::Connection | ResourceKind::Specialist)
-            || user_type == "person"
+        if !matches!(
+            kind,
+            ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+        ) || user_type == "person"
         {
             known.push(search.into());
         }
@@ -450,7 +459,7 @@ pub(crate) async fn authorize_replay(
     first_party_human: bool,
     platform_access: OwnershipPlatformAccess,
 ) -> AppResult<()> {
-    if receipt.resource_kind == "connection" {
+    if matches!(receipt.resource_kind.as_str(), "connection" | "automation") {
         if !first_party_human
             || receipt.actor_api_key_id.is_some()
             || receipt.actor_user_id != receipt.previous_owner_user_id
@@ -475,8 +484,13 @@ pub(crate) async fn authorize_replay(
             .await
             .map(|_| ());
         }
-        super::ownership_transfer_service::connection::require_enabled(db, &receipt.actor_user_id)
+        if receipt.resource_kind == "connection" {
+            super::ownership_transfer_service::connection::require_enabled(
+                db,
+                &receipt.actor_user_id,
+            )
             .await?;
+        }
         return authorize(
             db,
             session,

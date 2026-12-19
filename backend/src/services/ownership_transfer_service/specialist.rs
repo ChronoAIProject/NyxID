@@ -268,7 +268,11 @@ fn link_filter(agent: &str) -> Document {
     doc! {"agent_id":agent,"status":{"$ne":"disconnected"}}
 }
 
-async fn eligible(db: &Database, tx: &mut ClientSession, target: &UserService) -> AppResult<bool> {
+pub(super) async fn eligible(
+    db: &Database,
+    tx: &mut ClientSession,
+    target: &UserService,
+) -> AppResult<bool> {
     if target.credential_binding.as_deref() != Some("platform")
         && target.credential_binding.as_deref() != Some("platform_key")
     {
@@ -798,6 +802,7 @@ pub(super) async fn cancel_after_leasing(
         invitation_id,
         recipient,
         enforce_admin_mfa,
+        ..
     } = decision
     else {
         return Err(invalid());
@@ -1085,7 +1090,9 @@ pub(crate) async fn acquire_leases(
     _owner: &str,
 ) -> AppResult<Vec<LeaseToken>> {
     let ids = match kind {
-        ResourceKind::Service | ResourceKind::Connection => return Ok(vec![]),
+        ResourceKind::Automation | ResourceKind::Service | ResourceKind::Connection => {
+            return Ok(vec![]);
+        }
         ResourceKind::ChannelBot => vec![id.to_owned()],
         ResourceKind::Specialist => {
             db.collection::<NyxbotChannel>(CHANNELS)

@@ -446,6 +446,9 @@ async fn agent_can_propose_a_transfer_and_recipient_acceptance_records_the_key()
     assert!(audit.is_some());
 }
 
+#[path = "ownership_transfer_service/automation_tests.rs"]
+mod automations;
+
 mod specialists {
     use super::*;
     use crate::handlers::admin_ownership as api;
@@ -1048,6 +1051,7 @@ mod specialists {
                 },
                 OwnershipPlatformAccess::Absent,
                 TransferDecision::Accept {
+                    recipient_session: None,
                     invitation_id: offer.invitation_id.clone(),
                     recipient: crate::services::audit_service::AuditActor::from_auth_user(
                         &test_utils::test_auth_user(&f.admin),
@@ -1492,6 +1496,7 @@ mod specialists {
                 },
                 crate::services::ownership_transfer_access::OwnershipPlatformAccess::Absent,
                 TransferDecision::Accept {
+                    recipient_session: None,
                     invitation_id: row.invitation_id.clone(),
                     recipient: crate::services::audit_service::AuditActor::from_auth_user(
                         &test_utils::test_auth_user(&f.admin),

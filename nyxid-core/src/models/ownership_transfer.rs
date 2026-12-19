@@ -21,7 +21,13 @@ pub struct OwnershipTransfer {
     pub destination_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_digest: Option<String>,
-    /// Specialist acceptance lookup after the pending invitation expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconfigure_webhook: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_policies: Vec<super::trigger_schedule::AutomationPolicyReset>,
+    /// Acceptance lookup after the pending invitation expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation_id: Option<String>,
     pub resource_kind: String,

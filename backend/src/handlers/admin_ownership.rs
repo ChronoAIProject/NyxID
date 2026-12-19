@@ -60,6 +60,8 @@ pub struct TransferRequest {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PreviewResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    automation: Option<transfers::automation::Manifest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<transfers::connection::Manifest>,
     specialist: Option<transfers::specialist::Manifest>,
     pub resource_kind: ResourceKind,
@@ -78,6 +80,12 @@ pub struct PreviewResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TransferResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_automation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconfigure_webhook: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reset_policies: Vec<crate::models::trigger_schedule::AutomationPolicyReset>,
     pub pending: bool,
     pub transfer_id: String,
     pub resource_kind: String,
@@ -179,7 +187,7 @@ pub async fn preview(
             "The connection, endpoint and app credential move with their exact slug and labels.".into(),
             "Existing grants and history stay with the sender. Provider-side copies remain valid.".into(),
         ],
-        ResourceKind::Specialist=>Vec::new(),
+        ResourceKind::Automation | ResourceKind::Specialist=>Vec::new(),
         ResourceKind::Service => vec![
             "Catalog ownership changes; shared service configuration remains managed by NyxID admins.".into(),
             "Existing connections, credentials, visibility, platform-key grants and pricing are preserved.".into(),
@@ -199,6 +207,7 @@ pub async fn preview(
         }
     };
     Ok(Json(PreviewResponse {
+        automation: preview.automation,
         connection: preview.connection,
         specialist: preview.specialist,
         resource_kind: preview.kind,
@@ -256,6 +265,9 @@ pub async fn transfer(
         transfers::TransferOutcome::Pending(p) => Ok((
             axum::http::StatusCode::ACCEPTED,
             Json(TransferResponse {
+                destination_automation_id: None,
+                reconfigure_webhook: None,
+                reset_policies: Vec::new(),
                 pending: true,
                 transfer_id: p.request_id,
                 resource_kind: p.resource_kind,
@@ -268,7 +280,7 @@ pub async fn transfer(
         )),
         transfers::TransferOutcome::Completed(receipt) => {
             let legacy = receipt.accepted_by.is_none();
-            let response = completed_response(receipt);
+            let response = completed_response(receipt, &actor);
             if legacy {
                 audit_service::log_actor_event(
                     state.db.clone(),
@@ -285,8 +297,14 @@ pub async fn transfer(
 
 fn completed_response(
     receipt: crate::models::ownership_transfer::OwnershipTransfer,
+    viewer: &str,
 ) -> TransferResponse {
     TransferResponse {
+        destination_automation_id: receipt.destination_automation_id.filter(|_| {
+            receipt.accepted_by.as_deref() == Some(viewer) && receipt.new_owner_user_id == viewer
+        }),
+        reset_policies: receipt.reset_policies,
+        reconfigure_webhook: receipt.reconfigure_webhook,
         pending: false,
         transfer_id: receipt.id,
         resource_kind: receipt.resource_kind,
@@ -300,6 +318,8 @@ fn completed_response(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct IncomingTransfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automation: Option<transfers::automation::Manifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sender_display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -326,10 +346,18 @@ pub async fn incoming(
 ) -> AppResult<Json<Vec<IncomingTransfer>>> {
     crate::mw::auth::require_first_party_human(&auth)?;
     let mut rows = transfers::consent::incoming(&state.db, &auth.user_id.to_string()).await?;
-    rows.retain(|row| row.resource_kind != "connection" || auth.session_id.is_some());
+    rows.retain(|row| {
+        !matches!(row.resource_kind.as_str(), "connection" | "automation")
+            || auth.session_id.is_some()
+    });
     let sender_ids: Vec<_> = rows
         .iter()
-        .filter(|row| matches!(row.resource_kind.as_str(), "connection" | "specialist"))
+        .filter(|row| {
+            matches!(
+                row.resource_kind.as_str(),
+                "connection" | "specialist" | "automation"
+            )
+        })
         .map(|row| row.previous_owner_user_id.as_str())
         .collect();
     let senders = if sender_ids.is_empty() {
@@ -340,6 +368,21 @@ pub async fn incoming(
     let mut incoming = Vec::new();
     for row in rows {
         let mut blockers = Vec::new();
+        let mut automation = None;
+        if row.resource_kind == "automation" {
+            match Box::pin(transfers::automation::incoming(
+                &state.db,
+                &row,
+                &auth.user_id.to_string(),
+            ))
+            .await
+            {
+                Ok(review) => automation = Some(review),
+                Err(AppError::Conflict(reason)) => blockers.push(reason),
+                Err(_) => blockers
+                    .push("Automation review is unavailable. Refresh before accepting.".into()),
+            }
+        }
         let mut specialist = None;
         if row.resource_kind == "specialist" {
             let options = specialist_options(&state, ResourceKind::Specialist, row.include_memory)?;
@@ -367,10 +410,14 @@ pub async fn incoming(
                 }
             }
         }
-        let sender = senders
-            .get(&row.previous_owner_user_id)
-            .filter(|_| matches!(row.resource_kind.as_str(), "connection" | "specialist"));
+        let sender = senders.get(&row.previous_owner_user_id).filter(|_| {
+            matches!(
+                row.resource_kind.as_str(),
+                "connection" | "specialist" | "automation"
+            )
+        });
         incoming.push(IncomingTransfer {
+            automation,
             sender_display_name: sender.and_then(|s| s.name.clone()),
             sender_email: sender.and_then(|s| s.email.clone()),
             blockers,
@@ -441,8 +488,14 @@ pub async fn accept(
     {
         return Box::pin(accepted_response(&state, &recipient, receipt)).await;
     }
+    if auth.session_id.is_some()
+        && mappings.is_empty()
+        && let Some(receipt) = transfers::automation::replay(&state.db, &id, &recipient).await?
+    {
+        return Ok(Json(completed_response(receipt, &recipient)));
+    }
     let row = transfers::consent::for_recipient(&state.db, &id, &recipient).await?;
-    if row.resource_kind == "connection"
+    if matches!(row.resource_kind.as_str(), "connection" | "automation")
         && (auth.session_id.is_none() || row.actor_session_id.is_none())
     {
         return Err(AppError::Forbidden(
@@ -455,6 +508,7 @@ pub async fn accept(
         access::OwnershipPlatformAccess::Absent
     };
     let kind = match row.resource_kind.as_str() {
+        "automation" => ResourceKind::Automation,
         "connection" => ResourceKind::Connection,
         "service" => ResourceKind::Service,
         "channel_bot" => ResourceKind::ChannelBot,
@@ -483,6 +537,7 @@ pub async fn accept(
         },
         platform,
         transfers::TransferDecision::Accept {
+            recipient_session: auth.session_id.map(|sid| sid.to_string()),
             invitation_id: id.clone(),
             recipient: audit_service::AuditActor::from_auth_user(&auth),
             enforce_admin_mfa: state.config.admin_mfa_enforcement
@@ -497,6 +552,11 @@ pub async fn accept(
             return Err(AppError::Internal(
                 "Transfer acceptance did not commit".into(),
             ));
+        }
+        Err(error) if kind == ResourceKind::Automation && mappings.is_empty() => {
+            transfers::automation::replay(&state.db, &id, &recipient)
+                .await?
+                .ok_or(error)?
         }
         Err(error) if kind == ResourceKind::Specialist => {
             // A competing request may already have retired the source.
@@ -534,7 +594,7 @@ async fn accepted_response(
     } else {
         false
     };
-    let mut response = completed_response(receipt);
+    let mut response = completed_response(receipt, recipient);
     response.channels_paused = paused;
     Ok(Json(response))
 }
@@ -588,7 +648,10 @@ pub async fn authorization(
         Ok(_) => None,
         Err(AppError::NotFound(_)) => None,
         Err(AppError::SecurityReadinessUnavailable)
-            if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) =>
+            if matches!(
+                kind,
+                ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+            ) =>
         {
             None
         }
@@ -680,7 +743,8 @@ pub async fn destinations(
 
 fn first_party(auth: &AuthUser, kind: ResourceKind) -> bool {
     super::login_client_context::require_first_party_human(auth).is_ok()
-        && (kind != ResourceKind::Connection || auth.session_id.is_some())
+        && (!matches!(kind, ResourceKind::Connection | ResourceKind::Automation)
+            || auth.session_id.is_some())
 }
 
 async fn ownership_platform_access(
@@ -689,8 +753,10 @@ async fn ownership_platform_access(
     kind: ResourceKind,
 ) -> AppResult<access::OwnershipPlatformAccess> {
     // Agent Keys only exercise asset authority, even with a verified owner.
-    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist)
-        || auth.api_key_id.is_some()
+    if matches!(
+        kind,
+        ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+    ) || auth.api_key_id.is_some()
     {
         return Ok(access::OwnershipPlatformAccess::Absent);
     }

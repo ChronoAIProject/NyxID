@@ -9643,6 +9643,14 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
 - `GET /api/v1/triggers/{id}/runs` and `POST /api/v1/triggers/{id}/runs/{run_id}/cancel`; see [Automation coordinator completion](#automation-coordinator-completion).
 
+A [transferred automation](NYXBOT_SCHEDULES.md#transferred-automations)
+includes `transfer_setup` while paused. It contains `was_active`,
+`choose_delivery`, `rotate_webhook`, `connection_slug`, `connection_missing` and
+`reset_policies` (a list of `thread_policy` and/or `confirmation_policy`).
+An empty assistant `agent_id` requires an explicit personal target. PATCH with
+assistant delivery confirms the destination. Rotation clears the webhook
+setup requirement. Enabling checks the target and resolves any known slug.
+
 These automation routes are specified in [Automations](NYXBOT_SCHEDULES.md#implementation-and-operations).
 
 Changing a trigger's `delivery` through `PATCH` intentionally mints a replacement delivery secret. Use `rotate-delivery-secret` when only key rotation is intended. Receivers should follow the two-key `X-NyxID-Key-Id` rotation procedure documented above.

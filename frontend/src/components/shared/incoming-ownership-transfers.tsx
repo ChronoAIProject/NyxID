@@ -1,3 +1,4 @@
+import { AutomationReview } from "./automation-transfer";
 import { useState } from "react";
 import { SpecialistReview } from "./specialist-transfer";
 import { useAcceptTransfer, useIncomingTransfers } from "@/hooks/use-ownership-transfers";
@@ -23,12 +24,12 @@ export function IncomingOwnershipTransfers() {
             <div key={transfer.invitation_id} className="space-y-2 rounded-lg border p-3">
               <h3 className="type-row-title">{transfer.resource_name}</h3>
               <p className="text-13 text-muted-foreground">
-                {transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
+                {transfer.resource_kind === "automation" ? translateUi("Automation") : transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
               </p>
               <p className="break-words">{translateUi("From {{sender}} to {{recipient}}", {
                 sender: transfer.previous_owner_user_id, recipient: transfer.new_owner_user_id,
               })}</p>
-              {(transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
+              {(transfer.resource_kind === "automation" || transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
                 <p className="break-words font-medium">
                   <bdi>{transfer.sender_display_name}</bdi>{" "}
                   <bdi>{transfer.sender_email}</bdi>
@@ -43,6 +44,7 @@ export function IncomingOwnershipTransfers() {
                 </>
               )}
               {transfer.routes_to_retire > 0 && <p>{translateUi("Routes to retire: {{count}}", { count: transfer.routes_to_retire })}</p>}
+              {transfer.automation && <AutomationReview manifest={transfer.automation} />}
               {transfer.specialist && (
                 <SpecialistReview manifest={transfer.specialist} disabled={acceptTransfer.isPending}
                   mappings={choices[transfer.invitation_id] ?? {}}
@@ -52,7 +54,7 @@ export function IncomingOwnershipTransfers() {
                 <p key={index} role="alert" className="text-13 text-destructive">{translateUi(reason)}</p>
               ))}
               <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
-                (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
+                (transfer.resource_kind === "automation" && !transfer.automation) || (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
                 transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id,
               )}>{translateUi("Accept transfer")}</Button>
             </div>

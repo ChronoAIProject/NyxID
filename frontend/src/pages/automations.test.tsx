@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   saveSettings: vi.fn(),
   settings: vi.fn(),
   triggers: vi.fn(),
+  authorization: vi.fn(),
   remove: vi.fn(),
   run: vi.fn(),
   cancel: vi.fn(),
@@ -55,6 +56,12 @@ vi.mock("@/hooks/use-account-panel", () => ({
 vi.mock("@/hooks/use-approvals", () => ({
   useNotificationSettings: mocks.notificationSettings,
   usePushDevices: mocks.pushDevices,
+}));
+vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOwnershipTransferAuthorization: mocks.authorization,
+  useOwnershipTransferPreview: () => ({}),
+  useOwnershipTransfer: () => ({}),
+  useOwnershipDestinations: () => ({ data: { users: [], total: 0 } }),
 }));
 vi.mock("@/hooks/use-triggers", () => ({
   useCreateTrigger: () => ({ mutateAsync: mocks.create }),
@@ -109,6 +116,7 @@ const trigger: TriggerResponse = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.authorization.mockReturnValue({});
   mocks.router.mockReset();
   mocks.openPanel.mockReset();
   mocks.notificationSettings.mockReturnValue({ data: { push_enabled: true } });
@@ -382,6 +390,38 @@ it.each(["active", "disabled"] as const)(
     }
   },
 );
+it("opens the personal ownership dialog from an eligible automation", async () => {
+  const user = userEvent.setup();
+  mocks.triggers.mockReturnValue({ data: { triggers: [trigger] } });
+  mocks.authorization.mockReturnValue({ data: { can_transfer: true, resource: {
+    id: trigger.id, owner_user_id: trigger.user_id, name: trigger.label,
+  } } });
+  render(<AutomationsPage />);
+  await user.click(screen.getAllByRole("button", { name: trigger.label })[0]!);
+  await user.click(screen.getByRole("button", { name: "Transfer ownership" }));
+  expect(screen.getByRole("dialog", { name: "Transfer ownership" })).toBeVisible();
+  const destination = screen.getByRole("combobox", { name: "Destination type" });
+  expect(destination).toHaveTextContent("Person");
+  expect(destination).toBeDisabled();
+});
+
+it("shows the previous status and missing setup on a transferred automation", () => {
+  mocks.triggers.mockReturnValue({ data: { triggers: [{
+    ...trigger, status: "disabled", pause_reason: "ownership_transferred",
+    delivery: { ...trigger.delivery, agent_id: "" },
+    transfer_setup: { reset_policies: ["confirmation_policy"], was_active: true, choose_delivery: true, rotate_webhook: false, connection_missing: true, connection_slug: "reports" },
+  }] } });
+  render(<AutomationsPage />);
+  const note = screen.getByText(/Paused after transfer/);
+  expect(note).toHaveTextContent("Previously on.");
+  expect(note).toHaveTextContent("Webhook confirmations reset");
+  expect(screen.queryByText(/Webhook thread reset/)).toBeNull();
+  expect(note).toHaveTextContent("Choose one of your own agents.");
+  expect(note).toHaveTextContent("Chat delivery was cleared.");
+  expect(note).toHaveTextContent("reports");
+  expect(screen.getByRole("switch", { name: trigger.label })).not.toBeChecked();
+});
+
 it("edits a schedule without changing its source", async () => {
   const user = userEvent.setup();
   render(
