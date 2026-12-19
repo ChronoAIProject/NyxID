@@ -3462,6 +3462,8 @@ mod tests {
         let now = Utc::now();
         db.collection::<ConnectLink>(CONNECT_LINKS)
             .insert_one(ConnectLink {
+                handover: None,
+                handover_invitation: None,
                 custom: None,
                 assistant_intent_locked: false,
                 scopes: Vec::new(),

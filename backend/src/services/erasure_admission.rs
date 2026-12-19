@@ -106,8 +106,12 @@ pub(crate) async fn close_in_session(
             "revision":{"$add":[{"$ifNull":["$revision",0_i64]},1_i64]}}}],
         )
         .upsert(true)
-        .session(tx)
+        .session(&mut *tx)
         .await?;
+    db.collection::<Document>(crate::models::connect_link::COLLECTION_NAME)
+        .update_many(doc!{"status":"handover_pending","$or":[{"user_id":owner},{"handover.sender":owner},{"handover.actor":owner}]},
+            doc!{"$set":{"status":"cancelled"},"$unset":{"handover":"","completion_claim_id":"","completion_claim_at":""}})
+        .session(tx).await?;
     Ok(())
 }
 

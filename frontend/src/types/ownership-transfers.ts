@@ -111,6 +111,8 @@ export interface OwnershipTransferRequest {
 }
 
 export interface HandoverAction {
+  readonly resolved?: boolean;
+  readonly href?: string;
   readonly slot: string;
   readonly action: string;
   readonly slug: string | null;

@@ -10,12 +10,756 @@ use crate::{
         ownership_transfer_service::handover as h, trigger_service as triggers,
     },
 };
+use chrono::Utc;
 
 struct Bundle {
     f: Fixture,
     recipient: AuthUser,
     agent: String,
     bot: String,
+}
+
+use crate::services::{connect_link_service as links, ownership_transfer_service::reconnect as rc};
+
+impl Bundle {
+    async fn dropped(&self) -> (String, String) {
+        let f = &self.f;
+        f.state.db.collection::<Document>(AGENTS).update_one(doc!{"_id":&self.agent},doc!{"$set":{
+            format!("guest_access.{}",f.svc.id):"read",
+            format!("operation_scopes.{}",f.svc.id):{"revision":3_i64,"catalog_service_id":&f.svc.catalog_service_id,"operations":[]},
+            format!("guest_operation_scopes.{}",f.svc.id):{"revision":2_i64,"catalog_service_id":&f.svc.catalog_service_id,"operations":[]}
+        }}).await.unwrap();
+        self.accept_without_connection().await
+    }
+
+    async fn accept_without_connection(&self) -> (String, String) {
+        let f = &self.f;
+        let mut exclude = vec![format!("connection:{}", f.svc.id)];
+        if f.destination != f.recipient {
+            flags::set_platform_override(
+                &f.state.db,
+                "assistant:org-agents",
+                &flags::FlagTarget::Global,
+                true,
+                &f.owner,
+            )
+            .await
+            .unwrap();
+            exclude.extend([
+                format!("automation:{}", self.trigger_id().await),
+                format!("channel_bot:{}", self.bot),
+            ]);
+        }
+        let preview = self.preview(exclude).await.unwrap();
+        let invitation = self.send(preview).await.unwrap();
+        let receipt = self.accept(&invitation).await.unwrap().handover.unwrap();
+        let actions = serde_json::to_value(receipt.checklist).unwrap();
+        let slot = actions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["action"] == "reconnect")
+            .unwrap();
+        assert_eq!(slot["resolved"], false);
+        (invitation, slot["slot"].as_str().unwrap().into())
+    }
+    async fn review_slot(&self, i: &str, s: &str) -> AppResult<serde_json::Value> {
+        Ok(
+            serde_json::to_value(rc::review(&self.f.state.db, &self.f.recipient, i, s).await?)
+                .unwrap(),
+        )
+    }
+    async fn confirm_slot(
+        &self,
+        i: &str,
+        s: &str,
+        version: &str,
+        connection_id: Option<String>,
+    ) -> AppResult<Option<links::CreatedLink>> {
+        rc::confirm(
+            &self.f.state.db,
+            &self.f.recipient,
+            &self.recipient.session_id.unwrap().to_string(),
+            i,
+            s,
+            rc::Confirm {
+                version: version.into(),
+                connection_id,
+            },
+        )
+        .await
+    }
+    async fn mint(&self, i: &str, s: &str) -> links::CreatedLink {
+        let review = self.review_slot(i, s).await.unwrap();
+        self.confirm_slot(i, s, review["version"].as_str().unwrap(), None)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn complete_slot(
+        &self,
+        created: &links::CreatedLink,
+    ) -> AppResult<links::CompleteResult> {
+        let f = &self.f;
+        let value = zeroize::Zeroizing::new(format!("{}:{}", rand::random::<u32>(), id()));
+        Box::pin(links::complete(
+            &f.state.db,
+            &f.state.encryption_keys,
+            &f.recipient,
+            &created.raw_token,
+            links::CompleteInput {
+                credential: (created.link.service_slug == "api-telegram-bot")
+                    .then_some(value.as_str()),
+                name: None,
+                use_platform_key: None,
+                endpoint_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+            },
+            false,
+        ))
+        .await
+    }
+}
+
+#[tokio::test]
+async fn reconnect_hosted_oauth_and_device_retry_denial_grace_and_recovery() {
+    for device in [false, true] {
+        let b = Box::pin(Bundle::new(1)).await;
+        let (i, s) = b.dropped().await;
+        let f = &b.f;
+        let db = &f.state.db;
+        let mut provider = links::tests::test_oauth_provider();
+        provider.id = id();
+        provider.slug = format!("oauth-{}", id());
+        provider.supports_oauth_scopes = true;
+        crate::services::credential_test_fixtures::provider_client(
+            &f.state.encryption_keys,
+            &mut provider,
+            &id(),
+            Some(&id()),
+        )
+        .await;
+        if device {
+            provider.provider_type = "device_code".into();
+            provider.device_code_url = Some("https://example.invalid/device".to_owned());
+        }
+        let catalog = links::tests::insert_scope_catalog(db, &provider).await;
+        db.collection::<Document>(RECEIPTS).update_one(doc!{"invitation_id":&i},doc!{"$set":{
+            "handover.reconnect.0.catalog":&catalog.id,"handover.reconnect.0.provider":&provider.id,
+            "handover.reconnect.0.scopes":["read"],
+            "handover.reconnect.0.grants.0.operations.catalog_service_id":&catalog.id,
+            "handover.reconnect.0.grants.0.guest_operations.catalog_service_id":&catalog.id,
+        }}).await.unwrap();
+        let providers = db.collection::<Document>(crate::models::provider_config::COLLECTION_NAME);
+        let unsupported = if device {
+            doc! {"device_code_format":"openai"}
+        } else {
+            doc! {"supports_oauth_scopes":false}
+        };
+        providers
+            .update_one(doc! {"_id":&provider.id}, doc! {"$set":unsupported})
+            .await
+            .unwrap();
+        let review = b.review_slot(&i, &s).await.unwrap();
+        assert_eq!(review["unsupported"], true);
+        assert!(
+            b.confirm_slot(&i, &s, review["version"].as_str().unwrap(), None)
+                .await
+                .is_err()
+        );
+        providers
+            .update_one(
+                doc! {"_id":&provider.id},
+                doc! {"$set":{"device_code_format":"rfc8628","supports_oauth_scopes":true}},
+            )
+            .await
+            .unwrap();
+        let first = b.mint(&i, &s).await;
+        let connection = match b.complete_slot(&first).await.unwrap() {
+            links::CompleteResult::OauthRequired { connection_id, .. } if !device => connection_id,
+            links::CompleteResult::DeviceCodeRequired { connection_id, .. } if device => {
+                connection_id
+            }
+            _ => panic!("expected authorization"),
+        };
+        let rows = db.collection::<Document>("connect_links");
+        let pinned = rows
+            .find_one(doc! {"_id":&first.link.id})
+            .await
+            .unwrap()
+            .unwrap();
+        let service = pinned.get_str("completed_user_service_id").unwrap();
+        assert!(
+            links::record_provider_error(
+                db,
+                &first.link.id,
+                &f.recipient,
+                "provider_access_denied"
+            )
+            .await
+            .unwrap()
+        );
+        crate::services::user_api_key_service::fail_oauth_placeholders(
+            db,
+            &f.recipient,
+            &provider.id,
+            Some(&connection),
+            "access_denied",
+        )
+        .await
+        .unwrap();
+        let expired = bson::DateTime::from_chrono(Utc::now() - chrono::Duration::hours(1));
+        rows.update_one(
+            doc! {"_id":&first.link.id},
+            doc! {"$set":{"expires_at":expired}},
+        )
+        .await
+        .unwrap();
+        assert!(b.complete_slot(&first).await.is_err());
+        let second = b.mint(&i, &s).await;
+        assert_eq!(
+            second.link.completed_user_service_id.as_deref(),
+            Some(service)
+        );
+        // The first submission has provisioned the placeholder and still owns the pin.
+        let claim = id();
+        rows.update_one(
+            doc! {"_id":&second.link.id},
+            doc! {
+            "$set":{"completion_claim_id":&claim,"completion_claim_at":bson::DateTime::now()},
+            "$unset":{"completed_user_service_id":"","handover.key_id":"","handover.epoch":""}},
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            b.complete_slot(&second).await,
+            Err(AppError::ConnectLinkCompletionInProgress)
+        ));
+        // Only after that exact claim becomes stale can the next submission recover.
+        assert_eq!(rows.update_one(doc!{"_id":&second.link.id,"completion_claim_id":claim,"completed_user_service_id":null},
+            doc!{"$set":{"completion_claim_at":expired}}).await.unwrap().matched_count,1);
+        assert!(b.complete_slot(&second).await.is_ok());
+        assert_eq!(
+            db.collection::<Document>(SERVICES)
+                .count_documents(doc! {"user_id":&f.recipient,"slug":&f.svc.slug})
+                .await
+                .unwrap(),
+            1
+        );
+        let keys = db.collection::<Document>(KEYS);
+        let filter = doc! {"connection_id":&connection,"user_id":&f.recipient};
+        keys.update_one(filter.clone(),doc!{"$set":{"status":"active","credential_epoch":2_i64,
+            "access_token_encrypted":bson::Binary{subtype:bson::spec::BinarySubtype::Generic,bytes:vec![0;32]}}}).await.unwrap();
+        assert_eq!(b.review_slot(&i, &s).await.unwrap()["unsupported"], true);
+        assert!(
+            links::complete_oauth_callback(db, &second.link.id, &f.recipient, &connection)
+                .await
+                .is_err()
+        );
+        keys.update_one(filter, doc! {"$set":{"token_scopes":"read"}})
+            .await
+            .unwrap();
+        rows.update_one(
+            doc! {"_id":&second.link.id},
+            doc! {"$set":{"expires_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+        let view = Box::pin(links::complete_oauth_callback(
+            db,
+            &second.link.id,
+            &f.recipient,
+            &connection,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            view.link.completed_user_service_id.as_deref(),
+            Some(service)
+        );
+        assert!(b.review_slot(&i, &s).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn reconnect_deletion_reopens_and_drops_missing_automation() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let (i, s) = b.dropped().await;
+    let f = &b.f;
+    let db = &f.state.db;
+    let before = b.review_slot(&i, &s).await.unwrap();
+    let id = before["automations"][0].as_str().unwrap();
+    db.collection::<Document>(TRIGGERS)
+        .delete_one(doc! {"_id":id})
+        .await
+        .unwrap();
+    let after = b.review_slot(&i, &s).await.unwrap();
+    assert_ne!(after["version"], before["version"]);
+    assert_eq!(after["dropped"][0], id);
+    let first = b.mint(&i, &s).await;
+    let links::CompleteResult::Completed(view) = b.complete_slot(&first).await.unwrap() else {
+        panic!("completion")
+    };
+    db.collection::<Document>(SERVICES)
+        .update_one(
+            doc! {"_id":&view.link.completed_user_service_id},
+            doc! {"$set":{"is_active":false,"deleted_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    let reopened = b.review_slot(&i, &s).await.unwrap();
+    assert_ne!(after["version"], reopened["version"]);
+    let second = b.mint(&i, &s).await;
+    assert!(matches!(
+        b.complete_slot(&second).await,
+        Ok(links::CompleteResult::Completed(_))
+    ));
+}
+
+#[tokio::test]
+async fn reconnect_existing_rechecks_identity_epoch_scopes_and_replay() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let f = &b.f;
+    let db = &f.state.db;
+    let (i, s) = b.dropped().await;
+    let initial = b.review_slot(&i, &s).await.unwrap();
+    assert!(initial["choices"].as_array().unwrap().is_empty());
+    assert!(
+        b.confirm_slot(
+            &i,
+            &s,
+            initial["version"].as_str().unwrap(),
+            Some(f.svc.id.clone())
+        )
+        .await
+        .is_err()
+    );
+    let mine = destination_connection(f).await;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    let version = review["choices"][0]["version"].as_str().unwrap();
+    for denied in [
+        doc! {"credential_binding":"platform"},
+        doc! {"credential_binding":"user","source":"auto_provision"},
+        doc! {"source":"platform_key"},
+    ] {
+        db.collection::<Document>(SERVICES)
+            .update_one(doc! {"_id":&mine.id}, doc! {"$set":denied})
+            .await
+            .unwrap();
+        let hidden = b.review_slot(&i, &s).await.unwrap();
+        assert!(hidden["choices"].as_array().unwrap().is_empty());
+        assert!(
+            b.confirm_slot(&i, &s, version, Some(mine.id.clone()))
+                .await
+                .is_err()
+        );
+    }
+    db.collection::<Document>(SERVICES)
+        .update_one(doc! {"_id":&mine.id}, doc! {"$unset":{"source":""}})
+        .await
+        .unwrap();
+    let keys = db.collection::<Document>(KEYS);
+    let filter = doc! {"_id":&mine.api_key_id};
+    let original = keys.find_one(filter.clone()).await.unwrap().unwrap();
+    let provider = original.get_str("provider_config_id").unwrap();
+    for change in [
+        doc! {"provider_config_id":id()},
+        doc! {"provider_config_id":provider,"credential_epoch":2_i64},
+    ] {
+        keys.update_one(filter.clone(), doc! {"$set":change})
+            .await
+            .unwrap();
+        assert!(
+            b.confirm_slot(&i, &s, version, Some(mine.id.clone()))
+                .await
+                .is_err()
+        );
+    }
+    db.collection::<Document>(SERVICES)
+        .update_one(doc! {"_id":&mine.id}, doc! {"$set":{"slug":"other"}})
+        .await
+        .unwrap();
+    assert!(
+        b.review_slot(&i, &s).await.unwrap()["choices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    db.collection::<Document>(SERVICES)
+        .update_one(doc! {"_id":&mine.id}, doc! {"$set":{"slug":&f.svc.slug}})
+        .await
+        .unwrap();
+    let receipts = db.collection::<Document>(RECEIPTS);
+    receipts
+        .update_one(
+            doc! {"invitation_id":&i},
+            doc! {"$set":{"handover.reconnect.0.scopes":["read"]}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        b.review_slot(&i, &s).await.unwrap()["choices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    keys.update_one(filter, doc! {"$set":{"token_scopes":"read"}})
+        .await
+        .unwrap();
+    let agent = initial["grants"][0]["specialist"].as_str().unwrap();
+    db.collection::<Document>(AGENTS)
+        .update_one(
+            doc! {"_id":agent},
+            doc! {"$addToSet":{"grants.service_ids":&mine.id},
+            "$set":{format!("guest_access.{}",mine.id):"all"}},
+        )
+        .await
+        .unwrap();
+    let refreshed = b.review_slot(&i, &s).await.unwrap();
+    assert_eq!(refreshed["choices"][0]["existing"][0]["broader"], true);
+    let current = refreshed["choices"][0]["version"].as_str().unwrap();
+    for _ in 0..2 {
+        assert!(
+            b.confirm_slot(&i, &s, current, Some(mine.id.clone()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        db.collection::<Document>(AGENTS)
+            .find_one(doc! {"_id":agent,format!("guest_access.{}",mine.id):"all"})
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+async fn destination_connection(f: &Fixture) -> UserService {
+    let db = &f.state.db;
+    let value = zeroize::Zeroizing::new(format!("{}:{}", rand::random::<u32>(), id()));
+    Box::pin(unified_key_service::create_key(
+        db,
+        &f.state.encryption_keys,
+        &f.destination,
+        &f.recipient,
+        Some("api-telegram-bot"),
+        None,
+        &value,
+        "My connection",
+        Some(&f.svc.slug),
+        None,
+        None,
+        None,
+        None,
+        None,
+        unified_key_service::OpenApiSpecUrlInput::Inherit,
+        None,
+        false,
+        unified_key_service::OauthClientCredentialsInput::None,
+        false,
+    ))
+    .await
+    .unwrap()
+    .service
+}
+
+#[tokio::test]
+async fn reconnect_org_default_guest_works_without_channels() {
+    for existing in [false, true] {
+        let b = Box::pin(Bundle::for_destination(1, true)).await;
+        let f = &b.f;
+        let (i, s) = b.accept_without_connection().await;
+        assert!(
+            !flags::personal_flag_enabled(
+                &f.state.db,
+                &f.recipient,
+                crate::services::org_channel_service::FLAG
+            )
+            .await
+            .unwrap()
+        );
+        let mine = if existing {
+            Some(destination_connection(f).await)
+        } else {
+            None
+        };
+        let review = b.review_slot(&i, &s).await.unwrap();
+        assert_eq!(review["guest_policy_blocked"], false);
+        let id = if let Some(mine) = mine {
+            let version = review["choices"][0]["version"].as_str().unwrap();
+            assert!(
+                b.confirm_slot(&i, &s, version, Some(mine.id.clone()))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            mine.id
+        } else {
+            let link = b.mint(&i, &s).await;
+            let links::CompleteResult::Completed(view) = b.complete_slot(&link).await.unwrap()
+            else {
+                panic!("expected completion")
+            };
+            view.link.completed_user_service_id.unwrap()
+        };
+        let agent=f.state.db.collection::<crate::models::assistant_agent::AssistantAgent>(AGENTS)
+            .find_one(doc!{"_id":review["grants"][0]["specialist"].as_str().unwrap(),"user_id":&f.destination}).await.unwrap().unwrap();
+        assert!(agent.grants.service_ids.contains(&id));
+        assert_eq!(
+            agent
+                .guest_access
+                .get(&id)
+                .copied()
+                .unwrap_or_default()
+                .as_str(),
+            "use"
+        );
+        assert!(!agent.guest_operation_scopes.contains_key(&id));
+    }
+}
+
+#[tokio::test]
+async fn reconnect_org_restricted_guest_blocks_before_mint() {
+    let b = Box::pin(Bundle::for_destination(1, true)).await;
+    let f = &b.f;
+    let (i, s) = b.dropped().await;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    assert_eq!(review["guest_policy_blocked"], true);
+    assert_eq!(review["grants"][0]["guest_level"], "read");
+    assert!(
+        matches!(b.confirm_slot(&i,&s,review["version"].as_str().unwrap(),None).await,Err(AppError::Forbidden(reason)) if reason.contains("guest restrictions"))
+    );
+    assert_eq!(
+        f.state
+            .db
+            .collection::<Document>("connect_links")
+            .count_documents(doc! {"handover.invitation":&i})
+            .await
+            .unwrap(),
+        0
+    );
+    let mine = destination_connection(f).await;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    assert!(matches!(
+        b.confirm_slot(
+            &i,
+            &s,
+            review["choices"][0]["version"].as_str().unwrap(),
+            Some(mine.id)
+        )
+        .await,
+        Err(AppError::Forbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn reconnect_revoked_admin_cannot_finish() {
+    let b = Box::pin(Bundle::for_destination(1, true)).await;
+    let (i, s) = b.accept_without_connection().await;
+    let link = b.mint(&i, &s).await;
+    let f = &b.f;
+    f.state
+        .db
+        .collection::<Document>(MEMBERS)
+        .update_one(
+            doc! {"org_user_id":&f.destination,"member_user_id":&f.recipient},
+            doc! {"$set":{"role":"member"}},
+        )
+        .await
+        .unwrap();
+    assert!(b.complete_slot(&link).await.is_err());
+}
+
+#[tokio::test]
+async fn reconnect_hosted_installs_once_and_checks_live_setup() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let (i, s) = b.dropped().await;
+    let f = &b.f;
+    let db = &f.state.db;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    let agent = review["grants"][0]["specialist"].as_str().unwrap();
+    let trigger = review["automations"][0].as_str().unwrap();
+    let t = db
+        .collection::<Trigger>(TRIGGERS)
+        .find_one(doc! {"_id":trigger})
+        .await
+        .unwrap()
+        .unwrap();
+    let denied = Box::pin(triggers::update(
+        db,
+        &f.state.encryption_keys,
+        &t,
+        triggers::UpdateInput {
+            status: Some(TriggerStatus::Active),
+            overlap: None,
+            label: None,
+            delivery: None,
+            schedule: None,
+        },
+    ))
+    .await;
+    assert!(
+        matches!(denied,Err(AppError::Conflict(message)) if message.contains("/orgs#handover-"))
+    );
+    let link = b.mint(&i, &s).await;
+    let links::CompleteResult::Completed(view) = b.complete_slot(&link).await.unwrap() else {
+        panic!("expected completion")
+    };
+    let key = view.link.completed_user_service_id.unwrap();
+    assert!(b.complete_slot(&link).await.is_err());
+    let moved = db
+        .collection::<crate::models::assistant_agent::AssistantAgent>(AGENTS)
+        .find_one(doc! {"_id":agent})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.grants.service_ids, vec![key.clone()]);
+    assert_eq!(moved.guest_access[&key].as_str(), "read");
+    assert!(moved.operation_scopes[&key].operations.is_empty());
+    assert!(moved.guest_operation_scopes[&key].operations.is_empty());
+    assert_eq!(
+        db.collection::<Document>(TRIGGERS)
+            .update_one(
+                doc! {"_id":trigger,"user_service_id":&key},
+                doc! {"$set":{"schedule_state.transfer_setup.rotate_webhook":false}}
+            )
+            .await
+            .unwrap()
+            .matched_count,
+        1
+    );
+    db.collection::<Document>(BOTS)
+        .update_one(
+            doc! {"_id":&b.bot},
+            doc! {"$set":{"last_verification.status":"verified","last_verification.completed_at":bson::DateTime::from_millis(1)}},
+        )
+        .await
+        .unwrap();
+    let old = serde_json::to_value(h::receipts(db, &f.recipient).await.unwrap()).unwrap();
+    assert!(
+        old[0]["checklist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "verify_bot" && a["resolved"] == false)
+    );
+    db.collection::<Document>(BOTS)
+        .update_one(
+            doc! {"_id":&b.bot},
+            doc! {"$set":{"last_verification.completed_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    let list = serde_json::to_value(h::receipts(db, &f.recipient).await.unwrap()).unwrap();
+    assert!(
+        list[0]["checklist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["resolved"] == true)
+    );
+}
+
+#[tokio::test]
+async fn reconnect_rejects_stale_consent_moved_agent_and_bad_callers() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let (i, s) = b.dropped().await;
+    let f = &b.f;
+    assert!(b.confirm_slot(&i, &s, "stale", None).await.is_err());
+    for method in [
+        crate::mw::auth::AuthMethod::ApiKey,
+        crate::mw::auth::AuthMethod::Delegated,
+    ] {
+        let mut auth = b.recipient.clone();
+        auth.auth_method = method;
+        assert!(
+            api::reconnect_review(State(f.state.clone()), auth, Path((i.clone(), s.clone())))
+                .await
+                .is_err()
+        );
+    }
+    let link = b.mint(&i, &s).await;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    f.state
+        .db
+        .collection::<Document>(AGENTS)
+        .update_one(
+            doc! {"_id":review["grants"][0]["specialist"].as_str().unwrap()},
+            doc! {"$set":{"destroyed_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert!(b.complete_slot(&link).await.is_err());
+}
+
+#[tokio::test]
+async fn reconnect_flags_readiness_expiry_and_erasure() {
+    for sender in [false, true] {
+        let b = Box::pin(Bundle::new(1)).await;
+        let (i, s) = b.dropped().await;
+        let f = &b.f;
+        let db = &f.state.db;
+        let expired = b.mint(&i, &s).await;
+        let links = db.collection::<Document>("connect_links");
+        links
+            .update_one(
+                doc! {"_id":&expired.link.id},
+                doc! {"$set":{"expires_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        assert!(b.complete_slot(&expired).await.is_err());
+        let link = b.mint(&i, &s).await;
+        let mut tx = db.client().start_session().await.unwrap();
+        tx.start_transaction().await.unwrap();
+        crate::services::erasure_admission::close_in_session(
+            db,
+            if sender { &f.owner } else { &f.recipient },
+            &mut tx,
+        )
+        .await
+        .unwrap();
+        tx.commit_transaction().await.unwrap();
+        assert!(b.complete_slot(&link).await.is_err());
+        assert!(
+            links
+                .find_one(doc! {"_id":&link.link.id,"status":"cancelled","handover":null})
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(b.confirm_slot(&i, &s, "stale", None).await.is_err());
+    }
+    let b = Box::pin(Bundle::new(1)).await;
+    let (i, s) = b.dropped().await;
+    let f = &b.f;
+    let db = &f.state.db;
+    flags::set_platform_override(
+        db,
+        flags::COMBINED_OFFER,
+        &flags::FlagTarget::Global,
+        false,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    assert!(b.review_slot(&i, &s).await.is_err());
+    let list = serde_json::to_value(h::receipts(db, &f.recipient).await.unwrap()).unwrap();
+    assert!(list[0]["checklist"][0].get("resolved").is_none());
+    flags::set_platform_override(
+        db,
+        flags::COMBINED_OFFER,
+        &flags::FlagTarget::Global,
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(db, &replica, rc::READINESS).await;
+    assert!(b.review_slot(&i, &s).await.is_err());
 }
 
 impl Bundle {

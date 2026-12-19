@@ -79,6 +79,7 @@ export const connectOAuthFormSchema = z.object({
 });
 
 export const completeConnectLinkResponseSchema = z.object({
+  handover_invitation: z.string().optional(),
   credential_verification: credentialVerificationSchema.nullish(),
   id: z.string().uuid(),
   status: z.enum(["completed", "oauth_required", "device_code_required"]),
@@ -94,6 +95,7 @@ export const completeConnectLinkResponseSchema = z.object({
 });
 
 export const connectLinkStatusResponseSchema = z.object({
+  handover_invitation: z.string().optional(),
   cancelled_here: z.boolean().optional(),
   scopes: z.array(z.string()).default([]),
   id: z.string().uuid(),

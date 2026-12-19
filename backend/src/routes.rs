@@ -4202,6 +4202,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::admin_ownership::handover_receipts),
         )
         .route(
+            "/handovers/receipts/{invitation_id}/{slot}",
+            get(handlers::admin_ownership::reconnect_review)
+                .post(handlers::admin_ownership::reconnect_confirm),
+        )
+        .route(
             "/handovers/preview",
             post(handlers::admin_ownership::preview_handover),
         )

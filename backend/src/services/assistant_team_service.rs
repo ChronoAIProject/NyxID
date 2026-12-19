@@ -2624,6 +2624,49 @@ pub async fn apply_grants_in_session(
     change: &GrantChange,
     session: &mut ClientSession,
 ) -> AppResult<AssistantAgent> {
+    apply_grants(db, owner, agent_id, change, None, session).await
+}
+
+pub(crate) fn restore_changes_guest_policy(
+    grant: &crate::models::ownership_transfer::ReconnectGrant,
+) -> bool {
+    grant.guest_level != GuestAccess::default()
+        || grant
+            .guest_operations
+            .as_ref()
+            .is_some_and(|scope| !scope.operations.is_empty())
+}
+
+pub(crate) async fn restore_grant_in_session(
+    db: &Database,
+    actor: &str,
+    service: &str,
+    grant: &crate::models::ownership_transfer::ReconnectGrant,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
+    let change = GrantChange::Add(AgentGrants {
+        service_ids: vec![service.into()],
+        ..Default::default()
+    });
+    apply_grants(
+        db,
+        actor,
+        &grant.specialist,
+        &change,
+        Some((service, grant)),
+        session,
+    )
+    .await
+}
+
+async fn apply_grants(
+    db: &Database,
+    owner: &str,
+    agent_id: &str,
+    change: &GrantChange,
+    restore: Option<(&str, &crate::models::ownership_transfer::ReconnectGrant)>,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
     let current = maintained_agent(db, owner, agent_id).await?;
     let collection = db.collection::<AssistantAgent>(AGENTS);
     let filter = doc! {"_id": agent_id, "user_id": &current.user_id, "kind": "specialist",
@@ -2634,7 +2677,9 @@ pub async fn apply_grants_in_session(
         .await?
         .ok_or_else(not_found)?;
     super::org_agent_service::fence_maintenance(db, session, owner, &agent).await?;
-    if change.changes_guest_policy(&agent) {
+    if restore.is_some_and(|(_, grant)| restore_changes_guest_policy(grant))
+        || change.changes_guest_policy(&agent)
+    {
         super::org_agent_service::authorize_guest_change(db, owner, &agent, session).await?;
     }
     let previous_machines = agent.machine_node_ids.clone();
@@ -2695,6 +2740,36 @@ pub async fn apply_grants_in_session(
     super::shared_agent_service::remove_grants_in_session(db, &agent.id, &removed, session).await?;
     agent.grants = grants;
     agent.guest_access = guest_access;
+    if let Some((id, grant)) = restore {
+        agent.guest_access.insert(id.into(), grant.guest_level);
+        for (scopes, revisions, source) in [
+            (
+                &mut agent.operation_scopes,
+                &mut agent.operation_scope_revisions,
+                &grant.operations,
+            ),
+            (
+                &mut agent.guest_operation_scopes,
+                &mut agent.guest_operation_scope_revisions,
+                &grant.guest_operations,
+            ),
+        ] {
+            // Preserve revision tombstones even when a policy was removed manually.
+            let next = revisions
+                .get(id)
+                .copied()
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or_else(|| AppError::Conflict("Scope revision exhausted".into()))?;
+            revisions.insert(id.into(), next);
+            scopes.remove(id);
+            if let Some(scope) = source {
+                let mut policy = scope.clone();
+                policy.revision = next;
+                scopes.insert(id.into(), policy);
+            }
+        }
+    }
     if let GrantChange::GuestOperations { selections, .. } = change {
         for (service, selection) in selections {
             Box::pin(super::agent_operation_scope_service::apply_guest_selection(
@@ -2719,6 +2794,16 @@ pub async fn apply_grants_in_session(
     };
     let mut set = doc! {"grants": encode(bson::to_bson(&agent.grants))?,
     "guest_access": encode(bson::to_bson(&agent.guest_access))?, "updated_at": bson::DateTime::now()};
+    if restore.is_some() {
+        set.insert(
+            "operation_scopes",
+            encode(bson::to_bson(&agent.operation_scopes))?,
+        );
+        set.insert(
+            "operation_scope_revisions",
+            encode(bson::to_bson(&agent.operation_scope_revisions))?,
+        );
+    }
     if !removed.is_empty() {
         set.insert(
             "guest_approval_refusals",

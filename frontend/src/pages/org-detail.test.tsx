@@ -156,10 +156,13 @@ vi.mock("@tanstack/react-router", () => ({
   },
 }));
 
+vi.mock("@/components/shared/handover-dialog", () => ({
+  HandoverDialog: ({ specialist }: { specialist?: string }) => <div>Selected {specialist}</div>,
+}));
 vi.mock("@/hooks/use-orgs", () => ({
   useMembershipDecision: () => ({ mutate: vi.fn() }),
   useRemovalImpact: (_org: string, member?: string) => ({
-    data: member ? { bots: ["Recruiting"], connections: ["org-calendar"] } : undefined,
+    data: member ? { bots: ["Recruiting"], connections: ["org-calendar"], personal: [{ id: "agent-a", name: "Team helper", kind: "specialist" }] } : undefined,
     isFetching: false,
     isError: fixtures.impactError,
     refetch: vi.fn(),
@@ -734,6 +737,15 @@ describe("OrgDetailPage", () => {
     expect(dialog.getByRole("button", { name: "Retry" })).toBeEnabled();
     expect(dialog.getByRole("button", { name: "Leave organization" })).toBeEnabled();
     expect(dialog.queryByText("Recruiting")).toBeNull();
+  });
+
+  it("lets a departing member hand over a linked specialist first", async () => {
+    const user = userEvent.setup();
+    renderOrgDetailPage();
+    await user.click(screen.getByRole("button", { name: "Leave organization" }));
+    expect(screen.getByText("Team helper")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Hand over first" }));
+    expect(screen.getByText("Selected agent-a")).toBeVisible();
   });
 
   it("warns about organization automations before leaving", async () => {

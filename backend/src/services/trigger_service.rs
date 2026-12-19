@@ -546,6 +546,13 @@ pub async fn update(
             setup.choose_delivery = false;
         }
         if next.status == TriggerStatus::Active {
+            if setup.connection_missing
+                && let Some(invitation) = &setup.handover_invitation
+            {
+                return Err(AppError::Conflict(format!(
+                    "Reconnect this service in the handover checklist before enabling this automation. /orgs#handover-{invitation}"
+                )));
+            }
             if setup.choose_delivery || setup.rotate_webhook || agent_id.is_empty() {
                 return Err(AppError::Conflict(
                     "Finish automation setup before turning it on.".into(),
@@ -620,7 +627,18 @@ pub async fn update(
                         return Err(AppError::Conflict("Choose one of your own agents.".into()));
                     }
                     if saved.status==TriggerStatus::Active {
-                        let connection=super::ownership_transfer_service::automation::connection_target(&db_copy,session,&saved.user_id,setup.connection_slug.as_deref()).await?;
+                        let connection=if let Some(invitation)=&setup.handover_invitation {
+                            if setup.connection_missing || saved.user_service_id.is_none() ||
+                                db_copy.collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+                                .update_one(doc!{"_id":&saved.user_service_id,"user_id":&saved.user_id,"is_active":true,"deleted_at":null},
+                                    doc!{"$inc":{"ownership_transfer_revision":1_i64}})
+                                .session(&mut *session).await?.matched_count!=1 {
+                                return Err(AppError::Conflict(format!("Review the exact connection in the handover checklist. /orgs#handover-{invitation}")));
+                            }
+                            saved.user_service_id.clone()
+                        }else{
+                            super::ownership_transfer_service::automation::connection_target(&db_copy,session,&saved.user_id,setup.connection_slug.as_deref()).await?
+                        };
                         if setup.connection_slug.is_some() && connection.is_none() {
                             return Err(AppError::Conflict("Reconnect the service before turning on this automation.".into()));
                         }

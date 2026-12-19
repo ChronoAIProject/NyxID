@@ -2,7 +2,7 @@
 
 [Combined offers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) support personal
 specialists, eligible app connections, channel bots and assistant automations.
-The remaining work covers hosted reconnection, broader provenance, history
+The remaining work covers broader provenance, history
 projection, additional adapters and organization automation execution.
 
 ## Offer and consent
@@ -47,26 +47,20 @@ Historical references stay with the sender.
 
 ## Names and reconnection
 
-The combined offer maps moved connections and records a read-only checklist
-grouped by original slug. Missing mappings drop access. Hosted reconnection
-and binding to existing recipient connections remain separate work.
+The [reconnect checklist](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
+groups actions by original slug. A missing mapping confers no access.
+The accepting person reviews the destination, specialists, operation and
+guest restrictions and automation associations before choosing **Connect**
+or confirming a compatible visible connection. Hosted setup uses the
+[single-use binding](../API.md#third-party-connector-integration). The
+destination receives the exact slug without substitution or suffixing.
+The transaction checks authority, consent, ownership, provider, catalog,
+scopes and credential epoch. It installs once per receipt slot. Activation
+requires the resolved association. The original checklist stays in the
+receipt while bot verification and automation setup use live status.
 
-The proposed reconnect flow reserves the exact slug in the destination namespace, including effective
-resolution and any pending reconnect. Keep both key and endpoint labels.
-A conflict blocks acceptance. The giver may exclude that connection and
-request an explicit binding to the recipient's same-slug compatible connection,
-or remove the dependent selection. The recipient confirms each binding after
-scope review. Otherwise resolve the collision before a fresh preview. Never
-overwrite, suffix, silently fall back or rewrite free text. Check destination
-uniqueness again in the write transaction.
-
-In that proposal, **Connect** opens first-party hosted setup for that destination with an
-expiring, single-use return handle bound to offer, actor, owner and slot.
-On completion verify current ownership, provider, exact slug, credential epoch,
-scope and recipient consent before installing the mapped grant. An organization
-requires a supported organization credential. Block execution of affected
-dependencies until resolved. Retries resume at that item without duplicating
-a grant or silently inheriting broader permissions.
+Namespace reservations before setup, non-catalog credentials and organization
+automation execution remain outside this flow.
 
 ## Atomicity and recovery
 
@@ -110,8 +104,11 @@ memory, tokens, webhook URLs, messages and raw provider errors.
 ## API and UI
 
 The [Hand over dialog and API](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
-use the shared ownership inbox and Sent list. One-click connection setup and
-the membership exit warning remain separate work.
+use the shared ownership inbox and Sent list. The recipient opens setup
+from accepted handovers. The [membership exit warning](../ORG_MODEL.md)
+offers **Hand over first** for exact personal dependencies. It leaves the
+destination empty and does not prevent leaving. Administrative takeover
+and indirect sharing attribution remain separate work.
 
 ## Rollout and sizing
 

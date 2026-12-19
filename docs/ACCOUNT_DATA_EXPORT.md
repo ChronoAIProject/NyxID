@@ -81,6 +81,14 @@ MIME type, byte size, creation and expiry timestamps).
 [Handover](ADMIN_OWNERSHIP_TRANSFERS.md#handovers) drafts, offer summaries,
 selections, exclusions, slot revisions, memory choices, destination mappings and
 reconnect checklists remain outside export with the shared transfer rows.
+The exclusion includes reconnect scopes, grant policies, installed IDs and
+associations. The trigger setup invitation and `connect_links.handover`
+receipt, invitation, actor, sender, slot, version, reserved service ID,
+key ID, epoch and first-party return invitation are outside the export
+allowlists. The owner exports ordinary link metadata. The exported
+`handover_pending` status denotes an open, single-use bound setup link
+and follows the same pinned finalization grace as `pending`.
+The self-only leave preview has no stored projection.
 Each party exports only its own eligible resources. Acceptance retains
 historical activity with the sender.
 

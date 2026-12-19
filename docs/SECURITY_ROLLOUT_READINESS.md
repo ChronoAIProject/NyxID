@@ -613,6 +613,29 @@ through the last draft and invitation deadlines, and retain channel recovery
 and receipt readers. [Decline and withdrawal](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api)
 retain the closure readiness requirement independently.
 
+`handovers:reconnect-v1` requires compatible serving replicas before issuing
+or consuming reconnect consent. Deploy completion, callback, erasure and
+automation writers before enabling combined offers. Bound links use
+`handover_pending`, which legacy readers reject and legacy pending updates
+cannot claim. Loss of readiness blocks installs. Pinned authorization has
+the standard 30-minute finalization grace. The expiry sweep includes bound
+links. Before rollback disable combined offers, drain in-flight setup and
+stop link writers. Expiry by time alone leaves unreadable stored rows.
+Run this one-off update in the deployment database before starting any
+older binary, then verify that the count is zero.
+
+```javascript
+db.connect_links.updateMany(
+  { status: "handover_pending" },
+  { $set: { status: "cancelled" },
+    $unset: { handover: "", completion_claim_id: "", completion_claim_at: "" } }
+)
+db.connect_links.countDocuments({ status: "handover_pending" })
+```
+
+Keep enforcing automation writers until all transferred setup markers
+clear. Older activation code can select by slug alone.
+
 ## Automation transfers
 
 `automations:ownership-transfer` defaults off. Deploy enforcing readers,

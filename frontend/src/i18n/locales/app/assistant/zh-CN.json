@@ -258,7 +258,6 @@
   "Command excerpt expired per retention policy.": "根据保留策略，命令摘录已过期。",
   "Command excerpt preference": "命令输出摘录偏好",
   "Completed since then: ": "此后已完成： ",
-  "Confirm connection": "确认连接",
   "Confirm plan": "确认计划",
   "Confirm reset": "确认重置",
   "Confirm the exact endpoint change. NyxID will not send the URL or label to the assistant.": "确认确切的端点更改。NyxID 不会将 URL 或标签发送给助手。",

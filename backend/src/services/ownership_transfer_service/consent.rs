@@ -335,7 +335,7 @@ pub(crate) async fn for_recipient(
     Ok(row)
 }
 
-async fn fence_recipient(
+pub(super) async fn fence_recipient(
     db: &Database,
     tx: &mut ClientSession,
     person: &str,

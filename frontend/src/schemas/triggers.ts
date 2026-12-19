@@ -49,6 +49,7 @@ export const triggerResponseSchema = z.object({
     rotate_webhook: z.boolean(),
     connection_slug: z.string().nullable(),
     connection_missing: z.boolean(),
+    handover_invitation: z.string().optional(),
   }).optional(),
   id: z.string().uuid(),
   user_id: z.string().min(1),

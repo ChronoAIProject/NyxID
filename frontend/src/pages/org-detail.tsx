@@ -70,7 +70,8 @@ import {
   type OrgDetailTab,
   parseTab,
 } from "@/lib/url-tabs";
-import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision, useRemovalImpact } from "@/hooks/use-orgs";
+import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision, useRemovalImpact, type PersonalItem } from "@/hooks/use-orgs";
+import { HandoverDialog } from "@/components/shared/handover-dialog";
 import {
   useOrgMembers,
   useUpdateMember,
@@ -161,6 +162,7 @@ export function OrgDetailPage() {
   const cancelInviteMutation = useCancelInvite();
   const membershipDecision = useMembershipDecision();
   const [leaveOpen, setLeaveOpen] = useState(false);
+  const [handover, setHandover] = useState<PersonalItem>();
   const deleteOrgMutation = useDeleteOrg();
 
   useBreadcrumbLabel(org?.display_name);
@@ -378,6 +380,11 @@ export function OrgDetailPage() {
       />
       {org.your_role === "member" && org.enabled_features?.includes(FEATURE_FLAG.ORG_CREDIT_FUNDING) && <div className="space-y-3"><FundingLinkPanel orgId={org.id} mineOnly /><TransferHistory orgId={org.id} mineOnly /></div>}
 
+      {handover && <HandoverDialog
+        specialist={handover.kind === "specialist" ? handover.id : undefined}
+        automation={handover.kind === "automation" ? handover.id : undefined}
+        onClose={() => { setHandover(undefined); setLeaveOpen(true); }}
+      />}
       <Dialog open={leaveOpen} onOpenChange={setLeaveOpen}>
         <DialogContent>
           <DialogHeader>
@@ -385,6 +392,21 @@ export function OrgDetailPage() {
             <DialogDescription>{translateUi("You will lose access to this organization’s shared services.")}</DialogDescription>
           </DialogHeader>
           <RemovalWarning impact={impact} />
+          {leaveOpen && !impact.isError && impact.data?.personal_truncated && <p role="status" className="text-13">
+            {translateUi("This list is partial. Other specialists or automations may also be affected.")}
+          </p>}
+          {leaveOpen && !impact.isError && !!impact.data?.personal?.length && <section className="space-y-2">
+            <h3 className="type-row-title">{translateUi("Your specialists and automations")}</h3>
+            <p className="text-13">{translateUi("Leaving can stop these specialists from replying and prevent deliveries to organization channels. You can still leave without a handover.")}</p>
+            <ul className="max-h-56 space-y-2 overflow-y-auto">
+              {impact.data.personal.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-words text-13">{item.kind === "specialist" ? translateUi("Specialist") : translateUi("Automation")} · <bdi>{item.name}</bdi></span>
+                <Button type="button" variant="outline" size="sm" onClick={() => { setLeaveOpen(false); setHandover(item); }}>
+                  {translateUi("Hand over first")}
+                </Button>
+              </li>)}
+            </ul>
+          </section>}
           {membershipDecision.error && <p role="alert">{membershipDecision.error.message}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setLeaveOpen(false)}>{translateUi("Cancel")}</Button>

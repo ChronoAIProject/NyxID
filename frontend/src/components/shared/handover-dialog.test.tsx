@@ -23,7 +23,17 @@ const transfer = {
   expires_at: "2030-06-01T00:00:00Z", invitation_id: "one",
 };
 
+const confirm = vi.fn();
 vi.mock("@/hooks/use-handovers", () => ({
+  useReconnect: (invitation: string) => ({
+    review: { data: {
+      guest_policy_blocked: invitation === "restricted",
+      slug: "calendar", owner: "recipient", version: "hosted",
+      grants: [{ specialist: "s", guest_level: "read", operations: { operations: [{ rule: { method: "GET", path_template: "/events" } }] }, guest_operations: null }],
+      automations: ["t"], dropped: ["removed"], choices: [{ id: "mine", version: "selected", key_label: "Team key", endpoint_label: "Work calendar", existing: [{ specialist: "s", broader: true }] }],
+    } },
+    confirm: { mutate: confirm },
+  }),
   useHandoverDetail: () => ({ data: detail() ?? manifest }),
   useHandoverDialog: () => ({
     inventory: { data: [{ kind: "specialist", id: "s", name: "Research" }] },
@@ -31,6 +41,44 @@ vi.mock("@/hooks/use-handovers", () => ({
     offer: { mutate: send, reset: vi.fn() },
   }),
 }));
+
+it("reviews exact restrictions before either connection action and shows live status", async () => {
+  const user = userEvent.setup();
+  const receipt = { invitation_id: "one", items: [], checklist: [
+    { ...checklist[0]!, resolved: false },
+    { slot: "automation:t", action: "choose_agent", slug: null, affected: [], resolved: false, href: "/assistant/automations?setup=t" },
+    { slot: "channel_bot:b", action: "verify_bot", slug: null, affected: [], resolved: true },
+  ] };
+  render(<AcceptedHandover receipt={receipt} />);
+  expect(screen.getByText("Resolved")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open" })).toHaveAttribute("href", "/assistant/automations?setup=t");
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  expect(screen.getByText("GET /events")).toBeVisible();
+  expect(screen.getByText(/Guest access.*Read/)).toBeVisible();
+  expect(confirm).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Confirm and connect" }));
+  expect(confirm).toHaveBeenCalledWith({ version: "hosted" });
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Use existing" }));
+  expect(screen.getByText("Team key")).toBeVisible();
+  expect(screen.getByText("Work calendar")).toBeVisible();
+  expect(screen.getByText(/Existing access may be broader/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /Confirm connection/ }));
+  expect(confirm).toHaveBeenCalledWith({ connection_id: "mine", version: "selected" });
+});
+it("explains why guest restrictions block both reconnect actions", async () => {
+  const user = userEvent.setup();
+  const receipt = { invitation_id: "restricted", items: [], checklist: [{ ...checklist[0]!, resolved: false }] };
+  render(<AcceptedHandover receipt={receipt} />);
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Restoring guest restrictions requires organization specialist channel access.");
+  expect(screen.getByRole("button", { name: "Confirm and connect" })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await user.click(screen.getByRole("button", { name: "Use existing" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("Restoring guest restrictions requires organization specialist channel access.");
+  expect(screen.getByRole("button", { name: /Confirm connection/ })).toBeDisabled();
+});
+
 vi.mock("@/hooks/use-ownership-transfers", () => ({
   useIncomingTransfers: () => ({ data: [transfer] }),
   useOutgoingTransfers: () => ({ data: [transfer] }),

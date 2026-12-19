@@ -78,6 +78,30 @@ pub struct HandoverAction {
 pub struct HandoverReceipt {
     pub items: Vec<HandoverItem>,
     pub checklist: Vec<HandoverAction>,
+    #[serde(default)]
+    pub reconnect: Vec<ReconnectSlot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReconnectSlot {
+    pub slot: String,
+    pub slug: String,
+    pub catalog: String,
+    pub provider: Option<String>,
+    pub scopes: Vec<String>,
+    pub grants: Vec<ReconnectGrant>,
+    pub automations: Vec<String>,
+    pub installed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_service: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReconnectGrant {
+    pub specialist: String,
+    pub operations: Option<super::agent_operation_scope::AgentOperationScope>,
+    pub guest_operations: Option<super::agent_operation_scope::AgentOperationScope>,
+    pub guest_level: super::assistant_agent::GuestAccess,
 }
 
 pub const PENDING_COLLECTION_NAME: &str = "pending_ownership_transfers";

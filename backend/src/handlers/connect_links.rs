@@ -131,6 +131,8 @@ pub struct ConnectedServiceResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct ConnectLinkStatusResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
     /// Present on hosted decline responses when this request's transition is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled_here: Option<bool>,
@@ -217,6 +219,8 @@ impl std::fmt::Debug for CompleteConnectLinkRequest {
 
 #[derive(Serialize, ToSchema)]
 pub struct CompleteConnectLinkResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
     pub credential_verification: Option<crate::services::credential_verification::VerificationView>,
     pub id: String,
     pub status: String,
@@ -632,6 +636,11 @@ pub async fn complete_connect_link(
         return Err(AppError::ConnectLinkRateLimited);
     }
     let actor_id = auth_user.user_id.to_string();
+    if crate::mw::auth::require_first_party_human(&auth_user).is_err()
+        || auth_user.session_id.is_none()
+    {
+        connect_link_service::require_unbound(&state.db, &body.token).await?;
+    }
     let result = match connect_link_service::complete(
         &state.db,
         &state.encryption_keys,
@@ -839,6 +848,7 @@ fn completion_response(
 ) -> AppResult<CompleteConnectLinkResponse> {
     let callback_url = connect_link_service::terminal_callback_url(&view.link)?;
     Ok(CompleteConnectLinkResponse {
+        handover_invitation: view.link.handover_invitation,
         credential_verification: None,
         id: view.link.id,
         status: status.to_string(),
@@ -869,6 +879,7 @@ fn status_response(view: connect_link_service::LinkView) -> AppResult<ConnectLin
         _ => None,
     };
     Ok(ConnectLinkStatusResponse {
+        handover_invitation: view.link.handover_invitation,
         cancelled_here: None,
         id: view.link.id,
         status: status_name(view.link.status).to_string(),

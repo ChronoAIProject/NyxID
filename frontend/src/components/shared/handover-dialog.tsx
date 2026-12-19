@@ -29,7 +29,8 @@ export function HandOver({ specialist }: { readonly specialist?: string }) {
   </>;
 }
 
-export function HandoverDialog({ specialist, onClose }: {
+export function HandoverDialog({ specialist, automation, onClose }: {
+  readonly automation?: string;
   readonly specialist?: string;
   readonly onClose: () => void;
 }) {
@@ -37,7 +38,7 @@ export function HandoverDialog({ specialist, onClose }: {
   const { inventory, preview, offer } = useHandoverDialog();
   const form = useAppForm<Selection>({ defaultValues: {
     new_owner_user_id: "", specialists: specialist ? { [specialist]: true } : {},
-    connections: [], automations: [], exclude: [],
+    connections: [], automations: automation ? [automation] : [], exclude: [],
   } });
   const values = form.watch();
   const [review, setReview] = useState<{ manifest: HandoverManifest; request: string }>();

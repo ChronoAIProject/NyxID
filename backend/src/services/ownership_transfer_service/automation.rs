@@ -477,6 +477,9 @@ pub(super) async fn stage(
         rotate_webhook: manifest.webhook,
         connection_slug: manifest.connection_slug.clone(),
         connection_missing: manifest.connection && service.is_none(),
+        handover_invitation: mappings.and_then(|m| m.invitation.clone()).filter(|_| {
+            manifest.connection && service.is_none() && manifest.connection_slug.is_some()
+        }),
     };
     let destination = Trigger {
         id: id.clone(),

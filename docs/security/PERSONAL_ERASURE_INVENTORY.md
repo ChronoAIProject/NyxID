@@ -480,6 +480,17 @@ owner selectors. The partial receipt index on `accepted_by`, descending
 For later automation transfers, partial indexes on specialist `resource_id`
 and handover `handover.items.source_id` each continue with `previous_owner_user_id`
 and `new_owner_user_id` to resolve the exact specialist mapping.
+Receipt indexes also lead with each owner followed by kind. The repeated
+`handover.reconnect` entries contain opaque slots, slug, provider and catalog IDs,
+required scopes, reviewed operation and guest restrictions, automation slots and
+the reserved service ID and the installed connection ID. The trigger setup
+invitation follows trigger cleanup. The local return invitation follows the
+link owner's retention. The reservation inside the binding expires with it.
+Pending `connect_links.handover` bindings have partial indexes on sender,
+actor and receipt followed by status, in addition to the owner index.
+Erasure admission for either person or the destination fences publication and
+cancels pending links in the same transaction, removing the binding. Terminal
+links follow owner retention. The self-only warning persists no inventory.
 Erasure removes pending drafts and offers including selections, exclusions,
 item slots, revisions, kind counts, the required-action indicator and memory choices. Both
 parties fence publication. Retained shared receipts contain ID mappings,

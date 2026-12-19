@@ -65,6 +65,10 @@ import {
 
 const CLICK_THROTTLE_MS = 750;
 
+function checklistPath(invitation: string | undefined) {
+  return invitation ? `/orgs#handover-${encodeURIComponent(invitation)}` : undefined;
+}
+
 function useHostedReturn(callback: string | null | undefined) {
   useEffect(() => {
     if (!callback) return;
@@ -257,7 +261,7 @@ function ConnectLinkSession({
   }, [oauthPopupOpen]);
 
   const actionCallback = complete.data?.status === "completed"
-    ? complete.data.callback_url
+    ? checklistPath(complete.data.handover_invitation) ?? complete.data.callback_url
     : cancel.data?.cancelled_here ? cancel.data.callback_url : null;
   const callback = redirectOnTerminal && !embedded ? actionCallback : null;
   useHostedReturn(callback);
@@ -336,7 +340,7 @@ function ConnectLinkSession({
           const receipt = bytesToHex(sha256(new TextEncoder().encode(oauthState)));
           sessionStorage.setItem(`${connectLinkStorageKey(result.id)}:flow`, `${user.id}:${receipt}`);
         }
-        sessionStorage.setItem(connectLinkStorageKey(result.id), token);
+        if (!result.handover_invitation) sessionStorage.setItem(connectLinkStorageKey(result.id), token);
         window.location.assign(result.authorization_url);
         return;
       }
@@ -669,9 +673,10 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
   const receipt = new URLSearchParams(window.location.hash.slice(1)).get("flow");
   const sameActor = !!user && !!storedFlow?.startsWith(`${user.id}:`);
   const returnedHere = !!user && !!receipt && storedFlow === `${user.id}:${receipt}`;
+  const handover = checklistPath(status.data?.handover_invitation);
   const callback = sameActor && complete.data?.status === "completed"
-    ? complete.data.callback_url
-    : returnedHere && status.data?.status === "completed" ? status.data.callback_url : null;
+    ? handover ?? complete.data.callback_url
+    : returnedHere && status.data?.status === "completed" ? handover ?? status.data.callback_url : null;
   useHostedReturn(isAuthenticated && !isLoading ? callback : null);
 
   useEffect(() => {
@@ -781,6 +786,13 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
       </ConnectShell>
     );
   }
+  if (handover && status.data?.status !== "completed") {
+    return <ConnectShell>
+      {providerError ? <ErrorBanner message={providerError} /> : status.data?.connected_service &&
+        <p role="alert">{translateUi("The connection was created. Return to the checklist and choose Use existing to finish setup.")}</p>}
+      <a className="underline" href={handover}>{translateUi("Reconnect checklist")}</a>
+    </ConnectShell>;
+  }
   if (
     status.data?.status === "completed" ||
     status.data?.status === "cancelled" ||
@@ -792,7 +804,7 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
           status={status.data.status}
           serviceName={status.data.service_name}
           callbackUrl={callback ?? null}
-          manualCallbackUrl={startedHere ? status.data.callback_url : null}
+          manualCallbackUrl={handover ?? (startedHere ? status.data.callback_url : null)}
         />
       </ConnectShell>
     );

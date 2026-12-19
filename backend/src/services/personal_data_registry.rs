@@ -1624,7 +1624,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "connect_links stores the person-owned connect links record keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "connect_links stores person-owned setup keyed by user_id. Indexed handover.sender, handover.actor and handover.receipt identify pending bindings. Erasure admission cancels them and strips invitation, slot, version, reserved service ID, key ID and epoch. The first-party return invitation follows the link owner. Only the owner projection exports. Bounded local cleanup removes the owned row.",
     },
     Entry {
         collection: "consent_revocation_fences",
@@ -2482,7 +2482,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::Retained(RetainedCategory::SharedAttribution),
         export: Export::Excluded(ExclusionReason::RetainedRecord),
         export_selector: ExportSelector::None,
-        why: "ownership_transfers stores shared ownership-transfer history including combined handover slot mappings, source revisions and reconnect actions by slug (partial handover receipt index on accepted_by, created_at descending and new_owner_user_id, plus partial specialist and handover indexes on resource_id or handover.items.source_id followed by previous_owner_user_id and new_owner_user_id), specialist and automation replay invitation IDs, destination automation ID, policy resets and webhook reconfiguration indicator, mapping digest, specialist ID provenance and the memory choice outside export; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
+        why: "ownership_transfers stores shared ownership-transfer history including combined handover slot mappings, source revisions and reconnect actions by slug, required scopes, catalog and provider IDs, exact grant policies, reserved service ID, automation slots and installed ID (owner-leading indexes for each party plus resource_kind) (partial handover receipt index on accepted_by, created_at descending and new_owner_user_id, plus partial specialist and handover indexes on resource_id or handover.items.source_id followed by previous_owner_user_id and new_owner_user_id), specialist and automation replay invitation IDs, destination automation ID, policy resets and webhook reconfiguration indicator, mapping digest, specialist ID provenance and the memory choice outside export; retention keeps opaque account ids while redacting human names; deletion retains this record for its documented lifecycle.",
     },
     Entry {
         collection: "pending_ownership_transfers",
@@ -3460,7 +3460,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("account"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "triggers stores the personal trigger including transfer setup (prior status, policy resets, delivery and rotation requirements, connection slug and availability) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
+        why: "triggers stores the personal trigger including transfer setup (prior status, policy resets, delivery and rotation requirements, handover invitation, connection slug and availability) keyed by user_id; bounded local cleanup removes the row after the erasure admission fence.",
     },
     Entry {
         collection: "usage_allowance_periods",

@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::crypto::aes::EncryptionKeys;
 use crate::crypto::token::{generate_random_token, hash_token};
 use crate::errors::{AppError, AppResult};
+use crate::models::connect_link::HandoverBinding;
 use crate::models::connect_link::{
     COLLECTION_NAME as CONNECT_LINKS, ConnectLink, ConnectLinkStatus, CustomConnection,
 };
@@ -18,6 +19,7 @@ use crate::models::provider_config::{COLLECTION_NAME as PROVIDERS, ProviderConfi
 use crate::models::user_api_key::{COLLECTION_NAME as USER_API_KEYS, UserApiKey};
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
 use crate::redaction::RedactedLen;
+use crate::services::ownership_transfer_service::reconnect;
 use crate::services::{
     audit_service, oauth_service, org_service, unified_key_service, user_token_service,
 };
@@ -182,6 +184,42 @@ pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<Cre
         scopes,
         None,
         format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn create_bound(
+    db: &mongodb::Database,
+    tx: &mut mongodb::ClientSession,
+    user_id: String,
+    service: CatalogConnectInfo,
+    scopes: Vec<String>,
+    binding: HandoverBinding,
+) -> AppResult<CreatedLink> {
+    let scopes = normalize_scopes(&scopes)?;
+    validate_scopes(db, &service, &scopes).await?;
+    let input = CreateInput {
+        user_id,
+        service_slug: service.service_slug.clone(),
+        use_platform_key: Some(false),
+        assistant_intent_locked: false,
+        scopes: vec![],
+        label: None,
+        endpoint_url: None,
+        requested_by: None,
+        callback_url: None,
+        ttl_secs: None,
+        oauth_client_id: None,
+    };
+    insert_link(
+        db,
+        input,
+        Some((service.service_id, service.service_slug)),
+        scopes,
+        None,
+        format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+        Some((tx, binding)),
     )
     .await
 }
@@ -193,6 +231,7 @@ async fn insert_link(
     scopes: Vec<String>,
     custom: Option<CustomConnection>,
     raw_token: String,
+    bound: Option<(&mut mongodb::ClientSession, HandoverBinding)>,
 ) -> AppResult<CreatedLink> {
     let id = Uuid::new_v4().to_string();
     let (service_id, service_slug) = catalog.unwrap_or_else(|| {
@@ -241,6 +280,8 @@ async fn insert_link(
 
     let now = Utc::now();
     let link = ConnectLink {
+        handover_invitation: bound.as_ref().map(|(_, b)| b.invitation.clone()),
+        handover: bound.as_ref().map(|(_, b)| b.clone()),
         id,
         user_id: input.user_id,
         service_slug,
@@ -262,7 +303,9 @@ async fn insert_link(
         created_at: now,
         completed_at: None,
         expires_at: now + Duration::seconds(ttl_secs),
-        completed_user_service_id: None,
+        completed_user_service_id: bound
+            .as_ref()
+            .and_then(|(_, b)| b.key_id.as_ref().map(|_| b.reserved_service.clone())),
         completion_claim_id: None,
         completion_claim_at: None,
         last_error: None,
@@ -274,7 +317,15 @@ async fn insert_link(
         webhook_event_delivered_at: None,
     };
 
-    if let Err(error) =
+    if let Some((tx, _)) = bound {
+        let mut document = bson::to_document(&link)
+            .map_err(|_| AppError::Internal("Cannot encode setup link".into()))?;
+        document.insert("status", "handover_pending");
+        db.collection::<bson::Document>(CONNECT_LINKS)
+            .insert_one(document)
+            .session(tx)
+            .await?;
+    } else if let Err(error) =
         super::erasure_admission::insert_owned(db, CONNECT_LINKS, &link.user_id, &link).await
     {
         // Concurrent callers race the existing unique token_hash index.
@@ -369,6 +420,7 @@ pub async fn create_custom(
             request_digest,
         }),
         raw_token,
+        None,
     )
     .await
 }
@@ -420,7 +472,7 @@ fn normalize_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
     Ok(scopes)
 }
 
-async fn validate_scopes(
+pub(crate) async fn validate_scopes(
     db: &mongodb::Database,
     service: &CatalogConnectInfo,
     scopes: &[String],
@@ -516,7 +568,7 @@ async fn cancel_link(
 
     let mut filter = doc! {
         "_id": &current.id,
-        "status": "pending",
+        "status": pending_status(&current),
     };
     filter.extend(claim_available_filter(Utc::now()));
     let updated = db
@@ -526,6 +578,7 @@ async fn cancel_link(
             doc! {
                 "$set": { "status": "cancelled" },
                 "$unset": {
+                    "handover": "",
                     "completion_claim_id": "",
                     "completion_claim_at": "",
                     "last_error": "",
@@ -552,6 +605,14 @@ pub async fn cancel_by_token(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pending_status(link: &ConnectLink) -> &'static str {
+    if link.handover.is_some() {
+        "handover_pending"
+    } else {
+        "pending"
+    }
+}
+
 pub async fn complete(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
@@ -564,6 +625,16 @@ pub async fn complete(
     ensure_actor_can_manage(db, actor_user_id, &current).await?;
     let current = claim_expiry(db, current, Some(actor_user_id)).await?;
     ensure_pending(&current)?;
+    let exact_slug = if current.handover.is_some() {
+        if input.use_platform_key == Some(true) || input.endpoint_url.is_some() {
+            return Err(AppError::ValidationError(
+                "Use the reviewed catalog destination.".into(),
+            ));
+        }
+        Some(Box::pin(reconnect::exact_slug(db, &current)).await?)
+    } else {
+        None
+    };
     if let Some(mut context) = crate::services::service_history::context::current() {
         context.change_group_id = current.id.clone();
         context.operation = "hosted_connect_link".into();
@@ -579,6 +650,12 @@ pub async fn complete(
             "This assistant connection link has a fixed credential intent".into(),
         ));
     }
+    let current = if current.handover.is_some() {
+        find_by_raw_token(db, raw_token).await?
+    } else {
+        current
+    };
+    ensure_pending(&current)?;
     let catalog = link_info(db, &current).await?;
 
     if let Some(service_id) = current.completed_user_service_id.clone() {
@@ -589,7 +666,7 @@ pub async fn complete(
     let claim_at = Utc::now();
     let mut claim_filter = doc! {
         "_id": &current.id,
-        "status": "pending",
+        "status": pending_status(&current),
         "completed_user_service_id": null,
         "expires_at": { "$gt": bson::DateTime::from_chrono(claim_at) },
     };
@@ -712,6 +789,30 @@ pub async fn complete(
             None,
         )
         .await
+    } else if let Some(binding) = &claimed.handover {
+        Box::pin(unified_key_service::create_key_with_service_id(
+            db,
+            encryption_keys,
+            &claimed.user_id,
+            actor_user_id,
+            Some(&claimed.service_slug),
+            None,
+            credential,
+            &label,
+            exact_slug.as_deref(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            unified_key_service::OpenApiSpecUrlInput::Inherit,
+            None,
+            false,
+            oauth_credentials,
+            hosted_mode,
+            &binding.reserved_service,
+        ))
+        .await
     } else {
         unified_key_service::create_key(
             db,
@@ -722,7 +823,7 @@ pub async fn complete(
             input.endpoint_url.map(str::trim),
             credential,
             &label,
-            None,
+            exact_slug.as_deref(),
             None,
             None,
             None,
@@ -768,8 +869,25 @@ pub async fn complete(
         .api_key
         .as_ref()
         .is_some_and(|key| key.status == "pending_auth" && key.connection_id.is_some());
+    let pinned = if claimed.handover.is_some() {
+        let key = created
+            .api_key
+            .as_ref()
+            .ok_or(AppError::ConnectLinkNotFound)?;
+        let epoch = key.credential_epoch + i64::from(pending_oauth);
+        Some(db.collection::<ConnectLink>(CONNECT_LINKS).find_one_and_update(
+            doc!{"_id":&claimed.id,"status":"handover_pending","completion_claim_id":&claim_id,"expires_at":{"$gt":bson::DateTime::now()}},
+            doc!{"$set":{"completed_user_service_id":&service_id,"handover.key_id":&key.id,"handover.epoch":epoch},
+                "$unset":{"completion_claim_id":"","completion_claim_at":""}})
+            .return_document(ReturnDocument::After).await?.ok_or(AppError::ConnectLinkAlreadyCompleted)?)
+    } else {
+        None
+    };
     if pending_oauth {
-        let updated = store_provisioned_service(db, &claimed.id, &claim_id, &service_id).await?;
+        let updated = match pinned {
+            Some(link) => link,
+            None => store_provisioned_service(db, &claimed.id, &claim_id, &service_id).await?,
+        };
         let provider_id = catalog.provider_id.clone().ok_or_else(|| {
             AppError::Internal(
                 "OAuth catalog service is missing provider configuration".to_string(),
@@ -795,7 +913,10 @@ pub async fn complete(
         };
     }
 
-    let completed = finish_claim(db, &claimed.id, &claim_id, &service_id).await?;
+    let completed = match pinned {
+        Some(link) => Box::pin(reconnect::finish_bound(db, &link)).await?,
+        None => finish_claim(db, &claimed.id, &claim_id, &service_id).await?,
+    };
     Ok(CompleteResult::Completed(
         view_for_link(db, completed).await?,
     ))
@@ -891,6 +1012,10 @@ pub async fn complete_oauth_callback(
         .ok_or(AppError::ConnectLinkNotFound)?;
     let link = claim_expiry(db, link, Some(owner_user_id)).await?;
     ensure_pending(&link)?;
+    if link.handover.is_some() {
+        let updated = Box::pin(reconnect::finish_bound(db, &link)).await?;
+        return view_for_link(db, updated).await;
+    }
 
     let updated = db
         .collection::<ConnectLink>(CONNECT_LINKS)
@@ -941,7 +1066,7 @@ pub async fn record_provider_error(
             doc! {
                 "_id": connect_link_id,
                 "user_id": owner_user_id,
-                "status": "pending",
+                "status": {"$in":["pending","handover_pending"]},
             },
             doc! { "$set": {
                 "last_error": error,
@@ -1000,6 +1125,10 @@ async fn resume_existing_completion(
     };
 
     if key.as_ref().is_none_or(|key| key.status == "active") {
+        if link.handover.is_some() {
+            let updated = Box::pin(reconnect::finish_bound(db, &link)).await?;
+            return Ok(CompleteResult::Completed(view_for_link(db, updated).await?));
+        }
         let updated = db
             .collection::<ConnectLink>(CONNECT_LINKS)
             .find_one_and_update(
@@ -1140,7 +1269,7 @@ async fn release_claim(db: &mongodb::Database, link_id: &str, claim_id: &str) {
     if let Err(error) = db
         .collection::<ConnectLink>(CONNECT_LINKS)
         .update_one(
-            doc! { "_id": link_id, "status": "pending", "completion_claim_id": claim_id },
+            doc! { "_id": link_id, "status": {"$in":["pending","handover_pending"]}, "completion_claim_id": claim_id },
             doc! { "$unset": {
                 "completion_claim_id": "",
                 "completion_claim_at": "",
@@ -1150,6 +1279,15 @@ async fn release_claim(db: &mongodb::Database, link_id: &str, claim_id: &str) {
     {
         tracing::error!(link_id, %error, "failed to release connect-link completion claim");
     }
+}
+
+pub(crate) async fn require_unbound(db: &mongodb::Database, token: &str) -> AppResult<()> {
+    if find_by_raw_token(db, token).await?.handover.is_some() {
+        return Err(AppError::Forbidden(
+            "A first-party human session is required.".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn find_by_raw_token(db: &mongodb::Database, raw_token: &str) -> AppResult<ConnectLink> {
@@ -1166,6 +1304,13 @@ async fn ensure_actor_can_manage(
     link: &ConnectLink,
 ) -> AppResult<()> {
     let access = org_service::resolve_owner_access(db, actor_user_id, &link.user_id).await?;
+    if link
+        .handover
+        .as_ref()
+        .is_some_and(|b| b.actor != actor_user_id)
+    {
+        return Err(AppError::ConnectLinkNotFound);
+    }
     if access.can_write() {
         Ok(())
     } else {
@@ -1173,7 +1318,7 @@ async fn ensure_actor_can_manage(
     }
 }
 
-fn claim_available_filter(now: chrono::DateTime<Utc>) -> bson::Document {
+pub(crate) fn claim_available_filter(now: chrono::DateTime<Utc>) -> bson::Document {
     let stale_before = now - Duration::seconds(CLAIM_STALE_SECS);
     doc! {
         "$or": [
@@ -1239,7 +1384,7 @@ async fn claim_expiry(
     };
     let filter = doc! {
         "_id": &link.id,
-        "status": "pending",
+        "status": pending_status(&link),
         "$and": [expiry_filter, claim_available_filter(now)],
     };
     let updated = db
@@ -1249,6 +1394,7 @@ async fn claim_expiry(
             doc! {
                 "$set": { "status": "expired" },
                 "$unset": {
+                    "handover": "",
                     "completion_claim_id": "",
                     "completion_claim_at": "",
                 },
@@ -1293,8 +1439,10 @@ pub async fn expire_pending_app_links(
     let links: Vec<ConnectLink> = db
         .collection::<ConnectLink>(CONNECT_LINKS)
         .find(doc! {
-            "status": "pending",
-            "requesting_app_id": { "$type": "string" },
+            "$and":[{"$or":[
+                {"status":"pending","requesting_app_id":{"$type":"string"}},
+                {"status":"handover_pending"}
+            ]}],
             "$or": [
                 {
                     "completed_user_service_id": null,
@@ -1319,7 +1467,9 @@ pub async fn expire_pending_app_links(
         let link_id = link.id.clone();
         let updated = claim_expiry(db, link, None).await?;
         if updated.status == ConnectLinkStatus::Expired {
-            dispatch_terminal_webhook_if_needed(db, dispatcher, &link_id).await;
+            if updated.requesting_app_id.is_some() {
+                dispatch_terminal_webhook_if_needed(db, dispatcher, &link_id).await;
+            }
             expired += 1;
         }
     }
@@ -1872,7 +2022,7 @@ fn validate_raw_token(raw_token: &str) -> AppResult<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::downstream_service::test_helpers::dummy_service;
     use crate::test_utils::connect_test_database;
@@ -2212,7 +2362,7 @@ mod tests {
         }
     }
 
-    fn test_oauth_provider() -> ProviderConfig {
+    pub(crate) fn test_oauth_provider() -> ProviderConfig {
         ProviderConfig {
             apex_profile: None,
             client_assertion: None,
@@ -2274,7 +2424,7 @@ mod tests {
         }
     }
 
-    async fn insert_scope_catalog(
+    pub(crate) async fn insert_scope_catalog(
         db: &mongodb::Database,
         provider: &ProviderConfig,
     ) -> DownstreamService {
