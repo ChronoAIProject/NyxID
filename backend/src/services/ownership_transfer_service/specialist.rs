@@ -28,6 +28,7 @@ pub(crate) type PinCheck = for<'a> fn(
 pub(crate) struct Options {
     pub state: Option<std::sync::Arc<AppState>>,
     pub memory: Option<bool>,
+    pub handover_exclusions: Option<BTreeSet<String>>,
     pub cancel: Option<Cancel>,
     pub pin_check: Option<PinCheck>,
     pub mappings: BTreeMap<String, String>,
@@ -130,7 +131,7 @@ pub(crate) struct Manifest {
     #[serde(skip)]
     recipient_revision: Option<i64>,
     #[serde(skip)]
-    source: Box<AssistantAgent>,
+    pub(super) source: Box<AssistantAgent>,
 }
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub(crate) struct Pin {
@@ -163,16 +164,16 @@ struct Grant {
 }
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub(crate) struct Bot {
-    id: String,
-    label: String,
+    pub(super) id: String,
+    pub(super) label: String,
     platform: String,
     pub routes_to_retire: u64,
-    blockers: Vec<String>,
+    pub(super) blockers: Vec<String>,
     moves_oauth_credential: bool,
     #[serde(skip)]
     row: Box<NyxbotChannel>,
     #[serde(skip)]
-    asset: Box<TransferPreview>,
+    pub(super) asset: Box<TransferPreview>,
     #[serde(skip)]
     binding: Option<crate::models::org_channel::Binding>,
 }
@@ -220,8 +221,8 @@ pub(super) fn source_version(raw: &Document) -> Document {
     version
 }
 
-// The linked bot's identity, configuration and credential material affect
-// consent. Traffic, polling, verification observations and diagnostics do not.
+// Bind identity and authority, including non-secret credential generations.
+// Token bytes and transport observations do not identify the account.
 pub(super) fn linked_bot_version(raw: &Document) -> Document {
     let mut version = Document::new();
     for key in [
@@ -235,25 +236,14 @@ pub(super) fn linked_bot_version(raw: &Document) -> Document {
         "label",
         "credential_source",
         "connection_id",
-        "forward_url_encrypted",
         "forward_origin",
-        "meta_binding",
-        "credential_continuity",
-        "secret_context_versions",
         "manager_instance",
         "x_events",
-        "registration_pin_encrypted",
-        "webhook_secret_encrypted",
         "managed_setup",
-        "bot_token_encrypted",
         "platform_bot_id",
         "platform_bot_username",
         "webhook_registered",
-        "webhook_secret_hash",
         "app_id",
-        "app_secret_encrypted",
-        "lark_verification_token_encrypted",
-        "lark_encrypt_key_encrypted",
         "public_key",
         "status",
         "is_active",
@@ -262,7 +252,54 @@ pub(super) fn linked_bot_version(raw: &Document) -> Document {
             version.insert(key, value.clone());
         }
     }
+    for (field, keys) in [
+        (
+            "credential_continuity",
+            &["generations", "shared_producers"][..],
+        ),
+        (
+            "meta_binding",
+            &[
+                "operator_suspended",
+                "grant_reconnect_required",
+                "provider_revoked",
+                "erasure_requested",
+                "grant_id",
+                "generation",
+                "grant_start_generation",
+                "grant_actor_id",
+                "grant_subject_id",
+                "app_id",
+                "exclusive_routing_verified",
+                "subscription",
+            ][..],
+        ),
+    ] {
+        if let Ok(data) = raw.get_document(field) {
+            let mut identity = Document::new();
+            for key in keys {
+                if let Some(value) = data.get(*key) {
+                    identity.insert(*key, value.clone());
+                }
+            }
+            version.insert(field, identity);
+        }
+    }
     version
+}
+
+// Assignment authority always belongs to the specialist, even for a bot left behind.
+enum LinkBlocker {
+    Incomplete,
+    PlatformBot,
+}
+impl LinkBlocker {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Incomplete => "Resolve the incomplete channel assignment or unlink it",
+            Self::PlatformBot => "Unlink the platform bot before transferring",
+        }
+    }
 }
 
 fn link_filter(agent: &str) -> Document {
@@ -511,7 +548,7 @@ pub(super) async fn review(
         }
         material.push(doc!{"link":&row.id,"agent":&row.agent_id,"user":&row.user_id,"bot":id,"status":&row.status,
             "owner":&row.bot_owner_id,"generation":raw_link.get_i64("bot_ownership_version").unwrap_or(0),
-            "route":&row.route_id,"transport":&row.transport,"policy":row.execution_policy_revision});
+            "org_specialist":row.org_specialist.is_some()});
         if row.user_id != a.user_id
             || row
                 .bot_owner_id
@@ -534,7 +571,7 @@ pub(super) async fn review(
             blockers.push("Unlink inactive bots before transferring".into());
             continue;
         }
-        let mut asset = Box::pin(inspect(
+        let asset = Box::pin(inspect(
             db,
             tx,
             None,
@@ -549,21 +586,30 @@ pub(super) async fn review(
         if raw_link.get_i64("bot_ownership_version").unwrap_or(0) != bot.ownership_version
             || row.org_specialist.is_some()
         {
-            asset
-                .blockers
-                .push("Resolve the incomplete channel assignment or unlink it".into());
+            blockers.push(LinkBlocker::Incomplete.message().into());
         }
 
         if crate::services::platform_bot_authority::refuse_platform_bot(db, id)
             .await
             .is_err()
         {
-            asset
-                .blockers
-                .push("Unlink the platform bot before transferring".into());
+            blockers.push(LinkBlocker::PlatformBot.message().into());
         }
-        blockers.extend(asset.blockers.iter().cloned());
-        material.push(doc! {"bot_version":&asset.version});
+        if options.handover_exclusions.is_none() {
+            blockers.extend(asset.blockers.iter().cloned());
+        }
+        // An excluded bot only participates in assignment and unlink checks.
+        material.push(
+            doc! {"active":bot.is_active,"owner":&bot.user_id,"generation":bot.ownership_version},
+        );
+        if !options
+            .handover_exclusions
+            .as_ref()
+            .is_some_and(|excluded| excluded.contains(id))
+        {
+            material.push(doc! {"bot_version":&asset.version,"route":&row.route_id,
+            "transport":&row.transport,"policy":row.execution_policy_revision});
+        }
         bots.push(Bot {
             id: id.clone(),
             label: asset.name.clone(),
@@ -605,12 +651,26 @@ pub(super) async fn review(
     Ok(plan)
 }
 
-async fn capacity_blockers(
+#[derive(Clone, Copy)]
+pub(super) struct Demand {
+    pub specialists: u64,
+    pub bots: u64,
+}
+impl Demand {
+    fn single(plan: &Manifest) -> Self {
+        Self {
+            specialists: 1,
+            bots: plan.bots.len() as u64,
+        }
+    }
+}
+
+pub(super) async fn capacity_blockers(
     db: &Database,
     tx: &mut ClientSession,
-    plan: &Manifest,
     dest: &str,
     capacity: u32,
+    demand: Demand,
 ) -> AppResult<Vec<String>> {
     use crate::models::assistant_settings::{AssistantSettings, COLLECTION_NAME as SETTINGS};
     let mut blockers = vec![];
@@ -626,29 +686,41 @@ async fn capacity_blockers(
         .count_documents(team::live_specialists_filter(dest))
         .session(&mut *tx)
         .await?
-        >= limit.max(0) as u64
+        + demand.specialists
+        > limit.max(0) as u64
     {
         blockers.push("The destination has reached its specialist limit".into());
     }
-    if agents
-        .find_one(doc! {"user_id":dest,"kind":"specialist","name":&plan.name,"destroyed_at":null})
-        .session(&mut *tx)
-        .await?
-        .is_some()
-    {
-        blockers.push("A specialist with this name already exists at the destination".into());
-    }
-    if !plan.bots.is_empty() {
+    if demand.bots > 0 {
         let bots = db
             .collection::<Document>(BOTS)
             .count_documents(doc! {"user_id":dest,"is_active":true})
             .session(tx)
             .await?;
-        if bots + plan.bots.len() as u64 > u64::from(capacity) {
+        if bots + demand.bots > u64::from(capacity) {
             blockers.push("The destination has insufficient bot capacity".into());
         }
     }
     Ok(blockers)
+}
+
+async fn check_name(
+    db: &Database,
+    tx: &mut ClientSession,
+    dest: &str,
+    name: &str,
+    blockers: &mut Vec<String>,
+) -> AppResult<()> {
+    if db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one(doc! {"user_id":dest,"kind":"specialist","name":name,"destroyed_at":null})
+        .session(tx)
+        .await?
+        .is_some()
+    {
+        blockers.push("A specialist with this name already exists at the destination".into());
+    }
+    Ok(())
 }
 
 // Run all external checks once, after matching the exact invitation. Only
@@ -677,7 +749,26 @@ pub(crate) async fn recipient_review(
     if preview.version != offer.preview_version {
         return Err(invalid());
     }
-    let dest = &offer.new_owner_user_id;
+    let demand = Demand::single(preview.specialist.as_ref().ok_or_else(invalid)?);
+    prepare_recipient(
+        db,
+        &mut preview,
+        recipient,
+        options,
+        Some((capacity, demand)),
+    )
+    .await?;
+    Ok(preview)
+}
+
+pub(super) async fn prepare_recipient(
+    db: &Database,
+    preview: &mut TransferPreview,
+    recipient: &str,
+    options: &Options,
+    limits: Option<(u32, Demand)>,
+) -> AppResult<()> {
+    let dest = &preview.new_owner_user_id;
     let plan = preview.specialist.as_mut().ok_or_else(invalid)?;
     if plan.organization {
         if !crate::services::org_service::is_admin(db, recipient, dest).await? {
@@ -688,9 +779,12 @@ pub(crate) async fn recipient_review(
         return Err(invalid());
     }
     let mut session = db.client().start_session().await?;
-    preview
-        .blockers
-        .extend(capacity_blockers(db, &mut session, plan, dest, capacity).await?);
+    if let Some((capacity, demand)) = limits {
+        preview
+            .blockers
+            .extend(capacity_blockers(db, &mut session, dest, capacity, demand).await?);
+    }
+    check_name(db, &mut session, dest, &plan.name, &mut preview.blockers).await?;
     plan.grants = grants(db, &mut session, &plan.source, Some(dest), &mut Vec::new()).await?;
     if plan.organization {
         let acl = crate::services::org_agent_service::access(db, recipient, dest).await?;
@@ -754,7 +848,7 @@ pub(crate) async fn recipient_review(
             }
         }
     }
-    Ok(preview)
+    Ok(())
 }
 
 pub(super) async fn prepare_acceptance(
@@ -946,7 +1040,7 @@ fn destination_agent(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn commit(
+pub(super) async fn stage(
     db: &Database,
     tx: &mut Transaction,
     plan: &Manifest,
@@ -963,7 +1057,8 @@ pub(super) async fn commit(
     };
     // The ownership transaction already wrote the destination User. Ordinary
     // creation and every competing acceptance also write that same document.
-    let blockers = capacity_blockers(db, tx, plan, dest, capacity).await?;
+    let mut blockers = capacity_blockers(db, tx, dest, capacity, Demand::single(plan)).await?;
+    check_name(db, tx, dest, &plan.name, &mut blockers).await?;
     if !blockers.is_empty() {
         return Err(AppError::Conflict(blockers.join(". ")));
     }
@@ -1037,10 +1132,11 @@ pub(super) async fn commit(
         let prepared = plan
             .bots
             .iter()
-            .find(|b| b.id == bot.id && b.row.id == bot.row.id)
-            .ok_or_else(invalid)?;
+            .find(|b| b.id == bot.id && b.row.id == bot.row.id);
         let state = options.state.as_deref().ok_or_else(invalid)?;
-        super::move_asset(db, tx, &bot.asset, keys, None, now).await?;
+        if prepared.is_some() {
+            super::move_asset(db, tx, &bot.asset, keys, None, now).await?;
+        }
         Box::pin(
             crate::services::nyxbot_channel_connection_service::stage_transfer(
                 state,
@@ -1048,12 +1144,111 @@ pub(super) async fn commit(
                 &bot.row,
                 recipient,
                 &agent,
-                prepared.binding.clone(),
+                prepared.and_then(|b| b.binding.clone()),
+                prepared.is_some(),
             ),
         )
         .await?;
     }
     Ok(agent.id)
+}
+
+pub(super) fn connection_slug(plan: &Manifest, id: &str) -> Option<String> {
+    plan.grants
+        .iter()
+        .find(|g| !g.platform && g.id == id && g.name != id)
+        .map(|g| g.name.clone())
+}
+
+pub(super) fn kept_connection(plan: &Manifest, id: &str) -> bool {
+    plan.grants
+        .iter()
+        .any(|g| !g.platform && g.id == id && g.outcome == "keep")
+}
+
+pub(super) fn show_selected_grants(
+    plan: &mut Manifest,
+    items: &[crate::models::ownership_transfer::HandoverItem],
+    recipient_preview: Option<&str>,
+) {
+    plan.bots.retain(|bot| {
+        items
+            .iter()
+            .any(|i| i.kind == "channel_bot" && i.source_id == bot.id)
+    });
+    for grant in &mut plan.grants {
+        if !grant.platform && plan.source.grants.service_ids.contains(&grant.id) {
+            grant.targets.clear();
+            grant.outcome = if grant.outcome == "keep" {
+                "keep"
+            } else if items
+                .iter()
+                .any(|i| i.kind == "connection" && i.source_id == grant.id)
+            {
+                "map"
+            } else {
+                "drop"
+            };
+            if let Some(preview) = recipient_preview
+                && grant.outcome != "map"
+            {
+                if grant.name == grant.id {
+                    grant.name.clear();
+                }
+                grant.id = super::handover::opaque_connection(preview, &grant.id);
+            }
+        }
+    }
+}
+
+pub(super) async fn map_moved_grants(
+    db: &Database,
+    tx: &mut ClientSession,
+    plan: &mut Manifest,
+    recipient: &str,
+    dest: &str,
+    moved: &HashMap<String, String>,
+) -> AppResult<BTreeMap<String, String>> {
+    let acl = if plan.organization {
+        Some(crate::services::org_agent_service::access(db, recipient, dest).await?)
+    } else {
+        None
+    };
+    let mut mapped = BTreeMap::new();
+    for grant in &mut plan.grants {
+        if grant.platform
+            || grant.outcome == "keep"
+            || !plan.source.grants.service_ids.contains(&grant.id)
+        {
+            continue;
+        }
+        grant.targets.clear();
+        grant.outcome = "drop";
+        let Some(id) = moved.get(&grant.id) else {
+            continue;
+        };
+        if acl.as_ref().is_some_and(|a| {
+            !a.allows_resource(id) || Some(a.eligibility_revision()) != plan.recipient_revision
+        }) {
+            return Err(invalid());
+        }
+        let row = db
+            .collection::<UserService>(USER_SERVICES)
+            .find_one(doc! {"_id":id,"user_id":dest,"slug":&grant.name,"is_active":true})
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        grant.targets.push(Target {
+            id: id.clone(),
+            slug: row.slug,
+            catalog: row.catalog_service_id,
+            endpoint: row.endpoint_id,
+            binding: row.credential_binding,
+        });
+        grant.outcome = "map";
+        mapped.insert(grant.id.clone(), id.clone());
+    }
+    Ok(mapped)
 }
 
 pub(super) async fn audit(

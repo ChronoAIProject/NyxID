@@ -61,6 +61,8 @@ pub struct Dependent {
 
 #[derive(Clone, Debug, Default, serde::Serialize, utoipa::ToSchema)]
 pub struct Manifest {
+    #[serde(skip)]
+    pub(super) refreshing: bool,
     pub slug: String,
     pub credential_class: Option<String>,
     pub endpoint_label: Option<String>,
@@ -322,7 +324,7 @@ pub(super) async fn inspect(
     keys: Option<&EncryptionKeys>,
     raw: &Document,
     destination: &User,
-    lease: Option<&LeaseToken>,
+    leases: &[LeaseToken],
     blockers: &mut Vec<String>,
     version: &mut Vec<Document>,
 ) -> AppResult<Manifest> {
@@ -397,11 +399,8 @@ pub(super) async fn inspect(
     }
     let lease_name = user_token_service::user_api_key_refresh_lease_name(key_id);
     let mut refreshing = doc! {"_id":&lease_name,"expires_at":{"$gt":bson::DateTime::now()}};
-    if let Some(lease) = lease {
+    if let Some(lease) = leases.iter().find(|l| l.name == lease_name) {
         refreshing.insert("lease_id", doc! {"$ne":&lease.lease_id});
-    }
-    if exists(db, tx, LEASES, refreshing).await? {
-        blockers.push("A credential refresh is in progress".into());
     }
     let endpoint = backing(db, tx, ENDPOINTS, &svc.endpoint_id, &svc.user_id, version).await?;
     let key = backing(db, tx, KEYS, key_id, &svc.user_id, version).await?;
@@ -470,6 +469,12 @@ pub(super) async fn inspect(
             Some(Classification::Channel) => blockers.push(CHANNEL.into()),
             None => blockers.push(UNKNOWN.into()),
         }
+    }
+    // A live lease blocks publication, but must not change the classification
+    // and catalog dependencies that participate in the consent revision.
+    if exists(db, tx, LEASES, refreshing).await? {
+        manifest.refreshing = true;
+        blockers.push("A credential refresh is in progress. Retry the transfer shortly".into());
     }
     Ok(manifest)
 }
@@ -730,7 +735,7 @@ async fn reserves_slug(
     .await
 }
 
-pub(super) async fn commit(
+pub(super) async fn stage(
     db: &Database,
     tx: &mut Transaction,
     keys: Option<&EncryptionKeys>,

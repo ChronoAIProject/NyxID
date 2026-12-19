@@ -474,6 +474,19 @@ The shared prepaid policy has no person selector. See
 [CMA billing recovery](../CMA_BILLING.md#ledger-and-provider-recovery)
 for collection names and model locations.
 
+[Handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) use the same three
+owner selectors. The partial receipt index on `accepted_by`, descending
+`created_at` and `new_owner_user_id` covers `resource_kind: handover`.
+For later automation transfers, partial indexes on specialist `resource_id`
+and handover `handover.items.source_id` each continue with `previous_owner_user_id`
+and `new_owner_user_id` to resolve the exact specialist mapping.
+Erasure removes pending drafts and offers including selections, exclusions,
+item slots, revisions, kind counts, the required-action indicator and memory choices. Both
+parties fence publication. Retained shared receipts contain ID mappings,
+slot references, original service slugs and action codes. No profile,
+instructions, notes, webhook URLs or credentials enter these fields.
+Destination assets follow their new owner independently.
+
 Pending ownership transfers expire after 24 hours. The same TTL applies to
 `tool_transfer`, `accepted_at` and the optional `closed` decision (outcome and invitation-bound
 keyed actor fingerprint). Local erasure uses `actor_user_id` and

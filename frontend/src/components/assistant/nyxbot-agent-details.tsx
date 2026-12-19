@@ -152,6 +152,7 @@ import {
   type AssistantGuestAccess,
   type AssistantAgentProfile,
 } from "@/schemas/assistant-nyxagent";
+import { HandOver } from "@/components/shared/handover-dialog";
 import { OwnershipTransferDialog } from "@/components/shared/ownership-transfer-dialog";
 import { useOutgoingTransfers, useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
 import { MoreSentTransfers, SentTransfer } from "@/components/shared/ownership-transfer-actions";
@@ -796,6 +797,7 @@ function SpecialistTransferAction({ id, name }: { readonly id: string; readonly 
       {authorization.data?.can_transfer && <GroupedRow asChild>
         <button type="button" onClick={() => setOpen(true)}>{translateUi("Transfer")}</button>
       </GroupedRow>}
+      {authorization.data?.can_transfer && <HandOver specialist={id} />}
       {open && authorization.data?.can_transfer && <OwnershipTransferDialog kind="specialist"
         resource={{ id, name, owner_user_id: actor, slug: null, platform: null }}
         onClose={() => setOpen(false)} />}

@@ -334,10 +334,10 @@ pub(crate) async fn stage_transfer(
     owner: &str,
     agent: &crate::models::assistant_agent::AssistantAgent,
     org_binding: Option<crate::models::org_channel::Binding>,
+    move_bot: bool,
 ) -> AppResult<()> {
     let db = &state.db;
-    let releases =
-        releases::retire_in_session(state, old, ReleaseReason::Disconnect, session).await?;
+    let releases = releases::retire_for_transfer(state, old, session).await?;
     releases::retire_keys_in_session(db, old, session).await?;
     super::channel_thread_follow_service::suspend_in_session(
         db,
@@ -360,6 +360,9 @@ pub(crate) async fn stage_transfer(
         doc!{"$set":{"status":"disconnected","updated_at":bson::DateTime::from_chrono(now)},"$inc":{"execution_policy_revision":1_i64,"notification_epoch":1_i64},
         "$unset":{"agent_key_ciphertext":"",channel_key::VERSION_PATH:"","pending_agent_api_key_id":"","pending_route_api_key_id":"","gateway_setup_release_id":"","link_code_hash":"","link_code_expires_at":""}}).session(&mut *session).await?.matched_count!=1 {
         return Err(AppError::Conflict("Channel assignment changed".into()))
+    }
+    if !move_bot {
+        return Ok(());
     }
     let bot_owner_id = agent.user_id.clone();
     let bot = db

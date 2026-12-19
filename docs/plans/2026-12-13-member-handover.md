@@ -1,33 +1,22 @@
-# Owner-initiated automation handover (proposal)
+# Owner-initiated automation handover
 
-[Specialists and their linked bots](../ADMIN_OWNERSHIP_TRANSFERS.md#specialists)
-use the ownership framework, its destination rules, 24-hour consent, credential
-handling, generation checks and receipt. The broader bundle proposal below
-applies only to other resources. Two related operations
-already exist: [bot re-registration](../CHANNEL_BOT_RELAY.md#re-registering-a-bot)
-and the [membership exit preview](../ORG_MODEL.md). Neither transfers personal data.
+[Combined offers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) support personal
+specialists, eligible app connections, channel bots and assistant automations.
+The remaining work covers hosted reconnection, broader provenance, history
+projection, additional adapters and organization automation execution.
 
 ## Offer and consent
 
 Only a first-party human session acting as the personal owner can select and
 offer resources. No organization role gives access to that person's inventory.
-The giver chooses one organization and either another active human member of it
-or the organization User itself. The named member accepts or declines a personal
-offer. A live administrator of the destination organization accepts or declines
-on its behalf. Recheck both accounts, membership incarnations, organization
-status, administrator role where applicable and first-party sessions on each
-human action. No API keys, agent sessions, delegated OAuth or bearer invitation
-links. Leaving, losing eligibility, erasure or a changed join generation
-invalidates consent even after rejoining.
+The destination and recipient checks follow the [kind rules](../ADMIN_OWNERSHIP_TRANSFERS.md).
+An organization requires a live membership for the sender and a live Admin
+for acceptance. Automations require a personal destination.
 
-Preview expands typed dependencies and reports selectable items, blocked
-edges, memory choices, destination capacity, slug conflicts and the
-reauthorization checklist. Show the giver conflicts only for selected slugs,
-without revealing recipient inventory. The recipient sees only the offered
-manifest, consequences, memory inclusion and required actions. Treat instructions
-and skills as untrusted. Require review before execution and never display
-credential material. Hash canonical IDs, revisions, owner generations,
-dependencies, choices and recipient into a server-held preview revision.
+The server holds the preview revision and expands typed dependencies. Only
+the recipient can check destination names, capacity and access. The recipient
+reviews the manifest and required actions, treating instructions and skills
+as untrusted content.
 
 Offering a reviewed revision uses the [ownership consent contract](../ADMIN_OWNERSHIP_TRANSFERS.md#review-and-commit)
 and its [decision API](../ADMIN_OWNERSHIP_TRANSFERS.md#asset-api). The 24-hour
@@ -41,11 +30,9 @@ party receives the result and the other party receives a metadata-only notice.
 
 ## Transfer unit and model boundaries
 
-Use a server-side old-to-new ID map. Create destination resources under fresh
-IDs and retire the corresponding source resources atomically. Keep historical
-IDs scoped to the original owner. Never allow a stale reference to resolve
-under a new principal. Read the models in `nyxid-core/src/models` together with
-the referenced execution contracts.
+Connections, specialists and automations receive fresh IDs in one transaction.
+Channel bots retain their IDs and advance their ownership generations.
+Historical references stay with the sender.
 
 | Resource | Included and excluded state |
 | --- | --- |
@@ -60,11 +47,11 @@ the referenced execution contracts.
 
 ## Names and reconnection
 
-[Individual connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections)
-covers the eligible bundle and lists affected references. Mapping those
-references and hosted reconnection belong to the multi-resource offer.
+The combined offer maps moved connections and records a read-only checklist
+grouped by original slug. Missing mappings drop access. Hosted reconnection
+and binding to existing recipient connections remain separate work.
 
-Reserve the exact slug in the destination namespace, including effective
+The proposed reconnect flow reserves the exact slug in the destination namespace, including effective
 resolution and any pending reconnect. Keep both key and endpoint labels.
 A conflict blocks acceptance. The giver may exclude that connection and
 request an explicit binding to the recipient's same-slug compatible connection,
@@ -73,9 +60,7 @@ scope review. Otherwise resolve the collision before a fresh preview. Never
 overwrite, suffix, silently fall back or rewrite free text. Check destination
 uniqueness again in the write transaction.
 
-Group the checklist by original slug with affected specialists and required
-operations. Include excluded connections and all personal OAuth grants.
-**Connect** opens first-party hosted setup for that destination with an
+In that proposal, **Connect** opens first-party hosted setup for that destination with an
 expiring, single-use return handle bound to offer, actor, owner and slot.
 On completion verify current ownership, provider, exact slug, credential epoch,
 scope and recipient consent before installing the mapped grant. An organization
@@ -85,26 +70,12 @@ a grant or silently inheriting broader permissions.
 
 ## Atomicity and recovery
 
-1. Acceptance reserves a bounded manifest and destination capacity. Acquire
-   durable, ordered ownership fences on every resource and reference writer,
-   including membership, credential rotation, erasure and registration.
-   Reject oversized offers before freezing. Never split a specialist and its
-   dependencies into independent commits.
-2. Stop admission. Drain or cancel turns, external calls, pollers, refreshes,
-   watches, schedules, retries, claims and leases. Check owner generation on
-   every renewal, dispatch, callback, result and settlement. Resolve uncertain
-   external effects under the source principal before proceeding. Old events
-   cannot create new destination work. No replay of an elapsed occurrence.
-3. Stage encrypted resources and sanitized history invisibly. One MongoDB
-   transaction verifies all fences, live authority, expiry, capacity and
-   revisions, retires old references and grants, publishes the entire graph,
-   records exact cleanup obligations, checklist, audit intents and acceptance
-   receipt. On abort the source retains ownership. Recovery uses the receipt
-   and exact generation to finish or unwind a freeze after a crash.
-4. External providers cannot join MongoDB transactions. Use idempotent
-   activation work with exact binding and generation proofs. Keep incomplete
-   destinations paused and visibly pending, retry safe actions and quarantine
-   ambiguous outcomes. Never recreate the source after a committed move.
+[Handover publication](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) uses
+the existing per-kind leases, drain checks, ownership fences and transactional
+capacity checks. Unfinished automation work blocks acceptance. Already
+dispatched provider calls may finish. The receipt resolves uncertain outcomes.
+Channel activation uses the existing generation-checked worker. Broader
+external drain and sanitized history projection remain outside this scope.
 
 ## Billing, privacy and audit
 
@@ -136,21 +107,11 @@ commit, recovery, reconnect and activation under both owners. Include actor,
 offer ID, revision, resource counts and outcome. Exclude labels, prompts,
 memory, tokens, webhook URLs, messages and raw provider errors.
 
-## Proposed API and UI
+## API and UI
 
-Under `/api/v1/handovers`, POST `/preview` accepts organization, recipient,
-typed selections, memory exclusions and conflict decisions. POST the revision
-to the collection to offer. GET the collection or `/{id}` for authorized
-inbox, outbox, progress and checklist. POST `/{id}/accept`, `/decline` or
-`/withdraw` with revision and idempotency key. POST
-`/{id}/items/{slot}/connect` starts reconnection. Use 404 for invisible
-offers, 409 for stale or conflicting state and 410 for visible expiry.
-
-The giver opens **Hand over** from personal automation settings, selects
-items and destination, reviews dependencies and sends. The recipient reviews
-scope, billing and memory, then accepts or declines. Both see progress and
-the recipient gets one action per missing connection. Membership removal
-links to the organization-side impact warning without granting private access.
+The [Hand over dialog and API](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
+use the shared ownership inbox and Sent list. One-click connection setup and
+the membership exit warning remain separate work.
 
 ## Rollout and sizing
 
@@ -161,13 +122,9 @@ disabled flag stops new offers while recovery continues. Drain freezes and
 retain compatible readers before rollback. Exercise concurrent acceptance,
 revocation, ABA, erasure, credential refresh, crash recovery and mixed fleets.
 
-| Proposed PR | Engineering days including tests |
-| --- | ---: |
-| Manifest, preview, consent, registry and audit | 5–8 |
-| Ownership fences, drain, publication and recovery | 8–12 |
-| App provenance, bundles, slug reservations and reconnect | 7–10 |
-| Specialists, skills, memory and grant mapping | 5–8 |
-| Triggers, schedules and sanitized history | 6–9 |
-| Bot and gateway relinking by supported adapter | 7–12 |
-| Organization execution, approvals and billing | 10–15 |
-| Web flows, readiness drills and staged enablement | 6–9 |
+The [serving capability](../SECURITY_ROLLOUT_READINESS.md#handovers) gates
+combined offers. The destination's specialist and bot limits apply to the
+whole selection. The default eight-specialist limit blocks ten specialists
+even at an empty destination. With capacity for ten additional specialists,
+53 automations leave 33 slots for connections and bots under the item cap.
+Splitting offers does not increase destination capacity.

@@ -81,8 +81,8 @@ retains this UUID after an uncertain network or server failure.
 
 Standalone bot and catalog previews bind the complete stored resource, the destination, and
 the number of routes to retire. For X OAuth transfers it also binds the backing
-credential and its dependency state. A routine bot update, such as webhook
-activation, reconnection, credential refresh, or route creation, can therefore
+credential authority and its dependency state. A routine bot update, such as webhook
+activation, reconnection or route creation, can therefore
 make a preview stale even when ownership has not changed. Review the refreshed
 preview before confirming again. This conservative review check is separate
 from the ownership generation used to fence channel delivery.
@@ -148,6 +148,79 @@ access and returns HTTP 200 with `can_transfer: false` when the owner's flag
 is disabled or fleet readiness is lost. The recipient's incoming card shows
 the sender's display name and email. Verify who supplied the credentials or
 specialist instructions and memory before accepting.
+
+## Handovers
+
+**Hand over** in Agent details and Organizations groups personal specialists,
+their granted app connections, assistant automations and linked channel bots.
+The owner can add standalone connections and automations. Only first-party
+sessions qualify. The [combined gate](SECURITY_ROLLOUT_READINESS.md#handovers)
+and each included kind's gate apply. A handover contains at most 96 selected
+items, counting shared resources once. Account limits still apply.
+
+Under `/api/v1/handovers`, GET `/authorization` checks availability and GET
+`/inventory` lists the sender's choices. POST `/preview` accepts
+`new_owner_user_id`, `specialists` (ID to include-memory boolean),
+`connections`, `automations` and `exclude` (dependency slots).
+POST the preview ID, version and request UUID to the collection to offer.
+A change to any of these inputs invalidates the server-held revision (409)
+and requires a fresh preview and offer.
+
+- Sender, destination and its type, sender membership, selected dependencies,
+  exclusions, memory choices and resulting actions.
+- Specialist profile, instructions, memory (even when omitted), model,
+  skills, grants and restrictions, and [linked bot authority](#specialists).
+  For an excluded bot only the assignment identity, owner, active state,
+  matching ownership generation and eligibility to unlink matter. Its
+  credentials, routing configuration and activity do not affect consent.
+- Connection, endpoint, app credential, catalog and dependency versions
+  under [Connections](#connections), including the original slug.
+- Selected automation identity, label, status, source, connection, schedule,
+  overlap, verification and delivery configuration under [Automations](#automations).
+
+The sender's offering session must stay live and unrevoked until acceptance.
+Signing out of that session voids the offer. Routine X token refresh, new
+conversations, route counts and settled automation progress leave consent
+valid. Review displays pending work and disables acceptance during credential
+refresh, channel polling, automation runs and pending deliveries. A busy lease
+or unfinished work at acceptance returns 409. Retry the same invitation when
+the work finishes. Drafts stay out of Incoming and Sent. One invitation follows
+the [shared decisions](#asset-api), including expiry and replay.
+
+Incoming and Sent use offer-time counts by kind and a required-action
+indicator for the recipient, excluding exact eligible destination-owned grants. Listing performs no handover credential inspection. Expanding
+a row calls GET `/handovers/{direction}/{invitation_id}` with `incoming` or
+`outgoing` and checks current authority and source versions. Only the
+recipient reviews destination permissions and aggregate specialist and bot
+capacity. Limit blockers appear once for the whole handover. Each staged write rechecks limits inside the transaction. Automations
+require a person. Exact grants to connections already owned by the destination
+survive when the recipient can use them. A later individual automation transfer
+can use the specialist mapping from this receipt. Dropped grants confer no
+access. Excluded bots disconnect from the specialist and stay with the sender.
+Platform bots and incomplete assignments require unlinking even when excluded.
+Excluded automations stay with their owner. The recipient checklist omits
+excluded bots and uses opaque slots for missing connections. The receipt
+groups required actions by original slug and identifies affected slots.
+Reconnect excluded credentials including OAuth, choose missing agents,
+rotate and reconfigure webhooks, and verify transferred bots in their
+usual settings. The checklist records requirements at acceptance.
+
+The transaction verifies the entire graph before staging any item. It claims
+the invitation, fences sessions and erasure, applies [connection](#connections)
+slug checks, maps grants to fresh connection IDs with restrictions intact,
+moves [specialists](#specialists) and selected bots, then stages paused
+[automations](#automations) using the new IDs. The receipt and metadata-only
+audit intents for both owners and all gateway releases caused by moving or
+disconnecting linked bots commit with the items. These include queued,
+settled and review-required releases, including provisional setup attempts.
+The [security effect relay](SECURITY.md#admin-action-audit-logging) appends
+each stable event once, including after a crash. The transaction does not
+write the audit chain. Relay order between these events is unspecified. A crash before commit leaves ownership
+intact. Temporary leases expire and cancelled turns can stay stopped.
+After commit, replay reads the receipt and retries pending links under
+the [channel recovery rules](chat/09-nyxbot-orchestrator.md#organization-specialists-on-channel-bots).
+Unresolved links stay paused. GET `/receipts` lists the accepting person's
+handovers subject to continuing destination authority.
 
 ## Connections
 
@@ -234,12 +307,21 @@ applies throughout review and acceptance.
 Preview and proposal take an optional `include_memory` boolean (default true).
 Consent binds the destination ID and type, the giver's organization membership
 when applicable, the memory choice and source contents, profile, skill pins,
-grant identities and restrictions, channel links, bots and route versions.
-Routine execution timestamps, guest model notices and destination inventory
-do not version the offer. Linked bot versions include identity, ownership generation,
-configuration, credentials and route dependencies. Inbound and outbound diagnostics,
-verification observations, polling state and update timestamps do not affect consent.
-A live poll still blocks the move until it finishes. The giver sees only source facts. Transferable
+grant identities and restrictions, channel assignments, transport, policy
+revision and linked bot identity, owner, generation, configuration and access.
+For X, consent binds the dedicated credential ID, owner, type, source and
+provenance, provider identity and availability, scopes, status, connection
+handle and dependent references. Token bytes, refresh leases, timestamps,
+diagnostics, polling progress, conversation routes, execution activity, guest
+model notices and destination inventory do not version the offer. A live
+poll or refresh blocks transfer until it finishes. Acceptance retires the
+current routes and records their count inside the transaction.
+
+For an individual specialist transfer the transaction chains the transfer
+audits for both owners and queues gateway release audit intents. The relay
+appends those release events after the transfer audits.
+
+The giver sees only source facts. Transferable
 connection rows say `recipient` until recipient review. The sender receives no
 target lists, skill visibility, model fallback, name or capacity checks.
 

@@ -82,6 +82,8 @@ pub struct PreviewResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TransferResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<handover::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_automation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconfigure_webhook: Option<bool>,
@@ -266,6 +268,7 @@ pub async fn transfer(
         transfers::TransferOutcome::Pending(p) => Ok((
             axum::http::StatusCode::ACCEPTED,
             Json(TransferResponse {
+                handover: None,
                 destination_automation_id: None,
                 reconfigure_webhook: None,
                 reset_policies: Vec::new(),
@@ -301,6 +304,7 @@ fn completed_response(
     viewer: &str,
 ) -> TransferResponse {
     TransferResponse {
+        handover: handover::receipt(&receipt),
         destination_automation_id: receipt.destination_automation_id.filter(|_| {
             receipt.accepted_by.as_deref() == Some(viewer) && receipt.new_owner_user_id == viewer
         }),
@@ -319,6 +323,8 @@ fn completed_response(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct IncomingTransfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover_summary: Option<handover::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     automation: Option<transfers::automation::Manifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -348,15 +354,17 @@ pub async fn incoming(
     crate::mw::auth::require_first_party_human(&auth)?;
     let mut rows = transfers::consent::incoming(&state.db, &auth.user_id.to_string()).await?;
     rows.retain(|row| {
-        !matches!(row.resource_kind.as_str(), "connection" | "automation")
-            || auth.session_id.is_some()
+        !matches!(
+            row.resource_kind.as_str(),
+            "connection" | "automation" | "handover"
+        ) || auth.session_id.is_some()
     });
     let sender_ids: Vec<_> = rows
         .iter()
         .filter(|row| {
             matches!(
                 row.resource_kind.as_str(),
-                "connection" | "specialist" | "automation"
+                "connection" | "specialist" | "automation" | "handover"
             )
         })
         .map(|row| row.previous_owner_user_id.as_str())
@@ -414,10 +422,11 @@ pub async fn incoming(
         let sender = senders.get(&row.previous_owner_user_id).filter(|_| {
             matches!(
                 row.resource_kind.as_str(),
-                "connection" | "specialist" | "automation"
+                "connection" | "specialist" | "automation" | "handover"
             )
         });
         incoming.push(IncomingTransfer {
+            handover_summary: handover::summary(&row),
             automation,
             sender_display_name: sender.and_then(|s| s.name.clone()),
             sender_email: sender.and_then(|s| s.email.clone()),
@@ -438,6 +447,8 @@ pub async fn incoming(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct OutgoingTransfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover_summary: Option<handover::Summary>,
     invitation_id: String,
     resource_name: String,
     resource_id: String,
@@ -480,21 +491,20 @@ pub async fn outgoing(
     let actor = audit_service::AuditActor::from_auth_user(&auth);
     let (offers, next_cursor) =
         transfers::consent::outgoing(&state.db, &actor, platform, query).await?;
-    Ok(Json(OutgoingPage {
-        next_cursor,
-        items: offers
-            .into_iter()
-            .map(|row| OutgoingTransfer {
-                invitation_id: row.invitation_id,
-                resource_name: row.resource_name,
-                resource_kind: row.resource_kind,
-                resource_id: row.resource_id,
-                previous_owner_user_id: row.previous_owner_user_id,
-                new_owner_user_id: row.new_owner_user_id,
-                expires_at: row.expires_at.to_rfc3339(),
-            })
-            .collect(),
-    }))
+    let mut items = Vec::new();
+    for row in offers {
+        items.push(OutgoingTransfer {
+            handover_summary: handover::summary(&row),
+            invitation_id: row.invitation_id,
+            resource_name: row.resource_name,
+            resource_kind: row.resource_kind,
+            resource_id: row.resource_id,
+            previous_owner_user_id: row.previous_owner_user_id,
+            new_owner_user_id: row.new_owner_user_id,
+            expires_at: row.expires_at.to_rfc3339(),
+        });
+    }
+    Ok(Json(OutgoingPage { next_cursor, items }))
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -631,9 +641,35 @@ pub async fn accept(
     {
         return Ok(Json(completed_response(receipt, &recipient)));
     }
+    if auth.session_id.is_some()
+        && mappings.is_empty()
+        && let Some(receipt) = handover::replay(&state.db, &id, &recipient).await?
+    {
+        return Box::pin(accepted_response(&state, &recipient, receipt)).await;
+    }
     let row = transfers::consent::for_recipient(&state.db, &id, &recipient).await?;
-    if matches!(row.resource_kind.as_str(), "connection" | "automation")
-        && (auth.session_id.is_none() || row.actor_session_id.is_none())
+    if row.resource_kind == "handover" {
+        if !mappings.is_empty() {
+            return Err(AppError::ValidationError(
+                "Handovers require one decision.".into(),
+            ));
+        }
+        let session = human_session(&auth)?;
+        let options = specialist_options(&state, ResourceKind::Specialist, None)?;
+        let actor = audit_service::AuditActor::from_auth_user(&auth);
+        let receipt =
+            match Box::pin(handover::accept(&state, &row, &actor, &session, &options)).await {
+                Ok(r) => r,
+                Err(e) => handover::replay(&state.db, &id, &recipient)
+                    .await?
+                    .ok_or(e)?,
+            };
+        return Box::pin(accepted_response(&state, &recipient, receipt)).await;
+    }
+    if matches!(
+        row.resource_kind.as_str(),
+        "connection" | "automation" | "handover"
+    ) && (auth.session_id.is_none() || row.actor_session_id.is_none())
     {
         return Err(AppError::Forbidden(
             "A first-party session is required".into(),
@@ -711,8 +747,15 @@ async fn accepted_response(
     recipient: &str,
     receipt: crate::models::ownership_transfer::OwnershipTransfer,
 ) -> AppResult<Json<TransferResponse>> {
-    let paused = if let Some(agent) = &receipt.destination_agent_id {
-        match Box::pin(
+    let mut paused = false;
+    let agents = receipt
+        .handover
+        .iter()
+        .flat_map(|h| &h.items)
+        .filter(|i| i.kind == "specialist")
+        .filter_map(|i| i.destination_id.as_ref());
+    for agent in receipt.destination_agent_id.iter().chain(agents) {
+        paused |= match Box::pin(
             crate::services::nyxbot_channel_connection_service::resume_transfer(
                 state,
                 agent,
@@ -727,10 +770,8 @@ async fn accepted_response(
                 tracing::warn!("Specialist channel setup requires repair");
                 true
             }
-        }
-    } else {
-        false
-    };
+        };
+    }
     let mut response = completed_response(receipt, recipient);
     response.channels_paused = paused;
     Ok(Json(response))
@@ -739,6 +780,8 @@ async fn accepted_response(
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TransferAuthorization {
     pub can_transfer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub resource: Option<ResourceItem>,
 }
 
@@ -753,6 +796,7 @@ pub async fn authorization(
     if matches!(auth.auth_method, crate::mw::auth::AuthMethod::Delegated) {
         return Ok(Json(TransferAuthorization {
             can_transfer: false,
+            reason: Some("A first-party session is required.".into()),
             resource: None,
         }));
     }
@@ -784,6 +828,7 @@ pub async fn authorization(
         }),
         Ok(_) => None,
         Err(AppError::NotFound(_)) => None,
+        Err(AppError::ValidationError(_)) if kind == ResourceKind::Specialist => None,
         Err(AppError::SecurityReadinessUnavailable)
             if matches!(
                 kind,
@@ -804,6 +849,9 @@ pub async fn authorization(
     };
     Ok(Json(TransferAuthorization {
         can_transfer: resource.is_some(),
+        reason: resource
+            .is_none()
+            .then(|| "This resource is unavailable for transfer.".into()),
         resource,
     }))
 }
@@ -876,6 +924,101 @@ pub async fn destinations(
         })
         .collect();
     Ok(Json(DestinationList { users, total }))
+}
+
+use transfers::handover;
+fn human_session(auth: &AuthUser) -> AppResult<String> {
+    crate::mw::auth::require_first_party_human(auth)?;
+    auth.session_id
+        .map(|id| id.to_string())
+        .ok_or_else(|| AppError::Forbidden("A live first-party session is required.".into()))
+}
+
+pub(crate) async fn handover_authorization(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<TransferAuthorization>> {
+    let can_transfer = human_session(&auth).is_ok()
+        && auth.can_write()
+        && handover::gate(&state.db, &auth.user_id.to_string())
+            .await
+            .is_ok();
+    Ok(Json(TransferAuthorization {
+        can_transfer,
+        resource: None,
+        reason: (!can_transfer).then(|| "Handovers are unavailable.".into()),
+    }))
+}
+pub(crate) async fn handover_inventory(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<Vec<handover::Choice>>> {
+    human_session(&auth)?;
+    Ok(Json(
+        handover::inventory(&state.db, &auth.user_id.to_string()).await?,
+    ))
+}
+pub(crate) async fn handover_detail(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((direction, id)): Path<(String, String)>,
+) -> AppResult<Json<handover::Manifest>> {
+    human_session(&auth)?;
+    let options = specialist_options(&state, ResourceKind::Specialist, None)?;
+    Ok(Json(
+        Box::pin(handover::detail(
+            &state,
+            &auth.user_id.to_string(),
+            &direction,
+            &id,
+            &options,
+        ))
+        .await?,
+    ))
+}
+
+pub(crate) async fn handover_receipts(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> AppResult<Json<Vec<handover::Receipt>>> {
+    human_session(&auth)?;
+    Ok(Json(
+        handover::receipts(&state.db, &auth.user_id.to_string()).await?,
+    ))
+}
+pub(crate) async fn preview_handover(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<handover::Selection>,
+) -> AppResult<Json<handover::Manifest>> {
+    auth.ensure_write_scope()?;
+    Ok(Json(
+        Box::pin(handover::preview(
+            &state,
+            &auth.user_id.to_string(),
+            &human_session(&auth)?,
+            input,
+        ))
+        .await?,
+    ))
+}
+pub(crate) async fn offer_handover(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(input): Json<handover::Offer>,
+) -> AppResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    auth.ensure_write_scope()?;
+    let id = Box::pin(handover::offer(
+        &state,
+        &auth.user_id.to_string(),
+        &human_session(&auth)?,
+        &input,
+    ))
+    .await?;
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(serde_json::json!({"invitation_id":id,"pending":true})),
+    ))
 }
 
 fn first_party(auth: &AuthUser, kind: ResourceKind) -> bool {

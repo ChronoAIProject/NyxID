@@ -1,4 +1,6 @@
+import { OfferedHandover, AcceptedHandover } from "./handover-manifest";
 import { AutomationReview } from "./automation-transfer";
+import type { HandoverManifest } from "@/types/ownership-transfers";
 import { useState } from "react";
 import { SpecialistReview } from "./specialist-transfer";
 import { useAcceptTransfer, useIncomingTransfers, useOutgoingTransfers } from "@/hooks/use-ownership-transfers";
@@ -11,11 +13,15 @@ import { Button } from "@/components/ui/button";
 export function IncomingOwnershipTransfers() {
   useUiTranslation();
   const [choices, setChoices] = useState<Record<string, Record<string, string>>>({});
+  const [reviewed, setReviewed] = useState<{ id: string; manifest: HandoverManifest }>();
   const incoming = useIncomingTransfers();
   const outgoing = useOutgoingTransfers();
   const acceptTransfer = useAcceptTransfer();
   return (
     <>
+      {acceptTransfer.data?.handover && <AcceptedHandover receipt={acceptTransfer.data.handover}
+        reviewed={reviewed?.id === acceptTransfer.data.handover.invitation_id ? reviewed.manifest : undefined} />}
+      {acceptTransfer.isPending && <p role="status">{translateUi("Accepting transfer…")}</p>}
       {acceptTransfer.data?.channels_paused && (
         <p role="alert" className="text-14">{translateUi("Transfer accepted. One or more bots are paused. Check Channel bots to reconnect them.")}</p>
       )}
@@ -25,9 +31,9 @@ export function IncomingOwnershipTransfers() {
           <h2 className="type-card-title">{translateUi("Incoming ownership transfers")}</h2>
           {incoming.data.map((transfer) => (
             <div key={transfer.invitation_id} className="space-y-2 rounded-lg border p-3">
-              <h3 className="type-row-title">{transfer.resource_name}</h3>
+              <h3 className="type-row-title">{transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_name}</h3>
               <p className="text-13 text-muted-foreground">
-                {transfer.resource_kind === "automation" ? translateUi("Automation") : transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
+                {transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_kind === "automation" ? translateUi("Automation") : transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
               </p>
               <p className="break-words">{translateUi("From {{sender}} to {{recipient}}", {
                 sender: transfer.previous_owner_user_id, recipient: transfer.new_owner_user_id,
@@ -35,7 +41,7 @@ export function IncomingOwnershipTransfers() {
               <time className="text-13 text-muted-foreground" dateTime={transfer.expires_at}>
                 {translateUi("Expires {{date}}", { date: formatDateTime(transfer.expires_at) })}
               </time>
-              {(transfer.resource_kind === "automation" || transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
+              {(transfer.resource_kind === "handover" || transfer.resource_kind === "automation" || transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
                 <p className="break-words font-medium">
                   <bdi>{transfer.sender_display_name}</bdi>{" "}
                   <bdi>{transfer.sender_email}</bdi>
@@ -50,6 +56,11 @@ export function IncomingOwnershipTransfers() {
                 </>
               )}
               {transfer.routes_to_retire > 0 && <p>{translateUi("Routes to retire: {{count}}", { count: transfer.routes_to_retire })}</p>}
+              {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} disabled={acceptTransfer.isPending}
+                onAccept={(manifest) => {
+                  setReviewed({ id: transfer.invitation_id, manifest });
+                  acceptTransfer.mutate(transfer.invitation_id);
+                }} />}
               {transfer.automation && <AutomationReview manifest={transfer.automation} />}
               {transfer.specialist && (
                 <SpecialistReview manifest={transfer.specialist} disabled={acceptTransfer.isPending}
@@ -60,11 +71,11 @@ export function IncomingOwnershipTransfers() {
                 <p key={index} role="alert" className="text-13 text-destructive">{translateUi(reason)}</p>
               ))}
               <div className="flex flex-wrap gap-2">
-                <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
+                {transfer.resource_kind !== "handover" && <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
                   (transfer.resource_kind === "automation" && !transfer.automation) ||
-                  (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
-                  transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id,
-                )}>{translateUi("Accept transfer")}</Button>
+                  (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => {
+                  acceptTransfer.mutate(transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id);
+                }}>{translateUi("Accept transfer")}</Button>}
                 <CloseTransfer transfer={transfer} action="decline" disabled={acceptTransfer.isPending} />
               </div>
             </div>

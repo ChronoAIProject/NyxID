@@ -473,11 +473,35 @@ pub(crate) async fn adopt_in_session(
     Ok(())
 }
 
+async fn release_audit(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    event: &str,
+    metadata: Value,
+    defer_audit: bool,
+) -> AppResult<()> {
+    if !defer_audit {
+        return audit(db, session, owner, event, metadata).await;
+    }
+    let actor = super::audit_service::AuditActor {
+        user_id: owner.into(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let intent =
+        super::audit_service::required::intent_preserving_actor(&actor, event, Some(metadata))?;
+    super::security_effect_service::enqueue_in_session(db, session, &[intent]).await
+}
+
 async fn queue(
     db: &Database,
     release: &Release,
     reason: ReleaseReason,
     session: &mut ClientSession,
+    defer_audit: bool,
 ) -> AppResult<()> {
     if release.state != ReleaseState::Provisional {
         return Ok(());
@@ -506,7 +530,7 @@ async fn queue(
     {
         return Err(conflict());
     }
-    audit(
+    release_audit(
         db,
         session,
         &release.owner_user_id,
@@ -516,6 +540,7 @@ async fn queue(
             "nyxbot_gateway_release_queued"
         },
         json!({"obligation_id":release.id,"channel_id":release.channel_id,"reason":reason}),
+        defer_audit,
     )
     .await
 }
@@ -528,6 +553,24 @@ pub(crate) async fn retire_in_session(
     reason: ReleaseReason,
     session: &mut ClientSession,
 ) -> AppResult<Vec<String>> {
+    retire_with_audit(state, row, reason, session, false).await
+}
+
+pub(crate) async fn retire_for_transfer(
+    state: &AppState,
+    row: &NyxbotChannel,
+    session: &mut ClientSession,
+) -> AppResult<Vec<String>> {
+    retire_with_audit(state, row, ReleaseReason::Disconnect, session, true).await
+}
+
+async fn retire_with_audit(
+    state: &AppState,
+    row: &NyxbotChannel,
+    reason: ReleaseReason,
+    session: &mut ClientSession,
+    defer_audit: bool,
+) -> AppResult<Vec<String>> {
     let db = &state.db;
     let mut ids = Vec::new();
     if let Some(id) = row.gateway_setup_release_id.as_deref() {
@@ -537,7 +580,7 @@ pub(crate) async fn retire_in_session(
             .session(&mut *session)
             .await?
             .ok_or_else(conflict)?;
-        queue(db, &pending, reason, session).await?;
+        queue(db, &pending, reason, session, defer_audit).await?;
         ids.push(id.into());
     }
     if row.gateway_channel_id.is_none() && row.gateway_record_id.is_none() {
@@ -554,7 +597,7 @@ pub(crate) async fn retire_in_session(
         .session(&mut *session)
         .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         if !ids.contains(&existing.id) {
             ids.push(existing.id);
         }
@@ -575,7 +618,7 @@ pub(crate) async fn retire_in_session(
         .session(&mut *session)
         .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         ids.push(existing.id);
         return Ok(ids);
     }
@@ -586,7 +629,7 @@ pub(crate) async fn retire_in_session(
             .session(&mut *session)
             .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         ids.push(existing.id);
         return Ok(ids);
     }
@@ -619,18 +662,13 @@ pub(crate) async fn retire_in_session(
         .insert_one(&release)
         .session(&mut *session)
         .await?;
-    audit(
-        db,
-        session,
-        &row.user_id,
-        if proof {
-            "nyxbot_gateway_release_queued"
-        } else {
-            "nyxbot_gateway_release_review_required"
-        },
-        json!({"obligation_id":release.id,"channel_id":row.id,"reason":reason}),
-    )
-    .await?;
+    let event = if proof {
+        "nyxbot_gateway_release_queued"
+    } else {
+        "nyxbot_gateway_release_review_required"
+    };
+    let metadata = json!({"obligation_id":release.id,"channel_id":row.id,"reason":reason});
+    release_audit(db, session, &row.user_id, event, metadata, defer_audit).await?;
     if !proof {
         tracing::error!(obligation_id=%release.id, channel_id=%release.channel_id,
             reason="retirement_proof_missing", "Gateway release requires review");
@@ -823,7 +861,7 @@ pub(crate) async fn retire_attempt(
             {
                 return Ok(());
             }
-            queue(&db,&release,reason,session).await?;
+            queue(&db,&release,reason,session,false).await?;
             // Fence a due worker's stale local-reference observation as we
             // detach. Only a local-reference review can resume automatically;
             // other uncertainty still requires its existing review process.

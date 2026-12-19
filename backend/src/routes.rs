@@ -4182,6 +4182,30 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     let ownership_routes = Router::new()
         .route(
+            "/handovers/{direction}/{invitation_id}",
+            get(handlers::admin_ownership::handover_detail),
+        )
+        .route(
+            "/handovers",
+            post(handlers::admin_ownership::offer_handover),
+        )
+        .route(
+            "/handovers/authorization",
+            get(handlers::admin_ownership::handover_authorization),
+        )
+        .route(
+            "/handovers/inventory",
+            get(handlers::admin_ownership::handover_inventory),
+        )
+        .route(
+            "/handovers/receipts",
+            get(handlers::admin_ownership::handover_receipts),
+        )
+        .route(
+            "/handovers/preview",
+            post(handlers::admin_ownership::preview_handover),
+        )
+        .route(
             "/ownership/incoming",
             get(handlers::admin_ownership::incoming),
         )

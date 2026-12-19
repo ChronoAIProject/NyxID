@@ -110,7 +110,41 @@ export interface OwnershipTransferRequest {
   readonly expected_version: string;
 }
 
+export interface HandoverAction {
+  readonly slot: string;
+  readonly action: string;
+  readonly slug: string | null;
+  readonly affected: readonly string[];
+}
+
+export interface HandoverReceipt {
+  readonly invitation_id: string;
+  readonly items: readonly { slot: string; kind: string; destination_id: string }[];
+  readonly checklist: readonly HandoverAction[];
+}
+
+export interface HandoverItem {
+  readonly kind: OwnershipResourceKind;
+  readonly slot: string;
+  readonly name: string;
+  readonly selected: boolean;
+  readonly parents: readonly string[];
+  readonly blockers: readonly string[];
+  readonly specialist?: SpecialistManifest;
+  readonly automation?: AutomationManifest;
+}
+
+export interface HandoverManifest {
+  readonly preview_id: string;
+  readonly version: string;
+  readonly items: readonly HandoverItem[];
+  readonly checklist: readonly HandoverAction[];
+  readonly blockers: readonly string[];
+  readonly blocked: boolean;
+}
+
 export interface OwnershipTransferResult {
+  readonly handover?: HandoverReceipt;
   readonly destination_automation_id?: string;
   readonly reconfigure_webhook?: boolean;
   readonly reset_policies?: readonly AutomationPolicyReset[];
@@ -137,10 +171,14 @@ export interface OwnershipDestination {
 }
 
 export interface OutgoingOwnershipTransfer {
+  readonly handover_summary?: {
+    readonly counts: Readonly<Record<string, number>>;
+    readonly has_required_actions: boolean;
+  };
   readonly invitation_id: string;
   readonly resource_name: string;
   readonly resource_id: string;
-  readonly resource_kind: OwnershipResourceKind;
+  readonly resource_kind: OwnershipResourceKind | "handover";
   readonly previous_owner_user_id: string;
   readonly new_owner_user_id: string;
   readonly expires_at: string;

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 pub(crate) mod automation;
 pub(crate) mod connection;
+pub(crate) mod handover;
 
 use super::api_key_mutation_service::{map_transaction_error, transaction_result};
 use super::ownership_transfer_access as access;
@@ -181,10 +182,24 @@ async fn inspect_x_credential(
         blockers.push("The X bot's OAuth connection credential no longer exists".into());
         return Ok((Some(key_id.into()), None, None, false));
     };
-    version_material.push(doc! { "kind": "oauth_credential", "value": raw_key.clone() });
     let key: UserApiKey = bson::from_document(raw_key).map_err(|error| {
         AppError::Internal(format!("Invalid X OAuth credential record: {error}"))
     })?;
+    // Bind the account and its authority. Token rotation and lease timing are
+    // checked against live state under the refresh lease, outside consent.
+    let scopes = key
+        .token_scopes
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<std::collections::BTreeSet<_>>();
+    version_material.push(doc! {
+        "kind":"oauth_credential", "id":&key.id, "owner":&key.user_id,
+        "source":&key.source, "source_id":&key.source_id, "type":&key.credential_type,
+        "credential_source":&key.credential_source, "provider":&key.provider_config_id,
+        "scopes":scopes.iter().copied().collect::<Vec<_>>(), "status":&key.status,
+        "connection":&key.connection_id,
+    });
     let mut candidate = true;
     if key.user_id != bot.user_id {
         blockers.push("The X OAuth credential belongs to a different owner".into());
@@ -223,13 +238,10 @@ async fn inspect_x_credential(
     } else {
         crate::services::channel_adapters::x::REQUIRED_SCOPES
     };
-    if required_scopes.iter().any(|required| {
-        !key.token_scopes
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .any(|scope| scope == *required)
-    }) {
+    if required_scopes
+        .iter()
+        .any(|required| !scopes.contains(required))
+    {
         blockers.push("The X OAuth credential is missing required channel permissions".into());
         candidate = false;
     }
@@ -261,14 +273,16 @@ async fn inspect_x_credential(
             refresh_lease.get_str("lease_id").ok() != Some(owned.lease_id.as_str())
         })
     {
-        blockers.push("The X OAuth credential is currently refreshing".into());
-        version_material.push(doc! { "kind": "oauth_refresh_lease", "value": refresh_lease });
+        blockers.push(
+            "The X OAuth credential is currently refreshing. Retry the transfer shortly".into(),
+        );
     }
 
     let provider = match key.provider_config_id.as_deref() {
         Some(provider_id) => {
             db.collection::<Document>(PROVIDERS)
                 .find_one(doc! { "_id": provider_id })
+                .projection(doc! {"slug":1, "is_active":1})
                 .session(&mut *session)
                 .await?
         }
@@ -356,7 +370,7 @@ async fn inspect_x_credential(
             "connection_id": { "$in": &handles },
             "expires_at": { "$gt": bson::DateTime::now() },
         },
-        doc! { "_id": 1, "user_id": 1, "target_user_id": 1, "provider_config_id": 1, "connection_id": 1, "attempt_nonce": 1, "consumed": 1, "expires_at": 1 },
+        doc! { "_id": 1, "user_id": 1, "target_user_id": 1, "provider_config_id": 1, "connection_id": 1, "consumed": 1 },
     )
     .await?;
     if !oauth_states.is_empty() {
@@ -441,6 +455,7 @@ async fn inspect(
                 session,
                 &trigger,
                 &destination_user,
+                capacity.is_none(),
                 &mut blockers,
                 &mut version_material,
             )
@@ -454,7 +469,7 @@ async fn inspect(
                 keys,
                 &raw,
                 &destination_user,
-                leases.first(),
+                leases,
                 &mut blockers,
                 &mut version_material,
             ))
@@ -556,17 +571,28 @@ async fn inspect(
             {
                 blockers.push("The destination has reached its channel bot limit".into());
             }
-            let routes = dependency_documents(
-                db,
-                session,
-                CONVERSATIONS,
-                doc! { "channel_bot_id": resource_id, "retired_by_transfer": { "$ne": true } },
-                doc! { "_id": 1, "user_id": 1, "is_active": 1, "default_agent": 1,
-                "allow_agent_initiated": 1, "retired_by_transfer": 1 },
-            )
-            .await?;
-            routes_to_retire = routes.len() as u64;
-            tag_dependencies("route", routes, &mut version_material);
+            let filter =
+                doc! { "channel_bot_id": resource_id, "retired_by_transfer": { "$ne": true } };
+            if capacity.is_none() {
+                // Linked routes are retired from the acceptance snapshot.
+                routes_to_retire = db
+                    .collection::<Document>(CONVERSATIONS)
+                    .count_documents(filter)
+                    .session(&mut *session)
+                    .await?;
+            } else {
+                let routes = dependency_documents(
+                    db,
+                    session,
+                    CONVERSATIONS,
+                    filter,
+                    doc! { "_id": 1, "user_id": 1, "is_active": 1, "default_agent": 1,
+                    "allow_agent_initiated": 1, "retired_by_transfer": 1 },
+                )
+                .await?;
+                routes_to_retire = routes.len() as u64;
+                tag_dependencies("route", routes, &mut version_material);
+            }
             (bot.user_id, bot.label)
         }
     };
@@ -607,7 +633,10 @@ async fn inspect(
             .map_err(|e| AppError::Internal(format!("Cannot version resource: {e}")))?,
     );
     hash.update(destination.as_bytes());
-    hash.update(routes_to_retire.to_be_bytes());
+    if kind != ResourceKind::Specialist && !(kind == ResourceKind::ChannelBot && capacity.is_none())
+    {
+        hash.update(routes_to_retire.to_be_bytes());
+    }
     for material in version_material {
         hash.update(
             bson::to_vec(&material)
@@ -1157,16 +1186,16 @@ pub(crate) async fn transfer_with_platform(
             );
 
             let destination_automation_id = if kind == ResourceKind::Automation {
-                Some(Box::pin(automation::commit(&db,transaction,keys,&reviewed,now)).await?)
+                Some(Box::pin(automation::stage(&db,transaction,keys,&reviewed,now,None)).await?)
             } else { None };
             let (retired_routes, destination_agent_id,destination_resource) = if destination_automation_id.is_some() {
                 (0,None,None)
             } else if kind == ResourceKind::Connection {
-                let id=Box::pin(connection::commit(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?;
+                let id=Box::pin(connection::stage(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?;
                 (0,None,Some(id))
             } else if let Some(plan) = prepared.as_deref() {
                 let current = reviewed.specialist.as_ref().ok_or_else(|| AppError::Conflict("Specialist changed".into()))?;
-                let id = Box::pin(specialist::commit(&db,transaction,plan,current,&options,&decision,&destination,keys,now,capacity)).await?;
+                let id = Box::pin(specialist::stage(&db,transaction,plan,current,&options,&decision,&destination,keys,now,capacity)).await?;
                 (reviewed.routes_to_retire, Some(id),None)
             } else {
                 (move_asset(&db,transaction,&reviewed,keys,credential_rebind,now).await?, None,None)
@@ -1177,6 +1206,7 @@ pub(crate) async fn transfer_with_platform(
                 _ => None,
             };
             let receipt = OwnershipTransfer {
+                handover: None,
                 destination_automation_id,
                 reconfigure_webhook: reviewed.automation.as_ref().map(|a| a.webhook),
                 reset_policies: reviewed.automation.as_ref().map(|a| a.reset_policies.clone()).unwrap_or_default(),

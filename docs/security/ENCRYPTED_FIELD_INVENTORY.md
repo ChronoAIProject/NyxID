@@ -75,6 +75,11 @@ A collection may use separate adapters for different fields.
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
 
+[Combined handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) stage
+the same credential, channel, specialist and automation writes within one
+transaction. Drafts, offers, slot maps and checklists contain no encrypted
+fields or credential copies.
+
 [Automation transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) creates
 fresh verification material under the destination trigger context and
 copies no delivery secret.

@@ -1,3 +1,4 @@
+import { OfferedHandover } from "./handover-manifest";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -76,11 +77,12 @@ export function SentTransfer({ transfer }: { readonly transfer: OutgoingOwnershi
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0 space-y-1 break-words text-13 text-muted-foreground">
-        <p className="type-row-title text-foreground"><bdi>{transfer.resource_name}</bdi></p>
+        <p className="type-row-title text-foreground"><bdi>{transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_name}</bdi></p>
         <p>{translateUi("To {{recipient}}", { recipient: transfer.new_owner_user_id })}</p>
         <time dateTime={transfer.expires_at}>
           {translateUi("Expires {{date}}", { date: formatDateTime(transfer.expires_at) })}
         </time>
+        {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} />}
       </div>
       <CloseTransfer transfer={transfer} action="withdraw" />
     </div>

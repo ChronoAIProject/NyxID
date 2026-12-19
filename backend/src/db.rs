@@ -2349,7 +2349,38 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
-    db.collection::<Document>(crate::models::ownership_transfer::COLLECTION_NAME)
+    let receipts = db.collection::<Document>(crate::models::ownership_transfer::COLLECTION_NAME);
+    receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"accepted_by":1,"created_at":-1,"new_owner_user_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"resource_kind":"handover"})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    // Each branch of the specialist mapping lookup starts with its source ID.
+    for (kind, source) in [
+        ("specialist", "resource_id"),
+        ("handover", "handover.items.source_id"),
+    ] {
+        receipts
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { source:1, "previous_owner_user_id":1, "new_owner_user_id":1 })
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(doc! {"resource_kind":kind})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    receipts
         .create_index(
             IndexModel::builder()
                 .keys(doc! {"invitation_id":1})

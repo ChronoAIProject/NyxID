@@ -43,11 +43,11 @@ pub(crate) struct Manifest {
     occurrences: u32,
     chat_cleared: bool,
     notification: bool,
-    nyxbot: bool,
+    pub(super) nyxbot: bool,
     connection: bool,
-    connection_slug: Option<String>,
-    choose_agent: Option<bool>,
-    reconnect: Option<bool>,
+    pub(super) connection_slug: Option<String>,
+    pub(super) choose_agent: Option<bool>,
+    pub(super) reconnect: Option<bool>,
 }
 
 impl std::fmt::Debug for Manifest {
@@ -94,7 +94,7 @@ pub(super) fn source(raw: &Document) -> AppResult<Trigger> {
     bson::from_document(raw.clone()).map_err(|_| changed())
 }
 
-async fn drained(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<()> {
+async fn work_pending(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<bool> {
     for (collection, filter) in [
         (
             crate::models::trigger_run::COLLECTION_NAME,
@@ -120,10 +120,10 @@ async fn drained(db: &Database, tx: &mut ClientSession, id: &str) -> AppResult<(
             .await?
             .is_some()
         {
-            return Err(AppError::Conflict(BUSY.into()));
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(super) async fn review(
@@ -131,6 +131,7 @@ pub(super) async fn review(
     tx: &mut ClientSession,
     trigger: &Trigger,
     destination: &User,
+    handover: bool,
     blockers: &mut Vec<String>,
     version: &mut Vec<Document>,
 ) -> AppResult<Option<Manifest>> {
@@ -151,7 +152,12 @@ pub(super) async fn review(
     if trigger.schedule_state.transfer_setup.is_some() {
         blockers.push("Finish reviewing this automation before transferring it again.".into());
     }
-    drained(db, tx, &trigger.id).await?;
+    if work_pending(db, tx, &trigger.id).await? {
+        if !handover {
+            return Err(AppError::Conflict(BUSY.into()));
+        }
+        blockers.push(BUSY.into());
+    }
     let nyxbot = db
         .collection::<Document>(AGENTS)
         .find_one(
@@ -237,13 +243,20 @@ async fn specialist_target(
     let Some(id) = db
         .collection::<OwnershipTransfer>(TRANSFERS)
         .find_one(doc! {
-            "resource_kind":"specialist","resource_id":agent_id,
+            "$or":[
+                {"resource_kind":"specialist","resource_id":agent_id},
+                {"resource_kind":"handover","handover.items":{"$elemMatch":{"kind":"specialist","source_id":agent_id}}}
+            ],
             "previous_owner_user_id":&source.user_id,"actor_user_id":&source.user_id,
             "new_owner_user_id":destination,"accepted_by":destination,
         })
         .session(&mut *tx)
         .await?
-        .and_then(|r| r.destination_agent_id)
+        .and_then(|r| match r.resource_kind.as_str(){
+            "specialist"=>r.destination_agent_id,
+            "handover"=>r.handover?.items.into_iter().find(|i|i.kind=="specialist" && i.source_id==*agent_id)?.destination_id,
+            _=>None,
+        })
     else {
         return Ok(None);
     };
@@ -365,12 +378,13 @@ pub(super) async fn fence_acceptance(
     Ok(())
 }
 
-pub(super) async fn commit(
+pub(super) async fn stage(
     db: &Database,
     tx: &mut ClientSession,
     keys: Option<&EncryptionKeys>,
     preview: &TransferPreview,
     now: bson::DateTime,
+    mappings: Option<&super::handover::Mappings>,
 ) -> AppResult<String> {
     let manifest = preview.automation.as_ref().ok_or_else(changed)?;
     let owner = &preview.new_owner_user_id;
@@ -396,10 +410,23 @@ pub(super) async fn commit(
                 .await?
                 .id,
         )
+    } else if let Some(map) = mappings {
+        let TriggerDelivery::Assistant { agent_id, .. } = &source.delivery else {
+            return Err(changed());
+        };
+        map.specialists.get(agent_id).cloned()
     } else {
         specialist_target(db, tx, &source, owner).await?
     };
-    let service = connection_target(db, tx, owner, manifest.connection_slug.as_deref()).await?;
+    let service = if let Some(map) = mappings {
+        source
+            .user_service_id
+            .as_ref()
+            .and_then(|id| map.connections.get(id))
+            .cloned()
+    } else {
+        connection_target(db, tx, owner, manifest.connection_slug.as_deref()).await?
+    };
     let TriggerDelivery::Assistant {
         confirmation_policy,
         thread_policy,
@@ -493,7 +520,9 @@ pub(super) async fn commit(
         created_at: now.to_chrono(),
         updated_at: now.to_chrono(),
     };
-    gate(db, &preview.previous_owner_user_id).await?;
+    if mappings.is_none() {
+        gate(db, &preview.previous_owner_user_id).await?;
+    }
     triggers.insert_one(destination).session(tx).await?;
     Ok(id)
 }

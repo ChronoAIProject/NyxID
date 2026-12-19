@@ -62,6 +62,11 @@ vi.mock("@/components/orgs/org-avatar", () => ({
   OrgAvatar: () => <div aria-hidden="true" />,
 }));
 
+vi.mock("@/hooks/use-handovers", () => ({
+  useHandoverAccess: () => ({ data: { can_transfer: false } }),
+  useHandoverReceipts: () => ({ data: [] }),
+}));
+
 vi.mock("@/hooks/use-ownership-transfers", () => ({
   useOutgoingTransfers: () => ({ data: [] }),
   useIncomingTransfers: () => ({ data: [] }),

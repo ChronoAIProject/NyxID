@@ -1459,6 +1459,7 @@ mod specialists {
                     destination,
                     &transferred,
                     None,
+                    true,
                 ),
             )
             .await
@@ -1742,6 +1743,14 @@ async fn insert_bot(f: &Fixture) -> ChannelBot {
 }
 
 async fn insert_x_bot(f: &Fixture) -> (ChannelBot, UserApiKey) {
+    insert_x_bot_for(&f.db, &f.owner, &f.admin).await
+}
+
+pub(super) async fn insert_x_bot_for(
+    db: &mongodb::Database,
+    owner: &str,
+    admin: &str,
+) -> (ChannelBot, UserApiKey) {
     let provider_id = Uuid::new_v4().to_string();
     let mut provider: ProviderConfig = bson::from_document(doc! {
         "_id": &provider_id,
@@ -1754,7 +1763,7 @@ async fn insert_x_bot(f: &Fixture) -> (ChannelBot, UserApiKey) {
         "supports_pkce": true,
         "credential_mode": "user",
         "default_scopes": X_REQUIRED_SCOPES,
-        "created_by": &f.admin,
+        "created_by": admin,
         "created_at": bson::DateTime::now(),
         "updated_at": bson::DateTime::now(),
     })
@@ -1763,16 +1772,13 @@ async fn insert_x_bot(f: &Fixture) -> (ChannelBot, UserApiKey) {
         Some(fixtures::provider(&provider.id, "client_id_encrypted", b"platform-client").await);
     provider.client_secret_encrypted =
         Some(fixtures::provider(&provider.id, "client_secret_encrypted", b"platform-secret").await);
-    f.db.collection(PROVIDERS)
-        .insert_one(provider)
-        .await
-        .unwrap();
+    db.collection(PROVIDERS).insert_one(provider).await.unwrap();
 
     let internal_connection_id = Uuid::new_v4().to_string();
     let key_id = Uuid::new_v4().to_string();
     let mut key: UserApiKey = bson::from_document(doc! {
         "_id": &key_id,
-        "user_id": &f.owner,
+        "user_id": owner,
         "label": "X account",
         "credential_type": "oauth2",
         "credential_source": "platform",
@@ -1804,14 +1810,14 @@ async fn insert_x_bot(f: &Fixture) -> (ChannelBot, UserApiKey) {
         )
         .await,
     );
-    f.db.collection::<UserApiKey>(USER_API_KEYS)
+    db.collection::<UserApiKey>(USER_API_KEYS)
         .insert_one(&key)
         .await
         .unwrap();
 
     let bot: ChannelBot = bson::from_document(doc! {
         "_id": Uuid::new_v4().to_string(),
-        "user_id": &f.owner,
+        "user_id": owner,
         "platform": "x",
         "label": "Support on X",
         "credential_source": "connection",
@@ -1831,7 +1837,7 @@ async fn insert_x_bot(f: &Fixture) -> (ChannelBot, UserApiKey) {
         "updated_at": bson::DateTime::now(),
     })
     .unwrap();
-    f.db.collection::<ChannelBot>(BOTS)
+    db.collection::<ChannelBot>(BOTS)
         .insert_one(&bot)
         .await
         .unwrap();
