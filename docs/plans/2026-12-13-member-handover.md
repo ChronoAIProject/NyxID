@@ -7,8 +7,9 @@ projection, additional adapters and organization automation execution.
 
 ## Offer and consent
 
-Only a first-party human session acting as the personal owner can select and
-offer resources. No organization role gives access to that person's inventory.
+The personal owner uses a first-party human session to select and offer
+resources. [Administrative takeover](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+has separate authority and departure checks.
 The destination and recipient checks follow the [kind rules](../ADMIN_OWNERSHIP_TRANSFERS.md).
 An organization requires a live membership for the sender and a live Admin
 for acceptance. Automations require a personal destination.
@@ -107,8 +108,10 @@ The [Hand over dialog and API](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
 use the shared ownership inbox and Sent list. The recipient opens setup
 from accepted handovers. The [membership exit warning](../ORG_MODEL.md)
 offers **Hand over first** for exact personal dependencies. It leaves the
-destination empty and does not prevent leaving. Administrative takeover
-and indirect sharing attribution remain separate work.
+destination empty and does not prevent leaving. After departure,
+[Former members](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+uses the shared recipient inbox and review. Indirect sharing attribution
+remains separate work.
 
 ## Rollout and sizing
 

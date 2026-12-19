@@ -2152,6 +2152,18 @@ async fn server_run(cli: Cli) {
 
     services::service_history::relay::start(state.db.clone());
     services::security_effect_service::start(state.db.clone(), state.encryption_keys.clone());
+    let notices = state.clone();
+    services::shutdown::process().spawn_worker(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+            if services::ownership_transfer_service::takeover::deliver(&notices)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Administrative handover notification unavailable");
+            }
+        }
+    });
 
     let internal_node_dispatch = state.node_dispatch.clone();
     let shutdown_state = state.clone();

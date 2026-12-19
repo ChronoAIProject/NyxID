@@ -122,6 +122,13 @@ pub(crate) async fn create_in_session(
                 "Membership changed; retry the invitation".into(),
             ));
         }
+        crate::services::ownership_transfer_service::takeover::rejoined(
+            db,
+            transaction,
+            org_user_id,
+            member_user_id,
+        )
+        .await?;
         execution_permission_enrollment::lifecycle::apply(
             db,
             member_user_id,

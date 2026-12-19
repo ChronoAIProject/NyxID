@@ -15,6 +15,7 @@ function actionText(action: string) {
     case "choose_agent": return translateUi("Choose an agent before enabling this automation.");
     case "rotate_webhook": return translateUi("Rotate the webhook and update the external sender.");
     case "verify_bot": return translateUi("Verify the bot and check its channel assignment.");
+    case "connect_bot": return translateUi("Connect a new bot with your own account.");
     case "link_bot": return translateUi("The bot will be disconnected from the specialist and stay with the sender.");
     default: return translateUi("Reconnect this service and restore the required access.");
   }
@@ -128,7 +129,7 @@ export function AcceptedHandover({ receipt, reviewed }: {
 }) {
   useUiTranslation();
   const labels = new Map(reviewed?.items.map((i) => [i.slot, i.name]));
-  const names = new Map(receipt.items.map((i) => [i.slot, labels.get(i.slot) ?? `${kindLabel(i.kind)} · ${i.destination_id}`]));
+  const names = new Map(receipt.items.map((i) => [i.slot, labels.get(i.slot) ?? (i.destination_id ? `${kindLabel(i.kind)} · ${i.destination_id}` : kindLabel(i.kind))]));
   for (const item of receipt.items) if (item.destination_id) names.set(item.destination_id, labels.get(item.slot) ?? item.destination_id);
   return <details id={`handover-${receipt.invitation_id}`} className="space-y-3 text-14" open>
     <summary className="cursor-pointer type-row-title">
@@ -140,12 +141,13 @@ export function AcceptedHandover({ receipt, reviewed }: {
 
 function kindLabel(kind: string) {
   if (kind === "specialist") return translateUi("Specialist");
-  if (kind === "channel_bot") return translateUi("Channel bot");
+  if (kind === "channel_bot" || kind === "channel_bot_setup") return translateUi("Channel bot");
   if (kind === "automation") return translateUi("Automation");
   return translateUi("Connection");
 }
 
-export function ManifestView({ manifest, onToggle, disabled }: {
+export function ManifestView({ manifest, onToggle, disabled, takeover }: {
+  readonly takeover?: boolean;
   readonly manifest: HandoverManifest;
   readonly onToggle?: (slot: string, checked: boolean) => void;
   readonly disabled?: boolean;
@@ -159,11 +161,14 @@ export function ManifestView({ manifest, onToggle, disabled }: {
           disabled={disabled || (!item.selected && item.blockers.length > 0)}
           onChange={(e) => onToggle(item.slot, e.target.checked)} />}
         <span>{kindLabel(item.kind)} · <bdi>{item.name}</bdi></span>
+        {takeover && item.selected && (item.kind === "connection" || item.kind === "channel_bot") &&
+          <span className="text-muted-foreground">{translateUi("Administrative takeover")}</span>}
       </Label>
       {!item.selected && <p className="text-13 text-muted-foreground">
         {item.kind === "automation" && item.parents.length > 0
           ? translateUi("This automation stays with the sender and needs another agent.")
-          : item.kind === "channel_bot" ? actionText("link_bot") : translateUi("Excluded from this handover")}
+          : takeover && manifest.checklist.some((a) => a.slot === item.slot && a.action === "reconnect") ? actionText("reconnect")
+          : item.kind === "channel_bot" && (!takeover || item.parents.length) ? actionText("link_bot") : translateUi("Excluded from this handover")}
       </p>}
       {item.blockers.map((blocker, index) => <p key={index} role={item.selected ? "alert" : undefined} className="text-13 text-destructive">{translateUi(blocker)}</p>)}
       {item.selected && (item.specialist || item.automation) && <details>
@@ -185,7 +190,13 @@ export function ManifestView({ manifest, onToggle, disabled }: {
   </div>;
 }
 
+export function HandoverCounts({ counts }: { readonly counts: Readonly<Record<string, number>> }) {
+  useUiTranslation();
+  return <>{Object.entries(counts).map(([kind, count]) => `${kindLabel(kind)} × ${count}`).join(" · ")}</>;
+}
+
 interface OfferProps {
+  readonly takeover?: boolean;
   readonly transfer: OutgoingOwnershipTransfer;
   readonly onAccept?: (manifest: HandoverManifest) => void;
   readonly disabled?: boolean;
@@ -197,7 +208,7 @@ export function OfferedHandover(props: OfferProps) {
   const summary = props.transfer.handover_summary;
   return <>
     {summary && <p className="text-13 text-muted-foreground">
-      {Object.entries(summary.counts).map(([kind, count]) => `${kindLabel(kind)} × ${count}`).join(" · ")}
+      <HandoverCounts counts={summary.counts} />
       {summary.has_required_actions && <> · {translateUi("Setup required")}</>}
     </p>}
     <details className="space-y-2" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -207,7 +218,7 @@ export function OfferedHandover(props: OfferProps) {
   </>;
 }
 
-function LiveHandover({ transfer, onAccept, disabled }: OfferProps) {
+function LiveHandover({ transfer, onAccept, disabled, takeover }: OfferProps) {
   useUiTranslation();
   const review = useHandoverDetail(transfer.invitation_id, onAccept ? "incoming" : "outgoing");
   if (review.error) return <ErrorBanner message={translateUi(review.error.message)} onRetry={review.refetch} />;
@@ -215,10 +226,14 @@ function LiveHandover({ transfer, onAccept, disabled }: OfferProps) {
   if (!manifest) return <p role="status">{translateUi("Loading…")}</p>;
   return <>
     <p className="text-13">{translateUi("Review instructions and memory choices. Automations arrive paused.")}</p>
-    {manifest.items.some((i) => i.kind === "connection" && i.selected) && <p className="text-13">
+    {onAccept && takeover && manifest.items.some((i) => i.selected && (i.kind === "connection" || i.kind === "channel_bot")) &&
+      <p role="note" className="border-l-2 border-destructive pl-3 text-13">
+        {translateUi("The former owner may still have access to these credentials and see your prompts or messages. Only accept credentials from someone you trust. Rotate each credential at the provider after accepting, before using it.")}
+      </p>}
+    {!takeover && manifest.items.some((i) => i.kind === "connection" && i.selected) && <p className="text-13">
       {translateUi("The sender can still see and use this credential at the provider and may see your prompts or messages. Only accept from someone you trust. Rotate the credential at the provider after accepting, before using it.")}
     </p>}
-    <ManifestView manifest={manifest} />
+    <ManifestView manifest={manifest} takeover={takeover} />
     {onAccept && <Button disabled={disabled || review.isFetching || manifest.blocked} onClick={() => onAccept(manifest)}>
       {translateUi("Accept transfer")}
     </Button>}

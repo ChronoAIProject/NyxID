@@ -32,6 +32,9 @@ export function IncomingOwnershipTransfers() {
           {incoming.data.map((transfer) => (
             <div key={transfer.invitation_id} className="space-y-2 rounded-lg border p-3">
               <h3 className="type-row-title">{transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_name}</h3>
+              {transfer.takeover_admin && <p className="break-words font-medium">
+                {translateUi("Administrative takeover from a former member, initiated by {{admin}}.", { admin: transfer.takeover_admin })}
+              </p>}
               <p className="text-13 text-muted-foreground">
                 {transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_kind === "automation" ? translateUi("Automation") : transfer.resource_kind === "connection" ? translateUi("Connection") : transfer.resource_kind === "service" ? translateUi("Service") : transfer.resource_kind === "specialist" ? translateUi("Specialist") : translateUi("Channel bot")} · {transfer.resource_id}
               </p>
@@ -56,7 +59,7 @@ export function IncomingOwnershipTransfers() {
                 </>
               )}
               {transfer.routes_to_retire > 0 && <p>{translateUi("Routes to retire: {{count}}", { count: transfer.routes_to_retire })}</p>}
-              {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} disabled={acceptTransfer.isPending}
+              {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} takeover={!!transfer.takeover_admin} disabled={acceptTransfer.isPending}
                 onAccept={(manifest) => {
                   setReviewed({ id: transfer.invitation_id, manifest });
                   acceptTransfer.mutate(transfer.invitation_id);

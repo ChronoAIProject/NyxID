@@ -121,7 +121,7 @@ export interface HandoverAction {
 
 export interface HandoverReceipt {
   readonly invitation_id: string;
-  readonly items: readonly { slot: string; kind: string; destination_id: string }[];
+  readonly items: readonly { slot: string; kind: string; destination_id: string | null }[];
   readonly checklist: readonly HandoverAction[];
 }
 
@@ -173,6 +173,7 @@ export interface OwnershipDestination {
 }
 
 export interface OutgoingOwnershipTransfer {
+  readonly takeover_org_id?: string;
   readonly handover_summary?: {
     readonly counts: Readonly<Record<string, number>>;
     readonly has_required_actions: boolean;
@@ -187,6 +188,7 @@ export interface OutgoingOwnershipTransfer {
 }
 
 export interface IncomingOwnershipTransfer extends OutgoingOwnershipTransfer {
+  readonly takeover_admin?: string;
   readonly sender_display_name?: string;
   readonly sender_email?: string;
   readonly blockers?: readonly string[];

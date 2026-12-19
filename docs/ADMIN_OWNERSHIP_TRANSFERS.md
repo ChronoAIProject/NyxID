@@ -253,6 +253,102 @@ A dependent automation stays paused until its exact mapping is installed.
 A bot requires verification completed after acceptance. Receipt history
 checks the gate once per page and batches lookups by resource type.
 
+## Administrative takeover
+
+In **Organizations → Members → Former members**, a current Admin can
+start a handover for a person who left or was removed. The organization
+must be live. The source must have a revoked membership in that organization,
+with no active membership, and must be different from the administrator.
+The server binds the organization's ID, membership ID and exact revocation
+time to the review. Rejoining cancels a pending offer. Leaving again requires
+a new review. A deactivated account can be a source. Erased accounts and
+accounts with pending erasure cannot participate.
+
+The inventory covers everything the former member owns personally across
+organizations and private work. It includes specialists with their memory
+notes, eligible grants and policies, schedules, assistant webhooks, app
+connections and channel bots. A specialist always includes its memory.
+Personal NyxBot stays with the former member. Personal OAuth credentials
+stay with their owner and the recipient uses the [reconnect checklist](#handovers).
+Selected [connections](#connections) use the exhaustive dedicated app
+credential classification, dependency revision, exact slug, identity
+checks and fresh service, endpoint and credential IDs. An ineligible
+connection stays at the source and creates a reconnect action. A catalog
+slot with sufficient evidence uses the normal D2b installation flow.
+Busy work or a changed revision blocks the move. The Admin's offering
+session supplies the sender fence. Source ownership and credential
+provenance still refer to the former member.
+
+Eligible selected [channel bots](#channel-bots) retain their registrations and
+eligible credentials under the new owner. Acceptance advances ownership
+generation, retires routes and queues gateway releases for linked bots.
+A linked personal specialist and its selected bot move together. An
+excluded bot disconnects and remains at the source. A bot selected on
+its own retires its old personal assignment without moving the agent.
+The checklist requires verification after acceptance. The takeover never
+moves a personal OAuth grant. A bot with an OAuth credential reference,
+an X account, a Messenger page token or an Instagram user grant stays with
+its owner. The recipient
+gets a new-bot setup action. This applies to both standalone bots and
+specialist links. The linked specialist disconnects on acceptance. An
+incomplete personal assignment also disconnects when its specialist moves.
+The standalone review marks an incomplete assignment ineligible and gives
+the reason. Neither case prevents moving the remaining items.
+Incoming identifies the takeover and warns that the former owner may
+still have provider access. Rotate each credential at the provider after
+acceptance and before use. Notices and audit counts include moved apps
+and bots, with each shared resource counted once. Counts describe the
+proposed moves on offer or cancellation and the actual moves on acceptance.
+Reconnect and new-bot actions are excluded.
+The combined 96-item limit, busy checks, version checks, recipient limits
+and atomic publication rules apply.
+
+The initiating Admin uses a live first-party human session. Keys, service
+accounts, delegated, relay and OAuth client tokens cannot initiate a takeover.
+The Admin proposes on behalf of the former member. The recipient must be a
+current active Member or Admin of the same organization, including the
+initiating Admin. Even that Admin must separately review and accept in
+Incoming. The review names the Admin and identifies the source as a former
+member. The former member has read-only ownership history.
+
+The organization scopes discovery and initiation under
+`/api/v1/orgs/{org_id}/departed-members`. GET lists former members.
+Under `/{member_id}/handovers`, GET `/inventory` and GET `/recipients`
+return paginated choices, POST `/preview` expands the selection and POST
+to the collection offers the reviewed version. Recipient decisions and
+receipt reads use the shared ownership and handover routes. The initiating
+Admin can list, inspect and withdraw pending offers in Sent while they
+remain an active Admin of the organization. The former member cannot
+exercise these controls. Preview aborts the authority checks before
+persisting its hidden draft, leaving authority and session revisions intact.
+
+Offer and acceptance each check the initiating Admin's live authority,
+offering session, [rollout gates](SECURITY_ROLLOUT_READINESS.md#handovers),
+recipient eligibility and source departure. Both transactions fence the
+memberships and erasure admission for all three people. Acceptance also
+fences the accepting session and claims the pending invitation. Losing a
+race with another decision or a source change cannot partially move assets.
+Overlapping combined offers cannot coexist while either is an administrative
+offer. The Admin can withdraw and the recipient can decline. Both actions
+and rejoining cancel a pending offer. Natural expiry follows the shared
+24-hour deadline. Expiry alone generates no cancellation event.
+
+Each offer, acceptance or cancellation records a notice in the former
+member's history, including for a deactivated account. Notices identify
+the organization, Admin, recipient, outcome and counts by kind. Delivery
+uses the ownership notification channels. The same transaction enqueues
+`handover_takeover_offered`, `handover_takeover_accepted` or
+`handover_takeover_cancelled` through `security_effect_intents` once per
+distinct organization and party trail. Audit metadata contains only the
+Admin, organization, source and recipient IDs, offer ID, revision, counts
+and outcome. Neither notices nor audit contain item names, instructions,
+memory contents, secrets, webhook URLs or messages. Replaying a committed
+request creates no further events or notices.
+Read-only history is available after the audit relay appends the source
+event. Telegram and push delivery are best effort. A worker claims each
+queued notice once before attempting delivery. The queue follows the
+invitation's retention. History resolves current names by ID.
+
 ## Connections
 
 The **Advanced** tab offers connection transfer to the active personal owner

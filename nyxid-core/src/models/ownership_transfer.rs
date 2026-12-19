@@ -42,8 +42,18 @@ pub struct OwnershipTransfer {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Departure {
+    pub org_id: String,
+    pub membership_id: String,
+    pub revoked_at: bson::DateTime,
+    pub eligibility_revision: i64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Handover {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover: Option<Box<Departure>>,
     pub draft: bool,
     #[serde(default)]
     pub counts: std::collections::BTreeMap<String, u32>,
@@ -51,6 +61,8 @@ pub struct Handover {
     pub has_required_actions: bool,
     pub specialists: std::collections::BTreeMap<String, bool>,
     pub connections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_bots: Vec<String>,
     pub automations: Vec<String>,
     pub exclude: Vec<String>,
     pub items: Vec<HandoverItem>,

@@ -89,6 +89,10 @@ allowlists. The owner exports ordinary link metadata. The exported
 `handover_pending` status denotes an open, single-use bound setup link
 and follows the same pinned finalization grace as `pending`.
 The self-only leave preview has no stored projection.
+The [takeover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover) departure
+binding, bot selection, connection and bot mappings and delivery queue follow
+the same transfer exclusion. Each party's own audit trail follows the
+existing audit export policy. History adds no separate profile projection.
 Each party exports only its own eligible resources. Acceptance retains
 historical activity with the sender.
 
