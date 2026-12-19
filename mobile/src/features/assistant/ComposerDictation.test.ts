@@ -11,6 +11,7 @@ function setup({ introSeen = true, granted = false } = {}) {
   const menus: { onChange: (value: string) => void; options: unknown[] }[] = [];
   const saved: { language?: string } = {};
   const levelListeners = new Set<(level: number) => void>();
+  const levels = { value: [] as number[] };
   const storage = new Map<string, string>(
     introSeen ? [["nyxid.dictation_intro_seen", "1"]] : [],
   );
@@ -44,6 +45,16 @@ function setup({ introSeen = true, granted = false } = {}) {
     },
   };
   const h = hookHarness<Element>({
+    "react-native-reanimated": {
+      View: "View",
+      useSharedValue: () => levels,
+      useAnimatedStyle: (read: () => { height: number }) => ({
+        get height() {
+          return read().height;
+        },
+      }),
+      withTiming: (height: number) => height,
+    },
     "../../lib/accessibility/useReducedMotion": {
       useReducedMotion: () => false,
     },
@@ -462,6 +473,9 @@ test("the meter draws native volume levels as bars and stops listening when capt
     .filter((node) => node.type === "View" && node !== wave())
     .map((node) => node.props.style[1].height);
   assert.deepEqual(heights, [2, 2 + 0.5 * 20, 2 + 20]);
+  x.dictation.phase = "stopping";
+  x.h.render();
+  assert.equal(x.levelListeners.size, 0, "stops while finalizing text");
   x.h.unmount();
   assert.equal(x.levelListeners.size, 0, "unsubscribed on unmount");
 });
