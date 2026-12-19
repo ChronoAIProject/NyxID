@@ -78,6 +78,12 @@ MIME type, byte size, creation and expiry timestamps).
 
 ### Export ownership
 
+[Handover](ADMIN_OWNERSHIP_TRANSFERS.md#handovers) drafts, offer summaries,
+selections, exclusions, slot revisions, memory choices, destination mappings and
+reconnect checklists remain outside export with the shared transfer rows.
+Each party exports only its own eligible resources. Acceptance retains
+historical activity with the sender.
+
 The [ownership consent actions](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api) use
 transient invitations. Neither party exports these rows, including
 `tool_transfer`, `accepted_at`, `closed`, the decision fingerprint or the

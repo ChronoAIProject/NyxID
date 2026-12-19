@@ -61,7 +61,7 @@ fn live() -> Document {
     let now = bson::DateTime::now();
     #[cfg(test)]
     let now = DEADLINE_CLOCK.try_with(|time| *time).unwrap_or(now);
-    doc! {"accepted_at":null, "closed":null, "expires_at":{"$gt":now}}
+    doc! {"handover.draft":{"$ne":true},"accepted_at":null, "closed":null, "expires_at":{"$gt":now}}
 }
 
 fn decided(outcome: CloseOutcome) -> AppError {
@@ -108,6 +108,7 @@ pub(super) async fn propose(
         ));
     }
     let row = PendingTransfer {
+        handover: None,
         accepted_at: None,
         closed: None,
         request_id: request.into(),
@@ -144,7 +145,11 @@ pub(super) async fn propose(
     Ok(row)
 }
 
-async fn admin_owners(db: &Database, person: &str, sending: bool) -> AppResult<Vec<String>> {
+pub(super) async fn admin_owners(
+    db: &Database,
+    person: &str,
+    sending: bool,
+) -> AppResult<Vec<String>> {
     let memberships: Vec<_> = db
         .collection::<OrgMembership>(MEMBERS)
         .find(doc! {"member_user_id":person,"revoked_at":null,"role":OrgRole::Admin.as_str()})
@@ -316,7 +321,7 @@ pub(crate) async fn for_recipient(
 ) -> AppResult<PendingTransfer> {
     let row = db
         .collection::<PendingTransfer>(PENDING)
-        .find_one(doc! {"invitation_id":invitation,"expires_at":{"$gt":bson::DateTime::now()}})
+        .find_one(doc! {"handover.draft":{"$ne":true},"invitation_id":invitation,"expires_at":{"$gt":bson::DateTime::now()}})
         .await?
         .ok_or_else(unavailable)?;
     if person != row.new_owner_user_id
@@ -444,7 +449,7 @@ impl Closure {
                 "A first-party session is required".into(),
             ));
         }
-        if row.resource_kind == "automation" {
+        if matches!(row.resource_kind.as_str(), "automation" | "handover") {
             let required = || AppError::Forbidden("A live first-party session is required".into());
             let id = self.session_id.as_deref().ok_or_else(required)?;
             if db.collection::<Document>(SESSIONS)
@@ -524,7 +529,7 @@ impl Closure {
     ) -> AppResult<Option<PendingTransfer>> {
         let rows = db.collection::<PendingTransfer>(PENDING);
         let row = rows
-            .find_one(doc! {"invitation_id":&self.invitation})
+            .find_one(doc! {"handover.draft":{"$ne":true},"invitation_id":&self.invitation})
             .session(&mut *tx)
             .await?
             .ok_or_else(unavailable)?;
@@ -580,6 +585,10 @@ impl Closure {
             CloseOutcome::Declined => "ownership_transfer_declined",
             CloseOutcome::Withdrawn => "ownership_transfer_withdrawn",
         };
+        if row.handover.is_some() {
+            super::handover::audit(db, tx, &row, &self.actor.user_id, event).await?;
+            return Ok(Some(row));
+        }
         for owner in [&row.previous_owner_user_id, &row.new_owner_user_id] {
             // Scope each audit row to that owner's export. Record the actual
             // decision maker separately and omit request headers and key labels.

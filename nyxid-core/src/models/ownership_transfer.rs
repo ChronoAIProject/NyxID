@@ -5,6 +5,8 @@ pub const COLLECTION_NAME: &str = "ownership_transfers";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OwnershipTransfer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<HandoverReceipt>,
     #[serde(rename = "_id")]
     pub id: String,
     pub actor_user_id: String,
@@ -40,6 +42,44 @@ pub struct OwnershipTransfer {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Handover {
+    pub draft: bool,
+    #[serde(default)]
+    pub counts: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    pub has_required_actions: bool,
+    pub specialists: std::collections::BTreeMap<String, bool>,
+    pub connections: Vec<String>,
+    pub automations: Vec<String>,
+    pub exclude: Vec<String>,
+    pub items: Vec<HandoverItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoverItem {
+    pub slot: String,
+    pub kind: String,
+    pub source_id: String,
+    pub version: String,
+    pub include_memory: Option<bool>,
+    pub destination_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoverAction {
+    pub slot: String,
+    pub slug: Option<String>,
+    pub action: String,
+    pub affected: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoverReceipt {
+    pub items: Vec<HandoverItem>,
+    pub checklist: Vec<HandoverAction>,
+}
+
 pub const PENDING_COLLECTION_NAME: &str = "pending_ownership_transfers";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +97,8 @@ pub struct ClosedTransfer {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingTransfer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Handover>,
     #[serde(
         default,
         with = "super::bson_datetime::optional",

@@ -486,7 +486,12 @@ device onboarding creation/revocation), catalog service
 creation/update/deactivation (including platform-key, credential, inference,
 default-header, billing-price and skill-curation changes), and connection
 credential-binding, platform-connection activation/cosmetics and per-user
-default-header changes.
+default-header changes. [Combined handover acceptance](ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
+uses intents for both owner audits and all gateway release events. Combined
+and individual specialist transfers enqueue gateway release queued, settled
+and review-required events, including matching provisional and in-progress
+setup releases. The individual specialist transfer chains its own audits
+in the transaction, so release events reach the chain after those audits.
 The relay chains each stable audit UUID once and deletes the intent on receipt.
 Preserve the original bounded non-secret audit facts. See the
 [audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)

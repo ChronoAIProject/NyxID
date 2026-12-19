@@ -602,6 +602,17 @@ and HTTP serving. The observation-floor limitations above still apply to invisib
 pre-protocol builds. No lease checkpoint, manual activation or provider total can
 certify missing history. Delivery, admission and money are unaffected.
 
+## Handovers
+
+`handovers:combined-offer` is a default-off personal flag with a same-name
+serving capability. Require all serving replicas to support hidden previews,
+whole-offer decisions and atomic publication before enabling. The sender's
+individual kind gates still apply. Disable the flag to stop new reviews,
+offers and first acceptances. Keep compatible readers and decision writers
+through the last draft and invitation deadlines, and retain channel recovery
+and receipt readers. [Decline and withdrawal](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api)
+retain the closure readiness requirement independently.
+
 ## Automation transfers
 
 `automations:ownership-transfer` defaults off. Deploy enforcing readers,
